@@ -285,8 +285,7 @@ pub const Alias = enum {
     path,
     ff_only,
     skip,
-
-    /// A field that an alias stands for.
+    branch,
     pub const Field = enum { limit, rev, ref, mode, dir, paths, onto, source };
 
     pub const Target = union(enum) {
@@ -346,6 +345,10 @@ pub const Alias = enum {
             },
             .skip => switch (verb) {
                 .cherry_pick, .rebase => .mode,
+                else => null,
+            },
+            .branch => switch (verb) {
+                .merge => .{ .value = .ref },
                 else => null,
             },
         };

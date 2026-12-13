@@ -6919,6 +6919,11 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
         \\assert(git.switch{branch="main"}.ok)
         \\local mg = git.merge{ref="feat2", mode="ff_only"}
         \\assert(mg.ok and mg.action == "merge.ff_only")
+        \\local br_alias = git.branch{action="create", name="feat3"}
+        \\assert(br_alias.ok)
+        \\local mg_alias = git.merge{branch="feat3", mode="ff_only"}
+        \\assert(mg_alias.ok and mg_alias.action == "merge.ff_only")
+        \\assert(git.branch{action="delete", name="feat3"}.ok)
         \\local br_del = git.branch{action="delete", name="feat2"}
         \\assert(br_del.ok)
         \\return "writes-ok"
@@ -7548,4 +7553,104 @@ test "done refusal: unknown field names valid fields and where the content goes"
     try testing.expect(std.mem.find(u8, rt_res.text, "cause") != null);
     try testing.expect(std.mem.find(u8, rt_res.text, "summary") != null);
     try testing.expect(std.mem.find(u8, rt_res.text, "fields:") != null);
+}
+
+test "codemode helpers: procs{match}, subagent.list{limit}, and subagent.status{run} aliases" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const Capturer = struct {
+        test_arena: Allocator,
+        last_query: []const u8 = "",
+        last_list: []const u8 = "",
+        last_status: []const u8 = "",
+
+        fn call(
+            ctx: *anyopaque,
+            _: Allocator,
+            helper: helpers.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (helper) {
+                .query => {
+                    self.last_query = try self.test_arena.dupe(u8, args_json);
+                    return .{
+                        .text = "procs rows",
+                        .details_json =
+                        \\{"rows":[
+                        \\{"pid":101,"ppid":1,"etime":"01:00","rss_kb":512,"cmd":"zig build test"},
+                        \\{"pid":202,"ppid":1,"etime":"00:10","rss_kb":256,"job":1,"cmd":"sleep 30"}
+                        \\]}
+                        ,
+                    };
+                },
+                .subagent_list => {
+                    self.last_list = try self.test_arena.dupe(u8, args_json);
+                    return .{ .text = "listed", .details_json = "{\"runs\":[]}" };
+                },
+                .subagent_status => {
+                    self.last_status = try self.test_arena.dupe(u8, args_json);
+                    return .{ .text = "running", .details_json = "{\"state\":\"running\"}" };
+                },
+                else => return .{ .text = "unexpected", .failed = true },
+            }
+        }
+    };
+
+    var cap: Capturer = .{ .test_arena = arena };
+    var fake: Fake = .{ .arena = arena };
+    const coord: helpers.Coordination = .{ .context = &cap, .call = Capturer.call };
+
+    // procs{match="sleep"} passes match to query and filters cmd cleanly.
+    const r_plain = try codemode.run(
+        gpa,
+        arena,
+        fake.catalog(),
+        \\local p = procs{match="sleep"}
+        \\return #p.items .. ":" .. p.items[1].pid .. ":" .. p.items[1].job
+    ,
+        .{ .stop = &stop, .coordination = coord },
+    );
+    try testing.expect(!r_plain.failed);
+    try testing.expectEqualStrings("1:202:b1", r_plain.text);
+    try testing.expect(std.mem.find(u8, cap.last_query, "\"from\":\"procs\"") != null);
+    try testing.expect(std.mem.find(u8, cap.last_query, "\"match\":\"sleep\"") != null);
+
+    // procs{match="zig|sleep", regex=true} fetches all rows and regex-filters cmd.
+    const r_regex = try codemode.run(
+        gpa,
+        arena,
+        fake.catalog(),
+        \\local p = procs{match="zig|sleep", regex=true}
+        \\return #p.items
+    ,
+        .{ .stop = &stop, .coordination = coord },
+    );
+    try testing.expect(!r_regex.failed);
+    try testing.expectEqualStrings("2", r_regex.text);
+    try testing.expect(std.mem.find(u8, cap.last_query, "\"match\":\"\"") != null);
+
+    // subagent.list{limit=5, offset=2} and subagent.status{run="yw_42"} pass cleanly.
+    const r_sub = try codemode.run(
+        gpa,
+        arena,
+        fake.catalog(),
+        \\subagent.list{limit=5, offset=2}
+        \\subagent.status{run="yw_42"}
+        \\return "ok"
+    ,
+        .{ .stop = &stop, .coordination = coord },
+    );
+    try testing.expect(!r_sub.failed);
+    try testing.expectEqualStrings("ok", r_sub.text);
+    try testing.expect(std.mem.find(u8, cap.last_list, "\"limit\":5") != null);
+    try testing.expect(std.mem.find(u8, cap.last_list, "\"offset\":2") != null);
+    try testing.expect(std.mem.find(u8, cap.last_status, "\"id\":\"yw_42\"") != null);
+    try testing.expect(std.mem.find(u8, cap.last_status, "\"run\"") == null);
 }

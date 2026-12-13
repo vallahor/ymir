@@ -15,11 +15,12 @@ const Ast = ast_module.Ast;
 const NodeId = ast_module.NodeId;
 const helpers = @import("helpers.zig");
 const forge_helpers = @import("forge_helpers.zig");
+const git_ops = @import("../git/ops.zig");
+const unified_read = @import("unified_read.zig");
 const tool_fields = @import("tool_fields.zig");
 const name_check = @import("name_check.zig");
 const catalog = @import("catalog.zig");
 const Tool = catalog.Tool;
-
 /// The most problems one check names; the rest are counted.
 pub const PROBLEMS_SHOWN: u32 = 8;
 
@@ -253,7 +254,16 @@ fn call_problems(
     const line: u32 = @intCast(@max(line_raw, 0));
     const callee = tree.full(node.a);
     if (callee.kind == .index) {
-        return check_forge_verb_call(arena, tree, node, callee, line, defined, positions, problems);
+        return check_namespace_verb_call(
+            arena,
+            tree,
+            node,
+            callee,
+            line,
+            defined,
+            positions,
+            problems,
+        );
     }
     if (callee.kind != .global) return;
     const name = tree.name_text(callee.name);
@@ -286,7 +296,7 @@ fn call_problems(
                 );
             }
             const prefix = try positions.prefix(arena, line, name);
-            if (try helper_problem(arena, helper, fields)) |problem| {
+            if (try helper_problem(arena, tree, helper, name, fields)) |problem| {
                 try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
                 return;
             }
@@ -305,7 +315,6 @@ fn call_problems(
                 problems,
             );
         }
-        return;
     }
     if (std.meta.stringToEnum(BareTool, name)) |bare| {
         return check_tool_call(
@@ -491,17 +500,22 @@ fn tool_of(tools: []const Tool, name: []const u8) ?Tool {
 /// required field. `expect` is a field of every call. null: none.
 fn helper_problem(
     arena: Allocator,
+    tree: *const Ast,
     helper: helpers.Helper,
+    display_name: []const u8,
     fields: []const Field,
 ) Allocator.Error!?[]const u8 {
     if (helpers.ignores_unknown(helper)) return null;
     const valid = helpers.SPECS.get(helper).fields orelse return null;
+    const query_from_files = helper == .query and
+        literal_string_field(tree, fields, "from", "files");
     var have: std.StringHashMapUnmanaged(void) = .empty;
     for (fields) |field| try have.put(arena, field.key, {});
     var meant: std.ArrayList([]const u8) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
         if (helpers.is_field(helper, field.key) or helpers.is_alias(helper, field.key)) continue;
+        if (query_from_files and helpers.is_files_top_filter(field.key)) continue;
         if (tool_fields.is_option(field.key)) continue;
         const fix = if (tool_fields.typo_of(field.key, valid, &.{}, true).len > 0) "" else for (
             HELPER_MEANT,
@@ -533,6 +547,11 @@ fn helper_problem(
                     "cause, answer, doc_path, verdict)",
                 .{key},
             ));
+        } else if (helper == .query and helpers.is_query_column_hint(key)) {
+            try meant.append(arena, try arena.print(
+                "unknown field {s} (put column filters inside where={{{s}=...}})",
+                .{ key, key },
+            ));
         } else {
             try meant.append(arena, try std.mem.concat(arena, u8, &.{ "unknown field ", key }));
         }
@@ -545,11 +564,26 @@ fn helper_problem(
     return try arena.print(
         "{s}: {s}; fields: {s}",
         .{
-            @tagName(helper),
+            display_name,
             try std.mem.join(arena, "; ", meant.items),
             try std.mem.join(arena, ", ", valid),
         },
     );
+}
+
+fn literal_string_field(
+    tree: *const Ast,
+    fields: []const Field,
+    key: []const u8,
+    expected: []const u8,
+) bool {
+    for (fields) |field| {
+        if (!std.mem.eql(u8, field.key, key)) continue;
+        const val = tree.full(field.value);
+        if (val.kind != .string) return false;
+        return std.mem.eql(u8, tree.str_text(@intCast(val.v)), expected);
+    }
+    return false;
 }
 
 /// The problems of a strict tool's literal fields, as its field check at run time raises them
@@ -756,10 +790,10 @@ fn bare_satisfies_required(bare: BareTool, key: []const u8) ?[]const u8 {
     };
 }
 
-/// True when `key` is a canonical unified field on bare `read{}`, `edit{}`, or `grep{}`.
+/// True when `key` is a canonical unified field or safe alias on bare `read`, `edit`, or `grep`.
 fn is_bare_unified_field(bare: BareTool, key: []const u8) bool {
     return switch (bare) {
-        .read => std.meta.stringToEnum(BareReadField, key) != null,
+        .read => std.meta.stringToEnum(BareReadField, key) != null or unified_read.is_alias(key),
         .edit => std.meta.stringToEnum(BareEditField, key) != null,
         .grep => std.meta.stringToEnum(BareGrepField, key) != null,
         else => false,
@@ -852,7 +886,29 @@ const ISSUE_DIRECT_UNION_FIELDS = [_][]const u8{
     "number", "issue", "query", "state", "labels", "limit", "page", "repo",
 };
 
-fn check_forge_verb_call(
+const SubagentManageVerb = enum {
+    list,
+    status,
+    cancel,
+    wait,
+    handoff,
+    cleanup,
+
+    fn helper(self: SubagentManageVerb) helpers.Helper {
+        return switch (self) {
+            .list => .subagent_list,
+            .status => .subagent_status,
+            .cancel => .subagent_cancel,
+            .wait => .subagent_wait,
+            .handoff => .subagent_handoff,
+            .cleanup => .subagent_cleanup,
+        };
+    }
+};
+
+const NamespaceGlobal = enum { pr, issue, subagent, git };
+
+fn check_namespace_verb_call(
     arena: Allocator,
     tree: *const Ast,
     call: ast_module.Full,
@@ -866,12 +922,45 @@ fn check_forge_verb_call(
     const table = tree.full(callee.a);
     if (table.kind != .global) return;
     const global_name = tree.name_text(table.name);
-    const forge_global = std.meta.stringToEnum(ForgeGlobal, global_name) orelse return;
+    const ns = std.meta.stringToEnum(NamespaceGlobal, global_name) orelse return;
     if (defined.has(global_name)) return;
     const verb_name = tree.str_text(@intCast(callee.v));
     const display = try arena.print("{s}.{s}", .{ global_name, verb_name });
     if (defined.has(display)) return;
 
+    switch (ns) {
+        .subagent => {
+            const verb = std.meta.stringToEnum(SubagentManageVerb, verb_name) orelse return;
+            const fields = try literal_fields(arena, tree, call) orelse return;
+            if (try helper_problem(arena, tree, verb.helper(), display, fields)) |problem| {
+                const prefix = try positions.prefix(arena, line, display);
+                try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
+            }
+            return;
+        },
+        .git => {
+            const verb = std.meta.stringToEnum(git_ops.Verb, verb_name) orelse return;
+            const fields = try literal_fields(arena, tree, call) orelse return;
+            try check_git_verb_fields(
+                arena,
+                tree,
+                display,
+                verb,
+                fields,
+                line,
+                positions,
+                problems,
+            );
+            return;
+        },
+        .pr, .issue => {},
+    }
+
+    const forge_global: ForgeGlobal = switch (ns) {
+        .pr => .pr,
+        .issue => .issue,
+        else => unreachable,
+    };
     const allowed: []const []const u8 = switch (forge_global) {
         .pr => blk: {
             const verb = std.meta.stringToEnum(forge_helpers.PrVerb, verb_name) orelse {
@@ -1004,6 +1093,67 @@ fn check_forge_fields(
     ));
 }
 
+fn check_git_verb_fields(
+    arena: Allocator,
+    tree: *const Ast,
+    display: []const u8,
+    verb: git_ops.Verb,
+    fields: []const Field,
+    line: u32,
+    positions: *Positions,
+    problems: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const allowed = verb.allowed_fields();
+    var have: std.StringHashMapUnmanaged(void) = .empty;
+    for (fields) |field| try have.put(arena, field.key, {});
+    var unknown: std.ArrayList([]const u8) = .empty;
+    var parts: std.ArrayList([]const u8) = .empty;
+    for (fields) |field| {
+        if (tool_fields.is_option(field.key) or contains(allowed, field.key)) continue;
+        if (std.meta.stringToEnum(git_ops.Alias, field.key)) |alias| {
+            if (alias.target(verb)) |target| {
+                const target_name = @tagName(target.field());
+                if (have.contains(target_name)) {
+                    try parts.append(arena, try arena.print(
+                        "unknown field {s} (did you mean {s}? it is given too)",
+                        .{ field.key, target_name },
+                    ));
+                    continue;
+                }
+                const mode_ok = switch (target) {
+                    .value => true,
+                    .mode => tree.nodes.items(.kind)[field.value] != .false,
+                };
+                if (mode_ok) continue;
+            }
+        }
+        try unknown.append(arena, field.key);
+    }
+    std.mem.sort([]const u8, unknown.items, {}, text_less);
+    for (unknown.items) |k| {
+        const near = tool_fields.typo_of(k, allowed, &.{}, true);
+        if (near.len > 0 and !have.contains(near)) continue;
+        if (near.len > 0) {
+            try parts.append(arena, try arena.print(
+                "unknown field {s} (did you mean {s}? it is given too)",
+                .{ k, near },
+            ));
+        } else {
+            try parts.append(arena, try std.mem.concat(arena, u8, &.{ "unknown field ", k }));
+        }
+    }
+    if (parts.items.len == 0) return;
+    const prefix = try positions.prefix(arena, line, display);
+    try problems.append(arena, try arena.print(
+        "{s}{s}: {s}; fields: {s}",
+        .{
+            prefix,
+            display,
+            try std.mem.join(arena, "; ", parts.items),
+            try std.mem.join(arena, ", ", allowed),
+        },
+    ));
+}
 fn contains(list: []const []const u8, k: []const u8) bool {
     for (list) |item| {
         if (std.mem.eql(u8, item, k)) return true;
@@ -1526,6 +1676,78 @@ test "codemode static check: lane1 region table, grep/read parity, and revived a
                 "disk{path='.'}",
         ),
     );
+}
+test "codemode static check: query files kind/depth, column hints, and forgiving aliases" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    // Valid ergonomic calls pass static precheck without false positives.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(
+            arena,
+            &parser,
+            "query{from='files', kind='dir', depth=1} " ++
+                "query{from='files', where={name='main.zig'}} " ++
+                "query{from='procs', match='zig'} " ++
+                "procs{match='zig|sleep', regex=true} " ++
+                "subagent.list{limit=10, offset=20} " ++
+                "subagent.status{run='yw_123'} " ++
+                "git.merge{branch='feat', mode='ff_only'}",
+        ),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(
+            arena,
+            &parser,
+            "read{path='a.zig', full=true} read{paths={'a.zig'}, full=true}",
+        ),
+    );
+
+    // Unknown top-level query field that is a known table column hints to put it inside where.
+    const sym_kind = (try check_source(
+        arena,
+        &parser,
+        "query{from='symbols', kind='function'}",
+    )).?;
+    try testing.expect(
+        std.mem.find(u8, sym_kind, "put column filters inside where={kind=...}") != null,
+    );
+    const files_name = (try check_source(
+        arena,
+        &parser,
+        "query{from='files', name='a.zig'}",
+    )).?;
+    try testing.expect(
+        std.mem.find(u8, files_name, "put column filters inside where={name=...}") != null,
+    );
+
+    // Unknown fields on subagent.list, subagent.status, and git.merge are still caught.
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_source(arena, &parser, "subagent.list{bogus=1}")).?,
+        "subagent.list: unknown field bogus",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_source(arena, &parser, "subagent.status{bogus=1}")).?,
+        "subagent.status: unknown field bogus",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_source(arena, &parser, "git.merge{bogus=1}")).?,
+        "git.merge: unknown field bogus",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_source(arena, &parser, "git.merge{ref='main', branch='feat'}")).?,
+        "did you mean ref? it is given too",
+    ) != null);
 }
 
 test {

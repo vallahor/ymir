@@ -695,20 +695,60 @@ fn file_identity(io: std.Io, path: []const u8) Error!std.Io.File.Stat {
 fn open_file(io: std.Io, arena: Allocator, path: []const u8) Error!sqlite.Db {
     if (std.mem.findScalar(u8, path, 0) != null) return error.UnregisteredFile;
     const before = try file_identity(io, path);
-    var connection = try sqlite.Db.open_read_only_no_follow(
-        try arena.dupeSentinel(u8, path, 0),
-    );
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    var connection = try sqlite.Db.open_read_only_no_follow(path_z);
     errdefer connection.close();
     const after = try file_identity(io, path);
     if (after.inode != before.inode or !std.meta.eql(after.ctime, before.ctime)) {
         return error.UnregisteredFile;
     }
-    try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
-    try connection.busy_timeout(2000);
-    connection.limit_value_bytes(VALUE_BYTES_MAX);
+    try configure_readonly(connection);
+    probe_readable(connection) catch |err| switch (err) {
+        error.ReadOnly, error.CantOpen => {
+            if (try has_uncheckpointed_sidecar(io, arena, path)) return err;
+            connection.close();
+            connection = try sqlite.Db.open_checkpoint(arena, path_z);
+            const recheck = try file_identity(io, path);
+            if (recheck.inode != before.inode or !std.meta.eql(recheck.ctime, before.ctime)) {
+                return error.UnregisteredFile;
+            }
+            try configure_readonly(connection);
+            try probe_readable(connection);
+        },
+        else => return err,
+    };
     return connection;
 }
 
+fn configure_readonly(connection: sqlite.Db) Error!void {
+    try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
+    try connection.busy_timeout(2000);
+    connection.limit_value_bytes(VALUE_BYTES_MAX);
+}
+
+fn probe_readable(connection: sqlite.Db) sqlite.Error!void {
+    var stmt = try connection.prepare("PRAGMA schema_version");
+    defer stmt.finalize();
+    _ = try stmt.step();
+}
+
+/// True when a non-empty `-wal` or any `-journal` sidecar sits next to `path`, so opening with
+/// `immutable=1` would skip uncheckpointed data.
+fn has_uncheckpointed_sidecar(
+    io: std.Io,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error!bool {
+    const wal_path = try std.mem.concat(arena, u8, &.{ path, "-wal" });
+    if (std.Io.Dir.cwd().statFile(io, wal_path, .{ .follow_symlinks = false })) |st| {
+        if (st.size > 0) return true;
+    } else |_| {}
+    const journal_path = try std.mem.concat(arena, u8, &.{ path, "-journal" });
+    if (std.Io.Dir.cwd().statFile(io, journal_path, .{ .follow_symlinks = false })) |_| {
+        return true;
+    } else |_| {}
+    return false;
+}
 const Rule = struct {
     name: []const u8,
     predicate: []const u8 = "1",
@@ -1756,13 +1796,16 @@ fn execute_db(
         .string, .integer, .float, .bool => {},
         else => return .{ .text = ARGS_TYPES, .failed = true },
     };
-    var auth: AuthState = .{ .policy = policy };
+    const allowed_ctes: []const []const u8 = if (policy == .snapshot)
+        &.{}
+    else
+        try filter_allowed_ctes(connection, arena, policy, try extract_cte_names(arena, args.sql));
+    var auth: AuthState = .{ .policy = policy, .allowed_ctes = allowed_ctes };
     try connection.set_authorizer(authorize, &auth);
     defer connection.set_authorizer(null, null) catch |err|
         std.log.warn("db: could not clear the query authorizer: {t}", .{err});
     const sql = try arena.dupeSentinel(u8, args.sql, 0);
     // Keep SQLITE_PREPARE_NO_VTAB on unless the query explicitly uses `json_each` (and does not
-    // try to touch `pragma_*`), so virtual table modules stay disabled by default.
     const allow_vtab = has_word_ignore_case(args.sql, "json_each") and
         std.ascii.findIgnoreCase(args.sql, "pragma_") == null;
     var statement = connection.prepare_read_options(sql, allow_vtab) catch |err| {
@@ -1791,6 +1834,235 @@ fn execute_db(
         source_info,
         DB_DETAILS_BYTES_MAX,
     ) catch |err| query_failure(connection, io, arena, failing, err);
+}
+
+const CTE_NAMES_MAX: u32 = 64;
+const CTE_SCAN_DEPTH_MAX: u32 = 8;
+
+/// Extracts CTE names from read-only `WITH [RECURSIVE] name [(cols)] AS (...)` clauses.
+/// Only names declared syntactically as CTEs are returned; the authorizer still validates
+/// every underlying table, column, function, and statement action.
+fn extract_cte_names(arena: Allocator, sql: []const u8) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    var cursor: usize = 0;
+    try scan_with_clause(arena, sql, &cursor, 0, &names);
+    return names.items;
+}
+
+fn scan_with_clause(
+    arena: Allocator,
+    sql: []const u8,
+    cursor: *usize,
+    depth: u32,
+    names: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    if (depth >= CTE_SCAN_DEPTH_MAX or names.items.len >= CTE_NAMES_MAX) return;
+    skip_sql_ws_and_comments(sql, cursor);
+    if (!consume_keyword_ci(sql, cursor, "WITH")) return;
+    skip_sql_ws_and_comments(sql, cursor);
+    _ = consume_keyword_ci(sql, cursor, "RECURSIVE");
+
+    var count: u32 = 0;
+    while (count < CTE_NAMES_MAX and names.items.len < CTE_NAMES_MAX) : (count += 1) {
+        skip_sql_ws_and_comments(sql, cursor);
+        const cte_name = try read_sql_ident(arena, sql, cursor) orelse return;
+        skip_sql_ws_and_comments(sql, cursor);
+        // Optional column list: `cte_name(a, b)`
+        if (cursor.* < sql.len and sql[cursor.*] == '(') {
+            if (!skip_balanced_parens(sql, cursor)) return;
+            skip_sql_ws_and_comments(sql, cursor);
+        }
+        if (!consume_keyword_ci(sql, cursor, "AS")) return;
+        skip_sql_ws_and_comments(sql, cursor);
+        // Optional SQLite materialization hint: `[NOT] MATERIALIZED`
+        if (consume_keyword_ci(sql, cursor, "NOT")) {
+            skip_sql_ws_and_comments(sql, cursor);
+            if (!consume_keyword_ci(sql, cursor, "MATERIALIZED")) return;
+            skip_sql_ws_and_comments(sql, cursor);
+        } else if (consume_keyword_ci(sql, cursor, "MATERIALIZED")) {
+            skip_sql_ws_and_comments(sql, cursor);
+        }
+        if (cursor.* >= sql.len or sql[cursor.*] != '(') return;
+        const body_start = cursor.* + 1;
+        if (!skip_balanced_parens(sql, cursor)) return;
+        const body_end = cursor.* - 1;
+        if (cte_name.len > 0 and !listed(cte_name, names.items)) {
+            try names.append(arena, cte_name);
+        }
+        var inner_cursor: usize = body_start;
+        try scan_with_clause(arena, sql[0..body_end], &inner_cursor, depth + 1, names);
+        skip_sql_ws_and_comments(sql, cursor);
+        if (cursor.* < sql.len and sql[cursor.*] == ',') {
+            cursor.* += 1;
+            continue;
+        }
+        break;
+    }
+}
+
+fn skip_sql_ws_and_comments(sql: []const u8, cursor: *usize) void {
+    while (cursor.* < sql.len) {
+        const ch = sql[cursor.*];
+        if (std.ascii.isWhitespace(ch)) {
+            cursor.* += 1;
+            continue;
+        }
+        if (ch == '-' and cursor.* + 1 < sql.len and sql[cursor.* + 1] == '-') {
+            cursor.* += 2;
+            while (cursor.* < sql.len and sql[cursor.*] != '\n') cursor.* += 1;
+            continue;
+        }
+        if (ch == '/' and cursor.* + 1 < sql.len and sql[cursor.* + 1] == '*') {
+            cursor.* += 2;
+            while (cursor.* + 1 < sql.len) {
+                if (sql[cursor.*] == '*' and sql[cursor.* + 1] == '/') {
+                    cursor.* += 2;
+                    break;
+                }
+                cursor.* += 1;
+            } else {
+                cursor.* = sql.len;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+fn is_ident_char(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$';
+}
+
+fn consume_keyword_ci(sql: []const u8, cursor: *usize, keyword: []const u8) bool {
+    if (cursor.* + keyword.len > sql.len) return false;
+    if (!std.ascii.eqlIgnoreCase(sql[cursor.* .. cursor.* + keyword.len], keyword)) return false;
+    const after = cursor.* + keyword.len;
+    if (after < sql.len and is_ident_char(sql[after])) return false;
+    cursor.* = after;
+    return true;
+}
+
+fn read_sql_ident(
+    arena: Allocator,
+    sql: []const u8,
+    cursor: *usize,
+) Allocator.Error!?[]const u8 {
+    if (cursor.* >= sql.len) return null;
+    const ch = sql[cursor.*];
+    if (ch == '"' or ch == '`') {
+        cursor.* += 1;
+        var out: std.ArrayList(u8) = .empty;
+        while (cursor.* < sql.len) {
+            const c = sql[cursor.*];
+            cursor.* += 1;
+            if (c == ch) {
+                if (cursor.* < sql.len and sql[cursor.*] == ch) {
+                    try out.append(arena, ch);
+                    cursor.* += 1;
+                    continue;
+                }
+                return out.items;
+            }
+            try out.append(arena, c);
+        }
+        return null;
+    }
+    if (ch == '[') {
+        cursor.* += 1;
+        const start = cursor.*;
+        while (cursor.* < sql.len and sql[cursor.*] != ']') cursor.* += 1;
+        if (cursor.* >= sql.len) return null;
+        const ident = sql[start..cursor.*];
+        cursor.* += 1;
+        return ident;
+    }
+    if (!(std.ascii.isAlphabetic(ch) or ch == '_')) return null;
+    const start = cursor.*;
+    cursor.* += 1;
+    while (cursor.* < sql.len and is_ident_char(sql[cursor.*])) cursor.* += 1;
+    return sql[start..cursor.*];
+}
+
+fn skip_balanced_parens(sql: []const u8, cursor: *usize) bool {
+    if (cursor.* >= sql.len or sql[cursor.*] != '(') return false;
+    var depth: u32 = 0;
+    while (cursor.* < sql.len) {
+        skip_sql_ws_and_comments(sql, cursor);
+        if (cursor.* >= sql.len) return false;
+        const ch = sql[cursor.*];
+        switch (ch) {
+            '(' => {
+                depth += 1;
+                cursor.* += 1;
+            },
+            ')' => {
+                cursor.* += 1;
+                depth -= 1;
+                if (depth == 0) return true;
+            },
+            '\'', '"', '`' => {
+                cursor.* += 1;
+                while (cursor.* < sql.len) {
+                    const c = sql[cursor.*];
+                    cursor.* += 1;
+                    if (c == ch) {
+                        if (cursor.* < sql.len and sql[cursor.*] == ch) {
+                            cursor.* += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            },
+            '[' => {
+                cursor.* += 1;
+                while (cursor.* < sql.len and sql[cursor.*] != ']') cursor.* += 1;
+                if (cursor.* < sql.len) cursor.* += 1;
+            },
+            else => cursor.* += 1,
+        }
+    }
+    return false;
+}
+
+/// Drops any CTE name that could shadow a denied table, system table, view, trigger, or
+/// non-readable table in `main.sqlite_schema`, preserving view/table exclusion guarantees.
+fn filter_allowed_ctes(
+    connection: sqlite.Db,
+    arena: Allocator,
+    policy: Policy,
+    candidates: []const []const u8,
+) Error![]const []const u8 {
+    if (candidates.len == 0) return &.{};
+    var blocked: std.ArrayList([]const u8) = .empty;
+    var stmt = try connection.prepare(
+        "SELECT name, type FROM sqlite_schema WHERE type IN ('view', 'trigger', 'table') " ++
+            "LIMIT 501",
+    );
+    defer stmt.finalize();
+    var count: u32 = 0;
+    while (try stmt.step()) {
+        count += 1;
+        if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
+        const obj_name = stmt.column_text(0);
+        const obj_type = stmt.column_text(1);
+        const is_table = std.mem.eql(u8, obj_type, "table");
+        if (!is_table or !readable_table(policy, obj_name)) {
+            try blocked.append(arena, try arena.dupe(u8, obj_name));
+        }
+    }
+
+    var allowed: std.ArrayList([]const u8) = .empty;
+    for (candidates) |name| {
+        if (name.len == 0) continue;
+        if (listed(name, DENIED_TABLES)) continue;
+        if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) continue;
+        if (std.ascii.startsWithIgnoreCase(name, "pragma_")) continue;
+        if (policy == .cross_session and cross_denied_table(name) != null) continue;
+        if (listed(name, blocked.items)) continue;
+        try allowed.append(arena, name);
+    }
+    return allowed.items;
 }
 
 /// The query of a db{} call, for the text of its failure.
@@ -3311,19 +3583,27 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
         .{ "example.db", "sample" },
     };
     for (files) |pair| {
-        for ([_][]const u8{
-            "SELECT * FROM temp.x",
-            "WITH x AS (SELECT * FROM {s}) SELECT * FROM x",
-        }) |sql| {
-            const stop: std.atomic.Value(bool) = .init(false);
-            const statement = try std.mem.replaceOwned(u8, arena, sql, "{s}", pair[1]);
-            const json = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{
-                pair[0],
-                statement,
-            });
-            const refused = try db(place, testing.io, arena, json, &stop, null, .{});
-            try testing.expect(refused.failed);
-        }
+        const stop: std.atomic.Value(bool) = .init(false);
+        const temp_json = try arena.print(
+            "{{\"name\":\"{s}\",\"sql\":\"SELECT * FROM temp.x\"}}",
+            .{pair[0]},
+        );
+        const refused_temp = try db(place, testing.io, arena, temp_json, &stop, null, .{});
+        try testing.expect(refused_temp.failed);
+
+        // Read-only CTEs on allowed tables succeed; forbidden tables inside CTEs stay refused.
+        const ok_cte_json = try arena.print(
+            "{{\"name\":\"{s}\",\"sql\":\"WITH x AS (SELECT * FROM {s}) SELECT * FROM x\"}}",
+            .{ pair[0], pair[1] },
+        );
+        const ok_cte = try db(place, testing.io, arena, ok_cte_json, &stop, null, .{});
+        try testing.expect(!ok_cte.failed);
+        const bad_cte_json = try arena.print(
+            "{{\"name\":\"{s}\",\"sql\":\"WITH x AS (SELECT * FROM vault) SELECT * FROM x\"}}",
+            .{pair[0]},
+        );
+        const bad_cte = try db(place, testing.io, arena, bad_cte_json, &stop, null, .{});
+        try testing.expect(bad_cte.failed);
     }
     try expect_db(place, arena,
         \\{"name":"s_9","sql":"SELECT 1"}

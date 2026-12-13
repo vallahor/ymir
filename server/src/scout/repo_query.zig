@@ -954,9 +954,12 @@ fn execute_single(
     if (batch_rows.get(from_name)) |prev_rows| {
         raw_rows = prev_rows;
     } else if (std.meta.stringToEnum(RepoEntity, from_name)) |entity| {
+        if (entity == .files) {
+            obj = try normalize_files_top_filters(arena, obj);
+            request = .{ .object = obj };
+        }
         known_columns = entity_columns(entity);
         shown_columns = default_columns(entity);
-        // Validate `where` / `select` column names and AST-only fields for non-AST entities.
         if (entity != .ast) {
             switch (try resolve_column_aliases(arena, obj, known_columns, &issues)) {
                 .ok => |fixed| {
@@ -2316,10 +2319,7 @@ fn eval_where(
                 continue;
             },
         };
-
-        const cell = row.get(key) orelse
-            (if (std.mem.eql(u8, key, "kind")) row.get("node_kind") else null) orelse
-            CellValue.null;
+        const cell = row_cell(row, key);
         const pred_val = if (std.mem.eql(u8, key, "ext"))
             try normalize_ext_pred(arena, val)
         else
@@ -2403,9 +2403,7 @@ fn eval_where_partial(
             has_unknown = true;
             continue;
         }
-        const cell = row.get(key) orelse
-            (if (std.mem.eql(u8, key, "kind")) row.get("node_kind") else null) orelse
-            CellValue.null;
+        const cell = row_cell(row, key);
         const pred_val = if (std.mem.eql(u8, key, "ext"))
             try normalize_ext_pred(arena, val)
         else
@@ -3031,9 +3029,8 @@ fn apply_group_agg(
         var key_buf: std.ArrayList(u8) = .empty;
         const kcells = try arena.alloc(CellValue, group_cols.len);
         for (group_cols, 0..) |gc, i| {
-            const cv = row.get(gc) orelse CellValue.null;
+            const cv = row_cell(row, gc);
             kcells[i] = cv;
-            if (i > 0) try key_buf.append(arena, 0x1f);
             try key_buf.appendSlice(arena, try cv.format_text(arena));
         }
         const gop = try buckets.getOrPut(arena, key_buf.items);
@@ -3068,9 +3065,8 @@ fn compute_agg(spec: AggSpec, members: []const Row) CellValue {
             }
             var n: i64 = 0;
             for (members) |m| {
-                if (m.get(spec.field)) |c| {
-                    if (c != .null) n += 1;
-                }
+                const c = row_cell(m, spec.field);
+                if (c != .null) n += 1;
             }
             return .{ .int = n };
         },
@@ -3207,8 +3203,8 @@ fn apply_order(arena: Allocator, rows: []Row, order_val: JsonValue) Allocator.Er
         specs: []const OrderSpec,
         fn less(ctx: @This(), a: Row, b: Row) bool {
             for (ctx.specs) |sp| {
-                const ca = a.get(sp.field) orelse CellValue.null;
-                const cb = b.get(sp.field) orelse CellValue.null;
+                const ca = row_cell(a, sp.field);
+                const cb = row_cell(b, sp.field);
                 const ord = compare_cells(ca, cb);
                 if (ord != .eq) return if (sp.desc) ord == .gt else ord == .lt;
             }
@@ -3228,7 +3224,7 @@ fn project_row(
     var out: Row = .empty;
     if (select_cols.len > 0) {
         for (select_cols) |col| {
-            const val = row.get(col) orelse CellValue.null;
+            const val = row_cell(row, col);
             try out.put(arena, col, maybe_slice(val, full_text, limits));
         }
     } else {
@@ -3830,19 +3826,65 @@ fn entity_columns(entity: RepoEntity) []const []const u8 {
     };
 }
 
-/// `target` is last: the files table computes it only when the query names it.
+/// `target` and `name` are last: `target` is computed only when named, and `name` (basename of
+/// `path`) is derived on demand so default `from="files"` columns stay compact.
 const FILES_COLUMNS = [_][]const u8{
     "path",  "lang", "bytes",   "lines",     "ext",   "frecency",
     "mtime", "kind", "ignored", "tree_size", "depth", "target",
+    "name",
 };
-/// The columns a query with no rows and no `select` shows; `target` is not one of them.
+/// The columns a query with no rows and no `select` shows; `target` and `name` are omitted.
 fn default_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
-        .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 1],
+        .files => FILES_COLUMNS[0 .. FILES_COLUMNS.len - 2],
         else => entity_columns(entity),
     };
 }
 
+fn file_basename(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return path;
+    return std.fs.path.basename(trimmed);
+}
+
+fn row_cell(row: Row, key: []const u8) CellValue {
+    if (row.get(key)) |v| return v;
+    if (std.mem.eql(u8, key, "kind")) {
+        if (row.get("node_kind")) |v| return v;
+    }
+    if (std.mem.eql(u8, key, "name")) {
+        if (row.get("path")) |pv| if (pv == .string) {
+            return .{ .string = file_basename(pv.string) };
+        };
+    }
+    return .null;
+}
+
+/// Merges top-level `kind` and `depth` on `from="files"` into `where` without overwriting
+/// explicit `where={kind=..., depth=...}` filters.
+fn normalize_files_top_filters(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+) Allocator.Error!std.json.ObjectMap {
+    const top_kind = obj.get("kind");
+    const top_depth = obj.get("depth");
+    if (top_kind == null and top_depth == null) return obj;
+    var fixed = try obj.clone(arena);
+    _ = fixed.orderedRemove("kind");
+    _ = fixed.orderedRemove("depth");
+    var where_obj = if (fixed.get("where")) |wv| switch (wv) {
+        .object => |m| try m.clone(arena),
+        else => return fixed,
+    } else std.json.ObjectMap.empty;
+    if (top_kind) |kv| {
+        if (where_obj.get("kind") == null) try where_obj.put(arena, "kind", kv);
+    }
+    if (top_depth) |dv| {
+        if (where_obj.get("depth") == null) try where_obj.put(arena, "depth", dv);
+    }
+    try fixed.put(arena, "where", .{ .object = where_obj });
+    return fixed;
+}
 /// A link's target as the files table shows it: a path under the project root, or only the
 /// fact that it leaves the root, so the name of an outside file stays hidden.
 const LinkTarget = union(enum) {

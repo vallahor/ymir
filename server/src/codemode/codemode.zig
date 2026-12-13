@@ -9653,7 +9653,7 @@ fn execute_unified_read(
 ) LuaFailure![]const Value {
     const tbl = fields_val.u.t;
     var problems: std.ArrayList([]const u8) = .empty;
-    try tool_fields.unknown_fields(ev, tbl, &unified_read.REQUEST_FIELDS, &problems);
+    try tool_fields.unknown_fields(ev, tbl, &unified_read.ACCEPTED_FIELDS, &problems);
     if (problems.items.len > 0) return eval.throw_at_caller(
         ev,
         try tool_fields.refusal(ev.arena, "read", problems.items, &unified_read.REQUEST_FIELDS),
@@ -9678,7 +9678,8 @@ fn execute_unified_read(
     const lim_v = value.raw_get_str(&ev.o, tbl, "limit");
     if (lim_v.kind == .int and lim_v.u.i > 0) req.limit = @intCast(lim_v.u.i);
 
-    req.whole = value.truthy(value.raw_get_str(&ev.o, tbl, "whole"));
+    req.whole = value.truthy(value.raw_get_str(&ev.o, tbl, "whole")) or
+        value.truthy(value.raw_get_str(&ev.o, tbl, "full"));
     const lines_v = value.raw_get_str(&ev.o, tbl, "lines");
     switch (lines_v.kind) {
         .nil => {},

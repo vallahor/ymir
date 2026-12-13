@@ -159,8 +159,7 @@ const SUBAGENT_FILTER_FIELDS = [_][]const u8{
     "has_branch", "older_than", "tree",  "orphans", "leftovers",
 };
 
-const SUBAGENT_LIST_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{"offset"};
-
+const SUBAGENT_LIST_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{ "offset", "limit" };
 const SUBAGENT_CLEANUP_FIELDS = SUBAGENT_FILTER_FIELDS ++ [_][]const u8{
     "filters", "dry", "expect", "discard",
 };
@@ -367,7 +366,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .subagent_list = .{
         .fields = &SUBAGENT_LIST_FIELDS,
         .usage = "subagent.list{ids?, state?, match?, plan?, step?, merged?, has_worktree?, " ++
-            "has_branch?, older_than?, tree?, orphans?, leftovers?, offset?}",
+            "has_branch?, older_than?, tree?, orphans?, leftovers?, offset?, limit?}",
         .returns = "rows, text",
     },
     .subagent_status = .{
@@ -1172,13 +1171,15 @@ fn check_named_form(
             );
         }
         const k = value.as_str(&ev.o, next.k);
+        const files_top_ok = helper == .query and is_files_top_filter(k) and
+            is_query_from_files(ev, t.u.t);
         const known = if (form.custom_fields) named: {
             if (std.mem.eql(u8, k, "expect")) break :named true;
             for (fields) |field| {
                 if (std.mem.eql(u8, k, field)) break :named true;
             }
             break :named false;
-        } else is_field(helper, k) or (helper != .git and is_alias(helper, k));
+        } else is_field(helper, k) or (helper != .git and is_alias(helper, k)) or files_top_ok;
         if (known) continue;
         if (unknown_count == FIELDS_MAX) return fail_at(
             ev,
@@ -1220,6 +1221,11 @@ fn check_named_form(
             try problems.append(ev.arena, try ev.arena.print(
                 "unknown field {s} ({s})",
                 .{ k, done_unknown_field_where(k) },
+            ));
+        } else if (helper == .query and is_query_column_hint(k)) {
+            try problems.append(ev.arena, try ev.arena.print(
+                "unknown field {s} (put column filters inside where={{{s}=...}})",
+                .{ k, k },
             ));
         } else {
             try problems.append(ev.arena, try ev.arena.print("unknown field {s}", .{k}));
@@ -1374,6 +1380,38 @@ const DONE_UNKNOWN_WHERE = std.StaticStringMap([]const u8).initComptime(.{
     .{ "sha", "put notes in summary (host fills git sha)" },
     .{ "branch", "put notes in summary (host fills git branch)" },
 });
+/// Top-level filter keys accepted directly on `query{from="files", ...}` and merged into `where`.
+pub const FilesTopFilter = enum { kind, depth };
+
+pub fn is_files_top_filter(key: []const u8) bool {
+    return std.meta.stringToEnum(FilesTopFilter, key) != null;
+}
+
+fn is_query_from_files(ev: *Eval, tbl: TableId) bool {
+    const from_v = get(ev, tbl, "from");
+    return from_v.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, from_v), "files");
+}
+
+/// Known query table columns that models commonly misplace at top-level instead of inside `where`.
+const QUERY_TABLE_COLUMNS = std.StaticStringMap(void).initComptime(.{
+    .{ "name", {} },     .{ "kind", {} },      .{ "depth", {} },     .{ "line", {} },
+    .{ "end_line", {} }, .{ "enclosing", {} }, .{ "signature", {} }, .{ "text", {} },
+    .{ "bytes", {} },    .{ "lines", {} },     .{ "ext", {} },       .{ "mtime", {} },
+    .{ "frecency", {} }, .{ "ignored", {} },   .{ "tree_size", {} }, .{ "target", {} },
+    .{ "key", {} },      .{ "key_path", {} },  .{ "node_kind", {} }, .{ "level", {} },
+    .{ "heading", {} },  .{ "parent", {} },    .{ "pid", {} },       .{ "ppid", {} },
+    .{ "pgid", {} },     .{ "state", {} },     .{ "etime", {} },     .{ "rss_kb", {} },
+    .{ "cmd", {} },      .{ "job", {} },       .{ "owned", {} },     .{ "source", {} },
+    .{ "col", {} },      .{ "severity", {} },  .{ "code", {} },      .{ "message", {} },
+    .{ "sender", {} },   .{ "recipient", {} }, .{ "author", {} },    .{ "status", {} },
+    .{ "role", {} },     .{ "title", {} },     .{ "plan", {} },      .{ "step", {} },
+    .{ "run", {} },      .{ "hash", {} },      .{ "subject", {} },   .{ "date", {} },
+    .{ "branch", {} },   .{ "caller", {} },    .{ "type", {} },
+});
+
+pub fn is_query_column_hint(key: []const u8) bool {
+    return QUERY_TABLE_COLUMNS.has(key);
+}
 
 fn done_unknown_field_where(key: []const u8) []const u8 {
     return DONE_UNKNOWN_WHERE.get(key) orelse

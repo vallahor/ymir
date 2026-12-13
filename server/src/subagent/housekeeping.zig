@@ -22,8 +22,9 @@ const DEPTH_MAX = 64;
 const ITEMS_BYTES_MAX = 3800;
 const WORKTREES_MAX = 1024;
 const IDS_MAX = 1024;
-/// The most rows one list call shows; `offset` pages past them.
+/// Default rows per list call; `offset` pages past them and `limit` tunes up to `ROWS_LIMIT_MAX`.
 const ROWS_PAGE_MAX = 20;
+const ROWS_LIMIT_MAX = 100;
 const StateFilter = enum { queued, running, sleeping, done, failed, cancelled, died, live, ended };
 const Tree = enum { me, all };
 pub const Action = enum { find, orphans, delete };
@@ -50,7 +51,8 @@ pub const Args = struct {
     expect: ?u32 = null,
     /// List only: the rows to skip, newest first, to page past `ROWS_PAGE_MAX`.
     offset: u32 = 0,
-
+    /// List only: optional page size, clamped safely to `1..ROWS_LIMIT_MAX`.
+    limit: ?u32 = null,
     fn narrowed(args: Args) bool {
         return args.id.len != 0 or args.ids.len != 0 or args.state != null or
             args.match.len != 0 or args.plan != 0 or args.step != 0 or args.merged != null or
@@ -86,13 +88,25 @@ pub fn decode_args(arena: Allocator, input: std.json.Value) std.json.ParseFromVa
         "state {q} is one of queued, running, sleeping, done, failed, cancelled, died, live, ended",
         .{state_text},
     ) };
+    const limit: ?u32 = if (fields.get("limit")) |raw| switch (raw) {
+        .null => null,
+        .integer => |n| @intCast(@min(@max(n, 1), ROWS_LIMIT_MAX)),
+        .float => |n| blk: {
+            if (!std.math.isFinite(n)) return .{ .refused = "limit must be a positive integer" };
+            const clamped = @min(@max(n, 1.0), @as(f64, @floatFromInt(ROWS_LIMIT_MAX)));
+            break :blk @intFromFloat(clamped);
+        },
+        else => return .{ .refused = "limit must be a positive integer" },
+    } else null;
     _ = fields.orderedRemove("tree");
     _ = fields.orderedRemove("state");
+    _ = fields.orderedRemove("limit");
     var args = try std.json.parseFromValueLeaky(Args, arena, .{ .object = fields }, .{
         .ignore_unknown_fields = true,
     });
     args.tree = tree;
     args.state = state;
+    args.limit = limit;
     return .{ .args = args };
 }
 
@@ -1236,8 +1250,12 @@ fn output(arena: Allocator, action: Action, args: Args, rows: []const Row, appli
         break :sorted copy;
     } else rows;
     const start: usize = if (paged) @min(args.offset, ordered.len) else 0;
+    const page_max: usize = if (args.limit) |lim|
+        @min(@max(lim, 1), ROWS_LIMIT_MAX)
+    else
+        ROWS_PAGE_MAX;
     for (ordered[start..], 0..) |row, number| {
-        if (paged and shown == ROWS_PAGE_MAX) break;
+        if (paged and shown == page_max) break;
         if (!paged) {
             if (number != 0) try text.writer.writeByte('\n');
             try write_row(&text.writer, row);
@@ -1632,4 +1650,62 @@ test "subagents housekeeping: find decodes legacy pre-rename run rows without Ba
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, "yw_legacy_ws") != null);
     try testing.expect(std.mem.find(u8, result.text, "yw_legacy_wk") != null);
+}
+
+test "subagents housekeeping: limit clamps safely and composes with offset" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try subagent_db.TestDb.init();
+    defer t.deinit();
+    for (0..6) |i| {
+        var run: Run = .{
+            .state = .done,
+            .created_ms = @intCast(i + 1),
+            .ended_ms = @intCast(i + 100),
+        };
+        try run.set(arena, "id", try arena.print("yw_lim_{d}", .{i}));
+        try run.set(arena, "parent", "sup:s0");
+        try subagent_db.run_put(t.db, arena, &run, "s0", null);
+    }
+
+    const context: Context = .{
+        .db = t.db,
+        .io = testing.io,
+        .caller = .{ .id = "sup:s0", .session = "s0", .cwd = "" },
+        .root = "",
+        .now = 10_000,
+    };
+
+    // Explicit limit=2 with offset=1 shows rows 2-3 (newest first: 4, 3).
+    const decoded_page = try decode_args(
+        arena,
+        try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"limit\":2,\"offset\":1}", .{}),
+    );
+    const page_args = switch (decoded_page) {
+        .args => |a| a,
+        .refused => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(?u32, 2), page_args.limit);
+    const res = try inspect(arena, context, .find, page_args);
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "yw_lim_4") != null);
+    try testing.expect(std.mem.find(u8, res.text, "yw_lim_3") != null);
+    try testing.expect(std.mem.find(u8, res.text, "yw_lim_5") == null);
+    try testing.expect(std.mem.find(u8, res.text, "yw_lim_2") == null);
+
+    // Zero / negative / oversized limits clamp safely to 1..ROWS_LIMIT_MAX.
+    for ([_]struct { raw: []const u8, want: u32 }{
+        .{ .raw = "{\"limit\":0}", .want = 1 },
+        .{ .raw = "{\"limit\":-5}", .want = 1 },
+        .{ .raw = "{\"limit\":9999}", .want = ROWS_LIMIT_MAX },
+    }) |case| {
+        const val = try std.json.parseFromSliceLeaky(std.json.Value, arena, case.raw, .{});
+        const dec = try decode_args(arena, val);
+        const args = switch (dec) {
+            .args => |a| a,
+            .refused => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(@as(?u32, case.want), args.limit);
+    }
 }

@@ -106,3 +106,167 @@ test "db read: a transcript count over the row maximum names the maximum" {
     try testing.expect(!all.failed);
     try testing.expectEqualStrings("#2000 user: m2000\n#2001 user: m2001", all.text);
 }
+
+test "db read: CTE and recursive CTE succeed while writes, views, and denied tables fail" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    try session.exec(
+        \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+        \\INSERT INTO meta VALUES (0, 's_cte');
+        \\CREATE TABLE agent_message(id INTEGER PRIMARY KEY, role TEXT, text TEXT);
+        \\INSERT INTO agent_message VALUES (1, 'user', 'alpha'), (2, 'assistant', 'beta');
+        \\CREATE TABLE share(id INTEGER PRIMARY KEY, secret TEXT);
+        \\INSERT INTO share VALUES (1, 'top-secret');
+        \\CREATE TABLE vault(id INTEGER PRIMARY KEY, token TEXT);
+        \\INSERT INTO vault VALUES (1, 'vault-tok');
+        \\CREATE TABLE session(id INTEGER PRIMARY KEY, note TEXT);
+        \\INSERT INTO session VALUES (1, 'private-session');
+        \\CREATE VIEW leak AS SELECT id, secret FROM share;
+    );
+
+    var ext = try fixture_db(tmp.dir, arena, "app.db");
+    defer ext.close();
+    try ext.exec(
+        \\CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);
+        \\INSERT INTO items VALUES (1, 'one'), (2, 'two');
+        \\CREATE TABLE credentials(id INTEGER PRIMARY KEY, token TEXT);
+        \\INSERT INTO credentials VALUES (1, 'cred-1');
+        \\CREATE VIEW leak AS SELECT id, token FROM credentials;
+    );
+
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_cte", .session = "s_cte", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const refusal = "db: only one SELECT (or a read-only PRAGMA such as table_info) runs " ++
+        "here; writes, ATTACH and other pragmas are refused";
+
+    // Allowed read-only CTE on session DB.
+    const sess_cte = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"session\",\"sql\":" ++
+            "\"WITH m AS (SELECT id, text FROM agent_message WHERE id=2) SELECT id, text FROM m\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!sess_cte.failed);
+    try testing.expect(std.mem.find(u8, sess_cte.text, "beta") != null);
+
+    // Allowed recursive CTE on external DB.
+    const rec_cte = try db_read.db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"app.db\",\"sql\":" ++
+            "\"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) " ++
+            "SELECT n FROM c\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!rec_cte.failed);
+    try testing.expect(std.mem.find(u8, rec_cte.text, "3") != null);
+
+    // Disallowed tables inside CTEs (vault, share, session, credentials) stay refused.
+    for ([_][2][]const u8{
+        .{ "session", "WITH t AS (SELECT id FROM vault) SELECT id FROM t" },
+        .{ "session", "WITH t AS (SELECT id FROM share) SELECT id FROM t" },
+        .{ "session", "WITH t AS (SELECT id FROM session) SELECT id FROM t" },
+        .{ "session", "WITH leak AS (SELECT 1 AS id) SELECT id FROM main.leak" },
+        .{ "app.db", "WITH t AS (SELECT id FROM credentials) SELECT id FROM t" },
+        .{ "app.db", "WITH leak AS (SELECT 1 AS id) SELECT id FROM main.leak" },
+        .{ "app.db", "WITH t AS (SELECT 1) INSERT INTO items VALUES (9, 'bad')" },
+        .{ "app.db", "WITH t AS (SELECT 1) DELETE FROM items WHERE id = 1" },
+    }) |case| {
+        const req = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ case[0], case[1] });
+        const res = try db_read.db(place, testing.io, arena, req, &stop, null, .{});
+        try testing.expect(res.failed);
+        try testing.expectEqualStrings(refusal, res.text);
+    }
+}
+
+test "db read: WAL-mode database without -wal or -shm reads cleanly" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "ro");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    const wal_path = try std.fs.path.join(arena, &.{ root, "ro", "wal_only.db" });
+    {
+        var wdb = try sqlite.Db.open(
+            try arena.dupeSentinel(u8, wal_path, 0),
+            .read_write_create,
+        );
+        defer wdb.close();
+        try wdb.exec(
+            \\PRAGMA journal_mode=WAL;
+            \\CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);
+            \\INSERT INTO items VALUES (1, 'wal-alpha'), (2, 'wal-beta');
+            \\PRAGMA wal_checkpoint(TRUNCATE);
+        );
+    }
+    // Remove any sidecar files so only the WAL-header .db file remains.
+    for ([_][]const u8{ "ro/wal_only.db-wal", "ro/wal_only.db-shm" }) |sidecar| {
+        tmp.dir.deleteFile(io, sidecar) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
+    // Make the database and its folder read-only so SQLite cannot create a new -shm sidecar.
+    var ro_file = try tmp.dir.openFile(io, "ro/wal_only.db", .{});
+    try ro_file.setPermissions(io, .fromMode(0o444));
+    ro_file.close(io);
+    var ro_dir = try tmp.dir.openDir(io, "ro", .{});
+    try ro_dir.setPermissions(io, .fromMode(0o555));
+    defer {
+        ro_dir.setPermissions(io, .fromMode(0o755)) catch |err|
+            std.log.warn("wal test cleanup dir chmod failed: {t}", .{err});
+        if (tmp.dir.openFile(io, "ro/wal_only.db", .{})) |f| {
+            f.setPermissions(io, .fromMode(0o644)) catch |err|
+                std.log.warn("wal test cleanup file chmod failed: {t}", .{err});
+            f.close(io);
+        } else |err| std.log.warn("wal test cleanup open failed: {t}", .{err});
+        ro_dir.close(io);
+    }
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = "",
+        .caller = .{ .id = "sup:s_wal", .session = "s_wal", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const res = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"ro/wal_only.db\",\"sql\":\"SELECT id, label FROM items ORDER BY id\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!res.failed);
+    try testing.expect(std.mem.find(u8, res.text, "wal-alpha") != null);
+    try testing.expect(std.mem.find(u8, res.text, "wal-beta") != null);
+}

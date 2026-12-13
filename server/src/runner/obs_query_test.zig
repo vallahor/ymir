@@ -920,3 +920,63 @@ test "obs_query: logs reads symlink inside root to regular file" {
     try testing.expectEqual(@as(usize, 1), res.rows.len);
     try testing.expectEqualStrings("via symlink", cell_str(res.rows[0], "msg"));
 }
+
+test "obs_query: procs match single literal, empty match, and combined where" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]obs_query.ProcEntry{
+        .{ .pid = 21, .cmd = "/usr/bin/zig build test", .owned = true, .job = 1 },
+        .{ .pid = 22, .cmd = "/usr/bin/zig fmt", .owned = false },
+        .{ .pid = 23, .cmd = "sleep 60", .owned = true, .job = 2 },
+    };
+    const ctx: obs_query.ObsContext = .{ .proc_entries = &entries };
+    const single_req = try parse_json(
+        arena,
+        "{\"from\":\"procs\",\"match\":\"zig\",\"select\":[\"pid\",\"cmd\"]}",
+    );
+    const single = try obs_query.execute_json(
+        testing.io,
+        arena,
+        ctx,
+        single_req,
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(!single.failed);
+    try testing.expectEqual(@as(usize, 2), single.rows.len);
+
+    const combined = try obs_query.execute_json(
+        testing.io,
+        arena,
+        ctx,
+        try parse_json(
+            arena,
+            "{\"from\":\"procs\",\"match\":\"zig\",\"where\":{\"owned\":true}," ++
+                "\"select\":[\"pid\"]}",
+        ),
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(!combined.failed);
+    try testing.expectEqual(@as(usize, 1), combined.rows.len);
+    try testing.expectEqual(@as(i64, 21), combined.rows[0].get("pid").?.int);
+
+    const all = try obs_query.execute_json(
+        testing.io,
+        arena,
+        ctx,
+        try parse_json(arena, "{\"from\":\"procs\",\"match\":\"\"}"),
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(!all.failed);
+    try testing.expectEqual(@as(usize, 3), all.rows.len);
+
+    const none = try obs_query.execute_json(
+        testing.io,
+        arena,
+        ctx,
+        try parse_json(arena, "{\"from\":\"procs\",\"match\":\"no-such-proc\"}"),
+        obs_query.DEFAULT_BOUNDS,
+    );
+    try testing.expect(!none.failed);
+    try testing.expectEqual(@as(usize, 0), none.rows.len);
+}

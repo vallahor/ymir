@@ -79,7 +79,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "subagent.list", "subagent.list{ids?:string[], state?:string, match?:string, " ++
         "plan?:integer, step?:integer, merged?:boolean, has_worktree?:boolean, " ++
         "has_branch?:boolean, older_than?:string, tree?:boolean, orphans?:boolean, " ++
-        "leftovers?:boolean, offset?:integer} -> 2 values: rows, text: lists subagents." },
+        "leftovers?:boolean, offset?:integer, limit?:integer} -> 2 values: rows, text: " ++
+        "lists subagents." },
     .{ "subagent.msg", "subagent.msg{to?:string (default: your parent), text:string, " ++
         "call?:boolean, reply?:integer, urgent?:boolean} -> {resumed?:string, text}: " ++
         "alias for msg{}; to an ended child resumes it with text." },
@@ -1092,7 +1093,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .fields = &.{
                 "ids",  "id",      "state",        "match",      "plan",
                 "step", "merged",  "has_worktree", "has_branch", "older_than",
-                "tree", "orphans", "leftovers",    "offset",
+                "tree", "orphans", "leftovers",    "offset",     "limit",
             },
             .required = &.{},
         },
@@ -1219,7 +1220,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .fields = &.{
                 "ids",  "id",      "state",        "match",      "plan",
                 "step", "merged",  "has_worktree", "has_branch", "older_than",
-                "tree", "orphans", "leftovers",    "offset",
+                "tree", "orphans", "leftovers",    "offset",     "limit",
             },
             .required = &.{},
         },

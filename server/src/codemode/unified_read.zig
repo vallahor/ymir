@@ -1047,12 +1047,21 @@ pub const REQUEST_FIELDS = [_][]const u8{
     "region", "tail",  "match", "match_regex", "max_bytes",
 };
 
+/// Safe forgiving aliases accepted by unified `read{}` alongside canonical `REQUEST_FIELDS`.
+pub const FieldAlias = enum { full };
+
+pub const REQUEST_ALIASES = [_][]const u8{"full"};
+pub const ACCEPTED_FIELDS = REQUEST_FIELDS ++ REQUEST_ALIASES;
+
+pub fn is_alias(key: []const u8) bool {
+    return std.meta.stringToEnum(FieldAlias, key) != null;
+}
+
 comptime {
     for (REQUEST_FIELDS) |name| assert(@hasField(ReadRequest, name));
     // ReadRequest also holds `ranges`, populated from `lines={...}`.
     assert(REQUEST_FIELDS.len + 1 == @typeInfo(ReadRequest).@"struct".field_names.len);
 }
-
 /// Typed request for unified & batch `read{}`.
 pub const ReadRequest = struct {
     path: ?[]const u8 = null,
@@ -3211,4 +3220,11 @@ test "unified_read: clamped transport cap limits output and records only emitted
         RangeStatus.not_shown,
         hist.has_shown_range("/ws/big.zig", content_bytes, 100, emitted_last + 1, 300),
     );
+}
+
+test "unified_read: full alias is accepted without altering canonical REQUEST_FIELDS" {
+    try testing.expect(is_alias("full"));
+    try testing.expect(!is_alias("whole"));
+    try testing.expect(!is_alias("bogus"));
+    try testing.expectEqual(REQUEST_FIELDS.len + REQUEST_ALIASES.len, ACCEPTED_FIELDS.len);
 }

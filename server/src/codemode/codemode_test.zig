@@ -10144,3 +10144,34 @@ test "codemode resume: ring resumes older run, omits run for latest, and native 
     try expect_has(ls_res.text, "query{from=\"files\", path=\"only_dirs\", where={depth=1}}");
     try testing.expect(std.mem.find(u8, ls_res.text, "No matching files.") == null);
 }
+test "codemode read: unified read accepts full=true as alias for whole=true" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "line-one\nline-two\n" });
+
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const res = try run_session_cm(arena, session.tools(), &stop,
+        \\text(read{path="a.txt", full=true, max_bytes=1024})
+    );
+    try testing.expect(!res.is_error);
+    try testing.expect(std.mem.find(u8, res.text, "line-one\nline-two\n") != null);
+
+    const direct = try run_session_cm(arena, session.tools(), &stop,
+        \\text(read{path="a.txt", full=true})
+    );
+    try testing.expect(!direct.is_error);
+    try testing.expect(std.mem.find(u8, direct.text, "line-one") != null);
+}

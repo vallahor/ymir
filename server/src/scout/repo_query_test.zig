@@ -2397,3 +2397,63 @@ test "repo_query: from=files skips walking and reading files eliminated by prefi
         try std.testing.expectEqual(@as(i64, 2), parsed.object.get("files_scanned").?.integer);
     }
 }
+
+test "repo_query: files supports where={name=...}, select name, and top-level kind/depth" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "root.txt", "top\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/main.zig", "pub fn main() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/sub/deep.zig", "pub const x = 1;\n");
+    try TestFixture.write_file(fx.tmp.dir, "docs/guide.md", "# guide\n");
+    const by_name = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"where\":{\"name\":\"deep.zig\"},\"select\":[\"path\",\"name\"]}",
+        true,
+    );
+    try std.testing.expect(!by_name.failed);
+    const p_name = try std.json.parseFromSliceLeaky(JsonValue, arena, by_name.details_json, .{});
+    const name_rows = p_name.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), name_rows.len);
+    try std.testing.expectEqualStrings(
+        "src/sub/deep.zig",
+        name_rows[0].object.get("path").?.string,
+    );
+    try std.testing.expectEqualStrings("deep.zig", name_rows[0].object.get("name").?.string);
+
+    // 2. Top-level kind="dir", depth=1 normalizes into where and activates wide files view.
+    const dirs_d1 = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"kind\":\"dir\",\"depth\":1,\"order\":[\"path\"]}",
+        true,
+    );
+    try std.testing.expect(!dirs_d1.failed);
+    const p_dirs = try std.json.parseFromSliceLeaky(JsonValue, arena, dirs_d1.details_json, .{});
+    const dir_rows = p_dirs.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), dir_rows.len);
+    try std.testing.expectEqualStrings("config", dir_rows[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("dir", dir_rows[0].object.get("kind").?.string);
+    try std.testing.expectEqual(@as(i64, 1), dir_rows[0].object.get("depth").?.integer);
+    try std.testing.expectEqualStrings("docs", dir_rows[1].object.get("path").?.string);
+    try std.testing.expectEqualStrings("src", dir_rows[2].object.get("path").?.string);
+
+    // 3. Explicit where={kind=...} is preserved when top-level kind is also provided.
+    const merged = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"kind\":\"dir\",\"depth\":1," ++
+            "\"where\":{\"kind\":\"file\"},\"order\":[\"path\"],\"select\":[\"path\",\"name\"]}",
+        true,
+    );
+    try std.testing.expect(!merged.failed);
+    const p_merged = try std.json.parseFromSliceLeaky(JsonValue, arena, merged.details_json, .{});
+    const merged_rows = p_merged.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), merged_rows.len);
+    try std.testing.expectEqualStrings("build.zig.zon", merged_rows[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("root.txt", merged_rows[1].object.get("path").?.string);
+    try std.testing.expectEqualStrings("root.txt", merged_rows[1].object.get("name").?.string);
+}
