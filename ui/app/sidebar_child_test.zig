@@ -2760,3 +2760,319 @@ test "sidebar tree: background workflow matches current depth and TreeLines" {
         try T.expectEqual(active_rows[k].tree, bg_rows[k].tree);
     }
 }
+
+test "sidebar sort: attention bubbles need_you, running and unread; updated and manual order" {
+    const sidebar_plan = @import("sidebar_plan.zig");
+    const state_file = @import("state.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const refs = [_]sidebar_plan.SessionRef{
+        .{ .path = "s_idle_new", .created = 5000, .status = .idle },
+        .{ .path = "s_unread", .created = 2000, .status = .unread },
+        .{ .path = "s_running", .created = 3000, .status = .running },
+        .{ .path = "s_need_you", .created = 1000, .status = .running, .need_you = true },
+        .{ .path = "s_idle_old", .created = 4000, .status = .idle },
+    };
+    const projects = [_]sidebar_plan.Project{.{
+        .cwd = "/work/ymir",
+        .dir = "/work/ymir",
+        .sessions = &refs,
+    }};
+    var state = state_file.defaults(.{});
+    defer state.deinit(gpa);
+
+    // .updated sorts newest created/updated first regardless of status.
+    const by_updated = try sidebar_plan.plan(arena, &state, &projects, .{
+        .launch_dir = "/work/ymir",
+        .sort = .updated,
+    });
+    try T.expectEqualSlices(u32, &.{ 0, 4, 2, 1, 3 }, by_updated.projects[0].rows);
+
+    // .attention bubbles need_you > running > unread > idle (tie-breaking by updated).
+    const by_attention = try sidebar_plan.plan(arena, &state, &projects, .{
+        .launch_dir = "/work/ymir",
+        .sort = .attention,
+    });
+    try T.expectEqualSlices(u32, &.{ 3, 2, 1, 0, 4 }, by_attention.projects[0].rows);
+
+    // .manual respects explicit saved manual order, then preserves original input order.
+    const by_manual = try sidebar_plan.plan(arena, &state, &projects, .{
+        .launch_dir = "/work/ymir",
+        .sort = .manual,
+        .manual_order = &.{ "s_idle_old", "s_unread" },
+    });
+    try T.expectEqualSlices(u32, &.{ 4, 1, 0, 2, 3 }, by_manual.projects[0].rows);
+}
+
+test "sidebar filter: all, running, waiting and unread filter sessions cleanly" {
+    const sidebar_plan = @import("sidebar_plan.zig");
+    const state_file = @import("state.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const refs = [_]sidebar_plan.SessionRef{
+        .{ .path = "s_idle", .created = 5000, .status = .idle },
+        .{ .path = "s_run", .created = 4000, .status = .running },
+        .{ .path = "s_wait", .created = 3000, .status = .waiting },
+        .{ .path = "s_unread", .created = 2000, .status = .unread },
+        .{ .path = "s_need_child", .created = 1000, .status = .running, .need_you = true },
+    };
+    const projects = [_]sidebar_plan.Project{.{
+        .cwd = "/work/ymir",
+        .dir = "/work/ymir",
+        .sessions = &refs,
+    }};
+    var state = state_file.defaults(.{});
+    defer state.deinit(gpa);
+
+    const all_plan = try sidebar_plan.plan(arena, &state, &projects, .{
+        .launch_dir = "/work/ymir",
+        .filter = .all,
+    });
+    try T.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4 }, all_plan.projects[0].rows);
+
+    const run_plan = try sidebar_plan.plan(arena, &state, &projects, .{
+        .launch_dir = "/work/ymir",
+        .filter = .running,
+    });
+    try T.expectEqualSlices(u32, &.{ 1, 4 }, run_plan.projects[0].rows);
+
+    const wait_plan = try sidebar_plan.plan(arena, &state, &projects, .{
+        .launch_dir = "/work/ymir",
+        .filter = .waiting,
+    });
+    try T.expectEqualSlices(u32, &.{ 2, 4 }, wait_plan.projects[0].rows);
+
+    const unread_plan = try sidebar_plan.plan(arena, &state, &projects, .{
+        .launch_dir = "/work/ymir",
+        .filter = .unread,
+    });
+    try T.expectEqualSlices(u32, &.{3}, unread_plan.projects[0].rows);
+
+    // State JSON persistence round-trip for side_sort and side_filter.
+    state.settings.side_sort = .attention;
+    state.settings.side_filter = .waiting;
+    const raw = try state_file.marshal(gpa, &state);
+    defer gpa.free(raw);
+    var parsed = try state_file.parse(gpa, raw, .{});
+    defer parsed.deinit(gpa);
+    try T.expectEqual(state_file.SidebarSort.attention, parsed.settings.side_sort);
+    try T.expectEqual(state_file.SidebarFilter.waiting, parsed.settings.side_filter);
+}
+
+test "sidebar path index: O(1) normalized lookup resolves trailing slashes and worktrees" {
+    const sidebar = @import("sidebar.zig");
+    const sidebar_plan = @import("sidebar_plan.zig");
+
+    var index: sidebar_plan.ProjectPathIndex = .empty;
+    defer index.deinit(gpa);
+
+    // Register main repo, nested worktree, and hundreds of extra worktrees.
+    try index.put(gpa, "/work/ymir/", 0);
+    try index.put(gpa, "/work/ymir/.ymir/local/worktrees/feat-auth//", 1);
+    try index.put(gpa, "/work/other/.", 2);
+
+    var buf: [128]u8 = undefined;
+    for (3..400) |i| {
+        const wt = try std.mem.print(&buf, "/work/ymir/.ymir/local/worktrees/wt-{d}/", .{i});
+        try index.put(gpa, wt, @intCast(i));
+    }
+
+    // Exact matches normalize trailing slashes, duplicate slashes, and `/./`.
+    try T.expectEqual(@as(?u32, 0), index.get_exact("/work/ymir"));
+    try T.expectEqual(@as(?u32, 0), index.get_exact("/work/ymir///"));
+    try T.expectEqual(@as(?u32, 1), index.get_exact("/work/ymir/.ymir/local/worktrees/feat-auth"));
+    try T.expectEqual(@as(?u32, 2), index.get_exact("/work/other"));
+    try T.expectEqual(@as(?u32, 350), index.get_exact("/work/ymir/.ymir/local/worktrees/wt-350"));
+
+    // Subpath resolution picks the deepest matching worktree, not the parent project.
+    try T.expectEqual(
+        @as(?u32, 1),
+        index.resolve("/work/ymir/.ymir/local/worktrees/feat-auth/ui/app/sidebar.zig"),
+    );
+    try T.expectEqual(
+        @as(?u32, 399),
+        index.resolve("/work/ymir/.ymir/local/worktrees/wt-399/src/main.zig"),
+    );
+    try T.expectEqual(@as(?u32, 0), index.resolve("/work/ymir/ui/app/sidebar.zig"));
+    // Sibling prefix must never falsely match `/work/ymir`.
+    try T.expectEqual(@as(?u32, null), index.resolve("/work/ymir-clone/src/main.zig"));
+
+    // Verify `sidebar.add_project_group` + `resolve_project_for_path` use the O(1) index.
+    var s = try Screen.init();
+    defer s.deinit();
+    try T.expectEqual(@as(u8, 0), try sidebar.add_project_group(&s.app, "/work/ymir"));
+    try T.expectEqual(@as(u8, 0), try sidebar.add_project_group(&s.app, "/work/ymir/"));
+    try T.expectEqual(
+        @as(u8, 1),
+        try sidebar.add_project_group(&s.app, "/work/ymir/.ymir/local/worktrees/wt-1"),
+    );
+    try T.expectEqual(@as(?u8, 0), sidebar.resolve_project_for_path(&s.app, "/work/ymir/src/a.zig"));
+    try T.expectEqual(
+        @as(?u8, 1),
+        sidebar.resolve_project_for_path(&s.app, "/work/ymir/.ymir/local/worktrees/wt-1/src/a.zig"),
+    );
+    try T.expectEqual(@as(?u8, null), sidebar.resolve_project_for_path(&s.app, "/work/ymir2/a.zig"));
+}
+
+test "sidebar controls: 1-click view chips switch sort mode and status filter live" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{
+            .id = "s_idle",
+            .title = "Idle newest",
+            .status = .idle,
+            .last_active = "2026-11-22T09:59:00.000Z",
+        },
+        .{
+            .id = "s_run",
+            .title = "Running job",
+            .status = .running,
+            .last_active = "2026-11-22T09:30:00.000Z",
+        },
+        .{
+            .id = "s_wait",
+            .title = "Waiting prompt",
+            .status = .interrupted,
+            .last_active = "2026-11-22T09:00:00.000Z",
+        },
+        .{
+            .id = "s_unread",
+            .title = "Unread note",
+            .status = .idle,
+            .last_active = "2026-11-22T08:00:00.000Z",
+        },
+    });
+    try s.app.set_current("s_idle");
+    try sidebar.load_fixture(&s.app, .{
+        .now = "2026-11-22T10:00:00.000Z",
+        .projects = &.{.{ .name = "ymir", .branch = "main", .cwd = "/work/ymir" }},
+        .rows = &.{
+            .{ .id = "s_wait", .waiting_prompt = "Approve edit?" },
+            .{ .id = "s_unread", .unread = true },
+        },
+    });
+    try s.frame();
+
+    // Hidden at default state.
+    try T.expect(!s.shown("side_filter_row"));
+    try T.expect(!s.shown("side_sort_row"));
+
+    // Right-click Eye reveals the compact sort & filter strip without forcing active_only.
+    try s.open_menu("side_active_only");
+    try T.expect(s.shown("side_filter_row"));
+    try T.expect(s.shown("side_sort_row"));
+    try T.expect(!s.app.side.active_only);
+
+    // 1-click Attention sort bubbles waiting -> running -> unread -> idle.
+    try s.click("side_sort_attention");
+    try T.expectEqual(sidebar.SidebarSort.attention, s.app.side.sort);
+    var order: [4]u32 = undefined;
+    var n: usize = 0;
+    for (s.app.side.lines()) |item| {
+        if (item.line != .session) continue;
+        order[n] = item.line.session.index;
+        n += 1;
+    }
+    try T.expectEqual(@as(usize, 4), n);
+    try T.expectEqualSlices(u32, &.{ 2, 1, 3, 0 }, &order);
+
+    // 1-click Waiting filter shows only the waiting session.
+    try s.click("side_filter_waiting");
+    try T.expectEqual(sidebar.SidebarFilter.waiting, s.app.side.filter);
+    try T.expect(s.shown("session_2"));
+    try T.expect(!s.shown("session_0"));
+    try T.expect(!s.shown("session_1"));
+    try T.expect(!s.shown("session_3"));
+
+    // 1-click Unread filter shows only the unread session.
+    try s.click("side_filter_unread");
+    try T.expectEqual(sidebar.SidebarFilter.unread, s.app.side.filter);
+    try T.expect(s.shown("session_3"));
+    try T.expect(!s.shown("session_2"));
+
+    // 1-click Running filter shows only the running session.
+    try s.click("side_filter_running");
+    try T.expectEqual(sidebar.SidebarFilter.running, s.app.side.filter);
+    try T.expect(s.shown("session_1"));
+    try T.expect(!s.shown("session_3"));
+
+    // Close chip resets to default and hides the strip.
+    try s.click("side_view_controls_close");
+    try T.expectEqual(sidebar.SidebarSort.updated, s.app.side.sort);
+    try T.expectEqual(sidebar.SidebarFilter.all, s.app.side.filter);
+    try T.expect(!s.shown("side_filter_row"));
+}
+
+test "sidebar alt peek: holding Alt reveals inline branch and worktree badges on session rows" {
+    const sidebar = @import("sidebar.zig");
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{
+        .{ .id = "s_main", .title = "Core work", .status = .running },
+        .{ .id = "s_wt", .title = "Auth refactor", .status = .idle },
+        .{ .id = "s_wt_detached", .title = "Detached wt", .status = .idle },
+        .{ .id = "s_plain", .title = "Scratchpad", .status = .idle },
+    });
+    try s.app.set_current("s_main");
+    try sidebar.load_fixture(&s.app, .{
+        .now = "2026-11-22T10:00:00.000Z",
+        .projects = &.{
+            .{ .name = "ymir", .branch = "main", .cwd = "/work/ymir" },
+            .{
+                .name = "wt-auth",
+                .branch = "feat/auth",
+                .cwd = "/work/ymir/.ymir/local/worktrees/wt-auth",
+                .depth = 1,
+            },
+            .{
+                .name = "wt-probe",
+                .cwd = "/work/ymir/.ymir/local/worktrees/wt-probe",
+                .depth = 1,
+            },
+            .{ .name = "notes", .cwd = "/work/notes" },
+        },
+        .rows = &.{
+            .{ .id = "s_main", .project = 0 },
+            .{ .id = "s_wt", .project = 1 },
+            .{ .id = "s_wt_detached", .project = 2 },
+            .{ .id = "s_plain", .project = 3 },
+        },
+    });
+    try s.frame();
+
+    // Without Alt held, inline branch badges stay hidden.
+    try T.expect(!s.shown("session_branch_0"));
+    try T.expect(!s.shown("session_branch_1"));
+    try T.expect(!s.shown("session_branch_2"));
+    try T.expect(!s.shown("session_branch_3"));
+
+    // Hold Alt: inline branch/worktree badges appear on rows with metadata.
+    try s.t.push(.{ .motion = .{
+        .position = .{ .x = 40, .y = 120 },
+        .mods = .{ .alt = true },
+    } });
+    try s.frame();
+    try T.expect(s.shown("session_branch_0"));
+    try T.expect(s.shown("session_branch_1"));
+    try T.expect(s.shown("session_branch_2"));
+    try T.expect(!s.shown("session_branch_3"));
+    _ = try s.text_box("session_branch_0", "main");
+    _ = try s.text_box("session_branch_1", "feat/auth");
+    _ = try s.text_box("session_branch_2", "wt-probe");
+
+    // Release Alt: badges disappear immediately.
+    try s.t.push(.{ .motion = .{
+        .position = .{ .x = 40, .y = 120 },
+        .mods = .none,
+    } });
+    try s.frame();
+    try T.expect(!s.shown("session_branch_0"));
+    try T.expect(!s.shown("session_branch_1"));
+    try T.expect(!s.shown("session_branch_2"));
+}

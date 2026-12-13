@@ -29,6 +29,9 @@ const sidebar_plan = @import("sidebar_plan.zig");
 const ctx_menu_file = @import("ctx_menu.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const state_file = @import("state.zig");
+pub const SidebarSort = state_file.SidebarSort;
+pub const SidebarFilter = state_file.SidebarFilter;
+pub const ProjectPathIndex = sidebar_plan.ProjectPathIndex;
 const Spacing = @import("spacing.zig");
 const toasts_file = @import("toasts.zig");
 const Context = ymui.Context;
@@ -529,8 +532,19 @@ pub const Side = struct {
     loose_shown: u32 = 0,
     /// Only the open session and the running ones (the eye).
     active_only: bool = false,
+    /// Session ordering inside each project group.
+    sort: SidebarSort = .updated,
+    /// Status filter for visible sessions.
+    filter: SidebarFilter = .all,
+    /// True when the compact sort/filter bar is explicitly toggled open.
+    view_controls_open: bool = false,
     /// True while Cmd (macOS) / Ctrl is held to show ⌘1..⌘9 shortcuts.
     cmd_held: bool = false,
+    /// True while Alt (Option on macOS) is held to peek branch/worktree badges on rows.
+    alt_held: bool = false,
+    /// O(1) normalized directory path -> project group index.
+    path_index: ProjectPathIndex = .empty,
+    path_index_valid: bool = false,
     /// The clock of the ages, in seconds since 1970; 0: no ages.
     now_s: i64 = 0,
     /// The first line in view, and the scroll state of the wheel.
@@ -538,7 +552,6 @@ pub const Side = struct {
     wheel_remainder: f32 = 0,
     next_bytes: [CURSOR_BYTES_MAX]u8 = undefined,
     next_len: u16 = 0,
-    /// The project group whose next page `next_bytes` asks for.
     next_group: u8 = 0,
     background: subagents.Background,
     folded_subagents: [app_file.SESSIONS_MAX]bool = @splat(false),
@@ -578,10 +591,11 @@ pub const Side = struct {
         side.background.deinit();
         side.forest_cache.deinit(gpa);
         side.items_list.deinit(gpa);
+        side.path_index.deinit(gpa);
+        side.path_index_valid = false;
         side.items = &.{};
         side.item_count = 0;
     }
-
     pub fn clear_items(side: *Side) void {
         side.items_list.clearRetainingCapacity();
         side.items = side.items_list.items;
@@ -662,8 +676,8 @@ pub const ProjectFixture = struct {
     cwd: []const u8 = "",
     loose: bool = false,
     pinned: bool = false,
+    depth: u8 = 0,
 };
-
 pub const RowFixture = struct {
     id: []const u8,
     project: u8 = 0,
@@ -693,7 +707,9 @@ pub fn load_fixture(app: *App, fixture: Fixture) FixtureError!void {
         if (given.cwd.len > 0) project.cwd.set(given.cwd) else project.cwd.set(given.name);
         project.loose = given.loose;
         project.pinned = given.pinned;
+        project.depth = given.depth;
     }
+    rebuild_path_index(app);
     for (fixture.rows) |row| {
         const index = app.find_session(row.id) orelse return error.UnknownSession;
         if (row.project >= side.project_count) return error.UnknownProject;
@@ -762,18 +778,67 @@ fn path_tail(path: []const u8, parts: u32) []const u8 {
     return path[start..];
 }
 
+/// Rebuild the O(1) normalized directory path -> project group index from `app.side.projects`.
+pub fn rebuild_path_index(app: *App) void {
+    const side = &app.side;
+    side.path_index.clear();
+    for (0..side.project_count) |pi| {
+        const p: u8 = @intCast(pi);
+        const key = project_key(app, p);
+        if (key.len == 0) continue;
+        side.path_index.put(app.gpa, key, p) catch {
+            side.path_index_valid = false;
+            return;
+        };
+    }
+    side.path_index_valid = true;
+}
+
+/// Resolve a directory, trailing-slash path, or worktree subpath to its project group in O(1)
+/// using `app.side.path_index` (falling back to normalized scan if the index is not built).
+pub fn resolve_project_for_path(app: *const App, path: []const u8) ?u8 {
+    if (path.len == 0) return null;
+    if (app.side.path_index_valid) {
+        const idx = app.side.path_index.resolve(path) orelse return null;
+        if (idx < app.side.project_count) return @intCast(idx);
+    }
+    var path_buf: [sidebar_plan.PATH_BUF_MAX]u8 = undefined;
+    const norm = sidebar_plan.normalize_path(path, &path_buf);
+    if (norm.len == 0) return null;
+    var best: ?u8 = null;
+    var best_len: usize = 0;
+    for (0..app.side.project_count) |pi| {
+        const p: u8 = @intCast(pi);
+        var key_buf: [sidebar_plan.PATH_BUF_MAX]u8 = undefined;
+        const key = sidebar_plan.normalize_path(project_key(app, p), &key_buf);
+        if (key.len == 0 or key.len > norm.len) continue;
+        if (!std.mem.startsWith(u8, norm, key)) continue;
+        const boundary = norm.len == key.len or norm[key.len] == '/' or
+            (key.len == 1 and key[0] == '/');
+        if (boundary and key.len > best_len) {
+            best = p;
+            best_len = key.len;
+        }
+    }
+    return best;
+}
+
 /// The group of the app's open folder: the project with the app's root as its folder; 0 when
 /// none has it.
 pub fn current_project(app: *const App) u8 {
     const root = app.project_root();
+    if (root.len == 0) return 0;
+    if (app.side.path_index_valid) {
+        if (app.side.path_index.get_exact(root)) |idx| {
+            if (idx < app.side.project_count) return @intCast(idx);
+        }
+    }
     for (0..app.side.project_count) |pi| {
         const p: u8 = @intCast(pi);
         if (std.mem.eql(u8, app.side.projects[p].cwd.get(), root)) return p;
     }
     return 0;
 }
-
-/// New session in project `group` (its header's New session and its menu's): that folder
 /// becomes the app's folder, so the session starts there (src/gui/app_ctxmenu.odin:278).
 pub fn new_session_in(app: *App, group: u8) std.mem.Allocator.Error!void {
     try use_project_folder(app, group);
@@ -805,15 +870,25 @@ pub fn add_project_group(app: *App, root: []const u8) error{TooManyProjects}!u8 
         if (app.project_root().len > 0) {
             first.cwd.set(app.project_root());
             if (first.name.len == 0) first.name.set(app.project_name());
+            rebuild_path_index(app);
         } else if (project_session_count(app, 0) == 0) {
             first.cwd.set(root);
             first.name.set(std.fs.path.basename(root));
+            rebuild_path_index(app);
             return 0;
         }
     }
-    for (0..side.project_count) |pi| {
-        const p: u8 = @intCast(pi);
-        if (std.mem.eql(u8, side.projects[p].cwd.get(), root)) return p;
+    if (side.path_index_valid) {
+        if (side.path_index.get_exact(root)) |idx| {
+            if (idx < side.project_count and side.projects[idx].cwd.len > 0) {
+                return @intCast(idx);
+            }
+        }
+    } else {
+        for (0..side.project_count) |pi| {
+            const p: u8 = @intCast(pi);
+            if (std.mem.eql(u8, side.projects[p].cwd.get(), root)) return p;
+        }
     }
     if (side.project_count == PROJECTS_MAX) return error.TooManyProjects;
     const added = side.project_count;
@@ -821,9 +896,15 @@ pub fn add_project_group(app: *App, root: []const u8) error{TooManyProjects}!u8 
     side.projects[added].cwd.set(root);
     side.projects[added].name.set(std.fs.path.basename(root));
     side.project_count += 1;
+    if (side.path_index_valid) {
+        side.path_index.put(app.gpa, root, added) catch {
+            side.path_index_valid = false;
+        };
+    } else {
+        rebuild_path_index(app);
+    }
     return added;
 }
-
 /// Stable project key for persistent fold/order state.
 fn project_key(app: *const App, project: u8) []const u8 {
     const cwd = app.side.projects[project].cwd.get();
@@ -1607,6 +1688,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         }
     }
 
+    if (!side.path_index_valid) rebuild_path_index(app);
     var key_bufs: [PROJECTS_MAX][NAME_BYTES_MAX + 12]u8 = undefined;
     var proj_keys: [PROJECTS_MAX][]const u8 = undefined;
     for (0..side.project_count) |pi| {
@@ -1629,9 +1711,12 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         const idxs = project_indices[p].items;
         const refs = try arena.alloc(sidebar_plan.SessionRef, idxs.len);
         for (idxs, 0..) |s_idx, ri| {
+            const st_row = row_status(app, s_idx);
             refs[ri] = .{
                 .path = app.session_id(s_idx),
                 .created = app.sessions.items[s_idx].active_s * 1000,
+                .status = row_status_to_plan(st_row),
+                .need_you = session_needs_you(app, s_idx, current, st_row),
             };
         }
         plan_projects[p] = .{
@@ -1694,9 +1779,10 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
             .shown = shown_buf[0..shown_n],
             .loose = loose_flags[0..side.project_count],
             .active_only = side.active_only,
+            .sort = side.sort,
+            .filter = side.filter,
         },
     );
-
     var jump_n: u32 = 0;
     if (planned.pins.len > 0) {
         try side.add(app.gpa, .{ .line = .pinned_head });
@@ -1716,7 +1802,17 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         for (idxs) |s_idx| {
             if (state_file.is_pinned(merged.pinned_sessions.items, app.session_id(s_idx))) continue;
             if (current == s_idx) holds_current = true;
-            if (side.active_only and !kept(app, s_idx, current)) continue;
+            if (side.filter != .all) {
+                const st_row = row_status(app, s_idx);
+                const ref: sidebar_plan.SessionRef = .{
+                    .path = app.session_id(s_idx),
+                    .status = row_status_to_plan(st_row),
+                    .need_you = session_needs_you(app, s_idx, current, st_row),
+                };
+                if (!sidebar_plan.matches_filter(side.filter, ref)) continue;
+            } else if (side.active_only and !kept(app, s_idx, current)) {
+                continue;
+            }
             status = hidden_status(app, s_idx, current, status);
         }
         const this = !prow.folded or holds_current;
@@ -1737,7 +1833,8 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
             try add_session(app, arena, s_idx, false, card, &jump_n);
         }
         const next = project == side.next_group and !prow.folded and !side.active_only and
-            side.next_cursor() != null and app.session_count() < app_file.SESSIONS_MAX;
+            side.filter == .all and side.next_cursor() != null and
+            app.session_count() < app_file.SESSIONS_MAX;
         if (prow.more > 0 or next or (!prow.folded and st.shown > 0)) {
             try side.add(app.gpa, .{
                 .line = .{ .more = .{ .project = project, .count = prow.more, .next_page = next } },
@@ -2394,6 +2491,7 @@ pub fn sync_active_session_attention(app: *App) void {
 pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     const sizes: Sizes = .of(&ctx.metrics, app.spacing);
     const cells = ctx.metrics.unit == .cell;
+    app.side.alt_held = ctx.mods.alt;
     sync_active_session_attention(app);
     var waiting_list: WaitingList = .{};
     derive_waiting_items(app, &waiting_list);
@@ -2414,6 +2512,12 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     try draw_search(app, ctx, sizes, frame.width - 2 * pad);
     const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
     try kit.Gap.put_h(ctx, @src(), search_gap);
+    const controls_height = try draw_view_controls(
+        app,
+        ctx,
+        sizes,
+        frame.width - 2 * pad - border,
+    );
     const waiting_height = try draw_waiting_section(
         app,
         ctx,
@@ -2422,7 +2526,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         &waiting_list,
     );
     const list_height = frame.height - top - search_gap - sizes.search -
-        waiting_height - sizes.foot;
+        controls_height - waiting_height - sizes.foot;
     if (list_height > 0) {
         try draw_list(app, ctx, sizes, .{
             .width = frame.width - 2 * pad - border,
@@ -2665,13 +2769,200 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
         .gap(.xs).items_center());
     const key = view_key.hash(.{ .search = .{
         .width = width,
-        .active_only = app.side.active_only,
+        .active_only = app.side.active_only or app.side.filter != .all,
     } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         try search_build(app, ctx, sizes, width, row_min, pixels);
     }
     row.end(ctx);
+}
+
+fn view_controls_visible(side: *const Side) bool {
+    return side.view_controls_open or side.active_only or
+        side.sort != .updated or side.filter != .all;
+}
+
+fn filter_chip_label(filter: SidebarFilter) []const u8 {
+    return switch (filter) {
+        .all => "All",
+        .running => "Run",
+        .waiting => "Wait",
+        .unread => "Unread",
+    };
+}
+
+fn filter_chip_tag(filter: SidebarFilter) []const u8 {
+    return switch (filter) {
+        .all => "side_filter_all",
+        .running => "side_filter_running",
+        .waiting => "side_filter_waiting",
+        .unread => "side_filter_unread",
+    };
+}
+
+fn sort_chip_tag(sort: SidebarSort) []const u8 {
+    return switch (sort) {
+        .attention => "side_sort_attention",
+        .updated => "side_sort_updated",
+        .manual => "side_sort_manual",
+    };
+}
+
+fn row_status_to_plan(status: RowStatus) sidebar_plan.SessionStatus {
+    return switch (status) {
+        .idle => .idle,
+        .unread => .unread,
+        .running => .running,
+        .waiting => .waiting,
+        .failed => .failed,
+    };
+}
+
+fn session_needs_you(app: *const App, index: u32, current: ?u32, status: RowStatus) bool {
+    if (status == .waiting) return true;
+    const entry = &app.sessions.items[index];
+    if (entry.waiting_len > 0 or entry.oracle_status == .waiting) return true;
+    if (current != null and current.? == index) {
+        const sub_count = app.subagent_count();
+        for (0..sub_count) |k| {
+            const sub_idx: u32 = @intCast(k);
+            if (!app.subagents.states[sub_idx].is_live()) continue;
+            const meta = &app.subagents.meta[sub_idx];
+            if (meta.activity == .approval or meta.reason == .needs_answer) return true;
+        }
+        return false;
+    }
+    const owner_id = app.session_id(index);
+    if (app.side.background.need_you_of(owner_id).len > 0) return true;
+    const range = app.side.background.range(owner_id);
+    const end = @min(range.start + range.count, app.side.background.count);
+    for (range.start..end) |k| {
+        if (!app.side.background.states[k].is_live()) continue;
+        if (app.side.background.meta[k].needs_you) return true;
+    }
+    return false;
+}
+
+/// Compact 1-click Sort-By and Status Filter chip strip below the search row.
+/// Returns vertical height consumed (0 when hidden at default state).
+fn draw_view_controls(
+    app: *App,
+    ctx: *Context,
+    sizes: Sizes,
+    width: f32,
+) Error!f32 {
+    _ = sizes;
+    if (!view_controls_visible(&app.side)) return 0;
+    const pixels = ctx.metrics.unit == .pixel;
+    const row_h: f32 = if (pixels) 22 else 1;
+    const gap_h: f32 = if (pixels) 4 else 0;
+    const row_w: ymui.element.Sizing = if (pixels) .{ .fixed = width } else .grow;
+    var tree = elements.open(ctx);
+    defer tree.close();
+
+    // Row 1: Status Filter chips (All / Run / Wait / Unread).
+    var filter_row = try tree.begin(ctx, div().at(@src()).tag("side_filter_row")
+        .flex_row().w(row_w).h(.{ .fixed = row_h }).items_center()
+        .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none).gap(.xs));
+    inline for (comptime std.enums.values(SidebarFilter)) |choice| {
+        const chip_id = try ctx.make_id(@src(), .{ .number = @backingInt(choice) });
+        const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
+        if (hit.fired()) {
+            const next_filter: SidebarFilter = if (choice != .all and app.side.filter == choice)
+                .all
+            else
+                choice;
+            app.side.filter = next_filter;
+            app.ui_state.settings.side_filter = next_filter;
+            app.side.active_only = false;
+            app.ui_state.settings.side_active_only = false;
+            app.side.view_controls_open = true;
+            app.side.first = 0;
+            ctx.refresh(@src());
+        }
+        const active = app.side.filter == choice and !(choice == .all and app.side.active_only);
+        const bg: ColorToken = if (active)
+            .selection
+        else if (hit.hovered)
+            .hover
+        else if (pixels)
+            .raised
+        else
+            .none;
+        var chip = div().with_id(chip_id).tag(filter_chip_tag(choice)).semantic(.button)
+            .items_center().px(if (pixels) .xs else .none).bg(bg)
+            .rounded(if (pixels) .round else .none);
+        if (pixels) chip = chip.border_1().border_color(if (active) .accent else .border);
+        _ = chip.child(elements.text(filter_chip_label(choice)).text_role(.small)
+            .text_color(if (active) .strong else .muted).whitespace_nowrap());
+        try filter_row.lower(ctx, chip);
+    }
+    filter_row.end(ctx);
+
+    if (gap_h > 0) try kit.Gap.put_h(ctx, @src(), gap_h);
+
+    // Row 2: Sort-By chips (Updated / Attention / Manual) + compact dismiss trigger.
+    var sort_row = try tree.begin(ctx, div().at(@src()).tag("side_sort_row")
+        .flex_row().w(row_w).h(.{ .fixed = row_h }).items_center()
+        .pl(if (pixels) .sm else .none).pr(if (pixels) .row_gap else .none).gap(.xs));
+    inline for ([_]SidebarSort{ .updated, .attention, .manual }) |choice| {
+        const chip_id = try ctx.make_id(@src(), .{ .number = @backingInt(choice) });
+        const hit = try ymui.element.interact(ctx, @src(), chip_id, .{ .tab = null });
+        if (hit.fired()) {
+            app.side.sort = choice;
+            app.ui_state.settings.side_sort = choice;
+            app.side.first = 0;
+            ctx.refresh(@src());
+        }
+        const active = app.side.sort == choice;
+        const bg: ColorToken = if (active)
+            .selection
+        else if (hit.hovered)
+            .hover
+        else if (pixels)
+            .raised
+        else
+            .none;
+        var chip = div().with_id(chip_id).tag(sort_chip_tag(choice)).semantic(.button)
+            .items_center().px(if (pixels) .xs else .none).bg(bg)
+            .rounded(if (pixels) .round else .none);
+        if (pixels) chip = chip.border_1().border_color(if (active) .accent else .border);
+        _ = chip.child(elements.text(state_file.sidebar_sort_label(choice)).text_role(.small)
+            .text_color(if (active) .strong else .muted).whitespace_nowrap());
+        try sort_row.lower(ctx, chip);
+    }
+    try sort_row.lower(ctx, div().at(@src()).w(.grow));
+    const close_id = try ctx.make_id(@src(), .none);
+    const close_hit = try ymui.element.interact(ctx, @src(), close_id, .{ .tab = null });
+    if (close_hit.fired()) {
+        app.side.view_controls_open = false;
+        if (app.side.active_only) {
+            app.side.active_only = false;
+            app.ui_state.settings.side_active_only = false;
+        }
+        if (app.side.filter != .all) {
+            app.side.filter = .all;
+            app.ui_state.settings.side_filter = .all;
+        }
+        if (app.side.sort != .updated) {
+            app.side.sort = .updated;
+            app.ui_state.settings.side_sort = .updated;
+        }
+        app.side.first = 0;
+        ctx.refresh(@src());
+    }
+    var close_chip = div().with_id(close_id).tag("side_view_controls_close").semantic(.button)
+        .items_center().px(if (pixels) .xs else .none)
+        .bg(if (close_hit.hovered) .hover else .none)
+        .rounded(if (pixels) .round else .none);
+    _ = close_chip.child(elements.text("×").text_role(.small).text_color(.muted)
+        .whitespace_nowrap());
+    try sort_row.lower(ctx, close_chip);
+    sort_row.end(ctx);
+
+    if (gap_h > 0) try kit.Gap.put_h(ctx, @src(), gap_h);
+    return row_h * 2 + gap_h * 2;
 }
 
 /// Build the sidebar header controls (search_build, src/gui/app_sidebar.odin:1083-1111).
@@ -2704,16 +2995,34 @@ fn search_build(
         field = field.child(elements.text(caption).text_color(color).whitespace_nowrap());
     }
     try tree.lower(ctx, field);
-    const eye: Icon = if (app.side.active_only) .eye_off else .eye;
-    const eye_tip = if (app.side.active_only) "Show all sessions" else "Show active sessions only";
+    const filter_active = app.side.active_only or app.side.filter != .all;
+    const eye: Icon = if (filter_active) .eye_off else .eye;
+    const eye_tip = if (filter_active)
+        "Show all sessions (right-click: sort & filter)"
+    else
+        "Show active sessions only (right-click: sort & filter)";
     const eye_look: kit.IconButton.Options = .{
         .shape = .action,
         .side = sizes.action_button,
         .tag = "side_active_only",
         .tooltip_text = eye_tip,
     };
-    if (try kit.IconButton.button(ctx, @src(), eye, eye_look)) {
-        app.side.active_only = !app.side.active_only;
+    const eye_id = try ctx.make_id(@src(), .none);
+    const eye_hit = try kit.IconButton.draw(ctx, eye_id, eye, eye_look);
+    if (kit.SideRow.right_press(ctx, eye_hit) != null) {
+        app.side.view_controls_open = !app.side.view_controls_open;
+        ctx.refresh(@src());
+    }
+    if (eye_hit.fired()) {
+        if (app.side.filter != .all) {
+            app.side.filter = .all;
+            app.ui_state.settings.side_filter = .all;
+            app.side.active_only = false;
+            app.ui_state.settings.side_active_only = false;
+        } else {
+            app.side.active_only = !app.side.active_only;
+            app.ui_state.settings.side_active_only = app.side.active_only;
+        }
         app.side.first = 0;
         ctx.refresh(@src());
     }
@@ -3455,6 +3764,25 @@ fn draw_session(
             room -= proj_w;
         }
     }
+    const alt_peek = app.side.alt_held or ctx.mods.alt;
+    var branch_raw_buf: [NAME_BYTES_MAX + 8]u8 = undefined;
+    const branch_raw = if (alt_peek) session_branch_label(app, index, &branch_raw_buf) else "";
+    var branch_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
+    const branch_pad: f32 = if (ctx.metrics.unit == .pixel) 10 else 0;
+    const min_branch_title: f32 = if (ctx.metrics.unit == .pixel) 44 else 4;
+    const branch_avail = @max(@as(f32, 0), room - min_branch_title - branch_pad - gap);
+    const branch_max = @min(@as(f32, 110), branch_avail);
+    const branch_badge = if (branch_raw.len > 0 and branch_max > 0)
+        fit_text(ctx, .small, branch_raw, branch_max, &branch_fit_buf)
+    else
+        "";
+    const branch_w: f32 = if (branch_badge.len > 0)
+        ctx.text_size(.small, branch_badge).width + branch_pad + gap
+    else
+        0;
+    const show_branch = branch_badge.len > 0 and
+        (ctx.metrics.unit != .pixel or room - branch_w >= min_branch_title);
+    if (show_branch) room -= branch_w;
     const assoc_pad: f32 = if (ctx.metrics.unit == .pixel) 8 else 0;
     const assoc_w: f32 = if (assoc_chip.len > 0)
         ctx.text_size(.small, assoc_chip).width + assoc_pad + gap
@@ -3482,6 +3810,19 @@ fn draw_session(
         } else {
             try inner.lower(ctx, div().w(.grow).overflow_x_hidden().child(title));
         }
+    }
+    if (show_branch) {
+        var branch_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const branch_tag = std.mem.print(&branch_tag_buf, "session_branch_{d}", .{index}) catch
+            "session_branch";
+        var branch_el = div().tag(branch_tag).items_center()
+            .px(if (ctx.metrics.unit == .pixel) .xs else .none)
+            .bg(if (ctx.metrics.unit == .pixel) .raised else .none)
+            .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
+        if (ctx.metrics.unit == .pixel) branch_el = branch_el.border_1().border_color(.border);
+        _ = branch_el.child(elements.fmt_text("{s}", .{branch_badge}).text_role(.small)
+            .text_color(.muted).whitespace_nowrap());
+        try inner.lower(ctx, branch_el);
     }
     if (show_assoc) {
         var assoc_tag_buf: [TAG_BYTES_MAX]u8 = undefined;
@@ -4456,14 +4797,41 @@ pub fn hide_project(app: *App, cwd: []const u8, now_ms: u64) std.mem.Allocator.E
     _ = try state_file.toggle_pin(app.gpa, projects, cwd);
 }
 
+/// Format the inline branch/worktree badge shown when Alt is held over the sidebar.
+pub fn session_branch_label(
+    app: *const App,
+    index: u32,
+    buf: *[NAME_BYTES_MAX + 8]u8,
+) []const u8 {
+    _ = buf;
+    if (index >= app.sessions.items.len) return "";
+    const proj_idx = app.sessions.items[index].project;
+    if (proj_idx >= app.side.project_count) return "";
+    const proj = &app.side.projects[proj_idx];
+    const branch = proj.branch.get();
+    if (branch.len > 0) return branch;
+    if (proj.depth > 0) {
+        const wt_name = project_name(app, proj_idx);
+        if (wt_name.len > 0) return wt_name;
+    }
+    if (proj_idx == current_project(app) and app.git.has_repo and app.git.branch().len > 0) {
+        return app.git.branch();
+    }
+    return "";
+}
+
 fn find_project_by_key(app: *const App, key: []const u8) ?u8 {
+    if (app.side.path_index_valid) {
+        if (app.side.path_index.get_exact(key)) |idx| {
+            if (idx < app.side.project_count) return @intCast(idx);
+        }
+    }
     for (0..app.side.project_count) |pi| {
         const p: u8 = @intCast(pi);
         if (std.mem.eql(u8, project_key(app, p), key)) return p;
     }
     return null;
 }
-
 /// Draws and dispatches the sidebar right-click context menu (`ctx_menu.CtxMenu`).
 fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
     const menu = &app.side.ctx_menu;

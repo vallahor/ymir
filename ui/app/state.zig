@@ -73,7 +73,8 @@ pub const AskMode = enum(u8) { off, on, prefer };
 pub const QuitSubagents = enum(u8) { ask, stop, keep };
 pub const VcsMode = enum(u8) { auto, git, jj };
 pub const SecurityMode = enum(u8) { read_only, ask, auto, full };
-
+pub const SidebarSort = enum(u8) { attention, updated, manual };
+pub const SidebarFilter = enum(u8) { all, running, waiting, unread };
 /// Widths are logical pixels.
 pub const Layout = struct {
     sidebar_w: f32 = DEFAULT_SIDEBAR_W,
@@ -183,6 +184,8 @@ pub const Settings = struct {
     subagents_cleanup_s: i32 = 10,
     vcs: VcsMode = .auto,
     side_active_only: bool = false,
+    side_sort: SidebarSort = .updated,
+    side_filter: SidebarFilter = .all,
     stub_days: i32 = 30,
     prewalk: bool = false,
     last_model: []const u8 = "",
@@ -647,13 +650,47 @@ pub fn column_width(width: ChatWidth) f32 {
         .full => 1e6,
     };
 }
-
 pub fn next_width(width: ChatWidth) ChatWidth {
-    const values = std.enums.values(ChatWidth);
-    return values[(@backingInt(width) + 1) % values.len];
+    return switch (width) {
+        .comfortable => .wide,
+        .wide => .full,
+        .full => .comfortable,
+    };
 }
 
-/// Cmd+digit (1..9): the index of the row it jumps to among count rows.
+pub fn sidebar_sort_label(sort: SidebarSort) []const u8 {
+    return switch (sort) {
+        .attention => "Attention",
+        .updated => "Updated",
+        .manual => "Manual",
+    };
+}
+
+pub fn next_sidebar_sort(sort: SidebarSort) SidebarSort {
+    return switch (sort) {
+        .updated => .attention,
+        .attention => .manual,
+        .manual => .updated,
+    };
+}
+
+pub fn sidebar_filter_label(filter: SidebarFilter) []const u8 {
+    return switch (filter) {
+        .all => "All",
+        .running => "Running",
+        .waiting => "Waiting",
+        .unread => "Unread",
+    };
+}
+
+pub fn next_sidebar_filter(filter: SidebarFilter) SidebarFilter {
+    return switch (filter) {
+        .all => .running,
+        .running => .waiting,
+        .waiting => .unread,
+        .unread => .all,
+    };
+}
 pub fn jump_index(digit: u32, count: usize) ?u32 {
     if (digit < 1 or digit > 9 or digit > count) return null;
     return digit - 1;
