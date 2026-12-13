@@ -10,7 +10,7 @@ start{} fails with 'unknown request start' for every caller; dev-* binaries appe
 
 ## Cause
 
-Host-spawning tests put fixtures under the run scratch /Users/vallahor/projects/ymir/.ymir/local/tmp/<run>; paths.project_root walks up to the repo .git, so the Zig test host uses the live .ymir/local and answers live requests; orphan hosts (ppid 1) outlive the tests
+Host-spawning tests put fixtures under the run scratch <repo>/.ymir/local/tmp/<run>; paths.project_root walks up to the repo .git, so the Zig test host uses the live .ymir/local and answers live requests; orphan hosts (ppid 1) outlive the tests
 
 ## Fix
 

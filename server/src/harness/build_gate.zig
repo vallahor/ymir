@@ -10,7 +10,7 @@
 //! ends with its process, so a killed holder frees its slot (the dead-holder deadlock of the
 //! gate-hold lesson). The caller releases the slot when the build ends, also when it fails.
 //!
-// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n -i -E
+// no reference test: git -C <reference-repo> grep -n -i -E
 // "disk|statfs|free_bytes" a0301b53d -- src (no disk guard or build slot; resource-strategy.md
 // section 6 says the same).
 

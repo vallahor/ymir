@@ -4,7 +4,7 @@
 
 ## Evidence and scope
 
-Odin paths are relative to `/Users/vallahor/projects/odin/ymir` at `8b680c496`; Zig paths to `097869a3`. In the table, `A/` = `server/src/agent/`, `H/` = `server/src/harness/`, `P/` = `server/src/providers/` on Zig. Numbers in the gain column are historical observations or explicitly conditional estimates, not new timings. Cost: S = one local change or offline probe; M = crosses two owners or needs lifetime tests; L = changes a persistent format, protocol or client lifecycle.
+Odin paths are relative to `<reference-repo>` at `8b680c496`; Zig paths to `097869a3`. In the table, `A/` = `server/src/agent/`, `H/` = `server/src/harness/`, `P/` = `server/src/providers/` on Zig. Numbers in the gain column are historical observations or explicitly conditional estimates, not new timings. Cost: S = one local change or offline probe; M = crosses two owners or needs lifetime tests; L = changes a persistent format, protocol or client lifecycle.
 
 | Odin technique | Where in Odin | Kind | Exists in Zig? Evidence | Expected gain / limit | Cost |
 |---|---|---|---|---|---|
@@ -57,7 +57,7 @@ Start with the private index: a bounded change on a recurring path with an uncha
 
 The foreign project DB was not registered for `db{}`. The hard lock refused `sqlite3 -readonly` on both Odin `.ymir/local/project.db` and a session DB. No global DB, alternate reader or live session was used. Session **sizes below are filesystem metadata**; message counts and decisions are from Odin's published read-only DB analyses, not a fresh SQL query. The largest local `s_*` DBs were 802,316,288, 243,736,576 and 199,565,312 bytes, in the order below. Size alone does not tell us the topic.
 
-**Ask only for evidence not in the records.** DB paths below are relative to `/Users/vallahor/projects/odin/ymir/`. Main can open the named session with Claude; none is required to begin the cheap local baselines.
+**Ask only for evidence not in the records.** DB paths below are relative to `<reference-repo>/`. Main can open the named session with Claude; none is required to begin the cheap local baselines.
 
 | Session and DB | Why this one / recorded decision | Exact question |
 |---|---|---|

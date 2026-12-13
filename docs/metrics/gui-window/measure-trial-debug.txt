@@ -27,7 +27,7 @@ measure scale[7] uncached=82 hit=38 miss=44 evictions=18 bypass=0 measured_calls
 measure font_role_change[8] uncached=91 hit=42 miss=49 evictions=19 bypass=0 measured_calls=49 baseline_bytes=521 measured_bytes=340
 measure atlas_reset[9] uncached=16 hit=15 miss=1 evictions=1 bypass=0 measured_calls=1 baseline_bytes=141 measured_bytes=15
 measure: avoided 39 steady and 73 streaming run measurements
-failed command: /Users/vallahor/projects/ymir/.ymir/local/tmp/yw_a9ae8b5a963aa895/local/o/13fd2a8764314f9fdaecc4528c1e8daf/test --cache-dir=/Users/vallahor/projects/ymir/.ymir/local/tmp/yw_a9ae8b5a963aa895/local --seed=0xcbd6b39a --listen=-
+failed command: <repo>/.ymir/local/tmp/yw_a9ae8b5a963aa895/local/o/13fd2a8764314f9fdaecc4528c1e8daf/test --cache-dir=<repo>/.ymir/local/tmp/yw_a9ae8b5a963aa895/local --seed=0xcbd6b39a --listen=-
 
 Build Summary: 16/16 steps succeeded; 6/6 tests passed
 gui_cache_test success

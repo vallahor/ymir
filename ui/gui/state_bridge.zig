@@ -1134,7 +1134,7 @@ test "GUI state: open sessions sort by viewed_ms capped at 8 and restore names/s
 }
 
 // no reference test: git grep -n -i "dock" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no dock layout persistence.
+// the reference repo shows no dock layout persistence.
 test "GUI state: dock tree, floating windows and saved layouts survive capture and restore" {
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);

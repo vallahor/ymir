@@ -14,9 +14,7 @@ pub const HARNESS_ENV = state_paths.HARNESS_ENV;
 pub const STATE_DB_ENV = "YMIR_STATE_DB";
 pub const OWNER_ENV = "YMIR_PROC_OWNER";
 pub const DEFAULT_PATH = "/usr/bin:/bin";
-const LIVE_PROJECT = "/Users/vallahor/projects/ymir";
 const PROJECT_STATE = "/" ++ state_paths.STATE_FOLDER ++ "/local";
-const LIVE_STATE = LIVE_PROJECT ++ PROJECT_STATE;
 const MAC_DATA_VOLUME = "/System/Volumes/Data";
 const TEMP_BASE = if (state_paths.Os.native == .macos) "/private/tmp" else "/tmp";
 
@@ -635,8 +633,33 @@ pub fn check(gpa: Allocator, io: Io, options: Options, failure: ?*Failure) Error
     }
 }
 
+/// Find the checkout root above the current working directory so tests never touch the live
+/// project's `.ymir/local`. Prefers the main `.git` directory over a nested worktree pointer.
+fn live_project_root(arena: Allocator, io: Io) Error!?[]const u8 {
+    const cwd = Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var dir: []const u8 = cwd;
+    var worktree: ?[]const u8 = null;
+    for (0..STEPS_MAX) |_| {
+        if (git_kind(io, dir) catch null) |kind| switch (kind) {
+            .directory => return dir,
+            .file => if (worktree == null) {
+                worktree = dir;
+            },
+            else => {},
+        };
+        const up = parent(dir) orelse break;
+        if (same(up, dir)) break;
+        dir = up;
+    }
+    return worktree;
+}
+
 const Policy = struct {
-    live_state: []const u8 = LIVE_STATE,
+    raw_live_state: []const u8 = "",
+    live_state: []const u8 = "",
     home_state: []const u8 = "",
     real_home_state: []const u8 = "",
 
@@ -649,13 +672,17 @@ const Policy = struct {
         policy.home_state = try arena.print("{s}/.ymir", .{account});
         const home = try policy.resolve(arena, io, account);
         policy.real_home_state = try arena.print("{s}/.ymir", .{home});
-        const config = try policy.resolve(arena, io, LIVE_PROJECT ++ "/.ymir");
-        policy.live_state = try arena.print("{s}/local", .{config});
+        if (try live_project_root(arena, io)) |project| {
+            policy.raw_live_state = try arena.print("{s}{s}", .{ project, PROJECT_STATE });
+            const config_path = try arena.print("{s}/{s}", .{ project, state_paths.STATE_FOLDER });
+            const config = try policy.resolve(arena, io, config_path);
+            policy.live_state = try arena.print("{s}/local", .{config});
+        }
         return policy;
     }
 
     fn deny(policy: Policy, path: []const u8) Error!void {
-        if (protected_prefix(path, LIVE_STATE)) return error.LiveProjectState;
+        if (protected_prefix(path, policy.raw_live_state)) return error.LiveProjectState;
         if (protected_prefix(path, policy.live_state)) return error.LiveProjectState;
         if (protected_prefix(path, policy.home_state)) return error.RealHomeState;
         if (protected_prefix(path, policy.real_home_state)) return error.RealHomeState;
@@ -806,19 +833,34 @@ fn remove_test_root(root: []u8) void {
         std.log.warn("safe-root test: {s}: {t}", .{ root, err });
 }
 
+fn test_live_project(arena: Allocator) ![]const u8 {
+    return (try live_project_root(arena, test_io)) orelse error.SkipZigTest;
+}
+
 test "safe-root: refuse the live project state without opening it" {
     // skip: requires POSIX (not supported on Windows).
     if (state_paths.Os.native == .windows) return error.SkipZigTest;
+    var state: std.heap.ArenaAllocator = .init(test_gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const live_state = try arena.print("{s}{s}", .{ try test_live_project(arena), PROJECT_STATE });
     try testing.expectError(error.LiveProjectState, check(test_gpa, test_io, .{
-        .root = LIVE_STATE,
+        .root = live_state,
     }, null));
 }
 
 test "safe-root: refuse the live project temporary folder" {
     // skip: requires POSIX (not supported on Windows).
     if (state_paths.Os.native == .windows) return error.SkipZigTest;
+    var state: std.heap.ArenaAllocator = .init(test_gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const live_tmp = try arena.print(
+        "{s}{s}/tmp",
+        .{ try test_live_project(arena), PROJECT_STATE },
+    );
     try testing.expectError(error.LiveProjectState, check(test_gpa, test_io, .{
-        .root = LIVE_STATE ++ "/tmp",
+        .root = live_tmp,
     }, null));
 }
 
@@ -837,8 +879,15 @@ test "safe-root: refuse the real home state without opening it" {
 test "safe-root: refuse the macOS Data-volume spellings of protected paths" {
     // skip: macOS-only test.
     if (state_paths.Os.native != .macos) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(test_gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const live_data_tmp = try arena.print(
+        "{s}{s}{s}/tmp",
+        .{ MAC_DATA_VOLUME, try test_live_project(arena), PROJECT_STATE },
+    );
     try testing.expectError(error.LiveProjectState, check(test_gpa, test_io, .{
-        .root = MAC_DATA_VOLUME ++ LIVE_STATE ++ "/tmp",
+        .root = live_data_tmp,
     }, null));
     const home = try state_paths.account_home(test_gpa);
     defer test_gpa.free(home);
@@ -863,7 +912,14 @@ fn expect_link_refused(target: []const u8, expected: Error) !void {
 }
 
 test "safe-root: refuse a symlink into the live project state" {
-    try expect_link_refused(LIVE_STATE ++ "/tmp", error.LiveProjectState);
+    var state: std.heap.ArenaAllocator = .init(test_gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const live_tmp = try arena.print(
+        "{s}{s}/tmp",
+        .{ try test_live_project(arena), PROJECT_STATE },
+    );
+    try expect_link_refused(live_tmp, error.LiveProjectState);
 }
 
 test "safe-root: refuse a symlink into the real home state" {
@@ -886,12 +942,19 @@ test "safe-root: refuse a fixture without its own .git" {
 }
 
 test "safe-root: refuse the implicit project state when it reaches protected state" {
+    var state: std.heap.ArenaAllocator = .init(test_gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const live_config = try arena.print(
+        "{s}/{s}",
+        .{ try test_live_project(arena), state_paths.STATE_FOLDER },
+    );
     const root = try test_root();
     defer remove_test_root(root);
     try init_git(test_gpa, test_io, root, root);
     const link = try test_gpa.print("{s}/.ymir", .{root});
     defer test_gpa.free(link);
-    try Io.Dir.symLinkAbsolute(test_io, LIVE_PROJECT ++ "/.ymir", link, .{ .is_directory = true });
+    try Io.Dir.symLinkAbsolute(test_io, live_config, link, .{ .is_directory = true });
     var failure: Failure = .{};
     try testing.expectError(error.LiveProjectState, check(test_gpa, test_io, .{
         .root = root,

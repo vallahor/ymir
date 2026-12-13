@@ -14,4 +14,4 @@ User 2026-11-22: they are provider plugins, as 08-plugins.md designs.
 
 ## Fix
 
-Zig source in /Users/vallahor/projects/ymir_third_party_providers, built as native plugins (runtime native, C ABI, manifest) and installed in ~/.ymir/plugins/. The user enables them; each registers a provider descriptor (08 5.1) with its models, so the model picker lists them under the provider heading. Not linked into the ymir build.
+Zig source in ../ymir_third_party_providers, built as native plugins (runtime native, C ABI, manifest) and installed in ~/.ymir/plugins/. The user enables them; each registers a provider descriptor (08 5.1) with its models, so the model picker lists them under the provider heading. Not linked into the ymir build.

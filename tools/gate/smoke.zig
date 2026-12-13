@@ -428,11 +428,11 @@ fn physical(ctx: *Ctx, dir: []const u8) Fatal![]const u8 {
 }
 
 fn outside_checkout(ctx: *Ctx, start: []const u8) Fatal!void {
+    const checkout = try physical(ctx, ctx.cwd);
     var dir = start;
     for (0..ANCESTORS_MAX) |_| {
-        const lower = try std.ascii.allocLowerString(ctx.arena, dir);
         try ctx.expect(
-            !std.mem.eql(u8, lower, "/users/vallahor/projects"),
+            !std.ascii.eqlIgnoreCase(dir, checkout),
             "refuse project subtree: {s}",
             .{dir},
         );

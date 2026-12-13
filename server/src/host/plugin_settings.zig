@@ -180,7 +180,7 @@ pub fn release(h: *host.Host) void {
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin settings: x-ymir/plugin/set takes a scope; with none it is the project" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

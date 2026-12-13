@@ -137,7 +137,7 @@ Size: S = under 25 turns, M = 25 to 45, L = 45 to 60.
 
 ### What the screenshots measure
 
-Targino, 1400 × 900 logical pixels, same picker and hover state. These are headless renderer captures, not approved baselines. PNGs are in `/Users/vallahor/projects/ymir/.ymir/local/tmp/yw_3980430027d4d890/` while retained; the two positive scripts regenerate the pairs.
+Targino, 1400 × 900 logical pixels, same picker and hover state. These are headless renderer captures, not approved baselines. PNGs are in `<repo>/.ymir/local/tmp/yw_3980430027d4d890/` while retained; the two positive scripts regenerate the pairs.
 
 | Capture | Rendered evidence (physical pixels, origin top left) |
 |---|---|

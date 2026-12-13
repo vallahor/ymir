@@ -181,7 +181,7 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
 }
 
-// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n net_drive a0301b53d
+// no reference test: git -C <reference-repo> grep -n net_drive a0301b53d
 // -- src (none: the reference has no background net drive, so no second checking thread)
 test "policy gate: two threads decide at once; each keeps its own refusal text" {
     var clock: FakeClock = .{ .wall = 5 };

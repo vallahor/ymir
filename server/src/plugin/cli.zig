@@ -151,7 +151,7 @@ fn usage(err: *Writer, why: []const u8) ParseError!?Options {
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin flags: --global sets the global scope of trust, enable and disable only" {
     var buffer: [512]u8 = undefined;
     var err: Writer = .fixed(&buffer);

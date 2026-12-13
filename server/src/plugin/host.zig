@@ -1987,7 +1987,7 @@ test "plugin host: consent is kept for each working-tree root" {
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin host: a global trust and enable load the plugin in every root" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -2011,7 +2011,7 @@ test "plugin host: a global trust and enable load the plugin in every root" {
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin host: a project disable beats a global enable and keeps the trust" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -2043,7 +2043,7 @@ test "plugin host: a project disable beats a global enable and keeps the trust" 
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin host: a global disable leaves a root whose own row enables the plugin" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -2065,7 +2065,7 @@ test "plugin host: a global disable leaves a root whose own row enables the plug
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin host: a global disable stops the active plugin of a root with no own row" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -2087,7 +2087,7 @@ test "plugin host: a global disable stops the active plugin of a root with no ow
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin host: the first own row copies the global configuration" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -2117,7 +2117,7 @@ test "plugin host: the first own row copies the global configuration" {
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin host: a row made by plugin config ignores later global changes" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -2142,7 +2142,7 @@ test "plugin host: a row made by plugin config ignores later global changes" {
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin host: a changed package is trusted in neither scope" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -2180,7 +2180,7 @@ test "plugin host: a changed package is trusted in neither scope" {
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin host: an untrusted global row runs nothing" {
     try skip_on_windows();
     var fixture: Fixture = undefined;

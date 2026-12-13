@@ -373,7 +373,7 @@ test "gui input: hover-rect motion filter drops static background moves and pass
     try std.testing.expectEqual(1, list.events.items.len);
 }
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "gui input: each event goes to the window of its window id" {
     const MAIN: c.SDL_WindowID = 3;
     const floats = [_]c.SDL_WindowID{ 0, 9, 0, 12 };

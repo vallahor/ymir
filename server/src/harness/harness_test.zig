@@ -223,7 +223,7 @@ test "harness bash tool status: progress is separate from output" {
     try testing.expect(std.mem.find(u8, result.text, "checks 1/3") == null);
 }
 
-// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n -i -E
+// no reference test: git -C <reference-repo> grep -n -i -E
 // "disk|statfs|free_bytes" a0301b53d -- src finds no disk guard or build slot.
 test "harness bash build gate: a build frees its slot when it ends or fails" {
     try skip_windows();

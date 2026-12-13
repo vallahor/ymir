@@ -15,7 +15,7 @@ test "reference scout render: occurrence receiver paths" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const cwd = "/Users/vallahor/projects/odin/ymir/.ymir/local/worktrees/yw_6fa1288ef59cf9f9";
+    const cwd = "/Users/dev/projects/reference/.ymir/local/worktrees/yw_6fa1288ef59cf9f9";
     const core = cwd ++ "/src/agent_core/agent_core.odin";
     const events = cwd ++ "/src/agent_core/events.odin";
     var packet: packet_module.Packet = .{ .partial = true, .retention = .no_targets };

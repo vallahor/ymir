@@ -520,15 +520,14 @@ fn system_line(ctx: *Ctx, argv: []const []const u8) Fatal![]const u8 {
 }
 
 fn outside_checkout(ctx: *Ctx, start: []const u8) Fatal!void {
+    const checkout = try physical(ctx, ctx.cwd);
     var dir = start;
     for (0..PATH_PARTS_MAX) |_| {
-        const lower = try std.ascii.allocLowerString(ctx.arena, dir);
         try ctx.expect(
-            !std.mem.eql(u8, lower, "/users/vallahor/projects"),
+            !std.ascii.eqlIgnoreCase(dir, checkout),
             "refuse project subtree: {s}",
             .{dir},
         );
-        // Listing must succeed; a stat error is not evidence that no .git entry exists.
         for (try list(ctx, dir)) |name| {
             try ctx.expect(
                 !std.ascii.eqlIgnoreCase(name, ".git"),

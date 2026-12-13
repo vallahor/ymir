@@ -155,7 +155,7 @@ the list URL of each provider; the catalog reuses it.
 Cost: one HTTP GET, no tokens. The answer is a lower bound of entitlement: the first request
 still decides (`descriptor.zig:241` comment stays true).
 
-### 1.5 Subscription plugins (`/Users/vallahor/projects/ymir_third_party_providers`, read-only)
+### 1.5 Subscription plugins (`../ymir_third_party_providers`, read-only)
 
 - `claude-subscription`: `models.request` gives `GET /v1/models?limit=1000` on
   `https://api.anthropic.com` (`src/claude-subscription/models.zig:5`); the host sends it with

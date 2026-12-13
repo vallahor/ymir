@@ -7,7 +7,7 @@ not that every byte, limit, test or timing matches. Partial names the part still
 For a client-only row, the Zig citation identifies the server boundary, not a client port.
 MCP and sandbox rows are included for inventory continuity only; no probes or changes there.
 
-R = `src/` in `git -C /Users/vallahor/projects/odin/ymir show a0301b53d:<path>`.
+R = `src/` in `git -C <reference-repo> show a0301b53d:<path>`.
 Z = `server/src/` at `58617d93`. Inspect the implementation, not just the test name.
 Each row gives the status, the reason on this route, then its two source sites.
 

@@ -80,7 +80,7 @@ test "settings controls: word_cut preserves path ends and field_width clamps to 
             const spaced = word_cut(c, .ui, "two words here", 20, &buf);
             std.debug.assert(!spaced.cut and std.mem.eql(u8, spaced.text, "two words here"));
 
-            const path = "/Users/vallahor/projects/ymir/ui/app/SettingsPages.zig";
+            const path = "/Users/developer/projects/ymir/ui/app/SettingsPages.zig";
             const cut_path = word_cut(c, .ui, path, 160, &buf);
             std.debug.assert(cut_path.cut);
             std.debug.assert(std.mem.startsWith(u8, cut_path.text, "…"));

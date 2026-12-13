@@ -14,4 +14,4 @@ User 2026-12-01: the plugin must be installed and enabled after the definitive b
 
 ## Fix
 
-The build and install script lives in /Users/vallahor/projects/ymir_third_party_providers (not in ymir). ymir itself gets only generic plugin features (no claude-specific code or script in the ymir repo). User 2026-12-01: plugins can be enabled globally (every project) or per project; the claude-subscription plugin is enabled globally.
+The build and install script lives in ../ymir_third_party_providers (not in ymir). ymir itself gets only generic plugin features (no claude-specific code or script in the ymir repo). User 2026-12-01: plugins can be enabled globally (every project) or per project; the claude-subscription plugin is enabled globally.

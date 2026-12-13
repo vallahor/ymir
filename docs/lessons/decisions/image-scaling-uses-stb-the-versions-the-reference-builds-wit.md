@@ -14,7 +14,7 @@ User 2026-11-29: follow what Odin uses unless zignal is much better. stb (public
 
 ## Fix
 
-Lane C3 copies the three headers from /Users/vallahor/projects/odin/lang/vendor/stb/src (record the Odin lang commit) into a server vendor folder with a comment on source and why; compile one C file with STBI_ONLY_PNG, no stdio; check dimensions with info_from_memory before decode; install the stb licence. build.zig.zon stb (GUI stb_truetype) stays as it is. Reference test read_image_test.odin:72-99 first.
+Lane C3 copies the three headers from <odin-lang>/vendor/stb/src (record the Odin lang commit) into a server vendor folder with a comment on source and why; compile one C file with STBI_ONLY_PNG, no stdio; check dimensions with info_from_memory before decode; install the stb licence. build.zig.zon stb (GUI stb_truetype) stays as it is. Reference test read_image_test.odin:72-99 first.
 
 ## Where
 

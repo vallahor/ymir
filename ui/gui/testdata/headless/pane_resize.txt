@@ -12,9 +12,9 @@ agent {"type": "message_end", "message": {"role": "assistant", "content": [{"typ
 call end_turn
 wait "Show more"
 expect "=Diff"
-shot /Users/vallahor/projects/ymir/.ymir/local/worktrees/yw_d81f8f75551e2aff/.ymir/local/runs/yw_d81f8f75551e2aff/resize_wide.png 0 0 1700 1000 scale 0.5
+shot build/headless-shots/pane_resize-wide.png 0 0 1700 1000 scale 0.5
 size 1000 1000
 wait 300
 expect "=Diff"
 expect "Show more"
-shot /Users/vallahor/projects/ymir/.ymir/local/worktrees/yw_d81f8f75551e2aff/.ymir/local/runs/yw_d81f8f75551e2aff/resize_narrow.png 0 0 1000 1000 scale 1
+shot build/headless-shots/pane_resize-narrow.png 0 0 1000 1000 scale 1

@@ -195,7 +195,7 @@ fn open_test_store(arena: Allocator, tmp: *testing.TmpDir) !sqlite.Db {
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin consent: the global row holds for every root; a project row wins over it" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -221,7 +221,7 @@ test "plugin consent: the global row holds for every root; a project row wins ov
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "plugin consent: a project row that does not decode wins over a global enable" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;

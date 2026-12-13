@@ -1374,7 +1374,7 @@ test "harness procs: the bounded group table reuses an empty group" {
     }
 }
 
-// no reference test: git -C /Users/vallahor/projects/odin/ymir grep -n 'foreground group' a0301b53d -- src
+// no reference test: git -C <reference-repo> grep -n 'foreground group' a0301b53d -- src
 test "harness procs: a foreground group survives its shell but not its run" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

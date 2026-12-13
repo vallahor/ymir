@@ -10,7 +10,7 @@ fn leaf_items(tree: *const Tree, item: dock.Item) []const dock.Item {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock: the default tree is sidebar, chat and views side by side" {
     try testing.expectEqualStrings("Subagent", dock.Item.subagent.label());
     const tree: Tree = .default;
@@ -23,7 +23,7 @@ test "dock: the default tree is sidebar, chat and views side by side" {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock: a tab joins another stack at an index, then reorders in it" {
     var tree: Tree = .default;
     const views = tree.find(.views).leaf;
@@ -47,7 +47,7 @@ test "dock: a tab joins another stack at an index, then reorders in it" {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock: a split puts the dragged tab on the side of the leaf" {
     var tree: Tree = .default;
     const chat = tree.find(.chat).leaf;
@@ -76,7 +76,7 @@ test "dock: a split puts the dragged tab on the side of the leaf" {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock: closing an empty leaf merges its split, and the last leaf stays" {
     var tree: Tree = .default;
     const chat = tree.find(.chat).leaf;
@@ -97,7 +97,7 @@ test "dock: closing an empty leaf merges its split, and the last leaf stays" {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock: limits of the operations" {
     var tree: Tree = .default;
     // Default tree has 3 panels (5 nodes); putting every panel in its own leaf fills NODES_MAX.
@@ -156,7 +156,7 @@ fn expect_shape(expected: []const u8, tree: *const Tree, node: dock.Index) !void
 const RECT: dock.WindowRect = .{ .x = 1600, .y = 120, .width = 400, .height = 500 };
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock floats: a panel floats in its own window and comes back where it was" {
     var tree: Tree = .default;
     const slot = try tree.float(.sidebar, RECT);
@@ -183,7 +183,7 @@ test "dock floats: a panel floats in its own window and comes back where it was"
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock floats: a split leaf comes back beside the node it was beside" {
     var tree: Tree = .default;
     try tree.split(.views, tree.find(.chat).leaf, .bottom);
@@ -198,7 +198,7 @@ test "dock floats: a split leaf comes back beside the node it was beside" {
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock floats: a panel joins a floating window, and all come back when it closes" {
     var tree: Tree = .default;
     const slot = try tree.float(.views, RECT);
@@ -216,7 +216,7 @@ test "dock floats: a panel joins a floating window, and all come back when it cl
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock floats: a home that floats too gives the default place" {
     var tree: Tree = .default;
     try tree.split(.sidebar, tree.find(.views).leaf, .right);
@@ -232,7 +232,7 @@ test "dock floats: a home that floats too gives the default place" {
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock floats: chat floats too; last main panel stays; limits and broken floats" {
     var tree: Tree = .default;
     const chat_slot = try tree.float(.chat, RECT);
@@ -299,7 +299,7 @@ fn expect_same(expected: *const dock.Tree, actual: *const dock.Tree) !void {
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock layouts: floating windows save and load with their place in version 2" {
     var state = state_file.defaults(.{});
     defer state.deinit(gpa);
@@ -332,7 +332,7 @@ test "dock layouts: floating windows save and load with their place in version 2
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock layouts: a version 1 tree loads unchanged, with no floating window" {
     var state = try state_file.parse(gpa,
         \\{"version":1,"dock":{"version":1,"tree":{"root":0,"nodes":[
@@ -350,7 +350,7 @@ test "dock layouts: a version 1 tree loads unchanged, with no floating window" {
     for (saved.floats) |float| try std.testing.expectEqual(dock.Index.none, float.root);
 }
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock layouts: the last tree and a saved layout come back from the state file" {
     var state = state_file.defaults(.{});
     defer state.deinit(gpa);
@@ -370,7 +370,7 @@ test "dock layouts: the last tree and a saved layout come back from the state fi
     }
 }
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock layouts: an unknown version or a broken tree loads no tree and keeps the file" {
     const cases = [_][]const u8{
         \\{"version":1,"layout":{"sidebar_w":300},"dock":{"version":3,"tree":
@@ -411,7 +411,7 @@ test "dock layouts: an unknown version or a broken tree loads no tree and keeps 
 }
 
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
+// the reference repo shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind opens, moves, splits, floats, closes, reopens and persists" {
     const kinds = [_]dock.Item{ .files, .file, .plan, .subagent, .settings };
     for (kinds) |kind| {
@@ -448,7 +448,7 @@ test "dock panels: every tab kind opens, moves, splits, floats, closes, reopens 
 }
 
 // no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no saved dock layouts.
+// the reference repo shows no saved dock layouts.
 test "dock layouts: custom named layouts save, load and preserve their names" {
     var state = state_file.defaults(.{});
     defer state.deinit(gpa);

@@ -13,7 +13,7 @@ fn box(ctx: *ui.Context, tag: []const u8) !ui.metrics.Rect {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock frame: the views split below the chat draw under it in the center" {
     var app: App = .init(gpa);
     defer app.deinit();
@@ -77,7 +77,7 @@ const Fixture = struct {
 };
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock drag: a stack's tabs reorder on its strip" {
     var f: Fixture = undefined;
     try f.init();
@@ -93,7 +93,7 @@ test "dock drag: a stack's tabs reorder on its strip" {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock drag: the panel tab joins the chat's stack through the center hint" {
     var f: Fixture = undefined;
     try f.init();
@@ -123,7 +123,7 @@ fn parent_split(app: *App, item: dock.Item) !dock.Split {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock drag: the sidebar's top edge splits it to the right of the chat" {
     var f: Fixture = undefined;
     try f.init();
@@ -139,7 +139,7 @@ test "dock drag: the sidebar's top edge splits it to the right of the chat" {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock drag: the panel tab splits the views below the chat" {
     var f: Fixture = undefined;
     try f.init();
@@ -154,7 +154,7 @@ test "dock drag: the panel tab splits the views below the chat" {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock drag: the sidebar moves into a split below the views" {
     var f: Fixture = undefined;
     try f.init();
@@ -169,7 +169,7 @@ test "dock drag: the sidebar moves into a split below the views" {
     try std.testing.expect((try box(f.ctx, "sidebar_card")).y > views.y + views.height);
 }
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock layouts: Save layout, Load layout, Delete layout and Reset layout" {
     var f: Fixture = undefined;
     try f.init();
@@ -217,7 +217,7 @@ fn has_row(app: *App, buffer: *[palette_file.ROWS_MAX]palette_file.Row, label: [
     return false;
 }
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock layouts: the last tree comes back at start; a broken one gives the default" {
     var tree: dock.Tree = .default;
     try tree.split(.sidebar, tree.find(.views).leaf, .bottom);
@@ -238,7 +238,7 @@ test "dock layouts: the last tree comes back at start; a broken one gives the de
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock layouts: a drop keeps the new tree as the last tree" {
     var f: Fixture = undefined;
     try f.init();
@@ -256,7 +256,7 @@ fn floating(app: *App, item: dock.Item) !dock.Float {
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock float: a drop outside the main window opens a window for the panel there" {
     var f: Fixture = undefined;
     try f.init();
@@ -281,7 +281,7 @@ test "dock float: a drop outside the main window opens a window for the panel th
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock float: chat floats in its own window, draws, and docks back" {
     var f: Fixture = undefined;
     try f.init();
@@ -305,7 +305,7 @@ test "dock float: chat floats in its own window, draws, and docks back" {
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock float: the New window hint opens a window for the panel" {
     var f: Fixture = undefined;
     try f.init();
@@ -324,7 +324,7 @@ test "dock float: the New window hint opens a window for the panel" {
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock float: the window draws its panel; a drag from it splits the main window" {
     var f: Fixture = undefined;
     try f.init();
@@ -362,7 +362,7 @@ test "dock float: the window draws its panel; a drag from it splits the main win
 }
 
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
+// the reference repo shows one window only (no floating windows).
 test "dock float: closing the window docks the panel back where it was" {
     var f: Fixture = undefined;
     try f.init();
@@ -382,7 +382,7 @@ test "dock float: closing the window docks the panel back where it was" {
 }
 
 // no reference test: git grep -i -E 'dock|split_leaf|layout_save' a0301b53d -- src/gui
-// in /Users/vallahor/projects/odin/ymir shows no dock tree (tabs reorder in one strip only).
+// in the reference repo shows no dock tree (tabs reorder in one strip only).
 test "dock drag: dragging the Git tab to the bottom edge splits and Reset layout restores" {
     var f: Fixture = undefined;
     try f.init();
@@ -410,7 +410,7 @@ test "dock drag: dragging the Git tab to the bottom edge splits and Reset layout
 }
 
 // no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only).
+// the reference repo shows no dock split tree (fixed right panel only).
 test "dock split: dragging a vertical dock divider changes the split ratio and saves it" {
     var f: Fixture = undefined;
     try f.init();
@@ -433,7 +433,7 @@ test "dock split: dragging a vertical dock divider changes the split ratio and s
 }
 
 // no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only); the user
+// the reference repo shows no dock split tree (fixed right panel only); the user
 // asked for the window layout to stay over a restart (lane WX, 2026-12-03).
 test "dock layouts: a split and its divider come back after a restart through the state file" {
     const state_file = @import("state.zig");
@@ -473,7 +473,7 @@ test "dock layouts: a split and its divider come back after a restart through th
 }
 
 // no reference test: git grep -n -i "dock_split" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no dock split tree (fixed right panel only).
+// the reference repo shows no dock split tree (fixed right panel only).
 test "dock split: dragging a horizontal dock divider in a floating window changes its ratio" {
     var f: Fixture = undefined;
     try f.init();
@@ -504,7 +504,7 @@ test "dock split: dragging a horizontal dock divider in a floating window change
 }
 
 // no reference test: git grep -n -i "dock_drop" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no dock drop zones (fixed right panel only).
+// the reference repo shows no dock drop zones (fixed right panel only).
 test "dock split: dropping on a pane outer edge splits it and dropping on its strip joins it" {
     var f: Fixture = undefined;
     try f.init();
@@ -530,7 +530,7 @@ test "dock split: dropping on a pane outer edge splits it and dropping on its st
 }
 
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no dockable tab kinds (fixed right panel only).
+// the reference repo shows no dockable tab kinds (fixed right panel only).
 test "dock panels: every tab kind draws, drags to another strip, splits, floats and closes" {
     const kinds = [_]dock.Item{ .files, .file, .plan, .subagent, .settings };
     inline for (kinds) |kind| {
@@ -585,7 +585,7 @@ test "dock panels: every tab kind draws, drags to another strip, splits, floats 
 }
 
 // no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no saved dock layouts.
+// the reference repo shows no saved dock layouts.
 test "dock layouts: dock_save_named saves under a custom name and lists it in the palette" {
     var app: App = .init(gpa);
     defer app.deinit();
@@ -605,7 +605,7 @@ test "dock layouts: dock_save_named saves under a custom name and lists it in th
 }
 
 // no reference test: git grep -n -i "dock_open" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no dock panels (zig-gui-tabs-dock-freely-like-imgui).
+// the reference repo shows no dock panels (zig-gui-tabs-dock-freely-like-imgui).
 test "dock launcher: + menu items open their own dock panel and second click focuses" {
     var f: Fixture = undefined;
     try f.init();
@@ -659,7 +659,7 @@ fn type_string(t: *Testing, text: []const u8) !void {
 }
 
 // no reference test: git grep -n -i "layout_save" a0301b53d -- src/gui in
-// /Users/vallahor/projects/odin/ymir shows no saved dock layouts or layout name modal.
+// the reference repo shows no saved dock layouts or layout name modal.
 test "dock layouts: palette Save layout opens modal, refuses empty/dup, saves Enter, cancels Esc" {
     var f: Fixture = undefined;
     try f.init();

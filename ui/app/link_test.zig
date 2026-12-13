@@ -419,7 +419,7 @@ test "link: Settings > Plugins with no session lists, trusts and enables for the
 }
 
 // no reference test: git grep -n -i -E 'plugin.*(global|scope)|(global|scope).*plugin'
-// a0301b53d -- src in /Users/vallahor/projects/odin/ymir finds none.
+// a0301b53d -- src in the reference repo finds none.
 test "link: Settings > Plugins sends the chosen scope with trust, enable and disable only" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

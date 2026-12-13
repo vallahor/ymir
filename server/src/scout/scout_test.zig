@@ -4518,7 +4518,7 @@ test "scout tool: render the symbol screenshot" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const checkout = "/Users/vallahor/projects/odin/ymir/.ymir/local/worktrees/yw_5d305c09e8fdf3c8";
+    const checkout = "/Users/dev/projects/reference/.ymir/local/worktrees/yw_5d305c09e8fdf3c8";
     const native_path = checkout ++ "/src/codemode/lua_precheck.odin";
     const result_id = "scout:d1966f4c-0297-43ae-83d2-10d096dac06e:1";
     const target_id = result_id ++ ":t1";
