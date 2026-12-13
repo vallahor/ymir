@@ -1221,7 +1221,8 @@ test "diff lint: assertion_removed flags net assertion loss in _test.zig files o
 
 test "diff lint: stale_codemode_api flags legacy codemode call shapes in literals" {
     try expect_hits(
-        "    const a = \"{\\\"path\\\":\\\"a.zig\\\",\\\"old\\\":\\\"a\\\",\\\"new\\\":\\\"b\\\"}\";",
+        "    const a = \"{\\\"path\\\":\\\"a.zig\\\",\\\"old\\\":\\\"a\\\"," ++
+            "\\\"new\\\":\\\"b\\\"}\";",
         &.{.stale_codemode_api},
     );
     try expect_hits(
@@ -1238,7 +1239,8 @@ test "diff lint: stale_codemode_api flags legacy codemode call shapes in literal
     );
     // Current positional/range shapes and query{offset=} stay clean.
     try expect_hits(
-        "    const ok1 = \"{\\\"path\\\":\\\"a.zig\\\",\\\"lines\\\":[1,1],\\\"replace\\\":\\\"b\\\"}\";",
+        "    const ok1 = \"{\\\"path\\\":\\\"a.zig\\\",\\\"lines\\\":[1,1]," ++
+            "\\\"replace\\\":\\\"b\\\"}\";",
         &.{},
     );
     try expect_hits(
