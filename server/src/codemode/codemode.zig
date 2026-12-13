@@ -9654,8 +9654,11 @@ fn build_delegated_read_table(
     try set_str(ev, out, "text", text_bytes);
     return helpers.text_result(ev, out);
 }
-
-fn parse_outline_or_symbol_items(ev: *Eval, raw_path: []const u8, text_bytes: []const u8) LuaFailure!TableId {
+fn parse_outline_or_symbol_items(
+    ev: *Eval,
+    raw_path: []const u8,
+    text_bytes: []const u8,
+) LuaFailure!TableId {
     const items = try value.new_table(&ev.o, ev.arena, 0, .array);
     var count: usize = 0;
     // Parse outline TOON rows: symbols[N]{kind,name,lines,...}:\n  fn,alpha,1-5,...
@@ -9685,7 +9688,8 @@ fn parse_outline_or_symbol_items(ev: *Eval, raw_path: []const u8, text_bytes: []
                 while (fit.next()) |cell| : (ci += 1) {
                     if (ci >= ncols) break;
                     const cname = cols[ci];
-                    if (std.mem.eql(u8, cname, "lines")) {
+                    const OutlineCol = enum { lines };
+                    if (std.meta.stringToEnum(OutlineCol, cname) == .lines) {
                         if (std.mem.findScalar(u8, cell, '-')) |dash| {
                             const f = std.fmt.parseInt(i64, cell[0..dash], 10) catch 0;
                             const l = std.fmt.parseInt(i64, cell[dash + 1 ..], 10) catch f;
@@ -9720,8 +9724,15 @@ fn parse_outline_or_symbol_items(ev: *Eval, raw_path: []const u8, text_bytes: []
         const colon = std.mem.lastIndexOfScalar(u8, loc, ':') orelse continue;
         const span = loc[colon + 1 ..];
         const dash = std.mem.findScalar(u8, span, '-');
-        const first = std.fmt.parseInt(i64, if (dash) |d| span[0..d] else span, 10) catch continue;
-        const last = if (dash) |d| (std.fmt.parseInt(i64, span[d + 1 ..], 10) catch first) else first;
+        const first = std.fmt.parseInt(
+            i64,
+            if (dash) |d| span[0..d] else span,
+            10,
+        ) catch continue;
+        const last = if (dash) |d|
+            (std.fmt.parseInt(i64, span[d + 1 ..], 10) catch first)
+        else
+            first;
         const row_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
         try set_str(ev, row_tbl, "name", sym_name);
         try set_str(ev, row_tbl, "path", if (colon > 0) loc[0..colon] else raw_path);
@@ -9899,7 +9910,12 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     }
                 }
                 if (out_vals.len > 0 and out_vals[0].kind == .string) {
-                    const wrapped = try wrap_delegated_read_text(ev, raw_p, out_vals[0], is_def_read);
+                    const wrapped = try wrap_delegated_read_text(
+                        ev,
+                        raw_p,
+                        out_vals[0],
+                        is_def_read,
+                    );
                     return lib.ret1(ev, wrapped);
                 }
                 return out_vals;

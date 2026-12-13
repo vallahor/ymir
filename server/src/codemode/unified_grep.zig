@@ -2474,7 +2474,10 @@ test "unified_grep: paths array searches multiple files and folders with dedup" 
     // Reject path + paths together and empty paths.
     try testing.expectError(
         error.InvalidRequest,
-        parse_request_json(arena, "{\"pattern\":\"target\",\"path\":\"a.zig\",\"paths\":[\"b.zig\"]}"),
+        parse_request_json(
+            arena,
+            "{\"pattern\":\"target\",\"path\":\"a.zig\",\"paths\":[\"b.zig\"]}",
+        ),
     );
     try testing.expectError(
         error.InvalidRequest,

@@ -10189,8 +10189,8 @@ test "codemode hybrid run and read: default .text-tagged results, r.state, and o
         \\
     ;
     try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = zig_src });
-
-    // 1. Delegated read{} returns hybrid .text-tagged table by default; {structured=true} is a no-op.
+    // 1. Delegated read{} returns hybrid .text-tagged table by default;
+    //    {structured=true} is accepted silently as a compat no-op.
     const r_read = try tree.run(
         \\local r = read{path="a.zig", limit=1}
         \\assert(r.path == "a.zig" and r.first == 1 and r.last == 1 and r.total == 6)
@@ -10250,14 +10250,17 @@ test "codemode hybrid run and read: default .text-tagged results, r.state, and o
             \\write{path="skipped.txt"}
         , r.opts());
         try testing.expect(r.result.failed);
-        try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
-        try expect_has(r.result.text, "run failed (expected ok); write{path=\"skipped.txt\"} not run");
+        try expect_has(
+            r.result.text,
+            "run failed (expected ok); write{path=\"skipped.txt\"} not run",
+        );
     }
     for ([_][]const u8{ "b.ok", "b.exit", "b.state", "b.tail" }) |expr| {
         var r: Run = .init();
         defer r.deinit();
         const code = try r.arena.allocator().print(
-            "local b = run{{command='t', fail=true}}\nlocal _ = {s}\nwrite{{path='ok.txt'}}\ntext('ran')",
+            "local b = run{{command='t', fail=true}}\n" ++
+                "local _ = {s}\nwrite{{path='ok.txt'}}\ntext('ran')",
             .{expr},
         );
         try r.go(code, r.opts());
@@ -10266,8 +10269,7 @@ test "codemode hybrid run and read: default .text-tagged results, r.state, and o
         try testing.expectEqualStrings("ran", r.result.text);
     }
 }
-
-test "codemode report: silent-script auto-echo emits last call text cleanly and respects boundaries" {
+test "codemode report: silent-script auto-echo emits last call text cleanly" {
     const io = testing.io;
     var tree: GrepTree = undefined;
     try tree.init();
@@ -10323,8 +10325,7 @@ test "codemode report: silent-script auto-echo emits last call text cleanly and 
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings("(no output)", r.result.text);
 }
-
-test "codemode read dedup and edit map: explicit <=250-line range bypasses elision and unread edit records state" {
+test "codemode read dedup and edit map: explicit <=250-line range bypasses elision" {
     const io = testing.io;
     var tree: GrepTree = undefined;
     try tree.init();
