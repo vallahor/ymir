@@ -18,6 +18,7 @@ const USAGE =
     \\       ymir-server antigravity usage
     \\       ymir-server --run --root DIR --session ID [--backend ymir|fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
+    \\       ymir-server acp [--state DIR] [--backend ymir|fake]
     \\       ymir-server update --check
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
     \\
@@ -38,6 +39,7 @@ const Command = enum {
     @"--run",
     @"--host",
     @"net-relay",
+    acp,
     update,
     @"--version",
     @"--help",
@@ -106,6 +108,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .antigravity => return ymir_server.backend.usage.run(init, rest, out, err),
         .@"--run" => return ymir_server.runner.process.run(init, rest, out, err),
         .@"--host" => return ymir_server.host.serve.run(init, rest, out, err),
+        .acp => return ymir_server.runner.acp_server.run(init, rest, out, err),
         .@"net-relay" => return ymir_server.sandbox.relay.run(io, rest, err),
         .update => {
             const repo = ymir_server.release_repo;

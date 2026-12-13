@@ -111,6 +111,7 @@ pub const runner = struct {
     pub const agent = @import("runner/agent.zig");
     pub const folders = @import("runner/folders.zig");
     pub const process = @import("runner/process.zig");
+    pub const acp_server = @import("runner/acp_server.zig");
     pub const claude = @import("runner/claude.zig");
     pub const backend_driver = @import("runner/backend_driver.zig");
     pub const coordination = @import("runner/coordination.zig");
@@ -356,6 +357,8 @@ test {
     _ = runner.folders;
     _ = runner.process;
     _ = @import("runner/process_test.zig");
+    _ = runner.acp_server;
+    _ = @import("runner/acp_server_test.zig");
     _ = runner.coordination;
     _ = runner.message_log;
     _ = runner.session_catalog;
