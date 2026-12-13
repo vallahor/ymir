@@ -64,7 +64,11 @@ pub const BoxOptions = struct {
     tag: []const u8 = "",
     /// What the box is to a screen reader; the components set it.
     semantic: command.Semantic = .none,
+    /// Explicit stored semantic accessibility state flags. Merged with `states` and focus.
+    semantic_state: command.SemanticState = .{},
     accessible_label: []const u8 = "",
+    /// Stored accessible value (for example, a text field's text or slider reading).
+    accessible_value: []const u8 = "",
     states: States = .{},
     direction: Direction = .row,
     width: Sizing = .fit,
@@ -119,6 +123,8 @@ pub const Wrap = enum(u8) { words, newlines, none };
 
 pub const LabelOptions = struct {
     accessible_label: []const u8 = "",
+    /// Optional explicit semantic role; null uses `.link` when `link` is non-empty else `.text`.
+    semantic: ?command.Semantic = null,
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
@@ -280,8 +286,35 @@ pub const Exact = struct {
     offset_y: f32 = 0,
 };
 
+/// Derives stored semantic state from explicit overrides, visual states, and current focus.
+pub fn semantic_state_of(
+    ctx: *const Context,
+    id: Id,
+    options: BoxOptions,
+) command.SemanticState {
+    var sem = options.semantic_state;
+    sem.disabled = sem.disabled or options.states.disabled;
+    sem.focused = sem.focused or options.states.focus or (id != .none and ctx.focus == id);
+    sem.invalid = sem.invalid or options.states.invalid;
+    if (options.states.on) {
+        switch (options.semantic) {
+            .tab, .choice, .radio, .list_item, .menu_item, .tree_item, .row, .cell => {
+                sem.selected = true;
+            },
+            .toggle, .checkbox, .button => {
+                sem.on = true;
+            },
+            else => {
+                if (!sem.selected) sem.on = true;
+            },
+        }
+    }
+    return sem;
+}
+
 /// Opens a box as `box_open` does, with the exact lengths of `exact`.
 pub fn box_open_exact(ctx: *Context, id: Id, options: BoxOptions, exact: Exact) Error!void {
+    const parent = ctx.scope.getLastOrNull() orelse .none;
     var declaration = box_declaration(ctx, options);
     if (exact.left) |left| declaration.layout.padding.left = left;
     if (exact.right) |right| declaration.layout.padding.right = right;
@@ -289,9 +322,16 @@ pub fn box_open_exact(ctx: *Context, id: Id, options: BoxOptions, exact: Exact) 
     if (exact.bottom) |bottom| declaration.layout.padding.bottom = bottom;
     if (exact.gap) |gap| declaration.layout.child_gap = gap;
     declaration.clip.child_offset.y = exact.offset_y;
+    const value = if (options.accessible_value.len > 0)
+        try ctx.add_text(options.accessible_value)
+    else
+        @import("event.zig").Span.empty;
     try ctx.open(id, declaration, .{
+        .parent = parent,
         .semantic = options.semantic,
+        .semantic_state = semantic_state_of(ctx, id, options),
         .label = try ctx.add_text(options.accessible_label),
+        .value = value,
         .states = options.states,
         .color = options.fill,
         .border_color = options.border_color,
@@ -302,10 +342,18 @@ pub fn box_open_exact(ctx: *Context, id: Id, options: BoxOptions, exact: Exact) 
 }
 
 fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba) Error!void {
+    const parent = ctx.scope.getLastOrNull() orelse .none;
     const tag = try ctx.add_tag(id, options.tag);
+    const value = if (options.accessible_value.len > 0)
+        try ctx.add_text(options.accessible_value)
+    else
+        @import("event.zig").Span.empty;
     try ctx.open(id, box_declaration(ctx, options), .{
+        .parent = parent,
         .semantic = options.semantic,
+        .semantic_state = semantic_state_of(ctx, id, options),
         .label = try ctx.add_text(options.accessible_label),
+        .value = value,
         .states = options.states,
         .color = options.fill,
         .fill_override = fill orelse options.fill_override,
@@ -321,7 +369,6 @@ fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba
         .tag = tag,
     });
 }
-
 /// Opens a box; the elements until `box_end` are in it and in its id scope.
 pub fn box_begin(ctx: *Context, src: SourceLocation, options: BoxOptions) Error!Id {
     const id = try ctx.make_id(src, options.key);
@@ -336,6 +383,7 @@ pub fn box_end(ctx: *Context) void {
 /// A text in the open box.
 pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: LabelOptions) Error!Id {
     const id = try ctx.make_id(src, options.key);
+    const parent = ctx.scope.getLastOrNull() orelse .none;
     const tag = try ctx.add_tag(id, options.tag);
     const no_link: @import("event.zig").Span = .empty;
     const link = if (options.link.len > 0) try ctx.add_text(options.link) else no_link;
@@ -348,7 +396,8 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
             .none => .none,
         },
     }, .{
-        .semantic = if (link.len > 0) .link else .text,
+        .parent = parent,
+        .semantic = options.semantic orelse if (link.len > 0) .link else .text,
         .label = try ctx.add_text(options.accessible_label),
         .role = options.role,
         .type_style = options.type_style,

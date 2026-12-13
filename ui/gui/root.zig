@@ -27,7 +27,7 @@ pub const memory_pressure = @import("memory_pressure.zig");
 pub const pacing = @import("pacing.zig");
 pub const process_metrics = @import("process_metrics.zig");
 pub const apple_speech = @import("apple_speech.zig");
-
+pub const a11y_platform = @import("a11y_platform.zig");
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
     _ = font;
@@ -59,4 +59,6 @@ test {
     _ = memory_pressure;
     _ = process_metrics;
     _ = apple_speech;
+    _ = a11y_platform;
+    _ = @import("a11y_platform_test.zig");
 }

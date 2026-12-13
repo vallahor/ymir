@@ -473,6 +473,22 @@ pub const Semantic = enum(u8) {
     status,
 };
 
+/// Stored semantic accessibility state flags for an element in one frame.
+pub const SemanticState = packed struct(u8) {
+    /// Checked or active toggle state (toggle, checkbox, toggle button).
+    on: bool = false,
+    /// Selected item state (tab, radio, choice, list item, menu item, tree item).
+    selected: bool = false,
+    /// Control is disabled and does not accept input.
+    disabled: bool = false,
+    /// Element currently holds keyboard focus.
+    focused: bool = false,
+    /// Disclosure, collapsible section, tree item, or menu trigger is expanded.
+    expanded: bool = false,
+    /// Input value failed validation.
+    invalid: bool = false,
+    _padding: u2 = 0,
+};
 /// A complete label reserves whole device pixels. Adjacent spans use fractional
 /// advances so a color or emphasis change does not move the rest of the line.
 pub const TextWidth = enum { label, advance };
@@ -525,8 +541,12 @@ pub const IconSize = enum(u2) {
 /// What a command carries beyond Clay's data. A box and its texts each have one.
 pub const UserData = struct {
     id: Id = .none,
+    parent: Id = .none,
     semantic: Semantic = .none,
+    semantic_state: SemanticState = .{},
     label: Span = .empty,
+    /// Stored accessible value (for example, text field contents) in `frame.text`.
+    value: Span = .empty,
     states: style.States = .{},
     role: metrics.TextRole = .ui,
     type_style: metrics.TypeStyle = .normal,

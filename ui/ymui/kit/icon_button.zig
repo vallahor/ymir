@@ -64,7 +64,9 @@ pub const Shape = enum(u8) {
 pub const Options = struct {
     key: Key = .none,
     tag: []const u8 = "",
-    /// Empty: the name of the icon for the control shape, none for the others.
+    /// Accessible name for assistive technology; overrides `accessible_label` and tooltip fallback.
+    accessible_name: []const u8 = "",
+    /// Empty: falls back to `tooltip_text`, then the icon tag name.
     accessible_label: []const u8 = "",
     shape: Shape = .control,
     variant: Button.Variant = .icon,
@@ -72,7 +74,6 @@ pub const Options = struct {
     /// The side of the fixed and row shapes, in the frame's unit.
     side: f32 = 0,
     semantic: command.Semantic = .button,
-    /// Where the icon sits in the control shape.
     align_x: element.Align = .center,
     /// Null: the radius of the style.
     radius: ?metrics.Radius = null,
@@ -195,6 +196,14 @@ pub fn button(
     return (try draw(ctx, id, icon, options)).fired();
 }
 
+/// Resolves the accessible name of an icon button across all shapes.
+pub fn resolved_accessible_name(icon: command.Icon, options: Options) []const u8 {
+    if (options.accessible_name.len > 0) return options.accessible_name;
+    if (options.accessible_label.len > 0) return options.accessible_label;
+    if (options.tooltip_text.len > 0) return options.tooltip_text;
+    return @tagName(icon);
+}
+
 /// The button under `id`, and its input: Enter or Space fires it while it holds the focus.
 pub fn draw(
     ctx: *Context,
@@ -224,7 +233,8 @@ pub fn draw(
     var box: element.BoxOptions = .{
         .tag = options.tag,
         .semantic = options.semantic,
-        .accessible_label = options.accessible_label,
+        .semantic_state = .{ .on = options.on, .disabled = inert },
+        .accessible_label = resolved_accessible_name(icon, options),
         .align_x = .center,
         .align_y = .center,
     };
@@ -237,11 +247,9 @@ pub fn draw(
             const style_id = options.variant.style();
             resolved = try element.resolve_hover(ctx, @src(), id, style_id, states);
             const side = side_of(&ctx.metrics, options.size);
-            if (box.accessible_label.len == 0) box.accessible_label = @tagName(icon);
             box.width = if (pixel) .{ .fixed = side } else .fit;
             box.height = if (pixel) .{ .fixed = side } else .fit;
             box.padding = if (pixel) .none else .xs;
-            box.gap = .xs;
             box.overlay_border = true;
             box.align_x = options.align_x;
         },
@@ -297,6 +305,7 @@ pub fn draw(
             progress.icon_size_of(options.size)
         else if (row_shape or draw_icon == .close) .small else .medium;
         _ = try element.label(ctx, @src(), if (face) |f| f.glyph else draw_icon.glyph(), .{
+            .semantic = .none,
             .color = resolved.text(),
             .opacity = if (control) resolved.look.text_opacity else 255,
             .mods = if (control) resolved.focus_mark(&ctx.metrics) else .{},

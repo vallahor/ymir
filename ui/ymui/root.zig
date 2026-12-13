@@ -10,8 +10,8 @@ pub const clay = @import("clay.zig");
 pub const metrics = @import("metrics.zig");
 pub const event = @import("event.zig");
 pub const command = @import("command.zig");
+pub const a11y = @import("a11y.zig");
 pub const id = @import("id.zig");
-pub const state = @import("state.zig");
 pub const context = @import("context.zig");
 pub const element = @import("element.zig");
 pub const elements = @import("elements.zig");
@@ -289,4 +289,5 @@ test {
     _ = @import("kit/edit_menu.zig");
     _ = @import("selection.zig");
     _ = @import("kit_test.zig");
+    _ = @import("a11y_test.zig");
 }

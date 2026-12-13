@@ -52,6 +52,10 @@ pub fn label(field: TextField, text: []const u8) TextField {
     return next;
 }
 
+/// Alias for `label`: sets the accessible name for assistive technology.
+pub fn accessible_name(field: TextField, text: []const u8) TextField {
+    return field.label(text);
+}
 pub fn tag(field: TextField, name: []const u8) TextField {
     var next = field;
     next.look.tag = name;
@@ -262,10 +266,9 @@ fn lower(ctx: *Context, window: *elements.Window, id: Id, node: elements.Element
     const look = &field.look;
     look.key = .{ .number = @backingInt(id) };
     if (meta.tag.len > 0) look.tag = meta.tag;
-    look.accessible_label = if (meta.label.len > 0) meta.label else look.accessible_label orelse "";
+    if (meta.label.len > 0) look.accessible_label = meta.label;
     if (meta.role_set) look.role = meta.role;
     if (meta.type_style != .normal) look.type_style = meta.type_style;
-    if (meta.width != .fit) look.width = meta.width;
     if (meta.height != .fit) look.height = meta.height;
     look.disabled = look.disabled or meta.disabled;
     if (meta.tab_index != 0) look.tab_index = meta.tab_index;
@@ -739,6 +742,23 @@ pub const Presentation = enum(u8) {
 };
 
 pub const EscapeKey = enum(u8) { deselect, clear };
+
+/// Resolves the accessible name for a text field, falling back cleanly when no placeholder exists.
+pub fn resolved_accessible_name(
+    ctx: *const Context,
+    options: FieldOptions,
+    masked: bool,
+) []const u8 {
+    if (options.accessible_label) |explicit| {
+        if (explicit.len > 0) return explicit;
+    }
+    if (options.placeholder.len > 0) return options.placeholder;
+    const row_title = ctx.settings_row_title();
+    if (row_title.len > 0) return row_title;
+    if (masked) return "Password";
+    if (options.multiline) return "Text area";
+    return "Text field";
+}
 
 pub const FieldOptions = struct {
     accessible_label: ?[]const u8 = null,
@@ -1304,6 +1324,8 @@ pub fn draw_field(
         .invalid = options.invalid,
     });
     const fixed_height = line_height * @as(f32, @floatFromInt(lines)) + inset_y * 2;
+    const parent_id = ctx.scope.getLastOrNull() orelse .none;
+    const accessible_label_text = resolved_accessible_name(ctx, options, masked);
     var tree = elements.open(ctx);
     defer tree.close();
     var box_el = elements.div()
@@ -1314,7 +1336,7 @@ pub fn draw_field(
         .disabled(options.disabled)
         .tag(options.tag)
         .semantic(.text_field)
-        .accessible_label(options.accessible_label orelse options.placeholder)
+        .accessible_label(accessible_label_text)
         .px(padding_x)
         .py(padding_y)
         .w(options.width)
@@ -1328,7 +1350,22 @@ pub fn draw_field(
         box_el = box_el.style(.input);
         if (options.fill) |fill_token| box_el = box_el.bg(fill_token);
     }
+    const data_before = ctx.data.items.len;
     var field_tree = try tree.begin(ctx, box_el);
+    const value_span = if (!masked and buffer.len > 0)
+        try ctx.add_text(buffer.bytes[0..buffer.len])
+    else
+        @import("../event.zig").Span.empty;
+    for (ctx.data.items[data_before..]) |*item| {
+        if (item.id != id) continue;
+        item.parent = parent_id;
+        item.value = value_span;
+        item.semantic_state = .{
+            .disabled = options.disabled,
+            .focused = hit.focused,
+            .invalid = options.invalid,
+        };
+    }
     const row_offset: f32 = @floatFromInt(caret_line - edit.top_line);
     const leading = (line_height - label_height) / 2;
     const ink_anchor: command.InkAnchor = if (ctx.options.form_ink_alignment and
