@@ -10091,7 +10091,9 @@ test "codemode dispatch: tolerant mcp and builtin/plugin lookup with ambiguity r
         .{ .stop = &stop },
     );
     try testing.expect(amb_res.failed);
-    try testing.expect(std.mem.indexOf(u8, amb_res.text, "ambiguous helper 'CollideHelper'") != null);
+    try testing.expect(
+        std.mem.indexOf(u8, amb_res.text, "ambiguous helper 'CollideHelper'") != null,
+    );
     try testing.expect(std.mem.indexOf(u8, amb_res.text, "collideHelper") != null);
     try testing.expect(std.mem.indexOf(u8, amb_res.text, "collide_helper") != null);
 }

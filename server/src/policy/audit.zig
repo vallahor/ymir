@@ -537,7 +537,7 @@ test "V2B: write_credential_egress scrubs secrets from summary, answered_by, and
     try testing.expect(std.mem.indexOf(u8, row.note, vault.REDACTED_MARKER) != null);
 }
 
-test "audit: existing session db with legacy user_bypass table opens and queries policy_event cleanly" {
+test "audit: session db with legacy user_bypass table opens and queries policy_event" {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -553,7 +553,8 @@ test "audit: existing session db with legacy user_bypass table opens and queries
     try db.exec(
         \\CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
         \\ item TEXT NOT NULL, author TEXT NOT NULL, client TEXT NOT NULL DEFAULT '',
-        \\ cwd TEXT NOT NULL, command TEXT NOT NULL, exit INTEGER, ended_at INTEGER NOT NULL DEFAULT 0)
+        \\ cwd TEXT NOT NULL, command TEXT NOT NULL, exit INTEGER,
+        \\ ended_at INTEGER NOT NULL DEFAULT 0)
     );
     try db.exec(
         \\INSERT INTO user_bypass (at, item, author, client, cwd, command, exit, ended_at)

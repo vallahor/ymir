@@ -12282,7 +12282,13 @@ fn attach_global_dispatch(ev: *Eval, stdlib_keys_len: usize) LuaFailure!void {
     const vals = ev.o.tables.items(.vals)[g_idx].items;
     for (keys[stdlib_keys_len..], vals[stdlib_keys_len..]) |k, v| {
         if (k.kind != .string or v.kind == .nil) continue;
-        try value.raw_set_str(&ev.o, ev.arena, targets, value.as_str(&ev.o, k), value.bool_value(true));
+        try value.raw_set_str(
+            &ev.o,
+            ev.arena,
+            targets,
+            value.as_str(&ev.o, k),
+            value.bool_value(true),
+        );
     }
     for ([_][]const u8{ "text", "fmt", "store" }) |extra| {
         if (value.raw_get_str(&ev.o, ev.globals, extra).kind != .nil) {
