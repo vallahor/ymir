@@ -3,7 +3,7 @@
 This list holds the work that the Zig ymir does not need to be usable. Each item names its size (S, M, L)
 and the decision or the default that is on file. Do these items with the Zig ymir itself.
 
-Last update: 2026-11-23.
+Last update: 2026-12-13.
 
 ## User interface
 
@@ -12,8 +12,6 @@ Last update: 2026-11-23.
 - **Screen reader tree** (L). Build a tree each frame from the elements that have a semantic role. Add a
   platform adapter (NSAccessibility on macOS, UIA on Windows) and a diff between frames. Also missing: a name
   for icon buttons, a stored on and selected state, and a name for a text field without a placeholder.
-- **GUI fonts for CJK and emoji** (M). Today these draw as a tofu box of the right width.
-- **GUI image commands** (S). They draw a plain fill.
 - **GUI role sizes** (S). The sizes are fixed.
 - **Diff toolbar ink check** (S, not a release blocker). `diff-size-changes-ink-px` at 1×
   expects 56×14 but measures 56×13 on Mocha. At 2× it measures the expected 111×26.
@@ -24,7 +22,6 @@ Last update: 2026-11-23.
   to 112 pixels. Keep the original check and records. A future fix needs pre-blend coverage
   or an equivalent measurement, not a looser RGB cutoff.
 - **Timeline paging** (L). Fetch only the visible window of a very long session from the server.
-- **`x-ymir/lua_display`** (L). A decision skips it.
 - **Settings palette UX** (S). A choice closes the palette. The better match comes first, a command or a
   setting; a tie keeps the commands first. Up and Down wrap at the ends.
 - **Real-terminal checks**. Test kitty (OSC 66, mode 2027, Shift+Enter) and Ctrl+Z in a real shell.
@@ -42,7 +39,6 @@ Last update: 2026-11-23.
   first turn (`docs/design/codex-backend.md`).
 - **H22 rare gap** (S). A notice skips the hold, but a restart reloads its run as held. If its told mark
   fails, the notice goes only at the next restart.
-- **`run_summary` table** (S). Nothing fills it.
 - **`files/*` methods in schema-v1**. These wait for a spec update.
 - **`worker_quota_confirm`** (L). The default is A: leave it as it is.
 - **Masking on the Claude child** (M). The default is A: do as the reference server does. Option B: hide the
@@ -79,10 +75,6 @@ Last update: 2026-11-23.
   enabling by default: native latency microbench (< 5 ms/file, < 150 ms repo scan) plus paired A/B/C
   runs tracking 0-violation completion, hidden-rule shortcut counts, rounds/tool calls/first-edit
   position, rework rate, and cost per clean pass.
-- **Smoke log** (S). With `> file 2>&1`, the build runner writes stderr at offset 0 and hides the first ok
-  lines. A pipe shows all of them.
-- **Gate without `YMIR_FFF_LIB`** (S). The gate does not test the fff search backend.
-- **libfff copy on another volume** (S). No test covers it.
 - **`zig-pkg` per worktree** (S). The default is B: leave it as it is. Each worktree fetches about 260 MB.
 - **Old worktrees and `/tmp`**. `yw_46b5c27d003cf985` is not merged and has 7 uncommitted files.
   `yw_5898a29a23a006af` has no unique work and can go. `/tmp/aud`, `/tmp/yp0` and `/tmp/p9probe-o` hold

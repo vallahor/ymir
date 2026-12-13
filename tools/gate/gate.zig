@@ -34,6 +34,183 @@ pub const FFF_LIBRARY = switch (builtin.os.tag) {
     else => "libfff_c.so",
 };
 const PATH_SEPARATOR = if (builtin.os.tag == .windows) ";" else ":";
+/// Where the gate resolved its fff shared library candidate.
+pub const FffSource = enum {
+    flag,
+    env,
+    repo_bin,
+    gate_cache,
+};
+
+/// Resolved fff library path, its source, and whether the file exists on disk.
+pub const FffResolution = struct {
+    path: []const u8,
+    source: FffSource,
+    exists: bool,
+};
+
+/// Resolves the fff library path: `--fff`, else non-empty `YMIR_FFF_LIB`, else
+/// `<repo>/zig-out/bin/<FFF_LIBRARY>`, else `<cache>/ymir-gate/current/<FFF_LIBRARY>`.
+pub fn resolve_fff(
+    arena: Allocator,
+    io: Io,
+    environ: *const std.process.Environ.Map,
+    flag_fff: []const u8,
+    repo: []const u8,
+    cache: []const u8,
+) error{OutOfMemory}!FffResolution {
+    const cwd = Io.Dir.cwd();
+    if (flag_fff.len > 0) {
+        return .{
+            .path = flag_fff,
+            .source = .flag,
+            .exists = common.exists(io, cwd, flag_fff),
+        };
+    }
+    if (environ.get("YMIR_FFF_LIB")) |lib| {
+        if (lib.len > 0) {
+            return .{
+                .path = lib,
+                .source = .env,
+                .exists = common.exists(io, cwd, lib),
+            };
+        }
+    }
+    const local_fff = try common.join(arena, &.{ repo, "zig-out", "bin", FFF_LIBRARY });
+    if (common.exists(io, cwd, local_fff)) {
+        return .{
+            .path = local_fff,
+            .source = .repo_bin,
+            .exists = true,
+        };
+    }
+    const cache_fff = try common.join(arena, &.{ cache, "ymir-gate", "current", FFF_LIBRARY });
+    return .{
+        .path = cache_fff,
+        .source = .gate_cache,
+        .exists = common.exists(io, cwd, cache_fff),
+    };
+}
+
+/// Action taken when hard-linking `libfff` into the gate root returns an error.
+pub const LinkAction = enum {
+    copy_fallback,
+    missing,
+    fail,
+};
+
+/// Maps a hard-link error to whether staging should fall back to an atomic file copy.
+pub fn link_error_action(err: Io.Dir.HardLinkError) LinkAction {
+    return switch (err) {
+        error.CrossDevice,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.OperationUnsupported,
+        error.LinkQuotaExceeded,
+        error.PathAlreadyExists,
+        => .copy_fallback,
+        error.FileNotFound => .missing,
+        else => .fail,
+    };
+}
+
+/// How `stage_fff` placed the library inside the gate root.
+pub const StageMethod = enum {
+    hard_link,
+    copied,
+};
+
+/// Outcome of staging the fff shared library into the isolated gate root.
+pub const StageOutcome = union(enum) {
+    staged: struct {
+        path: []const u8,
+        method: StageMethod,
+    },
+    missing,
+    failed: []const u8,
+};
+
+/// Copies `source_path` to `tmp_path` and atomically renames it onto `dest_path`.
+fn copy_file_atomic(
+    io: Io,
+    source_path: []const u8,
+    dest_path: []const u8,
+    tmp_path: []const u8,
+) !void {
+    const cwd = Io.Dir.cwd();
+    try cwd.copyFile(source_path, cwd, tmp_path, io, .{ .replace = true });
+    errdefer cwd.deleteFile(io, tmp_path) catch |err|
+        std.log.warn("gate: temporary fff file {s} not removed: {t}", .{ tmp_path, err });
+    try cwd.rename(tmp_path, cwd, dest_path, io);
+}
+
+/// Stages `source_path` as `<dest_dir>/<FFF_LIBRARY>` by hard-linking first and falling back
+/// to an atomic copy across volumes or when hard-linking is unavailable.
+pub fn stage_fff(
+    arena: Allocator,
+    io: Io,
+    source_path: []const u8,
+    dest_dir: []const u8,
+) error{OutOfMemory}!StageOutcome {
+    const cwd = Io.Dir.cwd();
+    if (!common.exists(io, cwd, source_path)) return .missing;
+    cwd.createDirPath(io, dest_dir) catch |err| return .{ .failed = @errorName(err) };
+    const dest_path = try common.join(arena, &.{ dest_dir, FFF_LIBRARY });
+    const tmp_path = try common.join(arena, &.{ dest_dir, ".tmp." ++ FFF_LIBRARY });
+    cwd.hardLink(source_path, cwd, dest_path, io, .{}) catch |err| switch (link_error_action(err)) {
+        .copy_fallback => {
+            copy_file_atomic(io, source_path, dest_path, tmp_path) catch |copy_err|
+                return .{ .failed = @errorName(copy_err) };
+            return .{ .staged = .{ .path = dest_path, .method = .copied } };
+        },
+        .missing => return .missing,
+        .fail => return .{ .failed = @errorName(err) },
+    };
+    return .{ .staged = .{ .path = dest_path, .method = .hard_link } };
+}
+
+/// How `apply_step_fff` configured `YMIR_FFF_LIB` in the isolated step environment.
+pub const StepFffMode = enum {
+    staged,
+    direct,
+    unset,
+};
+
+/// Result of applying a resolved fff library to the gate step environment.
+pub const StepFffApplied = struct {
+    mode: StepFffMode,
+    path: ?[]const u8,
+};
+
+/// Configures `YMIR_FFF_LIB` on `env`: stages an existing library into `<root>/.fff` (falling
+/// back to the resolved path if staging fails) and unsets `YMIR_FFF_LIB` when no library exists.
+pub fn apply_step_fff(
+    arena: Allocator,
+    io: Io,
+    env: *std.process.Environ.Map,
+    fff: FffResolution,
+    root: []const u8,
+) error{OutOfMemory}!StepFffApplied {
+    if (!fff.exists) {
+        _ = env.swapRemove("YMIR_FFF_LIB");
+        return .{ .mode = .unset, .path = null };
+    }
+    const stage_dir = try common.join(arena, &.{ root, ".fff" });
+    switch (try stage_fff(arena, io, fff.path, stage_dir)) {
+        .staged => |s| {
+            try env.put("YMIR_FFF_LIB", s.path);
+            return .{ .mode = .staged, .path = s.path };
+        },
+        .missing => {
+            _ = env.swapRemove("YMIR_FFF_LIB");
+            return .{ .mode = .unset, .path = null };
+        },
+        .failed => {
+            try env.put("YMIR_FFF_LIB", fff.path);
+            return .{ .mode = .direct, .path = fff.path };
+        },
+    }
+}
 
 /// The gate steps, in the order they run.
 pub const Step = enum {
@@ -179,10 +356,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     var out_buffer: [4096]u8 = undefined;
     var err_buffer: [1024]u8 = undefined;
-    var out_file = Io.File.stdout().writer(io, &out_buffer);
-    var err_file = Io.File.stderr().writer(io, &err_buffer);
+    var out_file = Io.File.stdout().writerStreaming(io, &out_buffer);
+    var err_file = Io.File.stderr().writerStreaming(io, &err_buffer);
     const output: common.Output = .{ .out = &out_file.interface, .err = &err_file.interface };
-
     const options = parse_options(args) catch {
         try output.print_err(USAGE, .{});
         return 2;
@@ -229,15 +405,7 @@ fn gate(
     const sha = commit[0..8];
     const cache = try common.user_cache_dir(arena, environ) orelse
         return fatal(output, "no user cache folder: set HOME (LOCALAPPDATA on Windows)", .{});
-    const fff = if (options.fff.len > 0)
-        options.fff
-    else if (environ.get("YMIR_FFF_LIB")) |lib|
-        lib
-    else blk: {
-        const local_fff = try common.join(arena, &.{ repo, "zig-out", "bin", FFF_LIBRARY });
-        if (common.exists(io, cwd, local_fff)) break :blk local_fff;
-        break :blk try common.join(arena, &.{ cache, "ymir-gate", "current", FFF_LIBRARY });
-    };
+    const fff = try resolve_fff(arena, io, environ, options.fff, repo, cache);
 
     const out_root = if (options.out.len > 0)
         options.out
@@ -273,7 +441,7 @@ const Places = struct {
     commit: []const u8,
     out: []const u8,
     root: []const u8,
-    fff: []const u8,
+    fff: FffResolution,
 };
 
 fn gate_in_root(
@@ -316,10 +484,9 @@ fn gate_in_root(
     });
     try e.print("root {s}\nfff {s}{s}\n", .{
         root,
-        fff,
-        if (common.exists(io, cwd, fff)) "" else " (missing)",
+        fff.path,
+        if (fff.exists) "" else " (missing)",
     });
-    try write_file(output, io, try common.join(arena, &.{ out, "env.txt" }), env_text.written());
 
     // Run the disk check first, in-process, before cloning or compiling anything.
     if (options.steps.contains(.disk)) {
@@ -390,8 +557,7 @@ fn gate_in_root(
         }) catch |err| return fatal(output, "safe-root: {s}", .{safe_root.describe(err)});
     }
     var env = try isolate_step_env(arena, environ, home, tmp, state_dir);
-    try env.put("YMIR_FFF_LIB", fff);
-    // The zig cache stays where it was (by default under the old HOME), so the clone does not
+    _ = try apply_step_fff(arena, io, &env, fff, root);
     // fetch and build every package again.
     if (env.get("ZIG_GLOBAL_CACHE_DIR") == null) {
         const zig_env = try common.run(arena, io, &.{ options.zig, "env" }, .{
@@ -716,4 +882,192 @@ test "gate: step environment isolates YMIR_STATE_DIR and drops state db" {
     try std.testing.expectEqualStrings("/gate/.state", env.get("YMIR_STATE_DIR").?);
     try std.testing.expectEqual(@as(?[]const u8, null), env.get("YMIR_STATE_DB"));
     try std.testing.expectEqual(@as(?[]const u8, null), env.get("YMIR_PROC_OWNER"));
+}
+
+test "gate: resolve_fff fallback order when YMIR_FFF_LIB is unset or empty" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const repo = try common.join(arena, &.{ base, "repo" });
+    const cache = try common.join(arena, &.{ base, "cache" });
+    const repo_bin = try common.join(arena, &.{ repo, "zig-out", "bin" });
+    const cache_cur = try common.join(arena, &.{ cache, "ymir-gate", "current" });
+    const repo_fff = try common.join(arena, &.{ repo_bin, FFF_LIBRARY });
+    const cache_fff = try common.join(arena, &.{ cache_cur, FFF_LIBRARY });
+
+    var empty_env: std.process.Environ.Map = .init(arena);
+
+    // 1. Nothing present and YMIR_FFF_LIB unset -> cache fallback marked missing.
+    const missing = try resolve_fff(arena, io, &empty_env, "", repo, cache);
+    try std.testing.expectEqual(FffSource.gate_cache, missing.source);
+    try std.testing.expectEqualStrings(cache_fff, missing.path);
+    try std.testing.expect(!missing.exists);
+
+    // 2. Cached libfff exists while YMIR_FFF_LIB is unset -> resolves to cache path.
+    try Io.Dir.cwd().createDirPath(io, cache_cur);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = cache_fff, .data = "cache-fff" });
+    const from_cache = try resolve_fff(arena, io, &empty_env, "", repo, cache);
+    try std.testing.expectEqual(FffSource.gate_cache, from_cache.source);
+    try std.testing.expectEqualStrings(cache_fff, from_cache.path);
+    try std.testing.expect(from_cache.exists);
+
+    // 3. Repo zig-out/bin libfff exists -> preferred over cache when YMIR_FFF_LIB is unset/empty.
+    try Io.Dir.cwd().createDirPath(io, repo_bin);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = repo_fff, .data = "repo-fff" });
+    const from_repo = try resolve_fff(arena, io, &empty_env, "", repo, cache);
+    try std.testing.expectEqual(FffSource.repo_bin, from_repo.source);
+    try std.testing.expectEqualStrings(repo_fff, from_repo.path);
+    try std.testing.expect(from_repo.exists);
+
+    try empty_env.put("YMIR_FFF_LIB", "");
+    const from_repo_empty_env = try resolve_fff(arena, io, &empty_env, "", repo, cache);
+    try std.testing.expectEqual(FffSource.repo_bin, from_repo_empty_env.source);
+    try std.testing.expectEqualStrings(repo_fff, from_repo_empty_env.path);
+    try std.testing.expect(from_repo_empty_env.exists);
+
+    // 4. Explicit YMIR_FFF_LIB and --fff override fallbacks in order.
+    const env_fff = try common.join(arena, &.{ base, "env-" ++ FFF_LIBRARY });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = env_fff, .data = "env-fff" });
+    try empty_env.put("YMIR_FFF_LIB", env_fff);
+    const from_env = try resolve_fff(arena, io, &empty_env, "", repo, cache);
+    try std.testing.expectEqual(FffSource.env, from_env.source);
+    try std.testing.expectEqualStrings(env_fff, from_env.path);
+    try std.testing.expect(from_env.exists);
+
+    const flag_fff = try common.join(arena, &.{ base, "flag-" ++ FFF_LIBRARY });
+    const from_flag = try resolve_fff(arena, io, &empty_env, flag_fff, repo, cache);
+    try std.testing.expectEqual(FffSource.flag, from_flag.source);
+    try std.testing.expectEqualStrings(flag_fff, from_flag.path);
+    try std.testing.expect(!from_flag.exists);
+}
+
+test "gate: apply_step_fff clears YMIR_FFF_LIB when missing and stages when present" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const repo = try common.join(arena, &.{ base, "repo" });
+    const cache = try common.join(arena, &.{ base, "cache" });
+    const gate_root = try common.join(arena, &.{ base, "gate-root" });
+
+    var parent_env: std.process.Environ.Map = .init(arena);
+    const missing = try resolve_fff(arena, io, &parent_env, "", repo, cache);
+    try std.testing.expect(!missing.exists);
+
+    var step_env: std.process.Environ.Map = .init(arena);
+    try step_env.put("YMIR_FFF_LIB", "/stale/path");
+    const applied_missing = try apply_step_fff(arena, io, &step_env, missing, gate_root);
+    try std.testing.expectEqual(StepFffMode.unset, applied_missing.mode);
+    try std.testing.expectEqual(@as(?[]const u8, null), applied_missing.path);
+    try std.testing.expectEqual(@as(?[]const u8, null), step_env.get("YMIR_FFF_LIB"));
+
+    const repo_bin = try common.join(arena, &.{ repo, "zig-out", "bin" });
+    const repo_fff = try common.join(arena, &.{ repo_bin, FFF_LIBRARY });
+    try Io.Dir.cwd().createDirPath(io, repo_bin);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = repo_fff, .data = "libfff-payload-v1" });
+
+    const resolved = try resolve_fff(arena, io, &parent_env, "", repo, cache);
+    try std.testing.expect(resolved.exists);
+    const applied = try apply_step_fff(arena, io, &step_env, resolved, gate_root);
+    try std.testing.expectEqual(StepFffMode.staged, applied.mode);
+    const staged_path = applied.path.?;
+    try std.testing.expectEqualStrings(staged_path, step_env.get("YMIR_FFF_LIB").?);
+    const staged_bytes = try Io.Dir.cwd().readFileAlloc(io, staged_path, arena, .limited(1024));
+    try std.testing.expectEqualStrings("libfff-payload-v1", staged_bytes);
+}
+
+test "gate: stage_fff hard-links on same volume and falls back to atomic copy across volumes" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const src_v1 = try common.join(arena, &.{ base, "src-v1" });
+    const src_v2 = try common.join(arena, &.{ base, "src-v2" });
+    const dest_dir = try common.join(arena, &.{ base, "staged" });
+    const tmp_file = try common.join(arena, &.{ dest_dir, ".tmp." ++ FFF_LIBRARY });
+
+    try std.testing.expectEqual(
+        LinkAction.copy_fallback,
+        link_error_action(error.CrossDevice),
+    );
+    try std.testing.expectEqual(
+        LinkAction.copy_fallback,
+        link_error_action(error.OperationUnsupported),
+    );
+    try std.testing.expectEqual(
+        LinkAction.copy_fallback,
+        link_error_action(error.PathAlreadyExists),
+    );
+    try std.testing.expectEqual(
+        LinkAction.missing,
+        link_error_action(error.FileNotFound),
+    );
+
+    // Missing source returns .missing without creating destination file.
+    const missing_res = try stage_fff(arena, io, src_v1, dest_dir);
+    try std.testing.expectEqual(StageOutcome.missing, missing_res);
+
+    // Same-volume fresh target uses hard link.
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = src_v1, .data = "libfff-v1" });
+    const first = try stage_fff(arena, io, src_v1, dest_dir);
+    const first_staged = switch (first) {
+        .staged => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(StageMethod.hard_link, first_staged.method);
+    const bytes_v1 = try Io.Dir.cwd().readFileAlloc(io, first_staged.path, arena, .limited(1024));
+    try std.testing.expectEqualStrings("libfff-v1", bytes_v1);
+    if (builtin.os.tag != .windows) {
+        const stat = try Io.Dir.cwd().statFile(io, first_staged.path, .{});
+        try std.testing.expect(stat.nlink >= 2);
+    }
+
+    // Existing destination causes hardLink PathAlreadyExists -> atomic copy fallback replaces it.
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = src_v2, .data = "libfff-v2-copied" });
+    const second = try stage_fff(arena, io, src_v2, dest_dir);
+    const second_staged = switch (second) {
+        .staged => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(StageMethod.copied, second_staged.method);
+    const bytes_v2 = try Io.Dir.cwd().readFileAlloc(io, second_staged.path, arena, .limited(1024));
+    try std.testing.expectEqualStrings("libfff-v2-copied", bytes_v2);
+    try std.testing.expect(!common.exists(io, .cwd(), tmp_file));
+
+    // Original src_v1 must remain untouched after atomic replacement of the staged target.
+    const src_v1_after = try Io.Dir.cwd().readFileAlloc(io, src_v1, arena, .limited(1024));
+    try std.testing.expectEqualStrings("libfff-v1", src_v1_after);
+
+    // Direct copy_file_atomic replaces target cleanly and cleans up on missing source.
+    const direct_dest = try common.join(arena, &.{ dest_dir, "direct-" ++ FFF_LIBRARY });
+    const direct_tmp = try common.join(arena, &.{ dest_dir, ".tmp.direct" });
+    try copy_file_atomic(io, src_v1, direct_dest, direct_tmp);
+    const direct_bytes = try Io.Dir.cwd().readFileAlloc(io, direct_dest, arena, .limited(1024));
+    try std.testing.expectEqualStrings("libfff-v1", direct_bytes);
+    try std.testing.expect(!common.exists(io, .cwd(), direct_tmp));
+
+    const nonexistent = try common.join(arena, &.{ base, "does-not-exist" });
+    try std.testing.expectError(
+        error.FileNotFound,
+        copy_file_atomic(io, nonexistent, direct_dest, direct_tmp),
+    );
+    try std.testing.expect(!common.exists(io, .cwd(), direct_tmp));
+    const preserved = try Io.Dir.cwd().readFileAlloc(io, direct_dest, arena, .limited(1024));
+    try std.testing.expectEqualStrings("libfff-v1", preserved);
 }

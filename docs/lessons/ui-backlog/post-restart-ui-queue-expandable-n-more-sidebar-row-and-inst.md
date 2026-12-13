@@ -1,8 +1,8 @@
 # Post-restart UI queue: expandable +N more sidebar row and instant Model/Full access popups
 
 - Created: 2026-12-09
-- Updated: 2026-12-09
-- Verified: not yet
+- Updated: 2026-12-13
+- Verified: 2026-12-13 (landed on main: clickable "+N more" / "Show less" pagination in `ui/app/sidebar.zig`; Full access skips `palette_load` in `ui/app/app.zig` and Model refreshes asynchronously via `begin_palette_load_async` in `ui/app/link.zig`)
 
 ## Symptom
 

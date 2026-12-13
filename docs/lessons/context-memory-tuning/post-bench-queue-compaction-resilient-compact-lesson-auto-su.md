@@ -1,8 +1,8 @@
 # Post-bench queue: compaction-resilient compact lesson auto-surfacing (n=2, no hide)
 
 - Created: 2026-12-07
-- Updated: 2026-12-07
-- Verified: not yet
+- Updated: 2026-12-13
+- Verified: partial 2026-12-13 (top-2 compact lesson hints with `dedupe_key` slot guard and `on_fold` reset landed in `server/src/lessons/hints.zig` and `server/src/runner/note_sources.zig`; optional MCP Skills Extension SEP-2640 evaluation remains pending)
 
 ## Symptom
 
@@ -21,4 +21,5 @@ Hiding a surfaced memory after first display fails when folding drops earlier tu
 ## Where
 
 - `server/src/agent/keeper.zig`
-- `server/src/lessons`
+- `server/src/lessons/hints.zig`
+- `server/src/runner/note_sources.zig`

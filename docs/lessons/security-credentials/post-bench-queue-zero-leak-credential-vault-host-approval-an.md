@@ -1,8 +1,8 @@
 # Post-bench queue: zero-leak credential vault, host approval, and streaming redaction
 
 - Created: 2026-12-07
-- Updated: 2026-12-07
-- Verified: not yet
+- Updated: 2026-12-13
+- Verified: 2026-12-13 (landed on main in `server/src/vault/`: AES-GCM + AAD in `crypto.zig`/`store.zig`, opaque handles and host/placement egress approval in `handles.zig`/`egress.zig`, 2-layer streaming and multi-form redaction in `redact.zig`, and chained subagent grants in `grants.zig`)
 
 ## Symptom
 
@@ -21,5 +21,12 @@ Passing raw secret strings into agent execution instead of opaque handles inject
 
 ## Where
 
+- `server/src/vault/root.zig`
+- `server/src/vault/crypto.zig`
+- `server/src/vault/store.zig`
+- `server/src/vault/handles.zig`
+- `server/src/vault/egress.zig`
+- `server/src/vault/redact.zig`
+- `server/src/vault/grants.zig`
 - `server/src/policy/gate.zig`
 - `server/src/sandbox`

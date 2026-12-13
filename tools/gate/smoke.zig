@@ -186,14 +186,37 @@ const Ctx = struct {
     }
 };
 
+/// Streaming stdout/stderr writers so redirecting `> file 2>&1` shares the OS file offset and
+/// appends sequentially instead of positional stderr writes overwriting offset 0.
+const StreamWriters = struct {
+    out_file: Io.File.Writer,
+    err_file: Io.File.Writer,
+
+    fn init(
+        io: Io,
+        stdout: Io.File,
+        stderr: Io.File,
+        out_buffer: []u8,
+        err_buffer: []u8,
+    ) StreamWriters {
+        return .{
+            .out_file = stdout.writerStreaming(io, out_buffer),
+            .err_file = stderr.writerStreaming(io, err_buffer),
+        };
+    }
+
+    fn output(streams: *StreamWriters) common.Output {
+        return .{ .out = &streams.out_file.interface, .err = &streams.err_file.interface };
+    }
+};
+
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
     var out_buffer: [4096]u8 = undefined;
     var err_buffer: [4096]u8 = undefined;
-    var out_file = Io.File.stdout().writer(io, &out_buffer);
-    var err_file = Io.File.stderr().writer(io, &err_buffer);
-    const out: common.Output = .{ .out = &out_file.interface, .err = &err_file.interface };
+    var streams = StreamWriters.init(io, .stdout(), .stderr(), &out_buffer, &err_buffer);
+    const out = streams.output();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) {
         try out.print_err("{s}", .{USAGE});
@@ -1956,4 +1979,43 @@ test "smoke: the root names, the version line and the loopback URL" {
     try testing.expectEqual(null, loopback_url("listening on http://127.0.0.1:/v1"));
     try testing.expectEqualStrings("61732", match_word("ready unix:61732", "ready unix:").?);
     try testing.expectEqual(null, match_word("ready unix:a b", "ready unix:"));
+}
+
+test "smoke: streaming stdout and stderr append when redirected to the same file" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const log_file = try tmp.dir.createFile(io, "smoke.log", .{ .read = true });
+    defer log_file.close(io);
+
+    var out_buffer: [128]u8 = undefined;
+    var err_buffer: [128]u8 = undefined;
+    var streams = StreamWriters.init(io, log_file, log_file, &out_buffer, &err_buffer);
+    const out = streams.output();
+
+    try out.print("ok   first check\n", .{});
+    try out.print("ok   second check\n", .{});
+    try out.print_err("error: late diagnostic\n", .{});
+    try out.print("ok   third check\n", .{});
+
+    // A second streaming writer on the same open file description (such as a build runner sharing
+    // fd 2 under `> file 2>&1`) must also append at the advanced OS offset, not offset 0.
+    var runner_buffer: [64]u8 = undefined;
+    var runner_err = log_file.writerStreaming(io, &runner_buffer);
+    try runner_err.interface.writeAll("runner stderr tail\n");
+    try runner_err.interface.flush();
+
+    const got = try tmp.dir.readFileAlloc(io, "smoke.log", arena, .limited(4096));
+    try testing.expectEqualStrings(
+        "ok   first check\n" ++
+            "ok   second check\n" ++
+            "error: late diagnostic\n" ++
+            "ok   third check\n" ++
+            "runner stderr tail\n",
+        got,
+    );
 }

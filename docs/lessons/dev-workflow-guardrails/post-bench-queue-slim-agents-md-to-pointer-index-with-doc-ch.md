@@ -1,8 +1,8 @@
 # Post-bench queue: slim AGENTS.md to pointer index with doc_check cap and lean dev skills
 
 - Created: 2026-12-07
-- Updated: 2026-12-07
-- Verified: not yet
+- Updated: 2026-12-13
+- Verified: partial 2026-12-13 (root `AGENTS.md` slimmed to 53 lines and `AGENTS_MD_MAX_LINES = 55` enforced in `tools/gate/doc_check.zig`; subfolder `AGENTS.md` pointers and additional dev skills remain pending)
 
 ## Symptom
 

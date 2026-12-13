@@ -1,8 +1,8 @@
 # Post-bench codemode prompt payload and JIT teaching queue
 
 - Created: 2026-12-07
-- Updated: 2026-12-07
-- Verified: not yet
+- Updated: 2026-12-13
+- Verified: partial 2026-12-13 (JIT `signature()`/`contract()` discovery, per-session discovery dedup in `server/src/codemode/discovery.zig`, `Error:`/`Next step:` guidance, and `lean` prompt variant in `server/src/codemode/description.zig` landed on main; hard `<2048`-char default always-on description cap remains pending)
 
 ## Symptom
 
@@ -19,3 +19,6 @@ Post-BENCH-WF queue (bench-validated): 1) Cap always-on codemode description (<2
 ## Where
 
 - `server/src/codemode/codemode.zig`
+- `server/src/codemode/description.zig`
+- `server/src/codemode/discovery.zig`
+- `server/src/codemode/capability_search.zig`
