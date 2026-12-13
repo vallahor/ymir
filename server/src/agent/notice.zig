@@ -5,6 +5,51 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Operational notice categories that can be toggled independently in settings.
+pub const Category = enum(u8) {
+    cache_misses,
+    cache_warming,
+    compaction_costs,
+    reasoning_drops,
+
+    pub fn parse(name: []const u8) ?Category {
+        return std.meta.stringToEnum(Category, name);
+    }
+};
+
+/// Per-category toggles controlling noisy operational notices without changing cached prompts.
+pub const Toggles = struct {
+    cache_misses: bool = true,
+    cache_warming: bool = true,
+    compaction_costs: bool = true,
+    reasoning_drops: bool = true,
+
+    pub const all_on: Toggles = .{};
+    pub const all_off: Toggles = .{
+        .cache_misses = false,
+        .cache_warming = false,
+        .compaction_costs = false,
+        .reasoning_drops = false,
+    };
+
+    pub fn enabled(toggles: Toggles, category: Category) bool {
+        return switch (category) {
+            .cache_misses => toggles.cache_misses,
+            .cache_warming => toggles.cache_warming,
+            .compaction_costs => toggles.compaction_costs,
+            .reasoning_drops => toggles.reasoning_drops,
+        };
+    }
+
+    pub fn set(toggles: *Toggles, category: Category, on: bool) void {
+        switch (category) {
+            .cache_misses => toggles.cache_misses = on,
+            .cache_warming => toggles.cache_warming = on,
+            .compaction_costs => toggles.compaction_costs = on,
+            .reasoning_drops => toggles.reasoning_drops = on,
+        }
+    }
+};
 /// Hex characters.
 pub const NONCE_LEN = 8;
 
@@ -97,4 +142,22 @@ test "notice: tag puts the nonce in each notice head; intro names it" {
     const nonce = make(testing.io, &buffer);
     try testing.expectEqual(@as(usize, NONCE_LEN), nonce.len);
     for (nonce) |c| try testing.expect(std.ascii.isHex(c) and !std.ascii.isUpper(c));
+}
+
+test "notice: category enum and toggles filter each operational notice independently" {
+    try testing.expectEqual(Category.cache_misses, Category.parse("cache_misses").?);
+    try testing.expectEqual(Category.cache_warming, Category.parse("cache_warming").?);
+    try testing.expectEqual(Category.compaction_costs, Category.parse("compaction_costs").?);
+    try testing.expectEqual(Category.reasoning_drops, Category.parse("reasoning_drops").?);
+    try testing.expectEqual(@as(?Category, null), Category.parse("unknown"));
+
+    var toggles: Toggles = .all_on;
+    for (std.enums.values(Category)) |cat| try testing.expect(toggles.enabled(cat));
+    toggles.set(.cache_misses, false);
+    toggles.set(.reasoning_drops, false);
+    try testing.expect(!toggles.enabled(.cache_misses));
+    try testing.expect(toggles.enabled(.cache_warming));
+    try testing.expect(toggles.enabled(.compaction_costs));
+    try testing.expect(!toggles.enabled(.reasoning_drops));
+    try testing.expect(!Toggles.all_off.enabled(.cache_warming));
 }

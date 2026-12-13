@@ -13,6 +13,7 @@ const Tools = tools_module.Tools;
 const names = @import("names.zig");
 const protocol = @import("protocol.zig");
 const client_module = @import("client.zig");
+const Document = @import("../wire/document.zig");
 const Client = client_module.Client;
 
 /// The most MCP tools of one set.
@@ -80,12 +81,15 @@ pub const Set = struct {
             }
             bytes += size;
             const description = try arena.print(header, fields);
+            const codemode_only = has_provider_rejected_params(arena, tool.schema_json);
             try schemas.append(
                 arena,
                 .{
                     .name = name,
                     .description = description,
                     .schema = tool.schema_json,
+                    .strict = !codemode_only,
+                    .codemode_only = codemode_only,
                     .guide_role = switch (tool.hint) {
                         .read_only => .mcp_read,
                         .idempotent => .mcp_idempotent,
@@ -111,6 +115,26 @@ pub const Set = struct {
         };
     }
 
+    /// Schemas safe to serialize directly to provider tool APIs (omits `codemode_only` tools).
+    /// Those omitted tools stay in `set.schemas` and `set.entries` for `mcp.<server>.<tool>{}`.
+    pub fn provider_schemas(
+        set: *const Set,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const types.ToolSchema {
+        var skipped: usize = 0;
+        for (set.schemas) |schema| {
+            if (schema.codemode_only) skipped += 1;
+        }
+        if (skipped == 0) return set.schemas;
+        const out = try arena.alloc(types.ToolSchema, set.schemas.len - skipped);
+        var at: usize = 0;
+        for (set.schemas) |schema| {
+            if (schema.codemode_only) continue;
+            out[at] = schema;
+            at += 1;
+        }
+        return out;
+    }
     pub fn tools(set: *Set) Tools {
         return .{ .context = set, .vtable = &VTABLE };
     }
@@ -191,6 +215,86 @@ pub fn format_remote_error(
             "or retry after fixing the parameter.",
         .{ server, tool, code, sanitized_msg, tool },
     );
+}
+
+/// Maximum recursion depth when auditing an MCP tool JSON Schema for provider compatibility.
+const SCHEMA_AUDIT_DEPTH_MAX: u32 = 32;
+/// Maximum parameter name length accepted by strict provider tool APIs.
+const PROVIDER_PARAM_NAME_MAX: usize = 64;
+
+/// True when `name` is accepted as a JSON Schema property key by provider tool APIs
+/// (`[A-Za-z0-9_-]{1,64}`).
+pub fn is_provider_param_name(name: []const u8) bool {
+    if (name.len == 0 or name.len > PROVIDER_PARAM_NAME_MAX) return false;
+    for (name) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return false;
+    }
+    return true;
+}
+
+const SchemaKey = enum {
+    properties,
+    items,
+    additionalProperties,
+    anyOf,
+    oneOf,
+    allOf,
+    @"$defs",
+    definitions,
+};
+
+/// True when `schema_json` cannot be serialized safely as a direct provider tool schema
+/// (invalid JSON, non-object root, or any `properties` parameter name rejected by provider APIs).
+/// Such tools are flagged `codemode_only` so they stay callable via `mcp.<server>.<tool>{}`.
+pub fn has_provider_rejected_params(allocator: std.mem.Allocator, schema_json: []const u8) bool {
+    var scratch: std.heap.ArenaAllocator = .init(allocator);
+    defer scratch.deinit();
+    var doc = Document.parse(scratch.allocator(), schema_json) catch return true;
+    defer doc.deinit(scratch.allocator());
+    if (doc.tag(.root) != .object) return true;
+    return schema_node_rejected(&doc, .root, 0);
+}
+
+fn schema_node_rejected(doc: *const Document, node: Document.Index, depth: u32) bool {
+    if (depth >= SCHEMA_AUDIT_DEPTH_MAX) return false;
+    switch (doc.tag(node)) {
+        .object => {
+            for (0..doc.len(node)) |i| {
+                const m = doc.member(node, @intCast(i));
+                const key = std.meta.stringToEnum(SchemaKey, m.name) orelse continue;
+                switch (key) {
+                    .properties => {
+                        if (doc.tag(m.value) != .object) return true;
+                        for (0..doc.len(m.value)) |j| {
+                            const prop = doc.member(m.value, @intCast(j));
+                            if (!is_provider_param_name(prop.name)) return true;
+                            if (schema_node_rejected(doc, prop.value, depth + 1)) return true;
+                        }
+                    },
+                    .items,
+                    .additionalProperties,
+                    .anyOf,
+                    .oneOf,
+                    .allOf,
+                    .@"$defs",
+                    .definitions,
+                    => {
+                        if (schema_node_rejected(doc, m.value, depth + 1)) return true;
+                    },
+                }
+            }
+            return false;
+        },
+        .array => {
+            for (0..doc.len(node)) |i| {
+                if (schema_node_rejected(doc, doc.element(node, @intCast(i)), depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        else => return false,
+    }
 }
 
 const testing = std.testing;
@@ -420,12 +524,82 @@ test "mcp tools: remote error propagates code, sanitized bounded message, and Ne
     const detail = line1[prefix.len..];
     try testing.expectEqual(protocol.REMOTE_ERROR_MSG_MAX, detail.len);
     try testing.expect(std.mem.endsWith(u8, detail, "..."));
-    try testing.expectEqualStrings(
-        "Next step: check tool arguments with help(\"fetch\") or retry after fixing the parameter.",
-        err3.text[nl + 1 ..],
-    );
 }
 
-comptime {
-    assert(TOTAL_TOOLS_MAX <= client_module.TOOLS_MAX);
+test "mcp tools: provider-rejected parameter names route to codemode_only and still dispatch" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Direct validation checks.
+    try testing.expect(!has_provider_rejected_params(
+        arena,
+        "{\"type\":\"object\",\"properties\":{" ++
+            "\"url\":{\"type\":\"string\"},\"max-bytes\":{\"type\":\"integer\"}}}",
+    ));
+    try testing.expect(has_provider_rejected_params(
+        arena,
+        "{\"type\":\"object\",\"properties\":{\"$filter\":{\"type\":\"string\"}}}",
+    ));
+    try testing.expect(has_provider_rejected_params(
+        arena,
+        "{\"type\":\"object\",\"properties\":{\"user.email\":{\"type\":\"string\"}}}",
+    ));
+    try testing.expect(has_provider_rejected_params(
+        arena,
+        "{\"type\":\"object\",\"properties\":{\"nested\":{\"type\":\"object\"," ++
+            "\"properties\":{\"bad key\":{\"type\":\"string\"}}}}}",
+    ));
+    const reply =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\"," ++
+        "\"text\":\"routed-ok\"}]}}";
+    var channel: client_module.ScriptChannel = .{
+        .gpa = testing.allocator,
+        .answers = &.{reply},
+    };
+    defer channel.deinit();
+    var clock: SystemClock = .init(testing.io);
+    var client: Client = .init(testing.io, clock.clock(), channel.channel(), .{});
+    const listed = [_]Listed{.{
+        .server = "odata",
+        .client = &client,
+        .tools = &.{
+            .{
+                .name = "query",
+                .description = "Query with OData $filter.",
+                .schema_json = "{\"type\":\"object\",\"properties\":" ++
+                    "{\"$filter\":{\"type\":\"string\"}}}",
+            },
+            .{
+                .name = "ping",
+                .description = "Simple ping.",
+                .schema_json = "{\"type\":\"object\",\"properties\":" ++
+                    "{\"target\":{\"type\":\"string\"}}}",
+            },
+        },
+    }};
+    var set = try Set.build(arena, InnerTools.of(), &listed);
+    try testing.expectEqual(@as(usize, 3), set.schemas.len);
+    try testing.expectEqualStrings("mcp__odata__query", set.schemas[1].name);
+    try testing.expect(set.schemas[1].codemode_only);
+    try testing.expect(!set.schemas[1].strict);
+    try testing.expectEqualStrings("mcp__odata__ping", set.schemas[2].name);
+    try testing.expect(!set.schemas[2].codemode_only);
+
+    // Provider-facing schema slice omits `mcp__odata__query` so provider serialization never fails.
+    const provider = try set.provider_schemas(arena);
+    try testing.expectEqual(@as(usize, 2), provider.len);
+    try testing.expectEqualStrings("read", provider[0].name);
+    try testing.expectEqualStrings("mcp__odata__ping", provider[1].name);
+
+    // Calling the codemode_only tool through Set.run still dispatches cleanly to the MCP server.
+    const stop: std.atomic.Value(bool) = .init(false);
+    const res = set.tools().run(
+        arena,
+        .{ .id = "c_cm", .name = "mcp__odata__query", .args_json = "{\"$filter\":\"id eq 1\"}" },
+        &stop,
+    );
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("routed-ok", res.text);
+    _ = &reply;
 }

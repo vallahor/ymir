@@ -79,10 +79,24 @@ const AUTH_TEXTS = [_][]const u8{
 };
 /// The texts of a passing failure (lower case).
 const TRANSIENT_TEXTS = [_][]const u8{
-    "overloaded",    "rate limit",   "rate_limit",     "too many requests", "temporarily",
-    "timed out",     "timeout",      "connection",     "network",           "no answer",
-    "reset by peer", "server error", "internal error", "try again",         "unavailable",
-    "stream ended",  "fetch failed", "unexpected eof", "api_error",
+    "overloaded",           "rate limit",         "rate_limit",      "too many requests",
+    "temporarily",          "timed out",          "timeout",         "connection",
+    "network",              "no answer",          "reset by peer",   "server error",
+    "server_error",         "internal error",     "try again",       "unavailable",
+    "stream ended",         "fetch failed",       "unexpected eof",  "api_error",
+    "malformed_response",   "malformed response", "upstream sse",    "upstream_sse",
+    "ssl handshake failed", "http 525",           "too many tokens", "rate increase",
+    "rate-increase",        "rate_increase",
+};
+
+/// Exact, word-bounded payload-size error markers (lower case).
+const REQUEST_TOO_LARGE_TEXTS = [_][]const u8{
+    "request_too_large",
+    "request too large",
+    "payload too large",
+    "request entity too large",
+    "entity too large",
+    "content too large",
 };
 
 /// The libcurl transfer error codes that pass as transient failures, as in the reference
@@ -140,8 +154,8 @@ pub fn classify(
     limits: Limits,
 ) Allocator.Error!FailClass {
     const lower = try std.ascii.allocLowerString(scratch, body);
-    // A full context is folding's work, not a retry.
-    if (context_full(lower)) return .permanent;
+    // A full context or oversized payload is never retried.
+    if (context_full(lower) or is_request_too_large(status, lower)) return .permanent;
     if (limits.limited or has_any(lower, &QUOTA_TEXTS)) return .quota;
     if (status == 429 and limits.wait_ms > RETRY_CAP_MS) return .quota;
     if (status == 401 or has_any(lower, &AUTH_TEXTS)) return .auth;
@@ -149,9 +163,70 @@ pub fn classify(
     return .permanent;
 }
 
+/// True when `status` is 413 or `body` carries a word-bounded provider payload-size marker.
+/// Loose substrings inside identifiers or unrelated prose (e.g. `my_request_too_large_flag`
+/// or `"the file is too large"`) do not match.
+pub fn is_request_too_large(status: u16, body: []const u8) bool {
+    if (status == 413) return true;
+    for (REQUEST_TOO_LARGE_TEXTS) |needle| {
+        if (has_word_bounded_ci(body, needle)) return true;
+    }
+    return false;
+}
+
+/// True when `text` matches a transient failure marker without matching permanent context or
+/// payload-size limits. Zero-allocation, case-insensitive check for stream error events.
+pub fn is_transient_text(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (context_full_ci(text) or is_request_too_large(0, text)) return false;
+    if (transient_curl_code_ci(text) != null) return true;
+    for (TRANSIENT_TEXTS) |needle| {
+        if (std.ascii.findIgnoreCase(text, needle) != null) return true;
+    }
+    return false;
+}
+
+fn is_ident_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+fn has_word_bounded_ci(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    var offset: usize = 0;
+    while (offset + needle.len <= haystack.len) {
+        const rel = std.ascii.findIgnoreCase(haystack[offset..], needle) orelse return false;
+        const start = offset + rel;
+        const end = start + needle.len;
+        const left_ok = start == 0 or !is_ident_byte(haystack[start - 1]);
+        const right_ok = end == haystack.len or !is_ident_byte(haystack[end]);
+        if (left_ok and right_ok) return true;
+        offset = start + 1;
+    }
+    return false;
+}
+
 fn context_full(lower: []const u8) bool {
     if (std.mem.find(u8, lower, "context") == null) return false;
     return has_any(lower, &.{ "too long", "exceed", "maximum" });
+}
+
+fn context_full_ci(text: []const u8) bool {
+    if (std.ascii.findIgnoreCase(text, "context") == null) return false;
+    for ([_][]const u8{ "too long", "exceed", "maximum" }) |needle| {
+        if (std.ascii.findIgnoreCase(text, needle) != null) return true;
+    }
+    return false;
+}
+
+fn transient_curl_code_ci(text: []const u8) ?TransientCurlCode {
+    var rest = text;
+    for (0..CURL_MARKERS_MAX) |_| {
+        const start = std.ascii.findIgnoreCase(rest, CURL_PREFIX) orelse return null;
+        rest = rest[start + CURL_PREFIX.len ..];
+        const close = std.mem.findScalar(u8, rest, ')') orelse return null;
+        if (parse_transient_curl_code(rest[0..close])) |code| return code;
+    }
+    return null;
 }
 
 fn retryable(status: u16, lower: []const u8) bool {
@@ -810,4 +885,108 @@ test "recover: reference transcript classification cases" {
         const class = try classify(arena, case.status, case.body, case.limits);
         try testing.expectEqual(case.class, class);
     }
+}
+
+test "recover: word-bounded request_too_large avoids false positives" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // True payload-size errors match exact/word-bounded markers or HTTP 413.
+    const matches = [_]struct { status: u16, body: []const u8 }{
+        .{ .status = 413, .body = "Payload error" },
+        .{
+            .status = 400,
+            .body = "{\"type\":\"error\",\"error\":{\"type\":\"request_too_large\"," ++
+                "\"message\":\"Request exceeds max\"}}",
+        },
+        .{ .status = 0, .body = "request_too_large: exceeds maximum size" },
+        .{ .status = 400, .body = "Request Entity Too Large" },
+        .{ .status = 0, .body = "413 Payload Too Large" },
+        .{ .status = 400, .body = "Request too large for model" },
+        .{ .status = 400, .body = "Content Too Large" },
+    };
+    for (matches) |case| {
+        try testing.expect(is_request_too_large(case.status, case.body));
+        try testing.expectEqual(
+            FailClass.permanent,
+            try classify(arena, case.status, case.body, .{}),
+        );
+    }
+    // Loose substrings in identifiers or normal user text do NOT match.
+    const non_matches = [_][]const u8{
+        "my_request_too_large_handler failed",
+        "request_too_large2",
+        "prerequest_too_large",
+        "The compiled Grammar is too large.",
+        "normal user text: the file is too large to read",
+        "request too largeish value",
+        "billing_request_too_large",
+    };
+    for (non_matches) |body| {
+        try testing.expect(!is_request_too_large(400, body));
+        try testing.expect(!is_request_too_large(0, body));
+    }
+
+    // A transient error mentioning an identifier containing request_too_large stays transient.
+    try testing.expectEqual(
+        FailClass.transient,
+        try classify(arena, 503, "my_request_too_large_handler temporarily unavailable", .{}),
+    );
+}
+
+test "recover: expanded transient classes cover malformed, upstream SSE, 525, and throttling" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct { status: u16, body: []const u8, class: FailClass };
+    const cases = [_]Case{
+        .{
+            .status = 0,
+            .body = "MALFORMED_RESPONSE: truncated JSON frame",
+            .class = .transient,
+        },
+        .{
+            .status = 200,
+            .body = "provider returned malformed response",
+            .class = .transient,
+        },
+        .{
+            .status = 200,
+            .body = "upstream SSE stream disconnected unexpectedly",
+            .class = .transient,
+        },
+        .{ .status = 0, .body = "upstream_sse error mid-stream", .class = .transient },
+        .{ .status = 525, .body = "SSL handshake failed", .class = .transient },
+        .{ .status = 0, .body = "HTTP 525: SSL handshake failed", .class = .transient },
+        .{
+            .status = 200,
+            .body = "Too many tokens, please wait before trying again",
+            .class = .transient,
+        },
+        .{ .status = 429, .body = "Too many tokens per minute", .class = .transient },
+        .{ .status = 200, .body = "Rate-increase throttling active", .class = .transient },
+        .{ .status = 0, .body = "throttled due to rapid rate increase", .class = .transient },
+        // Context-full permanent errors stay permanent even if they mention tokens.
+        .{
+            .status = 400,
+            .body = "context length exceeded: too many tokens",
+            .class = .permanent,
+        },
+        .{
+            .status = 0,
+            .body = "context window maximum exceeded: too many tokens",
+            .class = .permanent,
+        },
+    };
+    for (cases) |case| {
+        try testing.expectEqual(case.class, try classify(arena, case.status, case.body, .{}));
+    }
+    try testing.expect(is_transient_text("upstream SSE disconnect"));
+    try testing.expect(is_transient_text("SSL handshake failed"));
+    try testing.expect(is_transient_text("Too many tokens, please slow down"));
+    try testing.expect(is_transient_text("rate-increase limit"));
+    try testing.expect(!is_transient_text("request_too_large: body too big"));
+    try testing.expect(!is_transient_text("context length exceeded: too many tokens"));
 }

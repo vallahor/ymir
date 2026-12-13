@@ -6,6 +6,7 @@ const types = @import("types.zig");
 const stream = @import("stream.zig");
 const descriptor_mod = @import("descriptor.zig");
 const codec = @import("../wire/codec.zig");
+const recover = @import("recover.zig");
 const Document = @import("../wire/document.zig");
 const members = @import("../wire/members.zig");
 
@@ -318,12 +319,18 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
         .@"response.completed", .@"response.incomplete" => {
             const response = stream.get(&doc, root, "response");
             const status = stream.string(&doc, stream.get(&doc, response, "status"));
-            if (std.meta.stringToEnum(enum { failed, cancelled }, status) != null) {
-                const message = stream.string(
-                    &doc,
-                    stream.get(&doc, stream.get(&doc, response, "error"), "message"),
-                );
-                return state.fail(.permanent, if (message.len > 0)
+            if (std.meta.stringToEnum(enum { failed, cancelled }, status)) |bad_status| {
+                const failure = stream.get(&doc, response, "error");
+                const message = stream.string(&doc, stream.get(&doc, failure, "message"));
+                const code = stream.string(&doc, stream.get(&doc, failure, "code"));
+                const class: types.FailClass = if (bad_status == .failed and
+                    !recover.is_request_too_large(0, code) and
+                    !recover.is_request_too_large(0, message) and
+                    (recover.is_transient_text(code) or recover.is_transient_text(message)))
+                    .transient
+                else
+                    .permanent;
+                return state.fail(class, if (message.len > 0)
                     message
                 else
                     "the response did not complete");
@@ -355,11 +362,9 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                 failure = stream.get(&doc, stream.get(&doc, root, "response"), "error");
             const message = stream.string(&doc, stream.get(&doc, failure, "message"));
             const code = stream.string(&doc, stream.get(&doc, failure, "code"));
-            const retryable = std.mem.find(
-                u8,
-                code,
-                "rate_limit",
-            ) != null or std.mem.find(u8, code, "server_error") != null;
+            const retryable = !recover.is_request_too_large(0, code) and
+                !recover.is_request_too_large(0, message) and
+                (recover.is_transient_text(code) or recover.is_transient_text(message));
             try state.fail(if (retryable)
                 .transient
             else
@@ -410,4 +415,32 @@ pub fn usage_of(doc: *const Document, usage: ?Document.Index) types.Usage {
     assert(out.input <= input);
     if (out.reported.input) assert(out.cache_read <= input);
     return out;
+}
+
+const testing = std.testing;
+
+test "providers responses: failed and error events classify transient markers accurately" {
+    var state: stream.State = .init(testing.allocator);
+    defer state.deinit();
+
+    try state.begin();
+    try parse(
+        &state,
+        "{\"type\":\"response.failed\",\"response\":{\"error\":" ++
+            "{\"code\":\"MALFORMED_RESPONSE\",\"message\":\"bad upstream SSE\"}}}",
+    );
+    try testing.expectEqual(@as(usize, 1), state.events.items.len);
+    try testing.expectEqual(types.FailClass.transient, state.events.items[0].@"error".class);
+
+    var state2: stream.State = .init(testing.allocator);
+    defer state2.deinit();
+    try state2.begin();
+    try parse(
+        &state2,
+        "{\"type\":\"response.completed\",\"response\":{\"status\":\"failed\"," ++
+            "\"error\":{\"code\":\"throttled\"," ++
+            "\"message\":\"Too many tokens, please slow down\"}}}",
+    );
+    try testing.expectEqual(@as(usize, 1), state2.events.items.len);
+    try testing.expectEqual(types.FailClass.transient, state2.events.items[0].@"error".class);
 }

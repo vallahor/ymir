@@ -246,10 +246,13 @@ pub fn prune(
             dropped += 1;
         }
     }
-    if (try file_bytes(db) > PRUNE_BYTES) try db.exec("VACUUM");
+    const over_budget = try file_bytes(db) > PRUNE_BYTES;
+    _ = try store.reclaim_open_db(db, .{
+        .force_vacuum = over_budget,
+        .vacuum_freelist_bytes_min = PRUNE_BYTES,
+    });
     return dropped;
 }
-
 /// The size of the file: its pages in use and free.
 fn file_bytes(db: Db) sqlite.Error!i64 {
     var total: i64 = 1;

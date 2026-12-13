@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const types = @import("types.zig");
 const stream = @import("stream.zig");
 const descriptor_mod = @import("descriptor.zig");
+const recover = @import("recover.zig");
 const codec = @import("../wire/codec.zig");
 const Document = @import("../wire/document.zig");
 
@@ -314,14 +315,14 @@ fn flush_images(
 // Stream events
 
 /// The finish reasons that the stream reads; another reason ends the turn.
-const FinishReason = enum { tool_calls, function_call, length, content_filter };
+const FinishReason = enum { tool_calls, function_call, length, content_filter, @"error" };
 
 fn stop_of(reason: ?FinishReason) types.StopReason {
     const known = reason orelse return .end_turn;
     return switch (known) {
         .tool_calls, .function_call => .tool_use,
         .length => .length,
-        .content_filter => .end_turn,
+        .content_filter, .@"error" => .end_turn,
     };
 }
 
@@ -392,6 +393,12 @@ fn choice(state: *stream.State, doc: *const Document, at: Document.Index) stream
                 "filters)",
         );
     }
+    if (known == .@"error") {
+        return state.fail(
+            .transient,
+            "finish_reason: error (upstream SSE stream failed mid-response)",
+        );
+    }
     try state.tool_end_all();
     // The usage chunk comes after the finish reason: the stop waits for it.
     state.pending_stop = stop_of(known);
@@ -405,16 +412,19 @@ pub fn finish_stop(state: *stream.State) stream.Error!void {
 }
 
 fn class_of_event(doc: *const Document, failure: Document.Index) types.FailClass {
+    const kind = stream.string(doc, stream.get(doc, failure, "type"));
+    const code_text = stream.string(doc, stream.get(doc, failure, "code"));
+    var message = stream.string(doc, stream.get(doc, failure, "message"));
+    if (message.len == 0) message = stream.string(doc, failure);
+    if (recover.is_request_too_large(0, kind) or
+        recover.is_request_too_large(0, code_text) or
+        recover.is_request_too_large(0, message)) return .permanent;
     if (stream.integer(doc, stream.get(doc, failure, "code"))) |code| {
         if (code == 429 or code >= 500) return .transient;
     }
-    const kind = stream.string(doc, stream.get(doc, failure, "type"));
-    const code_text = stream.string(doc, stream.get(doc, failure, "code"));
-    const retryable = [_][]const u8{ "rate_limit", "overloaded", "server_error", "timeout" };
-    for (retryable) |word| {
-        if (std.mem.find(u8, kind, word) != null or std.mem.find(u8, code_text, word) != null)
-            return .transient;
-    }
+    if (recover.is_transient_text(kind) or
+        recover.is_transient_text(code_text) or
+        recover.is_transient_text(message)) return .transient;
     return .permanent;
 }
 
@@ -445,4 +455,37 @@ pub fn usage_of(doc: *const Document, usage: Document.Index) types.Usage {
     out.reported.output = stream.integer(doc, stream.get(doc, usage, "completion_tokens")) != null;
     out.cost = stream.number(doc, stream.get(doc, usage, "cost"));
     return out;
+}
+
+const testing = std.testing;
+
+test "providers chat: mid-stream finish_reason error and transient SSE errors classify transient" {
+    var state: stream.State = .init(testing.allocator);
+    defer state.deinit();
+
+    try state.begin();
+    try parse(&state, "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}");
+    try testing.expectEqual(@as(usize, 1), state.events.items.len);
+    try testing.expectEqual(types.FailClass.transient, state.events.items[0].@"error".class);
+
+    var state2: stream.State = .init(testing.allocator);
+    defer state2.deinit();
+    try state2.begin();
+    try parse(
+        &state2,
+        "{\"error\":{\"type\":\"upstream_error\"," ++
+            "\"message\":\"MALFORMED_RESPONSE from upstream SSE\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), state2.events.items.len);
+    try testing.expectEqual(types.FailClass.transient, state2.events.items[0].@"error".class);
+
+    var state3: stream.State = .init(testing.allocator);
+    defer state3.deinit();
+    try state3.begin();
+    try parse(
+        &state3,
+        "{\"error\":{\"type\":\"request_too_large\",\"message\":\"Payload too large\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), state3.events.items.len);
+    try testing.expectEqual(types.FailClass.permanent, state3.events.items[0].@"error".class);
 }

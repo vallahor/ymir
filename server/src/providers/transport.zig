@@ -1392,7 +1392,16 @@ fn attempt(
                     outcome.first_data_ns = @max(1, elapsed(io, start));
                     if (history_timer) |timer| timer.first_ns = timer.offset_ns();
                 }
-                if (event == .@"error") outcome.failed = true;
+                if (event == .@"error") {
+                    if (event.@"error".class == .transient) {
+                        return .{ .failure = .{
+                            .class = .transient,
+                            .message = try arena.dupe(u8, event.@"error".message),
+                            .status = status,
+                        } };
+                    }
+                    outcome.failed = true;
+                }
                 sink.send(named(event, request, descriptor));
             }
         }
@@ -1400,7 +1409,16 @@ fn attempt(
     parser.end_input();
     while (try parser.next()) |events| {
         for (events) |event| {
-            if (event == .@"error") outcome.failed = true;
+            if (event == .@"error") {
+                if (event.@"error".class == .transient) {
+                    return .{ .failure = .{
+                        .class = .transient,
+                        .message = try arena.dupe(u8, event.@"error".message),
+                        .status = status,
+                    } };
+                }
+                outcome.failed = true;
+            }
             sink.send(named(event, request, descriptor));
         }
     }

@@ -11,12 +11,13 @@ framing: Framing,
 /// Bytes not yet split into lines; `position` is the first unread byte.
 input: std.ArrayList(u8) = .empty,
 position: u32 = 0,
+/// First byte in `input` not yet scanned for a line feed (`position <= scan_pos <= input.len`).
+scan_pos: u32 = 0,
 /// The data of the frame being assembled (SSE) or the last frame given out.
 data: std.ArrayList(u8) = .empty,
 has_data: bool = false,
 total: u64 = 0,
 ended: bool = false,
-
 pub const Framing = enum { sse, ndjson };
 
 /// The most bytes of one frame (a Responses item with its encrypted reasoning fits).
@@ -46,17 +47,17 @@ pub fn push(framer: *Framer, gpa: std.mem.Allocator, bytes: []const u8) Error!vo
         const rest = framer.input.items[framer.position..];
         @memmove(framer.input.items[0..rest.len], rest);
         framer.input.shrinkRetainingCapacity(rest.len);
+        assert(framer.scan_pos >= framer.position);
+        framer.scan_pos -= framer.position;
         framer.position = 0;
     }
     if (framer.input.items.len + bytes.len > FRAME_BYTES_MAX + 2) {
-        // A line longer than a frame can never complete.
-        if (std.mem.findScalar(u8, framer.input.items, '\n') == null and
+        // Bytes in `input[position..scan_pos]` already contain no newline.
+        if (std.mem.findScalar(u8, framer.input.items[framer.scan_pos..], '\n') == null and
             std.mem.findScalar(u8, bytes, '\n') == null) return error.FrameTooLarge;
     }
     try framer.input.appendSlice(gpa, bytes);
 }
-
-/// Marks the end of the stream: a last line without a line feed counts, and the data of
 /// an unfinished SSE frame comes out as a frame.
 pub fn end(framer: *Framer) void {
     framer.ended = true;
@@ -67,16 +68,23 @@ pub fn next(framer: *Framer, gpa: std.mem.Allocator) Error!?[]const u8 {
     // Each pass consumes one line; the input length bounds the loop.
     var pass: usize = 0;
     while (pass <= framer.input.items.len + 1) : (pass += 1) {
+        assert(framer.scan_pos >= framer.position);
+        assert(framer.scan_pos <= framer.input.items.len);
         const rest = framer.input.items[framer.position..];
-        const newline = std.mem.findScalar(u8, rest, '\n');
+        const unscanned = framer.input.items[framer.scan_pos..];
+        const newline_rel = std.mem.findScalar(u8, unscanned, '\n');
         var line: []const u8 = undefined;
-        if (newline) |at| {
-            line = rest[0..at];
-            framer.position += @intCast(at + 1);
+        if (newline_rel) |rel| {
+            const at: usize = @as(usize, framer.scan_pos) + rel;
+            line = framer.input.items[framer.position..at];
+            framer.position = @intCast(at + 1);
+            framer.scan_pos = framer.position;
         } else if (framer.ended and rest.len > 0) {
             line = rest;
             framer.position += @intCast(rest.len);
+            framer.scan_pos = framer.position;
         } else {
+            framer.scan_pos = @intCast(framer.input.items.len);
             if (framer.ended and framer.framing == .sse and framer.has_data) {
                 framer.has_data = false;
                 return framer.data.items;
@@ -164,4 +172,33 @@ test "providers sse: NDJSON and the end of a stream" {
     sse.end();
     try collect(&sse, &out);
     try testing.expectEqualStrings("last|", out.items);
+}
+
+test "providers sse: chunked large frame advances scan_pos linearly without rescanning" {
+    var framer: Framer = .init(.sse);
+    defer framer.deinit(testing.allocator);
+
+    const payload_len: usize = 256 * 1024;
+    const payload = try testing.allocator.alloc(u8, payload_len);
+    defer testing.allocator.free(payload);
+    @memset(payload, 'x');
+
+    try framer.push(testing.allocator, "data: ");
+    try testing.expectEqual(@as(?[]const u8, null), try framer.next(testing.allocator));
+    try testing.expectEqual(@as(u32, 6), framer.scan_pos);
+
+    const chunk_len: usize = 1024;
+    var offset: usize = 0;
+    while (offset < payload_len) : (offset += chunk_len) {
+        const end_at = @min(offset + chunk_len, payload_len);
+        try framer.push(testing.allocator, payload[offset..end_at]);
+        try testing.expectEqual(@as(?[]const u8, null), try framer.next(testing.allocator));
+        try testing.expectEqual(@as(u32, @intCast(6 + end_at)), framer.scan_pos);
+    }
+
+    try framer.push(testing.allocator, "\n\n");
+    const frame = (try framer.next(testing.allocator)) orelse return error.ExpectedFrame;
+    try testing.expectEqual(payload_len, frame.len);
+    try testing.expectEqualStrings(payload, frame);
+    try testing.expectEqual(framer.position, framer.scan_pos);
 }

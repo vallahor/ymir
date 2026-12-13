@@ -5967,7 +5967,7 @@ fn session_export(
         };
     const subagent_dirs = [_][]const u8{ subagent_dir, runner.state_root };
     const count: usize = if (runner.state_root.len == 0) 1 else subagent_dirs.len;
-    const exported = exporter.read(
+    var exported = exporter.read(
         arena,
         runner.session_db_path,
         subagent_dirs[0..count],
@@ -5977,6 +5977,24 @@ fn session_export(
             error.OutOfMemory => return error.OutOfMemory,
             else => return runner.reply_kind(id, .internal, "cannot read session for export"),
         };
+    const live = runner.stats();
+    const live_reported = if (live.cost_accounting) |acc| acc.reported else live.cost;
+    const live_estimated = if (live.cost_accounting) |acc| acc.estimated else 0;
+    const live_cost_usd = finite_non_negative(live_reported + live_estimated);
+    if (live.input > 0 or live.output > 0 or live.cache_read > 0 or
+        live.cache_write > 0 or live_cost_usd > 0)
+    {
+        exported.totals = .{
+            .input = @max(exported.totals.input, live.input),
+            .output = @max(exported.totals.output, live.output),
+            .cache_read = @max(exported.totals.cache_read, live.cache_read),
+            .cache_write = @max(exported.totals.cache_write, live.cache_write),
+            .reported_usd = @max(exported.totals.reported_usd, live_reported),
+            .estimated_usd = @max(exported.totals.estimated_usd, live_estimated),
+            .cost_usd = @max(exported.totals.cost_usd, live_cost_usd),
+            .has_usage = true,
+        };
+    }
     const markdown = try exporter.markdown(arena, exported);
     if (path) |file| return runner.export_file(id, file, markdown);
     if (markdown.len > EXPORT_STREAM_BYTES_MAX)
@@ -5984,7 +6002,6 @@ fn session_export(
     if (!std.unicode.utf8ValidateSlice(markdown))
         return runner.reply_kind(id, .unsupported, "export is not UTF-8: use target file");
     var rest = markdown;
-    // Each boundary can move back by at most three bytes of a UTF-8 codepoint.
     const chunks_max = @divCeil(EXPORT_STREAM_BYTES_MAX, EXPORT_CHUNK_BYTES_MAX - 3);
     for (0..chunks_max) |_| {
         var end = @min(rest.len, EXPORT_CHUNK_BYTES_MAX);

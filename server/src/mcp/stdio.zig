@@ -29,6 +29,9 @@ pub const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
 pub const SERVERS_MAX: u32 = 16;
 /// Fixed ring buffer size for each stdio server's captured stderr diagnostics.
 pub const STDERR_RING_BYTES: usize = 4096;
+/// Bounded grace timeout before force-killing a stdio child on close/shutdown (~2.5 s).
+pub const CLOSE_TIMEOUT_MS: u64 = 2_500;
+pub const CLOSE_TIMEOUT_NS: u64 = CLOSE_TIMEOUT_MS * std.time.ns_per_ms;
 /// A waiting read or write checks its stop flag this often.
 pub const POLL_MS: u32 = 10;
 const READ_CHUNK = 64 * 1024;
@@ -41,7 +44,6 @@ const TOKEN_QUIT: Token = TOKEN_STOP_BASE + SERVERS_MAX;
 comptime {
     assert(TOKEN_QUIT <= Loop.TOKEN_MAX);
 }
-
 /// Fixed-capacity ring buffer storing the most recent `STDERR_RING_BYTES` bytes of child stderr.
 pub const StderrRing = struct {
     buf: [STDERR_RING_BYTES]u8 = undefined,
@@ -405,6 +407,8 @@ pub const Host = struct {
     stop_done: [SERVERS_MAX]std.Io.Event = @splat(.unset),
     /// The server did not start because its program was not found.
     not_found: [SERVERS_MAX]bool = @splat(false),
+    /// Bounded timeout for graceful child shutdown before SIGKILL.
+    close_timeout_ns: u64 = CLOSE_TIMEOUT_NS,
 
     /// Starts every server and returns when each one started or failed. `host` must not move
     /// until `deinit`; `spawns` is read only during this call.
@@ -464,31 +468,43 @@ pub const Host = struct {
     }
 
     /// Stops and reaps ONLY server `index`, drains its remaining stderr, and closes its socket.
-    /// Safe to call from worker threads while healthy sibling servers continue running.
+    /// Enforces a bounded shutdown timeout (~2.5 s default) so slow/hung children cannot stall.
     pub fn stop_server(host: *Host, index: usize) void {
         if (IS_WINDOWS or index >= host.stderr_rings.len) return;
-        if (host.thread != null) {
-            if (!host.stop_requested[index].swap(true, .acq_rel)) {
-                host.loop.post(TOKEN_STOP_BASE + @as(Token, @intCast(index))) catch unreachable;
-            }
-            host.stop_done[index].waitUncancelable(host.io);
-        }
+        // Close our socket end first so well-behaved children see stdin EOF immediately.
         host.socket_mutex.lockUncancelable(host.io);
         const fd = host.sockets[index];
         host.sockets[index] = -1;
         host.socket_mutex.unlock(host.io);
         if (fd >= 0) fd_module.close(fd);
+        if (host.thread != null) {
+            if (!host.stop_requested[index].swap(true, .acq_rel)) {
+                host.loop.post(TOKEN_STOP_BASE + @as(Token, @intCast(index))) catch unreachable;
+            }
+            const wait_ns = host.close_timeout_ns +| (500 * std.time.ns_per_ms);
+            host.stop_done[index].waitTimeout(host.io, .{ .duration = .{
+                .raw = .fromNanoseconds(@intCast(@min(wait_ns, std.math.maxInt(i96)))),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
+        }
     }
-
     /// Kills and reaps every remaining server, closes all socket ends, and frees ring buffers.
     pub fn deinit(host: *Host) void {
+        if (!IS_WINDOWS) {
+            host.socket_mutex.lockUncancelable(host.io);
+            for (&host.sockets) |*slot| {
+                const fd = slot.*;
+                slot.* = -1;
+                if (fd >= 0) fd_module.close(fd);
+            }
+            host.socket_mutex.unlock(host.io);
+        }
         if (host.thread) |thread| {
             host.loop.post(TOKEN_QUIT) catch unreachable;
             thread.join();
         }
-        if (!IS_WINDOWS) for (host.sockets) |fd| {
-            if (fd >= 0) fd_module.close(fd);
-        };
         if (host.stderr_rings.len > 0) host.gpa.free(host.stderr_rings);
         host.* = undefined;
     }
@@ -530,12 +546,64 @@ pub const Host = struct {
                 }
             }
         }
+        var all: [SERVERS_MAX]usize = undefined;
+        var count: usize = 0;
         for (0..SERVERS_MAX) |index| {
+            if (host.child_live[index]) {
+                all[count] = index;
+                count += 1;
+            }
+        }
+        host.close_children_bounded(all[0..count]);
+        for (0..SERVERS_MAX) |index| host.close_stderr(index);
+    }
+
+    /// Gracefully stops `indices` (SIGTERM) up to `host.close_timeout_ns`, then force-kills and
+    /// reaps any child that has not exited within the bound.
+    fn close_children_bounded(host: *Host, indices: []const usize) void {
+        if (indices.len == 0) return;
+        const grace_ns = host.close_timeout_ns;
+        for (indices) |index| {
+            if (host.child_live[index] and host.children[index].end == null) {
+                host.children[index].cancel(grace_ns);
+            }
+        }
+        const deadline = host.clock.monotonic_ns() +| grace_ns;
+        var events: [16]Event = undefined;
+        // Bounded event-loop drain until all target children exit or the close deadline passes.
+        while (true) {
+            var remaining_live = false;
+            for (indices) |index| {
+                if (host.child_live[index] and host.children[index].end == null) {
+                    remaining_live = true;
+                    break;
+                }
+            }
+            if (!remaining_live) break;
+            const now = host.clock.monotonic_ns();
+            if (now >= deadline) break;
+            const ready = host.loop.wait(&events, deadline - now) catch break;
+            if (ready.len == 0) break;
+            for (ready) |ev| {
+                if (ev.token >= TOKEN_STDERR_BASE and ev.token < TOKEN_STDERR_BASE + SERVERS_MAX) {
+                    const idx: usize = @intCast(ev.token - TOKEN_STDERR_BASE);
+                    host.drain_stderr(idx, STDERR_READS_PER_EVENT);
+                    continue;
+                }
+                const idx = ev.token / process.Child.TOKEN_SPAN;
+                if (idx < SERVERS_MAX and host.child_live[idx]) {
+                    host.children[idx].handle(ev);
+                    if (host.children[idx].end != null) {
+                        host.drain_stderr(idx, STDERR_READS_PER_EVENT);
+                    }
+                }
+            }
+        }
+        for (indices) |index| {
             if (host.child_live[index]) {
                 host.children[index].deinit();
                 host.child_live[index] = false;
             }
-            host.close_stderr(index);
         }
     }
 
@@ -543,8 +611,8 @@ pub const Host = struct {
         if (IS_WINDOWS or index >= SERVERS_MAX) return;
         host.drain_stderr(index, STDERR_READS_PER_EVENT);
         if (host.child_live[index]) {
-            host.children[index].deinit();
-            host.child_live[index] = false;
+            const one = [_]usize{index};
+            host.close_children_bounded(&one);
         }
         host.drain_stderr(index, STDERR_READS_PER_EVENT);
         host.close_stderr(index);
@@ -697,7 +765,9 @@ pub const LineChannel = struct {
     message_bytes: u32,
     /// Bytes read past the last message.
     pending: std.ArrayList(u8) = .empty,
-    /// The stream ended or failed: every later use is Closed.
+    /// First byte in `pending` not yet scanned for `'\n'` (avoids O(N^2) rescans).
+    scan_offset: usize = 0,
+    /// The stream ended or failed: every read after the pending lines is Closed.
     closed: bool = false,
 
     pub fn deinit(line: *LineChannel) void {
@@ -802,7 +872,12 @@ pub const LineChannel = struct {
     /// The next whole line, without its line feed (and a carriage return before it).
     fn take(line: *LineChannel, arena: std.mem.Allocator) ?Error![]const u8 {
         const items = line.pending.items;
-        const end = std.mem.findScalar(u8, items, '\n') orelse return null;
+        assert(line.scan_offset <= items.len);
+        const rel = std.mem.findScalar(u8, items[line.scan_offset..], '\n') orelse {
+            line.scan_offset = items.len;
+            return null;
+        };
+        const end = line.scan_offset + rel;
         if (end > line.message_bytes) return error.Limit;
         var text = items[0..end];
         if (text.len > 0 and text[text.len - 1] == '\r') text = text[0 .. text.len - 1];
@@ -810,13 +885,13 @@ pub const LineChannel = struct {
         const rest = items.len - end - 1;
         @memmove(items[0..rest], items[end + 1 ..]);
         line.pending.shrinkRetainingCapacity(rest);
+        line.scan_offset = 0;
         return copy;
     }
 };
 
 const testing = std.testing;
 const SystemClock = @import("../clock.zig").SystemClock;
-
 test "mcp stdio: stderr ring wraps around and keeps newest tail" {
     var ring: StderrRing = .{};
     const prefix: [STDERR_RING_BYTES - 10]u8 = @splat('A');
@@ -902,4 +977,62 @@ test "mcp stdio: host captures child stderr non-blockingly past pipe buffer" {
     try testing.expect(std.mem.find(u8, tail, "FINAL_MARKER\tAPI_TOKEN=[REDACTED]\n") != null);
     try testing.expect(std.mem.find(u8, tail, "supersecret123") == null);
     try testing.expect(std.mem.findScalar(u8, tail, 0x1b) == null);
+}
+
+test "mcp stdio: LineChannel tracks scan_offset across partial chunks without rescanning" {
+    var clock: SystemClock = .init(testing.io);
+    var line: LineChannel = .{
+        .gpa = testing.allocator,
+        .clock = clock.clock(),
+        .fd = -1,
+        .message_bytes = 256 * 1024,
+    };
+    defer line.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Feed chunks with no newline: scan_offset advances monotonically to pending.items.len.
+    var chunk: [1024]u8 = undefined;
+    @memset(&chunk, 'a');
+    for (1..17) |step| {
+        try line.pending.appendSlice(testing.allocator, &chunk);
+        try testing.expectEqual(@as(?Error![]const u8, null), line.take(arena));
+        try testing.expectEqual(step * chunk.len, line.scan_offset);
+    }
+
+    // Feed newline plus a trailing partial frame: first frame pops and scan_offset resets to 0.
+    try line.pending.appendSlice(testing.allocator, "end\r\nnext");
+    const first = try (line.take(arena) orelse return error.ExpectedLine);
+    try testing.expectEqual(16 * chunk.len + 3, first.len);
+    try testing.expect(std.mem.endsWith(u8, first, "end"));
+    try testing.expectEqual(@as(usize, 0), line.scan_offset);
+    try testing.expectEqualStrings("next", line.pending.items);
+
+    try testing.expectEqual(@as(?Error![]const u8, null), line.take(arena));
+    try testing.expectEqual(@as(usize, 4), line.scan_offset);
+}
+
+test "mcp stdio: Host enforces bounded close timeout on SIGTERM-ignoring child" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    try testing.expectEqual(@as(u64, 2_500), CLOSE_TIMEOUT_MS);
+
+    var clock: SystemClock = .init(testing.io);
+    const argv = [_][]const u8{ "/bin/sh", "-c", "trap '' TERM; sleep 30" };
+    const spawns = [_]Spawn{.{
+        .argv = &argv,
+        .cwd = ".",
+        .env = &.{},
+    }};
+    var host: Host = undefined;
+    try host.start(testing.allocator, testing.io, clock.clock(), &spawns, null);
+    defer host.deinit();
+    // Use a short bounded timeout in the unit test to verify force-kill without stalling CI.
+    host.close_timeout_ns = 150 * std.time.ns_per_ms;
+
+    const started_ns = clock.clock().monotonic_ns();
+    host.stop_server(0);
+    const elapsed_ms = (clock.clock().monotonic_ns() -| started_ns) / std.time.ns_per_ms;
+    try testing.expect(elapsed_ms < 2_000);
 }

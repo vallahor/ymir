@@ -28,14 +28,20 @@ pub const MESSAGES_MAX: u32 = 256;
 pub const CANCEL_GRACE_MS: u32 = 50;
 
 pub const SKILLS_EXTENSION = "io.modelcontextprotocol/skills";
-
+/// `initialize` params (version 2025-06-18, empty client capabilities, client info).
 pub const INITIALIZE_PARAMS = "{\"protocolVersion\":\"" ++ protocol.VERSION ++
     "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ymir\",\"version\":\"1\"}}";
-
+/// `initialize` params advertising the `io.modelcontextprotocol/skills` extension capability.
 pub const INITIALIZE_PARAMS_WITH_SKILLS = "{\"protocolVersion\":\"" ++ protocol.VERSION ++
-    "\",\"capabilities\":{\"extensions\":{\"" ++ SKILLS_EXTENSION ++ "\":{}}}," ++
-    "\"clientInfo\":{\"name\":\"ymir\",\"version\":\"1\"}}";
-
+    "\",\"capabilities\":{\"extensions\":{\"" ++ SKILLS_EXTENSION ++
+    "\":{}}},\"clientInfo\":{\"name\":\"ymir\",\"version\":\"1\"}}";
+/// Stateless fallback `initialize` params for `2026-07-28` servers.
+pub const INITIALIZE_PARAMS_STATELESS = "{\"protocolVersion\":\"" ++ protocol.VERSION_STATELESS ++
+    "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ymir\",\"version\":\"1\"}}";
+pub const INITIALIZE_PARAMS_STATELESS_WITH_SKILLS = "{\"protocolVersion\":\"" ++
+    protocol.VERSION_STATELESS ++
+    "\",\"capabilities\":{\"extensions\":{\"" ++ SKILLS_EXTENSION ++
+    "\":{}}},\"clientInfo\":{\"name\":\"ymir\",\"version\":\"1\"}}";
 pub const Options = struct {
     /// Advertise `io.modelcontextprotocol/skills` in `initialize.params.capabilities.extensions`.
     advertise_skills: bool = false,
@@ -78,6 +84,11 @@ pub const Channel = struct {
             deadline_ns: u64,
             stop: *const std.atomic.Value(bool),
         ) Error![]const u8,
+        /// Optional hook informing a transport of the negotiated MCP protocol version.
+        set_protocol_version: ?*const fn (
+            context: *anyopaque,
+            version: protocol.ProtocolVersion,
+        ) void = null,
     };
 
     pub fn send(
@@ -96,6 +107,10 @@ pub const Channel = struct {
         stop: *const std.atomic.Value(bool),
     ) Error![]const u8 {
         return channel.vtable.receive(channel.context, arena, deadline_ns, stop);
+    }
+
+    pub fn set_protocol_version(channel: Channel, version: protocol.ProtocolVersion) void {
+        if (channel.vtable.set_protocol_version) |setter| setter(channel.context, version);
     }
 };
 
@@ -177,6 +192,8 @@ pub const Client = struct {
     has_resources: bool = false,
     /// The server advertises `io.modelcontextprotocol/skills` (set by `handshake`).
     has_skills: bool = false,
+    /// Negotiated protocol version (2025-06-18 default, or 2026-07-28 stateless fallback).
+    protocol_version: protocol.ProtocolVersion = .v2025_06_18,
     /// Sanitized detail of the most recent `error.Remote`, if any.
     last_remote_error: ?RemoteError = null,
     /// A deadline over every request (the start of the servers); each request also stops at
@@ -239,11 +256,40 @@ pub const Client = struct {
             INITIALIZE_PARAMS_WITH_SKILLS
         else
             INITIALIZE_PARAMS;
-        const result = try client.exchange(arena, .initialize, init_params, until, stop);
+        const result = client.exchange(
+            arena,
+            .initialize,
+            init_params,
+            until,
+            stop,
+        ) catch |err| blk: {
+            // Fall back to stateless 2026-07-28 when a server names it in a rejection.
+            if (err == error.Remote) {
+                if (client.last_remote_error) |remote| {
+                    if (std.mem.find(u8, remote.message(), protocol.VERSION_STATELESS) != null) {
+                        const fallback_params = if (client.options.advertise_skills)
+                            INITIALIZE_PARAMS_STATELESS_WITH_SKILLS
+                        else
+                            INITIALIZE_PARAMS_STATELESS;
+                        break :blk try client.exchange(
+                            arena,
+                            .initialize,
+                            fallback_params,
+                            until,
+                            stop,
+                        );
+                    }
+                }
+            }
+            return err;
+        };
         if (result != .object) return error.Protocol;
         const version = result.object.get("protocolVersion") orelse return error.Protocol;
         if (version != .string) return error.Protocol;
-        if (!std.mem.eql(u8, version.string, protocol.VERSION)) return error.Unsupported;
+        const negotiated = protocol.ProtocolVersion.parse(version.string) orelse
+            return error.Unsupported;
+        client.protocol_version = negotiated;
+        client.channel.set_protocol_version(negotiated);
         const capabilities = result.object.get("capabilities") orelse return error.Protocol;
         if (capabilities != .object) return error.Protocol;
         const info = result.object.get("serverInfo") orelse return error.Protocol;
@@ -1167,4 +1213,55 @@ test "mcp client: call_detailed captures sanitized remote error code and message
     );
     try testing.expectEqual(@as(i64, -32602), remote.code);
     try testing.expectEqualStrings("missing field: url", remote.message());
+}
+
+test "mcp client: negotiates 2026-07-28 stateless fallback and keeps 2025-06-18 intact" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Direct 2026-07-28 negotiation in initialize response.
+    var fake: ScriptChannel = .{
+        .gpa = testing.allocator,
+        .answers = &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2026-07-28\"," ++
+                "\"capabilities\":{\"tools\":{}}," ++
+                "\"serverInfo\":{\"name\":\"s\",\"version\":\"2\"}}}",
+        },
+    };
+    defer fake.deinit();
+    var clock: SystemClock = .init(testing.io);
+    var client: Client = .{
+        .io = testing.io,
+        .clock = clock.clock(),
+        .channel = fake.channel(),
+        .limits = .{},
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    try client.handshake(arena, &stop);
+    try testing.expectEqual(protocol.ProtocolVersion.v2026_07_28, client.protocol_version);
+    try testing.expect(client.has_tools);
+
+    // Fallback when server rejects 2025-06-18 naming 2026-07-28.
+    var fake_fb: ScriptChannel = .{
+        .gpa = testing.allocator,
+        .answers = &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602," ++
+                "\"message\":\"Unsupported protocolVersion; expected 2026-07-28\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2026-07-28\"," ++
+                "\"capabilities\":{\"tools\":{}}," ++
+                "\"serverInfo\":{\"name\":\"s\",\"version\":\"2\"}}}",
+        },
+    };
+    defer fake_fb.deinit();
+    var client_fb: Client = .{
+        .io = testing.io,
+        .clock = clock.clock(),
+        .channel = fake_fb.channel(),
+        .limits = .{},
+    };
+    try client_fb.handshake(arena, &stop);
+    try testing.expectEqual(protocol.ProtocolVersion.v2026_07_28, client_fb.protocol_version);
+    try testing.expectEqual(@as(usize, 3), fake_fb.sent.items.len);
+    try testing.expect(std.mem.find(u8, fake_fb.sent.items[1], "\"2026-07-28\"") != null);
 }

@@ -15,7 +15,9 @@ pub const DEPTH_MAX = 4;
 pub const LEVELS_MAX = 32;
 /// The largest SKILL.md that is read; a larger one is not listed.
 pub const FILE_BYTES_MAX = 1 << 20;
-
+/// Maximum frontmatter header bytes read during catalog discovery; full bodies load on demand.
+pub const FRONTMATTER_BYTES_MAX: usize = 16 * 1024;
+const FRONTMATTER_CHUNK_BYTES: usize = 4096;
 const INDEX = "SKILL.md";
 const FOLDERS = [_][2][]const u8{ .{ ".ymir", "skills" }, .{ ".agents", "skills" } };
 const SPACE = " \t";
@@ -26,7 +28,6 @@ pub const Entry = struct {
     hidden: bool,
     sub: bool,
 };
-
 pub const ListError = std.mem.Allocator.Error || error{CatalogFull};
 
 /// The skills seen from `work`, then from `home`, sorted by name; an empty folder gives none
@@ -77,25 +78,33 @@ const Catalog = struct {
     visited: u32 = 0,
     seen: std.StringHashMapUnmanaged(void) = .empty,
 
-    /// False: a nearer skill has the name.
+    /// False: a nearer skill has the name. Copies extracted metadata into `catalog.arena`
+    /// so temporary frontmatter buffers are not retained in memory.
     fn add(
         catalog: *Catalog,
         name: []const u8,
         path: []const u8,
-        text: []const u8,
+        frontmatter: []const u8,
         sub: bool,
         group: bool,
     ) ListError!bool {
-        const entry = try catalog.seen.getOrPut(catalog.arena, name);
-        if (entry.found_existing) return false;
-        const description = try field(catalog.arena, text, "description");
+        if (catalog.seen.contains(name)) return false;
+        const owned_name = try catalog.arena.dupe(u8, name);
+        try catalog.seen.put(catalog.arena, owned_name, {});
+        const raw_description = try field(catalog.arena, frontmatter, "description");
+        const description = try catalog.arena.dupe(u8, raw_description);
         const hidden = if (group) false else std.mem.eql(
             u8,
-            try field(catalog.arena, text, "disable-model-invocation"),
+            try field(catalog.arena, frontmatter, "disable-model-invocation"),
             "true",
         );
         try catalog.skills.append(catalog.arena, .{
-            .info = .{ .name = name, .description = description, .path = path, .on = true },
+            .info = .{
+                .name = owned_name,
+                .description = description,
+                .path = path,
+                .on = true,
+            },
             .hidden = hidden,
             .sub = sub,
         });
@@ -105,22 +114,6 @@ const Catalog = struct {
     fn visit(catalog: *Catalog) error{CatalogFull}!void {
         if (catalog.visited >= ENTRIES_MAX) return error.CatalogFull;
         catalog.visited += 1;
-    }
-
-    /// Null: no file at `path` (most folders have none), or a file that does not read (logged).
-    fn read(catalog: *Catalog, path: []const u8) ?[]const u8 {
-        return std.Io.Dir.cwd().readFileAlloc(
-            catalog.io,
-            path,
-            catalog.arena,
-            .limited(FILE_BYTES_MAX),
-        ) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => {
-                std.log.warn("skills: {s} did not read: {t}", .{ path, err });
-                return null;
-            },
-        };
     }
 
     /// The next entry of a folder; null at the end, or when the folder stops reading (logged).
@@ -141,7 +134,9 @@ const Catalog = struct {
     fn scan(catalog: *Catalog, folder: []const u8, depth: u32) ListError!void {
         if (depth > DEPTH_MAX) return;
         const index = try std.fs.path.join(catalog.arena, &.{ folder, INDEX });
-        if (catalog.read(index)) |text| {
+        var index_buf: [FRONTMATTER_BYTES_MAX]u8 = undefined;
+        const index_fm = read_frontmatter(catalog.io, index, &index_buf);
+        if (index_fm) |text| {
             if (std.mem.eql(u8, try field(catalog.arena, text, "ymir-group"), "true"))
                 return catalog.scan_group(folder, index, text);
         }
@@ -157,7 +152,7 @@ const Catalog = struct {
                     depth + 1,
                 );
             } else if (std.mem.eql(u8, entry.name, INDEX)) {
-                const text = catalog.read(index) orelse continue;
+                const text = index_fm orelse continue;
                 const name = try field(catalog.arena, text, "name");
                 _ = try catalog.add(
                     if (name.len > 0) name else std.fs.path.basename(folder),
@@ -178,18 +173,62 @@ const Catalog = struct {
     ) ListError!void {
         if (std.mem.eql(u8, try field(catalog.arena, text, "ymir-off"), "true")) return;
         const named = try field(catalog.arena, text, "name");
-        const group = if (named.len > 0) named else std.fs.path.basename(folder);
+        const group = try catalog.arena.dupe(
+            u8,
+            if (named.len > 0) named else std.fs.path.basename(folder),
+        );
         if (!try catalog.add(group, index, text, false, true)) return;
         var subs = std.mem.tokenizeAny(u8, try field(catalog.arena, text, "ymir-skills"), SPACE);
+        var sub_buf: [FRONTMATTER_BYTES_MAX]u8 = undefined;
         while (subs.next()) |sub| {
             try catalog.visit();
             const path = try std.fs.path.join(catalog.arena, &.{ folder, sub, INDEX });
-            const sub_text = catalog.read(path) orelse continue;
+            const sub_text = read_frontmatter(catalog.io, path, &sub_buf) orelse continue;
             const name = try catalog.arena.print("{s}/{s}", .{ group, sub });
             _ = try catalog.add(name, path, sub_text, true, false);
         }
     }
 };
+
+/// Reads only the YAML frontmatter header (`--- ... \n---`) of `SKILL.md` into `buf` without
+/// reading or retaining the full skill body. Returns null when the file does not exist, fails to
+/// open/read, or exceeds `FILE_BYTES_MAX`. Returns `""` when the file exists without frontmatter.
+pub fn read_frontmatter(io: std.Io, path: []const u8, buf: []u8) ?[]const u8 {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => {
+            std.log.warn("skills: {s} did not read: {t}", .{ path, err });
+            return null;
+        },
+    };
+    defer file.close(io);
+    const stat = file.stat(io) catch |err| {
+        std.log.warn("skills: {s} did not read: {t}", .{ path, err });
+        return null;
+    };
+    if (stat.size > FILE_BYTES_MAX) {
+        std.log.warn("skills: {s} did not read: StreamTooLong", .{path});
+        return null;
+    }
+    const max_len = @min(buf.len, FRONTMATTER_BYTES_MAX);
+    var total: usize = 0;
+    while (total < max_len) {
+        const chunk_end = @min(total + FRONTMATTER_CHUNK_BYTES, max_len);
+        const got = file.readPositionalAll(io, buf[total..chunk_end], total) catch |err| {
+            std.log.warn("skills: {s} did not read: {t}", .{ path, err });
+            return null;
+        };
+        if (got == 0) break;
+        total += got;
+        if (total < 3) continue;
+        if (!std.mem.startsWith(u8, buf[0..total], "---")) return buf[0..0];
+        if (std.mem.find(u8, buf[3..total], "\n---")) |end| {
+            return buf[0 .. 3 + end + 4];
+        }
+    }
+    if (total < 3 or !std.mem.startsWith(u8, buf[0..total], "---")) return buf[0..0];
+    return buf[0..total];
+}
 
 /// The frontmatter value of `key` ("": none). A `>` or `|` value joins its indented lines with
 /// one space; quotes around a value go.
@@ -410,4 +449,44 @@ test "skills list: project folders up to .git, then home; the nearer name wins; 
 
     // No home: the project's skills only.
     try testing.expectEqual(@as(usize, 3), (try list(arena, testing.io, work, "")).len);
+}
+
+test "skills catalog: discovery reads only frontmatter and does not retain full SKILL.md bodies" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+
+    try tmp.dir.createDirPath(testing.io, "repo/.git");
+    const body_size: usize = 200 * 1024;
+    var large_skill: std.ArrayList(u8) = .empty;
+    defer large_skill.deinit(testing.allocator);
+    try large_skill.appendSlice(
+        testing.allocator,
+        "---\nname: big-skill\ndescription: concise frontmatter summary\n---\n",
+    );
+    try large_skill.appendNTimes(testing.allocator, 'B', body_size);
+    try put(tmp.dir, "repo/.ymir/skills/big-skill/SKILL.md", large_skill.items);
+
+    const skill_path = try std.fs.path.join(
+        testing.allocator,
+        &.{ base, "repo", ".ymir", "skills", "big-skill", "SKILL.md" },
+    );
+    defer testing.allocator.free(skill_path);
+
+    // read_frontmatter stops right after the closing delimiter and excludes the body.
+    var fm_buf: [FRONTMATTER_BYTES_MAX]u8 = undefined;
+    const fm = read_frontmatter(testing.io, skill_path, &fm_buf) orelse return error.MissingSkill;
+    try testing.expect(fm.len < 128);
+    try testing.expect(std.mem.find(u8, fm, "BBBB") == null);
+
+    // discover retains only compact metadata in the arena (far smaller than the 200 KiB body).
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const work = try std.fs.path.join(arena_state.allocator(), &.{ base, "repo" });
+    const entries = try discover(arena_state.allocator(), testing.io, work, "");
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqualStrings("big-skill", entries[0].info.name);
+    try testing.expectEqualStrings("concise frontmatter summary", entries[0].info.description);
+    try testing.expect(arena_state.queryCapacity() < body_size / 4);
 }

@@ -212,6 +212,8 @@ active_route: ?ModelRoute = null,
 /// runner's thread; the next request reads them.
 thinking_level: std.atomic.Value(thinking_module.Level),
 tools_mode: std.atomic.Value(tools_module.Mode),
+/// Operational notice toggles (cache_misses, cache_warming, compaction_costs, reasoning_drops).
+notice_toggles: notice_nonce.Toggles = .{},
 /// The fold trigger in force (`Config.fold_at`): a settings change sets it from the
 /// runner's thread; the next fold check reads it.
 fold_at: std.atomic.Value(u64),
@@ -369,6 +371,26 @@ pub fn schemas_for(
     return schemas;
 }
 
+/// Filters out `codemode_only` tool schemas before sending tools to a provider wire adapter.
+/// Returns `schemas` unchanged (zero allocations) when no tool is marked `codemode_only`.
+fn filter_provider_schemas(
+    arena: Allocator,
+    schemas: []const types.ToolSchema,
+) Allocator.Error![]const types.ToolSchema {
+    var skipped: usize = 0;
+    for (schemas) |schema| {
+        if (schema.codemode_only) skipped += 1;
+    }
+    if (skipped == 0) return schemas;
+    const out = try arena.alloc(types.ToolSchema, schemas.len - skipped);
+    var at: usize = 0;
+    for (schemas) |schema| {
+        if (schema.codemode_only) continue;
+        out[at] = schema;
+        at += 1;
+    }
+    return out;
+}
 /// The estimated tokens of a tool set: (name + description + schema) / 4 per tool.
 pub fn tool_payload(schemas: []const types.ToolSchema) usize {
     var total: usize = 0;
@@ -578,6 +600,8 @@ pub const Config = struct {
     tools_mode: tools_module.Mode = .codemode,
     /// The folders of the stream rules, in their order (`rules.zig`). Empty: no rules.
     rules_dirs: []const []const u8 = &.{},
+    /// Operational notice category toggles (`notices` setting).
+    notices: notice_nonce.Toggles = .{},
 };
 
 const Kind = enum {
@@ -775,6 +799,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .thinking_level = .init(config.thinking),
         .tools_mode = .init(config.tools_mode),
         .sent_tools_mode = config.tools_mode,
+        .notice_toggles = config.notices,
         .fold_at = .init(config.fold_at),
         .fold_keep = .init(config.fold_keep),
         .fold_notice = .init(config.fold_notice),
@@ -1243,6 +1268,20 @@ pub fn set_fold_notice(native: *Native, notice: u64) void {
 /// prefix: the pin's tools differ.
 pub fn set_tools_mode(native: *Native, mode: tools_module.Mode) void {
     native.tools_mode.store(mode, .release);
+}
+
+/// Updates operational notice category filters without altering the cached prompt prefix.
+pub fn set_notices(native: *Native, toggles: notice_nonce.Toggles) void {
+    native.lock();
+    defer native.unlock();
+    native.notice_toggles = toggles;
+}
+
+/// True when operational notice `category` is enabled for this agent.
+pub fn notice_enabled(native: *Native, category: notice_nonce.Category) bool {
+    native.lock();
+    defer native.unlock();
+    return native.notice_toggles.enabled(category);
 }
 
 fn policy_current(native: *Native, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -2047,7 +2086,8 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     prompt.write_tail(&tail.writer, parts) catch return error.OutOfMemory;
     const offered = native.tools.schemas();
     const mode = native.tools_mode.load(.acquire);
-    const own = schemas_for(offered, mode);
+    const own_all = schemas_for(offered, mode);
+    const own = try filter_provider_schemas(arena, own_all);
     // A set with no codemode goes out whole, and its direct calls run.
     native.sent_tools_mode = if (own.len == 1 and std.mem.eql(
         u8,
@@ -2352,9 +2392,19 @@ fn push_level_text(
     level: Login.Level,
     text: []const u8,
 ) error{ OutOfMemory, QueueFull }!void {
-    // push takes the copy, also when it fails.
     try native.push(.{ .kind = .note, .a = try native.gpa.dupe(u8, text), .note_level = level });
     native.wake.call();
+}
+
+/// Emits a categorized operational notice only when its category toggle is enabled.
+fn push_operational_notice(
+    native: *Native,
+    category: notice_nonce.Category,
+    level: protocol.NoticeLevel,
+    text: []const u8,
+) error{OutOfMemory}!void {
+    if (!native.notice_enabled(category)) return;
+    try native.push_level_text(level, text);
 }
 
 fn log_note(_: ?*anyopaque, level: Login.Level, text: []const u8) void {
