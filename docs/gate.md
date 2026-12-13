@@ -59,10 +59,11 @@ symlink pointers.
 |---|---|
 | `zig build` | Compile and install selected targets (`-Dui=...`) into `zig-out/bin/` |
 | `zig build run -- gui [ARGS]` | Install into `zig-out/bin/` and run `zig-out/bin/ymir-gui [ARGS]` |
+| `zig build run -- gui server [ARGS]` | Install into `zig-out/bin/`, stop any running host, and run `zig-out/bin/ymir-gui [ARGS]` with the new `ymir-server` |
 | `zig build run -- tui [ARGS]` | Install into `zig-out/bin/` and run `zig-out/bin/ymir [ARGS]` |
+| `zig build run -- tui server [ARGS]` | Install into `zig-out/bin/`, stop any running host, and run `zig-out/bin/ymir [ARGS]` with the new `ymir-server` |
 | `zig build run -- server [ARGS]` | Install into `zig-out/bin/` and run `zig-out/bin/ymir-server [ARGS]` |
 | `zig build run_gui -- [ARGS]` | Install only `ymir-gui`, `ymir-server`, and `libfff_c.*` (skips TUI) and run `zig-out/bin/ymir-gui` |
 | `zig build run_tui -- [ARGS]` | Install only `ymir`, `ymir-server`, and `libfff_c.*` (skips GUI/SDL) and run `zig-out/bin/ymir` |
-
 Once built, run `./zig-out/bin/ymir-gui`, `./zig-out/bin/ymir`, or `./zig-out/bin/ymir-server`
 directly. Unchanged targets are reused from `.zig-cache`.

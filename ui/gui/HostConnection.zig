@@ -911,10 +911,8 @@ fn spawn(connection: *HostConnection, socket: []const u8) Failure!void {
         try discover.server_next_to_self(io, &buffer);
     var host = discover.start_host(io, .{
         .server_path = server,
-        // The reference starts the host with `--state` only, no `--project`
-        // (host_conn_unix.odin:163): a bare launch from `/` or `$HOME` must still start it.
-        .args = &.{ "--state", connection.root.? },
-        .environ_map = connection.host_environ,
+        // Pass --exit-when-empty so the host shuts down cleanly once all clients close.
+        .args = &.{ "--exit-when-empty", "--state", connection.root.? },
         .cwd = connection.root.?,
         .diagnostics = &connection.diagnostics,
     }) catch |err| switch (err) {

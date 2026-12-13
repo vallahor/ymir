@@ -17,7 +17,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 
 pub const USAGE =
     "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR] " ++
-    "[--runner-bin PATH]\n";
+    "[--runner-bin PATH] [--exit-with-parent] [--exit-when-empty]\n";
 pub const RUNNER_BIN_ENV = "YMIR_RUNNER_BIN";
 const IDLE_ENV = "YMIR_HOST_RUNNER_IDLE_S";
 const OUT_LIMIT_ENV = "YMIR_HOST_OUT_LIMIT";
@@ -86,8 +86,15 @@ fn on_console_signal(_: u32) callconv(host.transport.console_call) c_int {
     return 1;
 }
 
-/// The options of `--host`. `--exit-with-parent` takes no value; the rest take one.
-const Flag = enum { @"--listen", @"--project", @"--state", @"--runner-bin", @"--exit-with-parent" };
+/// The options of `--host`. `--exit-with-parent` and `--exit-when-empty` take no value.
+const Flag = enum {
+    @"--listen",
+    @"--project",
+    @"--state",
+    @"--runner-bin",
+    @"--exit-with-parent",
+    @"--exit-when-empty",
+};
 
 const Options = struct {
     listen: ?[]const u8,
@@ -95,6 +102,7 @@ const Options = struct {
     runner_bin: ?[]const u8 = null,
     roots: std.ArrayList([]const u8),
     exit_with_parent: bool = false,
+    exit_when_empty: bool = false,
 };
 
 pub const ParseError = std.Io.Writer.Error || std.mem.Allocator.Error;
@@ -109,6 +117,7 @@ pub fn parse(
     var runner_bin: ?[]const u8 = null;
     var roots: std.ArrayList([]const u8) = .empty;
     var exit_with_parent = false;
+    var exit_when_empty = false;
     var index: usize = 0;
     while (index < args.len) {
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
@@ -120,6 +129,11 @@ pub fn parse(
             index += 1;
             continue;
         }
+        if (flag == .@"--exit-when-empty") {
+            exit_when_empty = true;
+            index += 1;
+            continue;
+        }
         if (index + 1 >= args.len) {
             try err_out.writeAll(USAGE);
             return null;
@@ -127,7 +141,7 @@ pub fn parse(
         const value = args[index + 1];
         index += 2;
         switch (flag) {
-            .@"--exit-with-parent" => unreachable,
+            .@"--exit-with-parent", .@"--exit-when-empty" => unreachable,
             .@"--listen" => {
                 if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
                     try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
@@ -161,6 +175,7 @@ pub fn parse(
         .runner_bin = runner_bin,
         .roots = roots,
         .exit_with_parent = exit_with_parent,
+        .exit_when_empty = exit_when_empty,
     };
 }
 
@@ -335,6 +350,7 @@ pub fn run(
         .user = init.environ_map.get("USER") orelse "local",
         .out_limit = out_limit,
         .idle_exit_ns = idle_ns,
+        .empty_exit_ns = if (options.exit_when_empty) host.EMPTY_EXIT_GRACE_NS else 0,
         .records_dir = records_dir,
         .ready = on_ready,
         .ready_context = &ready,
@@ -367,6 +383,20 @@ test "host serve: a bench variable at the start gives one warning line; none giv
     const line = BENCH_HEAD ++ " YMIR_TOOLS=codemode, CTX_AT=24?000, YMIR_RUN_STATS=/w/" ++
         kept ++ BENCH_TAIL;
     try testing.expectEqualStrings(line, out.written());
+}
+test "host serve: parse accepts --exit-when-empty" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var err_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_buf.deinit();
+    const parsed = (try parse(
+        arena_state.allocator(),
+        &.{ "--exit-when-empty", "--state", "/tmp/st" },
+        &err_buf.writer,
+    )) orelse return error.TestUnexpectedResult;
+    try testing.expect(parsed.exit_when_empty);
+    try testing.expectEqualStrings("/tmp/st", parsed.state.?);
 }
 
 /// The YMIR_STATE_DB entry of the runners and subagents the host starts: none when the host got

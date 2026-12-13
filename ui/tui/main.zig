@@ -216,7 +216,7 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
     _ = discover.connect_or_start(&client, io, socket_path, .{
         .environ_map = &child_env,
         .server_path = server_path,
-        .args = &.{ "--project", cwd },
+        .args = &.{ "--exit-when-empty", "--project", cwd },
         .diagnostics = &diagnostics,
     }) catch |err| {
         const detail = diagnostics.tail();

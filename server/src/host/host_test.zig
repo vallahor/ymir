@@ -6122,6 +6122,68 @@ test "host: x-ymir/host/shutdown validates auth/params, notifies clients and sto
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
 }
+test "host: empty_exit_ns stops host after last client disconnects" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const base = try @import("safe_root").create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("host empty_exit test cleanup: {t}", .{err});
+    const listen_dir = try paths.join(gpa, .native, &.{ base, "listen" });
+    defer gpa.free(listen_dir);
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    var joined = false;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+        .empty_exit_ns = 40 * std.time.ns_per_ms,
+    }, &code });
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    try ready.wait(io);
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+
+    // Host stays alive before any client connects even past empty_exit_ns.
+    try io.sleep(.fromMilliseconds(70), .awake);
+
+    // Two clients connect; closing the first must keep the host alive for the second.
+    var c1: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    var c1_open = true;
+    defer if (c1_open) host.fd_module.close(c1.fd);
+    var c2: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    var c2_open = true;
+    defer if (c2_open) host.fd_module.close(c2.fd);
+    var line: [1024]u8 = undefined;
+    _ = try send_request(&c1, &line, 1, "initialize", "{\"protocol_version\":1}");
+    _ = try send_request(&c2, &line, 1, "initialize", "{\"protocol_version\":1}");
+
+    host.fd_module.close(c1.fd);
+    c1_open = false;
+    try io.sleep(.fromMilliseconds(70), .awake);
+    try c2.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // Closing the last client triggers empty_exit_ns and shuts down cleanly (exit 0).
+    host.fd_module.close(c2.fd);
+    c2_open = false;
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
 
 fn write_test_file(io: std.Io, path: []const u8, body: []const u8) !void {
     const cwd = std.Io.Dir.cwd();

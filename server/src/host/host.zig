@@ -101,7 +101,8 @@ const CLOSE_DEADLINE_NS: u64 = 2 * std.time.ns_per_s;
 /// The idle check runs at least this often.
 pub const IDLE_CHECK_MAX_NS: u64 = 30 * std.time.ns_per_s;
 pub const IDLE_CHECK_MIN_NS: u64 = 100 * std.time.ns_per_ms;
-
+/// Grace period before a `--exit-when-empty` host stops once the last client disconnects.
+pub const EMPTY_EXIT_GRACE_NS: u64 = 500 * std.time.ns_per_ms;
 /// What a loop token names. The token holds the kind, a slot, its generation and a part.
 pub const Kind = enum(u5) {
     none,
@@ -115,6 +116,7 @@ pub const Kind = enum(u5) {
     fork_job,
     stop,
     idle_check,
+    empty_exit,
     /// The subagents' bell: a ring for new request or mail rows.
     bell,
     /// The subagents' slice timer.
@@ -222,6 +224,8 @@ pub const Config = struct {
     out_limit: u32 = frame.OUTPUT_BYTES_MAX,
     ready_timeout_ns: u64 = runners.READY_TIMEOUT_NS,
     idle_exit_ns: u64 = runners.IDLE_EXIT_NS,
+    /// When > 0, stop the host once all clients disconnect (after at least one connected).
+    empty_exit_ns: u64 = 0,
     reap_grace_ns: u64 = runners.REAP_GRACE_NS,
     /// The crash records folder of the host's children; empty: none.
     records_dir: []const u8 = "",
@@ -365,6 +369,8 @@ pub const Host = struct {
     db_pricer: prices.DbPricer = undefined,
     stopping: bool = false,
     failed: bool = false,
+    had_client: bool = false,
+    empty_exit_gen: u32 = 0,
 
     pub fn now_ms(h: *const Host) i64 {
         return h.config.clock.wall_ms();
@@ -880,6 +886,11 @@ fn dispatch(h: *Host, ev: Event) void {
         .pool_signal => work.on_pool(h),
         .stop => h.stopping = true,
         .idle_check => runners.on_idle_check(h),
+        .empty_exit => {
+            if (d.gen == h.empty_exit_gen and h.had_client and live_clients(h) == 0) {
+                h.stopping = true;
+            }
+        },
         .bell => subagents.on_bell(h),
         .subagents_slice => subagents.on_slice(h),
         .subagent_child => subagents.on_child(h, d.slot, d.gen, ev),
@@ -928,6 +939,33 @@ fn init_client(h: *Host, slot: u32, fd: Fd) error{OutOfMemory}!void {
     entry.live = true;
     entry.fd = fd;
     entry.id = h.next_client_id;
+    note_client_connected(h);
+}
+
+fn live_clients(h: *const Host) u32 {
+    var count: u32 = 0;
+    for (h.clients) |entry| {
+        if (entry.live) count += 1;
+    }
+    return count;
+}
+
+fn note_client_connected(h: *Host) void {
+    h.had_client = true;
+    h.empty_exit_gen = next_gen(h.empty_exit_gen);
+}
+
+fn maybe_arm_empty_exit(h: *Host) void {
+    if (h.stopping or h.config.empty_exit_ns == 0 or !h.had_client) return;
+    if (live_clients(h) > 0) return;
+    h.empty_exit_gen = next_gen(h.empty_exit_gen);
+    if (h.loop.timer_after(
+        h.config.empty_exit_ns,
+        token(.empty_exit, 0, h.empty_exit_gen, 0),
+    )) |_| {} else |err| {
+        std.log.warn("host: empty-exit timer failed; stopping now: {t}", .{err});
+        h.stopping = true;
+    }
 }
 
 /// Reserve the next generation before associating the handle. Its IOCP key cannot change
@@ -1159,6 +1197,7 @@ pub fn client_close(h: *Host, slot: u32) void {
         .outbox = live.outbox,
         .device = live.device,
     };
+    maybe_arm_empty_exit(h);
 }
 
 /// The most device-name bytes a closed slot keeps allocated.

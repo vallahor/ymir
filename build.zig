@@ -303,7 +303,7 @@ pub fn build(b: *std.Build) void {
     no_fixture_options.addOption([]const u8, "runner_exe", "");
     const run_step = b.step(
         "run",
-        "Install to zig-out/bin and run (gui|tui|server after --; default: server)",
+        "Install to zig-out/bin and run (gui|tui|server, or gui server / tui server to restart host)",
     );
     const run_bin = b.addRunArtifact(tool_exe(b, "run_bin"));
     run_bin.addDirectoryArg(.{ .relative = .{ .base = .install_bin, .sub_path = "" } });

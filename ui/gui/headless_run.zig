@@ -4081,7 +4081,7 @@ fn connect_real(
     const server_path = try discover.server_next_to_self(io, &server_buffer);
     _ = try discover.connect_or_start(client, io, socket_path, .{
         .server_path = server_path,
-        .args = &.{ "--project", project_folder },
+        .args = &.{ "--exit-when-empty", "--project", project_folder },
     });
     const hello = try client.handshake(arena);
     const host = hello.host orelse return error.NotAHost;
