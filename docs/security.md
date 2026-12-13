@@ -164,22 +164,12 @@ ends the item failed. The output streams as `item.delta` and the item keeps the 
 cap. While a turn runs, `command/exec` and `command/interrupt` get `conflict`; a prompt that comes while a line runs
 waits in the queue.
 
-A `!!cmd` line (`x-ymir/bypass` true) runs as a plain child of the server with the environment of the session's
-shells: no hard locks, no policy check, no sandbox and no proxy, as in the user's own terminal. Only a local client
-(author `via` `local`) may send it; another client gets `forbidden`, because a share must not give an unsandboxed
-shell on the host. Its item data has `x-ymir/bypass: true`. Each one writes a row in the session's `user_bypass`
-table before the process starts: the time, the item, the author, the client (the author's `via`), the folder and the
-command (masked as in the audit log). No row, no run: when the insert fails, the line is refused with the reason
-(`internal`). The end sets the exit code (null when the command did not exit by itself) and the end time; a server
-that stops first leaves them empty. The table is made at the session's first `!!` line; a session file without it is
-valid. There is no setting that turns `!!` off.
-
 In either client, press F6 in a shell draft or click **Exclude from model context** above the input.
 Tab from the input to the control and press Space or Enter to toggle it. The control starts off. It applies
 only to this submission, not to a replacement draft or another session. It does not hide the command or
 output from the timeline, change the policy decision, or remove an audit record.
 
-Both kinds: the next turn's prompt starts with each ended line, its command and its text, in the user message; the
+The next turn's prompt starts with each ended shell line, its command and its text, in the user message; the
 user item keeps the user's own text. A line with `exclude` stays out. The lines wait in the runner's memory (at most
 four times the bash tool's cap) and go to one turn only.
 
@@ -187,9 +177,7 @@ four times the bash tool's cap) and go to one turn only.
 
 Every deny and every ask writes one row in the session's `policy_event` table: the time, the tool, the action, the
 rule and its layer, and for an ask the answer and who gave it. `session/policy_log {session, limit?}` reads these
-rows and the `user_bypass` rows, merged by time, newest first (100 by default, at most 1000). A `!!` row has the
-decision `user_bypass` (a word of the reply only, never stored), the item in `call_id`, the command in `action` and
-`{"author", "exit"}` JSON in `note`. Tokens and keys in commands are masked before the
+rows, newest first (100 by default, at most 1000). Tokens and keys in commands are masked before the
 row is written. Allowed calls write no row.
 
 ## The policy block

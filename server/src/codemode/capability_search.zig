@@ -474,6 +474,16 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
     },
     .{
+        .name = "request",
+        .kind = .builtin,
+        .summary = "Create or update a project backlog request row.",
+        .signature = "request{text?:string, kind?:string, id?:integer, state?:string, " ++
+            "run?:string, rank?:integer, done?:string, blocked?:string, decision?:string}",
+        .example = "request{id=1, state=\"done\", decision=\"d_1\"}",
+        .tags = &.{ "request", "backlog", "queue", "decision", "plan" },
+        .args = &.{ "text", "kind", "id", "state", "run", "rank", "done", "blocked", "decision" },
+    },
+    .{
         .name = "decisions",
         .kind = .builtin,
         .summary = "Search recorded user decisions and prior answers.",

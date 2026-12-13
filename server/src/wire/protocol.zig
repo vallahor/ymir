@@ -375,13 +375,11 @@ pub const ReasoningData = struct {
 
 pub const CommandData = struct {
     command: []const u8,
-    /// `!!cmd`: kept out of the context.
+    /// Kept out of the model context.
     exclude: bool = false,
     output: []const u8 = "",
     exit: ?i64 = null,
-    /// `!!cmd`: it ran with no policy check and no sandbox.
-    @"x-ymir/bypass": bool = false,
-    pub const omit_empty = .{ "exclude", "output", "x-ymir/bypass" };
+    pub const omit_empty = .{ "exclude", "output" };
 };
 
 pub const FileChangeData = struct {
@@ -1817,9 +1815,7 @@ pub const CommandExecParams = struct {
     command: []const u8,
     exclude: bool = false,
     client_request_id: ?[]const u8 = null,
-    /// `!!cmd`: run with no policy check and no sandbox; a local client only.
-    @"x-ymir/bypass": bool = false,
-    pub const omit_empty = .{ "exclude", "x-ymir/bypass" };
+    pub const omit_empty = .{"exclude"};
 };
 
 pub const CommandInterruptParams = struct {

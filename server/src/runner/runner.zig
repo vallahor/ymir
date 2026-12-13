@@ -754,11 +754,6 @@ const UserCommand = struct {
     author_name: []u8,
     author_via: []u8,
     exclude: bool,
-    /// `!!`: a plain child, no policy check; it gets a `user_bypass` audit row.
-    bypass: bool,
-    /// The id of its `user_bypass` row; 0: none.
-    bypass_row: i64 = 0,
-    /// The running command; null while its card waits.
     slot: ?Procs.SlotId = null,
     /// The output bytes that went out as `item.delta`.
     sent: u64 = 0,
@@ -5405,8 +5400,7 @@ fn usage_price_refresh(
     });
 }
 
-/// `session/policy_log`: the audit rows of the session, newest first: the policy's deny and
-/// ask rows and the `!!` lines (decision `user_bypass`), merged by time.
+/// `session/policy_log`: the audit rows of the session, newest first.
 fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.PolicyLogParams, arena, message) orelse return;
     const asked = params.limit orelse 0;
@@ -8086,15 +8080,6 @@ fn command_exec(
     caller: Caller,
 ) !void {
     const params = try runner.params_of(protocol.CommandExecParams, arena, message) orelse return;
-    const bypass = params.@"x-ymir/bypass";
-    // A share must not give an unsandboxed shell on the host; a line with no author is
-    // not known to be local.
-    if (bypass and !caller.named) {
-        return runner.reply_kind(message.id, .forbidden, "a !! shell line needs its author");
-    }
-    if (bypass and !std.mem.eql(u8, caller.author.via, LOCAL_AUTHOR.via)) {
-        return runner.reply_kind(message.id, .forbidden, "a !! shell line needs a local client");
-    }
     if (runner.busy()) return runner.reply_kind(
         message.id,
         .conflict,
@@ -8108,27 +8093,8 @@ fn command_exec(
         return runner.reply_unsupported(message.id, message.method, "this runner has no shell");
     var id_buffer: [ID_BYTES]u8 = undefined;
     const item = runner.new_id(&id_buffer, "c");
-    // Fail closed: no audit row, no run.
-    const bypass_row = if (bypass)
-        runner.audit_bypass(item, params.command, caller.author) catch |err| {
-            const text = try arena.print(
-                "the !! line did not run: its user_bypass audit row was not written ({t})",
-                .{err},
-            );
-            return runner.reply_kind(message.id, .internal, text);
-        }
-    else
-        0;
-    try runner.begin_command(item, params.command, params.exclude, bypass, caller.author);
-    runner.user_command.?.bypass_row = bypass_row;
+    try runner.begin_command(item, params.command, params.exclude, caller.author);
     try runner.publish_command_item(.@"item.started", .running, "", null);
-    if (bypass) {
-        try runner.start_command();
-        return runner.reply(
-            message.id,
-            protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq },
-        );
-    }
     var args: std.Io.Writer.Allocating = .init(arena);
     try args.writer.writeAll("{\"command\":");
     try codec.write_string(&args.writer, params.command);
@@ -8171,7 +8137,6 @@ fn begin_command(
     item: []const u8,
     command: []const u8,
     exclude: bool,
-    bypass: bool,
     author: protocol.Author,
 ) !void {
     assert(runner.user_command == null);
@@ -8183,9 +8148,7 @@ fn begin_command(
         .author_name = &.{},
         .author_via = &.{},
         .exclude = exclude,
-        .bypass = bypass,
     };
-    errdefer taken.free(gpa);
     taken.item = try gpa.dupe(u8, item);
     taken.command = try gpa.dupe(u8, command);
     taken.author_id = try gpa.dupe(u8, author.id);
@@ -8220,7 +8183,6 @@ fn publish_command_item(
             .exclude = command.exclude,
             .output = output,
             .exit = exit,
-            .@"x-ymir/bypass" = command.bypass,
         },
     };
     _ = try runner.publish(event_type, null, command.item, command.author(), item, item);
@@ -8241,7 +8203,6 @@ fn start_command(runner: *Runner) !void {
     command.slot = shells.submit(.{
         .command = text,
         .timeout_ns = @as(u64, COMMAND_TIMEOUT_S) * std.time.ns_per_s,
-        .plain = command.bypass,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Busy => return runner.end_command(
@@ -8263,8 +8224,8 @@ fn end_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8,
     if (!runner.busy()) try runner.begin_queued_turn();
 }
 
-/// Ends the user's shell line: `item.completed`, the `user_bypass` row of a `!!` line,
-/// then the line is gone even when the publish failed.
+/// Ends the user's shell line: `item.completed`, then the line is gone even when the publish
+/// failed.
 fn finish_command(
     runner: *Runner,
     status: protocol.ItemStatus,
@@ -8272,12 +8233,6 @@ fn finish_command(
     exit: ?i64,
 ) !void {
     defer runner.drop_command();
-    const bypass_row = runner.user_command.?.bypass_row;
-    if (bypass_row != 0) {
-        // Best effort, as every audit write: the row of the start is there.
-        audit.end_bypass(runner.writer.db, bypass_row, exit, runner.clock.wall_ms()) catch |err|
-            std.log.warn("runner: the end of a user_bypass row was not written: {t}", .{err});
-    }
     try runner.keep_command_context(output, exit);
     try runner.publish_command_item(.@"item.completed", status, output, exit);
 }
@@ -8305,27 +8260,6 @@ fn keep_command_context(runner: *Runner, output: []const u8, exit: ?i64) !void {
     if (output.len > 0 and output[output.len - 1] != '\n') context.appendAssumeCapacity('\n');
     context.appendSliceAssumeCapacity(exit_line);
     context.appendAssumeCapacity('\n');
-}
-
-/// Writes the `user_bypass` row of a `!!` line before it starts, and makes the table at
-/// the session's first one. The id of the row.
-fn audit_bypass(
-    runner: *Runner,
-    item: []const u8,
-    command: []const u8,
-    author: protocol.Author,
-) store.OpenError!i64 {
-    const db = runner.writer.db;
-    var refusal: store.Refusal = .{};
-    try store.ensure(db, @import("../store/schema.zig").in_place.user_bypass, &refusal);
-    return audit.write_bypass(db, .{
-        .at_ms = runner.clock.wall_ms(),
-        .item = item,
-        .author = author.id,
-        .client = author.via,
-        .cwd = runner.work,
-        .command = command,
-    });
 }
 
 /// A user's shell line runs: the loop calls `command_poll` until it ends.

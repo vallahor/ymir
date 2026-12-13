@@ -779,3 +779,50 @@ test "contract parity 8: prompts emit no stale codemode API shapes" {
     try expect_no_stale_codemode_api(prompt_system.PROMPT_HEAD);
     try expect_no_stale_codemode_api(prompt_system.PROMPT_MAIN);
 }
+
+test "contract parity 9: request help, signature, and contract match runtime string decision" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const full = try FullCatalog.init(arena);
+
+    const sig = help.SIGNATURES.get("request") orelse return error.TestExpectedEqual;
+    try testing.expect(std.mem.indexOf(u8, sig, "decision?:string") != null);
+    try testing.expect(std.mem.indexOf(u8, sig, "decision?:integer") == null);
+
+    const args = help.ARGUMENTS.get("request") orelse return error.TestExpectedEqual;
+    const v = args.variants[0];
+    try testing.expectEqual(v.fields.len, v.types.len);
+    var found_decision = false;
+    for (v.fields, v.types) |field, ty| {
+        if (std.mem.eql(u8, field, "decision")) {
+            try testing.expectEqualStrings("string", ty);
+            found_decision = true;
+        }
+    }
+    try testing.expect(found_decision);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const res = try codemode.run(
+        gpa,
+        arena,
+        full.catalog(),
+        \\local s = signature("request")
+        \\assert(s:find("decision?:string", 1, true), "signature mismatch: " .. s)
+        \\assert(not s:find("decision?:integer", 1, true), "stale integer in signature: " .. s)
+        \\local h = help("request")
+        \\assert(h:find("decision?:string", 1, true), "help mismatch: " .. h)
+        \\assert(not h:find("decision?:integer", 1, true), "stale integer in help: " .. h)
+        \\local c = contract("request")
+        \\local cs = tostring(c)
+        \\assert(cs:find("decision", 1, true), "contract missing decision: " .. cs)
+        \\assert(not cs:find("decision?:integer", 1, true), "stale integer in contract: " .. cs)
+        \\return "ok"
+    ,
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("parity 9 failed:\n{s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings("ok", res.text);
+}
