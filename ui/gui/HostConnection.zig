@@ -69,7 +69,8 @@ fork_counter: u32 = 0,
 throttled: bool = false,
 arena: std.heap.ArenaAllocator,
 root: ?[]const u8,
-folder: []const u8,
+folder_bytes: [std.fs.max_path_bytes]u8 = undefined,
+folder_len: usize = 0,
 startup: Startup,
 /// The saved projects the attach task lists; the frame thread copies them in `begin`.
 saved_roots: []const []const u8 = &.{},
@@ -99,14 +100,15 @@ pub fn init(
     folder: []const u8,
     startup: Startup,
 ) Allocator.Error!HostConnection {
-    return .{
+    var connection: HostConnection = .{
         .mode = .host,
         .client = try .init(gpa, io, .{ .name = "ymir" }),
         .arena = .init(gpa),
         .root = root,
-        .folder = folder,
         .startup = startup,
     };
+    connection.set_folder(folder);
+    return connection;
 }
 
 /// Initializes a zero-host local-WAL + ephemeral stdio runner connection.
@@ -118,15 +120,26 @@ pub fn init_ephemeral(
     startup: Startup,
     backend: ?ephemeral_mod.Backend,
 ) Allocator.Error!HostConnection {
-    return .{
+    var connection: HostConnection = .{
         .mode = .ephemeral,
         .backend = backend,
         .client = try .init(gpa, io, .{ .name = "ymir" }),
         .arena = .init(gpa),
         .root = root,
-        .folder = folder,
         .startup = startup,
     };
+    connection.set_folder(folder);
+    return connection;
+}
+
+fn current_folder(connection: *const HostConnection) []const u8 {
+    return connection.folder_bytes[0..connection.folder_len];
+}
+
+fn set_folder(connection: *HostConnection, path: []const u8) void {
+    const len = @min(path.len, connection.folder_bytes.len);
+    @memcpy(connection.folder_bytes[0..len], path[0..len]);
+    connection.folder_len = len;
 }
 
 pub fn deinit(connection: *HostConnection) void {
@@ -281,24 +294,31 @@ pub fn open_folder(
         link.list_folder(app, connection.client.io, path);
         const root = app.project_root();
         if (root.len > 0) {
-            connection.folder = root;
-            connection.project = .{ .root = root };
+            connection.set_folder(root);
+            connection.project = .{ .root = connection.current_folder() };
         }
         return false;
     }
     if (!link.open_folder(app, &connection.client, arena, path)) return false;
     // Both the folder and the project must survive the next reconnect.
-    connection.folder = app.project_root();
-    connection.project = .{ .root = connection.folder };
+    connection.set_folder(app.project_root());
+    connection.project = .{ .root = connection.current_folder() };
     return true;
 }
 /// A session of another sidebar group moved the app to that group's folder: the next
 /// session and the next reconnect use it.
 fn follow_folder(connection: *HostConnection, app: *const App) void {
     const root = app.project_root();
-    if (root.len == 0 or std.mem.eql(u8, root, connection.folder)) return;
-    connection.folder = root;
-    connection.project = .{ .root = root };
+    if (root.len == 0 or std.mem.eql(u8, root, connection.current_folder())) return;
+    connection.set_folder(root);
+    connection.project = .{ .root = connection.current_folder() };
+}
+
+fn discard_intent(app: *App) void {
+    switch (app.take_intent()) {
+        .start_chat, .start_worktree => app.start_worktree.cancel_start(),
+        else => {},
+    }
 }
 
 /// Only the frame thread changes App. Discard offline intents, never replay them as commands.
@@ -310,21 +330,21 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
     const action = app.host_status.action;
     app.host_status.action = .none;
     if (connection.future != null) {
-        _ = app.take_intent();
+        discard_intent(app);
         return;
     }
     switch (action) {
         .restart => {
-            _ = app.take_intent();
+            discard_intent(app);
             link.freeze_deliveries(app);
             connection.begin(app, .restart, now);
         },
         .retry => {
-            _ = app.take_intent();
+            discard_intent(app);
             connection.begin(app, .start, now);
         },
         .fork => {
-            _ = app.take_intent();
+            discard_intent(app);
         },
         .none => if (online(app)) {
             connection.sync_no_project_root(app);
@@ -345,7 +365,7 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
             } else |_| connection.lost(app, now);
             connection.follow_folder(app);
         } else {
-            _ = app.take_intent();
+            discard_intent(app);
             app.side.pending = null;
         },
     }
@@ -388,7 +408,7 @@ pub fn refresh_local_sessions(
     app: *App,
     arena: Allocator,
 ) !usize {
-    return link.load_local_sessions(app, connection.client.io, arena, connection.folder);
+    return link.load_local_sessions(app, connection.client.io, arena, connection.current_folder());
 }
 
 /// Opens a local session in ephemeral mode: enters passive WAL observation when `.held`,
@@ -405,8 +425,9 @@ pub fn open_local_session(
     connection.close_ephemeral_handles();
     connection.server_pid = 0;
 
+    const folder = connection.current_folder();
     // Probe writer lock non-creatingly first to detect held sessions immediately.
-    if (local_store.session_db_path(arena, connection.folder, id)) |db_path| {
+    if (local_store.session_db_path(arena, folder, id)) |db_path| {
         if (local_store.probe_session_lock(gpa, io, db_path)) |probe| {
             if (probe.status == .held) {
                 try connection.enter_passive_observation(app, arena, id, probe.holder_pid, now);
@@ -416,7 +437,7 @@ pub fn open_local_session(
     } else |_| {}
     const outcome = try ephemeral_mod.EphemeralSession.spawn(gpa, io, .{
         .server_path = if (connection.server_path.len > 0) connection.server_path else null,
-        .root = connection.folder,
+        .root = folder,
         .session_id = id,
         .backend = connection.backend,
         .state_dir = connection.root,
@@ -436,7 +457,7 @@ pub fn open_local_session(
             try app.set_current(id);
             app.timeline.clear();
             // Hydrate any prior WAL history via a quick read-only pass, then read live metadata.
-            if (local_store.SessionObserver.open(gpa, io, connection.folder, id)) |obs_val| {
+            if (local_store.SessionObserver.open(gpa, io, folder, id)) |obs_val| {
                 var obs = obs_val;
                 defer obs.close();
                 if (obs.poll_events(arena, 0, local_store.DEFAULT_POLL_LIMIT)) |events| {
@@ -469,7 +490,7 @@ fn enter_passive_observation(
 ) !void {
     const gpa = connection.client.gpa;
     const io = connection.client.io;
-    var observer = try local_store.SessionObserver.open(gpa, io, connection.folder, id);
+    var observer = try local_store.SessionObserver.open(gpa, io, connection.current_folder(), id);
     errdefer observer.close();
 
     try app.set_current(id);
@@ -519,7 +540,8 @@ pub fn fork_observed_session(
 
     // Snapshot any observed events from the source session before closing observer.
     var source_events: []const local_store.StoredEvent = &.{};
-    if (local_store.SessionObserver.open(gpa, io, connection.folder, source_id)) |obs_val| {
+    const folder = connection.current_folder();
+    if (local_store.SessionObserver.open(gpa, io, folder, source_id)) |obs_val| {
         var obs = obs_val;
         defer obs.close();
         source_events = obs.poll_events(arena, 0, local_store.DEFAULT_POLL_LIMIT) catch &.{};
@@ -528,7 +550,7 @@ pub fn fork_observed_session(
     connection.close_ephemeral_handles();
     const outcome = try ephemeral_mod.EphemeralSession.spawn(gpa, io, .{
         .server_path = if (connection.server_path.len > 0) connection.server_path else null,
-        .root = connection.folder,
+        .root = folder,
         .session_id = fork_id,
         .backend = connection.backend,
         .state_dir = connection.root,
@@ -772,7 +794,7 @@ fn activate(connection: *HostConnection, app: *App, attached: Attached) link.Err
     const arena = connection.arena.allocator();
     const folder_is_project = attached.folder_is_project;
     if (!folder_is_project) {
-        _ = ymir_app.state.remove_project(app.gpa, &app.ui_state, connection.folder);
+        _ = ymir_app.state.remove_project(app.gpa, &app.ui_state, connection.current_folder());
         _ = ymir_app.state.remove_project(app.gpa, &app.ui_state, app.project_root());
     }
     try link.install_project_groups(app, attached.groups);
@@ -788,6 +810,40 @@ fn activate(connection: *HostConnection, app: *App, attached: Attached) link.Err
         if (connection.create_at_start and connection.startup != .continue_last) {
             app.intent = .create;
             try link.perform(app, client, arena, connection.project);
+        }
+    } else {
+        // Bare launch from a refused folder (e.g. `$HOME` or `/`): point Home Hub at the first
+        // valid saved project, or fall back to No project mode so Start chat works immediately.
+        connection.sync_no_project_root(app);
+        const refused = connection.current_folder();
+        var fallback_idx: ?u8 = null;
+        for (0..app.side.project_count) |i| {
+            const p_idx: u8 = @intCast(i);
+            const proj = &app.side.projects[p_idx];
+            if (proj.loose) continue;
+            const cwd = proj.cwd.get();
+            if (cwd.len == 0 or std.mem.eql(u8, cwd, refused)) continue;
+            fallback_idx = p_idx;
+            break;
+        }
+        if (fallback_idx) |idx| {
+            const proj = &app.side.projects[idx];
+            const root = proj.cwd.get();
+            app.set_project_root(root);
+            if (proj.name.len > 0) {
+                app.set_project(proj.name.get());
+            } else {
+                app.set_project(std.fs.path.basename(root));
+            }
+            connection.set_folder(root);
+            connection.project = .{ .root = connection.current_folder() };
+            app.start_worktree.no_project = false;
+            app.start_worktree.reset_project();
+            try link.load_project_draft(app, client, arena, connection.project);
+        } else {
+            app.start_worktree.no_project = true;
+            app.start_worktree.list_loaded = true;
+            app.start_worktree.list_requested = false;
         }
     }
 }
@@ -811,7 +867,7 @@ fn execute(connection: *HostConnection, attempt: Attempt) Failure!Attached {
     defer client.deadline = null;
     const hello = try client.handshake(arena);
     const host = hello.host orelse return error.NotAHost;
-    const folder = connection.folder;
+    const folder = connection.current_folder();
     const project: link.Project = if (discover.project_of(io, host.projects, folder)) |found|
         .{ .id = found.id }
     else
@@ -1641,4 +1697,89 @@ test "host connection: scratch_folder_path avoids state_dir and HOME" {
     const test_state = try scratch_folder_path("/tmp/ymir-test-123/state", "/Users/alice", &buf);
     try std.testing.expect(std.mem.endsWith(u8, test_state, "ymir-scratch"));
     try std.testing.expect(!std.mem.startsWith(u8, test_state, "/tmp/ymir-test-123/state"));
+}
+
+test "host connection: bare launch from refused folder falls back to valid target for start_chat" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var first_buf: [256]u8 = undefined;
+    const first = try discover.real_folder(io, fixture.project(), &first_buf);
+    var home_buf: [256]u8 = undefined;
+    const home_folder = try std.mem.print(&home_buf, "{s}/h", .{fixture.root()});
+    var launch_buf: [256]u8 = undefined;
+    const launch = try discover.real_folder(io, home_folder, &launch_buf);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Case 1: with a saved project, Home Hub defaults to that project and Start chat succeeds.
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.set_project(std.fs.path.basename(launch));
+        app.set_project_root(launch);
+        try ymir_app.state.add_project(gpa, &app.ui_state, first);
+        var connection: HostConnection = try .init(gpa, io, fixture.state_dir(), launch, .normal);
+        defer connection.deinit();
+        var now: u64 = 1000;
+        try connection.settle_online(&app, arena, &now);
+        try std.testing.expectEqualStrings(first, app.project_root());
+        try std.testing.expect(!app.start_worktree.no_project);
+        app.start_worktree.start_phase = .starting_session;
+        app.ask(.start_chat);
+        connection.perform(&app, arena, now);
+        try std.testing.expect(app.current() != null);
+        try std.testing.expectEqual(.idle, app.start_worktree.start_phase);
+    }
+
+    // Case 2: with no saved projects, Home Hub enters No project mode and Start chat succeeds.
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.set_project(std.fs.path.basename(launch));
+        app.set_project_root(launch);
+        var connection: HostConnection = try .init(gpa, io, fixture.state_dir(), launch, .normal);
+        defer connection.deinit();
+        var now: u64 = 1000;
+        try connection.settle_online(&app, arena, &now);
+        try std.testing.expect(app.start_worktree.no_project);
+        try std.testing.expect(app.no_project_root().len > 0);
+        app.start_worktree.start_phase = .starting_session;
+        app.ask(.start_chat);
+        connection.perform(&app, arena, now);
+        try std.testing.expect(app.current() != null);
+        try std.testing.expectEqual(.idle, app.start_worktree.start_phase);
+    }
+}
+
+test "host connection: offline perform clears start_phase and follow_folder owns its path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var connection: HostConnection = try .init(gpa, io, "/tmp/state", "/tmp/initial", .normal);
+    defer connection.deinit();
+
+    // Offline discard must not leave Start chat permanently disabled.
+    app.host_status.state = .incompatible;
+    app.start_worktree.start_phase = .starting_session;
+    app.ask(.start_chat);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    connection.perform(&app, arena_state.allocator(), 1000);
+    try std.testing.expectEqual(.idle, app.start_worktree.start_phase);
+
+    // follow_folder must copy app.project_root() rather than alias app.project_root_bytes.
+    app.set_project_root("/tmp/project-alpha");
+    connection.follow_folder(&app);
+    try std.testing.expectEqualStrings("/tmp/project-alpha", connection.current_folder());
+    app.set_project_root("/tmp/p");
+    try std.testing.expectEqualStrings("/tmp/project-alpha", connection.current_folder());
+    connection.follow_folder(&app);
+    try std.testing.expectEqualStrings("/tmp/p", connection.current_folder());
 }

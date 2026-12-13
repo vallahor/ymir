@@ -5431,3 +5431,77 @@ test "link: warm session cache hit restores instantly without blocking IPC and r
     try testing.expectEqual(@as(u32, 2), app.timeline.row_count());
     try testing.expectEqualStrings("Delta reply", app.timeline.row(1).body);
 }
+
+test "link: timed-out session/subscribe clears opening, reports timeout, and unblocks async slots" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "open-timeout", .timeout_ms = 25 });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"session/subscribe");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_timeout", .title = "Slow session", .status = .idle },
+    });
+
+    try link.open_sidebar(&app, &client, arena, "s_timeout");
+    try testing.expect(app.opening != null);
+    try io.sleep(.fromMilliseconds(40), .awake);
+
+    const changed = try link.read_connected(&app, &client, arena, .{ .root = "/repo" });
+    try testing.expect(changed);
+    try testing.expectEqual(@as(?@TypeOf(app.opening.?), null), app.opening);
+    try testing.expect(!client.has_async_tag(.session_subscribe, "s_timeout"));
+    try testing.expect(client.peek_async() == null);
+    try testing.expect(app.composer.notice().len > 0);
+}
+
+test "link: failed start_chat resets start_phase so Start chat does not stay stuck" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{
+        .name = "start-chat-fail",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"session/create");
+
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602," ++
+            "\"message\":\"root: not a project folder\"}}\n",
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.start_worktree.start_phase = .starting_session;
+    app.ask(.start_chat);
+
+    try link.perform(&app, &client, arena_state.allocator(), .{ .root = "/Users/example" });
+    try testing.expectEqual(.idle, app.start_worktree.start_phase);
+    try testing.expect(!app.start_worktree.busy);
+    try testing.expect(app.current() == null);
+    try testing.expect(app.composer.notice().len > 0);
+}

@@ -7167,6 +7167,7 @@ pub const App = struct {
 
     /// Selects "No project" mode on Home Hub without creating a session or spawning a runner.
     pub fn focus_home_no_project(app: *App, ctx: *Context) void {
+        app.start_worktree.cancel_start();
         app.start_worktree.no_project = true;
         app.start_worktree.open = false;
         app.start_worktree.base_picker_open = false;

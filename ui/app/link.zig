@@ -1176,7 +1176,16 @@ fn finish_opening(
         try let_open_go(app, client, request, id);
         return false;
     }
-    const line = reply_line(client, request) orelse return false;
+    const line = reply_line(client, request) orelse {
+        app.opening = null;
+        app.warm_sessions.complete_cold_switch(id);
+        if (client.take_async(arena, request, .@"session/subscribe")) |_| {
+            try report_with(app, client, .user_action, .main, .open_session, error.BadMessage);
+        } else |err| {
+            try report_with(app, client, .user_action, .main, .open_session, err);
+        }
+        return true;
+    };
     assert(app.snapshot_job == null);
     app.snapshot_job = SnapshotJob.start(app.gpa, client.io, line, request, id) catch |err| {
         app.opening = null;
@@ -1684,7 +1693,11 @@ pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) L
             if (deferred) return;
         } else |err| try report_with(app, client, .background, .main, .session_details, err);
     }
-    perform_intent(app, client, arena, project, intent) catch |err|
+    perform_intent(app, client, arena, project, intent) catch |err| {
+        switch (intent) {
+            .start_chat, .start_worktree => app.start_worktree.cancel_start(),
+            else => {},
+        }
         return report_with(
             app,
             client,
@@ -1693,6 +1706,7 @@ pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) L
             .{ .intent = std.meta.activeTag(intent) },
             err,
         );
+    };
 }
 
 /// After a frame, finish the current open. Never install the catalog of a session we left.
@@ -2311,7 +2325,10 @@ fn open_hub(app: *App, client: *Client, arena: Allocator, project: Project) Erro
 /// model and thinking level that the start view saved for the project. When the Home Hub draft
 /// composer holds text, it is sent immediately as the first turn.
 fn start_chat(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
-    if (app.current() != null) return;
+    if (app.current() != null) {
+        app.start_worktree.cancel_start();
+        return;
+    }
     const initial_prompt = try arena.dupe(u8, app.start_worktree.draft());
     var chat_project = project;
     if (app.start_worktree.no_project) {
