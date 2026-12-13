@@ -646,13 +646,15 @@ pub const Cleaner = struct {
     disk: Disk = .none,
     /// The disk level that the session roots heard last.
     disk_level: build_gate.Level = .ok,
-    /// The first sweeps after the host start also trim the trees of runs that wait for a
-    /// The first sweep after the host starts trims the trees that wait for a person and
-    /// reconciles any whose worktree and branch are already absent.
+    /// The first sweeps after the host starts trim trees that wait for a person and
+    /// reconcile any whose worktree and branch are already absent.
     trim_start: bool = true,
     /// Next entry index for the startup `.trim` pass so more than `CLEAN_MAX` `needs_you`
     /// runs are each visited once without starving later entries.
     trim_cursor: usize = 0,
+    /// Round-robin start index for `.check` runs so persistent waiting runs cannot starve
+    /// later entries past `CLEAN_MAX`.
+    check_cursor: usize = 0,
     disk_at_ms: i64 = 0,
     /// A kick came: the next sweep reads each tree's status from git, not from `statuses`.
     refresh: bool = false,
@@ -782,31 +784,63 @@ pub const Cleaner = struct {
                 );
             }
         }
-        for (scheduler.actor.entries.items, 0..) |*entry, i| {
-            const run = &entry.run;
-            if (!run.state.terminal() or run.wt_path.len == 0) continue;
-            if (run.retry_at != 0 or run.wt_restoring) continue;
-            switch (run.cleanup) {
-                .waiting, .asked, .approved => {},
-                .none, .done, .deleted => continue,
+        const entries = scheduler.actor.entries.items;
+        if (cleaner.trim_start) {
+            var i = cleaner.trim_cursor;
+            while (i < entries.len) : (i += 1) {
+                const run = &entries[i].run;
+                if (!run.state.terminal() or run.wt_path.len == 0) continue;
+                if (run.retry_at != 0 or run.wt_restoring) continue;
+                switch (run.cleanup) {
+                    .waiting, .asked, .approved => {},
+                    .none, .done, .deleted => continue,
+                }
+                if (!run.needs_you()) continue;
+                if (tree_live(scheduler, run.wt_path)) continue;
+                const index: u32 = @intCast(i);
+                if (cleaner.reserves(index)) continue;
+                if (cleaner.reserves_artifacts(run.wt_path, run.wt_branch)) continue;
+                // All jobs busy: `trim_start` and `trim_cursor` stay for the next sweep.
+                const slot = for (cleaner.jobs, 0..) |job, s| {
+                    if (!job.used) break s;
+                } else return;
+                if (cleaner.begin(@intCast(slot), index, run, .trim, true)) {
+                    cleaner.trim_cursor = i + 1;
+                }
             }
-            const live = tree_live(scheduler, run.wt_path);
-            const phase: Job.Phase = if (run.needs_you()) .trim else .check;
-            if (phase == .trim and
-                (!cleaner.trim_start or live or i < cleaner.trim_cursor)) continue;
-            const index: u32 = @intCast(i);
-            if (cleaner.reserves(index)) continue;
-            if (cleaner.reserves_artifacts(run.wt_path, run.wt_branch)) continue;
-            // All jobs busy: `trim_start` and `trim_cursor` stay, and the next sweep goes on.
-            const slot = for (cleaner.jobs, 0..) |job, s| {
-                if (!job.used) break s;
-            } else return;
-            if (cleaner.begin(@intCast(slot), index, run, phase, !live) and phase == .trim) {
-                cleaner.trim_cursor = i + 1;
-            }
+            cleaner.trim_start = false;
+            cleaner.trim_cursor = 0;
         }
-        cleaner.trim_start = false;
-        cleaner.trim_cursor = 0;
+        if (entries.len > 0) {
+            const start = cleaner.check_cursor % entries.len;
+            for (0..entries.len) |offset| {
+                const i = (start + offset) % entries.len;
+                const run = &entries[i].run;
+                if (!run.state.terminal() or run.wt_path.len == 0) continue;
+                if (run.retry_at != 0 or run.wt_restoring) continue;
+                switch (run.cleanup) {
+                    .waiting, .asked, .approved => {},
+                    .none, .done, .deleted => continue,
+                }
+                if (run.needs_you()) continue;
+                const index: u32 = @intCast(i);
+                if (cleaner.reserves(index)) continue;
+                if (cleaner.reserves_artifacts(run.wt_path, run.wt_branch)) continue;
+                // All jobs busy: resume `.check` scanning from `i` on the next sweep.
+                const slot = for (cleaner.jobs, 0..) |job, s| {
+                    if (!job.used) break s;
+                } else {
+                    cleaner.check_cursor = i;
+                    return;
+                };
+                const live = tree_live(scheduler, run.wt_path);
+                if (cleaner.begin(@intCast(slot), index, run, .check, !live)) {
+                    cleaner.check_cursor = (i + 1) % entries.len;
+                }
+            }
+        } else {
+            cleaner.check_cursor = 0;
+        }
         cleaner.refresh = false;
     }
 
@@ -933,6 +967,8 @@ pub const Cleaner = struct {
             cleaner.status_put(job.path, if (job.dirty) null else stamp);
             job.stamp = null;
         }
+        // Continue the startup `.trim` pass without waiting a full `CHECK_MS` per batch.
+        if (job.phase == .trim and cleaner.trim_start) cleaner.check_at_ms = 0;
         // A trim decides nothing unless the worktree and branch were verified absent.
         if (job.phase == .trim and !job.already_gone) return;
         const run = scheduler.actor.get(job.index);
@@ -4466,4 +4502,87 @@ test "subagents cleanup: startup trim_cursor reconciles needs_you past CLEAN_MAX
     cleaner.kick();
     cleaner.sweep(&s, 30);
     try testing.expectEqual(@as(usize, CLEAN_MAX + 1), inline_executor.count);
+}
+
+test "subagents cleanup: startup trim_cursor is not starved by CLEAN_MAX waiting check runs" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    try artifacts.test_build_repo(io, memory, root);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+
+    // Seed CLEAN_MAX + 1 persistent unmerged `.check` runs ahead of `needs_you` runs.
+    var tree_bufs: [CLEAN_MAX + 1][1024]u8 = undefined;
+    inline for (0..CLEAN_MAX + 1) |k| {
+        const id = std.fmt.comptimePrint("yw_chk_{d}", .{k});
+        const tree = try artifacts.test_build_tree(
+            io,
+            memory,
+            root,
+            prep_module.TREES_DIR,
+            id,
+            &tree_bufs[k],
+        );
+        _ = try test_ended_run(&s, id, tree);
+    }
+
+    // Seed CLEAN_MAX + 1 absent `needs_you` runs after all `.check` runs.
+    const why = Why.NEEDS_YOU ++ "the branch is not merged";
+    var ny_indices: [CLEAN_MAX + 1]u32 = undefined;
+    var gone_bufs: [CLEAN_MAX + 1][prep_module.PATH_MAX]u8 = undefined;
+    inline for (0..CLEAN_MAX + 1) |k| {
+        const id = std.fmt.comptimePrint("yw_ny_{d}", .{k});
+        const gone_path = try std.mem.print(
+            &gone_bufs[k],
+            "{s}/{s}/{s}",
+            .{ root, prep_module.TREES_DIR, id },
+        );
+        const idx = try test_ended_run(&s, id, gone_path);
+        try s.actor.get(idx).set(gpa, "cleanup_why", why);
+        ny_indices[k] = idx;
+    }
+
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+
+    // Sweep 1 prioritizes startup `.trim` over the `.check` runs ahead of them.
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, CLEAN_MAX), inline_executor.count);
+    for (0..CLEAN_MAX) |k| try cleaner.finish(&s, inline_executor.tokens[k]);
+    for (0..CLEAN_MAX) |k| {
+        try testing.expectEqual(Cleanup.done, s.actor.get(ny_indices[k]).cleanup);
+        try testing.expect(!s.actor.get(ny_indices[k]).needs_you());
+    }
+    inline_executor.count = 0;
+
+    // Finish reset `check_at_ms = 0`, so sweep 2 runs immediately without `kick()` or `CHECK_MS`.
+    cleaner.sweep(&s, 11);
+    try testing.expectEqual(@as(usize, CLEAN_MAX), inline_executor.count);
+    for (0..CLEAN_MAX) |k| try cleaner.finish(&s, inline_executor.tokens[k]);
+    try testing.expectEqual(Cleanup.done, s.actor.get(ny_indices[CLEAN_MAX]).cleanup);
+    try testing.expect(!s.actor.get(ny_indices[CLEAN_MAX]).needs_you());
+    try testing.expect(!cleaner.trim_start);
+    inline_executor.count = 0;
+
+    // Sweep 2 already checked CLEAN_MAX - 1 of the `.check` runs; sweep 3 round-robins to
+    // cover the remaining `.check` runs without starving index CLEAN_MAX.
+    cleaner.sweep(&s, 11 + CHECK_MS);
+    try testing.expectEqual(@as(usize, CLEAN_MAX), inline_executor.count);
+    for (0..CLEAN_MAX) |k| try cleaner.finish(&s, inline_executor.tokens[k]);
+    const last_check = s.actor.get(CLEAN_MAX);
+    try testing.expectEqualStrings(
+        Why.WAITS ++ "the branch is not merged",
+        last_check.cleanup_why,
+    );
 }
