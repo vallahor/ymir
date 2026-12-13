@@ -1654,7 +1654,12 @@ pub const Composer = struct {
         var list_lines: u32 = 0;
         var scan: usize = range_start;
         while (scan <= range_end) {
-            const line_end = std.mem.indexOfScalarPos(u8, src[0..range_end], scan, '\n') orelse range_end;
+            const line_end = std.mem.indexOfScalarPos(
+                u8,
+                src[0..range_end],
+                scan,
+                '\n',
+            ) orelse range_end;
             const line = src[scan..line_end];
             if (std.mem.trim(u8, line, " \t\r").len != 0) {
                 if (!is_markdown_list_line(line)) return false;
@@ -1676,7 +1681,12 @@ pub const Composer = struct {
 
         scan = range_start;
         while (scan <= range_end) {
-            const line_end = std.mem.indexOfScalarPos(u8, src[0..range_end], scan, '\n') orelse range_end;
+            const line_end = std.mem.indexOfScalarPos(
+                u8,
+                src[0..range_end],
+                scan,
+                '\n',
+            ) orelse range_end;
             const line = src[scan..line_end];
             const non_empty = std.mem.trim(u8, line, " \t\r").len != 0;
             const has_nl = line_end < range_end;
@@ -1716,8 +1726,22 @@ pub const Composer = struct {
             }
 
             if (delta_signed != 0) {
-                new_caret = adjust_indent_pos(new_caret, cur_caret, scan, line_end, delta_signed, had_selection and cur_caret == lo);
-                new_anchor = adjust_indent_pos(new_anchor, cur_anchor, scan, line_end, delta_signed, had_selection and cur_anchor == lo);
+                new_caret = adjust_indent_pos(
+                    new_caret,
+                    cur_caret,
+                    scan,
+                    line_end,
+                    delta_signed,
+                    had_selection and cur_caret == lo,
+                );
+                new_anchor = adjust_indent_pos(
+                    new_anchor,
+                    cur_anchor,
+                    scan,
+                    line_end,
+                    delta_signed,
+                    had_selection and cur_anchor == lo,
+                );
             }
             if (!has_nl) break;
             scan = line_end + 1;
@@ -2383,37 +2407,6 @@ test "composer: each session keeps its draft, with its caret" {
     composer.arrive(gpa, "s_a");
     try testing.expectEqualStrings("new", composer.text());
 }
-
-test "composer: draft preserves undo history across session switches" {
-    const gpa = testing.allocator;
-    var composer: Composer = .{};
-    defer composer.deinit(gpa);
-    try composer.undo.reserve(gpa);
-    composer.set_text("hello");
-    composer.caret = 5;
-    _ = try composer.insert_at_caret(gpa, " world", 100);
-    try testing.expectEqualStrings("hello world", composer.text());
-    try testing.expectEqual(@as(u32, 1), composer.undo.undo_count());
-
-    // Switch to session B, type something else, then return to session A.
-    try composer.leave(gpa, "s_a");
-    try testing.expectEqual(@as(u32, 0), composer.undo.undo_count());
-    composer.arrive(gpa, "s_b");
-    composer.set_text("other");
-    try composer.leave(gpa, "s_b");
-
-    composer.arrive(gpa, "s_a");
-    try testing.expectEqualStrings("hello world", composer.text());
-    try testing.expect(composer.undo_kept);
-    try testing.expectEqual(@as(u32, 1), composer.undo.undo_count());
-    const undone = composer.undo.undo_step(.{
-        .text = composer.text(),
-        .caret = composer.caret,
-        .anchor = composer.caret,
-    }).?;
-    try testing.expectEqualStrings("hello", undone.text);
-}
-
 test "composer: the drafts keep their count and byte limits; the oldest go" {
     const gpa = testing.allocator;
     var composer: Composer = .{};

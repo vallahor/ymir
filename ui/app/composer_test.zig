@@ -2235,9 +2235,11 @@ test "app composer: each session keeps its draft when another one opens" {
     );
     try screen.settle();
     try testing.expectEqualStrings("", app.composer.text());
-    try screen.t.push(
-        .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true, .shift = true } } },
-    );
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'z',
+        .mods = .{ .super = true, .shift = true },
+    } });
     try screen.settle();
     try testing.expectEqualStrings("for alpha", app.composer.text());
 }
@@ -3351,7 +3353,8 @@ test "composer prompt suggestion: streams ghost text, accepts on Tab, clears on 
         try testing.expectEqualStrings("", app.composer.suggestion_text());
     }
 }
-test "composer: Tab and Shift+Tab indent and outdent selected Markdown list items in one undo step" {
+
+test "composer: Tab and Shift+Tab indent and outdent Markdown lists in one undo step" {
     var screen: Screen = .{};
     try screen.init(pixels);
     defer screen.deinit();

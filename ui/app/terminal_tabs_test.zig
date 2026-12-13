@@ -175,7 +175,7 @@ test "terminal: first unlaid frame leaves grid null and settled frame computes r
     try testing.expect(grid.rows > 1);
 }
 
-test "terminal: Cmd+F opens search, counts and steps matches without sending keys to PTY, Esc closes" {
+test "terminal: Cmd+F opens search, steps matches without PTY input, and Esc closes" {
     var screen: Screen = undefined;
     try screen.init(1);
     defer screen.deinit();
@@ -184,7 +184,11 @@ test "terminal: Cmd+F opens search, counts and steps matches without sending key
     try screen.settle();
 
     // Cmd+F opens and focuses the find bar; typing goes to the query, never to PTY input.
-    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'f', .mods = .{ .super = true } } });
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'f',
+        .mods = .{ .super = true },
+    } });
     try screen.settle();
     try testing.expect(screen.tab().find.shown);
     try testing.expect(screen.ctx.find_tag("terminal_find") != null);

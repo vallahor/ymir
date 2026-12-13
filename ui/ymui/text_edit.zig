@@ -908,5 +908,6 @@ test "ymui text edit: undo save and restore preserves newest steps compactly" {
     var dst_small: Undo = .{};
     defer dst_small.deinit(gpa);
     try dst_small.restore(gpa, small);
-    try testing.expectEqualStrings("second", dst_small.undo_step(.{ .text = "x", .caret = 1, .anchor = 1 }).?.text);
+    const small_step = dst_small.undo_step(.{ .text = "x", .caret = 1, .anchor = 1 }).?;
+    try testing.expectEqualStrings("second", small_step.text);
 }
