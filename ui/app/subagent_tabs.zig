@@ -2914,6 +2914,7 @@ test "subagent_tabs: running subagents take the slots before ended ones past ros
 // no reference test: the reference cut the roster with no "+N more" row (user shots
 test "subagent_tabs: background running subagents take slots before ended past ceiling" {
     const rows = try testing.allocator.alloc(wire.SubagentInfo, SUBAGENTS_MAX + 12);
+    defer testing.allocator.free(rows);
     const ids = try testing.allocator.alloc([16]u8, rows.len);
     defer testing.allocator.free(ids);
     try roster_live_first(rows, ids, 6);
