@@ -103,9 +103,9 @@ const QUERY_LINE =
     "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
     "limit?, format?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|" ++
     "contains|icontains|like|prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|" ++
-    "null|[\"not\"]=...}} (files: kind=\"dir\" lists folders; paths=d.qid lists their files). " ++
+    "null|[\"not\"]=...}} (files: kind=\"dir\" lists folders; depth=1 lists direct entries; " ++
+    "paths=d.qid lists their files). " ++
     "Tables: Repo/AST " ++
-    "(files, symbols, calls, strings, comments, imports, refs, headings, code_blocks, links, " ++
     "pairs, ast), Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
     "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
     "symbol_history), Obs (logs, procs, diagnostics), Ymir (runs, events, mail, messages, " ++

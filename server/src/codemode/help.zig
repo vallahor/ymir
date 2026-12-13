@@ -385,8 +385,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "Repo batch: queries={{id=\"a\",...},{id=\"b\",from=\"a\",...}}. symbols: line is " ++
         "the line of the name, after its attributes or decorators; end_line is the last " ++
         "line. files: path, lang, bytes, lines, ext, frecency, mtime (s; modified), and " ++
-        "kind (file|dir; type), ignored, tree_size: naming one of these adds folder rows; " ++
-        "where={ignored=true} lists what the walk skips (.zig-cache); contains on a file " ++
+        "kind (file|dir; type), ignored, tree_size, depth (1=direct children): naming one of " ++
+        "these adds folder rows; ignored=true lists ignored/hidden names (no walk into them); " ++
         "over the byte bound gives partial_reason=file_bytes_max and files_unread.\n" ++
         "- Structured Files (zero shell-out, confined): json, jsonl, sections, zon, toml, " ++
         "csv, env (secret-masked). Scope via path= or files=/paths=.\n" ++

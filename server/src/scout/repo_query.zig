@@ -1716,6 +1716,7 @@ fn scan_entity(
                 if (try maybe_folder_row(
                     scout,
                     arena,
+                    src.root,
                     src.path,
                     false,
                     where_prefilter,
@@ -1734,7 +1735,16 @@ fn scan_entity(
             try r.put(arena, "ext", .{ .string = grammars.extension_of(src.path) });
             try r.put(arena, "frecency", .{ .int = 0 });
             try r.put(arena, "mtime", .null);
-            if (view.wide) try put_wide_cells(arena, &r, .file, false, .null);
+            if (view.wide) {
+                try put_wide_cells(
+                    arena,
+                    &r,
+                    .file,
+                    false,
+                    .null,
+                    path_depth(src.root, src.path),
+                );
+            }
             if (where_prefilter) |wv| {
                 if (try eval_where_partial(arena, r, wv, .{
                     .bytes = true,
@@ -3822,10 +3832,9 @@ fn entity_columns(entity: RepoEntity) []const []const u8 {
 
 /// `target` is last: the files table computes it only when the query names it.
 const FILES_COLUMNS = [_][]const u8{
-    "path",  "lang", "bytes",   "lines",     "ext",    "frecency",
-    "mtime", "kind", "ignored", "tree_size", "target",
+    "path",  "lang", "bytes",   "lines",     "ext",   "frecency",
+    "mtime", "kind", "ignored", "tree_size", "depth", "target",
 };
-
 /// The columns a query with no rows and no `select` shows; `target` is not one of them.
 fn default_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
@@ -3913,7 +3922,14 @@ fn with_link_rows(
             try r.put(arena, "ext", .{ .string = grammars.extension_of(path) });
             try r.put(arena, "target", .{ .string = target.text() });
             if (view.wide) {
-                try put_wide_cells(arena, &r, .link, false, .null);
+                try put_wide_cells(
+                    arena,
+                    &r,
+                    .link,
+                    false,
+                    .null,
+                    path_depth(link_root(roots, path), path),
+                );
             } else {
                 try r.put(arena, "kind", .{ .string = @tagName(EntryKind.link) });
             }
@@ -4363,14 +4379,13 @@ const FileSize = struct { bytes: u64, lines: u64 };
 
 /// What a `files` query lists beyond plain file rows.
 const FilesView = struct {
-    /// Rows carry `kind`, `ignored` and `tree_size`, and folders get rows.
+    /// Rows carry `kind`, `ignored`, `tree_size`, and `depth`, and folders get rows.
     wide: bool = false,
     /// Entries the walk leaves out (ignore rules, hidden names, unentered folders) get rows.
     ignored: bool = false,
 
-    const WIDE_COLUMNS = [_][]const u8{ "kind", "ignored", "tree_size" };
+    const WIDE_COLUMNS = [_][]const u8{ "kind", "ignored", "tree_size", "depth" };
     const CLAUSES = [_][]const u8{ "where", "select", "order", "group", "having", "agg" };
-
     fn of(obj: std.json.ObjectMap) FilesView {
         var view: FilesView = .{};
         for (CLAUSES) |clause| {
@@ -4419,12 +4434,54 @@ fn put_wide_cells(
     kind: EntryKind,
     ignored: bool,
     tree_bytes: CellValue,
+    depth: u32,
 ) Allocator.Error!void {
     try row.put(arena, "kind", .{ .string = @tagName(kind) });
     try row.put(arena, "ignored", .{ .boolean = ignored });
     try row.put(arena, "tree_size", tree_bytes);
+    try row.put(arena, "depth", .{ .int = @intCast(depth) });
 }
 
+fn trim_depth_root(root: []const u8) []const u8 {
+    var s = std.mem.trim(u8, root, "/");
+    if (std.mem.startsWith(u8, s, "./")) s = s[2..];
+    if (std.mem.eql(u8, s, ".")) return "";
+    return s;
+}
+
+/// 1-based entry depth relative to `root` (matching `grep{depth=N}`): direct children have
+/// depth 1, their children depth 2, and so on.
+fn path_depth(root: []const u8, path: []const u8) u32 {
+    const norm_root = trim_depth_root(root);
+    const rel = if (norm_root.len > 0 and
+        std.mem.startsWith(u8, path, norm_root) and
+        path.len > norm_root.len and
+        path[norm_root.len] == '/')
+        path[norm_root.len + 1 ..]
+    else
+        path;
+    const trimmed = std.mem.trim(u8, rel, "/");
+    if (trimmed.len == 0) return 0;
+    var depth: u32 = 1;
+    for (trimmed) |ch| {
+        if (ch == '/') depth += 1;
+    }
+    return depth;
+}
+
+fn link_root(roots: []const []const u8, path: []const u8) []const u8 {
+    for (roots) |root| {
+        const norm = trim_depth_root(root);
+        if (norm.len == 0) continue;
+        if (std.mem.startsWith(u8, path, norm) and
+            path.len > norm.len and
+            path[norm.len] == '/')
+        {
+            return norm;
+        }
+    }
+    return "";
+}
 const PathStat = struct { bytes: u64, mtime_s: i64 };
 
 /// The size and modification time of `path`, with no link followed at the last part. Null
@@ -4500,6 +4557,7 @@ fn tree_size(scout: *Scout, root: []const u8, budget: *TreeBudget) Allocator.Err
 fn maybe_folder_row(
     scout: *Scout,
     arena: Allocator,
+    root: []const u8,
     path: []const u8,
     ignored: bool,
     where_prefilter: ?JsonValue,
@@ -4514,7 +4572,7 @@ fn maybe_folder_row(
     try r.put(arena, "ext", .{ .string = "" });
     try r.put(arena, "frecency", .{ .int = 0 });
     try r.put(arena, "mtime", .null);
-    try put_wide_cells(arena, &r, .dir, ignored, .null);
+    try put_wide_cells(arena, &r, .dir, ignored, .null, path_depth(root, path));
     if (where_prefilter) |wv| {
         if (try eval_where_partial(arena, r, wv, .{
             .mtime = true,
@@ -4570,6 +4628,7 @@ fn append_ignored_rows(
                     if (try maybe_folder_row(
                         scout,
                         arena,
+                        src.root,
                         path,
                         true,
                         where_prefilter,
@@ -4588,7 +4647,7 @@ fn append_ignored_rows(
                     try r.put(arena, "ext", .{ .string = grammars.extension_of(path) });
                     try r.put(arena, "frecency", .{ .int = 0 });
                     try r.put(arena, "mtime", .null);
-                    try put_wide_cells(arena, &r, .file, true, .null);
+                    try put_wide_cells(arena, &r, .file, true, .null, path_depth(src.root, path));
                     if (where_prefilter) |wv| {
                         if (try eval_where_partial(arena, r, wv, .{
                             .bytes = true,

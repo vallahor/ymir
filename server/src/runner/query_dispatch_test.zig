@@ -1501,7 +1501,7 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     try testing.expect(mtime.failed);
     try testing.expectEqualStrings(
         "Error: query: unknown column \"owner\" in where on files; valid columns: path, lang, " ++
-            "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size, target\n" ++
+            "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size, depth, target\n" ++
             "Next step: query{from=\"files\", format=\"rows\"}",
         mtime.text,
     );
@@ -1511,7 +1511,7 @@ test "query dispatch: unknown where/order/group column fails with valid columns 
     try testing.expect(name.failed);
     try testing.expectEqualStrings(
         "Error: query: unknown column \"name\" in where on files; valid columns: path, lang, " ++
-            "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size, target\n" ++
+            "bytes, lines, ext, frecency, mtime, kind, ignored, tree_size, depth, target\n" ++
             "Next step: query{from=\"files\", where={path={contains=\"app.zig\"}}}",
         name.text,
     );
@@ -2087,4 +2087,85 @@ test "query: unknown on names the valid modes" {
         .{ qid, qid },
     );
     try testing.expectEqualStrings(keep_expected, keep.text);
+}
+
+test "query: files depth lists direct files and folders relative to root or path" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    try write_file(fx.tmp.dir, "top.txt", "root\n");
+    try write_file(fx.tmp.dir, "sub/mid.zig", "pub fn mid() void {}\n");
+    try write_file(fx.tmp.dir, "sub/deep/leaf.zig", "pub fn leaf() void {}\n");
+    // At root, depth=1 lists direct files and direct folders (like ls).
+    const root_d1 = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"where\":{\"depth\":1}," ++
+            "\"select\":[\"path\",\"kind\",\"depth\"],\"order\":\"path\"}",
+    );
+    try testing.expect(!root_d1.failed);
+    const root_rows = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        root_d1.details_json,
+        .{},
+    )).object.get("rows").?.array.items;
+    var saw_top = false;
+    var saw_sub = false;
+    for (root_rows) |row| {
+        const path = row.object.get("path").?.string;
+        const kind = row.object.get("kind").?.string;
+        const depth = row.object.get("depth").?.integer;
+        try testing.expectEqual(@as(i64, 1), depth);
+        try testing.expect(std.mem.findScalar(u8, path, '/') == null);
+        if (std.mem.eql(u8, path, "top.txt") and std.mem.eql(u8, kind, "file")) saw_top = true;
+        if (std.mem.eql(u8, path, "sub") and std.mem.eql(u8, kind, "dir")) saw_sub = true;
+    }
+    try testing.expect(saw_top);
+    try testing.expect(saw_sub);
+
+    // Scoped with path="sub", depth=1 lists direct children of sub/.
+    const sub_d1 = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"path\":\"sub\",\"where\":{\"depth\":1}," ++
+            "\"select\":[\"path\",\"kind\",\"depth\"],\"order\":\"path\"}",
+    );
+    try testing.expect(!sub_d1.failed);
+    const sub_rows = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        sub_d1.details_json,
+        .{},
+    )).object.get("rows").?.array.items;
+    try testing.expectEqual(@as(usize, 2), sub_rows.len);
+    try testing.expectEqualStrings("sub/deep", sub_rows[0].object.get("path").?.string);
+    try testing.expectEqualStrings("dir", sub_rows[0].object.get("kind").?.string);
+    try testing.expectEqual(@as(i64, 1), sub_rows[0].object.get("depth").?.integer);
+    try testing.expectEqualStrings("sub/mid.zig", sub_rows[1].object.get("path").?.string);
+    try testing.expectEqualStrings("file", sub_rows[1].object.get("kind").?.string);
+    try testing.expectEqual(@as(i64, 1), sub_rows[1].object.get("depth").?.integer);
+
+    // Range filter depth={lte=2} with kind="dir" returns sub and sub/deep.
+    const dirs_d2 = try fx.coord.query(
+        arena,
+        "{\"from\":\"files\",\"where\":{\"depth\":{\"lte\":2},\"kind\":\"dir\"}," ++
+            "\"select\":[\"path\",\"depth\"],\"order\":\"path\"}",
+    );
+    try testing.expect(!dirs_d2.failed);
+    const dir_rows = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        dirs_d2.details_json,
+        .{},
+    )).object.get("rows").?.array.items;
+    var saw_sub_dir = false;
+    var saw_deep_dir = false;
+    for (dir_rows) |row| {
+        const path = row.object.get("path").?.string;
+        const depth = row.object.get("depth").?.integer;
+        if (std.mem.eql(u8, path, "sub") and depth == 1) saw_sub_dir = true;
+        if (std.mem.eql(u8, path, "sub/deep") and depth == 2) saw_deep_dir = true;
+    }
+    try testing.expect(saw_sub_dir);
+    try testing.expect(saw_deep_dir);
 }
