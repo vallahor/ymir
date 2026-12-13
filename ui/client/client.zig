@@ -354,6 +354,28 @@ pub const Client = struct {
         client.pending_ends.clearRetainingCapacity();
         client.pending_head = 0;
     }
+    /// Attaches `client` to separate read and write pipes (such as a child runner's stdout and
+    /// stdin). On an error the caller keeps both handles; on success `close` / `close_link`
+    /// closes them.
+    pub fn open_stdio(
+        client: *Client,
+        read_file: Io.File,
+        write_file: Io.File,
+    ) Link.OpenError!void {
+        client.socket_path_len = 0;
+        try client.adopt(.{ .stdio = .{ .read_file = read_file, .write_file = write_file } });
+    }
+    /// Takes ownership of an already-opened `link` (e.g. a `.stdio` link). Any previous link
+    /// is closed first.
+    pub fn attach_link(client: *Client, link: *Link) void {
+        client.close_link();
+        client.socket_path_len = 0;
+        client.link = link;
+        client.link_error = null;
+        client.pending_bytes.clearRetainingCapacity();
+        client.pending_ends.clearRetainingCapacity();
+        client.pending_head = 0;
+    }
 
     pub fn socket_path(client: *const Client) []const u8 {
         return client.socket_path_buffer[0..client.socket_path_len];
@@ -393,6 +415,10 @@ pub const Client = struct {
         const link = client.link orelse return;
         link.close();
         client.link = null;
+    }
+    /// Alias of `close_link` for closing the active transport link.
+    pub fn close(client: *Client) void {
+        client.close_link();
     }
 
     /// `initialize`, then `initialized`.

@@ -29,21 +29,34 @@ pub const BYTES_MAX: u32 = 2 * wire.OUTPUT_BYTES_MAX;
 pub const SEND_BYTES_MAX: u32 = 4 * (wire.MESSAGE_BYTES_MAX + 1);
 /// Windows: the longest wait for pipe bytes before the reader checks for its end.
 const PIPE_POLL_MS = 50;
+/// Windows: the longest wait between anonymous pipe readability checks.
+const STDIO_POLL_MS = 10;
 /// Wakes of one `take` that bring no line (other changes of the link) before it gives up.
 const WAKES_MAX = 1 << 20;
 /// The longest wait of `close` for the writer to send the queued requests: only a host that
 /// stops reading makes it wait so long.
 const CLOSE_FLUSH_MS = 500;
 
+pub const Stdio = struct {
+    read_file: Io.File,
+    write_file: Io.File,
+};
+
 pub const Transport = union(enum) {
     socket: Io.net.Stream,
     /// Windows: the host's named pipe.
     pipe: Io.File,
+    /// Separate read and write pipes, such as a child runner's stdout and stdin.
+    stdio: Stdio,
 
     fn close(transport: Transport, io: Io) void {
         switch (transport) {
             .socket => |stream| stream.close(io),
             .pipe => |file| file.close(io),
+            .stdio => |stdio| {
+                stdio.write_file.close(io);
+                stdio.read_file.close(io);
+            },
         }
     }
 };
@@ -172,7 +185,7 @@ fn stop_tasks(link: *Link, tasks: enum { reader, both }) void {
     switch (link.transport) {
         .socket => |stream| stream.shutdown(io, .both) catch |err|
             log.debug("shutdown: {t}", .{err}),
-        .pipe => {},
+        .pipe, .stdio => {},
     }
     link.reader.cancel(io);
     switch (tasks) {
@@ -238,14 +251,14 @@ pub fn wait_handle(link: *const Link) u32 {
 pub fn socket(link: *const Link) ?Io.net.Stream {
     return switch (link.transport) {
         .socket => |stream| stream,
-        .pipe => null,
+        .pipe, .stdio => null,
     };
 }
 
 /// Windows: the pipe, for its server's process id.
 pub fn pipe(link: *const Link) ?Io.File {
     return switch (link.transport) {
-        .socket => null,
+        .socket, .stdio => null,
         .pipe => |file| file,
     };
 }
@@ -372,6 +385,7 @@ fn fill(link: *Link) !void {
             break :count read.data_len;
         },
         .pipe => |file| if (is_windows) try link.fill_pipe(file, &vectors) else unreachable,
+        .stdio => |stdio| try link.fill_stdio(stdio.read_file, &vectors),
     };
     if (count == 0) return error.EndOfStream;
     link.read_end += @intCast(count);
@@ -384,6 +398,41 @@ fn fill_pipe(link: *Link, file: Io.File, vectors: *[1][]u8) !usize {
     while (true) {
         try link.io.checkCancel();
         if (try host_pipe.wait_readable(file.handle, PIPE_POLL_MS)) break;
+    }
+    const operation: Io.Operation = .{ .file_read_streaming = .{
+        .file = file,
+        .data = vectors,
+    } };
+    const result = try link.io.operate(operation);
+    return try result.file_read_streaming;
+}
+const win_stdio = if (is_windows) struct {
+    const windows = std.os.windows;
+    extern "kernel32" fn PeekNamedPipe(
+        hNamedPipe: windows.HANDLE,
+        lpBuffer: ?*anyopaque,
+        nBufferSize: u32,
+        lpBytesRead: ?*u32,
+        lpTotalBytesAvail: ?*u32,
+        lpBytesLeftThisMessage: ?*u32,
+    ) callconv(.winapi) c_int;
+} else struct {};
+
+fn fill_stdio(link: *Link, file: Io.File, vectors: *[1][]u8) !usize {
+    if (is_windows) {
+        const windows = std.os.windows;
+        while (true) {
+            try link.io.checkCancel();
+            var avail: u32 = 0;
+            if (win_stdio.PeekNamedPipe(file.handle, null, 0, null, &avail, null) == 0) {
+                return switch (windows.kernel32.GetLastError()) {
+                    .BROKEN_PIPE, .PIPE_NOT_CONNECTED => 0,
+                    else => error.BrokenPipe,
+                };
+            }
+            if (avail > 0) break;
+            try link.io.sleep(.fromMilliseconds(STDIO_POLL_MS), .awake);
+        }
     }
     const operation: Io.Operation = .{ .file_read_streaming = .{
         .file = file,
@@ -418,6 +467,11 @@ fn write_batch(link: *Link, batch: *std.ArrayList(u8)) !void {
         },
         .pipe => |file| {
             var writer = file.writerStreaming(link.io, &.{});
+            writer.interface.writeAll(batch.items) catch
+                return writer.err orelse error.WriteFailed;
+        },
+        .stdio => |stdio| {
+            var writer = stdio.write_file.writerStreaming(link.io, &.{});
             writer.interface.writeAll(batch.items) catch
                 return writer.err orelse error.WriteFailed;
         },
