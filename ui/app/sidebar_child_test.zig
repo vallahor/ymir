@@ -2910,12 +2910,18 @@ test "sidebar path index: O(1) normalized lookup resolves trailing slashes and w
         @as(u8, 1),
         try sidebar.add_project_group(&s.app, "/work/ymir/.ymir/local/worktrees/wt-1"),
     );
-    try T.expectEqual(@as(?u8, 0), sidebar.resolve_project_for_path(&s.app, "/work/ymir/src/a.zig"));
+    try T.expectEqual(
+        @as(?u8, 0),
+        sidebar.resolve_project_for_path(&s.app, "/work/ymir/src/a.zig"),
+    );
     try T.expectEqual(
         @as(?u8, 1),
         sidebar.resolve_project_for_path(&s.app, "/work/ymir/.ymir/local/worktrees/wt-1/src/a.zig"),
     );
-    try T.expectEqual(@as(?u8, null), sidebar.resolve_project_for_path(&s.app, "/work/ymir2/a.zig"));
+    try T.expectEqual(
+        @as(?u8, null),
+        sidebar.resolve_project_for_path(&s.app, "/work/ymir2/a.zig"),
+    );
 }
 
 test "sidebar controls: 1-click view chips switch sort mode and status filter live" {
