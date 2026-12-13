@@ -25,7 +25,7 @@ const Global = enum { text, _ENV };
 const Target = union(enum) { native: Tool, helper: Helper, transparent, effectful, barrier };
 const Schema = union(enum) { unread, invalid, parsed: Object };
 
-pub const Site = struct { tool: Tool, args: []const u8 };
+pub const Site = struct { tool: Tool, args: []const u8, structured: bool = false };
 
 /// The parser must keep expression syntax: folded operators are not literal keys or numbers.
 pub fn sites(arena: Allocator, ast: *const Ast, catalog: ?Catalog) Allocator.Error![]const Site {
@@ -284,16 +284,20 @@ const Scan = struct {
             }
             break :blk if (cached.* == .parsed) cached.parsed else return;
         } else null;
-        const object = try native_args(arena, tool, projected.value, values[1], schema) orelse
+        const native = try native_args(arena, tool, projected.value, values[1], schema) orelse
             return;
         var json: std.Io.Writer.Allocating = .init(arena);
         var bytes_left: u32 = SOURCE_BYTES_MAX * VALUE_DEPTH_MAX;
-        write_canonical(arena, &json.writer, .{ .object = object }, &bytes_left) catch |err|
+        write_canonical(arena, &json.writer, .{ .object = native.object }, &bytes_left) catch |err|
             switch (err) {
                 error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
                 error.SizeLimit => return,
             };
-        try scan.out.append(arena, .{ .tool = tool, .args = json.written() });
+        try scan.out.append(arena, .{
+            .tool = tool,
+            .args = json.written(),
+            .structured = native.structured,
+        });
     }
 };
 
@@ -368,6 +372,7 @@ fn strict_schema(arena: Allocator, json: []const u8) Allocator.Error!?Object {
 
 const Option = enum { structured };
 const Expansion = enum { none };
+const NativeArgs = struct { object: Object, structured: bool };
 
 fn native_args(
     arena: Allocator,
@@ -375,7 +380,7 @@ fn native_args(
     input: Value,
     options: Value,
     schema: ?Object,
-) Allocator.Error!?Object {
+) Allocator.Error!?NativeArgs {
     if (input != .object) return null;
     var args = input.object;
     var structured = false;
@@ -417,7 +422,8 @@ fn native_args(
         for ([_][]const u8{ "symbol", "symbols", "kinds", "body", "outline", "region" }) |key| {
             if (truth(get(args, key))) {
                 try args.put(arena, "json", .{ .bool = true });
-                return args;
+                // Definition reads use json=true with structured=false transport (bare JSON).
+                return .{ .object = args, .structured = false };
             }
         }
         var raw: Object = .empty;
@@ -425,7 +431,7 @@ fn native_args(
             if (args.get(key)) |item| try raw.put(arena, key, item);
         }
         try raw.put(arena, "raw", .{ .bool = true });
-        return raw;
+        return .{ .object = raw, .structured = true };
     }
     if (structured and tool == .grep) {
         const expand: Value = args.get("expand") orelse .{ .bool = true };
@@ -439,7 +445,7 @@ fn native_args(
         }
         if (!args.contains("limit")) try args.put(arena, "limit", .{ .integer = GREP_LIMIT });
     }
-    return args;
+    return .{ .object = args, .structured = structured };
 }
 
 const EncodeError = Allocator.Error || std.Io.Writer.Error || error{SizeLimit};

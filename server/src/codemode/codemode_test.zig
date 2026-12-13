@@ -10429,3 +10429,59 @@ test "codemode ls flags and grep paths symmetry: native ls -la/-d and grep{paths
     try testing.expect(!g_qid.is_error);
     try testing.expectEqualStrings("sub/b.zig", g_qid.text);
 }
+
+test "codemode prefetch: structured flag matches read symbols and grep body" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data =
+        \\fn alpha() i32 {
+        \\    return 10;
+        \\}
+        \\fn beta() i32 {
+        \\    return 20;
+        \\}
+        \\
+    });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "second.zig", .data =
+        \\fn gamma() i32 {
+        \\    return 30;
+        \\}
+        \\
+    });
+
+    // Two plain read{symbols=...} calls trigger start_run_prefetch: both must return full
+    // definition text (not just "1 definitions, 0 ambiguous, 0 missing").
+    const plain_syms = try tree.run(
+        \\local r1 = read{path="a.zig", symbols={"alpha", "beta"}}
+        \\local r2 = read{path="second.zig", symbols={"gamma"}}
+        \\assert(#r1.items == 2 and #r2.items == 1)
+        \\text(r1 .. "\n---\n" .. r2)
+    );
+    try testing.expect(!plain_syms.is_error);
+    try expect_has(plain_syms.text, "return 10;");
+    try expect_has(plain_syms.text, "return 20;");
+    try expect_has(plain_syms.text, "return 30;");
+    try testing.expect(std.mem.find(u8, plain_syms.text, "0 ambiguous, 0 missing") == null);
+
+    // Two structured read({symbols=...}, {structured=true}) calls must decode JSON cleanly
+    // (never failing with "JSON decode failed").
+    const struct_syms = try tree.run(
+        \\local s1 = read({path="a.zig", symbols={"alpha", "beta"}}, {structured=true})
+        \\local s2 = read({path="second.zig", symbols={"gamma"}}, {structured=true})
+        \\text(#s1.items .. ":" .. s1.items[1].name .. "," .. #s2.items .. ":" .. s2.items[1].name)
+    );
+    try testing.expect(!struct_syms.is_error);
+    try testing.expectEqualStrings("2:alpha,1:gamma", struct_syms.text);
+
+    // Two grep{..., body=true} calls trigger prefetch: both must return full bodies (not "").
+    const body_greps = try tree.run(
+        \\local g1 = grep{pattern="return 10", path="a.zig", body=true}
+        \\local g2 = grep{pattern="return 30", path="second.zig", body=true}
+        \\text(g1 .. "\n---\n" .. g2)
+    );
+    try testing.expect(!body_greps.is_error);
+    try expect_has(body_greps.text, "fn alpha() i32");
+    try expect_has(body_greps.text, "fn gamma() i32");
+}

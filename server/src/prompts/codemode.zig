@@ -49,9 +49,9 @@ const HEAD_CALLS_LEAN_PRE =
     "Calls: call built-ins as bare globals (read{}, ";
 const HEAD_CALLS_LEAN_POST =
     "grep{}, query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
-    "mcp.<server>.<tool>{}). {structured=true} as 2nd arg returns tool-specific fields " ++
-    "(read: {path,first,last,total,lines}; symbol/outline/region: {path,items={{name,first," ++
-    "last,path?}}}, no top-level lines/text; wrong fields list valid ones). help(\"topic\"), " ++
+    "mcp.<server>.<tool>{}). read{} and run{} return text-printable tables with fields " ++
+    "(read: path,first,last,total,lines,text or items for symbol/outline/region; run: " ++
+    "ok,exit,state,text,tail,ms,job). Wrong fields list valid ones. help(\"topic\"), " ++
     "signature(name), contract(name): live docs.\n" ++
     "  tests{packages?, names?, seconds?} -> r; text(r.text) prints counts/failures/leaks; " ++
     "fields (r.ok, r.passed, r.ran, r.cached, r.failed, r.failures, r.leaks, r.log) drive " ++
@@ -135,17 +135,18 @@ pub const HEAD_FAILURES_RO = HEAD_FAILURES_TOP ++ WHEN_RO ++ FILES_READ ++ ".\n"
 const HEAD_FAILURES_LEAN_TOP =
     "\n" ++
     "Failures: syntax errors run no code; pcall catches errors, not effects; catch " ++
-    "read-only misses with pcall. Plain run{} nonzero exits raise; structured run{} returns " ++
-    "ok=false/exit (refusals raise). check{}/tests{} return failures without raising: " ++
-    "inspect before acting.\n" ++
+    "read-only misses with pcall. Unchecked run{} failures stop before the next effect " ++
+    "(check r.ok/r.exit/r.state or pass expect=\"any\"). check{}/tests{} return failures " ++
+    "without raising: inspect before acting.\n" ++
     "CRITICAL: never replay writes that already ran. MUST: patch a stopped script with " ++
     "resume{run=\"rN\", ...}; resume a paused wait with continue{run=\"rN\"} alone.\n" ++
-    "Output: IMPORTANT: nothing prints unless you text(...)/print(...) it or return it. " ++
-    "IMPORTANT: local ok, report, items = check{paths?={...}} returns 3 values, not a " ++
-    "table: emit report, not only ok. Keep failures/logs; never repeat effects for output.\n\n";
+    "Output: text()/print()/return prints; a silent script echoes the last call. " ++
+    "local ok, report, items = check{paths?={...}} returns 3 values: emit report, not only ok. " ++
+    "Keep failures/logs; never repeat effects for output.\n\n";
 const WHEN_LEAN_READS =
     "  known files -> read{paths={...}} whole in one script (400 lines/file; read{path} 800)\n" ++
-    "  known symbol -> query{from=\"symbols\"|\"refs\"|\"callers\"} (AST rows)\n" ++
+    "  known symbol -> read{path, symbol=\"name\"|symbols={...}} or " ++
+    "query{from=\"symbols\"|\"refs\"|\"callers\"}\n" ++
     "  text search -> grep{pattern, body=true} (hits + whole definitions)\n";
 const WHEN_LEAN_RW =
     "When -> tool:\n" ++
@@ -319,11 +320,11 @@ const SEARCH_LEAN_POST =
     " via paths=r.qid; context/expand/body return text, no qid). " ++
     "git{} / git.<verb>{}, pr.<verb>{}, issue.<verb>{} (signature(\"git\"|\"pr\"|\"issue\")); " ++
     "lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
-    "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait?} " ++
-    "({structured=true} -> {ok,exit,text,tail,spill,ms,timed_out,job,state}) stays for " ++
-    "builds and project scripts; MUST: use Lua 5.4 + codemode for text, JSON, and data " ++
-    "(never run inline python/node/ruby/perl in run{}, blocked). http{...}; " ++
-    "mcp.<server>.<tool>{...}; resume{run=\"rN\", edit?, lines?|line?, replace?}. " ++
+    "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait?} -> " ++
+    "{ok,exit,state,text,tail,ms,job} stays for builds and project scripts; MUST: use Lua " ++
+    "5.4 + codemode for text, JSON, and data (never run inline python/node/ruby/perl in " ++
+    "run{}, blocked). http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
+    "lines?|line?, replace?}. " ++
     "Lua: .. joins numbers/booleans (never tostring(n); nil in .. gives [err#N]); " ++
     "[=[...]=], fmt(), re.* (RE2), string.* (Lua patterns), text_result works with .., " ++
     "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++

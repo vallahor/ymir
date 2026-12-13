@@ -771,6 +771,7 @@ pub const BareGrepField = enum {
     expand,
     body,
     path,
+    paths,
     pattern,
     patterns,
 };

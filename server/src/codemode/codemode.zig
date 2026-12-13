@@ -281,6 +281,8 @@ pub const Prefetched = struct {
     name: []const u8,
     args_json: []const u8,
     id: catalog_module.CallId,
+    /// Transport structured flag this prefetch used; matched in start_catalog.
+    structured: bool = false,
     /// The run took the result; else the owner of the stream waits for it.
     used: bool = false,
     started_ms: ?i64 = null,
@@ -1171,7 +1173,9 @@ fn start_run_prefetch(
         if (!eligible) continue;
         var dup = false;
         for (unique[0..count]) |prev| {
-            if (prev.tool == site.tool and std.mem.eql(u8, prev.args, site.args)) {
+            if (prev.tool == site.tool and prev.structured == site.structured and
+                std.mem.eql(u8, prev.args, site.args))
+            {
                 dup = true;
                 break;
             }
@@ -1196,7 +1200,7 @@ fn start_run_prefetch(
         const id = catalog.start_with(
             name,
             args,
-            .{ .structured = true, .script = true },
+            .{ .structured = site.structured, .script = true },
             options.stop,
         ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1206,6 +1210,7 @@ fn start_run_prefetch(
             .name = name,
             .args_json = args,
             .id = id,
+            .structured = site.structured,
             .started_ms = started_ms,
         });
     }
@@ -3815,7 +3820,8 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const fields = read.fields;
     var form = read.form;
     const decoded_target: catalog_module.CallName = .decode(tool.name);
-    if (!runner.helper_call and runner.helper_depth == 0 and decoded_target == .builtin and
+    if (!runner.helper_call and runner.helper_depth == 0 and !form.structured_explicit and
+        decoded_target == .builtin and
         (decoded_target.builtin == .bash or decoded_target.builtin == .powershell))
     {
         form.structured = true;
@@ -6982,7 +6988,8 @@ fn start_catalog(
     }
     if (!runner.effect_ran and runner.bash_purpose != .refs_scan) {
         for (runner.options.prefetched) |*call| {
-            if (call.used or !std.mem.eql(u8, call.name, name)) continue;
+            if (call.used or call.structured != structured) continue;
+            if (!std.mem.eql(u8, call.name, name)) continue;
             if (!try same_args(arena, call.args_json, args_json)) continue;
             call.used = true;
             return .{ .started = .{ .id = call.id, .prefetched_ms = call.started_ms } };

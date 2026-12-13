@@ -1026,13 +1026,13 @@ fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
     for (calls) |call| {
         if (stream.prefetched.items.len >= PREFETCH_MAX) return;
         const name = @tagName(call.tool);
-        if (stream.started(name, call.args)) continue;
+        if (stream.started(name, call.args, call.structured)) continue;
         if (!stream.config.gate.allows_early(.{ .id = "", .name = name, .args = call.args }))
             continue;
         const args = try arena.dupe(u8, call.args);
         try stream.prefetched.ensureUnusedCapacity(arena, 1);
         const started_ms = std.Io.Timestamp.now(stream.io, .awake).toMilliseconds();
-        const id = stream.catalog.start(name, args, true, &stream.stop) catch |e| switch (e) {
+        const id = stream.catalog.start(name, args, call.structured, &stream.stop) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnknownTool => continue,
         };
@@ -1040,14 +1040,16 @@ fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
             .name = name,
             .args_json = args,
             .id = id,
+            .structured = call.structured,
             .started_ms = started_ms,
         });
     }
 }
 
-fn started(stream: *const Stream, name: []const u8, args: []const u8) bool {
+fn started(stream: *const Stream, name: []const u8, args: []const u8, structured: bool) bool {
     for (stream.prefetched.items) |call| {
-        if (std.mem.eql(u8, call.name, name) and std.mem.eql(u8, call.args_json, args)) return true;
+        if (call.structured == structured and std.mem.eql(u8, call.name, name) and
+            std.mem.eql(u8, call.args_json, args)) return true;
     }
     return false;
 }
