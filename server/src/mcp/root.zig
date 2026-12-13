@@ -8,8 +8,9 @@ pub const config = @import("config.zig");
 pub const tools = @import("tools.zig");
 pub const http = @import("http.zig");
 pub const Servers = @import("servers.zig");
+pub const NamespaceState = Servers.NamespaceState;
+pub const NamespaceSnapshot = Servers.NamespaceSnapshot;
 pub const cli = @import("cli.zig");
-
 test {
     _ = names;
     _ = protocol;

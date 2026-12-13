@@ -38,6 +38,16 @@ halt: std.atomic.Value(bool) = .init(false),
 watch_done: std.atomic.Value(bool) = .init(false),
 /// True when caller-initiated cancellation (`stop`) aborted startup.
 cancelled: bool = false,
+mutex: std.Io.Mutex = .init,
+/// Serializes per-server `host.stop_server` calls so concurrent failures do not post
+/// overlapping stop tokens while the stdio host loop drains one child's shutdown.
+stop_mutex: std.Io.Mutex = .init,
+state_changed: std.Io.Condition = .init,
+bg_group: std.Io.Group = .init,
+bg_watcher: ?std.Io.Future(void) = null,
+bg_stop: ?*const std.atomic.Value(bool) = null,
+bg_active: bool = false,
+pending_remaining: u32 = 0,
 
 /// One deadline for `initialize` and `tools/list` of all servers together. Each request also
 /// stops at the server's own `timeout_ms`; the earlier of the two wins.
@@ -58,7 +68,34 @@ pub const BARE_NOT_FOUND_TEXT =
 pub const ServerStatus = enum { pending, ready, failed, timed_out, unsupported };
 pub const State = ServerStatus;
 
+/// Closed readiness state for an MCP server namespace.
+pub const NamespaceState = enum {
+    connecting,
+    ready,
+    failed,
+    timed_out,
+};
+
+pub fn namespace_state(status: ServerStatus) NamespaceState {
+    return switch (status) {
+        .pending => .connecting,
+        .ready => .ready,
+        .failed, .unsupported => .failed,
+        .timed_out => .timed_out,
+    };
+}
+
 pub const FailurePhase = enum { none, spawn, transport, initialize, tools_list, cancelled };
+
+/// Read-only snapshot of one configured MCP server's namespace readiness and diagnostics.
+pub const NamespaceSnapshot = struct {
+    id: []const u8,
+    transport: config.Transport,
+    state: NamespaceState,
+    failure_phase: FailurePhase,
+    failure_reason: []const u8,
+    stderr_tail: []const u8,
+};
 
 /// Read-only sanitized diagnostic snapshot for a non-ready MCP server.
 pub const ServerDiagnostic = struct {
@@ -69,7 +106,6 @@ pub const ServerDiagnostic = struct {
     failure_reason: []const u8,
     stderr_tail: []const u8,
 };
-
 pub const Entry = struct {
     id: []const u8,
     transport: config.Transport,
@@ -88,12 +124,44 @@ pub const Entry = struct {
     channel_live: bool = false,
     client: Client = undefined,
     tools: []const client_module.Tool = &.{},
-};
 
-/// Starts every configured server concurrently and isolates failures per server: healthy
-/// servers become `.ready` and expose their tools even if other servers fail or time out.
+    pub fn namespace_state(entry: *const Entry) NamespaceState {
+        return Servers.namespace_state(entry.state);
+    }
+
+    pub fn namespace_snapshot(entry: *const Entry) NamespaceSnapshot {
+        return .{
+            .id = entry.id,
+            .transport = entry.transport,
+            .state = Servers.namespace_state(entry.state),
+            .failure_phase = entry.failure_phase,
+            .failure_reason = entry.failure_reason,
+            .stderr_tail = entry.stderr_tail,
+        };
+    }
+};
+/// Starts every configured server concurrently and waits until all settle or reach `startup_ms`.
+/// Healthy servers become `.ready` and expose their tools even if other servers fail or time out.
 /// Caller-initiated `stop` halts all servers cleanly; `startup_ms` is the global deadline.
 pub fn start(
+    servers: *Servers,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    configs: []const config.Server,
+    sandbox: ?stdio.Sandbox,
+    limits: client_module.Limits,
+    startup_ms: u32,
+    stop: *const std.atomic.Value(bool),
+) error{OutOfMemory}!void {
+    try servers.start_async(gpa, io, clock, configs, sandbox, limits, startup_ms, stop);
+    servers.finish_startup();
+}
+
+/// Starts every configured server concurrently without waiting for slow `initialize`/`tools/list`
+/// handshakes to finish. Callers inspect readiness via `namespace_snapshots` / `server_snapshot`
+/// and wait on-demand via `wait_server` / `wait_all`, or block for completion via `finish_startup`.
+pub fn start_async(
     servers: *Servers,
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -210,31 +278,48 @@ pub fn start(
     if (pending_count > 0) {
         // One watcher turns caller cancellation (`stop`) and the global startup deadline into
         // `halt`. Individual server failures never set `halt`.
-        var watcher: ?std.Io.Future(void) =
-            io.concurrent(watch, .{ servers, stop, until }) catch null;
-        var group: std.Io.Group = .init;
+        servers.pending_remaining = pending_count;
+        servers.bg_active = true;
+        servers.bg_stop = stop;
+        servers.bg_watcher = io.concurrent(watch, .{ servers, stop, until }) catch null;
         for (0..servers.count) |index| {
             if (!servers.entries[index].channel_live) continue;
-            group.concurrent(io, ready, .{ servers, @as(u32, @intCast(index)) }) catch
+            servers.bg_group.concurrent(io, ready, .{ servers, @as(u32, @intCast(index)) }) catch
                 servers.ready(@intCast(index));
         }
-        group.await(io) catch |err| switch (err) {
-            error.Canceled => io.recancel(),
+        return;
+    }
+    servers.bg_stop = stop;
+    servers.finish_startup();
+}
+
+/// Waits for any in-flight background startup launched by `start_async` to finish and releases
+/// unused host/web transports.
+pub fn finish_startup(servers: *Servers) void {
+    if (servers.bg_active) {
+        servers.bg_group.await(servers.io) catch |err| switch (err) {
+            error.Canceled => servers.io.recancel(),
         };
         servers.watch_done.store(true, .release);
-        if (watcher) |*future| future.cancel(io);
+        if (servers.bg_watcher) |*future| {
+            future.cancel(servers.io);
+            servers.bg_watcher = null;
+        }
+        servers.bg_active = false;
     }
     // Caller-initiated cancellation halts every server cleanly, even if one finished racing.
-    if (stop.load(.acquire)) {
-        servers.cancelled = true;
-        for (servers.entries[0..servers.count], 0..) |*entry, index| {
-            if (entry.state == .ready or entry.state == .pending) {
-                const why = protocol.error_text(error.Interrupted);
-                servers.mark_entry_failed(@intCast(index), .failed, .cancelled, why, why, "");
+    if (servers.bg_stop) |stop| {
+        if (stop.load(.acquire)) {
+            servers.cancelled = true;
+            for (servers.entries[0..servers.count], 0..) |*entry, index| {
+                if (entry.state == .ready or entry.state == .pending) {
+                    const why = protocol.error_text(error.Interrupted);
+                    servers.mark_entry_failed(@intCast(index), .failed, .cancelled, why, why, "");
+                }
             }
+            servers.release_transports();
+            return;
         }
-        servers.release_transports();
-        return;
     }
     var ready_stdio: u32 = 0;
     var ready_http: u32 = 0;
@@ -272,6 +357,111 @@ pub fn statuses(servers: *const Servers) []const Entry {
     return servers.entries[0..servers.count];
 }
 
+/// Non-blocking snapshot of one configured server's namespace state, or null if not configured.
+pub fn server_snapshot(servers: *Servers, id: []const u8) ?NamespaceSnapshot {
+    servers.mutex.lockUncancelable(servers.io);
+    defer servers.mutex.unlock(servers.io);
+    for (servers.entries[0..servers.count]) |*entry| {
+        if (std.mem.eql(u8, entry.id, id)) return entry.namespace_snapshot();
+    }
+    return null;
+}
+
+/// Non-blocking snapshots of all configured servers in config order.
+pub fn namespace_snapshots(
+    servers: *Servers,
+    arena: std.mem.Allocator,
+) error{OutOfMemory}![]NamespaceSnapshot {
+    servers.mutex.lockUncancelable(servers.io);
+    defer servers.mutex.unlock(servers.io);
+    const out = try arena.alloc(NamespaceSnapshot, servers.count);
+    for (servers.entries[0..servers.count], out) |*entry, *dst| {
+        dst.* = entry.namespace_snapshot();
+    }
+    return out;
+}
+
+/// Bounded on-demand wait for one configured server by id. Returns its resulting snapshot, or null
+/// if not configured. If the server is still `.connecting` when `timeout_ms` elapses (or `stop` is
+/// set), returns `.state = .connecting` without aborting background startup.
+pub fn wait_server(
+    servers: *Servers,
+    id: []const u8,
+    timeout_ms: u32,
+    stop: ?*const std.atomic.Value(bool),
+) ?NamespaceSnapshot {
+    servers.mutex.lockUncancelable(servers.io);
+    defer servers.mutex.unlock(servers.io);
+    const entry = for (servers.entries[0..servers.count]) |*candidate| {
+        if (std.mem.eql(u8, candidate.id, id)) break candidate;
+    } else return null;
+    const deadline_ns = servers.clock.monotonic_ns() +|
+        @as(u64, timeout_ms) * std.time.ns_per_ms;
+    while (entry.state == .pending) {
+        if (stop) |flag| {
+            if (flag.load(.acquire)) break;
+        }
+        const now = servers.clock.monotonic_ns();
+        if (now >= deadline_ns) break;
+        const slice_ns = @min(deadline_ns - now, @as(u64, POLL_MS) * std.time.ns_per_ms);
+        const timeout: std.Io.Timeout = .{
+            .duration = .{ .raw = .fromNanoseconds(@intCast(slice_ns)), .clock = .awake },
+        };
+        servers.state_changed.waitTimeout(servers.io, &servers.mutex, timeout) catch |err| {
+            switch (err) {
+                error.Timeout => {},
+                error.Canceled => break,
+            }
+        };
+    }
+    return entry.namespace_snapshot();
+}
+
+/// Bounded on-demand wait for all still-connecting servers up to `timeout_ms` (or `stop`).
+pub fn wait_all(
+    servers: *Servers,
+    timeout_ms: u32,
+    stop: ?*const std.atomic.Value(bool),
+) void {
+    servers.mutex.lockUncancelable(servers.io);
+    defer servers.mutex.unlock(servers.io);
+    const deadline_ns = servers.clock.monotonic_ns() +|
+        @as(u64, timeout_ms) * std.time.ns_per_ms;
+    while (servers.pending_remaining > 0) {
+        if (stop) |flag| {
+            if (flag.load(.acquire)) break;
+        }
+        const now = servers.clock.monotonic_ns();
+        if (now >= deadline_ns) break;
+        const slice_ns = @min(deadline_ns - now, @as(u64, POLL_MS) * std.time.ns_per_ms);
+        const timeout: std.Io.Timeout = .{
+            .duration = .{ .raw = .fromNanoseconds(@intCast(slice_ns)), .clock = .awake },
+        };
+        servers.state_changed.waitTimeout(servers.io, &servers.mutex, timeout) catch |err| {
+            switch (err) {
+                error.Timeout => {},
+                error.Canceled => break,
+            }
+        };
+    }
+}
+
+/// Returns the ready server's client and tool list, or null when not configured or not `.ready`.
+pub fn listed_server(servers: *Servers, id: []const u8) ?tools_module.Listed {
+    servers.mutex.lockUncancelable(servers.io);
+    defer servers.mutex.unlock(servers.io);
+    for (servers.entries[0..servers.count]) |*entry| {
+        if (!std.mem.eql(u8, entry.id, id)) continue;
+        if (entry.state != .ready) return null;
+        return .{
+            .server = entry.id,
+            .client = &entry.client,
+            .tools = entry.tools,
+        };
+    }
+    return null;
+}
+
 pub fn ready_count(servers: *const Servers) u32 {
     var n: u32 = 0;
     for (servers.entries[0..servers.count]) |entry| {
@@ -283,7 +473,6 @@ pub fn ready_count(servers: *const Servers) u32 {
 pub fn degraded_count(servers: *const Servers) u32 {
     return servers.count - servers.ready_count();
 }
-
 /// Returns sanitized diagnostic records for every non-ready server, in config order.
 pub fn degraded_servers(
     servers: *const Servers,
@@ -436,11 +625,19 @@ fn fail_live_entry(servers: *Servers, index: u32, phase: FailurePhase, err: prot
     var tail: []const u8 = "";
     if (entry.transport == .stdio and servers.host_live) {
         if (entry.spawn_index) |si| {
+            servers.stop_mutex.lockUncancelable(servers.io);
+            defer servers.stop_mutex.unlock(servers.io);
             servers.host.stop_server(si);
             tail = servers.capture_stderr_tail(entry, si);
         }
     }
+    servers.mutex.lockUncancelable(servers.io);
     servers.mark_entry_failed(index, status_of_error(err), phase, why, reason, tail);
+    if (servers.pending_remaining > 0) {
+        if (servers.pending_remaining == 0) servers.watch_done.store(true, .release);
+    }
+    servers.mutex.unlock(servers.io);
+    servers.state_changed.broadcast(servers.io);
 }
 
 /// Sets `halt` at the caller's stop or at `until`; a cancel or `watch_done` ends it early.
@@ -462,17 +659,25 @@ fn ready(servers: *Servers, index: u32) void {
         const phase: FailurePhase = if (err == error.Interrupted) .cancelled else .initialize;
         return servers.fail_live_entry(index, phase, err);
     };
-    entry.tools = if (entry.client.has_tools)
+    const tools = if (entry.client.has_tools)
         entry.client.list_tools(arena, &servers.halt) catch |err| {
             const phase: FailurePhase = if (err == error.Interrupted) .cancelled else .tools_list;
             return servers.fail_live_entry(index, phase, err);
         }
     else
         &.{};
+    servers.mutex.lockUncancelable(servers.io);
+    entry.tools = tools;
     // A new session after a 404 must list these same tools.
     entry.client.published = entry.tools;
     entry.client.cap_ns = std.math.maxInt(u64);
     entry.state = .ready;
+    if (servers.pending_remaining > 0) {
+        servers.pending_remaining -= 1;
+        if (servers.pending_remaining == 0) servers.watch_done.store(true, .release);
+    }
+    servers.mutex.unlock(servers.io);
+    servers.state_changed.broadcast(servers.io);
 }
 
 /// The ready servers, for `tools.Set.build`; only healthy servers are included. Lives in `arena`.
@@ -480,6 +685,8 @@ pub fn listed(
     servers: *Servers,
     arena: std.mem.Allocator,
 ) error{OutOfMemory}![]tools_module.Listed {
+    servers.mutex.lockUncancelable(servers.io);
+    defer servers.mutex.unlock(servers.io);
     var out: std.ArrayList(tools_module.Listed) = .empty;
     for (servers.entries[0..servers.count]) |*entry| {
         if (entry.state != .ready) continue;
@@ -513,13 +720,25 @@ fn release_transports(servers: *Servers) void {
     servers.web_live = false;
 }
 
-/// Ends every server: the children are killed and reaped, the connections closed.
+/// Ends every server: cancels any in-flight background startup, kills and reaps children,
+/// and closes connections.
 pub fn deinit(servers: *Servers) void {
+    if (servers.bg_active) {
+        servers.halt.store(true, .release);
+        servers.watch_done.store(true, .release);
+        servers.bg_group.await(servers.io) catch |err| switch (err) {
+            error.Canceled => servers.io.recancel(),
+        };
+        if (servers.bg_watcher) |*future| {
+            future.cancel(servers.io);
+            servers.bg_watcher = null;
+        }
+        servers.bg_active = false;
+    }
     servers.release_transports();
     for (servers.entries[0..servers.count]) |*entry| entry.arena.deinit();
     servers.* = undefined;
 }
-
 const testing = std.testing;
 const SystemClock = @import("../clock.zig").SystemClock;
 
@@ -969,4 +1188,50 @@ test "mcp servers: call overhead with a local server" {
         "{d} us, max {d} us", .{
         CALLS, samples[CALLS / 2] / 1000, samples[CALLS * 9 / 10] / 1000, samples[CALLS - 1] / 1000,
     });
+}
+
+test "mcp servers: start_async is non-blocking, wait_server resolves on demand, deinit cleans up" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var system: SystemClock = .init(testing.io);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const configs = [_]config.Server{
+        fake_server("good", "serve"),
+        fake_server("crash", "crash"),
+        fake_server("slow", "hang"),
+    };
+    var servers: Servers = undefined;
+    const started = system.clock().monotonic_ns();
+    try servers.start_async(
+        testing.allocator,
+        testing.io,
+        system.clock(),
+        &configs,
+        null,
+        .{ .timeout_ms = 20_000 },
+        STARTUP_TIMEOUT_MS,
+        &stop,
+    );
+    defer servers.deinit();
+    // start_async must return promptly without waiting for the hanging server.
+    try testing.expect(system.clock().monotonic_ns() - started < 2 * std.time.ns_per_s);
+
+    // Waiting on-demand for `good` resolves to `.ready` and exposes its tool.
+    const good = servers.wait_server("good", 2_000, &stop) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(NamespaceState.ready, good.state);
+    try testing.expect(servers.listed_server("good") != null);
+
+    // Waiting on-demand for `crash` resolves to `.failed` with phase/reason diagnostics.
+    const crashed = servers.wait_server("crash", 2_000, &stop) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(NamespaceState.failed, crashed.state);
+    try testing.expectEqual(FailurePhase.initialize, crashed.failure_phase);
+    try testing.expect(crashed.failure_reason.len > 0);
+
+    // Bounded wait on `slow` returns `.connecting` after timeout without aborting background start.
+    const slow_wait_started = system.clock().monotonic_ns();
+    const slow = servers.wait_server("slow", 60, &stop) orelse return error.TestUnexpectedResult;
+    try testing.expect(system.clock().monotonic_ns() - slow_wait_started < 2 * std.time.ns_per_s);
+    try testing.expectEqual(NamespaceState.connecting, slow.state);
+    try testing.expectEqual(NamespaceState.connecting, servers.server_snapshot("slow").?.state);
 }
