@@ -6123,6 +6123,7 @@ test "host: x-ymir/host/shutdown validates auth/params, notifies clients and sto
     try testing.expectEqual(@as(u8, 0), code);
 }
 test "host: empty_exit_ns stops host after last client disconnects" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;

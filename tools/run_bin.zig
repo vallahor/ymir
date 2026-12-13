@@ -107,7 +107,9 @@ fn stop_host_at_socket(io: Io, socket_path: []const u8) bool {
     // Read briefly until the host replies/closes or disconnects.
     var read_buf: [256]u8 = undefined;
     var reader = stream.reader(io, &read_buf);
-    _ = reader.interface.peekGreedy(1) catch {};
+    if (reader.interface.peekGreedy(1)) |_| {} else |err| switch (err) {
+        error.EndOfStream, error.ReadFailed => {},
+    }
     stream.close(io);
 
     // Wait up to 3s for the old host to stop listening on the socket.
@@ -258,6 +260,7 @@ test "run_bin: parse_selection routes gui, tui, server, combo pairs, and default
 }
 
 test "run_bin: stop_host_at_socket sends initialize and x-ymir/host/shutdown" {
+    // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const io = t.io;
@@ -269,7 +272,10 @@ test "run_bin: stop_host_at_socket sends initialize and x-ymir/host/shutdown" {
         "/tmp/yrb_{x:0>8}.sock",
         .{std.mem.readInt(u32, &random, .little)},
     );
-    defer Io.Dir.cwd().deleteFile(io, sock) catch {};
+    defer Io.Dir.cwd().deleteFile(io, sock) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.log.warn("run_bin test socket cleanup: {t}", .{err}),
+    };
     const address: Io.net.UnixAddress = try .init(sock);
     var server = try address.listen(io, .{});
     var server_open = true;
@@ -299,8 +305,13 @@ test "run_bin: stop_host_at_socket sends initialize and x-ymir/host/shutdown" {
             }
             var wbuf: [128]u8 = undefined;
             var writer = peer.writer(thread_io, &wbuf);
-            writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n") catch {};
-            writer.interface.flush() catch {};
+            const reply = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n";
+            writer.interface.writeAll(reply) catch |err| {
+                std.log.warn("run_bin test reply write: {t}", .{err});
+            };
+            writer.interface.flush() catch |err| {
+                std.log.warn("run_bin test reply flush: {t}", .{err});
+            };
             self.server.deinit(thread_io);
             self.server_open.* = false;
         }
