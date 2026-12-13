@@ -1737,24 +1737,34 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                         self.pending_call.first_ns = self.clock.monotonic_ns();
                     }
                     switch (d.kind) {
-                        .text => try self.pending_call.text.appendSlice(self.gpa, d.delta),
-                        .thinking => try self.pending_call.thinking.appendSlice(self.gpa, d.delta),
+                        .text => {
+                            try self.pending_call.text.appendSlice(self.gpa, d.delta);
+                            self.turn_saw_output = true;
+                            if (!self.runner_message_open) {
+                                try self.push_simple_output_locked(.message_start);
+                                self.runner_message_open = true;
+                            }
+                            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                            errdefer arena_state.deinit();
+                            const copy = try arena_state.allocator().dupe(u8, d.delta);
+                            try self.outputs.append(self.gpa, .{
+                                .arena = arena_state,
+                                .output = .{ .delta = copy },
+                            });
+                            emitted = true;
+                        },
+                        .thinking => {
+                            try self.pending_call.thinking.appendSlice(self.gpa, d.delta);
+                            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                            errdefer arena_state.deinit();
+                            const copy = try arena_state.allocator().dupe(u8, d.delta);
+                            try self.outputs.append(self.gpa, .{
+                                .arena = arena_state,
+                                .output = .{ .thinking = copy },
+                            });
+                            emitted = true;
+                        },
                     }
-                }
-                if (d.kind == .text and d.delta.len > 0) {
-                    self.turn_saw_output = true;
-                    if (!self.runner_message_open) {
-                        try self.push_simple_output_locked(.message_start);
-                        self.runner_message_open = true;
-                    }
-                    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-                    errdefer arena_state.deinit();
-                    const copy = try arena_state.allocator().dupe(u8, d.delta);
-                    try self.outputs.append(self.gpa, .{
-                        .arena = arena_state,
-                        .output = .{ .delta = copy },
-                    });
-                    emitted = true;
                 }
             },
             .message_end => |m| {
@@ -4149,4 +4159,32 @@ test "backend_driver: compaction_end resets codemode discovery dedup via on_fold
         .full,
         cm_tool.session_store.discovery.lookup(.signature, "db", "db{...}", 3),
     );
+}
+
+test "backend_driver: thinking message_delta emits Output.thinking without opening message" {
+    const testing = std.testing;
+    const SystemClock = @import("../clock.zig").SystemClock;
+    var clk: SystemClock = .{ .io = testing.io };
+
+    var drv = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+    });
+    defer drv.deinit();
+    try drv.prepare();
+
+    try drv.session.push_event(.{
+        .message_delta = .{ .kind = .thinking, .delta = "Inspecting files." },
+    });
+    try drv.session.push_event(.{
+        .message_delta = .{ .kind = .text, .delta = "Done." },
+    });
+    try testing.expect(try drv.drain_session_events_locked());
+    try testing.expectEqual(@as(usize, 3), drv.outputs.items.len);
+    try testing.expectEqualStrings("Inspecting files.", drv.outputs.items[0].output.thinking);
+    try testing.expectEqual(
+        std.meta.Tag(agent_module.Output).message_start,
+        std.meta.activeTag(drv.outputs.items[1].output),
+    );
+    try testing.expectEqualStrings("Done.", drv.outputs.items[2].output.delta);
 }

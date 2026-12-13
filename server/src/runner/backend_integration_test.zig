@@ -2522,14 +2522,21 @@ test "backend_integration: acp thinking before tool call places final reply afte
     try testing.expectEqual(protocol.TurnStatus.completed, runner.last_status);
 
     const wire_log = out.written();
+    const first_thought_pos = std.mem.find(u8, wire_log, "Let me inspect plano.md first.") orelse
+        return error.TestExpectedEqual;
+    const second_thought_pos = std.mem.find(u8, wire_log, "Now write the answer.") orelse
+        return error.TestExpectedEqual;
     const tool_started_pos = std.mem.find(u8, wire_log, "\"kind\":\"tool_call\"") orelse
         return error.TestExpectedEqual;
     const msg_started_pos = std.mem.find(u8, wire_log, "\"kind\":\"agent_message\"") orelse
         return error.TestExpectedEqual;
-    // No empty agent_message before the tool call; the reply opens AFTER the tool call.
-    try testing.expect(tool_started_pos < msg_started_pos);
+    // Reasoning items stream in order before tool call and before the final reply; no empty
+    // agent_message opens before the tool call.
+    try testing.expect(std.mem.find(u8, wire_log, "\"kind\":\"reasoning\"") != null);
+    try testing.expect(first_thought_pos < tool_started_pos);
+    try testing.expect(tool_started_pos < second_thought_pos);
+    try testing.expect(second_thought_pos < msg_started_pos);
     try testing.expect(std.mem.find(u8, wire_log, "Final answer after tools.") != null);
-
     // 3. Turn 2: preamble text before tool + final text after tool produces two distinct messages.
     const mark = wire_log.len;
     try runner.handle_line(
