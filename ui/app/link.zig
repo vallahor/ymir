@@ -5101,6 +5101,7 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
 fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     const warm_changed = app.warm_sessions.apply_live_event(scratch, event);
     switch (event.type) {
+        .@"turn.started" => app.set_status(event.session, .running),
         .@"turn.completed" => app.set_status(event.session, .idle),
         .@"session.updated" => {
             const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
@@ -6494,6 +6495,7 @@ pub fn freeze_deliveries(app: *App) void {
         const q = &slot.queue;
         const busy = q.awaiting_steer or q.count != 0 or q.hold.kind != .none;
         if (slot.watching or pending != 0 or busy) {
+            q.needs_snapshot = true;
             q.due = false;
             if (active) slot.last_seq = app.timeline.last_seq;
         }

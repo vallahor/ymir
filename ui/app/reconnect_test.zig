@@ -573,6 +573,7 @@ test "session browsing: Show More opens access to two older sessions" {
     try s.view.click_tag(s.ctx, "show_more");
     _ = try s.view.settle(s.ctx, &s.app);
     try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    try testing.expect(try read_host_ready(&s.app, &s.client, s.arena.allocator(), PROJECT));
     s.reset();
     try s.frames(&.{ "Root work", "Older A", "Older B" });
     try testing.expect(s.ctx.find_tag("show_more") == null);
