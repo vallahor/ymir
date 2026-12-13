@@ -1,13 +1,13 @@
-//! The start view of a project without a session. A user decision (lesson 128, 2026-11-30)
-//! replaces the reference's unstarted composer: a project shows the model picker, the access
-//! chip, Start chat and Start worktree. No composer and no runner exist until a start.
-//! A folder open shows it also over an open session, with the project's sessions to open
-//! (lesson 134, 2026-11-30).
+//! The Home Hub / start view of a project without an active session. A user decision
+//! (lesson 128, 2026-11-30) replaces the reference's unstarted composer: viewing Home or
+//! focusing a project creates NO session and spawns NO runner until the user explicitly starts
+//! a chat or worktree. A folder open also shows it with the project's sessions (lesson 134).
 
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const status_file = @import("status.zig");
+const palette_file = @import("palette.zig");
 const App = @import("app.zig").App;
 const sidebar = @import("sidebar.zig");
 const timeline_layout = @import("timeline_layout.zig");
@@ -23,19 +23,27 @@ const Status = status_file.Status;
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 const ACCESS_LABEL_BYTES_MAX = 64;
-/// The recent sessions the view lists (reference EMPTY_RECENT, src/gui/app_layout.odin:996).
-const EMPTY_RECENT = 5;
+/// Logical width breakpoint (in px) where Home switches from single-column to two-column.
+pub const TWO_COL_MIN_WIDTH: f32 = 860;
+/// Recent sessions shown per filtered vs unfiltered list.
+const EMPTY_RECENT = 8;
+const UNFILTERED_RECENT = 5;
 /// A recent session's row, in logical px (reference PALETTE_ROW, src/gui/app_palette.odin:24).
 const PALETTE_ROW = 28;
-/// The recent list's widest, in logical px (reference draw_empty_recent,
-/// src/gui/app_layout.odin:1037: `w := min(tw, 420 * S)`).
+/// The recent list's widest, in logical px.
 const RECENT_WIDTH_MAX = 420;
+const PROJECTS_COL_WIDTH: f32 = 240;
+const MAIN_COL_MIN_WIDTH: f32 = 320;
+const MAIN_COL_MAX_WIDTH: f32 = 460;
+const TWO_COL_GUTTER: f32 = 80;
+const DOT_RESERVE_WIDTH: f32 = 16;
 /// The bytes of a title cut to the row, with its "…".
 const TITLE_SHOWN_BYTES_MAX = 512;
 const TAG_BYTES_MAX = 32;
 const AGE_BYTES_MAX = sidebar.TAG_BYTES_MAX;
 const BASE_PICKER_SHOWN_MAX = 8;
 const WORKTREES_SHOWN_MAX = 6;
+pub const SEARCH_BYTES_MAX = palette_file.FILTER_BYTES_MAX;
 
 pub const BRANCH_BYTES_MAX = 128;
 pub const BASE_REF_BYTES_MAX = 128;
@@ -44,6 +52,53 @@ pub const ERROR_BYTES_MAX = 256;
 pub const BRANCHES_MAX = 64;
 pub const WORKTREES_MAX = 32;
 
+/// Optimistic start-phase feedback while starting a session or creating a worktree.
+pub const StartPhase = enum(u8) {
+    idle,
+    starting_session,
+    creating_worktree,
+
+    pub fn label(phase: StartPhase) []const u8 {
+        return switch (phase) {
+            .idle => "",
+            .starting_session => "Starting session…",
+            .creating_worktree => "Creating worktree…",
+        };
+    }
+};
+
+/// Day bucket for grouping recent sessions on Home Hub.
+pub const DayGroup = enum(u8) {
+    today,
+    yesterday,
+    earlier,
+
+    pub fn heading(group: DayGroup) []const u8 {
+        return switch (group) {
+            .today => "Today",
+            .yesterday => "Yesterday",
+            .earlier => "Earlier",
+        };
+    }
+
+    pub fn tag(group: DayGroup) []const u8 {
+        return switch (group) {
+            .today => "home_day_today",
+            .yesterday => "home_day_yesterday",
+            .earlier => "home_day_earlier",
+        };
+    }
+};
+
+/// Classifies `active_s` relative to `now_s` using local calendar days (`tz_offset_s`).
+pub fn day_group(now_s: i64, active_s: i64, tz_offset_s: i64) DayGroup {
+    if (now_s <= 0 or active_s <= 0) return .earlier;
+    const now_day = @divFloor(now_s + tz_offset_s, std.time.s_per_day);
+    const act_day = @divFloor(active_s + tz_offset_s, std.time.s_per_day);
+    if (act_day >= now_day) return .today;
+    if (act_day == now_day - 1) return .yesterday;
+    return .earlier;
+}
 /// One selectable base ref fetched from `x-ymir/worktree/branches`.
 pub const BranchChoice = struct {
     name_bytes: [BASE_REF_BYTES_MAX]u8 = undefined,
@@ -76,10 +131,12 @@ pub const WorktreeItem = struct {
     }
 };
 
-/// State of the inline "Start worktree" branch prompt and existing worktrees on the start view.
+/// State of the Home Hub: inline worktree prompt, existing worktrees, session search filter,
+/// and optimistic start-phase feedback.
 pub const WorktreePrompt = struct {
     open: bool = false,
     busy: bool = false,
+    start_phase: StartPhase = .idle,
     focus_next: bool = false,
     base_picker_open: bool = false,
     list_requested: bool = false,
@@ -98,6 +155,12 @@ pub const WorktreePrompt = struct {
     worktree_count: u32 = 0,
     error_bytes: [ERROR_BYTES_MAX]u8 = undefined,
     error_len: u16 = 0,
+    search_bytes: [SEARCH_BYTES_MAX]u8 = undefined,
+    search_len: u32 = 0,
+
+    pub fn search_query(prompt: *const WorktreePrompt) []const u8 {
+        return std.mem.trim(u8, prompt.search_bytes[0..prompt.search_len], " \t\r\n");
+    }
 
     pub fn branch(prompt: *const WorktreePrompt) []const u8 {
         return std.mem.trim(u8, prompt.branch_bytes[0..prompt.branch_len], " \t\r\n");
@@ -220,6 +283,9 @@ pub const WorktreePrompt = struct {
         prompt.current_branch_len = 0;
         prompt.base_ref_len = 0;
         prompt.base_picker_open = false;
+        prompt.start_phase = .idle;
+        prompt.busy = false;
+        prompt.error_len = 0;
     }
 
     pub fn error_text(prompt: *const WorktreePrompt) []const u8 {
@@ -231,15 +297,41 @@ pub const WorktreePrompt = struct {
         @memcpy(prompt.error_bytes[0..len], message[0..len]);
         prompt.error_len = @intCast(len);
         prompt.busy = false;
+        prompt.start_phase = .idle;
+    }
+
+    /// Cancels an in-flight optimistic start phase and rolls back busy state.
+    pub fn cancel_start(prompt: *WorktreePrompt) void {
+        prompt.start_phase = .idle;
+        prompt.busy = false;
     }
 
     pub fn close(prompt: *WorktreePrompt) void {
         prompt.open = false;
         prompt.busy = false;
+        prompt.start_phase = .idle;
         prompt.focus_next = false;
         prompt.base_picker_open = false;
         prompt.branch_len = 0;
         prompt.error_len = 0;
+    }
+
+    /// Handles `Esc` to cancel an optimistic start phase or close the inline worktree form.
+    pub fn handle_key(prompt: *WorktreePrompt, key: ymui.event.Key) enum(u8) {
+        none,
+        cancel_start,
+        closed_form,
+    } {
+        if (key.action != .press or key.code != .escape or !key.mods.is_none()) return .none;
+        if (prompt.start_phase != .idle) {
+            prompt.cancel_start();
+            return .cancel_start;
+        }
+        if (prompt.open) {
+            prompt.close();
+            return .closed_form;
+        }
+        return .none;
     }
 };
 
@@ -249,28 +341,147 @@ pub const Action = union(enum) {
     access,
     start_chat,
     start_worktree,
+    cancel_start,
     setup_provider,
+    /// Open the native folder picker (`pick_folder`).
+    open_folder,
+    /// Focus a known project in Home Hub without spawning a session or runner (lesson 128).
+    focus_project: u8,
     /// Open the session at this index of the app's list.
     open: u32,
     /// Open the existing project worktree at this index of `app.start_worktree.worktrees`.
     open_worktree: u32,
 };
+/// Whether `width` (in device px) at `scale` renders the two-column Home Hub.
+pub fn is_two_column(width: f32, scale: f32) bool {
+    return width >= TWO_COL_MIN_WIDTH * scale;
+}
 
-/// The start view filling the center tab body: first-run setup (when needed), recent sessions,
-/// model and access chips, Start chat / Start worktree, and inline worktree branch prompt.
+/// The Home Hub / start view filling the center tab body: responsive two-column layout at
+/// `>= 860 px` (Projects on the left, Sessions & Start on the right), single-column below.
 pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     std.debug.assert(ctx.metrics.unit == .pixel);
-    const status: *const Status = &app.status;
+    const scale = ctx.metrics.line / 20;
+    const two_col = is_two_column(width, scale);
     var action: Action = .none;
+
     var tree = elements.open(ctx);
     defer tree.close();
     var view = try tree.begin(ctx, div().at(@src()).tag("start_view").flex_col().size_full()
         .items_center().justify_center().p(.xl).gap(.md));
     defer view.end(ctx);
 
+    if (two_col) {
+        const projects_w = PROJECTS_COL_WIDTH * scale;
+        const max_right = MAIN_COL_MAX_WIDTH * scale;
+        const avail_right = @max(
+            MAIN_COL_MIN_WIDTH * scale,
+            width - projects_w - TWO_COL_GUTTER * scale,
+        );
+        const right_w = @min(avail_right, max_right);
+
+        var cols = try tree.begin(ctx, div().at(@src()).tag("home_columns").flex_row()
+            .items_start().justify_center().gap(.xl));
+        defer cols.end(ctx);
+
+        const proj_act = try draw_projects_column(ctx, app, projects_w, false);
+        if (proj_act != .none) action = proj_act;
+
+        const main_act = try draw_main_column(ctx, app, right_w);
+        if (main_act != .none) action = main_act;
+    } else {
+        const inner_width = @min(@max(width - 48 * scale, 280 * scale), 460 * scale);
+        const main_act = try draw_main_column(ctx, app, inner_width);
+        if (main_act != .none) action = main_act;
+        const proj_act = try draw_projects_column(ctx, app, inner_width, true);
+        if (proj_act != .none) action = proj_act;
+    }
+    return action;
+}
+
+/// Left column (wide) or compact footer card (narrow): known projects + "+ Open folder".
+fn draw_projects_column(
+    ctx: *Context,
+    app: *const App,
+    col_width: f32,
+    compact: bool,
+) Error!Action {
+    var action: Action = .none;
     const scale = ctx.metrics.line / 20;
-    const inner_width = @min(@max(width - 48 * scale, 280 * scale), 460 * scale);
-    var inner = try view.begin(ctx, div().at(@src()).tag("start_view_inner").flex_col()
+    const active = active_project_index(app);
+    const project_count = @max(@as(u8, 1), app.side.project_count);
+
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var col = try tree.begin(ctx, div().at(@src()).tag("home_projects_col").flex_col()
+        .w(.{ .fixed = col_width }).gap(.sm).p(.md).bg(.surface).rounded(.card)
+        .border(.thin).border_color(.border_variant));
+    defer col.end(ctx);
+
+    try col.lower(ctx, div().w(.grow).flex_row().items_center()
+        .child(elements.text("Projects").text_role(.small).text_color(.faint)));
+
+    const max_shown: usize = if (compact) @min(project_count, 4) else project_count;
+    for (0..max_shown) |i| {
+        const p_idx: u8 = @intCast(i);
+        const proj = &app.side.projects[p_idx];
+        const raw_name = if (proj.name.len > 0)
+            proj.name.get()
+        else if (p_idx == 0 and app.project_name().len > 0)
+            app.project_name()
+        else
+            "Project";
+        const is_active = p_idx == active;
+        const sess_count = project_session_count(app, p_idx);
+
+        const id = try ctx.make_id(@src(), .{ .number = p_idx });
+        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+        if (hit.clicked) action = .{ .focus_project = p_idx };
+
+        var tag_buf: [TAG_BYTES_MAX]u8 = undefined;
+        const tag = std.mem.print(&tag_buf, "home_project_{d}", .{p_idx}) catch "home_project";
+        var meta_buf: [32]u8 = undefined;
+        const meta: []const u8 = if (sess_count > 0)
+            std.mem.print(&meta_buf, "{d}", .{sess_count}) catch ""
+        else if (proj.branch.len > 0)
+            proj.branch.get()
+        else
+            "";
+        var name_buf: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
+        const inset = ctx.metrics.gap(.sm);
+        var room = col_width - 2 * ctx.metrics.gap(.md) - 2 * inset - DOT_RESERVE_WIDTH * scale;
+        if (meta.len > 0) room -= ctx.text_size(.small, meta).width + ctx.metrics.gap(.sm);
+        const shown_name = sidebar.fit_text(ctx, .ui, raw_name, @max(0, room), &name_buf);
+
+        try col.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
+            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.sm).px(.sm)
+            .bg(if (is_active) .selection else if (hit.hovered) .hover else .none)
+            .rounded(.card).items_center()
+            .child(elements.text(if (is_active) "●" else "○").text_role(.small)
+                .text_color(if (is_active) .accent else .faint))
+            .child(kit.SideRow.label(shown_name, .ui, if (is_active) .strong else .text))
+            .child(if (meta.len > 0) kit.SideRow.meta(meta, .faint) else .none));
+    }
+
+    if (try ymui.Button.wide(ctx, @src(), "+ Open folder", .{
+        .tag = "home_open_folder",
+        .variant = .subtle,
+        .role = .small,
+    })) {
+        action = .open_folder;
+    }
+    return action;
+}
+
+/// Right column (wide) or main column (narrow): first-run card, location tray, recent sessions
+/// grouped by day with inline search, model/access chips, Start chat / Start worktree, and
+/// existing worktrees.
+fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
+    const status: *const Status = &app.status;
+    var action: Action = .none;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var inner = try tree.begin(ctx, div().at(@src()).tag("home_main_col").flex_col()
         .w(.{ .fixed = inner_width }).gap(.md).items_center());
     defer inner.end(ctx);
 
@@ -279,6 +490,9 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     {
         if (try timeline_layout.draw_first_run(ctx)) action = .setup_provider;
     }
+
+    try draw_location_tray(ctx, app, inner_width);
+
     if (try draw_recent(ctx, app, inner_width)) |index| action = .{ .open = index };
 
     var chips = try inner.begin(ctx, kit.ButtonBar.new().at(@src()));
@@ -311,15 +525,23 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     if (!prompt.list_loaded and !prompt.list_requested) {
         prompt.list_requested = true;
     }
+    const start_busy = prompt.busy or prompt.start_phase != .idle;
     var starts = try inner.begin(ctx, kit.ButtonBar.new().at(@src()));
-    if (try ymui.Button.draw(ctx, @src(), "Start chat", .{
+    const chat_label = if (prompt.start_phase == .starting_session)
+        "Starting session…"
+    else
+        "Start chat";
+    if (try ymui.Button.draw(ctx, @src(), chat_label, .{
         .tag = "start_chat",
         .variant = .primary,
-        .disabled = prompt.busy,
-    })) action = .start_chat;
+        .disabled = start_busy,
+    })) {
+        prompt.start_phase = .starting_session;
+        action = .start_chat;
+    }
     if (try ymui.Button.draw(ctx, @src(), "Start worktree", .{
         .tag = "start_worktree",
-        .disabled = prompt.busy,
+        .disabled = start_busy,
     })) {
         prompt.open = !prompt.open;
         prompt.base_picker_open = false;
@@ -332,6 +554,14 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     }
     starts.end(ctx);
 
+    if (prompt.start_phase != .idle) {
+        if (try draw_start_phase_banner(ctx, prompt, inner_width)) {
+            prompt.cancel_start();
+            action = .cancel_start;
+            ctx.refresh(@src());
+        }
+    }
+
     if (prompt.open) {
         if (try draw_worktree_form(ctx, prompt)) action = .start_worktree;
     }
@@ -339,6 +569,83 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
         action = .{ .open_worktree = index };
     }
     return action;
+}
+
+/// Location Tray: active project name, branch/worktree badge, and folder path.
+fn draw_location_tray(ctx: *Context, app: *const App, width: f32) Error!void {
+    const scale = ctx.metrics.line / 20;
+    const tray_w = @min(width, RECENT_WIDTH_MAX * scale);
+    const active = active_project_index(app);
+    const proj = &app.side.projects[active];
+    const proj_name = if (app.project_name().len > 0)
+        app.project_name()
+    else if (proj.name.len > 0)
+        proj.name.get()
+    else
+        "Workspace";
+    const branch_name = if (app.start_worktree.current_branch().len > 0)
+        app.start_worktree.current_branch()
+    else
+        proj.branch.get();
+    const folder = if (app.project_root().len > 0)
+        app.project_root()
+    else
+        proj.cwd.get();
+
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var tray = try tree.begin(ctx, div().at(@src()).tag("home_location_tray").flex_col()
+        .w(.{ .fixed = tray_w }).px(.md).py(.sm).gap(.xs).bg(.surface).rounded(.card)
+        .border(.thin).border_color(.border_variant));
+    defer tray.end(ctx);
+
+    var top = try tray.begin(ctx, div().at(@src()).w(.grow).flex_row().items_center().gap(.sm));
+    try top.lower(ctx, elements.text(proj_name).text_role(.ui).text_color(.strong)
+        .whitespace_nowrap());
+    if (branch_name.len > 0) {
+        try top.lower(ctx, div().tag("home_location_branch").px(.xs).bg(.raised).rounded(.card)
+            .child(elements.text(branch_name).text_role(.small).text_color(.accent)
+            .whitespace_nowrap()));
+    }
+    top.end(ctx);
+
+    if (folder.len > 0) {
+        var path_buf: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
+        const room = @max(0, tray_w - 2 * ctx.metrics.gap(.md));
+        const shown_path = sidebar.fit_text(ctx, .small, folder, room, &path_buf);
+        try tray.lower(ctx, elements.text(shown_path).tag("home_location_path").text_role(.small)
+            .text_color(.muted).whitespace_nowrap());
+    }
+}
+
+/// Optimistic start-phase feedback banner with Cancel action (`Esc` also rolls back).
+fn draw_start_phase_banner(
+    ctx: *Context,
+    prompt: *const WorktreePrompt,
+    width: f32,
+) Error!bool {
+    var cancelled = false;
+    const scale = ctx.metrics.line / 20;
+    const banner_w = @min(width, RECENT_WIDTH_MAX * scale);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var bar = try tree.begin(ctx, div().at(@src()).tag("home_start_phase").flex_row()
+        .w(.{ .fixed = banner_w }).px(.md).py(.xs).gap(.sm).items_center().bg(.surface)
+        .rounded(.card).border(.thin).border_color(.accent));
+    defer bar.end(ctx);
+    try bar.lower(ctx, elements.text(prompt.start_phase.label()).text_role(.small)
+        .text_color(.accent).whitespace_nowrap());
+    try bar.lower(ctx, div().flex_1());
+    try bar.lower(ctx, elements.text("Esc").text_role(.small).text_color(.faint)
+        .whitespace_nowrap());
+    if (try ymui.Button.draw(ctx, @src(), "Cancel", .{
+        .tag = "home_start_cancel",
+        .variant = .subtle,
+        .size = .compact,
+    })) {
+        cancelled = true;
+    }
+    return cancelled;
 }
 
 fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
@@ -454,6 +761,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
 
     if (valid and (create_clicked or input.submitted or base_input.submitted)) {
         prompt.busy = true;
+        prompt.start_phase = .creating_worktree;
         prompt.base_picker_open = false;
         prompt.error_len = 0;
         submitted = true;
@@ -523,60 +831,170 @@ fn draw_worktrees(ctx: *Context, prompt: *const WorktreePrompt, width: f32) Erro
     }
     return opened;
 }
-/// "Continue last" and the project's recent sessions (title, age); a click opens one. Null:
-/// nothing was clicked. Nothing shows when the project has no session.
-/// reference: src/gui/app_layout.odin:1014 (draw_empty_recent)
-fn draw_recent(ctx: *Context, app: *const App, width: f32) Error!?u32 {
+
+fn active_project_index(app: *const App) u8 {
+    const root = app.project_root();
+    if (root.len > 0) {
+        const count = @max(@as(u8, 1), app.side.project_count);
+        for (0..count) |i| {
+            const idx: u8 = @intCast(i);
+            if (std.mem.eql(u8, app.side.projects[idx].cwd.get(), root)) return idx;
+        }
+    }
+    return 0;
+}
+
+fn project_session_count(app: *const App, project_idx: u8) u32 {
+    var total: u32 = 0;
+    for (app.sessions.items) |entry| {
+        if (entry.project == project_idx) total += 1;
+    }
+    return total;
+}
+
+/// "Continue last", inline search filter, and recent sessions grouped by day (`Today`,
+/// `Yesterday`, `Earlier`); a click opens one. Null: nothing was clicked.
+fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
     std.debug.assert(app.current() == null);
     std.debug.assert(width > 0);
     const count = app.session_count();
     if (count == 0) return null;
+    const active_proj = active_project_index(app);
+    const filter_by_project = app.side.project_count > 1 and
+        project_session_count(app, active_proj) > 0;
+
     var opened: ?u32 = null;
     // The session written last (the one the user was in), not the newest created.
-    var last: u32 = 0;
+    var last: ?u32 = null;
     for (app.sessions.items, 0..) |entry, i| {
-        if (entry.active_s > app.sessions.items[last].active_s) last = @intCast(i);
+        if (filter_by_project and entry.project != active_proj) continue;
+        const idx: u32 = @intCast(i);
+        if (last == null or entry.active_s > app.sessions.items[last.?].active_s) last = idx;
     }
+
     var tree = elements.open(ctx);
     defer tree.close();
-    var continue_row = try tree.begin(ctx, div().at(@src()).w(.grow).justify_center());
-    if (try ymui.Button.draw(ctx, @src(), "Continue last", .{ .tag = "continue_last" })) {
-        opened = last;
+    if (last) |last_idx| {
+        var continue_row = try tree.begin(ctx, div().at(@src()).w(.grow).justify_center());
+        if (try ymui.Button.draw(ctx, @src(), "Continue last", .{ .tag = "continue_last" })) {
+            opened = last_idx;
+        }
+        continue_row.end(ctx);
     }
-    continue_row.end(ctx);
+
     const scale = ctx.metrics.line / 20;
     const list_width = @min(width, RECENT_WIDTH_MAX * scale);
     const inset = ctx.metrics.gap(.sm);
     var list = try tree.begin(ctx, div().at(@src()).tag("start_recent").flex_col()
         .w(.{ .fixed = list_width }).gap(.xs));
     defer list.end(ctx);
-    try list.lower(ctx, div().w(.grow).pl(.sm)
-        .child(elements.text("Recent sessions").text_role(.small).text_color(.faint)));
-    for (0..@min(count, EMPTY_RECENT)) |i| {
+
+    // Inline search/filter over recent sessions.
+    var search_buf: ymui.TextField.TextBuffer = .{
+        .bytes = &app.start_worktree.search_bytes,
+        .len = app.start_worktree.search_len,
+    };
+    _ = try ymui.TextField.new(.none).value(&search_buf)
+        .tag("home_session_search")
+        .label("Filter recent sessions")
+        .placeholder("Filter recent sessions…")
+        .height(.{ .fixed = ctx.metrics.control_height(.compact) })
+        .show(ctx, @src());
+    app.start_worktree.search_len = search_buf.len;
+
+    const query = app.start_worktree.search_query();
+    const limit: usize = if (query.len > 0) EMPTY_RECENT else UNFILTERED_RECENT;
+
+    // Collect matching session indices into day groups.
+    var matched_indices: [EMPTY_RECENT]u32 = undefined;
+    var matched_groups: [EMPTY_RECENT]DayGroup = undefined;
+    var matched_len: usize = 0;
+    var runs: [palette_file.FILTER_BYTES_MAX]palette_file.Span = undefined;
+    const has_clock = app.side.now_s > 0;
+
+    for (0..count) |i| {
+        if (matched_len >= limit) break;
         const index: u32 = @intCast(i);
-        const id = try ctx.make_id(@src(), .{ .number = index });
-        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-        if (hit.clicked) opened = index;
-        var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
-        const tag = std.mem.print(&tag_buffer, "start_session_{d}", .{index}) catch unreachable;
-        const active_s = app.sessions.items[index].active_s;
-        var age_buffer: [AGE_BYTES_MAX]u8 = undefined;
-        const age: []const u8 = if (app.side.now_s > 0 and active_s > 0)
-            sidebar.age_short(app.side.now_s - active_s, &age_buffer)
-        else
-            "";
-        // The title takes the row but its insets and the age with its gap, cut with "…".
-        var room = list_width - 2 * inset;
-        if (age.len > 0) room -= ctx.text_size(.small, age).width + ctx.metrics.gap(.sm);
+        const entry = app.sessions.items[index];
+        if (filter_by_project and entry.project != active_proj) continue;
         const title = app.session_title(index);
-        var title_buffer: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
         const named = if (title.len > 0) title else "New session";
-        const shown = sidebar.fit_text(ctx, .ui, named, @max(0, room), &title_buffer);
-        try list.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
-            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.sm).px(.sm)
-            .bg(if (hit.hovered) .hover else .none).rounded(.card).items_center()
-            .child(kit.SideRow.label(shown, .ui, .text))
-            .child(if (age.len > 0) kit.SideRow.meta(age, .faint) else .none));
+        if (query.len > 0) {
+            if (palette_file.fuzzy_match(named, query, &runs) == null) continue;
+        }
+        matched_indices[matched_len] = index;
+        matched_groups[matched_len] = if (has_clock)
+            day_group(app.side.now_s, entry.active_s, app.tz_offset_s orelse 0)
+        else
+            .earlier;
+        matched_len += 1;
+    }
+    if (matched_len == 0) {
+        try list.lower(ctx, div().w(.grow).pl(.sm)
+            .child(elements.text("No matching sessions").text_role(.small).text_color(.faint)));
+        return opened;
+    }
+
+    if (!has_clock) {
+        try list.lower(ctx, div().w(.grow).pl(.sm)
+            .child(elements.text("Recent sessions").text_role(.small).text_color(.faint)));
+        for (matched_indices[0..matched_len]) |index| {
+            if (try draw_session_row(ctx, &list, app, index, list_width, inset, scale)) {
+                opened = index;
+            }
+        }
+        return opened;
+    }
+
+    for (std.enums.values(DayGroup)) |group| {
+        var any_in_group = false;
+        for (matched_groups[0..matched_len]) |g| {
+            if (g == group) {
+                any_in_group = true;
+                break;
+            }
+        }
+        if (!any_in_group) continue;
+        try list.lower(ctx, div().w(.grow).pl(.sm).tag(group.tag())
+            .child(elements.text(group.heading()).text_role(.small).text_color(.faint)));
+        for (matched_indices[0..matched_len], matched_groups[0..matched_len]) |index, g| {
+            if (g != group) continue;
+            if (try draw_session_row(ctx, &list, app, index, list_width, inset, scale)) {
+                opened = index;
+            }
+        }
     }
     return opened;
+}
+fn draw_session_row(
+    ctx: *Context,
+    list: *elements.Tree,
+    app: *const App,
+    index: u32,
+    list_width: f32,
+    inset: f32,
+    scale: f32,
+) Error!bool {
+    const id = try ctx.make_id(@src(), .{ .number = index });
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
+    const tag = std.mem.print(&tag_buffer, "start_session_{d}", .{index}) catch unreachable;
+    const active_s = app.sessions.items[index].active_s;
+    var age_buffer: [AGE_BYTES_MAX]u8 = undefined;
+    const age: []const u8 = if (app.side.now_s > 0 and active_s > 0)
+        sidebar.age_short(app.side.now_s - active_s, &age_buffer)
+    else
+        "";
+    var room = list_width - 2 * inset;
+    if (age.len > 0) room -= ctx.text_size(.small, age).width + ctx.metrics.gap(.sm);
+    const title = app.session_title(index);
+    var title_buffer: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
+    const named = if (title.len > 0) title else "New session";
+    const shown = sidebar.fit_text(ctx, .ui, named, @max(0, room), &title_buffer);
+    try list.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
+        .h(.{ .fixed = PALETTE_ROW * scale }).gap(.sm).px(.sm)
+        .bg(if (hit.hovered) .hover else .none).rounded(.card).items_center()
+        .child(kit.SideRow.label(shown, .ui, .text))
+        .child(if (age.len > 0) kit.SideRow.meta(age, .faint) else .none));
+    return hit.clicked;
 }

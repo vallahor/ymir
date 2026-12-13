@@ -152,9 +152,9 @@ test "start view: the recent list is centred and a long title ends with an ellip
         screen.t = .init(gpa, .pixels(.{ .width = 1400 * scale, .height = 900 * scale }, scale));
         try screen.settle();
         const ctx = screen.ctx;
-        const view = ctx.box_of(ctx.find_tag("start_view") orelse return error.NoTag) orelse
+        const col = ctx.box_of(ctx.find_tag("home_main_col") orelse return error.NoTag) orelse
             return error.NoBox;
-        const middle = view.center().x;
+        const middle = col.center().x;
         for ([_][]const u8{ "start_session_0", "start_session_1", "continue_last" }) |tag| {
             const box = ctx.box_of(ctx.find_tag(tag) orelse return error.NoTag) orelse
                 return error.NoBox;
@@ -168,7 +168,6 @@ test "start view: the recent list is centred and a long title ends with an ellip
         try testing.expect(screen.has("…"));
     }
 }
-
 // reference: src/gui/app_security.odin:131 (mode_set: with no agent the mode is kept for the
 // next start). The start view's access chip opens the access menu of the project's draft.
 test "start view: the access chip opens the security choice before the start" {
@@ -500,4 +499,114 @@ test "start view: existing project worktrees exclude main and emit open_worktree
     try screen.t.click_tag(ctx, "start_worktree_open_0");
     try screen.settle();
     try testing.expectEqual(Intent{ .open_worktree = 0 }, screen.app.take_intent());
+}
+test "home hub: two-column >= 860 px, single-column below, projects focus without runner" {
+    const start_view = @import("start_view.zig");
+    const sidebar = @import("sidebar.zig");
+
+    try testing.expect(start_view.is_two_column(860, 1));
+    try testing.expect(!start_view.is_two_column(859, 1));
+    try testing.expect(start_view.is_two_column(1720, 2));
+    try testing.expect(!start_view.is_two_column(1718, 2));
+
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const app = &screen.app;
+    const ctx = screen.ctx;
+
+    app.set_project_root("/repo/main-proj");
+    app.set_project("main-proj");
+    app.side.projects[0].name.set("main-proj");
+    app.side.projects[0].cwd.set("/repo/main-proj");
+    app.side.projects[0].branch.set("main");
+    const second_idx = try sidebar.add_project_group(app, "/repo/second-proj");
+    app.side.projects[second_idx].branch.set("feat/hub");
+    // Wide center pane (>= 860 px): two-column layout renders home_columns, projects col, main col.
+    if (app.panels.shown(.right)) app.panels.toggle(.right);
+    try screen.settle();
+
+    try testing.expect(ctx.find_tag("home_columns") != null);
+    try testing.expect(ctx.find_tag("home_projects_col") != null);
+    try testing.expect(ctx.find_tag("home_main_col") != null);
+    try testing.expect(ctx.find_tag("home_location_tray") != null);
+    try testing.expect(ctx.find_tag("home_open_folder") != null);
+    try screen.t.click_tag(ctx, "home_project_1");
+    try screen.settle();
+    try testing.expectEqualStrings("/repo/second-proj", app.project_root());
+    try testing.expectEqualStrings("second-proj", app.project_name());
+    try testing.expectEqual(null, app.current());
+    try testing.expectEqual(Intent.none, app.take_intent());
+
+    // Clicking "+ Open folder" requests the native folder picker without creating a session.
+    try screen.t.click_tag(ctx, "home_open_folder");
+    try screen.settle();
+    try testing.expect(app.take_folder_picker());
+    try testing.expectEqual(null, app.current());
+    try testing.expectEqual(Intent.none, app.take_intent());
+
+    // Narrow (< 860 px center): drops to single-column layout (`home_columns == null`).
+    screen.t.deinit();
+    screen.t = .init(gpa, .pixels(.{ .width = 760, .height = 900 }, 1));
+    try screen.settle();
+    try testing.expect(ctx.find_tag("home_columns") == null);
+    try testing.expect(ctx.find_tag("home_main_col") != null);
+    try testing.expect(ctx.find_tag("home_projects_col") != null);
+}
+
+test "home hub: day grouping, inline session search filter, and Esc start-phase rollback" {
+    const start_view = @import("start_view.zig");
+    const now: i64 = 1_760_000_000; // arbitrary UTC timestamp
+    try testing.expectEqual(start_view.DayGroup.today, start_view.day_group(now, now - 60, 0));
+    try testing.expectEqual(
+        start_view.DayGroup.yesterday,
+        start_view.day_group(now, now - std.time.s_per_day, 0),
+    );
+    try testing.expectEqual(
+        start_view.DayGroup.earlier,
+        start_view.day_group(now, now - 3 * std.time.s_per_day, 0),
+    );
+
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const app = &screen.app;
+    const ctx = screen.ctx;
+
+    app.side.now_s = now;
+    try app.set_sessions(&.{
+        .{ .id = "s0", .title = "Alpha today task", .status = .idle },
+        .{ .id = "s1", .title = "Beta yesterday task", .status = .idle },
+        .{ .id = "s2", .title = "Gamma older task", .status = .idle },
+    });
+    app.sessions.items[0].active_s = now - 120;
+    app.sessions.items[1].active_s = now - std.time.s_per_day;
+    app.sessions.items[2].active_s = now - 5 * std.time.s_per_day;
+    try screen.settle();
+
+    try testing.expect(ctx.find_tag("home_day_today") != null);
+    try testing.expect(ctx.find_tag("home_day_yesterday") != null);
+    try testing.expect(ctx.find_tag("home_day_earlier") != null);
+
+    // Inline search narrows to matching session only.
+    try screen.t.click_tag(ctx, "home_session_search");
+    try screen.t.write_text("Beta");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("start_session_1") != null);
+    try testing.expect(ctx.find_tag("start_session_0") == null);
+    try testing.expect(ctx.find_tag("start_session_2") == null);
+
+    // Clicking Start chat enters optimistic start phase, and Esc rolls it back cleanly.
+    try screen.t.click_tag(ctx, "start_chat");
+    try screen.settle();
+    try testing.expectEqual(start_view.StartPhase.starting_session, app.start_worktree.start_phase);
+    try testing.expect(ctx.find_tag("home_start_phase") != null);
+    try testing.expect(screen.has("Starting session…"));
+    try testing.expectEqual(Intent.start_chat, app.intent);
+
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqual(start_view.StartPhase.idle, app.start_worktree.start_phase);
+    try testing.expectEqual(Intent.none, app.take_intent());
+    try testing.expectEqual(null, app.current());
 }

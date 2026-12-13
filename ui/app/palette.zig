@@ -831,8 +831,34 @@ pub const Palette = struct {
         return palette.level_rows(palette.level, palette.filter(), status, buffer);
     }
 
-    /// The top rows that `needle` keeps, the better match first; rows of one score keep the
-    /// list order: the commands, the skills, then the own rows.
+    /// Command palette action rows filtered by `needle`, for external switchers.
+    pub fn command_action_rows(
+        palette: *const Palette,
+        status: *const Status,
+        needle: []const u8,
+        buffer: *[ROWS_MAX]Row,
+    ) []const Row {
+        return palette.level_rows(.command, needle, status, buffer);
+    }
+
+    /// Dispatches a chosen command row through the palette's hook and action state.
+    pub fn apply_command_row(
+        palette: *Palette,
+        row: Row,
+        status: *const Status,
+    ) ?Action {
+        if (row.plugin_hook != .none) {
+            palette.pending_plugin = row.plugin_hook;
+            palette.close();
+            return null;
+        }
+        if (row.command_hook != .none) {
+            palette.pending_command = row.command_hook;
+            palette.close();
+            return null;
+        }
+        return palette.take(row.action, status);
+    }
     pub fn top_rows(
         palette: *const Palette,
         needle: []const u8,

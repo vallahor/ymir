@@ -57,9 +57,9 @@ const subagent_activity = @import("subagent_activity.zig");
 const workflow_opening = @import("workflow_opening.zig");
 pub const session_views = @import("session_views.zig");
 const start_view = @import("start_view.zig");
+const quick_switcher_file = @import("quick_switcher.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
 const SnapshotJob = @import("SnapshotJob.zig");
-
 const wire = ymir_client.wire;
 const queue_file = @import("queue.zig");
 const Allocator = std.mem.Allocator;
@@ -539,8 +539,7 @@ pub const App = struct {
     storage_page: @import("StoragePage.zig") = .{},
     usage_page: @import("UsagePage.zig") = .{},
     start_worktree: start_view.WorktreePrompt = .{},
-    /// Optional fixed timezone offset (seconds) for ask_who / message times;
-    /// null with local_time uses local timezone.
+    quick_switcher: quick_switcher_file.QuickSwitcher = .{},
     tz_offset_s: ?i64 = null,
     local_time: bool = false,
     masked_hash: u64 = 0,
@@ -2584,6 +2583,7 @@ pub const App = struct {
         id: []const u8,
         kind: SessionKind,
     ) (queue_file.Error || error{SessionIdTooLong})!void {
+        app.start_worktree.cancel_start();
         try app.reserve_session(id);
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
@@ -3885,7 +3885,8 @@ pub const App = struct {
         app.status.usage_popover.keys(&app.status.usage, ctx);
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (card_row == null and !grammars_shown and !image_menu and !app.palette.shown and
-            !app.files.finder_shown and !app.skills.shown and app.diff.launcher == .closed)
+            !app.quick_switcher.shown and !app.files.finder_shown and !app.skills.shown and
+            app.diff.launcher == .closed)
         {
             app.terminal_shortcut(ctx);
             if (app.focus == .diff_view and app.terminals.selected != null and
@@ -3947,6 +3948,8 @@ pub const App = struct {
             if (app.grammars.take_keys(ctx)) |answer| app.grammar_answer(answer);
         } else if (image_menu) {
             // The chip menu takes the frame input when it draws.
+        } else if (app.quick_switcher.shown) {
+            app.quick_switcher.handle_keys(app, ctx);
         } else if (app.files.finder_shown) {
             // The file finder takes its input when it draws.
         } else if (app.palette.shown) {
@@ -3955,6 +3958,25 @@ pub const App = struct {
             // Cmd+F after a press in the Changes panel is its find (src/gui/app_state.odin:370).
             // A queue edit turns both finds off (app_state.odin:355, keys_blocked).
             const blocked = app.shortcuts_blocked();
+            if (app.current() == null) {
+                for (ctx.frame_events()) |*event| {
+                    if (event.handled or event.data != .key) continue;
+                    switch (app.start_worktree.handle_key(event.data.key)) {
+                        .none => {},
+                        .cancel_start => {
+                            ctx.handle(event, @src());
+                            if (app.intent == .start_chat or app.intent == .start_worktree) {
+                                app.intent = .none;
+                            }
+                            ctx.refresh(@src());
+                        },
+                        .closed_form => {
+                            ctx.handle(event, @src());
+                            ctx.refresh(@src());
+                        },
+                    }
+                }
+            }
             if (!blocked and app.focus == .diff_view and app.panels.shown(.right) and
                 app.terminals.selected == null)
             {
@@ -3962,6 +3984,15 @@ pub const App = struct {
                     app.files.find.open_keys(ctx);
                 } else if (app.diff.surface == .diff) {
                     app.diff.find.open_keys(ctx);
+                    if (!app.diff.find.shown and ctx.focus == .none) {
+                        for (ctx.frame_events()) |*event| {
+                            if (event.handled or event.data != .key) continue;
+                            if (app.diff.handle_viewed_key(event.data.key)) {
+                                ctx.handle(event, @src());
+                                ctx.refresh(@src());
+                            }
+                        }
+                    }
                 }
             }
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
@@ -4180,6 +4211,7 @@ pub const App = struct {
             ctx.redo_frame(@src());
         }
         try app.files.draw_finder(ctx);
+        try app.draw_quick_switcher(ctx);
         const toast_action = try toasts_file.draw(&app.toasts, ctx);
         app.apply_toast_action(ctx, toast_action);
         try app.end_session.draw(ctx);
@@ -5882,6 +5914,13 @@ pub const App = struct {
                 },
                 .start_chat => app.ask(.start_chat),
                 .start_worktree => app.ask(.start_worktree),
+                .cancel_start => {
+                    if (app.intent == .start_chat or app.intent == .start_worktree) {
+                        app.intent = .none;
+                    }
+                },
+                .open_folder => app.folder_picker_requested = true,
+                .focus_project => |p_idx| app.focus_home_project(ctx, p_idx),
                 .open_worktree => |index| app.ask(.{ .open_worktree = index }),
                 .setup_provider => {
                     app.show_settings_window(ctx, .providers);
@@ -6664,63 +6703,7 @@ pub const App = struct {
                 else
                     try app.palette.draw(ctx, &app.status);
                 if (choice) |action| try app.palette_action(ctx, action);
-                const hook = app.palette.take_command();
-                switch (hook) {
-                    .none => {},
-                    .new_session => {
-                        app.ask(.create);
-                        app.focus = .composer;
-                    },
-                    .new_session_in => app.folder_picker_requested = true,
-                    .toggle_left => {
-                        app.toggle_side(.left);
-                        ctx.refresh(@src());
-                    },
-                    .save_layout => {
-                        app.layout_dialog.begin();
-                        ctx.refresh(@src());
-                    },
-                    .reset_layout, .load_layout, .delete_layout => {
-                        app.pending_dock_command = hook;
-                        const label: []const u8 = switch (hook) {
-                            .reset_layout => "Reset layout",
-                            .load_layout => "Loaded layout",
-                            .delete_layout => "Deleted layout",
-                            else => unreachable,
-                        };
-                        app.toasts.push(.info, label, ctx.now_ms +| toasts_file.ERROR_MS);
-                        ctx.refresh(@src());
-                    },
-                }
-                switch (app.palette.take_plugin_command()) {
-                    .none => {},
-                    .reload => {
-                        app.toasts.push(
-                            .info,
-                            client_plugins.TOAST_RELOADED,
-                            ctx.now_ms +| toasts_file.ERROR_MS,
-                        );
-                        ctx.refresh(@src());
-                    },
-                    .inspect => {
-                        const diag = try client_plugins.format_inspect_json(
-                            app.gpa,
-                            &app.palette.plugin_commands,
-                        );
-                        defer app.gpa.free(diag);
-                        try ctx.copy(diag);
-                        app.toasts.push(
-                            .info,
-                            client_plugins.TOAST_INSPECT_COPIED,
-                            ctx.now_ms +| toasts_file.ERROR_MS,
-                        );
-                        ctx.refresh(@src());
-                    },
-                    .invoke => {
-                        app.toasts.push_error("Client plugin runtime is not attached", ctx.now_ms);
-                        ctx.refresh(@src());
-                    },
-                }
+                try app.apply_palette_hooks(ctx);
             },
             .menu => if (try app.menu.draw(ctx, &app.palette, &app.status)) |choice| {
                 try app.menu_choice(ctx, choice);
@@ -7074,11 +7057,124 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
+    /// Focuses a known project on Home Hub without creating a session or spawning a runner
+    /// (lesson 128, lesson 134).
+    fn focus_home_project(app: *App, ctx: *Context, index: u8) void {
+        if (index >= app.side.project_count) return;
+        const proj = &app.side.projects[index];
+        const root = proj.cwd.get();
+        if (root.len > 0) app.set_project_root(root);
+        if (proj.name.len > 0) {
+            app.set_project(proj.name.get());
+        } else if (root.len > 0) {
+            app.set_project(std.fs.path.basename(root));
+        }
+        app.start_worktree.reset_project();
+        ctx.refresh(@src());
+    }
+
+    fn open_quick_switcher(app: *App, ctx: *Context) void {
+        app.palette.workspace_actions_only = app.current() == null;
+        app.palette.can_copy_session_path = app.session_path_len != 0;
+        app.palette.can_install_skills = app.install_skills.available;
+        app.quick_switcher.open(.all);
+        if (app.files.result == .loading and app.files_session() != null) {
+            app.ask(.list_paths);
+        }
+        ctx.refresh(@src());
+    }
+
+    fn draw_quick_switcher(app: *App, ctx: *Context) Error!void {
+        if (!app.quick_switcher.shown) return;
+        const action = try app.quick_switcher.draw(app, ctx);
+        if (app.quick_switcher.take_files_request() and
+            app.files.result == .loading and app.files_session() != null)
+        {
+            app.ask(.list_paths);
+        }
+        switch (action) {
+            .none => {},
+            .open_session => |index| {
+                app.ask(.{ .open = index });
+                app.focus = .composer;
+            },
+            .focus_project => |p_idx| app.focus_home_project(ctx, p_idx),
+            .open_folder => app.folder_picker_requested = true,
+            .open_worktree => |index| app.ask(.{ .open_worktree = index }),
+            .open_file => |path| app.open_source(ctx, .{ .path = path }),
+            .palette_row => |row| {
+                if (app.palette.apply_command_row(row, &app.status)) |pal_action| {
+                    try app.palette_action(ctx, pal_action);
+                }
+                try app.apply_palette_hooks(ctx);
+            },
+        }
+    }
+
+    fn apply_palette_hooks(app: *App, ctx: *Context) Error!void {
+        const hook = app.palette.take_command();
+        switch (hook) {
+            .none => {},
+            .new_session => {
+                app.ask(.create);
+                app.focus = .composer;
+            },
+            .new_session_in => app.folder_picker_requested = true,
+            .toggle_left => {
+                app.toggle_side(.left);
+                ctx.refresh(@src());
+            },
+            .save_layout => {
+                app.layout_dialog.begin();
+                ctx.refresh(@src());
+            },
+            .reset_layout, .load_layout, .delete_layout => {
+                app.pending_dock_command = hook;
+                const label: []const u8 = switch (hook) {
+                    .reset_layout => "Reset layout",
+                    .load_layout => "Loaded layout",
+                    .delete_layout => "Deleted layout",
+                    else => unreachable,
+                };
+                app.toasts.push(.info, label, ctx.now_ms +| toasts_file.ERROR_MS);
+                ctx.refresh(@src());
+            },
+        }
+        switch (app.palette.take_plugin_command()) {
+            .none => {},
+            .reload => {
+                app.toasts.push(
+                    .info,
+                    client_plugins.TOAST_RELOADED,
+                    ctx.now_ms +| toasts_file.ERROR_MS,
+                );
+                ctx.refresh(@src());
+            },
+            .inspect => {
+                const diag = try client_plugins.format_inspect_json(
+                    app.gpa,
+                    &app.palette.plugin_commands,
+                );
+                defer app.gpa.free(diag);
+                try ctx.copy(diag);
+                app.toasts.push(
+                    .info,
+                    client_plugins.TOAST_INSPECT_COPIED,
+                    ctx.now_ms +| toasts_file.ERROR_MS,
+                );
+                ctx.refresh(@src());
+            },
+            .invoke => {
+                app.toasts.push_error("Client plugin runtime is not attached", ctx.now_ms);
+                ctx.refresh(@src());
+            },
+        }
+    }
+
     fn window_command(app: *const App, ctx: *const Context) bool {
         return app.palette.level == .command and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
     }
-
     /// The pixel model menu: `draw_popup` draws it with a focused filter field.
     fn window_models(app: *const App, ctx: *const Context) bool {
         return app.palette.level == .models and app.popup_style == .modal and
@@ -7925,6 +8021,11 @@ pub const App = struct {
                 ctx.refresh(@src());
                 continue;
             }
+            if (quick_switcher_file.QuickSwitcher.shortcut(key)) {
+                ctx.handle(event, @src());
+                app.open_quick_switcher(ctx);
+                return;
+            }
             if (palette_file.Palette.shortcut(key)) {
                 ctx.handle(event, @src());
                 if (app.diff.surface == .files and
@@ -7953,7 +8054,6 @@ pub const App = struct {
                     continue;
                 }
             }
-            // ⌘⇧T: the last /btw side chat again (src/gui/app_input.odin:291).
             if (!blocked and key.action == .press and key.code == .codepoint and
                 (key.codepoint == 't' or key.codepoint == 'T') and key.mods.shift)
             {
@@ -8218,4 +8318,5 @@ comptime {
 test {
     _ = @import("HostStatus.zig");
     _ = @import("files_view.zig");
+    _ = @import("quick_switcher.zig");
 }

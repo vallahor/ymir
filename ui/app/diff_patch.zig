@@ -55,8 +55,7 @@ fn decimal(s: []const u8) LoadError!u32 {
 }
 
 /// The most files of one load.
-pub const FILES_MAX = 256;
-/// The most patch bytes of one load, all files together.
+pub const FILES_MAX = 4096;
 pub const PATCH_BYTES_MAX = 32 << 20;
 /// The most rows of one file. Each file has its own rows, so a big file does not take the room
 /// of the others (reference: src/gui/app_diff.odin:283, rows[i] = diff.file_rows(f)).
