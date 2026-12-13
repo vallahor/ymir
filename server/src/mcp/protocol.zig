@@ -6,10 +6,37 @@
 
 const std = @import("std");
 const Value = std.json.Value;
-
 pub const VERSION = "2025-06-18";
+pub const VERSION_STATELESS = "2026-07-28";
 
-/// Maximum byte length of a sanitized remote JSON-RPC error message.
+/// Supported MCP protocol revisions: `2025-06-18` (default) and `2026-07-28` (stateless fallback).
+pub const ProtocolVersion = enum(u8) {
+    v2025_06_18,
+    v2026_07_28,
+
+    const MAP = std.StaticStringMap(ProtocolVersion).initComptime(.{
+        .{ VERSION, .v2025_06_18 },
+        .{ VERSION_STATELESS, .v2026_07_28 },
+    });
+
+    pub fn parse(text: []const u8) ?ProtocolVersion {
+        return MAP.get(text);
+    }
+
+    pub fn wire_string(version: ProtocolVersion) []const u8 {
+        return switch (version) {
+            .v2025_06_18 => VERSION,
+            .v2026_07_28 => VERSION_STATELESS,
+        };
+    }
+
+    pub fn allows_stateless(version: ProtocolVersion) bool {
+        return switch (version) {
+            .v2025_06_18 => false,
+            .v2026_07_28 => true,
+        };
+    }
+};
 pub const REMOTE_ERROR_MSG_MAX: usize = 384;
 
 /// The methods the client sends or answers. Other server methods decode as `null`.
@@ -441,4 +468,14 @@ test "mcp protocol: remote error message is sanitized, single-line, and bounded"
     try testing.expectEqual(@as(u64, 9), decoded.failure.id);
     try testing.expectEqual(@as(i64, -32602), decoded.failure.code);
     try testing.expectEqualStrings("bad url!", decoded.failure.message);
+}
+
+test "mcp protocol: ProtocolVersion parses 2025-06-18 and 2026-07-28 and rejects unknown" {
+    try testing.expectEqual(ProtocolVersion.v2025_06_18, ProtocolVersion.parse("2025-06-18").?);
+    try testing.expectEqual(ProtocolVersion.v2026_07_28, ProtocolVersion.parse("2026-07-28").?);
+    try testing.expectEqual(@as(?ProtocolVersion, null), ProtocolVersion.parse("2024-11-05"));
+    try testing.expectEqualStrings("2025-06-18", ProtocolVersion.v2025_06_18.wire_string());
+    try testing.expectEqualStrings("2026-07-28", ProtocolVersion.v2026_07_28.wire_string());
+    try testing.expect(!ProtocolVersion.v2025_06_18.allows_stateless());
+    try testing.expect(ProtocolVersion.v2026_07_28.allows_stateless());
 }

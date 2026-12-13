@@ -60,10 +60,11 @@ pub const Channel = struct {
     message_bytes: u32,
     session_id: [SESSION_ID_BYTES_MAX]u8 = undefined,
     session_id_len: u32 = 0,
+    /// Negotiated protocol revision (2025-06-18 default, or 2026-07-28 stateless fallback).
+    protocol_version: protocol.ProtocolVersion = .v2025_06_18,
     /// `initialize` has its answer: later requests carry the protocol version, and no new
     /// session id may come.
     opened: bool = false,
-    /// What the message in flight expects back, and its method (POST, or the closing DELETE).
     kind: protocol.Outgoing = .request,
     method: std.http.Method = .POST,
     /// The request in flight; its result is the outcome of the POST.
@@ -167,8 +168,16 @@ pub const Channel = struct {
         return .{ .context = channel_state, .vtable = &vtable };
     }
 
-    const vtable: client_module.Channel.VTable = .{ .send = send, .receive = receive };
+    const vtable: client_module.Channel.VTable = .{
+        .send = send,
+        .receive = receive,
+        .set_protocol_version = set_protocol_version,
+    };
 
+    fn set_protocol_version(context: *anyopaque, version: protocol.ProtocolVersion) void {
+        const channel_state: *Channel = @ptrCast(@alignCast(context));
+        channel_state.protocol_version = version;
+    }
     fn clear_inbox(channel_state: *Channel) void {
         for (channel_state.inbox.items) |message| channel_state.gpa.free(message);
         channel_state.inbox.clearRetainingCapacity();
@@ -322,7 +331,10 @@ pub const Channel = struct {
         headers[count] = .{ .name = "accept", .value = ACCEPT };
         count += 1;
         if (channel_state.opened) {
-            headers[count] = .{ .name = "mcp-protocol-version", .value = protocol.VERSION };
+            headers[count] = .{
+                .name = "mcp-protocol-version",
+                .value = channel_state.protocol_version.wire_string(),
+            };
             count += 1;
         }
         if (channel_state.session_id_len > 0) {
@@ -370,7 +382,15 @@ pub const Channel = struct {
         var headers_seen = response.head.iterateHeaders();
         var session: []const u8 = "";
         while (headers_seen.next()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) session = header.value;
+            if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
+                session = header.value;
+            } else if (initializing and
+                std.ascii.eqlIgnoreCase(header.name, "mcp-protocol-version"))
+            {
+                if (protocol.ProtocolVersion.parse(header.value)) |ver| {
+                    channel_state.protocol_version = ver;
+                }
+            }
         }
         // The server ended the session: the request is not sent again (a write may have run).
         if (status == .not_found and channel_state.session_id_len > 0 and !initializing) {
@@ -395,7 +415,10 @@ pub const Channel = struct {
         var transfer_buffer: [transport.CHUNK_BYTES]u8 = undefined;
         switch (channel_state.kind) {
             .notification => {
-                if (status != .accepted) return error.Protocol;
+                const stateless_ok = channel_state.protocol_version.allows_stateless() and
+                    channel_state.session_id_len == 0 and
+                    (status == .ok or status == .no_content);
+                if (status != .accepted and !stateless_ok) return error.Protocol;
                 const reader = response.reader(&transfer_buffer);
                 const rest = reader.allocRemaining(
                     arena,
@@ -589,7 +612,10 @@ pub const Channel = struct {
         headers[count] = .{ .name = "accept", .value = ACCEPT };
         count += 1;
         if (channel_state.opened) {
-            headers[count] = .{ .name = "mcp-protocol-version", .value = protocol.VERSION };
+            headers[count] = .{
+                .name = "mcp-protocol-version",
+                .value = channel_state.protocol_version.wire_string(),
+            };
             count += 1;
         }
         if (channel_state.session_id_len > 0) {
@@ -703,7 +729,13 @@ pub const Channel = struct {
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
             const hname = std.mem.trim(u8, line[0..colon], " \t");
             const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            if (std.ascii.eqlIgnoreCase(hname, "mcp-session-id")) session = hval;
+            if (std.ascii.eqlIgnoreCase(hname, "mcp-session-id")) {
+                session = hval;
+            } else if (initializing and std.ascii.eqlIgnoreCase(hname, "mcp-protocol-version")) {
+                if (protocol.ProtocolVersion.parse(hval)) |ver| {
+                    channel_state.protocol_version = ver;
+                }
+            }
         }
 
         // The server ended the session: the request is not sent again (a write may have run).
@@ -729,7 +761,10 @@ pub const Channel = struct {
         var transfer_buffer: [transport.CHUNK_BYTES]u8 = undefined;
         switch (channel_state.kind) {
             .notification => {
-                if (status != .accepted) return error.Protocol;
+                const stateless_ok = channel_state.protocol_version.allows_stateless() and
+                    channel_state.session_id_len == 0 and
+                    (status == .ok or status == .no_content);
+                if (status != .accepted and !stateless_ok) return error.Protocol;
                 const reader = response.reader(&transfer_buffer);
                 const rest = reader.allocRemaining(
                     arena,
@@ -750,7 +785,6 @@ pub const Channel = struct {
             },
         }
         if (initializing) channel_state.opened = true;
-
         const compression: vault.CompressionKind = if (content_encoding_raw.len == 0)
             .identity
         else
@@ -1961,4 +1995,111 @@ test "V2B: credentialed MCP HTTP egress does not reuse pooled connections or lea
             std.mem.indexOf(u8, conn.stream_writer.interface.buffer, secret) == null,
         );
     }
+}
+
+test "mcp http: stateless 2026-07-28 server initializes and serves without Mcp-Session-Id" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var server = try (std.Io.net.IpAddress{
+        .ip4 = std.Io.net.Ip4Address.loopback(0),
+    }).listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const StatelessFake = struct {
+        listener: *std.Io.net.Server,
+        saw_v2026_header: bool = false,
+        saw_session_header: bool = false,
+
+        fn run(self: *@This(), server_io: std.Io) void {
+            var handled: u32 = 0;
+            while (handled < 3) : (handled += 1) {
+                var stream = self.listener.accept(server_io) catch return;
+                defer stream.close(server_io);
+                var read_buf: [8192]u8 = undefined;
+                var write_buf: [8192]u8 = undefined;
+                var reader = stream.reader(server_io, &read_buf);
+                var writer = stream.writer(server_io, &write_buf);
+                var http_srv = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_srv.receiveHead() catch continue;
+                var it = req.iterateHeaders();
+                while (it.next()) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "mcp-protocol-version") and
+                        protocol.ProtocolVersion.parse(h.value) == .v2026_07_28)
+                    {
+                        self.saw_v2026_header = true;
+                    }
+                    if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
+                        self.saw_session_header = true;
+                    }
+                }
+                var transfer_buf: [4096]u8 = undefined;
+                var body_buf: [4096]u8 = undefined;
+                const br = req.readerExpectNone(&transfer_buf);
+                const body_len = br.readSliceShort(&body_buf) catch 0;
+                const body = body_buf[0..body_len];
+                if (std.mem.find(u8, body, "\"initialize\"") != null) {
+                    req.respond(
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
+                            "\"protocolVersion\":\"2026-07-28\",\"capabilities\":{\"tools\":{}}," ++
+                            "\"serverInfo\":{\"name\":\"stateless\",\"version\":\"1\"}}}",
+                        .{
+                            .status = .ok,
+                            .keep_alive = false,
+                            .extra_headers = &.{
+                                .{ .name = "content-type", .value = "application/json" },
+                                .{ .name = "mcp-protocol-version", .value = "2026-07-28" },
+                            },
+                        },
+                    ) catch return;
+                } else if (std.mem.find(u8, body, "\"notifications/initialized\"") != null) {
+                    // Stateless 2026-07-28 server returns empty 200 OK with no session id.
+                    req.respond("", .{ .status = .ok, .keep_alive = false }) catch return;
+                } else if (std.mem.find(u8, body, "\"tools/list\"") != null) {
+                    req.respond(
+                        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{" ++
+                            "\"name\":\"ping\",\"description\":\"Ping\"," ++
+                            "\"inputSchema\":{\"type\":\"object\"}}]}}",
+                        .{
+                            .status = .ok,
+                            .keep_alive = false,
+                            .extra_headers = &.{
+                                .{ .name = "content-type", .value = "application/json" },
+                            },
+                        },
+                    ) catch return;
+                }
+            }
+        }
+    };
+
+    var fake: StatelessFake = .{ .listener = &server };
+    var task = try io.concurrent(StatelessFake.run, .{ &fake, io });
+    defer task.cancel(io);
+    var web: Web = .init(gpa, io);
+    defer web.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const url = try arena.print("http://127.0.0.1:{d}/mcp", .{port});
+    var ch = try Channel.init(&web, url, &.{}, 1 << 20);
+    defer ch.deinit();
+    var clock: SystemClock = .init(io);
+    var client: client_module.Client = .{
+        .io = io,
+        .clock = clock.clock(),
+        .channel = ch.channel(),
+        .limits = .{ .timeout_ms = 5_000 },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    try client.handshake(arena, &stop);
+    try testing.expectEqual(protocol.ProtocolVersion.v2026_07_28, client.protocol_version);
+    try testing.expectEqual(@as(u32, 0), ch.session_id_len);
+    const listed = try client.list_tools(arena, &stop);
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("ping", listed[0].name);
+    // Closing a stateless channel is a clean no-op (no DELETE).
+    try ch.close(1_000);
+    task.await(io);
+    try testing.expect(!fake.saw_session_header);
 }

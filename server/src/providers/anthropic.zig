@@ -6,6 +6,7 @@ const types = @import("types.zig");
 const stream = @import("stream.zig");
 const codec = @import("../wire/codec.zig");
 const Document = @import("../wire/document.zig");
+const recover = @import("recover.zig");
 
 const Request = types.Request;
 const Block = types.Block;
@@ -696,13 +697,12 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
             const error_kind = stream.string(&doc, stream.get(&doc, failure, "type"));
             const message = stream.string(&doc, stream.get(&doc, failure, "message"));
             try state.fail(
-                class_of_kind(error_kind),
+                class_of_error(error_kind, message),
                 try state.print("{s}: {s}", .{ error_kind, message }),
             );
         },
     }
 }
-
 /// The usage and the stop reason of a `message_delta` event.
 fn message_delta(state: *stream.State, doc: *const Document) stream.Error!void {
     const root: Document.Index = .root;
@@ -746,9 +746,15 @@ const RETRYABLE_KINDS = std.StaticStringMap(void).initComptime(.{
     .{"overloaded_error"}, .{"rate_limit_error"}, .{"api_error"}, .{"timeout_error"},
 });
 
-/// The class of an `error` event by its type.
-fn class_of_kind(kind: []const u8) types.FailClass {
-    return if (RETRYABLE_KINDS.has(kind)) .transient else .permanent;
+/// The class of an `error` event by its type and message.
+fn class_of_error(kind: []const u8, message: []const u8) types.FailClass {
+    if (recover.is_request_too_large(0, kind) or recover.is_request_too_large(0, message)) {
+        return .permanent;
+    }
+    if (RETRYABLE_KINDS.has(kind) or
+        recover.is_transient_text(kind) or
+        recover.is_transient_text(message)) return .transient;
+    return .permanent;
 }
 
 /// The usage of `message_start`: `input_tokens` is already the uncached part.
@@ -775,4 +781,31 @@ pub fn usage_of(doc: *const Document, usage: ?Document.Index) types.Usage {
     ) != null;
     assert(out.cache_write_1h <= out.cache_write);
     return out;
+}
+
+const testing = std.testing;
+
+test "providers anthropic: SSE errors handle transient markers and request_too_large" {
+    var state: stream.State = .init(testing.allocator);
+    defer state.deinit();
+
+    try state.begin();
+    try parse(
+        &state,
+        "{\"type\":\"error\",\"error\":{\"type\":\"upstream_error\"," ++
+            "\"message\":\"upstream SSE disconnect\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), state.events.items.len);
+    try testing.expectEqual(types.FailClass.transient, state.events.items[0].@"error".class);
+
+    var state2: stream.State = .init(testing.allocator);
+    defer state2.deinit();
+    try state2.begin();
+    try parse(
+        &state2,
+        "{\"type\":\"error\",\"error\":{\"type\":\"request_too_large\"," ++
+            "\"message\":\"Request exceeds max size\"}}",
+    );
+    try testing.expectEqual(@as(usize, 1), state2.events.items.len);
+    try testing.expectEqual(types.FailClass.permanent, state2.events.items[0].@"error".class);
 }

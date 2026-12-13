@@ -30,14 +30,26 @@ pub const Subagent = struct {
     depth: u32,
 };
 
+/// Aggregated session token and USD cost totals matching live runner/footer accounting.
+pub const Totals = struct {
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    reported_usd: f64 = 0,
+    estimated_usd: f64 = 0,
+    cost_usd: f64 = 0,
+    has_usage: bool = false,
+};
+
 pub const Export = struct {
     id: []const u8,
     title: []const u8,
     /// The `agent_message` rows: one message in pi's message JSON each.
     messages: []const []const u8,
     subagents: []const Subagent,
+    totals: Totals = .{},
 };
-
 pub const ReadError = error{NoSession} || sqlite.Error || Allocator.Error;
 
 /// The session whose conversation is the session.db at `db_path`, with its subagents from the
@@ -70,7 +82,80 @@ pub fn read(
         .title = title,
         .messages = messages.items,
         .subagents = try subagents_of(arena, id, db_path, subagents_dirs),
+        .totals = try totals_of(arena, messages.items),
     };
+}
+
+const SavedCost = struct {
+    reported: f64 = 0,
+    estimated: f64 = 0,
+    known: i64 = 0,
+    estimates: i64 = 0,
+    unknown: i64 = 0,
+
+    fn valid(cost: SavedCost) bool {
+        return std.math.isFinite(cost.reported) and cost.reported >= 0 and
+            std.math.isFinite(cost.estimated) and cost.estimated >= 0 and
+            cost.known >= 0 and cost.estimates >= 0 and cost.unknown >= 0 and
+            (cost.known > 0 or cost.estimates > 0 or cost.unknown > 0);
+    }
+};
+
+const UsageRow = struct {
+    role: []const u8 = "",
+    usage: ?struct {
+        input: ?i64 = null,
+        output: ?i64 = null,
+        cacheRead: ?i64 = null,
+        cacheWrite: ?i64 = null,
+        cache_read: ?i64 = null,
+        cache_write: ?i64 = null,
+        costAccounting: ?SavedCost = null,
+        cost: ?struct { total: f64 = 0 } = null,
+    } = null,
+};
+
+fn finite_non_negative(value: f64) f64 {
+    return if (std.math.isFinite(value) and value > 0) value else 0;
+}
+
+/// Sums assistant usage rows using the exact same rules as `MessageLog.restore_usage` and
+/// `runner.stats()` / `tree_cost()` so exported totals match footer totals.
+pub fn totals_of(arena: Allocator, messages: []const []const u8) Allocator.Error!Totals {
+    var out: Totals = .{};
+    var row_arena: std.heap.ArenaAllocator = .init(arena);
+    defer row_arena.deinit();
+    for (messages) |raw| {
+        defer _ = row_arena.reset(.retain_capacity);
+        const parsed = std.json.parseFromSliceLeaky(
+            UsageRow,
+            row_arena.allocator(),
+            raw,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (ROLES.get(parsed.role) != .assistant) continue;
+        const usage = parsed.usage orelse continue;
+        out.input +|= @max(0, usage.input orelse 0);
+        out.output +|= @max(0, usage.output orelse 0);
+        out.cache_read +|= @max(0, usage.cacheRead orelse usage.cache_read orelse 0);
+        out.cache_write +|= @max(0, usage.cacheWrite orelse usage.cache_write orelse 0);
+        out.has_usage = true;
+        if (usage.costAccounting) |cost| {
+            if (cost.valid()) {
+                out.reported_usd += cost.reported;
+                out.estimated_usd += cost.estimated;
+            }
+        } else if (usage.cost) |cost| {
+            if (std.math.isFinite(cost.total) and cost.total > 0) {
+                out.reported_usd += cost.total;
+            }
+        }
+    }
+    out.cost_usd = finite_non_negative(out.reported_usd + out.estimated_usd);
+    return out;
 }
 
 /// Null: the file does not open.
@@ -300,6 +385,18 @@ fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allo
         "Session `{s}` · {d} messages · exported from ymir\n\n",
         .{ e.id, e.messages.len },
     );
+    if (e.totals.has_usage) {
+        try w.print(
+            "Tokens: {d} in · {d} out · {d} cache read · {d} cache write · cost ${d:.4}\n\n",
+            .{
+                e.totals.input,
+                e.totals.output,
+                e.totals.cache_read,
+                e.totals.cache_write,
+                e.totals.cost_usd,
+            },
+        );
+    }
     var messages: std.ArrayList(Message) = try .initCapacity(arena, e.messages.len);
     // A call's id: the index of its result in `messages`.
     var results: std.StringHashMapUnmanaged(u32) = .empty;
@@ -308,7 +405,6 @@ fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allo
         if (message.role == .tool_result and message.call_id.len > 0) {
             try results.put(arena, message.call_id, @intCast(messages.items.len));
         }
-        assert(messages.items.len < messages.capacity);
         messages.appendAssumeCapacity(message);
     }
     const used = try arena.alloc(bool, messages.items.len);
@@ -604,4 +700,77 @@ test "session export: a missing session.db is no session" {
     const root = try tmp_root(arena, &tmp);
     const db_path = try std.fs.path.join(arena, &.{ root, "nope/session.db" });
     try testing.expectError(error.NoSession, read(arena, db_path, &.{}));
+}
+
+test "session export: totals match MessageLog.restore_usage and footer cost accounting" {
+    const MessageLog = @import("../runner/message_log.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp_root(arena, &tmp);
+    try tmp.dir.createDirPath(testing.io, ".ymir/local/sessions/s_totals");
+    const db_path = try std.fs.path.join(arena, &.{
+        root,
+        ".ymir/local/sessions/s_totals/session.db",
+    });
+
+    var refusal: store.Refusal = .{};
+    var db = try store.open(
+        .session,
+        try arena.dupeSentinel(u8, db_path, 0),
+        .read_write,
+        &refusal,
+    );
+    defer db.close();
+    try store.ensure(db, schema.in_place.agent_message, &refusal);
+
+    const rows = [_][]const u8{
+        // Reported cost + cache read/write.
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"one\"}]," ++
+            "\"usage\":{\"input\":1200,\"output\":300,\"cacheRead\":4000,\"cacheWrite\":500," ++
+            "\"costAccounting\":{\"reported\":0.0125,\"estimated\":0,\"known\":1," ++
+            "\"estimates\":0,\"unknown\":0},\"cost\":{\"total\":0.0125}}}",
+        // Estimated cost only (cost.total is 0, costAccounting.estimated carries footer cost).
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"two\"}]," ++
+            "\"usage\":{\"input\":800,\"output\":250,\"cacheRead\":null,\"cacheWrite\":100," ++
+            "\"costAccounting\":{\"reported\":0,\"estimated\":0.0075,\"known\":0," ++
+            "\"estimates\":1,\"unknown\":0},\"cost\":{\"total\":0}}}",
+        // Legacy row with cost.total only (no costAccounting).
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"three\"}]," ++
+            "\"usage\":{\"input\":500,\"output\":150,\"cacheRead\":200,\"cacheWrite\":0," ++
+            "\"cost\":{\"total\":0.005}}}",
+        // Non-assistant row ignored.
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]," ++
+            "\"usage\":{\"input\":99999,\"output\":99999}}",
+    };
+    var insert = try db.prepare("INSERT INTO agent_message (at, data) VALUES (1, ?)");
+    defer insert.finalize();
+    for (rows) |row| {
+        insert.reset();
+        try insert.bind_text(1, row);
+        _ = try insert.step();
+    }
+
+    const saved = try MessageLog.restore_usage(testing.allocator, db);
+    const footer_cost_usd = finite_non_negative(saved.cost.reported + saved.cost.estimated);
+
+    const exported = try read(arena, db_path, &.{});
+    try testing.expect(exported.totals.has_usage);
+    try testing.expectEqual(saved.input, exported.totals.input);
+    try testing.expectEqual(saved.output, exported.totals.output);
+    try testing.expectEqual(saved.cache_read, exported.totals.cache_read);
+    try testing.expectEqual(saved.cache_write, exported.totals.cache_write);
+    try testing.expectApproxEqAbs(footer_cost_usd, exported.totals.cost_usd, 1e-9);
+    try testing.expectEqual(@as(i64, 2500), exported.totals.input);
+    try testing.expectEqual(@as(i64, 700), exported.totals.output);
+    try testing.expectEqual(@as(i64, 4200), exported.totals.cache_read);
+    try testing.expectEqual(@as(i64, 600), exported.totals.cache_write);
+    try testing.expectApproxEqAbs(@as(f64, 0.025), exported.totals.cost_usd, 1e-9);
+    const md = try markdown(arena, exported);
+    try expect_has(
+        md,
+        "Tokens: 2500 in · 700 out · 4200 cache read · 600 cache write · cost $0.0250",
+    );
 }

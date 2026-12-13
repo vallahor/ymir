@@ -119,9 +119,9 @@ pub fn serve_session_trash(
     std.Io.Dir.rename(std.Io.Dir.cwd(), session_dir, std.Io.Dir.cwd(), trash_path, h.io) catch {
         return host.reply_error(h, ref, id, .internal, "cannot move session to trash");
     };
-
     work.snapshot_invalidate(h, params.session, null);
     remove_session_row(arena, root, params.session);
+    _ = reclaim_database_space(h.io, arena, .project, root, h.config.state_root, .{});
 
     reply_json(protocol.XSessionTrashResult, h, ref, id, .{
         .trashed = true,
@@ -559,8 +559,97 @@ fn summarize_project(
             reclaimable.* +|= trash_bytes;
         }
     }
+    const db_bytes = store.db_disk_bytes(io, arena, file);
+    if (db_bytes.wal > 0) {
+        const wal_i64: i64 = @intCast(@min(db_bytes.wal, @as(u64, std.math.maxInt(i64))));
+        const wal_path = try std.fmt.allocPrint(arena, "{s}-wal", .{file});
+        try caches.append(arena, .{
+            .path = wal_path,
+            .kind = .cache,
+            .bytes = wal_i64,
+        });
+        reclaimable.* +|= wal_i64;
+    }
 }
 
+/// Summary of SQLite storage reclamation across project and host databases.
+pub const StorageCleanupResult = struct {
+    reclaimed_bytes: i64 = 0,
+    wal_reclaimed_bytes: i64 = 0,
+    databases_compacted: u32 = 0,
+    vacuumed: u32 = 0,
+};
+
+/// Reclaims SQLite WAL and freelist space for one database kind (`project.db` under `project_root`,
+/// or global `ymir.db` / `planner.db` under `state_root`), returning reclaimed byte deltas.
+pub fn reclaim_database_space(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    kind: store.Kind,
+    project_root: []const u8,
+    state_root: []const u8,
+    options: store.ReclaimOptions,
+) StorageCleanupResult {
+    var result: StorageCleanupResult = .{};
+    switch (kind) {
+        .project => {
+            if (project_root.len == 0) return result;
+            const db_path = paths.project_file(arena, .native, project_root, .project_db) catch
+                return result;
+            add_reclaim(io, arena, .project, db_path, options, &result);
+        },
+        .ymir => {
+            if (state_root.len == 0) return result;
+            const db_path = paths.join(arena, .native, &.{ state_root, "ymir.db" }) catch
+                return result;
+            add_reclaim(io, arena, .ymir, db_path, options, &result);
+        },
+        .planner => {
+            if (state_root.len == 0) return result;
+            const db_path = paths.join(arena, .native, &.{ state_root, "planner.db" }) catch
+                return result;
+            add_reclaim(io, arena, .planner, db_path, options, &result);
+        },
+        .session, .run_session, .host, .mcp, .plugins => {},
+    }
+    return result;
+}
+/// Runs storage cleanup across project and host SQLite databases (WAL checkpoint + conditional
+/// VACUUM) and reports total reclaimed bytes accurately.
+pub fn cleanup_storage(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    project_root: []const u8,
+    state_root: []const u8,
+    options: store.ReclaimOptions,
+) StorageCleanupResult {
+    var total: StorageCleanupResult = .{};
+    for ([_]store.Kind{ .project, .ymir, .planner }) |kind| {
+        const one = reclaim_database_space(io, arena, kind, project_root, state_root, options);
+        total.reclaimed_bytes +|= one.reclaimed_bytes;
+        total.wal_reclaimed_bytes +|= one.wal_reclaimed_bytes;
+        total.databases_compacted +|= one.databases_compacted;
+        total.vacuumed +|= one.vacuumed;
+    }
+    return total;
+}
+
+fn add_reclaim(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    kind: store.Kind,
+    db_path: []const u8,
+    options: store.ReclaimOptions,
+    out: *StorageCleanupResult,
+) void {
+    const one = store.reclaim_database_space(io, arena, kind, db_path, options) catch return;
+    if (one.bytes_before == 0) return;
+    out.databases_compacted += 1;
+    out.reclaimed_bytes +|= @intCast(@min(one.reclaimed_bytes, @as(u64, std.math.maxInt(i64))));
+    const wal_delta = one.wal_before -| one.wal_after;
+    out.wal_reclaimed_bytes +|= @intCast(@min(wal_delta, @as(u64, std.math.maxInt(i64))));
+    if (one.vacuumed) out.vacuumed += 1;
+}
 fn dir_bytes_bounded(io: std.Io, arena: std.mem.Allocator, root_path: []const u8) i64 {
     var total: i64 = 0;
     var entries_seen: usize = 0;
@@ -702,4 +791,86 @@ test "gui_ops: valid_branch_name rejects unsafe refs and open_sessions round-tri
     try testing.expectEqualStrings("s_1", loaded[0].session);
     try testing.expect(loaded[0].active);
     try testing.expectEqualStrings("s_2", loaded[1].session);
+}
+
+test "gui_ops: cleanup_storage reclaims SQLite WAL and freelist space with accurate byte delta" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const project_root = try std.fs.path.join(arena, &.{ root, "proj" });
+    const state_root = try std.fs.path.join(arena, &.{ root, "state" });
+    try tmp.dir.createDirPath(testing.io, "proj/.ymir/local");
+    try tmp.dir.createDirPath(testing.io, "state");
+
+    const project_db_path = try paths.project_file(arena, .native, project_root, .project_db);
+    const project_db_z = try arena.dupeSentinel(u8, project_db_path, 0);
+    const ymir_db_path = try paths.join(arena, .native, &.{ state_root, "ymir.db" });
+    const ymir_db_z = try arena.dupeSentinel(u8, ymir_db_path, 0);
+
+    var refusal: store.Refusal = .{};
+    const payload = try arena.alloc(u8, 4096);
+    @memset(payload, 'A');
+
+    // Fill and prune project.db to leave reclaimable freelist pages.
+    {
+        var db = try store.open(.project, project_db_z, .read_write, &refusal);
+        defer db.close();
+        try db.begin_immediate();
+        var ins = try db.prepare(
+            "INSERT INTO run (id, parent, name, state, created, data) " ++
+                "VALUES (?, 's1', 'n', 'done', 1, ?)",
+        );
+        for (0..64) |i| {
+            var id_buf: [24]u8 = undefined;
+            const id = try std.fmt.bufPrint(&id_buf, "yw_{d}", .{i});
+            ins.reset();
+            try ins.bind_text(1, id);
+            try ins.bind_text(2, payload);
+            _ = try ins.step();
+        }
+        try db.commit();
+        try db.exec("DELETE FROM run");
+    }
+
+    // Fill and prune ymir.db as well.
+    {
+        var db = try store.open(.ymir, ymir_db_z, .read_write, &refusal);
+        defer db.close();
+        try db.begin_immediate();
+        var ins = try db.prepare("INSERT INTO kv (key, value, at) VALUES (?, ?, 1)");
+        defer ins.finalize();
+        for (0..64) |i| {
+            var k_buf: [24]u8 = undefined;
+            const k = try std.fmt.bufPrint(&k_buf, "k_{d}", .{i});
+            ins.reset();
+            try ins.bind_text(1, k);
+            try ins.bind_text(2, payload);
+            _ = try ins.step();
+        }
+        try db.commit();
+        try db.exec("DELETE FROM kv");
+    }
+
+    const before_proj = store.db_disk_bytes(testing.io, arena, project_db_path).total();
+    const before_ymir = store.db_disk_bytes(testing.io, arena, ymir_db_path).total();
+
+    const cleanup = cleanup_storage(
+        testing.io,
+        arena,
+        project_root,
+        state_root,
+        .{ .vacuum_freelist_bytes_min = 4096 },
+    );
+
+    const after_proj = store.db_disk_bytes(testing.io, arena, project_db_path).total();
+    const after_ymir = store.db_disk_bytes(testing.io, arena, ymir_db_path).total();
+    const expected_reclaimed: i64 = @intCast(
+        (before_proj -| after_proj) + (before_ymir -| after_ymir),
+    );
+    try testing.expectEqual(@as(u32, 2), cleanup.vacuumed);
+    try testing.expect(cleanup.reclaimed_bytes > 0);
+    try testing.expectEqual(expected_reclaimed, cleanup.reclaimed_bytes);
 }

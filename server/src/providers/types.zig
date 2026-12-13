@@ -376,6 +376,9 @@ pub const ToolSchema = struct {
     strict: bool = true,
     /// Local dispatch identity when the offered name is an alias. Never sent on the wire.
     route_name: []const u8 = "",
+    /// Omitted from direct provider tool schemas (e.g. provider-rejected MCP parameter names);
+    /// stays callable through codemode (`mcp.<server>.<tool>{}`).
+    codemode_only: bool = false,
 };
 
 /// The system text in two parts: the head is the same in every session (the cache

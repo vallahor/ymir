@@ -15,6 +15,9 @@ const StreamMode = @import("../codemode/stream.zig").Mode;
 const EffortMode = @import("../agent/effort_escalate.zig").Mode;
 const ToolsMode = @import("../agent/tools.zig").Mode;
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
+const notice_module = @import("../agent/notice.zig");
+pub const NoticeCategory = notice_module.Category;
+pub const NoticeToggles = notice_module.Toggles;
 const SearchOrder = @import("../search/backends.zig").Order;
 const ClaudeAttribution = @import("../runner/claude_settings.zig").Attribution;
 const backend_products = @import("../backend/products.zig");
@@ -1271,6 +1274,54 @@ pub fn context_notice(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Alloc
     return (try context_scope(gpa, stack, .{})).notice;
 }
 
+/// Partial override for operational notice toggles from one settings layer.
+pub const NoticeScope = struct {
+    cache_misses: ?bool = null,
+    cache_warming: ?bool = null,
+    compaction_costs: ?bool = null,
+    reasoning_drops: ?bool = null,
+
+    pub fn apply(toggles: *NoticeToggles, scope: NoticeScope) void {
+        if (scope.cache_misses) |v| toggles.cache_misses = v;
+        if (scope.cache_warming) |v| toggles.cache_warming = v;
+        if (scope.compaction_costs) |v| toggles.compaction_costs = v;
+        if (scope.reasoning_drops) |v| toggles.reasoning_drops = v;
+    }
+};
+/// Merges the `notices` settings object field-by-field across layers (global to session).
+pub fn notice_toggles(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!NoticeToggles {
+    const allowed = table.layers_of("notices");
+    var out: NoticeToggles = .{};
+    for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
+        if (!allowed.contains(layer)) continue;
+        const text = stack.get(layer).get("notices") orelse continue;
+        var document = Document.parse(gpa, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        defer document.deinit(gpa);
+        NoticeScope.apply(&out, notice_object(&document, .root));
+    }
+    return out;
+}
+
+fn notice_object(document: *const Document, object: Document.Index) NoticeScope {
+    var scope: NoticeScope = .{};
+    inline for (std.enums.values(NoticeCategory)) |category| {
+        if (document.find(object, @tagName(category))) |field| {
+            switch (document.tag(field)) {
+                .true => @field(scope, @tagName(category)) = true,
+                .false => @field(scope, @tagName(category)) = false,
+                else => {},
+            }
+        }
+    }
+    return scope;
+}
+
 const ContextSource = enum { file, role };
 
 fn context_object(
@@ -2471,4 +2522,47 @@ test "settings verb_models: the allowed list limits a model override" {
     try testing.expect(is_model_allowed_for_verb(spec, "p/b"));
     try testing.expect(!is_model_allowed_for_verb(spec, "p/c"));
     try testing.expect(!is_model_allowed_for_verb(spec, ""));
+}
+
+test "settings layers: notices toggles parse and merge field-by-field across layers" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var stack = empty_stack();
+
+    const defaults = try notice_toggles(arena, &stack);
+    try testing.expect(defaults.enabled(.cache_misses));
+    try testing.expect(defaults.enabled(.cache_warming));
+    try testing.expect(defaults.enabled(.compaction_costs));
+    try testing.expect(defaults.enabled(.reasoning_drops));
+
+    stack.set(.global, .{ .members = &.{.{
+        .key = "notices",
+        .value = "{\"cache_misses\":false,\"cache_warming\":false}",
+    }} });
+    const after_global = try notice_toggles(arena, &stack);
+    try testing.expect(!after_global.enabled(.cache_misses));
+    try testing.expect(!after_global.enabled(.cache_warming));
+    try testing.expect(after_global.enabled(.compaction_costs));
+    try testing.expect(after_global.enabled(.reasoning_drops));
+
+    stack.set(.project, .{ .members = &.{.{
+        .key = "notices",
+        .value = "{\"cache_warming\":true,\"compaction_costs\":false,\"unknown\":false}",
+    }} });
+    const after_project = try notice_toggles(arena, &stack);
+    try testing.expect(!after_project.enabled(.cache_misses));
+    try testing.expect(after_project.enabled(.cache_warming));
+    try testing.expect(!after_project.enabled(.compaction_costs));
+    try testing.expect(after_project.enabled(.reasoning_drops));
+
+    stack.set(.session, .{ .members = &.{.{
+        .key = "notices",
+        .value = "{\"reasoning_drops\":false}",
+    }} });
+    const after_session = try notice_toggles(arena, &stack);
+    try testing.expect(!after_session.enabled(.cache_misses));
+    try testing.expect(after_session.enabled(.cache_warming));
+    try testing.expect(!after_session.enabled(.compaction_costs));
+    try testing.expect(!after_session.enabled(.reasoning_drops));
 }

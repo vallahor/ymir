@@ -1,6 +1,7 @@
 //! Static system prompt prose, embedded role texts, and context-fold prompt prose.
 //! Pure data with zero runtime dependencies.
 
+const std = @import("std");
 // The head pieces. PROMPT_HEAD (main, orchestrator) is the same text as before the split.
 const GLOSSARY_TOP =
     "Ymir Glossary:\n" ++
@@ -181,3 +182,28 @@ pub const SUMMARY_PROMPT =
 pub const FOLD_NOTICE_FMT =
     "[ymir] The context folds in about {d} tokens. " ++
     "Write down now the paths, lines and decisions you still need.";
+
+/// Prefix for the optional active model metadata line in the system prompt tail.
+pub const ACTIVE_MODEL_PREFIX = "\nModel: ";
+
+/// Writes a concise active model line when `model` is non-empty after trimming.
+/// Emits nothing when `model` is empty so existing prefix/golden prompts stay byte-identical.
+pub fn write_active_model(w: *std.Io.Writer, model: []const u8) std.Io.Writer.Error!void {
+    const trimmed = std.mem.trim(u8, model, " \t\r\n");
+    if (trimmed.len == 0) return;
+    try w.print(ACTIVE_MODEL_PREFIX ++ "{s}", .{trimmed});
+}
+
+test "prompts system: write_active_model emits line only when model is provided" {
+    const testing = std.testing;
+    var empty_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer empty_out.deinit();
+    try write_active_model(&empty_out.writer, "");
+    try write_active_model(&empty_out.writer, "   \t\n ");
+    try testing.expectEqualStrings("", empty_out.written());
+
+    var model_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer model_out.deinit();
+    try write_active_model(&model_out.writer, "  anthropic/claude-sonnet-4-5 \n");
+    try testing.expectEqualStrings("\nModel: anthropic/claude-sonnet-4-5", model_out.written());
+}

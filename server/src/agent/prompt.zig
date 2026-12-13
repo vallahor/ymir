@@ -201,6 +201,8 @@ pub const Parts = struct {
     run_dir: []const u8 = "",
     /// YYYY-MM-DD.
     date: []const u8,
+    /// Optional active provider/model identifier; empty omits the Model line.
+    model: []const u8 = "",
     instructions: []const Instruction = &.{},
     skills: []const u8 = "",
 };
@@ -217,7 +219,9 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
     if (parts.run_dir.len > 0) {
         try w.print("\nRun output folder: {s}", .{parts.run_dir});
     }
-    try w.print("\nDate: {s}\n", .{parts.date});
+    try w.print("\nDate: {s}", .{parts.date});
+    try prompts.write_active_model(w, parts.model);
+    try w.writeByte('\n');
     for (parts.instructions, 0..) |instruction, index| {
         var seen = false;
         for (parts.instructions[0..index]) |earlier|
@@ -946,4 +950,29 @@ test "orch-verbs summarize: summarizer role prompt text is pinned" {
 
 test "agent prompt: subagent role head has canonical role line" {
     try testing.expect(std.mem.find(u8, PROMPT_SUBAGENT, "Role: subagent.") != null);
+}
+
+test "agent prompt: tail includes Model line only when Parts.model is provided" {
+    var with_model: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer with_model.deinit();
+    try write_tail(&with_model.writer, .{
+        .cwd = "/p",
+        .date = "2026-12-13",
+        .model = "anthropic/claude-sonnet-4-5",
+    });
+    try testing.expectEqualStrings(
+        "\n\nWorking directory: /p\nDate: 2026-12-13\nModel: anthropic/claude-sonnet-4-5\n",
+        with_model.written(),
+    );
+
+    var without_model: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer without_model.deinit();
+    try write_tail(&without_model.writer, .{
+        .cwd = "/p",
+        .date = "2026-12-13",
+    });
+    try testing.expectEqualStrings(
+        "\n\nWorking directory: /p\nDate: 2026-12-13\n",
+        without_model.written(),
+    );
 }
