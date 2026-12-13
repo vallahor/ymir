@@ -1,9 +1,8 @@
-# Gate and restart builds
+# Gate and local builds
 
-The `zig build` steps below run the integration gate, build and restart the app on `main`, and stop the running
-host. They need Zig 0.17.1 and git, and no shell script: they work the same on macOS, Linux and Windows. Run them
-from any checkout or worktree.
-
+The `zig build` steps below run the integration gate and build/run the local binaries in
+`zig-out/bin/`. They need Zig 0.17.1 and git, and no shell script: they work the same on macOS,
+Linux and Windows. Run them from any checkout or worktree.
 ## The gate
 
 `zig build gate -- REV` runs the gate of the revision REV. The program is `tools/gate/gate.zig`.
@@ -42,43 +41,28 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 | Option | Effect |
 |---|---|
 | `-Dgate_steps=fmt,doc_check` | runs only these steps (names from the list above; default: all) |
-| `-Dgate_fff=LIB` | the fff library. Default: `YMIR_FFF_LIB`, else `ymir-gate/current/libfff_c.*` in the user cache folder (`zig build restart` below makes it) |
+| `-Dgate_fff=LIB` | the fff library. Default: `YMIR_FFF_LIB`, else `zig-out/bin/libfff_c.*`, else `ymir-gate/current/libfff_c.*` in the user cache folder |
 | `-Dgate_out=DIR` | the folder of `gate-SHA` (default `.ymir/local/runs` in the checkout) |
 | `-Dgate_path=DIRS` | folders put first on `PATH`. Default on macOS: `/opt/homebrew/bin` when it exists, for `rg` |
 | `-Dgate_jobs=N` | `-jN` of each build (default 2) |
 | `-Dgate_tag` | tags REV `green/SHA` when every default step passes (local, no push) |
 | `-Dgate_keep` | keeps the clone folder and prints its path |
 
-## Restart and build
+## Local build and run (`zig-out/bin/`)
 
-`zig build restart [-Dui=none|tui|gui|both] [-Dbuild_only] [-Drebuild] [-Drestart_out=DIR] [-Drestart_jobs=N] [-Dstate=DIR] [-- REV]`
-builds REV (default `main`, falling back to `HEAD` when no `main` ref exists) with ReleaseFast, updates the
-release pointers under `DIR`, and restarts the host. `zig build stop [-Dstate=DIR]` stops the running host and
-connected clients cleanly. The program is `tools/gate/restart.zig`.
+`zig build` installs `ymir-server`, `ymir` (POSIX TUI), `ymir-gui`, and `libfff_c.*` side by side
+in `zig-out/bin/` (selected by `-Dui=none|tui|gui|both`, default `both`). This matches the shipped
+layout so each binary finds its sibling `ymir-server` and `libfff_c.*` without wrapper scripts or
+symlink pointers.
 
-| Command | Built binaries | Pointers updated |
-|---|---|---|
-| `zig build restart -Dui=none` | `ymir-server`, `libfff_c` | `DIR/current -> release-SHA` |
-| `zig build restart` (default `-Dui=tui`) | `ymir-server`, `ymir` (POSIX TUI), `libfff_c` | `DIR/current -> release-SHA` |
-| `zig build restart -Dui=gui` | `ymir-server`, `ymir-gui`, `libfff_c` (no TUI compiled) | `DIR/current -> release-SHA`, `DIR/gui-current -> gui-release-SHA` |
-| `zig build restart -Dui=both` | `ymir-server`, `ymir`, `ymir-gui`, `libfff_c` | `DIR/current -> release-SHA`, `DIR/gui-current -> gui-release-SHA` |
+| Command | Effect |
+|---|---|
+| `zig build` | Compile and install selected targets (`-Dui=...`) into `zig-out/bin/` |
+| `zig build run -- gui [ARGS]` | Install into `zig-out/bin/` and run `zig-out/bin/ymir-gui [ARGS]` |
+| `zig build run -- tui [ARGS]` | Install into `zig-out/bin/` and run `zig-out/bin/ymir [ARGS]` |
+| `zig build run -- server [ARGS]` | Install into `zig-out/bin/` and run `zig-out/bin/ymir-server [ARGS]` |
+| `zig build run_gui -- [ARGS]` | Install only `ymir-gui`, `ymir-server`, and `libfff_c.*` (skips TUI) and run `zig-out/bin/ymir-gui` |
+| `zig build run_tui -- [ARGS]` | Install only `ymir`, `ymir-server`, and `libfff_c.*` (skips GUI/SDL) and run `zig-out/bin/ymir` |
 
-1. If `DIR/release-SHA` already contains the required server (and POSIX `ymir` for `tui`/`both`) binaries, it is
-   reused unless `-Drebuild` is set. For `gui` and `both`, `DIR/gui-release-SHA` is likewise reused when `ymir-gui`
-   is already present.
-2. Otherwise it makes a shared clone of REV in a new folder in `DIR`, runs `zig build --fetch`, then builds with
-   `-Doptimize=ReleaseFast` and the selected `-Dui=` mode into staging folders, atomically renames them to
-   `DIR/release-SHA` and (for `gui`/`both`) `DIR/gui-release-SHA`, and removes the clone.
-3. With `-Dbuild_only`, it updates `DIR/current` (and `DIR/gui-current` for `gui`/`both`) via atomic symlink rename
-   on POSIX (or folder copies on Windows) and exits without touching any running host or GUI.
-4. Without `-Dbuild_only`, it hands off the restart to a detached child of the same binary so stopping the old host
-   survives even when invoked from inside ymir:
-   - stops the running host and connected clients for the state folder via `x-ymir/host/shutdown`
-     (`close_clients: true`), falling back to the kernel-verified peer PID for older hosts;
-   - updates `DIR/current` to `DIR/release-SHA` (and `DIR/gui-current` to `DIR/gui-release-SHA` for `gui`/`both`);
-   - starts `DIR/current/ymir-server` detached and waits for its `ready` line;
-   - relaunches `ymir-gui` detached if installed in `DIR/current/ymir-gui` or `DIR/gui-current/ymir-gui`.
-
-Default DIR: `ymir-gate` in the user cache folder, where the gate takes its fff library. `-Drestart_jobs=N` sets
-`-jN` (default 2). `-Dstate=DIR` overrides `YMIR_STATE_DIR` (default `~/.ymir` on POSIX, `%LOCALAPPDATA%\ymir` on
-Windows).
+Once built, run `./zig-out/bin/ymir-gui`, `./zig-out/bin/ymir`, or `./zig-out/bin/ymir-server`
+directly. Unchanged targets are reused from `.zig-cache`.

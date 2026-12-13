@@ -69,8 +69,8 @@ const ALLOWED_EMBED_LUA_FILES = [_][]const u8{
 };
 
 /// Sorted allowlist of `tools/` files permitted to invoke `std.process.spawn`, `std.process.run`,
-/// or `common.run` directly: the live host manager (`restart.zig`), `gate.zig` (which sanitizes
-/// its cloned build environment), the shared `common.run` wrapper, and pure git/release helpers.
+/// or `common.run` directly: `gate.zig` (which sanitizes its cloned build environment), the shared
+/// `common.run` wrapper, and pure git/release helpers.
 const ALLOWED_DIRECT_PROCESS_FILES = [_][]const u8{
     "tools/backend_conformance.zig",
     "tools/bench_arm.zig",
@@ -79,7 +79,6 @@ const ALLOWED_DIRECT_PROCESS_FILES = [_][]const u8{
     "tools/gate/gate.zig",
     "tools/gate/headless_check.zig",
     "tools/gate/headless_fixture.zig",
-    "tools/gate/restart.zig",
     "tools/gate/triage.zig",
     "tools/gui_idle.zig",
     "tools/gui_pacing_probe.zig",
@@ -88,11 +87,11 @@ const ALLOWED_DIRECT_PROCESS_FILES = [_][]const u8{
     "tools/profile_routes.zig",
     "tools/release/main.zig",
     "tools/repo_lint.zig",
+    "tools/run_bin.zig",
     "tools/text_detect.zig",
     "tools/threaded_patch.zig",
     "tools/verify_table.zig",
 };
-
 const SKILLS_PREFIX = ".agents/skills/";
 const GIT_LIST_BYTES_MAX = 16 * 1024 * 1024;
 const SOURCE_BYTES_MAX = 16 * 1024 * 1024;
@@ -930,11 +929,9 @@ test "repo_lint: direct process spawn/run in tools/ and *_test.zig fails outside
     var prod_scan = try scan_zig_source(gpa, "server/src/example.zig", direct_src);
     defer prod_scan.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), prod_scan.hits.items.len);
-
-    var allow_scan = try scan_zig_source(gpa, "tools/gate/restart.zig", direct_src);
+    var allow_scan = try scan_zig_source(gpa, "tools/gate/gate.zig", direct_src);
     defer allow_scan.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), allow_scan.hits.items.len);
-
     // Isolated helpers and thread spawns are permitted everywhere.
     const safe_src =
         \\fn good(io: std.Io, gpa: std.mem.Allocator, env: anytype) !void {

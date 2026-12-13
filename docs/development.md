@@ -129,23 +129,36 @@ full gate does not hold the merge (user decision 2026-12-03,
 ## Build, test, and gate
 
 - While iterating: `zig build check` (type check without linking a binary; fastest), or
-  `zig build` when you need the binary. Debug is the default mode because it compiles fastest.
-- Server-only edits iterate with `zig build check -Dui=none`; client-only edits with `zig build check_clients` (add `-Dui=tui` or `-Dui=gui` to narrow further).
+  `zig build` when you need the binaries in `zig-out/bin/`. Debug is the default mode because it
+  compiles fastest.
+- Server-only edits iterate with `zig build check -Dui=none`; client-only edits with
+  `zig build check_clients` (add `-Dui=tui` or `-Dui=gui` to narrow further).
+- Build and run locally from one unified output folder (`zig-out/bin/` holds `ymir-server`,
+  `ymir`, `ymir-gui`, and `libfff_c.*` side by side, matching the shipped layout):
+  - `zig build run -- gui [ARGS]` installs updated binaries into `zig-out/bin/` and starts
+    `zig-out/bin/ymir-gui` (reusing `.zig-cache` for unchanged targets; add `-Dui=gui` to skip
+    building the TUI on a cold build, or use `zig build run_gui -- [ARGS]`).
+  - `zig build run -- tui [ARGS]` runs `zig-out/bin/ymir` (or `zig build run_tui -- [ARGS]`).
+  - `zig build run -- server [ARGS]` (or `zig build run -- [SERVER_FLAGS]`) runs
+    `zig-out/bin/ymir-server`.
+  - After a build, run `./zig-out/bin/ymir-gui`, `./zig-out/bin/ymir`, or
+    `./zig-out/bin/ymir-server` directly; sibling lookup finds `ymir-server` and `libfff_c.*` in
+    the same folder.
+- **Never overwrite live binaries without real end-to-end verification:** never replace an
+  installed release pointer or kill the user's active host/GUI from an unverified commit. Unit
+  tests with fake hosts do not catch frame-loop/live-host regressions (such as flooding a real
+  host with synchronous RPCs); before shipping any UI or host-link change, verify opening and
+  switching real sessions on `./zig-out/bin/ymir-gui` (`YMIR_HEADLESS_REAL=1`) while keeping the
+  user's previous working binary untouched until the user chooses to switch.
 - When a change is done: run its tests once with `zig build test -Dfilter=NAME` (or the area step
   printed by `zig build verify_table -Dbase=<base>`).
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. Every speed claim requires a
   `ReleaseFast` measurement.
-- Gate and restart builds ([docs/gate.md](gate.md)):
+- Gate builds ([docs/gate.md](gate.md)):
   - `zig build gate -- REV` runs the gate in a clean clone and writes `.ymir/local/runs/gate-SHA/`.
-  - `zig build restart [-Dui=none|tui|gui|both]` builds `main` (default `-Dui=tui`: server + TUI in
-    `DIR/release-SHA`; `-Dui=none`: server only, restarting only the server; `-Dui=gui`: server + GUI
-    in `DIR/release-SHA` and `DIR/gui-release-SHA` with no TUI compiled; `-Dui=both`: server + TUI +
-    GUI), updates `DIR/current` (and `DIR/gui-current` for `gui`/`both`), and restarts the host and
-    installed GUI (`-Dbuild_only` builds and updates pointers without restarting; `zig build stop`
-    stops the running host and connected clients).
 - Background gate lifecycle: the gate runs after merge on the `main` tip in the background. A tip
-  that passes receives the tag `green/<sha>`; preview builds and restarts use the last green tip
-  only. A gate failure gets a fix lane immediately while other lanes continue.
+  that passes receives the tag `green/<sha>`. A gate failure gets a fix lane immediately while
+  other lanes continue.
 - Gate steps are defined by the step table of `tools/gate/gate.zig` (`disk`, `fetch`, `fmt`,
   `test`, `conformance`, `doc_check`). The gate gives each run its own `HOME` and `TMPDIR`
   outside any git repository so `rg`, `fff`, and marker searches cannot see this checkout's

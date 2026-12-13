@@ -8,14 +8,16 @@ The flags are in `ui/gui/main.zig`.
 You need Zig 0.17.1. Run the build from the repository root:
 
 ```
-zig build gui
+zig build run -- gui
 ```
 
-The binary `ymir-gui` is in `zig-out/bin`, and the licences of SDL, Clay, stb, themes, icons, and fonts are in
-`zig-out/share/licenses/ymir-gui/` and `zig-out/share/licenses/clay/`. Select the UI mode with
-`-Dui=tui|gui|both` (default `both`): `-Dui=tui` skips SDL and GUI compilation, and `-Dui=gui` skips the TUI.
-`zig build check` and `zig build gui_test` cover the GUI. `zig build run_gui -- ARGS` builds and starts it.
-
+To build only `ymir-gui` without running it, run `zig build gui` (or `zig build` to install
+`ymir-gui`, `ymir`, `ymir-server`, and `libfff_c.*` together in `zig-out/bin/`). Licences of SDL,
+Clay, stb, themes, icons, and fonts are in `zig-out/share/licenses/ymir-gui/` and
+`zig-out/share/licenses/clay/`. Select the UI mode with `-Dui=tui|gui|both` (default `both`):
+`-Dui=tui` skips SDL and GUI compilation, and `-Dui=gui` skips the TUI. `zig build check` and
+`zig build gui_test` cover the GUI. `zig build run -- gui [ARGS]` (or `zig build run_gui -- ARGS`)
+builds and starts `zig-out/bin/ymir-gui`.
 ## Text faces
 
 On macOS, the window and offscreen renderer use the system UI face, its semibold weight, and the
@@ -27,12 +29,12 @@ the bundled faces directly.
 ## Start the GUI
 
 ```
-ymir [FOLDER]
+./zig-out/bin/ymir-gui [FOLDER]
 ```
 
-The window shows the sessions of the project of FOLDER (the working folder by default) on the left, and the
-timeline of the open session. When no host runs, `ymir` starts the `ymir-server` that is next to it.
-
+The window shows the sessions of the project of FOLDER (the working folder by default) on the left,
+and the timeline of the open session. Because `ymir-gui`, `ymir-server`, and `libfff_c.*` live
+together in `zig-out/bin/`, `ymir-gui` launches the sibling `ymir-server` directly.
 ## Flags
 
 | Flag | What it does |

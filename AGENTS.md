@@ -16,7 +16,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 - `docs/architecture/model-text.md`: result formats a model reads (fx2/TOON); cite it before changing any output.
 - `docs/development.md`: full coding, handoff, review, build, gate, and worktree/cache reference.
 - `docs/testing.md`: testing policy, capability placement, contract tests, and test hygiene.
-- `docs/gate.md`: `zig build gate`, `zig build restart`, and `zig build stop` steps.
+- `docs/gate.md`: `zig build gate`, `zig build run -- gui|tui|server`, and `zig-out/bin/` layout.
 - `docs/lessons/decisions/`: recorded user decisions (read titles and cite before picking a
   backend, default, or wording; also query `lessons{}`).
 
@@ -37,7 +37,10 @@ Detailed operational rules, review policy, gate workflows, and cache management 
   terms, never as a copy or translation of another project.
 - **Decisions:** never file a default route or recorded user decision as "not essential" or
   "backlog".
-
+- **Live binaries and UI flows:** never overwrite the user's running or installed binaries or kill
+  an active host directly from an unverified commit. Build into `zig-out/bin/` (`zig build` or
+  `zig build run -- gui|tui|server`) and verify real interactive GUI flows (e.g.
+  `YMIR_HEADLESS_REAL=1 ./zig-out/bin/ymir-gui --headless ...`) before handing off UI/host changes.
 ## Fast verification path
 
 - While iterating: `zig build check` (Debug default; `-Doptimize=ReleaseFast` only for benches).

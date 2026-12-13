@@ -233,8 +233,11 @@ fn gate(
         options.fff
     else if (environ.get("YMIR_FFF_LIB")) |lib|
         lib
-    else
-        try common.join(arena, &.{ cache, "ymir-gate", "current", FFF_LIBRARY });
+    else blk: {
+        const local_fff = try common.join(arena, &.{ repo, "zig-out", "bin", FFF_LIBRARY });
+        if (common.exists(io, cwd, local_fff)) break :blk local_fff;
+        break :blk try common.join(arena, &.{ cache, "ymir-gate", "current", FFF_LIBRARY });
+    };
 
     const out_root = if (options.out.len > 0)
         options.out

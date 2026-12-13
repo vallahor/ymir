@@ -30,7 +30,6 @@ pub const UiMode = enum {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // Debug is the default because it compiles fastest. Use -Doptimize=ReleaseFast for
-    // benchmarks and profiling only.
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug information from the binaries");
     const base = b.option([]const u8, "base", "test_impact: compare BASE...HEAD (e.g. main)");
@@ -50,13 +49,11 @@ pub fn build(b: *std.Build) void {
     const ui_opt = b.option(
         UiMode,
         "ui",
-        "UI targets: none, tui, gui, or both (default: both; restart default: tui)",
+        "UI targets: none, tui, gui, or both (default: both)",
     );
     const ui_mode: UiMode = ui_opt orelse .both;
-    const restart_ui_mode: UiMode = ui_opt orelse .tui;
     const test_filters = b.option([]const []const u8, "filter", "Run only tests whose name " ++
         "contains this text (repeatable)") orelse &.{};
-
     const options = b.addOptions();
     options.addOption([]const u8, "build_id", build_id);
     options.addOption([]const u8, "version", version);
@@ -304,11 +301,16 @@ pub fn build(b: *std.Build) void {
     if (fff_install) |step| b.getInstallStep().dependOn(step);
     fixture_options.addOptionPath("runner_exe", exe.getEmittedBin());
     no_fixture_options.addOption([]const u8, "runner_exe", "");
-
-    const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
-    run_cmd.addPassthruArgs();
-    b.step("run", "Run ymir-server").dependOn(&run_cmd.step);
+    const run_step = b.step(
+        "run",
+        "Install to zig-out/bin and run (gui|tui|server after --; default: server)",
+    );
+    const run_bin = b.addRunArtifact(tool_exe(b, "run_bin"));
+    run_bin.addDirectoryArg(.{ .relative = .{ .base = .install_bin, .sub_path = "" } });
+    run_bin.addPassthruArgs();
+    run_bin.has_side_effects = true;
+    run_bin.step.dependOn(b.getInstallStep());
+    run_step.dependOn(&run_bin.step);
 
     const server_tests = b.addTest(.{ .root_module = server_test, .filters = test_filters });
     const test_step = b.step("test", "Run the tests");
@@ -431,7 +433,7 @@ pub fn build(b: *std.Build) void {
     gate.addArgs(&.{ "--zig", b.graph.zig_exe });
     const gate_texts = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "gate_fff", "--fff", "Gate: the fff library (default: YMIR_FFF_LIB, else " ++
-            "ymir-gate/current in the user cache folder)" },
+            "zig-out/bin or ymir-gate/current)" },
         .{ "gate_out", "--out", "Gate: the folder of gate-SHA (default .ymir/local/runs)" },
         .{ "gate_path", "--path", "Gate: folders put first on PATH (default on macOS: " ++
             "/opt/homebrew/bin)" },
@@ -458,46 +460,6 @@ pub fn build(b: *std.Build) void {
     const triage_desc = "Triage a failed gate folder into triage.txt and triage.json " ++
         "(DIR after --)";
     b.step("gate_triage", triage_desc).dependOn(&gate_triage.step);
-    // `zig build restart [-Dbuild_only] [-Drebuild] [-Drestart_out=DIR] [-Drestart_jobs=N]
-    // [-Dstate=DIR] [-- REV]` and `zig build stop [-Dstate=DIR]` (docs/gate.md,
-    // tools/gate/restart.zig).
-    const restart_out = b.option([]const u8, "restart_out", "Restart: the output folder " ++
-        "(default: ymir-gate in the user cache folder)");
-    const restart_jobs = b.option(u16, "restart_jobs", "Restart: -jN of the build (default 2)");
-    const restart_state = b.option(
-        []const u8,
-        "state",
-        "Restart/stop: override the ymir state folder",
-    );
-    const build_only = b.option(
-        bool,
-        "build_only",
-        "Restart: build REV and update DIR/current without stopping or starting host/GUI",
-    ) orelse false;
-    const rebuild = b.option(
-        bool,
-        "rebuild",
-        "Restart: rebuild REV even when DIR/release-SHA already exists",
-    ) orelse false;
-
-    const restart = gate_run(b, "restart");
-    restart.addArgs(&.{ "--zig", b.graph.zig_exe, "--ui", @tagName(restart_ui_mode) });
-    if (restart_out) |out| restart.addArgs(&.{ "--out", out });
-    restart.addArgs(&.{ "--jobs", b.fmt("{d}", .{restart_jobs orelse 2}) });
-    if (restart_state) |state| restart.addArgs(&.{ "--state", state });
-    if (build_only) restart.addArg("--build-only");
-    if (rebuild) restart.addArg("--rebuild");
-    restart.addPassthruArgs();
-    b.step(
-        "restart",
-        "Build REV (default main), update current/gui-current, restart (-Dui=none|tui|gui|both)",
-    ).dependOn(&restart.step);
-
-    const stop = gate_run(b, "restart");
-    stop.addArg("--stop-only");
-    if (restart_state) |state| stop.addArgs(&.{ "--state", state });
-    b.step("stop", "Stop the running ymir host and connected GUI windows cleanly")
-        .dependOn(&stop.step);
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
     const smoke = gate_run(b, "smoke");
@@ -595,7 +557,6 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&b.addTest(.{ .root_module = module }).step);
         check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
     }
-
     add_ui(b, .{
         .target = target,
         .optimize = optimize,
@@ -608,6 +569,7 @@ pub fn build(b: *std.Build) void {
         .server = server,
         .server_exe = exe,
         .install_server = install_server,
+        .fff_install = fff_install,
         .conformance_exe = conformance_exe,
         .build_id = build_id,
         .version = version,
@@ -625,8 +587,6 @@ pub fn build(b: *std.Build) void {
         .test_step = test_step,
         .check = check,
     });
-    // `zig build test_times [-Dfilter=NAME] [-Dtest_times_count=N]`: each test of the
-    // test step run alone through the test runner protocol, the slowest first
     // (tools/test_times.zig).
     const test_times = b.addRunArtifact(tool_exe(b, "test_times"));
     test_times.setCwd(b.path("."));
@@ -894,6 +854,7 @@ const UiOptions = struct {
     server: *std.Build.Module,
     server_exe: *std.Build.Step.Compile,
     install_server: *std.Build.Step.InstallArtifact,
+    fff_install: ?*std.Build.Step,
     conformance_exe: *std.Build.Step.Compile,
     build_id: []const u8,
     version: []const u8,
@@ -903,6 +864,18 @@ const UiOptions = struct {
     safe_root: *std.Build.Module,
     pty: *std.Build.Module,
 };
+
+fn add_run_installed(
+    b: *std.Build,
+    name: []const u8,
+    exe: *std.Build.Step.Compile,
+) *std.Build.Step.Run {
+    const run = std.Build.Step.Run.create(b, name);
+    run.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    return run;
+}
 
 const SharedUi = struct {
     client: *std.Build.Module,
@@ -966,7 +939,6 @@ fn add_client_check(opt: UiOptions, step: *std.Build.Step) void {
     opt.check.dependOn(step);
     opt.check_clients.dependOn(step);
 }
-
 fn add_ui(b: *std.Build, opt: UiOptions) void {
     const ui_test = b.step("ui_test", "Run the tests of the wire client and the TUI");
     const clients_step = b.step(
@@ -1009,14 +981,11 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
 
     if (!opt.ui_mode.has_any()) {
         const fail = b.addFail("UI steps require -Dui=tui, -Dui=gui, or -Dui=both");
-        ui_test.dependOn(&fail.step);
-        clients_step.dependOn(&fail.step);
         opt.check_clients.dependOn(&fail.step);
         _ = add_tui(b, opt, null, ui_test);
         _ = add_gui(b, opt, null);
         return;
     }
-
     opt.test_step.dependOn(ui_test);
     const client_test = b.addModule("ymir_client_test", .{
         .root_source_file = b.path("ui/client/root.zig"),
@@ -1080,7 +1049,6 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
     }
     if (opt.ui_mode.has_gui()) clients_step.dependOn(gui_step);
 }
-
 fn add_tui(
     b: *std.Build,
     opt: UiOptions,
@@ -1088,7 +1056,7 @@ fn add_tui(
     ui_test: *std.Build.Step,
 ) *std.Build.Step {
     const tui_step = b.step("tui", "Build and install ymir TUI without ymir-server");
-    const run_tui_step = b.step("run_tui", "Run ymir");
+    const run_tui_step = b.step("run_tui", "Install and run ymir from zig-out/bin");
     if (!opt.ui_mode.has_tui()) {
         const fail = b.addFail("TUI steps require -Dui=tui or -Dui=both");
         tui_step.dependOn(&fail.step);
@@ -1188,9 +1156,10 @@ fn add_tui(
         }
     }
     b.getInstallStep().dependOn(tui_step);
-
-    const run_tui = b.addRunArtifact(exe);
-    run_tui.addPassthruArgs();
+    const run_tui = add_run_installed(b, "run ymir", exe);
+    run_tui.step.dependOn(tui_step);
+    run_tui.step.dependOn(&opt.install_server.step);
+    if (opt.fff_install) |fff| run_tui.step.dependOn(fff);
     run_tui_step.dependOn(&run_tui.step);
 
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
@@ -1208,9 +1177,9 @@ fn add_tui(
 fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.Step {
     const gui_test = b.step("gui_test", "Run the tests of ymui, ymir_app, and ymir-gui");
     const gui_step = b.step("gui", "Build and install ymir-gui without ymir-server");
-    const run_step = b.step("run_gui", "Run ymir-gui (arguments after --)");
-    const headless_step = b.step("headless", "Run headless GUI scripts (SCRIPT... after --)");
+    const run_step = b.step("run_gui", "Install and run ymir-gui from zig-out/bin");
     const cache_step = b.step("gui_cache_test", "Compare cached and full SDL frames");
+    const headless_step = b.step("headless", "Run headless GUI scripts (SCRIPT... after --)");
     const lint_step = b.step("ui_lint", "Check kit ownership and count old UI calls");
     const lint_test_step = b.step("ui_lint_test", "Test the UI lint rules");
     const drop_step = b.step("composer_drop_test", "Check a file drop on the composer");
@@ -1610,9 +1579,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         const fail = b.addFail(
             "ymir-gui builds for native or Windows only; use `zig build check` for type checks",
         );
-        run_step.dependOn(&fail.step);
-        headless_step.dependOn(&fail.step);
-        cache_step.dependOn(&fail.step);
         if (opt.target.result.os.tag != .windows) {
             gui_step.dependOn(&fail.step);
             return gui_step;
@@ -1629,7 +1595,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         b.getInstallStep().dependOn(gui_step);
         return gui_step;
     }
-
     // Native SDL-linked tests, probes, benches, and profile_routes
     const profile_mod = b.createModule(.{
         .root_source_file = b.path("tools/profile_routes.zig"),
@@ -1762,11 +1727,10 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     idle.has_side_effects = true;
     b.step("gui_idle", "Run the idle and resize check of the app window (macOS)")
         .dependOn(&idle.step);
-
-    const run = b.addRunArtifact(exe);
-    run.addPassthruArgs();
+    const run = add_run_installed(b, "run ymir-gui", exe);
     run.step.dependOn(gui_step);
     run.step.dependOn(&opt.install_server.step);
+    if (opt.fff_install) |fff| run.step.dependOn(fff);
     run_step.dependOn(&run.step);
 
     const headless_exe = b.addExecutable(.{
@@ -1798,7 +1762,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     headless_step.dependOn(&headless.step);
     return gui_step;
 }
-
 const GuiBench = struct {
     src: []const u8,
     exe_name: []const u8,
@@ -2059,7 +2022,6 @@ const GATE_TEST_ROOTS = [_][]const u8{
     "smoke",
     "gate",
     "triage",
-    "restart",
 };
 
 const HostSharedModules = struct {
@@ -2098,36 +2060,6 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .target = b.graph.host,
             .optimize = .Debug,
         }));
-    }
-    if (std.mem.eql(u8, name, "restart")) {
-        const host_sqlite = b.createModule(.{
-            .root_source_file = b.path("shared/sqlite.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .link_libc = true,
-        });
-        link_sqlite(b, &.{host_sqlite}, b.graph.host);
-        const restart_client = b.createModule(.{
-            .root_source_file = b.path("ui/client/root.zig"),
-            .target = b.graph.host,
-            .optimize = .Debug,
-            .imports = &.{
-                .{ .name = "safe_root", .module = host_shared.safe_root },
-                .{ .name = "state_paths", .module = host_shared.state_paths },
-                .{ .name = "sqlite", .module = host_sqlite },
-            },
-        });
-        const client_test_opts = b.addOptions();
-        client_test_opts.addOption([]const u8, "ymir_server", "");
-        restart_client.addOptions("test_options", client_test_opts);
-        const client_build_opts = b.addOptions();
-        client_build_opts.addOption([]const u8, "build_id", "dev");
-        client_build_opts.addOption([]const u8, "version", "dev");
-        const wire_hash = std.hash.Fnv1a_64.hash(@embedFile("docs/api/schema-v1.json"));
-        client_build_opts.addOption([]const u8, "wire_id", b.fmt("{x:0>16}", .{wire_hash}));
-        restart_client.addOptions("build_options", client_build_opts);
-        module.addImport("ymir_client", restart_client);
-        module.link_libc = true;
     }
     const smoke = std.mem.eql(u8, name, "smoke");
     // The smoke drives ymir-tui in a pseudo terminal with the clients' terminal model.
@@ -2176,12 +2108,12 @@ const TOOL_ROOTS = [_][]const u8{
     "backend_conformance",
     "diff_lint",
     "repo_lint",
+    "run_bin",
     "verify_table",
     "merge_plan",
     "branch_ledger",
     "orchestration_bench",
 };
-
 const SQLITE_TOOLS = std.StaticStringMap(void).initComptime(.{
     .{ "hostlink_probe", {} },
     .{ "branch_ledger", {} },
