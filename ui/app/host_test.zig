@@ -794,30 +794,6 @@ test "app: a real host: the start view offers the last model picked when the pro
     try testing.expectEqualStrings("fake/picked", fresh.status.model());
 }
 
-const ShellCase = struct {
-    draft: []const u8,
-    output: []const u8,
-    exclude: bool,
-    deny: bool = false,
-
-    fn bypass(case: ShellCase) bool {
-        return std.mem.startsWith(u8, case.draft, "!!");
-    }
-
-    fn command(case: ShellCase) []const u8 {
-        return case.draft[if (case.bypass()) @as(usize, 2) else 1..];
-    }
-};
-
-// Each output marker occurs only after printf runs, not in the draft or the approval card.
-const SHELL_CASES = [_]ShellCase{
-    .{ .draft = "!printf OMIT%s AA", .output = "OMITAA", .exclude = true },
-    .{ .draft = "!printf KEEP%s BB", .output = "KEEPBB", .exclude = false },
-    .{ .draft = "!!printf DROP%s CC", .output = "DROPCC", .exclude = true },
-    .{ .draft = "!!printf SEND%s DD", .output = "SENDDD", .exclude = false },
-    .{ .draft = "!printf STOP%s EE", .output = "STOPEE", .exclude = true, .deny = true },
-};
-
 fn next_event(
     app: *App,
     client: *Client,
@@ -835,19 +811,6 @@ fn next_event(
     return error.EventNotFound;
 }
 
-fn open_command(t: *Testing, ctx: *Context, app: *App, command: []const u8) !void {
-    // A click on the displayed command title opens its output.
-    for (ctx.commands.items) |item| {
-        if (item.kind != .text) continue;
-        const span = item.kind.text.text;
-        if (!std.mem.eql(u8, ctx.text.items[span.start..][0..span.len], command)) continue;
-        try t.click(item.box.center());
-        _ = try t.settle(ctx, app);
-        return;
-    }
-    return error.CommandTitleNotVisible;
-}
-
 const Sandbox = enum { on, off };
 
 fn set_sandbox(
@@ -862,148 +825,6 @@ fn set_sandbox(
         .key = "sandbox",
         .value = .{ .string = @tagName(setting) },
     });
-}
-
-fn shell_context(frame_metrics: ymui.Metrics) !void {
-    // skip: requires POSIX (not supported on Windows).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var fixture: Fixture = .{ .capture_body = true };
-    defer fixture.stop(io);
-    try fixture.start(gpa, io, &.{ "--text", "model-finished" });
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
-    defer client.deinit();
-    try client.connect(fixture.host.?.socket_path());
-    const hello = try client.handshake(arena);
-    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
-    const created = try client.call(arena, .@"session/create", .{ .project = project.id });
-    const session = created.session.id;
-    // Test the policy card and command context independently of the OS sandbox.
-    try set_sandbox(&client, arena, session, .off);
-    const policy = try std.json.parseFromSliceLeaky(wire.Value, arena,
-        \\{"rules":[{"ask":"exec printf *"}]}
-    , .{});
-    _ = try client.call(arena, .@"settings/write", .{
-        .session = session,
-        .scope = .session,
-        .key = "policy",
-        .value = policy,
-    });
-    var app: App = .init(gpa);
-    defer app.deinit();
-    try link.load_sessions(&app, &client, arena, project);
-    try link.open(&app, &client, arena, session);
-    const ctx = try Context.create(gpa, .{});
-    defer ctx.destroy(gpa);
-    var t: Testing = .init(gpa, frame_metrics);
-    defer t.deinit();
-    _ = try t.settle(ctx, &app);
-
-    const decode: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    for (SHELL_CASES) |case| {
-        try t.click_tag(ctx, "prompt");
-        try t.write_text(case.draft);
-        _ = try t.settle(ctx, &app);
-        if (case.exclude) {
-            try t.press_key(.f6, .{});
-            _ = try t.settle(ctx, &app);
-        }
-        try t.press_key(.enter, .{});
-        _ = try t.settle(ctx, &app);
-        try link.perform(&app, &client, arena, project);
-        if (!case.bypass()) {
-            _ = try next_event(&app, &client, arena, .@"request.opened");
-            _ = try t.settle(ctx, &app);
-            try testing.expect(ctx.find_tag("card_body") != null);
-            // The policy rule offers Allow once, two grants, and Deny.
-            try t.type_char(if (case.deny) '4' else '1');
-            _ = try t.settle(ctx, &app);
-            try link.perform(&app, &client, arena, project);
-            const event = try next_event(&app, &client, arena, .@"request.resolved");
-            const resolved = try std.json.parseFromValueLeaky(
-                wire.RequestResolvedData,
-                arena,
-                event.data,
-                decode,
-            );
-            try testing.expect(resolved.decision == .object);
-            const decision = resolved.decision.object.get("value") orelse
-                return error.MissingDecision;
-            try testing.expect(decision == .string);
-            try testing.expectEqualStrings(
-                if (case.deny) "Deny" else "Allow once",
-                decision.string,
-            );
-            try testing.expectEqualStrings(
-                "local",
-                (event.author orelse return error.MissingAuthor).via,
-            );
-        }
-        // Each approval has its own request item; it completes before the tool item.
-        var request_done = false;
-        const item = while (true) {
-            const end = try next_event(&app, &client, arena, .@"item.completed");
-            const next = try std.json.parseFromValueLeaky(wire.Item, arena, end.data, decode);
-            if (next.kind != .request) break next;
-            request_done = true;
-        };
-        try testing.expectEqual(!case.bypass(), request_done);
-        try testing.expectEqual(.command, item.kind);
-        const data = try std.json.parseFromValueLeaky(wire.CommandData, arena, item.data, decode);
-        try testing.expectEqualStrings(case.command(), data.command);
-        try testing.expectEqual(case.bypass(), data.@"x-ymir/bypass");
-        try testing.expectEqual(case.exclude, data.exclude);
-        if (case.bypass()) {
-            const log = try client.call(arena, .@"session/policy_log", .{
-                .session = session,
-                .limit = 1,
-            });
-            try testing.expectEqual(1, log.events.len);
-            try testing.expectEqual(.user_bypass, log.events[0].decision);
-            try testing.expectEqualStrings(item.id, log.events[0].call_id);
-            try testing.expectEqualStrings(case.command(), log.events[0].action);
-        }
-        try testing.expectEqualStrings(
-            "local",
-            (item.author orelse return error.MissingAuthor).via,
-        );
-        _ = try t.settle(ctx, &app);
-        try open_command(&t, ctx, &app, case.command());
-        try testing.expectEqual(!case.deny, std.mem.find(u8, t.recorded(), case.output) != null);
-        if (case.deny) {
-            try testing.expectEqual(.failed, item.status);
-            try testing.expectEqual(null, data.exit);
-        } else {
-            try testing.expectEqual(.completed, item.status);
-            try testing.expectEqual(@as(?i64, 0), data.exit);
-        }
-    }
-
-    const ordinary = "ordinary-followup-message";
-    try t.click_tag(ctx, "prompt");
-    try t.write_text(ordinary);
-    try t.press_key(.enter, .{});
-    _ = try t.settle(ctx, &app);
-    try link.perform(&app, &client, arena, project);
-    const ended = try next_event(&app, &client, arena, .@"turn.completed");
-    const turn = try std.json.parseFromValueLeaky(
-        wire.TurnCompletedData,
-        arena,
-        ended.data,
-        decode,
-    );
-    try testing.expectEqual(.completed, turn.status);
-    const path = try std.fs.path.join(arena, &.{ fixture.root(), Fixture.BODY_FILE });
-    const body = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4 * 1024 * 1024));
-    try testing.expect(std.mem.find(u8, body, ordinary) != null);
-    for (SHELL_CASES) |case| {
-        try testing.expectEqual(!case.exclude, std.mem.find(u8, body, case.command()) != null);
-        try testing.expectEqual(!case.exclude, std.mem.find(u8, body, case.output) != null);
-    }
 }
 
 fn files_label(ctx: *const Context, label: []const u8) bool {
@@ -1125,10 +946,6 @@ test "Files list: plain folder click opens text and Refresh finds a new path" {
         .path = "plain-file.txt",
     });
     try testing.expectEqualStrings("plain text marker\n", pinned.text orelse "");
-}
-
-test "app: shell context at a real host in cells" {
-    try shell_context(.cells(140, 45));
 }
 
 fn git_in(

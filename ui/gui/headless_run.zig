@@ -917,12 +917,8 @@ const Runner = struct {
         const composer = &runner.app.composer;
         const has_draft = composer.editing == .none and
             std.mem.trim(u8, composer.text(), " \t\r\n").len != 0;
-        const exclude = composer.exclude;
         if (has_draft) try composer.leave(runner.gpa, id);
-        defer if (has_draft) {
-            composer.arrive(id);
-            composer.exclude = exclude;
-        };
+        defer if (has_draft) composer.arrive(id);
         if (runner.simulated_host_wire) {
             runner.app.host_status.state = .stale;
             runner.app.host_status.confirm = false;
@@ -2060,15 +2056,6 @@ const Runner = struct {
             .submit => {
                 const typed = app.composer.text();
                 if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return .{};
-                if (app.composer.shell()) |_| {
-                    const command = app.composer.shell_command();
-                    if (command.len == 0) return .{};
-                    const line = try arena.print("{{\"type\":\"bash\",\"command\":{f}}}", .{
-                        std.json.fmt(command, .{}),
-                    });
-                    try runner.log_sent(.bash, line);
-                    return .{ .command = .bash };
-                }
                 if (app.composer.editing != .none) {
                     if (app.composer.editing == .steer and app.turn_running()) {
                         return runner.log_prompt(typed, true);
@@ -2166,6 +2153,7 @@ const Runner = struct {
             .more_sessions,
             .older_items,
             .create,
+            .fork_session,
             .start_chat,
             .start_worktree,
             .held_continue,
@@ -2389,7 +2377,13 @@ const Runner = struct {
         // A chat path chip is a file chip when the Files host has the file.
         if (runner.files_host) |host| try link.paths_exist(app, host.client, arena, host.session);
         switch (intent) {
-            .none, .grammars_status, .grammars_install, .grammars_never, .subagent_poll => {},
+            .none,
+            .fork_session,
+            .grammars_status,
+            .grammars_install,
+            .grammars_never,
+            .subagent_poll,
+            => {},
             .subagent_read => try runner.load_scripted_subagent(arena),
             .set_subagent_model => |pick| try runner.perform_scripted_set_subagent_model(
                 arena,

@@ -14,9 +14,10 @@ pub const State = enum {
     stale,
     incompatible,
     stopping,
+    /// Passive read-only SQLite WAL observation of a session held by another window.
+    observing,
 };
-pub const Action = enum { none, retry, restart };
-
+pub const Action = enum { none, retry, restart, fork };
 state: State = .hidden,
 action: Action = .none,
 confirm: bool = false,
@@ -41,6 +42,7 @@ fn title(state: State) ?[]const u8 {
         .stale => "The session host runs an older build of Ymir",
         .incompatible => "The session host uses an incompatible wire protocol",
         .stopping => "Restarting host…",
+        .observing => "Observing session read-only",
     };
 }
 
@@ -48,17 +50,16 @@ fn title(state: State) ?[]const u8 {
 pub fn unavailable(state: State) ?[]const u8 {
     return switch (state) {
         .failed, .retrying, .incompatible, .stopping => title(state),
-        .hidden, .online, .stale, .starting => null,
+        .hidden, .online, .stale, .starting, .observing => null,
     };
 }
 
 fn has_button(state: State) bool {
     return switch (state) {
-        .failed, .retrying, .stale, .incompatible => true,
+        .failed, .retrying, .stale, .incompatible, .observing => true,
         .hidden, .online, .starting, .stopping => false,
     };
 }
-
 /// The height that `draw` takes in a pixel frame, with its space below: the frame takes it
 /// from the timeline, so the composer under the strip stays inside the window.
 pub fn height(status: *const HostStatus, ctx: *const ymui.Context) f32 {
@@ -110,6 +111,12 @@ pub fn draw(status: *HostStatus, ctx: *ymui.Context) ymui.context.Error!void {
                 ctx.refresh(@src());
             }
         },
+        .observing => if (try ymui.Button.wide(ctx, @src(), "Fork", .{
+            .tag = "host_fork",
+        })) {
+            status.action = .fork;
+            ctx.refresh(@src());
+        },
         else => {},
     }
 }
@@ -156,4 +163,29 @@ test "host status: stale strip requires confirm click before requesting restart"
     _ = try t.settle(ctx, &screen);
     try testing.expect(std.mem.find(u8, t.recorded(), "Restarting host…") != null);
     try testing.expect(ctx.find_tag("host_restart") == null);
+}
+
+test "host status: observing strip renders Fork button and emits fork action" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 400 }, 1));
+    defer t.deinit();
+
+    var status: HostStatus = .{ .state = .observing };
+    status.set_detail("Open in another window (pid 4242). Fork to edit a writable copy.");
+    const Screen = struct {
+        status: *HostStatus,
+        pub fn run(self: *@This(), c: *ymui.Context) ymui.context.Error!void {
+            try self.status.draw(c);
+        }
+    };
+    var screen: Screen = .{ .status = &status };
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Observing session read-only") != null);
+    try testing.expect(ctx.find_tag("host_fork") != null);
+    try t.click_tag(ctx, "host_fork");
+    _ = try t.settle(ctx, &screen);
+    try testing.expectEqual(Action.fork, status.action);
 }

@@ -304,7 +304,85 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
     if (page) |rows| try install_sessions(app, rows);
 }
 
-/// A chosen folder shows its start view with its sessions, also over an open session: no
+/// Lists local project sessions directly from `.ymir/project.db` via read-only SQLite WAL
+/// (`ymir_client.local_store`) with zero `--host` daemon, populating sidebar lock state.
+pub fn load_local_sessions(
+    app: *App,
+    io: std.Io,
+    arena: Allocator,
+    folder: []const u8,
+) (ymir_client.local_store.ListError || app_file.SessionsError)!usize {
+    const local_store = ymir_client.local_store;
+    const listed = try local_store.list_sessions(arena, io, folder, .{ .kind = .user });
+    const summaries = try arena.alloc(wire.SessionSummary, listed.len);
+    for (listed, 0..) |entry, i| {
+        summaries[i] = .{
+            .id = entry.id,
+            .title = entry.title,
+            .parent = if (entry.parent.len > 0) .{ .session = entry.parent, .item = "" } else null,
+            .status = .idle,
+            .held = entry.lock.status == .held,
+            .held_outside = entry.lock.status == .held,
+            .events = entry.last_seq,
+        };
+    }
+    try app.set_sessions(summaries);
+    for (listed) |entry| {
+        app.set_session_lock(entry.id, entry.lock);
+    }
+    app.side.forest_cache.invalidate();
+    return listed.len;
+}
+/// Applies read-only WAL events from `local_store.SessionObserver` into `app`.
+/// `session.db` stores the full serialized wire event envelope in `event.data`; falls back to
+/// wrapping bare payload JSON when a row stores only the inner payload.
+pub fn apply_local_events(
+    app: *App,
+    arena: Allocator,
+    session_id: []const u8,
+    events: []const ymir_client.local_store.StoredEvent,
+) Error!bool {
+    var changed = false;
+    for (events) |stored| {
+        const event_type = std.meta.stringToEnum(wire.EventType, stored.type) orelse continue;
+        var wire_event: wire.Event = if (stored.data.len > 0) blk: {
+            if (std.json.parseFromSliceLeaky(wire.Event, arena, stored.data, .{
+                .ignore_unknown_fields = true,
+                .allocate = .alloc_always,
+            })) |parsed| {
+                break :blk parsed;
+            } else |_| {
+                const payload = std.json.parseFromSliceLeaky(wire.Value, arena, stored.data, .{
+                    .ignore_unknown_fields = true,
+                    .allocate = .alloc_always,
+                }) catch .null;
+                break :blk .{
+                    .session = session_id,
+                    .seq = stored.seq,
+                    .type = event_type,
+                    .turn = if (stored.turn.len > 0) stored.turn else null,
+                    .item = if (stored.item.len > 0) stored.item else null,
+                    .data = payload,
+                };
+            }
+        } else .{
+            .session = session_id,
+            .seq = stored.seq,
+            .type = event_type,
+            .turn = if (stored.turn.len > 0) stored.turn else null,
+            .item = if (stored.item.len > 0) stored.item else null,
+        };
+        // Route the event to the requested session (supports Fork copies of another session's WAL).
+        wire_event.session = session_id;
+        wire_event.seq = stored.seq;
+        const result = apply(app, arena, .{ .event = wire_event }) catch |err| switch (err) {
+            error.BadData => continue,
+            else => return err,
+        };
+        if (result == .applied) changed = true;
+    }
+    return changed;
+}
 /// session and no runner until the user opens one or picks Start (lessons 128 and 134).
 /// A null path is a cancelled chooser; it does not call the host or change the app.
 pub fn open_folder(app: *App, client: *Client, arena: Allocator, path: ?[]const u8) bool {
@@ -593,6 +671,7 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         => .background,
         .grammars_status => |reason| if (reason == .asked) .user_action else .background,
         .open,
+        .fork_session,
         .restart_session,
         .create,
         .start_chat,
@@ -632,6 +711,7 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
 fn intent_report_origin(app: *const App, intent: app_file.Intent) ReportOrigin {
     return switch (intent) {
         .open,
+        .fork_session,
         .create,
         .start_chat,
         .start_worktree,
@@ -651,6 +731,7 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
     return switch (tag) {
         .none => "Background sync",
         .open => "Open session",
+        .fork_session => "Fork session",
         .restart_session => "Restart session",
         .more_sessions => "Load sessions",
         .older_items => "Load history",
@@ -1518,6 +1599,15 @@ fn perform_intent(
         },
         .more_sessions => try more_sessions(app, client, arena, project),
         .older_items => |target| try older_items(app, client, arena, target),
+        .fork_session => |index| if (index < app.session_count()) {
+            const source = try arena.dupe(u8, app.session_id(index));
+            const forked = try client.call(arena, .@"session/fork", .{
+                .session = source,
+                .root = project.root,
+            });
+            try load_sessions(app, client, arena, project);
+            try open(app, client, arena, forked.session.id);
+        },
         .create => try create(app, client, arena, project),
         .start_chat => try start_chat(app, client, arena, project),
         .start_worktree => try start_worktree(app, client, arena, project),
@@ -2321,7 +2411,6 @@ fn submit(
         return;
     }
     // Opening the first session clears draft options. Capture this submission first.
-    const exclude = app.composer.exclude;
     var draft: ?DraftSettings = null;
     if (app.current() == null) {
         const captured = capture_draft(app);
@@ -2332,7 +2421,6 @@ fn submit(
         }
     }
     if (app.pin_draft_settings) try pin_draft_settings(app, client, arena, draft);
-    if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
     if (is_compact(app.composer.text())) {
         compact(client, arena, session) catch |err|
@@ -2509,32 +2597,6 @@ fn btw_close(app: *App, client: *Client, arena: Allocator, project: Project) Err
         error.Remote => {},
         else => return err,
     };
-}
-
-/// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.
-fn exec(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    kind: composer_file.ShellLine,
-    exclude: bool,
-) Error!void {
-    const command = try arena.dupe(u8, app.composer.shell_command());
-    if (command.len == 0) return;
-    const session = try arena.dupe(u8, app.current().?);
-    const params: wire.Params(.@"command/exec") = .{
-        .session = session,
-        .command = command,
-        .exclude = exclude,
-        .@"x-ymir/bypass" = kind == .bypass,
-    };
-    app.composer.exclude = false;
-    const started = client.call(arena, .@"command/exec", params) catch |err| switch (err) {
-        error.Remote => return app.composer.refused(&client.last_error),
-        else => |other| return other,
-    };
-    app.set_shell_item(started.item);
-    app.composer.sent();
 }
 
 /// `command/interrupt` of the running shell line, else `turn/interrupt` of the open session;

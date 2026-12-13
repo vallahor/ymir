@@ -32,6 +32,7 @@ pub const HISTORY_BYTES_MAX: u32 = 256 * 1024;
 /// The most lines the box shows; a longer text scrolls in the box.
 pub const LINES_MAX: u16 = 8;
 pub const NOTICE_BYTES_MAX: u32 = 256;
+pub const SUGGESTION_BYTES_MAX: usize = 512;
 /// The drafts of the sessions the box left, and their bytes; the least recently left go first.
 pub const DRAFTS_MAX: u32 = 50;
 pub const DRAFTS_BYTES_MAX: u32 = 512 * 1024;
@@ -47,14 +48,6 @@ pub const NoticePolicy = enum(u8) {
     pub const default: NoticePolicy = if (builtin.mode == .debug) .debug else .release;
 };
 
-/// A text that starts with `!` is a shell line (`command/exec`), not a prompt.
-pub const ShellLine = enum(u8) {
-    /// `!cmd`: the policy check and the sandbox of the agent's bash.
-    sandboxed,
-    /// `!!cmd`: no policy check and no sandbox (`x-ymir/bypass`).
-    bypass,
-};
-
 /// A text of the history in `history_bytes`.
 pub const Span = struct {
     start: u32,
@@ -66,7 +59,6 @@ pub const Draft = struct {
     key: Span,
     text: Span,
     caret: u32,
-    typed_prefix: u32,
 };
 
 const footer = @import("prompt_footer.zig");
@@ -246,18 +238,12 @@ pub const Composer = struct {
     paste_dir_len: u16 = 0,
     project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
     project_root_len: u16 = 0,
-    /// Exclusion is not part of a saved draft.
-    exclude: bool = false,
-    exclude_id: ymui.Id = .none,
     field_menu: @import("field_menu.zig").Menu = .{},
     editing: @import("queue.zig").Editor = .none,
     stash: std.ArrayList(u8) = .empty,
     stash_caret: u32 = 0,
-    stash_exclude: bool = false,
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
-    typed_prefix: u32 = 0,
-    /// Where the caret goes in the next frame, after a change from outside the box.
     caret_to: ?u32 = null,
     /// The change from outside is an undo step (`apply`): the undo steps stay.
     undo_kept: bool = false,
@@ -286,7 +272,6 @@ pub const Composer = struct {
     /// The user's own text while the box shows a history entry.
     draft: std.ArrayList(u8) = .empty,
     draft_caret: u32 = 0,
-    draft_typed_prefix: u32 = 0,
     /// The drafts of the sessions the box left, the least recently left first.
     drafts: std.ArrayList(Draft) = .empty,
     draft_bytes: std.ArrayList(u8) = .empty,
@@ -296,10 +281,13 @@ pub const Composer = struct {
     notice_len: u32 = 0,
     notice_level: NoticeLevel = .info,
     notice_policy: NoticePolicy = .default,
+    /// Non-blocking streaming prompt suggestion shown as ghost text.
+    suggestion_bytes: [SUGGESTION_BYTES_MAX]u8 = undefined,
+    suggestion_len: u16 = 0,
+    suggestion_streaming: bool = false,
     /// The frame lines of the last frame's layout: a change moves the box, and the next frame
     /// places the caret in the new box.
     height_drawn: f32 = 0,
-
     pub fn deinit(composer: *Composer, gpa: Allocator) void {
         composer.stash.deinit(gpa);
         composer.history.deinit(gpa);
@@ -368,7 +356,6 @@ pub const Composer = struct {
             .text = composer.text(),
             .caret = caret,
             .anchor = caret,
-            .typed_prefix = composer.typed_prefix,
         }, .step, true, now_ms);
         const tail = composer.bytes[caret..composer.len];
         @memmove(composer.bytes[caret + insert.len ..][0..tail.len], tail);
@@ -528,13 +515,10 @@ pub const Composer = struct {
 
     /// Puts `value` in the box with the caret at its end; a longer text keeps its start.
     pub fn set_text(composer: *Composer, value: []const u8) void {
-        composer.exclude = false;
         composer.field_menu.edit.close();
         const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX);
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);
-        // External text, including a recalled prompt, does not opt into shell execution.
-        composer.typed_prefix = 0;
         composer.caret_to = composer.len;
         composer.undo_kept = false;
         composer.chip_target_count = 0;
@@ -573,7 +557,6 @@ pub const Composer = struct {
         composer.stash.clearRetainingCapacity();
         composer.stash.appendSliceAssumeCapacity(composer.text());
         composer.stash_caret = composer.caret_to orelse composer.caret;
-        composer.stash_exclude = composer.exclude;
         composer.editing = editor;
         composer.set_restored_text(gpa, body, null) catch composer.set_text(body);
         composer.set_notice(.info, "Editing queued message: Enter saves, Escape cancels", .{});
@@ -583,7 +566,6 @@ pub const Composer = struct {
         if (composer.editing == .none) return;
         composer.set_text(composer.stash.items);
         composer.caret_to = @min(composer.stash_caret, composer.len);
-        composer.exclude = composer.stash_exclude;
         composer.editing = .none;
         composer.clear_notice();
     }
@@ -643,14 +625,11 @@ pub const Composer = struct {
             .text = composer.text(),
             .caret = composer.caret,
             .anchor = composer.caret,
-            .typed_prefix = composer.typed_prefix,
         }, .step, true, now_ms);
         var buffer: TextBuffer = .{
             .bytes = &composer.bytes,
             .len = composer.len,
-            .typed_prefix = composer.typed_prefix,
         };
-        // The later part first: the offsets of the earlier one stay.
         var index = edit.count;
         while (index > 0) {
             index -= 1;
@@ -659,7 +638,6 @@ pub const Composer = struct {
             _ = buffer.replace(part.start, part.end, part.text());
         }
         composer.len = buffer.len;
-        composer.typed_prefix = buffer.typed_prefix;
         composer.caret_to = @min(edit.caret, composer.len);
         composer.undo_kept = true;
         composer.own_text();
@@ -688,7 +666,6 @@ pub const Composer = struct {
             .text = composer.text(),
             .caret = caret,
             .anchor = caret,
-            .typed_prefix = composer.typed_prefix,
         }, .step, true, now_ms);
         @memcpy(composer.bytes[composer.len..][0..insert.len], insert);
         composer.len += @intCast(insert.len);
@@ -835,7 +812,6 @@ pub const Composer = struct {
             .text = composer.text(),
             .caret = composer.caret_to orelse composer.caret,
             .anchor = composer.caret_to orelse composer.caret,
-            .typed_prefix = composer.typed_prefix,
         }, .step, true, now_ms);
         var unused = composer.bytes[composer.len..];
         if (separator) {
@@ -878,7 +854,6 @@ pub const Composer = struct {
             .text = composer.text(),
             .caret = composer.caret_to orelse composer.caret,
             .anchor = composer.caret_to orelse composer.caret,
-            .typed_prefix = composer.typed_prefix,
         }, .step, true, now_ms);
         var unused = composer.bytes[composer.len..];
         if (separator) {
@@ -1267,27 +1242,6 @@ pub const Composer = struct {
         composer.draft.clearRetainingCapacity();
     }
 
-    /// The kind of shell line the text is, or null for a prompt.
-    pub fn shell(composer: *const Composer) ?ShellLine {
-        const typed = composer.text();
-        if (composer.typed_prefix == 0) return null;
-        if (std.mem.startsWith(u8, typed, "!!")) {
-            return if (composer.typed_prefix >= 2) .bypass else null;
-        }
-        if (std.mem.startsWith(u8, typed, "!")) return .sandboxed;
-        return null;
-    }
-
-    /// The command of a shell line: the text after its `!` or `!!`.
-    pub fn shell_command(composer: *const Composer) []const u8 {
-        const kind = composer.shell() orelse return "";
-        const skip: usize = switch (kind) {
-            .sandboxed => 1,
-            .bypass => 2,
-        };
-        return std.mem.trim(u8, composer.text()[skip..], " \t\r\n");
-    }
-
     pub fn history_count(composer: *const Composer) u32 {
         return @intCast(composer.history.items.len);
     }
@@ -1333,6 +1287,84 @@ pub const Composer = struct {
             composer.set_text("");
         }
         composer.clear_notice();
+        composer.clear_suggestion();
+    }
+
+    /// Replaces the current prompt suggestion with `value`.
+    pub fn set_suggestion(composer: *Composer, value: []const u8) void {
+        const kept = markdown.clip_utf8(value, SUGGESTION_BYTES_MAX);
+        @memcpy(composer.suggestion_bytes[0..kept.len], kept);
+        composer.suggestion_len = @intCast(kept.len);
+        composer.suggestion_streaming = false;
+    }
+
+    /// Appends incremental streaming suggestion text without blocking user typing.
+    pub fn append_suggestion(composer: *Composer, delta: []const u8) void {
+        composer.suggestion_streaming = true;
+        if (delta.len == 0) return;
+        const used: usize = composer.suggestion_len;
+        const room = SUGGESTION_BYTES_MAX -| used;
+        if (room == 0) return;
+        const kept = markdown.clip_utf8(delta, room);
+        @memcpy(composer.suggestion_bytes[used..][0..kept.len], kept);
+        composer.suggestion_len = @intCast(used + kept.len);
+    }
+
+    pub fn finish_suggestion(composer: *Composer) void {
+        composer.suggestion_streaming = false;
+    }
+
+    pub fn clear_suggestion(composer: *Composer) void {
+        composer.suggestion_len = 0;
+        composer.suggestion_streaming = false;
+    }
+
+    pub fn suggestion_text(composer: *const Composer) []const u8 {
+        return composer.suggestion_bytes[0..composer.suggestion_len];
+    }
+
+    /// Ghost suffix to display when the composer is empty or matches the suggestion prefix.
+    pub fn ghost_text(composer: *const Composer) []const u8 {
+        if (composer.suggestion_len == 0 or composer.editing != .none or
+            composer.history_cursor != null)
+        {
+            return "";
+        }
+        const full = composer.suggestion_text();
+        const typed = composer.text();
+        if (typed.len == 0) return full;
+        if (full.len > typed.len and std.mem.startsWith(u8, full, typed)) {
+            return full[typed.len..];
+        }
+        return "";
+    }
+
+    pub fn has_ghost_suggestion(composer: *const Composer) bool {
+        return composer.ghost_text().len > 0;
+    }
+
+    /// Accepts the active prompt suggestion into the composer and clears the suggestion.
+    pub fn accept_suggestion(
+        composer: *Composer,
+        gpa: Allocator,
+        now_ms: u64,
+    ) Allocator.Error!bool {
+        if (!composer.has_ghost_suggestion()) return false;
+        try composer.undo.reserve(gpa);
+        const caret = @min(composer.caret_to orelse composer.caret, composer.len);
+        composer.undo.record(.{
+            .text = composer.text(),
+            .caret = caret,
+            .anchor = caret,
+        }, .step, true, now_ms);
+        const kept = markdown.clip_utf8(composer.suggestion_text(), TEXT_BYTES_MAX);
+        @memcpy(composer.bytes[0..kept.len], kept);
+        composer.len = @intCast(kept.len);
+        composer.caret = composer.len;
+        composer.caret_to = composer.len;
+        composer.undo_kept = true;
+        composer.clear_suggestion();
+        return true;
     }
 
     /// The server refused the text: it stays in the box, with the reason.
@@ -1421,7 +1453,6 @@ pub const Composer = struct {
             composer.draft.clearRetainingCapacity();
             try composer.draft.appendSlice(gpa, composer.text());
             composer.draft_caret = composer.caret;
-            composer.draft_typed_prefix = composer.typed_prefix;
             composer.history_cursor = count - 1;
         }
         try composer.set_restored_text(gpa, composer.history_text(composer.history_cursor.?), null);
@@ -1454,7 +1485,6 @@ pub const Composer = struct {
         assert(composer.history_cursor != null);
         composer.history_cursor = null;
         composer.set_text(composer.draft.items);
-        composer.typed_prefix = composer.draft_typed_prefix;
         composer.caret_to = @min(composer.draft_caret, composer.len);
         composer.draft.clearRetainingCapacity();
     }
@@ -1467,18 +1497,16 @@ pub const Composer = struct {
         const caret = if (browsing) composer.draft_caret else composer.caret;
         if (composer.find_draft(key)) |index| composer.drop_draft(index);
         if (std.mem.trim(u8, own, " \t\r\n").len > 0) {
-            const prefix = if (browsing) composer.draft_typed_prefix else composer.typed_prefix;
-            try composer.put_draft(gpa, key, own, caret, prefix);
+            try composer.put_draft(gpa, key, own, caret);
         }
         composer.history_cursor = null;
         composer.draft.clearRetainingCapacity();
+        composer.clear_suggestion();
         composer.set_text("");
     }
-
     /// The box comes to the session `key`: its draft comes back, unless the box got a text
     /// meanwhile; that text belongs to the session now.
     pub fn arrive(composer: *Composer, key: []const u8) void {
-        composer.exclude = false;
         composer.history_cursor = null;
         composer.draft.clearRetainingCapacity();
         const index = composer.find_draft(key) orelse return;
@@ -1486,7 +1514,6 @@ pub const Composer = struct {
             const found = composer.drafts.items[index];
             composer.set_text(composer.draft_bytes.items[found.text.start..][0..found.text.len]);
             composer.caret_to = @min(found.caret, composer.len);
-            composer.typed_prefix = found.typed_prefix;
         }
         composer.drop_draft(index);
     }
@@ -1503,7 +1530,6 @@ pub const Composer = struct {
         }
         return null;
     }
-
     /// Adds the draft of `key` as the newest; at a limit the least recently left go.
     pub fn put_draft(
         composer: *Composer,
@@ -1511,7 +1537,6 @@ pub const Composer = struct {
         key: []const u8,
         value: []const u8,
         caret: u32,
-        typed_prefix: u32,
     ) Allocator.Error!void {
         const need = key.len + value.len;
         assert(need <= DRAFTS_BYTES_MAX);
@@ -1530,11 +1555,9 @@ pub const Composer = struct {
         composer.drafts.appendAssumeCapacity(.{
             .key = .{ .start = start, .len = @intCast(key.len) },
             .text = .{ .start = start + @as(u32, @intCast(key.len)), .len = @intCast(value.len) },
-            .caret = @min(caret, @as(u32, @intCast(value.len))),
-            .typed_prefix = typed_prefix,
+            .caret = caret,
         });
     }
-
     fn drop_draft(composer: *Composer, index: u32) void {
         assert(index < composer.drafts.items.len);
         const dropped = composer.drafts.orderedRemove(index);
@@ -1558,9 +1581,6 @@ pub const Composer = struct {
     }
 
     fn footer_state(composer: *const Composer, running: bool) footer.Submission {
-        if (composer.shell() != null) {
-            return if (composer.shell_command().len == 0) .missing_command else .command;
-        }
         if (std.mem.trim(u8, composer.text(), " \t\r\n").len == 0) {
             return if (running) .stop else .empty;
         }
@@ -1672,11 +1692,10 @@ pub const Composer = struct {
         ));
         return .{
             // The window draws the notice above the status row, not in the composer.
-            .height = editor + footer_height + composer.shell_lines() * metrics.line,
+            .height = editor + footer_height,
             .visible_lines = visible_lines,
         };
     }
-
     fn has_any_chip(composer: *const Composer) bool {
         const draft = composer.text();
         if (composer.chips().next(draft, 0) != null) return true;
@@ -1708,12 +1727,7 @@ pub const Composer = struct {
     }
 
     fn notice_lines(composer: *const Composer) f32 {
-        return @as(f32, @floatFromInt(@intFromBool(composer.notice_len > 0))) +
-            composer.shell_lines();
-    }
-
-    fn shell_lines(composer: *const Composer) f32 {
-        return @floatFromInt(@intFromBool(composer.shell() != null));
+        return @floatFromInt(@intFromBool(composer.notice_len > 0));
     }
 
     /// The notice and its close at the right, one line high. The terminal draws it on top of
@@ -1783,10 +1797,6 @@ pub const Composer = struct {
             ctx.refresh(@src());
         }
         return link_fired;
-    }
-
-    pub fn exclude_focused(composer: *const Composer, ctx: *const Context) bool {
-        return composer.exclude_id != .none and ctx.focus == composer.exclude_id;
     }
 
     pub fn chip_focused(composer: *const Composer, ctx: *const Context) bool {
@@ -1869,41 +1879,9 @@ pub const Composer = struct {
         if (!pixels and composer.notice_len > 0) {
             _ = try composer.draw_notice(ctx, options.width, false);
         }
-        composer.exclude_id = .none;
-        if (composer.shell()) |kind| {
-            // The tag says what Enter does before the line goes.
-            var shell_tree = elements.open(ctx);
-            defer shell_tree.close();
-            var row = try shell_tree.begin(ctx, div().w(.grow).h(.{ .fixed = frame_metrics.line })
-                .overflow_x_hidden().items_center().gap(.sm));
-            defer row.end(ctx);
-            composer.exclude_id = try ctx.make_id(@src(), .none);
-            const hit = try ymui.element.interact(ctx, @src(), composer.exclude_id, .{
-                .disabled = !options.focused,
-            });
-            if (hit.fired()) composer.exclude = !composer.exclude;
-            const label = " Exclude from model context (F6)";
-            const state = if (composer.exclude) "[x]" ++ label else "[ ]" ++ label;
-            const fill: ymui.command.ColorToken = if (hit.focused)
-                .selection
-            else if (hit.hovered) .hover else .surface;
-            try row.lower(ctx, div().with_id(composer.exclude_id).tag("shell_exclude")
-                .semantic(.toggle).px(.xs).bg(fill)
-                .child(elements.text(state).text_role(.small).whitespace_nowrap()));
-            const shell_tag = switch (kind) {
-                .sandboxed => "! policy and sandbox",
-                .bypass => "!! no policy check, no sandbox",
-            };
-            try row.lower(ctx, elements.text(shell_tag).tag("shell_tag").whitespace_nowrap()
-                .text_color(switch (kind) {
-                .sandboxed => .accent,
-                .bypass => .danger,
-            }));
-        }
         const has_chips = pixels and composer.chip_target_count > 0;
         const activated_chip = if (has_chips) try composer.take_chip_activations(ctx) else null;
-        const editing = options.focused and !composer.exclude_focused(ctx) and
-            !composer.chip_focused(ctx);
+        const editing = options.focused and !composer.chip_focused(ctx);
         composer.next_chip_target_count = 0;
         const card_id = try ctx.make_id(@src(), .none);
         var card_tree = elements.open(ctx);
@@ -1928,7 +1906,6 @@ pub const Composer = struct {
         var buffer: TextBuffer = .{
             .bytes = &composer.bytes,
             .len = composer.len,
-            .typed_prefix = composer.typed_prefix,
             .caret_to = composer.caret_to,
             .undo_kept = composer.undo_kept,
         };
@@ -1943,44 +1920,59 @@ pub const Composer = struct {
             .gpa = gpa,
             .cite_width_max = wrap_width(frame_metrics, options.width) * CITE_WIDTH_SHARE_MAX,
         };
+        const ghost = composer.ghost_text();
+        const base_editor = ymui.Editor.new(.none).value(&buffer)
+            .tag("prompt")
+            .embedded(true)
+            .embedded_padding(if (pixels) .toolbar_pad else .none)
+            .type_style(if (pixels) .editor else .normal)
+            .height(if (pixels) .grow else null)
+            .wrap_width(if (pixels) wrap_width(frame_metrics, options.width) else null)
+            .enter(.submit)
+            .history_keys(true)
+            .focus(if (composer.image_preview.menu != null or composer.attach_open or
+                options.menu_holds_focus)
+                null
+            else
+                editing)
+            .lines(options.visible_lines)
+            .min_line_height(composer.min_line_height(ctx))
+            .undo(&composer.undo)
+            .word_scope(mention_file.word_scope)
+            .word_edit_mode(options.word_edit_mode)
+            .chips(composer.chips())
+            .chip_hook(.{
+                .context = &chip_hook_ctx,
+                .draw = ChipHookCtx.draw,
+                .find = if (pixels) ChipHookCtx.find else null,
+                .width = if (pixels) ChipHookCtx.width else null,
+                .sync = if (pixels) ChipHookCtx.sync else null,
+            })
+            .drop_hook(if (options.allow_drop) .{
+                .target_id = card_id,
+                .context = &drop,
+                .format = Drop.format,
+            } else null)
+            .paste_hook(.{ .context = &paste_chip, .function = PasteChip.hook });
+        const editor = if (composer.len == 0 and ghost.len > 0)
+            base_editor.placeholder(ghost).placeholder_focused(true)
+        else
+            base_editor;
         const input = try composer.field_menu.draw_editor(
             ctx,
             @src(),
-            ymui.Editor.new(.none).value(&buffer)
-                .tag("prompt")
-                .embedded(true)
-                .embedded_padding(if (pixels) .toolbar_pad else .none)
-                .type_style(if (pixels) .editor else .normal)
-                .height(if (pixels) .grow else null)
-                .wrap_width(if (pixels) wrap_width(frame_metrics, options.width) else null)
-                .enter(.submit)
-                .history_keys(true)
-                .focus(if (composer.image_preview.menu != null or composer.attach_open or
-                    options.menu_holds_focus)
-                    null
-                else
-                    editing)
-                .lines(options.visible_lines)
-                .min_line_height(composer.min_line_height(ctx))
-                .undo(&composer.undo)
-                .word_scope(mention_file.word_scope)
-                .word_edit_mode(options.word_edit_mode)
-                .chips(composer.chips())
-                .chip_hook(.{
-                    .context = &chip_hook_ctx,
-                    .draw = ChipHookCtx.draw,
-                    .find = if (pixels) ChipHookCtx.find else null,
-                    .width = if (pixels) ChipHookCtx.width else null,
-                    .sync = if (pixels) ChipHookCtx.sync else null,
-                })
-                .drop_hook(if (options.allow_drop) .{
-                    .target_id = card_id,
-                    .context = &drop,
-                    .format = Drop.format,
-                } else null)
-                .paste_hook(.{ .context = &paste_chip, .function = PasteChip.hook }),
+            editor,
             options.can_find_files,
         );
+        if (composer.len > 0 and ghost.len > 0) {
+            var ghost_tree = elements.open(ctx);
+            defer ghost_tree.close();
+            try ghost_tree.lower(ctx, elements.text(ghost)
+                .tag("prompt_suggestion")
+                .text_role(.small)
+                .text_color(if (pixels) .faint_text else .muted)
+                .whitespace_nowrap());
+        }
         try composer.image_preview.draw_menu(ctx);
         field.end(ctx);
         @memcpy(
@@ -2003,12 +1995,16 @@ pub const Composer = struct {
             if (ctx.metrics.unit == .pixel) composer.voice else .off,
         );
         card.end(ctx);
-        composer.typed_prefix = buffer.typed_prefix;
         composer.caret_to = buffer.caret_to;
         composer.undo_kept = buffer.undo_kept;
         composer.caret = input.caret;
-        if (input.changed) composer.own_text();
-        if (input.prefix_since != 0 or composer.shell() == null) composer.exclude = false;
+        if (input.changed) {
+            composer.own_text();
+            // Clear the suggestion once user typing diverges from its prefix.
+            if (composer.suggestion_len > 0 and !composer.has_ghost_suggestion()) {
+                composer.clear_suggestion();
+            }
+        }
         column.end(ctx);
         // The frame placed the box for the text before the keys: the next frame fits the new
         // text.
@@ -2016,14 +2012,27 @@ pub const Composer = struct {
         if (composer.editing == .none and input.changed and composer.notice_level == .info) {
             composer.clear_notice();
         }
-        if (options.focused and composer.shell() != null) {
-            for (ctx.frame_events()[input.prefix_since..]) |*event| {
+        if (input.focused and composer.editing == .none and composer.has_ghost_suggestion()) {
+            for (ctx.frame_events()) |*event| {
                 if (event.handled or event.data != .key) continue;
                 const key = event.data.key;
-                if (key.code != .f6 or !key.mods.is_none()) continue;
-                ctx.handle(event, @src());
-                if (key.action == .press) composer.exclude = !composer.exclude;
-                ctx.refresh(@src());
+                if (key.action != .press or !key.mods.is_none()) continue;
+                switch (key.code) {
+                    .escape => {
+                        ctx.handle(event, @src());
+                        composer.clear_suggestion();
+                        ctx.refresh(@src());
+                        break;
+                    },
+                    .tab => {
+                        ctx.handle(event, @src());
+                        if (try composer.accept_suggestion(gpa, ctx.now_ms)) {
+                            ctx.refresh(@src());
+                        }
+                        break;
+                    },
+                    else => {},
+                }
             }
         }
         if (input.focused and composer.editing == .none) {

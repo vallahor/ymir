@@ -30,6 +30,7 @@ const ToastShape = @import("toast_shadow.zig").Shape;
 const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
 const pacing = @import("pacing.zig");
+const memory_pressure = @import("memory_pressure.zig");
 const LinkWake = @import("ymir_client").Wake;
 const titlebar = @import("titlebar.zig");
 
@@ -601,6 +602,22 @@ pub const Renderer = struct {
         return r.measure_state.generation;
     }
 
+    pub const TrimStats = struct {
+        texture_bytes_freed: u64 = 0,
+    };
+
+    /// Releases transient measurement, paint, shadow, and decoded image texture caches in
+    /// response to OS memory pressure without altering semantic UI state.
+    pub fn trim_caches(r: *Renderer, level: memory_pressure.Level) TrimStats {
+        r.measure_cache.clear();
+        r.para_cache.clear();
+        r.placed_runs.clear();
+        r.shadow_painter.clear();
+        const freed = r.images.trim_textures(r.gpa, level == .critical);
+        r.cached_generation = 0;
+        return .{ .texture_bytes_freed = freed };
+    }
+
     pub fn begin_frame(r: *Renderer) error{}!void {
         r.images.begin_frame(r.gpa);
         const before = r.measure_state.generation;
@@ -610,7 +627,6 @@ pub const Renderer = struct {
             r.para_cache.clear();
         }
     }
-
     /// Keep the id in the view model and pass it to ymui; the encoded data stays here.
     pub fn register_image(
         r: *Renderer,
@@ -1085,7 +1101,7 @@ pub const Renderer = struct {
         return false;
     }
 
-    fn visibility(r: *const Renderer) pacing.Visibility {
+    pub fn window_visibility(r: *const Renderer) pacing.Visibility {
         if (r.surface != null) return .focused;
         const flags = c.SDL_GetWindowFlags(r.window);
         if (flags & (c.SDL_WINDOW_HIDDEN | c.SDL_WINDOW_MINIMIZED) != 0) return .hidden;
@@ -1097,9 +1113,30 @@ pub const Renderer = struct {
         schedule: ymui.renderer.Schedule,
         pending: pacing.Pending,
     ) ?u32 {
-        return pacing.delay(r.visibility(), r.last_present_ms, r.now_ms(), schedule, pending);
+        return pacing.delay(
+            r.window_visibility(),
+            r.last_present_ms,
+            r.now_ms(),
+            schedule,
+            pending,
+        );
     }
 
+    pub fn frame_delay_with_activity(
+        r: *Renderer,
+        schedule: ymui.renderer.Schedule,
+        pending: pacing.Pending,
+        activity: pacing.Activity,
+    ) ?u32 {
+        return pacing.delay_with_activity(
+            r.window_visibility(),
+            activity,
+            r.last_present_ms,
+            r.now_ms(),
+            schedule,
+            pending,
+        );
+    }
     /// Waits for SDL events, one of `handles` (at most one: the host socket) or the timeout
     /// (null: none). With events in the list it returns `.input`, also when the handle woke,
     /// so a caller reads its handle after each wait.

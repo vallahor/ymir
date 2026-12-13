@@ -6,8 +6,10 @@ const screens = @import("ymir_app");
 const App = screens.App;
 const settings = screens.SettingsPages;
 const sherpa = @import("sherpa.zig");
+const apple_speech = @import("gui").apple_speech;
 const permission = @import("mic_permission.zig");
 const Allocator = std.mem.Allocator;
+pub const SpeechEngine = settings.SpeechEngine;
 const SAMPLES_MAX = 30 * sherpa.RATE;
 const STALL_MS = 5000;
 const PERMISSION_MS = 120_000;
@@ -25,6 +27,7 @@ samples: []f32 = &.{},
 count: usize = 0,
 last_input: u64 = 0,
 target: u64 = 0,
+engine: SpeechEngine = .sherpa,
 model: settings.Model = .@"parakeet-v3",
 language: settings.Language = .auto,
 device: settings.Device = .default,
@@ -83,9 +86,31 @@ fn destination(app: *const App) u64 {
     return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, app.project_root()), session);
 }
 
+fn speech_language(language: settings.Language) apple_speech.Language {
+    return switch (language) {
+        .auto => .auto,
+        .en => .en,
+        .pt => .pt,
+        .de => .de,
+        .es => .es,
+        .fr => .fr,
+        .it => .it,
+        .ja => .ja,
+        .zh => .zh,
+    };
+}
+
 fn execute(mic: *Microphone, gpa: Allocator, io: std.Io, home: []const u8) Result {
     defer mic.ready.set(io);
-    return sherpa.decode(gpa, io, home, mic.model, mic.language, mic.samples[0..mic.count]);
+    return switch (mic.engine) {
+        .sherpa => sherpa.decode(gpa, io, home, mic.model, mic.language, mic.samples[0..mic.count]),
+        .apple_speech => apple_speech.decode(
+            gpa,
+            io,
+            speech_language(mic.language),
+            mic.samples[0..mic.count],
+        ),
+    };
 }
 
 fn fail(mic: *Microphone, app: *App, now: u64, msg: []const u8) bool {
@@ -114,7 +139,10 @@ pub fn pump(mic: *Microphone, app: *App, io: std.Io, home: ?[]const u8, now: u64
         mic.ready = .unset;
         composer.voice = if (cs.mic_enabled) .idle else .off;
         const words = result catch |err| return mic.fail(app, now, switch (err) {
-            error.MissingEngine, error.WrongVersion => "Install sherpa-onnx 2.0.1 in ~/.ymir/lib.",
+            error.MissingEngine, error.WrongVersion => switch (mic.engine) {
+                .sherpa => "Install sherpa-onnx 2.0.1 in ~/.ymir/lib.",
+                .apple_speech => "On-device Apple Speech is unavailable or denied.",
+            },
             error.MissingModel => "The selected model is missing from ~/.ymir/models.",
             error.NoSpeech => "No speech recognized.",
             else => "Could not transcribe the recording.",
@@ -141,6 +169,7 @@ pub fn pump(mic: *Microphone, app: *App, io: std.Io, home: ?[]const u8, now: u64
     if (composer.voice == .idle and !clicked) return false;
     if (composer.voice == .idle) {
         mic.target = destination(app);
+        mic.engine = cs.mic_engine;
         mic.model = cs.mic_model;
         mic.language = cs.mic_language;
         mic.device = cs.mic_device;

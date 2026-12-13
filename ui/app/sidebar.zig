@@ -804,8 +804,16 @@ pub fn row_reason(
     status: RowStatus,
     buffer: *[TEXT_BYTES_MAX]u8,
 ) []const u8 {
-    if (status != .waiting and status != .failed) return "";
     const entry = &app.sessions.items[index];
+    if (status != .waiting and status != .failed) {
+        return switch (entry.lock_status) {
+            .held => if (entry.lock_holder_pid) |pid|
+                std.mem.print(buffer, "Read-only (pid {d})", .{pid}) catch ""
+            else
+                "Read-only · open elsewhere",
+            .free, .unknown => "",
+        };
+    }
     var stripped_buf: [TEXT_BYTES_MAX]u8 = undefined;
     if (status == .waiting) {
         const raw_prompt = std.mem.trim(u8, entry.waiting_prompt(), " \t\r\n");
@@ -4638,6 +4646,16 @@ pub fn draw_session_menu_card(
             ctx.refresh(@src());
             return;
         }
+    }
+    if (try kit.Button.draw(ctx, @src(), "Fork", .{
+        .tag = "session_fork",
+        .variant = .subtle,
+        .full_width = true,
+    })) {
+        app.diff.launcher = .closed;
+        app.request_fork(index);
+        ctx.refresh(@src());
+        return;
     }
     if (try ymui.list_item(ctx, @src(), "Rename", .{ .tag = "session_rename" })) {
         app.diff.launcher = .closed;

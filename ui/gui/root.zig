@@ -22,6 +22,10 @@ pub const headless = @import("headless.zig");
 pub const headless_agent = @import("headless_agent.zig");
 pub const headless_fixture = @import("headless_fixture.zig");
 pub const system_font = @import("system_font.zig");
+pub const memory_pressure = @import("memory_pressure.zig");
+pub const pacing = @import("pacing.zig");
+pub const process_metrics = @import("process_metrics.zig");
+pub const apple_speech = @import("apple_speech.zig");
 
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
@@ -50,4 +54,7 @@ test {
     _ = @import("font_test.zig");
     _ = @import("system_font_test.zig");
     _ = @import("golden_test.zig");
+    _ = memory_pressure;
+    _ = process_metrics;
+    _ = apple_speech;
 }

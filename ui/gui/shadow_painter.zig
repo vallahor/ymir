@@ -40,11 +40,17 @@ pub const Result = struct { drawn: Drawn, bytes: u64 = 0 };
 masks: [MASK_COUNT_MAX]Mask = @splat(.{}),
 draws: u64 = 0,
 
-pub fn deinit(painter: *Painter) void {
-    for (painter.masks) |mask| if (mask.texture) |texture| c.SDL_DestroyTexture(texture);
-    painter.* = undefined;
+pub fn clear(painter: *Painter) void {
+    for (&painter.masks) |*mask| {
+        if (mask.texture) |texture| c.SDL_DestroyTexture(texture);
+        mask.* = .{};
+    }
 }
 
+pub fn deinit(painter: *Painter) void {
+    painter.clear();
+    painter.* = undefined;
+}
 /// The painter uses a full viewport at scale 1. Replay already clips to its dirty region.
 /// Null when an SDL call fails.
 pub fn draw(

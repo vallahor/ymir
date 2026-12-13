@@ -797,55 +797,6 @@ pub fn dot(
         .rounded(.pill));
 }
 
-/// State inputs for the composer border bash tag (`!` / `!!`).
-pub const BashTagState = struct {
-    active: bool = true,
-    quiet: bool = false,
-    bash_wait: bool = false,
-    busy: bool = false,
-    ymir_exited: bool = false,
-    ext_ok: bool = true,
-};
-
-pub const BashTag = struct {
-    label: []const u8,
-    color: ColorToken,
-};
-
-/// Exact badge label and accent token for the composer bash mode tag.
-pub fn bash_tag_info(state: BashTagState) ?BashTag {
-    if (!state.active) return null;
-    if (state.bash_wait) {
-        return .{ .label = "bash running · Esc stops it", .color = .warning };
-    }
-    if (state.busy) {
-        return .{
-            .label = "Shell commands wait until the run has finished",
-            .color = .warning,
-        };
-    }
-    if (!state.ymir_exited and !state.ext_ok) {
-        return .{
-            .label = "Shell commands are off: the agent does not enforce the security mode",
-            .color = .danger,
-        };
-    }
-    return .{
-        .label = if (state.quiet) "bash · not sent to the model" else "bash",
-        .color = .accent,
-    };
-}
-
-/// Draws the composer border bash tag when `!` or `!!` mode is active.
-pub fn draw_bash_tag(ctx: *Context, state: BashTagState) Error!void {
-    const info = bash_tag_info(state) orelse return;
-    var tree = elements.open(ctx);
-    defer tree.close();
-    try tree.lower(ctx, div().at(@src()).tag("bash_tag").p(.xs).bg(.surface).border(.thin)
-        .border_color(info.color).rounded(.pill)
-        .child(kit.Label.small(info.label).text_color(info.color).whitespace_nowrap()));
-}
-
 /// Redraw reason buckets counted for the F1 debug overlay (`YMIR_FRAMES`).
 pub const RedrawReason = enum(u8) {
     input,
@@ -1035,28 +986,6 @@ test "frame layout: panel_show, panel_maxed, panel_max_toggle and panel_toggle" 
     try std.testing.expect(panels.shown(.right));
 }
 
-// reference: src/gui/app_layout.odin:333 (draw_bash_tag labels and priority)
-test "frame layout: bash_tag_info matches reference priority and labels" {
-    try std.testing.expect(bash_tag_info(.{ .active = false }) == null);
-    try std.testing.expectEqualStrings("bash", bash_tag_info(.{}).?.label);
-    try std.testing.expectEqualStrings(
-        "bash · not sent to the model",
-        bash_tag_info(.{ .quiet = true }).?.label,
-    );
-    try std.testing.expectEqualStrings(
-        "bash running · Esc stops it",
-        bash_tag_info(.{ .bash_wait = true, .busy = true }).?.label,
-    );
-    try std.testing.expectEqualStrings(
-        "Shell commands wait until the run has finished",
-        bash_tag_info(.{ .busy = true }).?.label,
-    );
-    try std.testing.expectEqualStrings(
-        "Shell commands are off: the agent does not enforce the security mode",
-        bash_tag_info(.{ .ext_ok = false }).?.label,
-    );
-}
-
 // reference: src/gui/app_layout.odin:1165 (draw_debug and frames_text formatting)
 test "frame layout: frames_text, tiles_text, dot and draw_debug" {
     var stats: DebugStats = .{
@@ -1099,12 +1028,10 @@ test "frame layout: frames_text, tiles_text, dot and draw_debug" {
             const dr = dot_rect(10, 10, 8);
             std.debug.assert(dr.x == 6 and dr.y == 6 and dr.width == 8 and dr.height == 8);
             try dot(c, @src(), 8, .accent);
-            try draw_bash_tag(c, .{ .quiet = true });
             try draw_debug(c, self.stats);
         }
     }{ .stats = &stats };
     _ = try t.settle(ctx, &harness);
     try std.testing.expect(ctx.find_tag("dot") != null);
-    try std.testing.expect(ctx.find_tag("bash_tag") != null);
     try std.testing.expect(ctx.find_tag("debug_overlay") != null);
 }

@@ -1275,19 +1275,6 @@ test "prompt footer: explain unavailable controls and distinguish queue, stop an
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
     try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
-    // Only a typed prefix opens a shell line; set_text clears it.
-    app.composer.set_text("! ");
-    app.composer.typed_prefix = 1;
-    try screen.settle();
-    try expect_tip(&screen, "send", "Type a command after the prefix");
-    try screen.t.click_tag(screen.ctx, "send");
-    try screen.settle();
-    try testing.expectEqual(app_file.Intent.none, app.take_intent());
-    app.composer.set_text("!pwd");
-    app.composer.typed_prefix = 1;
-    try screen.settle();
-    try expect_tip(&screen, "send", "Run shell command");
-    try testing.expect(screen.ctx.find_tag("prompt_hint") == null);
     app.composer.set_text("");
     try screen.settle();
     // reference: src/i18n/i18n.odin:1804-1806, src/gui/app_center.odin:409-411
@@ -2270,135 +2257,6 @@ test "app composer: Escape interrupts only a running turn, after a selection is 
     try screen.t.press_key(.escape, .{});
     try screen.settle();
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
-}
-
-test "paste origin: edits in one frame, undo, redo and a saved draft retain the route" {
-    var screen: Screen = .{};
-    try screen.init(pixels);
-    defer screen.deinit();
-    const t = &screen.t;
-    const composer = &screen.app.composer;
-    try t.paste("! example");
-    try t.write_text(" text");
-    try screen.settle();
-    try testing.expectEqual(null, composer.shell());
-    try screen.app.set_current("s_beta");
-    try screen.settle();
-    try screen.app.set_current("s_alpha");
-    try screen.settle();
-    try testing.expectEqualStrings("! example text", composer.text());
-    try testing.expectEqual(null, composer.shell());
-
-    const select_all: ymui.event.Key = .{
-        .code = .codepoint,
-        .codepoint = 'a',
-        .mods = .{ .super = true },
-    };
-    try t.push(.{ .key = select_all });
-    try t.paste("! replaced");
-    try t.push(.{ .key = select_all });
-    try t.write_text("!");
-    try t.paste(" example");
-    try screen.settle();
-    try testing.expectEqualStrings("! example", composer.text());
-    try testing.expectEqual(.sandboxed, composer.shell().?);
-
-    // Replace identical bytes. Undo and redo must restore their origins, not guess from text.
-    try t.push(.{ .key = select_all });
-    try t.paste("! example");
-    try screen.settle();
-    try testing.expectEqual(null, composer.shell());
-    for ([_]bool{ false, true }) |redo| {
-        try t.push(.{ .key = .{
-            .code = .codepoint,
-            .codepoint = 'z',
-            .mods = .{ .super = true, .shift = redo },
-        } });
-        try screen.settle();
-        try testing.expectEqualStrings("! example", composer.text());
-        if (redo) {
-            try testing.expectEqual(null, composer.shell());
-        } else {
-            try testing.expectEqual(.sandboxed, composer.shell().?);
-        }
-    }
-
-    // A pasted second mark cannot promote the typed mark to bypass mode.
-    try t.push(.{ .key = select_all });
-    try t.write_text("!");
-    try t.paste("! example");
-    try screen.settle();
-    try testing.expectEqualStrings("!! example", composer.text());
-    try testing.expectEqual(null, composer.shell());
-}
-
-test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients" {
-    for ([_]Metrics{ cells, pixels }) |metrics| {
-        var screen: Screen = .{};
-        try screen.init(metrics);
-        defer screen.deinit();
-        const app = &screen.app;
-        const t = &screen.t;
-        // FIELD_EDGE is the field edge of this theme; the default is Targino.
-        app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
-        try testing.expect(screen.ctx.find_tag("shell_exclude") == null);
-        try t.press_key(.f6, .{});
-        try screen.settle();
-        try testing.expectEqualStrings("", app.composer.text());
-        try testing.expectEqual(app_file.Intent.none, app.take_intent());
-
-        try t.write_text("!draft");
-        try screen.settle();
-        try testing.expect(!app.composer.exclude);
-        try t.press_key(.f6, .{});
-        try screen.settle();
-        try testing.expect(app.composer.exclude);
-        try testing.expectEqualStrings("!draft", app.composer.text());
-        try testing.expectEqual(app_file.Intent.none, app.take_intent());
-        try t.press_key(.tab, .{});
-        try screen.settle();
-        try testing.expectEqual(screen.ctx.find_tag("shell_exclude").?, screen.ctx.focus);
-        if (metrics.unit == .pixel) {
-            try expect_card_border(screen.ctx, FIELD_EDGE, 1);
-        }
-        try t.press_key(.enter, .{});
-        try screen.settle();
-        try testing.expect(!app.composer.exclude);
-        try testing.expectEqual(app_file.Intent.none, app.take_intent());
-        try t.click_tag(screen.ctx, "shell_exclude");
-        try screen.settle();
-        try testing.expect(app.composer.exclude);
-        try app.set_current("s_beta");
-        try screen.settle();
-        try testing.expect(!app.composer.exclude);
-        try app.set_current("s_alpha");
-        try screen.settle();
-        try testing.expectEqualStrings("!draft", app.composer.text());
-        try testing.expect(!app.composer.exclude);
-
-        // Replace the whole selection with another shell line in a single input batch.
-        try t.click_tag(screen.ctx, "prompt");
-        try t.press_key(.f6, .{});
-        try screen.settle();
-        try testing.expect(app.composer.exclude);
-        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{
-            .ctrl = true,
-        } } });
-        try t.write_text("!!another");
-        try screen.settle();
-        try testing.expectEqualStrings("!!another", app.composer.text());
-        try testing.expect(!app.composer.exclude);
-        try t.press_key(.f6, .{});
-        try screen.settle();
-        try testing.expect(app.composer.exclude);
-        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{
-            .ctrl = true,
-        } } });
-        try t.press_key(.backspace, .{});
-        try screen.settle();
-        try testing.expect(!app.composer.exclude);
-        try testing.expect(screen.ctx.find_tag("shell_exclude") == null);
-    }
 }
 
 test "app composer: Tab goes from the sidebar to the timeline, to the composer, and back" {
@@ -3438,4 +3296,54 @@ test "composer chips: extent line count uses rendered chip width" {
     );
     try screen.settle();
     try testing.expectEqual(one_line_height, screen.app.composer.height_drawn);
+}
+
+test "composer prompt suggestion: streams ghost text, accepts on Tab, clears on typing or Escape" {
+    for ([_]Metrics{ cells, pixels }) |metrics| {
+        var screen: Screen = .{};
+        try screen.init(metrics);
+        defer screen.deinit();
+        const app = &screen.app;
+        const t = &screen.t;
+
+        // Incremental streaming suggestion renders as ghost text when empty.
+        app.append_prompt_suggestion("Explain ");
+        app.append_prompt_suggestion("the diff");
+        app.finish_prompt_suggestion();
+        try testing.expectEqualStrings("Explain the diff", app.composer.ghost_text());
+        try screen.settle();
+        try testing.expect(std.mem.find(u8, t.recorded(), "Explain the diff") != null);
+
+        // Matching prefix keeps the remaining suffix as ghost text.
+        try t.write_text("Explain");
+        try screen.settle();
+        try testing.expectEqualStrings(" the diff", app.composer.ghost_text());
+        try testing.expect(screen.ctx.find_tag("prompt_suggestion") != null);
+
+        // Tab accepts the suggestion and keeps focus in the composer.
+        try t.press_key(.tab, .{});
+        try screen.settle();
+        try testing.expectEqualStrings("Explain the diff", app.composer.text());
+        try testing.expectEqualStrings("", app.composer.ghost_text());
+        try testing.expectEqual(app_file.Pane.composer, app.focus);
+
+        // Escape dismisses an active suggestion without sending an interrupt.
+        app.composer.set_text("");
+        app.set_prompt_suggestion("Run tests");
+        try screen.settle();
+        try testing.expectEqualStrings("Run tests", app.composer.ghost_text());
+        try t.press_key(.escape, .{});
+        try screen.settle();
+        try testing.expectEqualStrings("", app.composer.ghost_text());
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+
+        // Non-matching typing clears the suggestion.
+        app.set_prompt_suggestion("Summarize changes");
+        try screen.settle();
+        try t.write_text("Fix bug");
+        try screen.settle();
+        try testing.expectEqualStrings("Fix bug", app.composer.text());
+        try testing.expectEqualStrings("", app.composer.ghost_text());
+        try testing.expectEqualStrings("", app.composer.suggestion_text());
+    }
 }
