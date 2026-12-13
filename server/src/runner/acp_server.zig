@@ -20,6 +20,9 @@ const frame = @import("../wire/frame.zig");
 const protocol = @import("../wire/protocol.zig");
 const settings_table = @import("../settings/table.zig");
 const lifeline = @import("../platform/lifeline.zig");
+const paths = @import("../platform/paths.zig");
+const project_module = @import("../platform/project.zig");
+const store = @import("../store/store.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const c = std.c;
@@ -1082,6 +1085,10 @@ pub const AcpTranslator = struct {
                     try acp_lines.append(arena, reply);
                     self.clear_active_prompt();
                     prompt_done.* = true;
+                } else {
+                    // Unsolicited mail-triggered turn finished while idle: clear per-turn state.
+                    free_slice(self.gpa, &self.last_failure_text);
+                    self.clear_items();
                 }
             },
         }
@@ -2062,6 +2069,10 @@ const RunnerSession = struct {
         cwd: []const u8,
         session_id: []const u8,
     ) !*RunnerSession {
+        // Ensure `<cwd>/.ymir/local/project.db` exists before spawning so the runner opens
+        // coordination and registers its UDP bell even with OWNER_ENV set and no `--host`.
+        ensure_project_db(gpa, io, cwd);
+
         var child_env = try base_env.clone(gpa);
         defer child_env.deinit();
 
@@ -2209,6 +2220,20 @@ const RunnerSession = struct {
     }
 };
 
+fn ensure_project_db(gpa: Allocator, io: std.Io, cwd: []const u8) void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    _ = project_module.ensure_id(gpa, io, cwd) catch return;
+    const state_dir = paths.project_file(arena, .native, cwd, .state) catch return;
+    std.Io.Dir.cwd().createDirPath(io, state_dir) catch return;
+    const db_path = paths.project_file(arena, .native, cwd, .project_db) catch return;
+    const db_path_z = arena.dupeSentinel(u8, db_path, 0) catch return;
+    var refusal: store.Refusal = .{};
+    var db = store.open(.project, db_path_z, .read_write, &refusal) catch return;
+    db.close();
+}
+
 fn poll_readable(fd: c.fd_t, timeout_ms: i32) bool {
     while (true) {
         var pfd = [1]c.pollfd{.{
@@ -2320,12 +2345,116 @@ const AcpServer = struct {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            const line = (try self.next_stdin_line(arena)) orelse return;
-            try self.dispatch_acp_line(arena, line);
+            if (!IS_WINDOWS) {
+                try self.drain_idle_runners(arena);
+                if (try self.poll_idle_stdin_line(arena)) |line| {
+                    try self.dispatch_acp_line(arena, line);
+                } else {
+                    return;
+                }
+            } else {
+                const line = (try self.next_stdin_line(arena)) orelse return;
+                try self.dispatch_acp_line(arena, line);
+            }
             if (self.stdin_eof and self.queued_stdin.items.len == 0) return;
         }
     }
 
+    /// Non-blockingly drains buffered and readable stdout lines from all idle sessions so
+    /// unsolicited mail-triggered turns forward ACP `session/update` notifications cleanly and
+    /// never fill the runner stdout pipe or leave stale `turn.completed` lines behind.
+    fn drain_idle_runners(self: *AcpServer, arena: Allocator) !void {
+        var it = self.sessions.valueIterator();
+        while (it.next()) |sess_ptr| {
+            const sess = sess_ptr.*;
+            _ = try self.drain_runner_buffer(arena, sess);
+            while (sess.child.stdout) |out_f| {
+                if (!poll_readable(out_f.handle, 0)) break;
+                const buf = try sess.reader.writable(self.gpa);
+                const n = c.read(out_f.handle, buf.ptr, buf.len);
+                if (n < 0 and std.c.errno(n) == .INTR) continue;
+                if (n <= 0) {
+                    out_f.close(self.io);
+                    sess.child.stdout = null;
+                    break;
+                }
+                sess.reader.commit(@intCast(n));
+                _ = try self.drain_runner_buffer(arena, sess);
+            }
+        }
+    }
+
+    /// Waits for either client stdin or any active session's runner stdout while no prompt is
+    /// running, forwarding unsolicited runner notifications until a client line arrives or EOF.
+    fn poll_idle_stdin_line(self: *AcpServer, arena: Allocator) !?[]const u8 {
+        if (self.queued_stdin.items.len > 0) {
+            const first = self.queued_stdin.orderedRemove(0);
+            defer self.gpa.free(first);
+            return try arena.dupe(u8, first);
+        }
+        while (true) {
+            const next = self.stdin_reader.next();
+            switch (next.status) {
+                .line => return try arena.dupe(u8, next.line),
+                .too_long => continue,
+                .more => {},
+            }
+            if (self.stdin_eof) return null;
+
+            var pfds: std.ArrayList(c.pollfd) = .empty;
+            var polled_sessions: std.ArrayList(*RunnerSession) = .empty;
+            try pfds.append(arena, .{
+                .fd = self.stdin_file.handle,
+                .events = c.POLL.IN,
+                .revents = 0,
+            });
+            var it = self.sessions.valueIterator();
+            while (it.next()) |sess_ptr| {
+                const sess = sess_ptr.*;
+                if (sess.child.stdout) |out_f| {
+                    try pfds.append(arena, .{
+                        .fd = out_f.handle,
+                        .events = c.POLL.IN,
+                        .revents = 0,
+                    });
+                    try polled_sessions.append(arena, sess);
+                }
+            }
+
+            const rc = c.poll(pfds.items.ptr, @intCast(pfds.items.len), -1);
+            if (rc < 0) {
+                if (std.c.errno(rc) == .INTR) continue;
+                return null;
+            }
+
+            for (polled_sessions.items, 0..) |sess, i| {
+                const revents = pfds.items[i + 1].revents;
+                if ((revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) == 0) continue;
+                const out_f = sess.child.stdout orelse continue;
+                const buf = try sess.reader.writable(self.gpa);
+                const n = c.read(out_f.handle, buf.ptr, buf.len);
+                if (n < 0 and std.c.errno(n) == .INTR) continue;
+                if (n <= 0) {
+                    out_f.close(self.io);
+                    sess.child.stdout = null;
+                    continue;
+                }
+                sess.reader.commit(@intCast(n));
+                _ = try self.drain_runner_buffer(arena, sess);
+            }
+
+            if ((pfds.items[0].revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR)) != 0) {
+                const buf = try self.stdin_reader.writable(self.gpa);
+                const n = c.read(self.stdin_file.handle, buf.ptr, buf.len);
+                if (n < 0 and std.c.errno(n) == .INTR) continue;
+                if (n <= 0) {
+                    self.stdin_eof = true;
+                    return null;
+                }
+                self.stdin_reader.commit(@intCast(n));
+            }
+        }
+    }
     fn dispatch_acp_line(self: *AcpServer, arena: Allocator, line: []const u8) !void {
         const action = try self.translator.handle_acp_line(arena, line);
         switch (action) {
@@ -2394,6 +2523,7 @@ const AcpServer = struct {
         while (true) {
             const line = (try sess.read_line(arena, SYNC_REPLY_TIMEOUT_MS)) orelse return null;
             const res = try self.translator.handle_runner_line(arena, sess.session_id, line);
+            for (res.acp_lines) |acp_line| try self.write_acp_line(acp_line);
             if (res.reply_id) |rid| {
                 if (rid == rpc_id) {
                     if (res.reply_error_msg.len > 0) {
@@ -2650,10 +2780,10 @@ const AcpServer = struct {
             try self.write_acp_line(reply);
             return;
         };
-
+        // Drain any unsolicited mail-turn output already emitted before arming the prompt.
+        if (!IS_WINDOWS) try self.drain_idle_runners(arena);
         try self.translator.begin_prompt(req.rpc_id_raw, req.session_id, req.runner_rpc_id);
         sess.send_line(req.runner_line) catch {
-            self.translator.clear_active_prompt();
             const reply = try format_error(
                 arena,
                 req.rpc_id_raw,

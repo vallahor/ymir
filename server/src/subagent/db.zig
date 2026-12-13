@@ -958,6 +958,16 @@ pub fn mail_take_ordered(
 ) Error![]Mail {
     return take_mail(db, gpa, recipient, limit, order, .all);
 }
+/// Takes unread rows for an idle main session, including non-scheduler replies to earlier calls
+/// (`msg{call=true}` answered after the caller went idle). Scheduler RPC replies stay untouched.
+pub fn mail_take_idle(
+    db: Db,
+    gpa: std.mem.Allocator,
+    recipient: []const u8,
+    limit: u32,
+) Error![]Mail {
+    return take_mail(db, gpa, recipient, limit, .{}, .idle_with_replies);
+}
 
 /// Whether this run has a child row, regardless of its state or whether it is in memory.
 pub fn run_has_child(db: Db, parent: []const u8) Error!bool {
@@ -1003,8 +1013,7 @@ pub fn notice_take_ordered(
 
 pub const STEER_PREFIX = "[ymir steer from ";
 const STEER_SQL = MAIL_KIND_SQL ++ " = 'steer'";
-const MailSelection = enum { all, steer, no_call };
-
+const MailSelection = enum { all, steer, no_call, idle_with_replies };
 /// Waits leave these rows unread. The agent takes them at its next request boundary.
 pub fn steer_pending(db: Db, recipient: []const u8) Error!bool {
     var statement = try db.prepare("SELECT 1 FROM mail WHERE recipient = ?1 AND read = 0 AND " ++
@@ -1054,14 +1063,17 @@ fn take_mail_locked(
         mails.deinit(gpa);
     }
     {
+        const reply_filter = if (selection == .idle_with_replies)
+            "(reply_to = 0 OR sender <> 'scheduler')"
+        else
+            "reply_to = 0";
         const scan = "SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE recipient " ++
-            "= ?1 AND read = 0 AND reply_to = 0 AND " ++ WAKE_SQL ++
+            "= ?1 AND read = 0 AND " ++ reply_filter ++ " AND " ++ WAKE_SQL ++
             " = 0" ++ (switch (selection) {
-            .all => "",
+            .all, .idle_with_replies => "",
             .steer => " AND " ++ STEER_SQL,
             .no_call => " AND (call = 0 OR (id = ?5 AND " ++ CALL_UNROUTED_OPEN ++ "))",
         }) ++ MAIL_HOLD_MATCH;
-        // Reserve a place for the triggering call, but deliver it in typed class order.
         const sql = if (selection == .no_call)
             "SELECT * FROM (" ++ scan ++ " ORDER BY id = ?5 DESC, " ++ MAIL_ORDER_KEYS ++
                 " LIMIT ?2)" ++ MAIL_ORDER_SQL
@@ -1948,7 +1960,7 @@ pub fn claim_standalone(
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
-    try check_standalone_claim(db, owner);
+    try check_standalone_claim(db, owner, claimant);
     var bus = try bus_load(db, arena);
     if (bus.wants.items.len != 0) return error.SchedulerStateUnknown;
     if (bus.holds.items.len > CLAIM_PATHS_MAX) return error.SchedulerStateUnknown;
@@ -1965,16 +1977,24 @@ pub fn claim_standalone(
     committed = true;
 }
 
-fn check_standalone_claim(db: Db, owner: []const u8) StandaloneClaimError!void {
-    var statement = try db.prepare("SELECT NOT (EXISTS(SELECT 1 FROM bell) " ++
-        "OR EXISTS(SELECT 1 FROM request) OR EXISTS(SELECT 1 FROM run) " ++
-        "OR EXISTS(SELECT 1 FROM kv WHERE key = ?1 AND value != ?2) " ++
-        "OR (EXISTS(SELECT 1 FROM kv WHERE key = ?3) " ++
-        "AND NOT EXISTS(SELECT 1 FROM kv WHERE key = ?1)))");
+fn check_standalone_claim(
+    db: Db,
+    owner: []const u8,
+    claimant: StandaloneClaimant,
+) StandaloneClaimError!void {
+    var statement = try db.prepare(
+        "SELECT NOT (EXISTS(SELECT 1 FROM bell WHERE who != ?4 OR pid != ?5) " ++
+            "OR EXISTS(SELECT 1 FROM request) OR EXISTS(SELECT 1 FROM run) " ++
+            "OR EXISTS(SELECT 1 FROM kv WHERE key = ?1 AND value != ?2) " ++
+            "OR (EXISTS(SELECT 1 FROM kv WHERE key = ?3) " ++
+            "AND NOT EXISTS(SELECT 1 FROM kv WHERE key = ?1)))",
+    );
     defer statement.finalize();
     try statement.bind_text(1, KEY_STANDALONE_CLAIMANT);
     try statement.bind_text(2, owner);
     try statement.bind_text(3, KEY_BUS);
+    try statement.bind_text(4, claimant.holder);
+    try statement.bind_int(5, claimant.process.pid);
     if (!try statement.step()) return error.BadRow;
     if (statement.column_int(0) != 1) return error.SchedulerStateUnknown;
 }

@@ -92,6 +92,7 @@ const checks_config = @import("../codemode/checks_config.zig");
 const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const subagent_db = @import("../subagent/db.zig");
+const Bell = @import("../subagent/bell.zig");
 const subagent_wire = @import("../subagent/wire.zig");
 const limit_module = @import("../subagent/limit.zig");
 const subagent_run_module = @import("../subagent/run.zig");
@@ -127,6 +128,7 @@ pub const ROOT_SESSION_ENV = "YMIR_ROOT_SESSION";
 const IS_WINDOWS = builtin.os.tag == .windows;
 const STDIN_TOKEN: Loop.Token = 1;
 const AGENT_TOKEN: Loop.Token = 2;
+const BELL_TOKEN: Loop.Token = 3;
 /// While the turn waits for the agent's thread, the loop also looks again after this long, so
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
@@ -598,13 +600,12 @@ const CoordinationMode = enum { hosted, standalone };
 
 /// Opens the coordination tools of the runner: always for a subagent. A hosted session opens
 /// them when its project has project.db (the host serves the requests of a project whose
-/// scheduler is open; else error.NoProjectDb) and registers a bell row so the host scheduler
-/// can wake it. A standalone session (`--run` without a host) creates project.db if absent
-/// (just as Runner.open does) and registers no bell row, so standalone claims keep seeing an
-/// empty bell table. An oracle
-/// session acts for its main session (`sup:<main>`) with the oracle role: its replies come from
-/// main and main hears them. `own_db` is the runner's session.db: the caller's context of a
-/// consult with `context=full`.
+/// scheduler is open; else error.NoProjectDb). A standalone session (`--run` without a host)
+/// creates project.db if absent (just as Runner.open does). Both hosted and standalone sessions
+/// register a bell row so the host scheduler or same-project peer sessions can wake them at once.
+/// An oracle session acts for its main session (`sup:<main>`) with the oracle role: its replies
+/// come from main and main hears them. `own_db` is the runner's session.db: the caller's context
+/// of a consult with `context=full`.
 fn open_coordination(
     coordination: *Coordination,
     gpa: std.mem.Allocator,
@@ -667,7 +668,7 @@ fn open_coordination(
         .home = home,
         .session_db = own_db,
         .global_settings = layout.settings_file,
-        .register_bell = mode == .hosted,
+        .register_bell = true,
     });
 }
 
@@ -2023,11 +2024,29 @@ pub fn run(
     if (waits) |service| service.serve_script_waits(false);
     defer if (waits) |service| service.close_script_waits();
 
+    var bell_watch: Bell.Watch = .{};
+    var bell_watching = false;
+    defer if (bell_watching) bell_watch.stop(&coordination.bell, &loop);
+
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var ended = false;
     var command_active = false;
+    var was_busy = false;
     // Runs until the host closes stdin; each pass waits on the loop or moves the turn one step.
     while (!ended) {
+        // Watch the UDP bell while idle so incoming mail wakes immediately without competing
+        // with worker-thread bell waits during an active turn.
+        const want_bell_watch = coordinated and !runner.busy();
+        if (want_bell_watch and !bell_watching) {
+            if (bell_watch.start(&coordination.bell, &loop, BELL_TOKEN)) |_| {
+                bell_watching = true;
+            } else |err| {
+                std.log.warn("runner: bell watch did not start: {t}", .{err});
+            }
+        } else if (!want_bell_watch and bell_watching) {
+            bell_watch.stop(&coordination.bell, &loop);
+            bell_watching = false;
+        }
         var timeout: ?u64 = if (runner.wants_step())
             0
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
@@ -2047,11 +2066,17 @@ pub fn run(
         if (waits) |service| if (service.has_saved_wait()) {
             timeout = @min(timeout orelse AGENT_POLL_NS, AGENT_POLL_NS);
         };
-        // An idle main watches its mail too: the same period.
+        // An idle main watches its mail too: the same period (fallback if a UDP bell is lost).
         // A holder serves its subagents' approvals while it works too.
         if (runner.oracle_wants_check() or !runner.busy() or runner.approvals != null)
             timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
+        var bell_woke = false;
         for (try loop.wait(&events, timeout)) |ready| {
+            if (ready.token == BELL_TOKEN) {
+                bell_watch.drain(&coordination.bell);
+                bell_woke = true;
+                continue;
+            }
             if (ready.token != STDIN_TOKEN) continue;
             ended = try input.read(&reader);
             try drain(&runner, &reader, out);
@@ -2072,6 +2097,8 @@ pub fn run(
             // The runner already sent the failure as an error status.
             else => {},
         };
+        if (was_busy and !runner.busy()) bell_woke = true;
+        was_busy = runner.busy();
         runner.command_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
@@ -2093,7 +2120,8 @@ pub fn run(
                 error.OutOfMemory, error.WriteFailed => return err,
                 else => {},
             };
-            runner.mail_watch() catch |err| switch (err) {
+            const mail_res = if (bell_woke) runner.wake_mail_watch() else runner.mail_watch();
+            mail_res catch |err| switch (err) {
                 error.OutOfMemory, error.WriteFailed => return err,
                 else => {},
             };

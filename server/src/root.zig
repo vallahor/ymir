@@ -360,6 +360,7 @@ test {
     _ = runner.acp_server;
     _ = @import("runner/acp_server_test.zig");
     _ = runner.coordination;
+    _ = @import("runner/standalone_mail_test.zig");
     _ = runner.message_log;
     _ = runner.session_catalog;
     _ = @import("runner/session_catalog_test.zig");
