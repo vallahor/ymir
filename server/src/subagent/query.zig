@@ -1201,9 +1201,14 @@ const Builder = struct {
             "; relations: {s}",
             .{try builder.relations(from)},
         );
+        const of_hint = if (from == .messages and
+            (std.mem.eql(u8, name, "run") or std.mem.eql(u8, name, "session")))
+            "; use of=\"<session_or_run_id>\" to read another session or run"
+        else
+            "";
         return builder.invalid(try arena.print(
-            "query: unknown field {s} in {t}; fields: {s}{s}",
-            .{ name, from, try builder.fields(from), suffix },
+            "query: unknown field {s} in {t}; fields: {s}{s}{s}",
+            .{ name, from, try builder.fields(from), suffix, of_hint },
         ));
     }
 
@@ -4718,6 +4723,13 @@ const BAD = [_][2][]const u8{
         "answer; relations: plan.<field of plans>, parent.<field of runs>" },
     .{ "{\"from\":\"kv\",\"where\":{\"nope\":1}}", "query: unknown field nope in kv; " ++
         "fields: key, value" },
+    .{
+        "{\"from\":\"messages\",\"where\":{\"run\":\"yw_1\"}}",
+        "query: unknown field run in messages; fields: n, at, role, model, tool, error, " ++
+            "stop, input, output, cache_read, ops, ops_dropped, request_start_ms, " ++
+            "request_end_ms, first_token_ms; use of=\"<session_or_run_id>\" to read another " ++
+            "session or run",
+    },
     .{ "{\"from\":\"kv\",\"order\":\"-nope\"}", "query: unknown field nope in kv" },
     .{ "{\"from\":\"kv\",\"group\":\"nope\"}", "query: unknown field nope in kv" },
     .{ "{\"from\":\"runs\",\"select\":\"plan.nope\"}", "query: unknown field nope in plans " ++

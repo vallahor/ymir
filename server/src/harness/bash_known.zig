@@ -138,8 +138,28 @@ fn builtins(arena: Allocator, table: *const languages.Table) Allocator.Error![]c
 /// npx, uv run, python -m, sh or bash before a script; "./" before the program.
 fn bare_words(arena: Allocator, seg: []const u8) Allocator.Error![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.tokenizeAny(u8, seg, WHITESPACE);
-    while (it.next()) |x| try list.append(arena, x);
+    var i: usize = 0;
+    while (i < seg.len) {
+        while (i < seg.len and std.mem.findScalar(u8, WHITESPACE, seg[i]) != null) : (i += 1) {}
+        if (i >= seg.len) break;
+        const start = i;
+        var quote: u8 = 0;
+        while (i < seg.len) : (i += 1) {
+            const c = seg[i];
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                } else if (quote == '"' and c == '\\' and i + 1 < seg.len) {
+                    i += 1;
+                }
+            } else if (c == '\'' or c == '"') {
+                quote = c;
+            } else if (std.mem.findScalar(u8, WHITESPACE, c) != null) {
+                break;
+            }
+        }
+        try list.append(arena, seg[start..i]);
+    }
     var w = list.items;
     // Each pass drops at least one word.
     while (w.len > 0) {
@@ -1782,4 +1802,25 @@ test "bash known: the error lines of a failed call, as text and as details" {
     var many: std.ArrayList(u8) = .empty;
     for (0..30) |i| try many.print(arena, "src/a.c:{d}:1: error: e\n", .{i + 1});
     try testing.expectEqual(ERRORS_MAX, (try error_lines(arena, many.items)).len);
+}
+
+test "bash known: quoted flag values with spaces do not leak into tests{packages=...}" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.runners = &.{.{
+        .id = "tests",
+        .run = &.{ "zig", "build", "test_server", "-Dui=none", "{args}" },
+        .format = "zig",
+    }};
+    const b = try fixture.block(
+        "zig build test_server -Dui=none -Dfilter='codemode helpers: subagent and db'",
+        "",
+        "1/2 codemode.helpers_test.test.subagent...FAIL (TestExpectedEqual)\n" ++
+            "/tmp/x/server/src/codemode/helpers_test.zig:10:5: 0x1 in test (test)\n" ++
+            "1 passed; 0 skipped; 1 failed.\n",
+        1,
+    );
+    try testing.expect(std.mem.find(u8, b, "packages={\"helpers:\"") == null);
+    try testing.expect(std.mem.find(u8, b, "; tests{} gives every frame") != null);
 }

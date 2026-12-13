@@ -34,6 +34,12 @@ const HELPER_MEANT = [_]Meant{
     .{ .helper = .git, .field = "stat", .fix = "git{} already includes diff stat (or git.diff{stat=true})" },
     .{ .helper = .git, .field = "cached", .fix = "staged=true" },
     .{ .helper = .git, .field = "command", .fix = "git.<verb>{...}" },
+    .{ .helper = .git, .field = "cmd", .fix = "git.<verb>{...}" },
+    .{
+        .helper = .query,
+        .field = "sql",
+        .fix = "db{name=\"session\"|\"project\"|\"ymir\", sql=...} or query{from=...}",
+    },
     .{ .helper = .tests, .field = "test", .fix = "names" },
     .{ .helper = .tests, .field = "tests", .fix = "names" },
     .{
@@ -1772,4 +1778,24 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
 
 test {
     _ = @import("run_dispatch.zig");
+}
+
+test "codemode static check: git cmd and query sql guide to the right calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_bare_source(arena, &parser, "git{cmd='log -n 5'}")).?,
+        "unknown field cmd (did you mean git.<verb>{...}?)",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_bare_source(arena, &parser, "query{sql='SELECT 1'}")).?,
+        "unknown field sql (did you mean db{name=\"session\"|\"project\"|\"ymir\", sql=...} " ++
+            "or query{from=...}?)",
+    ) != null);
 }

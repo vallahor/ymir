@@ -174,9 +174,9 @@ const QUERY_LEAN =
     "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
     "limit?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|contains|like|" ++
     "prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|null|[\"not\"]=...}}. " ++
-    "Hot tables: files (kind=\"dir\", depth=1), symbols, refs, callers, commits, blame, " ++
-    "runs, mail, db=. Pipe/page: from|paths|continue=r.qid; help(\"query\") / " ++
-    "contract(\"query\")";
+    "Tables: files (kind=\"dir\", depth=1), symbols, refs, callers, commits, blame; " ++
+    "Ymir: sessions, runs, events, messages, mail, plans, steps, backlog, decisions (of=); " ++
+    "SQLite: db=. Pipe/page: from|paths|continue=r.qid; help(\"query\") / contract(\"query\")";
 pub const HEAD_FAILURES_LEAN =
     HEAD_FAILURES_LEAN_TOP ++ WHEN_LEAN_RW ++ FILES_LEAN_READ ++ FILES_LEAN_WRITE ++ QUERY_LEAN;
 pub const HEAD_FAILURES_RO_LEAN =
@@ -322,7 +322,8 @@ const SEARCH_LEAN_POST =
     "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / git.<verb>{} " ++
     "(status, diff, log, show, branch, commit; git.log{limit=N}), pr.<verb>{}, issue.<verb>{} " ++
     "(signature(\"git\"|\"pr\"|\"issue\")); db{name=\"session\"|\"project\"|\"ymir\", " ++
-    "sql|schema=true}; lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
+    "schema=true|sql=...} (raw SQLite; prefer query{} for Ymir state); " ++
+    "lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
     "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
     "{ok,exit,state,text,tail,ms,job} stays for builds and project scripts; MUST: use Lua " ++
     "5.4 + codemode for text, JSON, and data (never run inline python/node/ruby/perl in " ++

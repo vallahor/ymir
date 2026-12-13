@@ -2823,7 +2823,25 @@ fn unknown_table_error(
     obj: std.json.ObjectMap,
     key: []const u8,
 ) Allocator.Error![]const u8 {
+    if (std.ascii.eqlIgnoreCase(name, "sqlite_master") or
+        std.ascii.eqlIgnoreCase(name, "sqlite_schema"))
+    {
+        return arena.print(
+            "Error: query: unknown table '{s}'. query{{}} reads typed Ymir/repo tables, not " ++
+                "raw SQLite catalogs.\n" ++
+                "Next step: db{{name=\"session\"|\"project\"|\"ymir\", schema=true}} or " ++
+                "query{{from=\"sessions\", limit=20}}.",
+            .{name},
+        );
+    }
     const sug = file_query.suggest_closest_name(name, &ALL_UNIFIED_TABLES);
+    const valid_tables =
+        "Valid tables: Ymir (sessions, runs, events, mail, messages, plans, steps, criteria, " ++
+        "entries, backlog, decisions, lessons, settings), Repo/AST (files, symbols, calls, " ++
+        "strings, comments, imports, refs, headings, code_blocks, links, pairs, ast), " ++
+        "Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
+        "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
+        "symbol_history), Obs (logs, procs, diagnostics).\n";
     if (sug.len > 0) {
         const next = try query_next.render_call(
             arena,
@@ -2831,24 +2849,14 @@ fn unknown_table_error(
         );
         return arena.print(
             "Error: query: unknown table '{s}'; did you mean '{s}'?\n" ++
-                "Valid tables: Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
-                "entries, lessons, settings), Repo/AST (files, symbols, calls, strings, " ++
-                "comments, imports, refs, headings, code_blocks, links, pairs, ast), " ++
-                "Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, " ++
-                "callers), Git (commits, diff, hunks, blame, status, branches, " ++
-                "git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics).\n" ++
+                valid_tables ++
                 "Next step: {s}",
             .{ name, sug, next },
         );
     }
     return arena.print(
         "Error: query: unknown table '{s}'.\n" ++
-            "Valid tables: Ymir (runs, events, mail, messages, plans, steps, criteria, " ++
-            "entries, lessons, settings), Repo/AST (files, symbols, calls, strings, " ++
-            "comments, imports, refs, headings, code_blocks, links, pairs, ast), " ++
-            "Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, " ++
-            "callers), Git (commits, diff, hunks, blame, status, branches, " ++
-            "git_coupled, git_churn, symbol_history), Obs (logs, procs, diagnostics).\n" ++
+            valid_tables ++
             "Next step: query{{from=\"runs\", limit=20}} or call contract(\"query\").",
         .{name},
     );
@@ -19902,6 +19910,11 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
     .{
         .code = "query{from=\"run\"}",
         .want = "Error: query: unknown table 'run'; did you mean 'runs'?",
+        .bad = true,
+    },
+    .{
+        .code = "query{from=\"sqlite_master\"}",
+        .want = "db{name=\"session\"|\"project\"|\"ymir\", schema=true}",
         .bad = true,
     },
     .{

@@ -97,14 +97,15 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "query",
         .kind = .builtin,
-        .summary = "Query files, symbols, AST, git, configs, logs, and sqlite tables; " ++
-            "where ops: {contains|icontains|like|prefix|suffix|gt|gte|lt|lte|" ++
-            "one_of|[\"in\"]|not_in|[\"not\"]=...}; order=\"col\"|\"-col\"|{\"-col\"}; " ++
-            "files supports kind=\"dir\" and paths=d.qid.",
-        .signature = "query{from, path?, paths?, glob?, where?, select?, order?, limit?}",
-        .example = "local r = query{from=\"files\", where={path={contains=\"bench\"}}}",
-        .tags = &.{ "sql", "ast", "symbols", "files", "dirs", "json", "git", "search", "pipeline" },
-        .args = &.{ "from", "path", "paths", "glob", "where", "select", "order", "limit", "db" },
+        .summary = "Query files, symbols, AST, git, configs, logs, Ymir state (sessions, " ++
+            "runs, events, messages, mail, plans, steps, backlog, decisions, lessons, settings; " ++
+            "of= for another session), and sqlite tables (db=); where ops: {contains|icontains|" ++
+            "like|prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|[\"not\"]=...}; " ++
+            "order=\"col\"|\"-col\"|{\"-col\"}; files supports kind=\"dir\" and paths=d.qid.",
+        .signature = "query{from, path?, paths?, glob?, where?, select?, order?, limit?, of?, db?}",
+        .example = "local r = query{from=\"sessions\", limit=10}",
+        .tags = &.{ "sql", "ast", "symbols", "files", "dirs", "json", "git", "search", "pipeline", "sessions", "ymir", "backlog" },
+        .args = &.{ "from", "path", "paths", "glob", "where", "select", "order", "limit", "of", "db" },
     },
     .{
         .name = "read",
@@ -603,9 +604,10 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "db",
         .kind = .builtin,
-        .summary = "Run one read-only SQL SELECT or inspect schema on a project/session DB.",
-        .signature = "db{name?, sql, args?, limit?, schema?, project?}",
-        .example = "text(db{name=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})",
+        .summary = "Run one read-only SQL SELECT or schema=true on a SQLite DB (prefer " ++
+            "query{from=...} for Ymir sessions/runs/events/messages/plans/backlog).",
+        .signature = "db{name?, sql?, args?, limit?, schema?, project?}",
+        .example = "text(db{name=\"app.db\", schema=true})",
         .tags = &.{ "db", "sqlite", "sql", "select", "schema" },
         .args = &.{ "name", "sql", "args", "limit", "schema", "project" },
     },

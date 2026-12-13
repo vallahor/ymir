@@ -3314,7 +3314,7 @@ fn lua_table_call_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]
     };
     if (top) {
         if (enabled) try entry_miss(ev, runner, name, null, form, out);
-        try record_last_call_value(ev, runner, out);
+        if (ev.protected == 0) try record_last_call_value(ev, runner, out);
     }
     return out;
 }
@@ -3411,7 +3411,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     };
     if (top) {
         if (enabled) try entry_miss(ev, runner, name, helper, form, out);
-        try record_last_call_value(ev, runner, out);
+        if (ev.protected == 0) try record_last_call_value(ev, runner, out);
     }
     return out;
 }
@@ -4825,8 +4825,15 @@ fn outcome_test_run(
         else => return,
     };
     const ok = if (fields.get("ok")) |v| v == .bool and v.bool else false;
+    const existing_text = if (fields.get("text")) |v|
+        (if (v == .string) v.string else "")
+    else
+        "";
+    const has_inline_snippets = std.mem.find(u8, existing_text, "\n--- ") != null;
     const note = if (ok)
         (if (outcome_passed(runner)) "\n" ++ outcome_pieces.PASS_LINE else "")
+    else if (has_inline_snippets)
+        ""
     else
         try outcome_ctx(runner, arena, try test_run_places(arena, fields));
     if (note.len == 0 or !std.mem.endsWith(u8, result.text, "}")) return;
@@ -7235,7 +7242,7 @@ fn give_result(
         };
         if (exit_field) ev.watch = v.u.t;
     }
-    try record_last_call_text(runner, text);
+    if (ev.protected == 0) try record_last_call_text(runner, text);
     return lib.ret1(ev, v);
 }
 /// Build the script result from the public fields of the completion, not its wire details.

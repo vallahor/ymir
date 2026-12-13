@@ -1555,19 +1555,14 @@ test "codemode helpers: a failure without frames gets the frames of its log in t
     const bare = try codemode.run(testing.allocator, arena, fake.catalog(), source, no_root);
     fake.root = root;
     try testing.expectEqualStrings("[]", bare.text);
-    // The failed report ends with the source around its places: the assertion's window
-    // stops at the end of its file, the frame's at the start of its own.
-    const block = "\n  7,TestCheck,mismatch,\n\nSource at the failures:\na_test.go:2-9\n" ++
-        "     2\t\n     3\t\n     4\t\n     5\t\n     6\t\n     7\t\n     8\t\n     9\t\n" ++
-        "code.go:1-2\n     1\tpackage main\n     2\tfunc check() {}";
+    // The failed report ends with inline source snippets around its places (no duplicate
+    // "Source at the failures:" block appended on top of test_run's inline snippets).
     const report = "return tests{}.text";
     const failed = try codemode.run(testing.allocator, arena, fake.catalog(), report, options);
-    try testing.expect(std.mem.endsWith(u8, failed.text, block));
-    // Without the ctx piece: no source.
-    var off = options;
-    off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.ctx));
-    const quiet = try codemode.run(testing.allocator, arena, fake.catalog(), report, off);
-    try testing.expect(std.mem.endsWith(u8, quiet.text, "\n  7,TestCheck,mismatch,"));
+    try testing.expect(std.mem.find(u8, failed.text, "--- a_test.go:7 (lines 1-9) ---") != null);
+    try testing.expect(std.mem.find(u8, failed.text, "--- code.go:2 (lines 1-2) ---") != null);
+    try testing.expect(std.mem.find(u8, failed.text, ">    2 | func check() {}") != null);
+    try testing.expect(std.mem.find(u8, failed.text, "Source at the failures:") == null);
 }
 
 test "codemode helpers: the bash call of a tests{} run gives no hint line" {
