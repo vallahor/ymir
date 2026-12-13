@@ -117,7 +117,7 @@ The last line names the provider keys that the host has, or tells you to set one
 | Esc | the palette, a question | goes back one level, or closes |
 | `/` | an empty prompt | opens the palette: the commands and each setting with its value. Type to filter: the better match comes first. Enter turns a setting on or off, or opens its choices or a typed value. A choice closes the palette and counts at once |
 | `@` | the prompt | shows the files that match the word after `@`; Tab puts the path in the prompt |
-| `!` | the start of the prompt | `!cmd` runs a shell line with the policy check and the sandbox; `!!cmd` runs it with no check and no sandbox |
+| `!` | the start of the prompt | `!cmd` runs a shell line with the policy check and the sandbox |
 | Ctrl+C | everywhere | stops `ymir-tui`; the host continues to run |
 
 ## The state and the log

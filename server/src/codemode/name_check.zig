@@ -21,6 +21,137 @@ const regex_call = @import("../regex/call.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const route = @import("../subagent/route.zig");
 
+/// Metatable key on `ev.globals` holding the set of codemode built-in/plugin helper names
+/// eligible for unambiguous case/punctuation-tolerant dispatch.
+pub const DISPATCH_TARGETS_KEY = "__dispatch_targets";
+
+/// Returns true when `c` is punctuation ignored during tolerant tool/MCP dispatch (`-`, `_`, `.`).
+fn is_dispatch_punct(c: u8) bool {
+    return c == '-' or c == '_' or c == '.';
+}
+
+/// Compares `a` and `b` ignoring ASCII case and `-`, `_`, `.`.
+/// Returns false when either normalized form is empty.
+pub fn normalized_key_eql(a: []const u8, b: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    var matched: usize = 0;
+    while (true) {
+        while (i < a.len and is_dispatch_punct(a[i])) : (i += 1) {}
+        while (j < b.len and is_dispatch_punct(b[j])) : (j += 1) {}
+        if (i == a.len and j == b.len) return matched > 0;
+        if (i == a.len or j == b.len) return false;
+        if (std.ascii.toLower(a[i]) != std.ascii.toLower(b[j])) return false;
+        matched += 1;
+        i += 1;
+        j += 1;
+    }
+}
+
+fn less_than_str(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+pub const NameMatch = union(enum) {
+    none,
+    exact: []const u8,
+    unique: []const u8,
+    ambiguous: []const []const u8,
+};
+
+/// Resolves `query` against `candidates`: exact match first (zero normalization), then a single
+/// unambiguous ASCII case/punctuation (`-`, `_`, `.`) match, else `.ambiguous` (sorted) or `.none`.
+pub fn resolve_normalized_name(
+    arena: Allocator,
+    candidates: []const []const u8,
+    query: []const u8,
+) Allocator.Error!NameMatch {
+    for (candidates) |cand| {
+        if (std.mem.eql(u8, cand, query)) return .{ .exact = cand };
+    }
+    var matches: std.ArrayList([]const u8) = .empty;
+    for (candidates) |cand| {
+        if (!normalized_key_eql(cand, query)) continue;
+        const dup = for (matches.items) |prev| {
+            if (std.mem.eql(u8, prev, cand)) break true;
+        } else false;
+        if (!dup) try matches.append(arena, cand);
+    }
+    if (matches.items.len == 0) return .none;
+    if (matches.items.len == 1) return .{ .unique = matches.items[0] };
+    std.mem.sort([]const u8, matches.items, {}, less_than_str);
+    return .{ .ambiguous = matches.items };
+}
+
+pub const TableMatch = union(enum) {
+    none,
+    unique: value.Value,
+    /// Comma-separated sorted list of distinct matching candidate names.
+    ambiguous: []const u8,
+};
+
+fn same_dispatch_target(a: value.Value, b: value.Value) bool {
+    if (a.kind != b.kind) return false;
+    return switch (a.kind) {
+        .function => a.u.func == b.u.func,
+        .table => a.u.t == b.u.t,
+        .int => a.u.i == b.u.i,
+        .bool => a.u.b == b.u.b,
+        else => false,
+    };
+}
+
+/// Resolves a missed string key `query` by scanning string entries of `keys_tbl` and reading live
+/// values from `values_tbl` (which may equal `keys_tbl`). Aliases pointing to the same target
+/// value deduplicate to one match; 2+ distinct targets return `.ambiguous` with sorted names.
+pub fn resolve_normalized_table(
+    arena: Allocator,
+    objects: *const value.Objects,
+    keys_tbl: value.TableId,
+    values_tbl: value.TableId,
+    query: []const u8,
+) Allocator.Error!TableMatch {
+    const Entry = struct { name: []const u8, val: value.Value };
+    const t_idx = @backingInt(keys_tbl);
+    const keys = objects.tables.items(.keys)[t_idx].items;
+    const vals = objects.tables.items(.vals)[t_idx].items;
+    var matches: std.ArrayList(Entry) = .empty;
+    for (keys, vals) |k, v| {
+        if (k.kind != .string or v.kind == .nil) continue;
+        const entry_name = value.as_str(objects, k);
+        if (!normalized_key_eql(entry_name, query)) continue;
+        const live_val = if (keys_tbl == values_tbl)
+            v
+        else
+            value.raw_get_str(objects, values_tbl, entry_name);
+        if (live_val.kind == .nil) continue;
+        const dup = for (matches.items) |prev| {
+            if (same_dispatch_target(prev.val, live_val)) break true;
+        } else false;
+        if (!dup) try matches.append(arena, .{ .name = entry_name, .val = live_val });
+    }
+    if (matches.items.len == 0) return .none;
+    if (matches.items.len == 1) return .{ .unique = matches.items[0].val };
+    const names = try arena.alloc([]const u8, matches.items.len);
+    for (matches.items, names) |m, *out| out.* = m.name;
+    std.mem.sort([]const u8, names, {}, less_than_str);
+    return .{ .ambiguous = try std.mem.join(arena, ", ", names) };
+}
+
+/// Resolves a missed bare global name against the codemode dispatch targets attached to `globals`.
+pub fn resolve_normalized_global(
+    arena: Allocator,
+    objects: *const value.Objects,
+    globals: value.TableId,
+    query: []const u8,
+) Allocator.Error!TableMatch {
+    const mt = objects.tables.items(.mt)[@backingInt(globals)];
+    if (mt == .none) return .none;
+    const targets = value.raw_get_str(objects, mt, DISPATCH_TARGETS_KEY);
+    if (targets.kind != .table) return .none;
+    return resolve_normalized_table(arena, objects, targets.u.t, globals, query);
+}
+
 /// The end of the check's error: nothing ran.
 pub const PRE_CHECK_NOTE = "no code ran: the check before the run found it";
 
@@ -233,6 +364,16 @@ fn call_problem(
                 "[string \"codemode\"]:{d}: " ++ harness_catalog.RENAMED_REFUSAL,
                 .{ node.line, name, now, now },
             );
+        }
+        switch (try resolve_normalized_global(arena, reach.objects, reach.globals, name)) {
+            .none => {},
+            .unique => return null,
+            .ambiguous => |candidates| {
+                return try arena.print(
+                    "[string \"codemode\"]:{d}: ambiguous helper '{s}' (matches: {s})",
+                    .{ node.line, name, candidates },
+                );
+            },
         }
         return try arena.print(
             "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')",

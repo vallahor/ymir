@@ -510,13 +510,6 @@ pub const in_place = struct {
     pub const event_type_seq: Object = .{ .name = "event_type_seq", .sql =
         \\CREATE INDEX event_type_seq ON event (type, seq)
     };
-    /// session.db: the audit of the user's `!!` shell lines, which bypass the policy check.
-    /// Made at the first `!!` line of a session; a file without it is valid.
-    pub const user_bypass: Object = .{ .name = "user_bypass", .sql =
-        \\CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, item TEXT NOT NULL,
-        \\ author TEXT NOT NULL, client TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, command TEXT NOT NULL,
-        \\ exit INTEGER, ended_at INTEGER NOT NULL DEFAULT 0)
-    };
     /// project.db: subagent approvals.
     pub const approval: Object = .{ .name = "approval", .sql =
         \\CREATE TABLE approval (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, origin TEXT NOT NULL, holder TEXT NOT NULL, nonce TEXT NOT NULL, body TEXT NOT NULL, taken INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '', answered_by TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0)

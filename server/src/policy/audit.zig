@@ -182,53 +182,10 @@ pub fn write_credential_egress(
     });
 }
 
-/// One `!!` shell line of the user, written before it starts: it runs with no policy check,
-/// so it gets its own row in `user_bypass` (the table `schema.in_place.user_bypass`).
-pub const BypassRow = struct {
-    at_ms: i64,
-    item: []const u8,
-    /// The author's id.
-    author: []const u8,
-    /// How the author came: the author's `via` (`local`).
-    client: []const u8,
-    /// The folder the line runs in.
-    cwd: []const u8,
-    command: []const u8,
-};
+/// The decision of a log row.
+pub const LogDecision = enum { deny, ask, sandbox_deny };
 
-/// Writes one `user_bypass` row with no end yet; the command is redacted first. The id of
-/// the row. The caller makes the table first.
-pub fn write_bypass(db: sqlite.Db, row: BypassRow) sqlite.Error!i64 {
-    var statement = try db.prepare("INSERT INTO user_bypass (at, item, author, client, cwd, " ++
-        "command) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
-    defer statement.finalize();
-    var command_buffer: [TEXT_BYTES_MAX]u8 = undefined;
-    try statement.bind_int(1, row.at_ms);
-    try statement.bind_text(2, cut(row.item));
-    try statement.bind_text(3, cut(row.author));
-    try statement.bind_text(4, cut(row.client));
-    try statement.bind_text(5, cut(row.cwd));
-    try statement.bind_text(6, redact(row.command, &command_buffer));
-    const has_row = try statement.step();
-    assert(!has_row);
-    return db.last_insert_rowid();
-}
-
-/// Records the end of a `!!` line: `exit` null when the command did not exit by itself.
-pub fn end_bypass(db: sqlite.Db, id: i64, exit: ?i64, ended_at_ms: i64) sqlite.Error!void {
-    var statement = try db.prepare("UPDATE user_bypass SET exit = ?1, ended_at = ?2 WHERE id = ?3");
-    defer statement.finalize();
-    if (exit) |code| try statement.bind_int(1, code) else try statement.bind_null(1);
-    try statement.bind_int(2, ended_at_ms);
-    try statement.bind_int(3, id);
-    _ = try statement.step();
-}
-
-/// The decision of a log row. `user_bypass` is never stored: it names a `user_bypass` row.
-pub const LogDecision = enum { deny, ask, sandbox_deny, user_bypass };
-
-/// One row of `session/policy_log`. A `user_bypass` row has the item in `call_id`, the
-/// command in `action` and `{"author","exit"}` JSON in `note`.
+/// One row of `session/policy_log`.
 pub const LogRow = struct {
     id: i64,
     at: i64,
@@ -246,16 +203,11 @@ pub const LogRow = struct {
 };
 
 const LOG_POLICY =
-    \\SELECT 0, id, at, run, call_id, tool, action, decision, rule, layer, answer, answered_by,
+    \\SELECT id, at, run, call_id, tool, action, decision, rule, layer, answer, answered_by,
     \\ answered_at, note FROM policy_event ORDER BY id DESC LIMIT ?1
 ;
-const LOG_BYPASS =
-    \\SELECT 1, id, at, '', item, '', command, '', '', '', '', author, 0, exit
-    \\ FROM user_bypass ORDER BY id DESC LIMIT ?1
-;
 
-/// Preserve newest insertion first within each source, even if the clock went backwards.
-/// Merge the two heads by time; a policy event wins a tie.
+/// Reads `policy_event` rows newest insertion first, even if the clock went backwards.
 pub fn read_log(
     arena: std.mem.Allocator,
     db: sqlite.Db,
@@ -266,30 +218,9 @@ pub fn read_log(
     var policy = try db.prepare(LOG_POLICY);
     defer policy.finalize();
     try policy.bind_int(1, count);
-    var has_policy = try policy.step();
-    const has_table = has_table: {
-        var statement = try db.prepare(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'user_bypass'",
-        );
-        defer statement.finalize();
-        break :has_table try statement.step();
-    };
-    var bypass: ?sqlite.Statement = if (has_table) try db.prepare(LOG_BYPASS) else null;
-    defer if (bypass) |*statement| statement.finalize();
-    var has_bypass = false;
-    if (bypass) |statement| {
-        try statement.bind_int(1, count);
-        has_bypass = try statement.step();
-    }
     var rows: std.ArrayList(LogRow) = .empty;
-    while (rows.items.len < count and (has_policy or has_bypass)) {
-        if (has_policy and (!has_bypass or policy.column_int(2) >= bypass.?.column_int(2))) {
-            if (try log_row(arena, policy, false)) |row| try rows.append(arena, row);
-            has_policy = try policy.step();
-        } else {
-            if (try log_row(arena, bypass.?, true)) |row| try rows.append(arena, row);
-            has_bypass = try bypass.?.step();
-        }
+    while (rows.items.len < count and try policy.step()) {
+        if (try log_row(arena, policy)) |row| try rows.append(arena, row);
     }
     return rows.items;
 }
@@ -297,36 +228,29 @@ pub fn read_log(
 fn log_row(
     arena: std.mem.Allocator,
     statement: sqlite.Statement,
-    bypass: bool,
 ) std.mem.Allocator.Error!?LogRow {
-    const decision: LogDecision = if (bypass)
-        .user_bypass
-    else
-        decision_of(std.meta.stringToEnum(Decision, statement.column_text(7)) orelse {
+    const decision: LogDecision = decision_of(
+        std.meta.stringToEnum(Decision, statement.column_text(6)) orelse {
             std.log.warn("audit: a policy_event row has an unknown decision", .{});
             return null;
-        });
-    const note = if (bypass) try std.json.Stringify.valueAlloc(arena, .{
-        .author = statement.column_text(11),
-        .exit = if (statement.column_type(13) == .integer) statement.column_int(13) else null,
-    }, .{}) else try arena.dupe(u8, statement.column_text(13));
+        },
+    );
     return .{
-        .id = statement.column_int(1),
-        .at = statement.column_int(2),
-        .run = try arena.dupe(u8, statement.column_text(3)),
-        .call_id = try arena.dupe(u8, statement.column_text(4)),
-        .tool = try arena.dupe(u8, statement.column_text(5)),
-        .action = try arena.dupe(u8, statement.column_text(6)),
+        .id = statement.column_int(0),
+        .at = statement.column_int(1),
+        .run = try arena.dupe(u8, statement.column_text(2)),
+        .call_id = try arena.dupe(u8, statement.column_text(3)),
+        .tool = try arena.dupe(u8, statement.column_text(4)),
+        .action = try arena.dupe(u8, statement.column_text(5)),
         .decision = decision,
-        .rule = try arena.dupe(u8, statement.column_text(8)),
-        .layer = try arena.dupe(u8, statement.column_text(9)),
-        .answer = try arena.dupe(u8, statement.column_text(10)),
-        .answered_by = if (bypass) "" else try arena.dupe(u8, statement.column_text(11)),
-        .answered_at = statement.column_int(12),
-        .note = note,
+        .rule = try arena.dupe(u8, statement.column_text(7)),
+        .layer = try arena.dupe(u8, statement.column_text(8)),
+        .answer = try arena.dupe(u8, statement.column_text(9)),
+        .answered_by = try arena.dupe(u8, statement.column_text(10)),
+        .answered_at = statement.column_int(11),
+        .note = try arena.dupe(u8, statement.column_text(12)),
     };
 }
-
 fn decision_of(decision: Decision) LogDecision {
     return switch (decision) {
         .deny => .deny,
@@ -611,4 +535,45 @@ test "V2B: write_credential_egress scrubs secrets from summary, answered_by, and
     try testing.expect(std.mem.indexOf(u8, row.action, vault.REDACTED_MARKER) != null);
     try testing.expect(std.mem.indexOf(u8, row.answered_by, vault.REDACTED_MARKER) != null);
     try testing.expect(std.mem.indexOf(u8, row.note, vault.REDACTED_MARKER) != null);
+}
+
+test "audit: existing session db with legacy user_bypass table opens and queries policy_event cleanly" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(
+        &buffer,
+        ".zig-cache/tmp/{s}/legacy_session.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.session, path, .read_write, &refusal);
+    try db.exec(
+        \\CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+        \\ item TEXT NOT NULL, author TEXT NOT NULL, client TEXT NOT NULL DEFAULT '',
+        \\ cwd TEXT NOT NULL, command TEXT NOT NULL, exit INTEGER, ended_at INTEGER NOT NULL DEFAULT 0)
+    );
+    try db.exec(
+        \\INSERT INTO user_bypass (at, item, author, client, cwd, command, exit, ended_at)
+        \\ VALUES (1000, 'c1', 'u_a', 'local', '/tmp', 'echo hi', 0, 1001)
+    );
+    _ = try write(db, .{
+        .at_ms = 2000,
+        .call_id = "p1",
+        .tool = "bash",
+        .action = "exec rm",
+        .decision = .deny,
+    });
+    db.close();
+
+    var reopened = try store.open(.session, path, .read_write, &refusal);
+    defer reopened.close();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const rows = try read_log(arena_state.allocator(), reopened, READ_LIMIT_DEFAULT);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("p1", rows[0].call_id);
+    try testing.expectEqual(.deny, rows[0].decision);
 }

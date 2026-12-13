@@ -583,7 +583,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "\"superseded\", reason:string} | branch{prune:true, run?:string, runs?:string[], " ++
         "confirm?:boolean} -> {..., text}: records branch disposition or prunes branches." },
     .{ "request", "request{text?:string, kind?:string, id?:integer, state?:string, " ++
-        "run?:string, rank?:integer, done?:string, blocked?:string, decision?:integer} -> " ++
+        "run?:string, rank?:integer, done?:string, blocked?:string, decision?:string} -> " ++
         "{id, kind, state, text, run, rank, session, decision}: creates or updates a backlog " ++
         "request." },
     .{ "commitment", "commitment{add?:string, kind?:string, source?:table, parts?:table[], " ++
@@ -893,6 +893,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "text", "kind", "id", "state", "run", "rank", "done", "blocked", "decision",
             },
             .required = &.{},
+            .types = &.{
+                "string",  "string", "integer", "string", "string",
+                "integer", "string", "string",  "string",
+            },
         },
     } } },
     .{ "resume", Arguments{ .variants = &.{

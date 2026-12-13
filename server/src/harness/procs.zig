@@ -259,8 +259,7 @@ pub const Request = struct {
     streams: Streams = .merged,
     /// Keep the foreground shell group until this owner ends. POSIX only.
     keep_group: bool = false,
-    /// A plain child of the server: no sandbox profile, no proxy token, no warm shell. Only
-    /// a user's `!!` line asks for it.
+    /// A plain child of the server: no sandbox profile, no proxy token, no warm shell.
     plain: bool = false,
     /// A model's bash command: it records the sandbox state, and its result gets the change
     /// since the last such command (`Finished.change`).

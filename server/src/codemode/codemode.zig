@@ -58,6 +58,9 @@ const steps_lane = @import("steps_lane.zig");
 const tool_fields = @import("tool_fields.zig");
 const Trace = @import("trace.zig");
 const failure_module = @import("failure.zig");
+pub const normalized_key_eql = name_check.normalized_key_eql;
+pub const resolve_normalized_name = name_check.resolve_normalized_name;
+pub const NameMatch = name_check.NameMatch;
 const executed = @import("executed.zig");
 const Revert = @import("revert.zig");
 const hint_module = @import("hint.zig");
@@ -2648,9 +2651,11 @@ fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
     ev.on_stmt_error = recover_statement;
+    const stdlib_keys_len = ev.o.tables.items(.keys)[@backingInt(ev.globals)].items.len;
     const helper_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     runner.helper_tools = helper_tools;
     const mcp_table = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try attach_mcp_table_mt(ev, mcp_table);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "mcp", value.table_value(mcp_table));
     var has_read = false;
     var has_edit = false;
@@ -2789,11 +2794,11 @@ fn setup(ev: *Eval) LuaFailure!void {
     try setup_subagent(ev, wait_any, subagent_list);
     try setup_agent(ev);
     try entry_helpers(ev);
+    try attach_global_dispatch(ev, stdlib_keys_len);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.on_soft_concat = record_soft_concat;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
-    // io and os: each effect is a tool call after its capability check (support/io.zig).
     try io_lib.setup(ev);
     try os_lib.setup(ev);
     // Seed package.loaded with the installed tables, including io and os.
@@ -12270,6 +12275,130 @@ fn execute_live_http(
     };
 }
 
+fn attach_global_dispatch(ev: *Eval, stdlib_keys_len: usize) LuaFailure!void {
+    const targets = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const g_idx = @backingInt(ev.globals);
+    const keys = ev.o.tables.items(.keys)[g_idx].items;
+    const vals = ev.o.tables.items(.vals)[g_idx].items;
+    for (keys[stdlib_keys_len..], vals[stdlib_keys_len..]) |k, v| {
+        if (k.kind != .string or v.kind == .nil) continue;
+        try value.raw_set_str(&ev.o, ev.arena, targets, value.as_str(&ev.o, k), value.bool_value(true));
+    }
+    for ([_][]const u8{ "text", "fmt", "store" }) |extra| {
+        if (value.raw_get_str(&ev.o, ev.globals, extra).kind != .nil) {
+            try value.raw_set_str(&ev.o, ev.arena, targets, extra, value.bool_value(true));
+        }
+    }
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const f = try lib.builtin(ev, "__index", global_dispatch_index);
+    const upvals = try ev.arena.dupe(Value, &.{value.table_value(targets)});
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = upvals;
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", f);
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        mt,
+        name_check.DISPATCH_TARGETS_KEY,
+        value.table_value(targets),
+    );
+    ev.o.tables.items(.mt)[@backingInt(ev.globals)] = mt;
+}
+
+fn global_dispatch_index(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]const Value {
+    const key_val = lib.arg(args, 1);
+    if (key_val.kind != .string) return lib.ret1(ev, NIL);
+    const key = value.as_str(&ev.o, key_val);
+    const targets_val = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(func))][0];
+    if (targets_val.kind != .table) return lib.ret1(ev, NIL);
+    return switch (try name_check.resolve_normalized_table(
+        ev.arena,
+        &ev.o,
+        targets_val.u.t,
+        ev.globals,
+        key,
+    )) {
+        .none => lib.ret1(ev, NIL),
+        .unique => |v| lib.ret1(ev, v),
+        .ambiguous => |candidates| eval.throw(
+            ev,
+            try ev.arena.print("ambiguous helper '{s}' (matches: {s})", .{ key, candidates }),
+        ),
+    };
+}
+
+fn attach_mcp_table_mt(ev: *Eval, mcp_table: value.TableId) LuaFailure!void {
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        mt,
+        "__index",
+        try lib.builtin(ev, "__index", mcp_server_dispatch_index),
+    );
+    ev.o.tables.items(.mt)[@backingInt(mcp_table)] = mt;
+}
+
+fn mcp_server_dispatch_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const tbl_val = lib.arg(args, 0);
+    const key_val = lib.arg(args, 1);
+    if (tbl_val.kind != .table or key_val.kind != .string) return lib.ret1(ev, NIL);
+    const key = value.as_str(&ev.o, key_val);
+    return switch (try name_check.resolve_normalized_table(
+        ev.arena,
+        &ev.o,
+        tbl_val.u.t,
+        tbl_val.u.t,
+        key,
+    )) {
+        .none => lib.ret1(ev, NIL),
+        .unique => |v| lib.ret1(ev, v),
+        .ambiguous => |candidates| eval.throw(
+            ev,
+            try ev.arena.print("mcp: ambiguous server '{s}' (matches: {s})", .{ key, candidates }),
+        ),
+    };
+}
+
+fn attach_mcp_server_mt(
+    ev: *Eval,
+    srv_tbl: value.TableId,
+    server: []const u8,
+) LuaFailure!void {
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const f = try lib.builtin(ev, "__index", mcp_tool_dispatch_index);
+    const srv_str = try value.str_copy(&ev.o, ev.arena, server);
+    const upvals = try ev.arena.dupe(Value, &.{srv_str});
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = upvals;
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", f);
+    ev.o.tables.items(.mt)[@backingInt(srv_tbl)] = mt;
+}
+
+fn mcp_tool_dispatch_index(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]const Value {
+    const tbl_val = lib.arg(args, 0);
+    const key_val = lib.arg(args, 1);
+    if (tbl_val.kind != .table or key_val.kind != .string) return lib.ret1(ev, NIL);
+    const key = value.as_str(&ev.o, key_val);
+    const srv_val = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(func))][0];
+    const server = if (srv_val.kind == .string) value.as_str(&ev.o, srv_val) else "";
+    return switch (try name_check.resolve_normalized_table(
+        ev.arena,
+        &ev.o,
+        tbl_val.u.t,
+        tbl_val.u.t,
+        key,
+    )) {
+        .none => lib.ret1(ev, NIL),
+        .unique => |v| lib.ret1(ev, v),
+        .ambiguous => |candidates| eval.throw(
+            ev,
+            try ev.arena.print(
+                "mcp.{s}: ambiguous tool '{s}' (matches: {s})",
+                .{ server, key, candidates },
+            ),
+        ),
+    };
+}
+
 fn ensure_mcp_server_table(
     ev: *Eval,
     mcp_table: value.TableId,
@@ -12278,10 +12407,10 @@ fn ensure_mcp_server_table(
     const existing = value.raw_get_str(&ev.o, mcp_table, server);
     if (existing.kind == .table) return existing.u.t;
     const fresh = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try attach_mcp_server_mt(ev, fresh, server);
     try value.raw_set_str(&ev.o, ev.arena, mcp_table, server, value.table_value(fresh));
     return fresh;
 }
-
 fn format_mcp_call_name(
     arena: std.mem.Allocator,
     server: []const u8,

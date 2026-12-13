@@ -9862,3 +9862,236 @@ test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, 
         try tree.tmp.dir.readFile(io, "taint.txt", &file_buf),
     );
 }
+
+test "codemode dispatch: unit normalized key equality and unambiguous resolution" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect(codemode.normalized_key_eql("resolve-library-id", "ResolveLibraryId"));
+    try testing.expect(codemode.normalized_key_eql("resolve_library_id", "resolve.library.id"));
+    try testing.expect(codemode.normalized_key_eql("disk_free", "DISK-FREE"));
+    try testing.expect(!codemode.normalized_key_eql("", ""));
+    try testing.expect(!codemode.normalized_key_eql("___", "---"));
+    try testing.expect(!codemode.normalized_key_eql("read", "read_file"));
+
+    const candidates = [_][]const u8{
+        "resolve-library-id",
+        "disk_free",
+        "foo_bar",
+        "fooBar",
+    };
+
+    // Exact match fast path.
+    switch (try codemode.resolve_normalized_name(arena, &candidates, "foo_bar")) {
+        .exact => |name| try testing.expectEqualStrings("foo_bar", name),
+        else => return error.TestExpectedEqual,
+    }
+    switch (try codemode.resolve_normalized_name(arena, &candidates, "fooBar")) {
+        .exact => |name| try testing.expectEqualStrings("fooBar", name),
+        else => return error.TestExpectedEqual,
+    }
+
+    // Unique case/punctuation match.
+    switch (try codemode.resolve_normalized_name(arena, &candidates, "ResolveLibraryId")) {
+        .unique => |name| try testing.expectEqualStrings("resolve-library-id", name),
+        else => return error.TestExpectedEqual,
+    }
+    switch (try codemode.resolve_normalized_name(arena, &candidates, "disk.free")) {
+        .unique => |name| try testing.expectEqualStrings("disk_free", name),
+        else => return error.TestExpectedEqual,
+    }
+
+    // Ambiguous collision refuses with sorted candidate names.
+    switch (try codemode.resolve_normalized_name(arena, &candidates, "foo-bar")) {
+        .ambiguous => |names| {
+            try testing.expectEqual(@as(usize, 2), names.len);
+            try testing.expectEqualStrings("fooBar", names[0]);
+            try testing.expectEqualStrings("foo_bar", names[1]);
+        },
+        else => return error.TestExpectedEqual,
+    }
+
+    // Unknown or punctuation-only query resolves to none.
+    try testing.expectEqual(
+        codemode.NameMatch.none,
+        try codemode.resolve_normalized_name(arena, &candidates, "missing_tool"),
+    );
+    try testing.expectEqual(
+        codemode.NameMatch.none,
+        try codemode.resolve_normalized_name(arena, &candidates, "_-."),
+    );
+}
+
+test "codemode dispatch: tolerant mcp and builtin/plugin lookup with ambiguity refusal" {
+    const DispatchCatalog = struct {
+        const schema = "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"string\"}}}";
+        const tools = [_]catalog_module.Tool{
+            .{
+                .name = "mcp__srv1__resolve_id",
+                .description = "MCP server context7, tool resolve-library-id. Resolve library id.",
+                .schema_json = schema,
+                .effect = .read,
+                .listed = true,
+            },
+            .{
+                .name = "mcp__dup__foo_bar",
+                .description = "MCP server dup-srv, tool foo_bar. First colliding MCP tool.",
+                .schema_json = schema,
+                .effect = .read,
+                .listed = true,
+            },
+            .{
+                .name = "mcp__dup__fooBar",
+                .description = "MCP server dup-srv, tool fooBar. Second colliding MCP tool.",
+                .schema_json = schema,
+                .effect = .read,
+                .listed = true,
+            },
+            .{
+                .name = "mcp__amb_a__ping",
+                .description = "MCP server alpha_srv, tool ping. First colliding server.",
+                .schema_json = schema,
+                .effect = .read,
+                .listed = true,
+            },
+            .{
+                .name = "mcp__amb_b__ping",
+                .description = "MCP server alphaSrv, tool ping. Second colliding server.",
+                .schema_json = schema,
+                .effect = .read,
+                .listed = true,
+            },
+            .{
+                .name = "my_plugin",
+                .description = "Custom plugin helper.",
+                .schema_json = schema,
+                .effect = .read,
+                .listed = true,
+            },
+            .{
+                .name = "collide_helper",
+                .description = "First colliding plugin helper.",
+                .schema_json = schema,
+                .effect = .read,
+                .listed = true,
+            },
+            .{
+                .name = "collideHelper",
+                .description = "Second colliding plugin helper.",
+                .schema_json = schema,
+                .effect = .read,
+                .listed = true,
+            },
+        };
+        fn catalog() catalog_module.Catalog {
+            return .{
+                .context = undefined,
+                .vtable = &.{ .list = list, .start = start, .wait = wait },
+            };
+        }
+
+        fn list(_: *anyopaque) []const catalog_module.Tool {
+            return &tools;
+        }
+
+        fn start(
+            _: *anyopaque,
+            name: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            for (tools, 1..) |t, idx| {
+                if (std.mem.eql(u8, t.name, name)) return @fromBackingInt(@intCast(idx));
+            }
+            return error.UnknownTool;
+        }
+
+        fn wait(
+            _: *anyopaque,
+            id: catalog_module.CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!catalog_module.Result {
+            const idx: usize = @intCast(@backingInt(id));
+            return .{ .text = tools[idx - 1].name, .failed = false };
+        }
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Exact matches and unique case/hyphen/underscore/dot matches succeed for MCP, built-in,
+    //    and plugin helpers; exact colliding names still work without ambiguity.
+    const ok_res = try codemode.run(
+        testing.allocator,
+        arena,
+        DispatchCatalog.catalog(),
+        \\-- Exact MCP and tolerant MCP server + tool lookups
+        \\local e1 = mcp.context7.resolve_library_id{}
+        \\local t1 = mcp.Context7.ResolveLibraryId{}
+        \\local t2 = mcp["context-7"]["resolve.library.id"]{}
+        \\local t3 = mcp["CONTEXT_7"]["RESOLVE_LIBRARY_ID"]{}
+        \\assert(e1 == "mcp__srv1__resolve_id" and t1 == e1 and t2 == e1 and t3 == e1)
+        \\
+        \\-- Exact colliding MCP tools and servers keep working
+        \\assert(mcp["dup-srv"].foo_bar{} == "mcp__dup__foo_bar")
+        \\assert(mcp["dup-srv"].fooBar{} == "mcp__dup__fooBar")
+        \\assert(mcp.alpha_srv.ping{} == "mcp__amb_a__ping")
+        \\assert(mcp.alphaSrv.ping{} == "mcp__amb_b__ping")
+        \\
+        \\-- Tolerant built-in helper and custom plugin helper lookups
+        \\local sig1 = signature("help")
+        \\local sig2 = Signature("help")
+        \\local sig3 = _G["SIG_NATURE"]("help")
+        \\assert(sig1 == sig2 and sig2 == sig3)
+        \\assert(my_plugin{} == "my_plugin")
+        \\assert(MyPlugin{} == "my_plugin")
+        \\assert(_G["my-plugin"]{} == "my_plugin")
+        \\assert(collide_helper{} == "collide_helper")
+        \\assert(collideHelper{} == "collideHelper")
+        \\
+        \\-- Ambiguous MCP tool collision refuses cleanly listing both candidates
+        \\local ok_tool, err_tool = pcall(function() return mcp["dup-srv"].FooBar{} end)
+        \\assert(not ok_tool)
+        \\local et = tostring(err_tool)
+        \\assert(et:find("ambiguous tool 'FooBar'", 1, true), et)
+        \\assert(et:find("fooBar", 1, true) and et:find("foo_bar", 1, true), et)
+        \\
+        \\-- Ambiguous MCP server collision refuses cleanly listing both candidates
+        \\local ok_srv, err_srv = pcall(function() return mcp.AlphaSrv.ping{} end)
+        \\assert(not ok_srv)
+        \\local es = tostring(err_srv)
+        \\assert(es:find("ambiguous server 'AlphaSrv'", 1, true), es)
+        \\assert(es:find("alphaSrv", 1, true) and es:find("alpha_srv", 1, true), es)
+        \\
+        \\-- Ambiguous bare helper collision via pcall refuses cleanly listing both candidates
+        \\local ok_glob, err_glob = pcall(function() return CollideHelper{} end)
+        \\assert(not ok_glob)
+        \\local eg = tostring(err_glob)
+        \\assert(eg:find("ambiguous helper 'CollideHelper'", 1, true), eg)
+        \\assert(eg:find("collideHelper", 1, true) and eg:find("collide_helper", 1, true), eg)
+        \\
+        \\return "ok"
+    ,
+        .{ .stop = &stop },
+    );
+    errdefer std.debug.print("dispatch test failed: {s}\n", .{ok_res.text});
+    try testing.expect(!ok_res.failed);
+    try testing.expectEqualStrings("ok", ok_res.text);
+
+    // 2. Unprotected ambiguous bare global call is refused cleanly before code runs.
+    const amb_res = try codemode.run(
+        testing.allocator,
+        arena,
+        DispatchCatalog.catalog(),
+        \\CollideHelper{}
+    ,
+        .{ .stop = &stop },
+    );
+    try testing.expect(amb_res.failed);
+    try testing.expect(std.mem.indexOf(u8, amb_res.text, "ambiguous helper 'CollideHelper'") != null);
+    try testing.expect(std.mem.indexOf(u8, amb_res.text, "collideHelper") != null);
+    try testing.expect(std.mem.indexOf(u8, amb_res.text, "collide_helper") != null);
+}
