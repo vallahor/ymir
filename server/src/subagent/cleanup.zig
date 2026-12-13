@@ -589,6 +589,8 @@ const Job = struct {
     branch_removed: bool = false,
     recorded_wt_removed: bool = false,
     recorded_branch_removed: bool = false,
+    /// Worktree and branch were verified absent from disk and Git during a startup trim.
+    already_gone: bool = false,
     evidence_moved: EvidenceMoved = .{},
     merged: bool = false,
     merge_kind: MergeKind = .none,
@@ -645,9 +647,12 @@ pub const Cleaner = struct {
     /// The disk level that the session roots heard last.
     disk_level: build_gate.Level = .ok,
     /// The first sweeps after the host start also trim the trees of runs that wait for a
-    /// person; later ones check only the runs whose cleanup git decides.
+    /// The first sweep after the host starts trims the trees that wait for a person and
+    /// reconciles any whose worktree and branch are already absent.
     trim_start: bool = true,
-    /// The next disk sample (`DISK_SAMPLE_MS`); 0: at the next sweep.
+    /// Next entry index for the startup `.trim` pass so more than `CLEAN_MAX` `needs_you`
+    /// runs are each visited once without starving later entries.
+    trim_cursor: usize = 0,
     disk_at_ms: i64 = 0,
     /// A kick came: the next sweep reads each tree's status from git, not from `statuses`.
     refresh: bool = false,
@@ -787,17 +792,20 @@ pub const Cleaner = struct {
             }
             const live = tree_live(scheduler, run.wt_path);
             const phase: Job.Phase = if (run.needs_you()) .trim else .check;
-            if (phase == .trim and (!cleaner.trim_start or live)) continue;
+            if (phase == .trim and (!cleaner.trim_start or live or i < cleaner.trim_cursor)) continue;
             const index: u32 = @intCast(i);
             if (cleaner.reserves(index)) continue;
             if (cleaner.reserves_artifacts(run.wt_path, run.wt_branch)) continue;
-            // All jobs busy: `trim_start` stays, and the next sweep goes on.
+            // All jobs busy: `trim_start` and `trim_cursor` stay, and the next sweep goes on.
             const slot = for (cleaner.jobs, 0..) |job, s| {
                 if (!job.used) break s;
             } else return;
-            cleaner.begin(@intCast(slot), index, run, phase, !live);
+            if (cleaner.begin(@intCast(slot), index, run, phase, !live) and phase == .trim) {
+                cleaner.trim_cursor = i + 1;
+            }
         }
         cleaner.trim_start = false;
+        cleaner.trim_cursor = 0;
         cleaner.refresh = false;
     }
 
@@ -854,10 +862,10 @@ pub const Cleaner = struct {
         run: *const Run,
         phase: Job.Phase,
         trim: bool,
-    ) void {
+    ) bool {
         const job = &cleaner.jobs[slot];
         if (run.wt_path.len > prep_module.PATH_MAX or run.wt_branch.len > prep_module.PATH_MAX or
-            run.wt_base.len > prep_module.PATH_MAX) return;
+            run.wt_base.len > prep_module.PATH_MAX) return false;
         job.* = .{
             .used = true,
             .io = cleaner.io,
@@ -890,7 +898,7 @@ pub const Cleaner = struct {
         inline for (.{ "id", "parent", "cleanup_why", "wt_ref", "wt_tip", "wt_repo", "wt_saved_path", "wt_identity", "wt_admin_identity" }) |field| {
             @field(job.before, field) = fixed.allocator().dupe(u8, @field(run, field)) catch {
                 job.* = .{};
-                return;
+                return false;
             };
         }
         // A full or stopping executor frees the job: the next sweep tries again.
@@ -899,8 +907,12 @@ pub const Cleaner = struct {
             .context = job,
             .token = cleaner.token_base + slot,
         }) catch |err| switch (err) {
-            error.QueueFull, error.Stopping => job.* = .{},
+            error.QueueFull, error.Stopping => {
+                job.* = .{};
+                return false;
+            },
         };
+        return true;
     }
 
     /// The same reservation spans the check, the owner-side commit and the removal job.
@@ -920,8 +932,8 @@ pub const Cleaner = struct {
             cleaner.status_put(job.path, if (job.dirty) null else stamp);
             job.stamp = null;
         }
-        // A trim decides nothing about the cleanup.
-        if (job.phase == .trim) return;
+        // A trim decides nothing unless the worktree and branch were verified absent.
+        if (job.phase == .trim and !job.already_gone) return;
         const run = scheduler.actor.get(job.index);
         if (!same_owner(run, &job.before)) {
             cleaner.kick();
@@ -1062,9 +1074,9 @@ pub const Cleaner = struct {
                 });
             };
         }
-        if (job.worktree_removed) {
+        if (job.worktree_removed or job.already_gone) {
             try run.set(scheduler.actor.gpa, "wt_path", "");
-            if (job.branch_removed) try run.set(scheduler.actor.gpa, "wt_branch", "");
+            if (job.branch_removed or job.already_gone) try run.set(scheduler.actor.gpa, "wt_branch", "");
         }
         try scheduler.send(.{ .cleaned = .{
             .run = job.index,
@@ -1223,7 +1235,7 @@ fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
     switch (job.phase) {
         .remove => return remove_retained(job),
-        .trim => return trim_tree(job),
+        .trim => return trim_or_reconcile(job),
         .check => {},
     }
     job.cleanup = job.from;
@@ -1375,6 +1387,157 @@ fn trim_tree(job: *Job) void {
     ) catch |err| switch (err) {
         error.Canceled => job.canceled = true,
     };
+}
+
+/// Trims build folders for a `needs_you` run whose worktree still exists, or marks the run
+/// reconciled when both its worktree (filesystem and Git registry) and branch are verified absent.
+/// Any uncertain filesystem or Git error fails closed and leaves the run untouched.
+fn trim_or_reconcile(job: *Job) void {
+    var joined_buf: [prep_module.PATH_MAX]u8 = undefined;
+    const full = if (std.fs.path.isAbsolute(job.path))
+        job.path
+    else
+        std.mem.print(&joined_buf, "{s}/{s}", .{ job.root, job.path }) catch {
+            trim_tree(job);
+            return;
+        };
+    if (Io.Dir.cwd().statFile(job.io, full, .{ .follow_symlinks = false })) |_| {
+        trim_tree(job);
+        return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        error.Canceled => {
+            job.canceled = true;
+            return;
+        },
+        else => {
+            trim_tree(job);
+            return;
+        },
+    }
+    if (verify_absent(job, full)) {
+        job.already_gone = true;
+        job.recorded_wt_removed = true;
+        job.recorded_branch_removed = job.branch.len != 0;
+        job.cleanup = .done;
+        job.why = Why.ALREADY_GONE;
+    }
+}
+/// Canonicalizes `full` even when the final path component does not exist on disk by resolving
+/// its parent directory when present. Returns `null` on non-absolute paths or unexpected I/O errors.
+fn canonical_absent_path(
+    io: Io,
+    full: []const u8,
+    buf: *[prep_module.PATH_MAX]u8,
+) retained.Error!?[]const u8 {
+    if (!std.fs.path.isAbsolute(full)) return null;
+    const parent = std.fs.path.dirname(full) orelse return full;
+    const base = std.fs.path.basename(full);
+    if (Io.Dir.cwd().statFile(io, parent, .{ .follow_symlinks = false })) |_| {
+        var parent_buf: [prep_module.PATH_MAX]u8 = undefined;
+        const real_parent = (try retained.canonical(io, parent, &parent_buf)) orelse return null;
+        return std.mem.print(buf, "{s}/{s}", .{ real_parent, base }) catch null;
+    } else |err| switch (err) {
+        error.FileNotFound => return full,
+        error.Canceled => return error.Canceled,
+        else => return null,
+    }
+}
+
+/// Checks that `check_path` is absent from Git's worktree registry without failing closed on
+/// unrelated prunable worktrees whose directories are missing on disk.
+fn worktree_registry_absent(
+    io: Io,
+    memory: []u8,
+    repo: []const u8,
+    check_path: []const u8,
+) retained.Error!bool {
+    if (!std.fs.path.isAbsolute(check_path)) return false;
+    if (Io.Dir.cwd().statFile(io, check_path, .{ .follow_symlinks = false })) |_| {
+        return false;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        error.Canceled => return error.Canceled,
+        else => return false,
+    }
+    const res = git(io, memory, repo, &.{ "worktree", "list", "--porcelain", "-z" }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    const bytes = switch (res) {
+        .succeeded => |stdout| stdout,
+        .failed => return false,
+    };
+    if (!std.mem.startsWith(u8, bytes, "worktree ") or !std.mem.endsWith(u8, bytes, "\x00\x00")) {
+        return false;
+    }
+    var records = std.mem.splitScalar(u8, bytes, 0);
+    while (records.next()) |record| {
+        const path = std.mem.cutPrefix(u8, record, "worktree ") orelse continue;
+        if (std.mem.eql(u8, path, check_path)) return false;
+        if (!std.fs.path.isAbsolute(path)) return false;
+        var path_buf: [prep_module.PATH_MAX]u8 = undefined;
+        const resolved = if (try retained.canonical(io, path, &path_buf)) |real|
+            real
+        else blk: {
+            if (Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| {
+                return false;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                error.Canceled => return error.Canceled,
+                else => return false,
+            }
+            break :blk (try canonical_absent_path(io, path, &path_buf)) orelse return false;
+        };
+        if (std.mem.eql(u8, resolved, check_path)) return false;
+    }
+    return true;
+}
+
+/// Verifies that `full` is absent from the filesystem and Git worktree registry, and that
+/// `job.branch` (if any) no longer exists under `refs/heads/`. Fails closed on any error.
+fn verify_absent(job: *Job, full: []const u8) bool {
+    var canonical_buf: [prep_module.PATH_MAX]u8 = undefined;
+    const check_path = (canonical_absent_path(job.io, full, &canonical_buf) catch {
+        job.canceled = true;
+        return false;
+    }) orelse return false;
+    var repo_buf: [prep_module.PATH_MAX]u8 = undefined;
+    const repo_refusal = retained.repository(job.io, job.memory, job.root, &repo_buf) catch {
+        job.canceled = true;
+        return false;
+    };
+    if (repo_refusal != null) return false;
+    const repo = std.mem.sliceTo(&repo_buf, 0);
+    const wt_absent = worktree_registry_absent(job.io, job.memory, repo, check_path) catch {
+        job.canceled = true;
+        return false;
+    };
+    if (!wt_absent) return false;
+    if (job.branch.len != 0 and !std.mem.eql(u8, job.branch, "HEAD")) {
+        var ref_buf: [prep_module.PATH_MAX + 32]u8 = undefined;
+        const ref = std.mem.print(&ref_buf, "refs/heads/{s}", .{job.branch}) catch return false;
+        const res = git(job.io, job.memory, repo, &.{
+            "for-each-ref", "--format=%(refname)", "--", ref,
+        }) catch |err| switch (err) {
+            error.Canceled => {
+                job.canceled = true;
+                return false;
+            },
+            else => return false,
+        };
+        switch (res) {
+            .succeeded => |stdout| {
+                var lines = std.mem.splitScalar(u8, stdout, '\n');
+                while (lines.next()) |line| {
+                    const trimmed = std.mem.trim(u8, line, " \r");
+                    if (std.mem.eql(u8, trimmed, ref)) return false;
+                }
+            },
+            .failed => return false,
+        }
+    }
+    return true;
 }
 
 fn remove_retained(job: *Job) void {
@@ -4156,4 +4319,133 @@ test "subagents cleanup: merged finish lists unowned commitments or keeps text" 
         .{tree2},
     );
     try testing.expectEqualStrings(exp2, s.actor.get(idx2).cleanup_why);
+}
+
+test "subagents cleanup: startup reconciles needs_you when worktree and branch are absent, fails closed otherwise" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    try artifacts.test_build_repo(io, memory, root);
+
+    // 1. Run whose worktree and branch are both absent.
+    var gone_buf: [prep_module.PATH_MAX]u8 = undefined;
+    const gone_path = try std.mem.print(&gone_buf, "{s}/{s}/yw_gone", .{ root, prep_module.TREES_DIR });
+
+    // 2. Run whose worktree is absent, but branch still exists in Git.
+    var alive_buf: [prep_module.PATH_MAX]u8 = undefined;
+    const alive_path = try std.mem.print(&alive_buf, "{s}/{s}/yw_branch_alive", .{ root, prep_module.TREES_DIR });
+    try testing.expect((try git(io, memory, root, &.{ "branch", "ymir/yw_branch_alive" })) == .succeeded);
+
+    // 3. Run whose worktree directory was deleted on disk, but stays prunable in Git registry.
+    var prunable_buf: [1024]u8 = undefined;
+    const prunable_path = try artifacts.test_build_tree(
+        io,
+        memory,
+        root,
+        prep_module.TREES_DIR,
+        "yw_prunable",
+        &prunable_buf,
+    );
+    try Io.Dir.cwd().deleteTree(io, prunable_path);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+
+    const why = Why.NEEDS_YOU ++ "cleanup pending: legacy";
+    const i_gone = try test_ended_run(&s, "yw_gone", gone_path);
+    try s.actor.get(i_gone).set(gpa, "cleanup_why", why);
+    const i_alive = try test_ended_run(&s, "yw_branch_alive", alive_path);
+    try s.actor.get(i_alive).set(gpa, "cleanup_why", why);
+    const i_prunable = try test_ended_run(&s, "yw_prunable", prunable_path);
+    try s.actor.get(i_prunable).set(gpa, "wt_branch", "");
+    try s.actor.get(i_prunable).set(gpa, "cleanup_why", why);
+
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 3), inline_executor.count);
+    for (0..inline_executor.count) |k| try cleaner.finish(&s, inline_executor.tokens[k]);
+
+    try testing.expectEqual(Cleanup.done, s.actor.get(i_gone).cleanup);
+    try testing.expect(!s.actor.get(i_gone).needs_you());
+    try testing.expectEqualStrings(Why.ALREADY_GONE, s.actor.get(i_gone).cleanup_why);
+    try testing.expectEqualStrings("", s.actor.get(i_gone).wt_path);
+    try testing.expectEqualStrings("", s.actor.get(i_gone).wt_branch);
+
+    try testing.expectEqual(Cleanup.waiting, s.actor.get(i_alive).cleanup);
+    try testing.expect(s.actor.get(i_alive).needs_you());
+    try testing.expectEqualStrings(why, s.actor.get(i_alive).cleanup_why);
+
+    try testing.expectEqual(Cleanup.waiting, s.actor.get(i_prunable).cleanup);
+    try testing.expect(s.actor.get(i_prunable).needs_you());
+    try testing.expectEqualStrings(why, s.actor.get(i_prunable).cleanup_why);
+}
+
+test "subagents cleanup: startup trim_cursor reconciles needs_you past CLEAN_MAX without starving" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    try artifacts.test_build_repo(io, memory, root);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var s = test_scheduler(gpa, &t, &fake);
+    defer s.deinit();
+
+    const why = Why.NEEDS_YOU ++ "the branch is not merged";
+    var tree_bufs: [CLEAN_MAX][1024]u8 = undefined;
+    inline for (0..CLEAN_MAX) |k| {
+        const id = std.fmt.comptimePrint("yw_real_{d}", .{k});
+        const tree = try artifacts.test_build_tree(
+            io,
+            memory,
+            root,
+            prep_module.TREES_DIR,
+            id,
+            &tree_bufs[k],
+        );
+        const idx = try test_ended_run(&s, id, tree);
+        try s.actor.get(idx).set(gpa, "cleanup_why", why);
+    }
+    var gone_buf: [prep_module.PATH_MAX]u8 = undefined;
+    const gone_path = try std.mem.print(&gone_buf, "{s}/{s}/yw_fifth", .{ root, prep_module.TREES_DIR });
+    const i_fifth = try test_ended_run(&s, "yw_fifth", gone_path);
+    try s.actor.get(i_fifth).set(gpa, "cleanup_why", why);
+
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+
+    // First sweep fills all CLEAN_MAX slots with the first 4 runs.
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, CLEAN_MAX), inline_executor.count);
+    for (0..CLEAN_MAX) |k| try cleaner.finish(&s, inline_executor.tokens[k]);
+
+    // Second sweep advances past CLEAN_MAX and reconciles the 5th absent run.
+    cleaner.kick();
+    cleaner.sweep(&s, 20);
+    try testing.expectEqual(@as(usize, CLEAN_MAX + 1), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[CLEAN_MAX]);
+    try testing.expectEqual(Cleanup.done, s.actor.get(i_fifth).cleanup);
+    try testing.expect(!s.actor.get(i_fifth).needs_you());
+
+    // Third sweep schedules no further trim jobs.
+    cleaner.kick();
+    cleaner.sweep(&s, 30);
+    try testing.expectEqual(@as(usize, CLEAN_MAX + 1), inline_executor.count);
 }

@@ -476,6 +476,8 @@ pub const CleanupWhy = struct {
     pub const DISCARDED = "discarded by you";
     /// A person's discard is under way: the next check removes the tree with force.
     pub const DISCARDING = "discard: removing its worktree and branch";
+    /// Worktree and branch were already gone from disk and Git when cleanup checked.
+    pub const ALREADY_GONE = "worktree and branch already absent";
 };
 
 /// A decision on a cleanup that waits: the parent approves; a person approves, keeps the
