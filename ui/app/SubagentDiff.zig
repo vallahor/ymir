@@ -21,8 +21,9 @@ const RunId = subagent_tabs.RunId;
 const changes = ymir_client.diff;
 const wire = ymir_client.wire;
 
-/// The roster holds at most this many subagents, so no entry is evicted for a listed subagent.
-pub const ENTRIES_MAX = subagent_tabs.SUBAGENTS_MAX;
+/// Bounded git-diff cache capacity (live and recent subagents take priority when the roster
+/// exceeds this count).
+pub const ENTRIES_MAX: u32 = 64;
 /// Git reads per poll.
 pub const READS_MAX = 1;
 /// Age after which the count of an active or recent subagent is read again.

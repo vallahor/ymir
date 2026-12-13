@@ -21,6 +21,8 @@ const Meta = subagent_tabs.Meta;
 const SubagentState = subagent_tabs.State;
 const Timeline = client.timeline.Timeline;
 const SUBAGENTS_MAX = subagent_tabs.SUBAGENTS_MAX;
+const PHASES_MAX: u32 = 64;
+const PHASE_MEMBERS_MAX: u32 = 64;
 const ID_MAX = client.client.SESSION_ID_BYTES_MAX;
 
 /// Fold threshold for the workflow script preview.
@@ -88,7 +90,7 @@ pub fn is_settled(state: SubagentState) bool {
 /// A named phase group preserving discovery order.
 pub const PhaseGroup = struct {
     title: []const u8 = "",
-    members: [SUBAGENTS_MAX]u32 = undefined,
+    members: [PHASE_MEMBERS_MAX]u32 = undefined,
     count: u32 = 0,
     settled: u32 = 0,
 
@@ -99,9 +101,9 @@ pub const PhaseGroup = struct {
 
 /// Collected workflow members grouped into named phases and an unphased group.
 pub const Summary = struct {
-    phases: [SUBAGENTS_MAX]PhaseGroup = undefined,
+    phases: [PHASES_MAX]PhaseGroup = undefined,
     phase_count: u32 = 0,
-    unphased: [SUBAGENTS_MAX]u32 = undefined,
+    unphased: [PHASE_MEMBERS_MAX]u32 = undefined,
     unphased_count: u32 = 0,
     unphased_settled: u32 = 0,
     total: u32 = 0,
@@ -134,8 +136,10 @@ pub fn collect_summary(tabs: *const Tabs, workflow_index: u32) Summary {
 
         const phase_title = member_phase_title(&tabs.meta[idx]);
         if (phase_title.len == 0) {
-            summary.unphased[summary.unphased_count] = idx;
-            summary.unphased_count += 1;
+            if (summary.unphased_count < PHASE_MEMBERS_MAX) {
+                summary.unphased[summary.unphased_count] = idx;
+                summary.unphased_count += 1;
+            }
             if (member_settled) summary.unphased_settled += 1;
             continue;
         }
@@ -148,14 +152,17 @@ pub fn collect_summary(tabs: *const Tabs, workflow_index: u32) Summary {
             }
         }
         const slot = found orelse blk: {
+            if (summary.phase_count >= PHASES_MAX) continue;
             const p = summary.phase_count;
             summary.phases[p] = .{ .title = phase_title };
             summary.phase_count += 1;
             break :blk p;
         };
         const group = &summary.phases[slot];
-        group.members[group.count] = idx;
-        group.count += 1;
+        if (group.count < PHASE_MEMBERS_MAX) {
+            group.members[group.count] = idx;
+            group.count += 1;
+        }
         if (member_settled) group.settled += 1;
     }
     return summary;

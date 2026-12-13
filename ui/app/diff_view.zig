@@ -1238,7 +1238,7 @@ fn view_launcher(
         view.launcher_choice = null;
         ctx.refresh(@src());
     }
-    const subagents_max = @import("subagent_tabs.zig").SUBAGENTS_MAX;
+    const subagents_max = 64;
     const EntryAction = union(enum) { diff, files, plan, terminal, image, btw, subagent: u32 };
     const items_max = 6 + subagents_max;
     comptime assert(items_max <= ymui.Menu.ITEMS_MAX);
