@@ -939,10 +939,10 @@ test "codemode: a plain failure raises, pcall catches it, the report names the t
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
     try testing.expectEqualStrings(
-        \\false write {"path":"x","fail":true}
+        \\false write {"fail":true,"path":"x"}
         \\
         \\[tool error: write]
-        \\write {"path":"y","fail":true}
+        \\write {"fail":true,"path":"y"}
         \\summary: call 3 failed (line 3): write y; 1 ok; 1 not run
         \\calls[2]{n,status,tool,arg:raw}:
         \\  1,failed,write,x
@@ -6873,6 +6873,7 @@ test "codemode stage2a: bare run native fast-path, argv quoting, shell fallback,
         \\assert(r.tail:find("alpha", 1, true))
         \\assert(r.hint:find("hint: ran natively; next time use", 1, true))
         \\assert(r.text:find("alpha", 1, true))
+        \\local ok_stdout, err_stdout = pcall(function() return r.stdout end)
         \\assert(not ok_stdout and err_stdout:find("no field 'stdout'; use r.text", 1, true))
         \\return r.hint
     ,
@@ -9026,9 +9027,7 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
         "write{path='re.txt', content='one\\nTWO\\nthree\\nfour\\nfive\\nsix\\n'}",
     );
     try testing.expect(!wrote.is_error);
-    try tree.expect_text(want_after_edit, "text(read{path='re.txt', lines={1, 3}})");
-
-    // Call 11 + 12: shell change invalidates the file.
+    try tree.expect_text(want_after_edit, "text(read{path='re.txt'})");
     const sh = try tree.run(
         "run{cmd='printf \"ONE\\nTWO\\nthree\\nfour\\nfive\\nsix\\n\" > re.txt'}",
     );

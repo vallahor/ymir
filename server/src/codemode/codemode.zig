@@ -3690,6 +3690,7 @@ const CallForm = struct {
     expect: Expect = .ok,
     explicit: bool = false,
     structured: bool = false,
+    structured_explicit: bool = false,
     status_only: bool = false,
     raw_read_path: ?Value = null,
     definition_read_path: ?Value = null,
@@ -3785,6 +3786,7 @@ fn call_fields(
             ));
         }
     }
+    form.structured_explicit = structured != null;
     form.structured = structured orelse false;
     if (fields.kind == .table) {
         if (try removed_control(ev, name, fields.u.t)) |why| return eval.throw(ev, why);
@@ -7188,9 +7190,11 @@ fn give_result(
         "note",
         try value.str_copy(&ev.o, ev.arena, form.note),
     );
-    // A failed call raises, as data too; only a structured bash run gives a failed exit as
-    // its exit field.
-    if (result.failed and form.expect == .ok and !exit_field) {
+    // A failed call raises, as data too; a bash/run call returns its exit table (watched
+    // by the outcome gate), except inside pcall(...) without explicit structured=true so
+    // `local ok, err = pcall(run, ...)` continues to catch command failures cleanly.
+    const raise_in_pcall = ev.protected > 0 and !form.structured_explicit;
+    if (result.failed and form.expect == .ok and (!exit_field or raise_in_pcall)) {
         return tool_error(ev, name, text);
     }
     const missed =
@@ -7520,6 +7524,7 @@ fn raw_read_result(
     const last = std.math.add(i64, first - 1, count) catch return eval.throw(ev, invalid_header);
     try value.raw_set_str(&ev.o, ev.arena, page, "path", path);
     try value.raw_set_str(&ev.o, ev.arena, page, "first", value.int_value(first));
+    try value.raw_set_str(&ev.o, ev.arena, page, "last", value.int_value(last));
     try value.raw_set_str(
         &ev.o,
         ev.arena,
@@ -8190,7 +8195,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     try part(&w, arena, "console", console);
     try part(&w, arena, if (texts.len > 0 or console.len > 0) "returned" else "", runner.returned);
     if (end == .done and !has_explicit_output and !runner.silent_tool_ran and
-        runner.last_call_text.len > 0)
+        runner.mail.items.len == 0 and runner.last_call_text.len > 0)
     {
         try part(&w, arena, "", runner.last_call_text);
     }
