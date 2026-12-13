@@ -8647,6 +8647,7 @@ test "WORKER-SCROLL-BOTTOM: away timeline pins tall tail and expanded Work block
     try f.load(json.items);
     // Open the Work group and expand the tail tool row while scrolled away from the bottom.
     f.view.groups_open.set(1);
+    f.view.set_open(2, true);
     _ = try f.frame();
     _ = try f.frame();
     const list0 = try tag_box(&f, "timeline");
@@ -8717,6 +8718,7 @@ test "WORKER-SCROLL-BOTTOM: docked subagent uses panel body_height and clears bo
         .{ .ignore_unknown_fields = true },
     );
     try app.timeline.load(arena.allocator(), sub_snap);
+    try app.subagent_timeline.load(arena.allocator(), sub_snap);
     app.set_subagent_load("worker_1", .ready);
     app.subagent_view.groups_open.set(1);
     app.subagent_view.set_open(2, true);
