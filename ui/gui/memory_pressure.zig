@@ -2,7 +2,6 @@
 //! On non-macOS targets all lifecycle calls are safe no-ops.
 const std = @import("std");
 const builtin = @import("builtin");
-
 pub const Level = enum(u8) {
     normal = 0,
     warn = 1,
@@ -121,7 +120,17 @@ pub fn level_of_mask(mask: usize) Level {
     if (mask & DISPATCH_MEMORYPRESSURE_WARN != 0) return .warn;
     return .normal;
 }
+/// Callback invoked by `trim_warm_pool` to trim a warm session pool under memory pressure.
+pub const TrimFn = *const fn (ctx: *anyopaque, critical: bool) usize;
 
+/// Trims a warm session cache pool for `level` via `trim_fn`, returning estimated bytes freed.
+pub fn trim_warm_pool(ctx: *anyopaque, trim_fn: TrimFn, level: Level) usize {
+    return switch (level) {
+        .normal => 0,
+        .warn => trim_fn(ctx, false),
+        .critical => trim_fn(ctx, true),
+    };
+}
 const testing = std.testing;
 const measure_cache = @import("measure_cache.zig");
 const ImageStore = @import("image_store.zig");
@@ -203,4 +212,28 @@ test "memory pressure: mask escalation, callback, and cache trim" {
     // Cleared measure_cache misses on the previously cached entry.
     const after = state.cache.measure(&measure_state, &fonts, .{}, "pressure-test", scale);
     try testing.expectEqual(.miss, after.outcome);
+}
+
+test "memory pressure: trim_warm_pool halves warm sessions on warn and clears on critical" {
+    const MockPool = struct {
+        entries: usize = 4,
+        bytes_per_entry: usize = 1024,
+
+        fn trim(raw: *anyopaque, critical: bool) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const before = self.entries * self.bytes_per_entry;
+            self.entries = if (critical) 0 else self.entries / 2;
+            return before - self.entries * self.bytes_per_entry;
+        }
+    };
+
+    var pool: MockPool = .{};
+    try testing.expectEqual(@as(usize, 0), trim_warm_pool(&pool, &MockPool.trim, .normal));
+    try testing.expectEqual(@as(usize, 4), pool.entries);
+
+    try testing.expectEqual(@as(usize, 2048), trim_warm_pool(&pool, &MockPool.trim, .warn));
+    try testing.expectEqual(@as(usize, 2), pool.entries);
+
+    try testing.expectEqual(@as(usize, 2048), trim_warm_pool(&pool, &MockPool.trim, .critical));
+    try testing.expectEqual(@as(usize, 0), pool.entries);
 }

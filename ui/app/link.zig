@@ -980,14 +980,107 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     return open_session(app, client, arena, id, .existing, .connected);
 }
 
-/// Opens `id` from the sidebar. The subscribe goes out now; `finish_opening` shows the session
-/// on the frame where its reply comes, so no frame waits for the host.
+/// Opens `id` from the sidebar. On a warm cache hit, restores the cached timeline immediately
+/// with zero blocking IPC and kicks off a silent background `session/subscribe` delta sync.
+/// On a cold miss, arms the 150 ms previous-frame hold and starts async `session/subscribe`.
 pub fn open_sidebar(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    const before = try arena.dupe(u8, app.current() orelse "");
+    const same = before.len > 0 and std.mem.eql(u8, before, id);
+    const needs_snapshot = if (app.queues.slot_for(id)) |slot|
+        slot.queue.needs_snapshot
+    else
+        false;
+    if (needs_snapshot) _ = app.warm_sessions.evict(id);
+
+    if (!same and !needs_snapshot) {
+        if (app.warm_sessions.take(id)) |taken_val| {
+            var taken = taken_val;
+            defer taken.deinit();
+            try open_warm(app, client, arena, id, before, &taken);
+            return;
+        }
+    }
+
     try prepare_open(app, client, arena, id);
     _ = try client.begin_subscribe(.{ .session = id, .snapshot = snapshot_mode(client) });
     app.opening = .of(id);
+    const now_ms: u64 = app.toasts.live_ms orelse @intCast(@max(0, app.wall_ms));
+    app.warm_sessions.begin_cold_switch(if (before.len > 0) before else null, id, now_ms);
 }
 
+fn open_warm(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    id: []const u8,
+    before: []const u8,
+    taken: *app_file.warm_sessions_mod.Taken,
+) Error!void {
+    try prepare_open(app, client, arena, id);
+    const before_title = try arena.dupe(u8, current_session_title(app, before));
+    const before_status = app.timeline.session_status;
+    const restored_seq = taken.timeline.last_seq;
+
+    try app.show_warm(id, &taken.timeline, taken.meta.title(), taken.meta.status);
+    if (before.len > 0 and !std.mem.eql(u8, before, id)) {
+        stash_warm(app, before, &taken.timeline, before_title, before_status);
+    }
+    app.opening = null;
+    app.warm_sessions.cancel_hold();
+    app.status.usage.enabled = client.serves(ymir_client.provider_usage.METHOD);
+    app.open_details = .of(id);
+    app.open_palette_due = false;
+    client.cancel_catalog();
+    cancel_session_async(client);
+    client.set_snapshot_hydrated(null);
+    if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
+    if (before.len > 0 and !std.mem.eql(u8, before, id)) {
+        try keep_left(app, client, before);
+    }
+    try leave_subagent(app, client, arena, null);
+
+    const subagent_owner = app.btw.parent_of(id);
+    app.subagents_refresh_due = false;
+    if (app.subagents.count == 0 and app.subagents.need_you_kept == 0 and
+        app.subagents.counts.more == 0 and app.subagents.counts.need_you == 0)
+    {
+        app.seed_subagents_from_background(subagent_owner);
+    }
+    app.subagents_refresh_due = true;
+
+    _ = try client.begin_warm_subscribe(.{
+        .session = id,
+        .after_seq = if (restored_seq > 0) restored_seq else null,
+        .snapshot = if (restored_seq > 0) .none else snapshot_mode(client),
+    });
+    if (client.serves(.@"model/list")) try client.begin_catalog(id);
+}
+
+fn current_session_title(app: *const App, id: []const u8) []const u8 {
+    if (app.find_session(id)) |index| {
+        const title = app.session_title(index);
+        if (title.len > 0) return title;
+    }
+    return app.crumb_title_bytes[0..app.crumb_title_len];
+}
+
+fn stash_warm(
+    app: *App,
+    id: []const u8,
+    timeline: *Timeline,
+    title: []const u8,
+    session_status: wire.SessionStatus,
+) void {
+    if (id.len == 0) return;
+    if (timeline.rows.len == 0 and timeline.last_seq <= 0) return;
+    _ = app.warm_sessions.put(id, timeline, .{
+        .title = title,
+        .status = session_status,
+        .last_seq = timeline.last_seq,
+    }) catch |err| {
+        std.log.warn("link: warm session stash failed ({s}): {t}", .{ id, err });
+    };
+}
 fn open_session(
     app: *App,
     client: *Client,
@@ -999,6 +1092,8 @@ fn open_session(
     try prepare_open(app, client, arena, id);
     // A sidebar open that waits for its reply is no longer what the user opens.
     app.opening = null;
+    app.warm_sessions.cancel_hold();
+    _ = app.warm_sessions.evict(id);
     const subscribed = try client.subscribe(arena, .{
         .session = id,
         .snapshot = snapshot_mode(client),
@@ -1055,6 +1150,7 @@ fn finish_opening(
     assert(app.snapshot_job == null);
     app.snapshot_job = SnapshotJob.start(app.gpa, client.io, line, request, id) catch |err| {
         app.opening = null;
+        app.warm_sessions.complete_cold_switch(id);
         client.cancel_async_id(request);
         try report_with(app, client, .user_action, .main, .open_session, err);
         return true;
@@ -1080,7 +1176,10 @@ fn finish_snapshot(app: *App, client: *Client, arena: Allocator, wait: SnapshotW
     defer outcome.deinit();
     // A lost link dropped the reply: the next attach restores the session.
     if (reply_line(client, request) == null) {
-        if (opening_wanted(app, id)) app.opening = null;
+        if (opening_wanted(app, id)) {
+            app.opening = null;
+            app.warm_sessions.complete_cold_switch(id);
+        }
         return true;
     }
     if (!opening_wanted(app, id)) {
@@ -1088,6 +1187,7 @@ fn finish_snapshot(app: *App, client: *Client, arena: Allocator, wait: SnapshotW
         return true;
     }
     app.opening = null;
+    app.warm_sessions.complete_cold_switch(id);
     switch (outcome.result) {
         .ready => |*ready| {
             client.cancel_async_id(request);
@@ -1113,7 +1213,6 @@ fn finish_snapshot(app: *App, client: *Client, arena: Allocator, wait: SnapshotW
     }
     return true;
 }
-
 fn opening_wanted(app: *const App, id: []const u8) bool {
     const opening = &(app.opening orelse return false);
     return std.mem.eql(u8, opening.text(), id);
@@ -1150,6 +1249,8 @@ fn show_opened(
     built: *Timeline,
 ) Error!void {
     const before = try arena.dupe(u8, app.current() orelse "");
+    const before_title = try arena.dupe(u8, current_session_title(app, before));
+    const before_status = app.timeline.session_status;
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
     if (app.queues.slot_for(id)) |slot| {
         if (slot.queue.needs_snapshot and snapshot.snapshot_seq < slot.last_seq) {
@@ -1157,7 +1258,12 @@ fn show_opened(
         }
     }
     if (!std.mem.eql(u8, snapshot.session.id, id)) return error.BadMessage;
+    _ = app.warm_sessions.evict(id);
+    app.warm_sessions.complete_cold_switch(id);
     try app.show_current(id, &snapshot, built, kind);
+    if (before.len > 0 and !std.mem.eql(u8, before, id)) {
+        stash_warm(app, before, built, before_title, before_status);
+    }
     app.status.usage.enabled = client.serves(ymir_client.provider_usage.METHOD);
     app.set_status(id, snapshot.session.status);
     try install_queue_snapshot(app, arena, snapshot);
@@ -1410,49 +1516,116 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     for (values.settings) |setting| app.take_setting(setting);
 }
 
-fn more_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
-    const before = app.side.next_cursor() orelse return;
+fn more_sessions(app: *App, client: *Client, project: Project) Error!void {
+    _ = try begin_more_sessions_async(app, client, project);
+}
+
+/// Starts a non-blocking `project/sessions` page fetch for the sidebar's "More" button.
+/// Deduplicates in-flight requests for the same cursor.
+pub fn begin_more_sessions_async(app: *App, client: *Client, project: Project) Error!bool {
+    const before = app.side.next_cursor() orelse return false;
     const room = app_file.SESSIONS_MAX - app.session_count();
-    if (room == 0 or !client.serves(.@"project/sessions")) return;
+    if (room == 0 or !client.serves(.@"project/sessions")) return false;
+    if (client.has_async_tag(.more_sessions, before)) return false;
     // The cursor belongs to the group that got the first page, maybe not the app's folder.
     const group = app.side.next_group;
     const folder = app.side.projects[group].cwd.get();
     const owner: Project = if (folder.len > 0) .{ .root = folder } else project;
-    const page = try project_sessions(client, arena, owner, @min(room, SESSIONS_PAGE), before);
-    try app.append_sessions(page.sessions, group);
-    app.side.set_next_cursor(page.next);
-    const shown = &app.side.projects[group].shown;
-    shown.* = @max(shown.*, sidebar.PROJECT_ROWS) + sidebar.PROJECT_MORE;
+    const limit: u32 = @min(room, SESSIONS_PAGE);
+    const params: wire.ProjectSessionsParams = switch (owner) {
+        .id => |id| .{ .project = id, .limit = limit, .before = before },
+        .root => |root| .{ .root = root, .limit = limit, .before = before },
+    };
+    _ = client.begin_async(.more_sessions, .@"project/sessions", params, .{
+        .tag = before,
+        .aux_u8 = group,
+    }) catch |err| switch (err) {
+        error.Backlog => return false,
+        else => return err,
+    };
+    return true;
 }
 
-/// Puts the page of items before the first row of the open session or subagent tab above it.
+/// Starts a non-blocking `project/sessions` refresh for session title reconciliation.
+pub fn begin_project_sessions_async(app: *App, client: *Client, project: Project) Error!bool {
+    if (!client.serves(.@"project/sessions")) return false;
+    const tag: []const u8 = switch (project) {
+        .id => |id| id,
+        .root => |root| root,
+    };
+    if (client.has_async_tag(.project_sessions, tag)) return false;
+    const params: wire.ProjectSessionsParams = switch (project) {
+        .id => |id| .{ .project = id, .limit = SESSIONS_PAGE },
+        .root => |root| .{ .root = root, .limit = SESSIONS_PAGE },
+    };
+    _ = client.begin_async(.project_sessions, .@"project/sessions", params, .{
+        .tag = tag,
+    }) catch |err| switch (err) {
+        error.Backlog => return false,
+        else => {
+            try report_with(
+                app,
+                client,
+                .background,
+                .project,
+                .{ .method = .@"project/sessions" },
+                err,
+            );
+            return false;
+        },
+    };
+    return true;
+}
+
+/// Starts a non-blocking `session/items` page fetch for the open session or subagent tab.
+/// Deduplicates in-flight requests per `(id, target)`.
+pub fn begin_older_items_async(
+    app: *App,
+    client: *Client,
+    target: app_file.OlderTarget,
+) Error!bool {
+    const id, const timeline = switch (target) {
+        .session => .{ app.current() orelse return false, &app.timeline },
+        .subagent => blk: {
+            if (app.subagent_load.state != .ready) return false;
+            const loaded = app.subagent_loaded() orelse return false;
+            break :blk .{ loaded, &app.subagent_timeline };
+        },
+    };
+    const cursor = timeline.history_cursor() orelse return false;
+    if (!client.serves(.@"session/items")) return false;
+    const target_tag: u8 = @backingInt(target);
+    if (client.has_async_tag_u8(.session_items, id, target_tag)) return false;
+    _ = client.begin_async(
+        .session_items,
+        .@"session/items",
+        .{ .session = id, .before = cursor },
+        .{
+            .tag = id,
+            .aux = cursor,
+            .aux_u8 = target_tag,
+        },
+    ) catch |err| switch (err) {
+        error.Backlog => return false,
+        else => {
+            switch (target) {
+                .session => app.view.note_older_failed(),
+                .subagent => app.subagent_view.note_older_failed(),
+            }
+            return err;
+        },
+    };
+    return true;
+}
+
+/// Puts the page of items before the first row of the open session or subagent tab above it
+/// asynchronously via `Client.async_slots`.
 fn older_items(
     app: *App,
     client: *Client,
-    arena: Allocator,
     target: app_file.OlderTarget,
 ) Error!void {
-    const id, const timeline, const view = switch (target) {
-        .session => .{ app.current() orelse return, &app.timeline, &app.view },
-        .subagent => blk: {
-            if (app.subagent_load.state != .ready) return;
-            const loaded = app.subagent_loaded() orelse return;
-            break :blk .{ loaded, &app.subagent_timeline, &app.subagent_view };
-        },
-    };
-    const cursor = timeline.history_cursor() orelse return;
-    if (!client.serves(.@"session/items")) return;
-    const params: wire.ItemsParams = .{
-        .session = try arena.dupe(u8, id),
-        .before = try arena.dupe(u8, cursor),
-    };
-    const page = client.call(arena, .@"session/items", params) catch |err| {
-        view.note_older_failed();
-        return err;
-    };
-    view.clear_older_retry();
-    const added = try timeline.prepend(arena, page);
-    try view.prepend_rows(app.gpa, added);
+    _ = try begin_older_items_async(app, client, target);
 }
 
 /// True when a view queued a host call outside `app.intent` that `perform` will satisfy.
@@ -1568,6 +1741,7 @@ fn perform_intent(
         .restart_session => {
             const current = app.current() orelse return;
             const id = try arena.dupe(u8, current);
+            _ = app.warm_sessions.evict(id);
             try open_sidebar(app, client, arena, id);
             return;
         },
@@ -1612,8 +1786,8 @@ fn perform_intent(
                 return err;
             };
         },
-        .more_sessions => try more_sessions(app, client, arena, project),
-        .older_items => |target| try older_items(app, client, arena, target),
+        .more_sessions => try more_sessions(app, client, project),
+        .older_items => |target| try older_items(app, client, target),
         .fork_session => |index| if (index < app.session_count()) {
             const source = try arena.dupe(u8, app.session_id(index));
             const forked = try client.call(arena, .@"session/fork", .{
@@ -1747,11 +1921,14 @@ fn perform_intent(
     }
 }
 
-/// Send the Git request; only the host pump takes its result. Recorded sources stay local.
+/// Send the Git request via `async_slots`; only the host pump takes its result. Recorded sources
+/// stay local.
 fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = app.current() orelse return;
     if (app.diff.request) |*pending| {
-        if (pending.id == client.diff_id and pending.current(app)) {
+        if ((client.has_async_id(.vcs_diff, pending.id) or pending.id == client.diff_id) and
+            pending.current(app))
+        {
             pending.refresh_again = true;
             return;
         }
@@ -1759,12 +1936,41 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     app.diff.request = null;
     client.cancel_diff();
     if (app.diff.pick.recorded()) return load_recorded(app, arena);
-    const id = client.begin_diff(.{
-        .session = session,
-        .against = if (app.diff.pick == .uncommitted) "HEAD" else app.diff.base(),
-        .subagent = if (app.active_subagent_tab()) |tab| app.subagent_tab_id(tab) else null,
-    }) catch |err| return diff_failure(app, client, arena, err);
+    _ = try begin_vcs_diff_async(app, client, arena, session);
+}
+
+/// Dispatches a non-blocking `vcs/diff` RPC on `Client.async_slots` for `session`.
+pub fn begin_vcs_diff_async(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+) Error!bool {
+    const subagent: ?[]const u8 = if (app.active_subagent_tab()) |tab|
+        app.subagent_tab_id(tab)
+    else
+        null;
+    const id = client.begin_async(
+        .vcs_diff,
+        .@"vcs/diff",
+        .{
+            .session = session,
+            .against = if (app.diff.pick == .uncommitted) "HEAD" else app.diff.base(),
+            .subagent = subagent,
+        },
+        .{
+            .tag = session,
+            .aux = subagent orelse "",
+        },
+    ) catch |err| switch (err) {
+        error.Backlog => return false,
+        else => {
+            try diff_failure(app, client, arena, err);
+            return false;
+        },
+    };
     app.diff.request = .init(app, id);
+    return true;
 }
 
 fn diff_failure(app: *App, client: *Client, arena: Allocator, err: Error) Error!void {
@@ -1779,11 +1985,48 @@ fn diff_failure(app: *App, client: *Client, arena: Allocator, err: Error) Error!
     return err;
 }
 
+fn finish_vcs_diff_slot(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    view: ymir_client.client.AsyncSlotView,
+) Error!bool {
+    const pending = app.diff.request orelse {
+        client.cancel_async_id(view.id);
+        return false;
+    };
+    if (pending.id != view.id or !pending.current(app)) {
+        client.cancel_async_id(view.id);
+        if (pending.id == view.id) app.diff.request = null;
+        return false;
+    }
+    app.diff.request = null;
+    if (pending.refresh_again) {
+        client.cancel_async_id(view.id);
+        app.diff_pending = true;
+        return true;
+    }
+    const result = client.take_async(arena, view.id, .@"vcs/diff") catch |err| {
+        try diff_failure(app, client, arena, err);
+        return true;
+    };
+    try install_diff(app, arena, result);
+    return true;
+}
+
 fn finish_diff(app: *App, client: *Client, arena: Allocator) Error!bool {
     const pending = app.diff.request orelse {
         client.cancel_diff();
         return false;
     };
+    if (client.diff_id == null and client.has_async_id(.vcs_diff, pending.id)) {
+        if (!pending.current(app)) {
+            app.diff.request = null;
+            client.cancel_async_id(pending.id);
+            return true;
+        }
+        return false;
+    }
     if (pending.id != client.diff_id or !pending.current(app)) {
         app.diff.request = null;
         client.cancel_diff();
@@ -1803,7 +2046,6 @@ fn finish_diff(app: *App, client: *Client, arena: Allocator) Error!bool {
     try install_diff(app, arena, result.?);
     return true;
 }
-
 fn install_diff(app: *App, arena: Allocator, result: wire.Result(.@"vcs/diff")) Error!void {
     const files = try ymir_client.diff.files_from_result(
         arena,
@@ -2823,6 +3065,7 @@ fn btw_close(app: *App, client: *Client, arena: Allocator, project: Project) Err
     if (std.mem.eql(u8, current, side)) {
         try open(app, client, arena, parent);
     }
+    _ = app.warm_sessions.evict(side);
     _ = app.close_open(side);
     if (client.delivered_seq(side) != null) {
         _ = try client.unsubscribe(side);
@@ -2889,6 +3132,7 @@ fn end_request(app: *App, client: *Client, arena: Allocator, session: []const u8
         },
         else => |other| return other,
     };
+    _ = app.warm_sessions.evict(session);
     app.toasts.push(.info, "Session ended", (app.toasts.live_ms orelse 0) +| toasts_file.ERROR_MS);
 }
 
@@ -3089,6 +3333,7 @@ fn end_session(
         },
         else => |other| return other,
     };
+    _ = app.warm_sessions.evict(target);
     if (trash) {
         if (!client.serves(.@"x-ymir/session/trash")) {
             app.toasts.push_error("Move to Trash is not available on this host", now);
@@ -3675,7 +3920,8 @@ fn write_project_draft(
         else => return err,
     };
     if (is_mode) app.draft_mode = null;
-    try read_project_draft(app, client, arena, project);
+    app.take_setting(.{ .key = write.key, .value = write.value });
+    _ = try begin_project_draft_async(app, client, project);
     try remember_model(app, write.key, write.value);
     if (chosen == .model and write.value == .string) {
         if (std.mem.eql(u8, app.status.model(), write.value.string)) {
@@ -4768,6 +5014,7 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     const slot = app.queues.slot_for(event.session) orelse
         return apply_background(app, scratch, event);
     if (!slot.watching) return apply_background(app, scratch, event);
+    _ = app.warm_sessions.apply_live_event(scratch, event);
     if (slot.queue.needs_snapshot) {
         slot.last_seq = @max(slot.last_seq, event.seq orelse 0);
         return .ignored;
@@ -4852,8 +5099,8 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
 /// A session in the background with no queue to deliver: its sidebar row follows its turns and
 /// its title (src/gui/app_sessions_test.odin:50: its own turn.started turns its row Running).
 fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
+    const warm_changed = app.warm_sessions.apply_live_event(scratch, event);
     switch (event.type) {
-        .@"turn.started" => app.set_status(event.session, .running),
         .@"turn.completed" => app.set_status(event.session, .idle),
         .@"session.updated" => {
             const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
@@ -4878,7 +5125,7 @@ fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Chan
             app.update_background_subagent(owner, data) catch
                 app.composer.set_notice(.info, "Subagent list is partial", .{});
         },
-        else => return .ignored,
+        else => return if (warm_changed) .applied else .ignored,
     }
     return .applied;
 }
@@ -4925,6 +5172,9 @@ fn cancel_session_async(client: *Client) void {
         .session_read,
         .settings_read,
         .queue_list,
+        .session_items,
+        .vcs_diff,
+        .warm_delta_sync,
         .commands_list,
         .session_stats,
         .untitled_session_read,
@@ -4933,7 +5183,8 @@ fn cancel_session_async(client: *Client) void {
     for (kinds) |kind| client.cancel_async(kind);
 }
 
-fn begin_session_read_async(app: *App, client: *Client, id: []const u8) Error!void {
+/// Starts non-blocking `session/read` and `settings/read` RPCs for `id`, deduplicating per session.
+pub fn begin_session_read_async(app: *App, client: *Client, id: []const u8) Error!void {
     if (client.serves(.@"session/read") and !client.has_async_tag(.session_read, id)) {
         _ = client.begin_async(
             .session_read,
@@ -4952,26 +5203,94 @@ fn begin_session_read_async(app: *App, client: *Client, id: []const u8) Error!vo
             ),
         };
     }
-    if (client.serves(.@"settings/read") and !client.has_async_tag(.settings_read, id)) {
-        _ = client.begin_async(
-            .settings_read,
-            .@"settings/read",
-            .{ .session = id, .keys = &status_file.SETTING_KEYS },
-            .{ .tag = id },
-        ) catch |err| switch (err) {
-            error.Backlog => {},
-            else => try report_with(
+    _ = try begin_settings_read_async(app, client, id);
+}
+
+/// Starts a non-blocking `settings/read` RPC for `id`, deduplicating per session.
+pub fn begin_settings_read_async(app: *App, client: *Client, id: []const u8) Error!bool {
+    if (!client.serves(.@"settings/read")) return false;
+    if (client.has_async_tag(.settings_read, id)) return false;
+    _ = client.begin_async(
+        .settings_read,
+        .@"settings/read",
+        .{ .session = id, .keys = &status_file.SETTING_KEYS },
+        .{ .tag = id },
+    ) catch |err| switch (err) {
+        error.Backlog => return false,
+        else => {
+            try report_with(
                 app,
                 client,
                 .background,
                 .main,
                 .{ .method = .@"settings/read" },
                 err,
-            ),
-        };
-    }
+            );
+            return false;
+        },
+    };
+    return true;
 }
 
+/// Starts a non-blocking `queue/list` RPC for `id`, deduplicating per session.
+pub fn begin_queue_list_async(app: *App, client: *Client, id: []const u8) Error!bool {
+    if (!client.serves(.@"queue/list")) return false;
+    if (client.has_async_tag(.queue_list, id)) return false;
+    _ = client.begin_async(
+        .queue_list,
+        .@"queue/list",
+        .{ .session = id },
+        .{ .tag = id },
+    ) catch |err| switch (err) {
+        error.Backlog => return false,
+        else => {
+            try report_with(
+                app,
+                client,
+                .background,
+                .main,
+                .{ .method = .@"queue/list" },
+                err,
+            );
+            return false;
+        },
+    };
+    return true;
+}
+
+/// Starts a non-blocking project-level `settings/read` for draft launch settings.
+pub fn begin_project_draft_async(app: *App, client: *Client, project: Project) Error!bool {
+    if (!client.serves(.@"settings/read")) return false;
+    const tag: []const u8 = switch (project) {
+        .id => |id| id,
+        .root => |root| root,
+    };
+    if (client.has_async_tag(.project_draft_read, tag)) return false;
+    const params: wire.SettingsReadParams = switch (project) {
+        .id => |id| .{ .session = "", .project = id },
+        .root => |root| .{ .session = "", .root = root },
+    };
+    _ = client.begin_async(
+        .project_draft_read,
+        .@"settings/read",
+        params,
+        .{ .tag = tag },
+    ) catch |err| switch (err) {
+        error.Backlog => return false,
+        else => {
+            try report_with(
+                app,
+                client,
+                .background,
+                .project,
+                .{ .method = .@"settings/read" },
+                err,
+            );
+            return false;
+        },
+    };
+    return true;
+}
 fn begin_subagents_list_async(
     app: *App,
     client: *Client,
@@ -5345,12 +5664,14 @@ fn drain_subagent_diffs(app: *App, client: *Client, arena: Allocator) Error!bool
     }
     return changed;
 }
-
-fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
+pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) Error!bool {
     try client.poll_async_ready();
     // A lost link drops the subscribe of a sidebar open; the next attach restores the session.
     if (app.opening) |*opening| {
-        if (!client.has_async_tag(.session_subscribe, opening.text())) app.opening = null;
+        if (!client.has_async_tag(.session_subscribe, opening.text())) {
+            app.opening = null;
+            app.warm_sessions.cancel_hold();
+        }
     }
     var changed = false;
     var guard: usize = 0;
@@ -5403,6 +5724,7 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                 };
                 if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
                     for (values.settings) |setting| app.take_setting(setting);
+                    resolve_status_model_name(app);
                     changed = true;
                 };
             },
@@ -5454,7 +5776,198 @@ fn drain_async(app: *App, client: *Client, arena: Allocator, project: Project) E
                 // Its slot stays until the decode ends; the other replies wait with it.
                 if (app.snapshot_job != null) return changed;
             },
-            // The terminal client starts these calls; a slot of one here is dropped.
+            .warm_delta_sync => {
+                const current = app.current();
+                if (current == null or !std.mem.eql(u8, current.?, tag)) {
+                    try let_open_go(app, client, view.id, tag);
+                    continue;
+                }
+                const subscribed = client.take_async(
+                    arena,
+                    view.id,
+                    .@"session/subscribe",
+                ) catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .main,
+                        .{ .method = .@"session/subscribe" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (subscribed.snapshot) |snapshot| {
+                    if (std.mem.eql(u8, snapshot.session.id, tag)) {
+                        app.set_status(tag, snapshot.session.status);
+                        const hydrated = apply_snapshot_details(app, snapshot);
+                        if (hydrated) client.set_snapshot_hydrated(tag);
+                        if (snapshot.items.len > 0 and
+                            snapshot.snapshot_seq > app.timeline.last_seq)
+                        {
+                            var rebuilt: Timeline = .init(app.gpa);
+                            defer rebuilt.deinit();
+                            try rebuilt.load(arena, snapshot);
+                            std.mem.swap(Timeline, &app.timeline, &rebuilt);
+                        } else if (snapshot.snapshot_seq > app.timeline.last_seq) {
+                            app.timeline.last_seq = snapshot.snapshot_seq;
+                        }
+                        changed = true;
+                    }
+                }
+            },
+            .session_items => {
+                const target: app_file.OlderTarget = @fromBackingInt(@intCast(view.aux_u8));
+                const page = client.take_async(arena, view.id, .@"session/items") catch |err| {
+                    const still_current = switch (target) {
+                        .session => if (app.current()) |cur|
+                            std.mem.eql(u8, cur, tag)
+                        else
+                            false,
+                        .subagent => app.subagent_load.state == .ready and
+                            if (app.subagent_loaded()) |cur|
+                                std.mem.eql(u8, cur, tag)
+                            else
+                                false,
+                    };
+                    if (!still_current) continue;
+                    switch (target) {
+                        .session => app.view.note_older_failed(),
+                        .subagent => app.subagent_view.note_older_failed(),
+                    }
+                    const origin: ReportOrigin = switch (target) {
+                        .session => .main,
+                        .subagent => .{ .subagent = tag },
+                    };
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        origin,
+                        .{ .method = .@"session/items" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                switch (target) {
+                    .session => {
+                        const cur = app.current() orelse continue;
+                        if (!std.mem.eql(u8, cur, tag)) continue;
+                        const cursor = app.timeline.history_cursor() orelse continue;
+                        if (!std.mem.eql(u8, cursor, aux)) continue;
+                        app.view.clear_older_retry();
+                        const added = try app.timeline.prepend(arena, page);
+                        try app.view.prepend_rows(app.gpa, added);
+                        changed = true;
+                    },
+                    .subagent => {
+                        if (app.subagent_load.state != .ready) continue;
+                        const cur = app.subagent_loaded() orelse continue;
+                        if (!std.mem.eql(u8, cur, tag)) continue;
+                        const cursor = app.subagent_timeline.history_cursor() orelse continue;
+                        if (!std.mem.eql(u8, cursor, aux)) continue;
+                        app.subagent_view.clear_older_retry();
+                        const added = try app.subagent_timeline.prepend(arena, page);
+                        try app.subagent_view.prepend_rows(app.gpa, added);
+                        changed = true;
+                    },
+                }
+            },
+            .more_sessions => {
+                const group: u8 = view.aux_u8;
+                const page = client.take_async(
+                    arena,
+                    view.id,
+                    .@"project/sessions",
+                ) catch |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .project,
+                        .{ .method = .@"project/sessions" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (page.next) |next| {
+                    if (next.len == 0 or next.len > sidebar.CURSOR_BYTES_MAX or
+                        std.mem.eql(u8, next, tag))
+                    {
+                        try report_with(
+                            app,
+                            client,
+                            .background,
+                            .project,
+                            .{ .method = .@"project/sessions" },
+                            error.BadMessage,
+                        );
+                        changed = true;
+                        continue;
+                    }
+                }
+                if (group >= app.side.project_count or app.side.next_group != group) continue;
+                const cur_cursor = app.side.next_cursor() orelse continue;
+                if (!std.mem.eql(u8, cur_cursor, tag)) continue;
+                try app.append_sessions(page.sessions, group);
+                app.side.set_next_cursor(page.next);
+                const shown = &app.side.projects[group].shown;
+                shown.* = @max(shown.*, sidebar.PROJECT_ROWS) + sidebar.PROJECT_MORE;
+                changed = true;
+            },
+            .vcs_diff => {
+                if (finish_vcs_diff_slot(app, client, arena, view)) |finished| {
+                    if (finished) changed = true;
+                } else |err| {
+                    try report_with(app, client, .background, active_origin(app), .load_diff, err);
+                    changed = true;
+                }
+            },
+            .project_draft_read => {
+                const read = client.take_async(arena, view.id, .@"settings/read") catch |err| {
+                    if (err == error.Remote) {
+                        const kind = client.last_error.kind;
+                        if (kind == .method_not_found or kind == .not_found) continue;
+                    }
+                    try report_with(
+                        app,
+                        client,
+                        .background,
+                        .project,
+                        .{ .method = .@"settings/read" },
+                        err,
+                    );
+                    changed = true;
+                    continue;
+                };
+                if (app.current() != null) continue;
+                for (read.settings) |setting| app.take_setting(setting);
+                if (app.draft_mode) |mode| {
+                    app.status.current[status_file.MODE_SETTING] = @backingInt(mode);
+                }
+                const last = app.ui_state.settings.last_model;
+                if (app.status.model().len == 0 and last.len > 0) {
+                    app.take_setting(.{ .key = "model", .value = .{ .string = last } });
+                }
+                if (app.status.model().len > 0 and client.serves(.@"model/list") and
+                    client.catalog_id == null)
+                {
+                    client.begin_catalog_params(project_catalog_params(project)) catch |err|
+                        try report_with(
+                            app,
+                            client,
+                            .background,
+                            .project,
+                            .{ .method = .@"model/list" },
+                            err,
+                        );
+                    app.palette_load.project_catalog_gen = app.palette_load.generation;
+                }
+                changed = true;
+            },
             .files_find,
             .symbols_find,
             .request_respond,
@@ -5969,6 +6482,7 @@ pub fn freeze_deliveries(app: *App) void {
     app.open_details = null;
     app.open_palette_due = false;
     app.subagents_refresh_due = false;
+    app.warm_sessions.cancel_hold();
     app.diff.request = null;
     app.status.usage.connected(false);
     app.card.answered = false;
@@ -5980,7 +6494,6 @@ pub fn freeze_deliveries(app: *App) void {
         const q = &slot.queue;
         const busy = q.awaiting_steer or q.count != 0 or q.hold.kind != .none;
         if (slot.watching or pending != 0 or busy) {
-            q.needs_snapshot = true;
             q.due = false;
             if (active) slot.last_seq = app.timeline.last_seq;
         }

@@ -60,6 +60,7 @@ const start_view = @import("start_view.zig");
 const quick_switcher_file = @import("quick_switcher.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
 const SnapshotJob = @import("SnapshotJob.zig");
+pub const warm_sessions_mod = @import("warm_sessions.zig");
 const wire = ymir_client.wire;
 const queue_file = @import("queue.zig");
 const Allocator = std.mem.Allocator;
@@ -728,6 +729,8 @@ pub const App = struct {
     opening: ?session_views.Id = null,
     /// The decode of the subscribe reply of `opening`, off the UI thread.
     snapshot_job: ?SnapshotJob = null,
+    /// Bounded LRU cache of recent session timelines and 150 ms cold-switch hold state.
+    warm_sessions: warm_sessions_mod.Pool,
     open_palette_due: bool = false,
     palette_load: PaletteLoad = .{},
     subagents_refresh_due: bool = false,
@@ -826,6 +829,7 @@ pub const App = struct {
             .gpa = gpa,
             .timeline = .init(gpa),
             .subagent_timeline = .init(gpa),
+            .warm_sessions = .init(gpa),
             .diff = .{ .gpa = gpa },
             .git = .init(gpa),
             .subagents = .init(gpa),
@@ -841,6 +845,7 @@ pub const App = struct {
             .gpa = gpa,
             .timeline = .init(gpa),
             .subagent_timeline = .init(gpa),
+            .warm_sessions = .init(gpa),
             .diff = .{ .gpa = gpa },
             .git = .init(gpa),
             .subagents = .init(gpa),
@@ -859,6 +864,7 @@ pub const App = struct {
 
     pub fn deinit(app: *App) void {
         if (app.snapshot_job) |*job| job.deinit();
+        app.warm_sessions.deinit();
         for (app.views.items) |*view| view.deinit(app.gpa);
         app.views.deinit(app.gpa);
         for (app.session_panel_keeps.items) |*entry| entry.choices.deinit(app.gpa);
@@ -3034,6 +3040,36 @@ pub const App = struct {
         }
     }
 
+    /// Restores a warm cached session immediately without waiting on a subscribe snapshot.
+    /// `built` receives the previous timeline (which the caller may park or free).
+    pub fn show_warm(
+        app: *App,
+        id: []const u8,
+        built: *Timeline,
+        title: []const u8,
+        state: wire.SessionStatus,
+    ) (queue_file.Error || error{SessionIdTooLong})!void {
+        try app.switch_session(id, .existing);
+        app.agent_exited = false;
+        app.session_up = true;
+        std.mem.swap(Timeline, &app.timeline, built);
+        app.set_status(id, state);
+        app.keep_crumb_title(title);
+        for (app.timeline.rows.items(.kind), 0..) |kind, index| {
+            if (app.crumb_title_len != 0) break;
+            if (kind == .user_message) app.keep_crumb_title(app.timeline.row(@intCast(index)).body);
+        }
+    }
+
+    /// True while a cold session switch is within its 150 ms previous-frame hold window.
+    pub fn should_hold_previous(app: *const App, now_ms: u64) bool {
+        return app.warm_sessions.should_hold_previous(now_ms);
+    }
+
+    /// Trims cached warm sessions in response to OS memory pressure; returns estimated bytes freed.
+    pub fn trim_warm_sessions(app: *App, critical: bool) usize {
+        return app.warm_sessions.trim_under_pressure(critical);
+    }
     /// The first prompt can arrive after an empty snapshot. Use the changed rows, not the
     /// frame loop, to find it. One item event changes at most one user message.
     pub fn take_crumb_prompt(app: *App, since: u32) void {
@@ -8335,4 +8371,5 @@ test {
     _ = @import("HostStatus.zig");
     _ = @import("files_view.zig");
     _ = @import("quick_switcher.zig");
+    _ = @import("warm_sessions.zig");
 }

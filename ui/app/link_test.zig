@@ -2835,6 +2835,7 @@ test "subagent timeline: the tab opens with the auto tail and loads older items 
     try testing.expectEqual(app_file.Intent{ .older_items = .subagent }, app.intent);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
     try testing.expectEqualStrings("", app.composer.notice());
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_items);
 
     const req3 = try reader.interface.takeDelimiterExclusive('\n');
     reader.interface.toss(1);
@@ -2844,7 +2845,6 @@ test "subagent timeline: the tab opens with the auto tail and loads older items 
     try testing.expectEqual(80, app.subagent_timeline.row_count());
     try testing.expectEqual(0, app.timeline.row_count());
     try testing.expectEqualStrings("60", app.subagent_timeline.history_cursor().?);
-
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(40, app.subagent_view.line_at(app.subagent_view.last_first).row);
     try testing.expect(std.mem.find(u8, t.recorded(), "Subagent Q 100") != null);
@@ -2939,6 +2939,7 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_items);
     try testing.expectEqual(40, app.timeline.row_count());
 
     // Bounded exponential backoff: 1s, 2s, 4s, 8s, 16s without scrolling away.
@@ -2953,6 +2954,7 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
         _ = try t.settle(ctx, &app);
         try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
         try link.perform(&app, &client, scratch, .{ .id = "project" });
+        try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_items);
     }
 
     // Retry cap reached: staying at the top no longer schedules retries.
@@ -2968,6 +2970,7 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_items);
     try testing.expectEqual(80, app.timeline.row_count());
     try testing.expectEqualStrings("60", app.timeline.history_cursor().?);
 
@@ -2977,14 +2980,32 @@ test "link: failed older-page fetch retries on a timer with bounded backoff and 
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_items);
     try testing.expectEqual(80, app.timeline.row_count());
     _ = try t.settle(ctx, &app);
     t.clock_ms += 1000;
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent{ .older_items = .session }, app.intent);
     try link.perform(&app, &client, scratch, .{ .id = "project" });
+    try settle_async_kind(&app, &client, scratch, .{ .id = "project" }, .session_items);
     try testing.expectEqual(120, app.timeline.row_count());
     try testing.expectEqualStrings("20", app.timeline.history_cursor().?);
+}
+
+fn settle_async_kind(
+    app: *App,
+    client: *Client,
+    arena: std.mem.Allocator,
+    project: link.Project,
+    kind: ymir_client.client.AsyncKind,
+) !void {
+    for (0..OPEN_FRAMES_MAX) |_| {
+        _ = try link.drain_async(app, client, arena, project);
+        if (!client.has_async(kind)) return;
+        const handle = client.wait_handle() orelse return error.NotConnected;
+        _ = try ymir_client.Wake.wait_ready(handle, TIMEOUT_MS);
+    }
+    return error.Timeout;
 }
 
 fn push_turn_usage(
@@ -5051,4 +5072,362 @@ pub fn find_async_id(
         if (std.mem.eql(u8, slot.tag_buf[0..slot.tag_len], tag)) return slot.id;
     }
     return null;
+}
+
+test "link: async session/items deduplicates in-flight and discards stale replies" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "items-async", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"session/items");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const snap_a = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Snapshot,
+        arena,
+        "{\"snapshot_seq\":10,\"session\":{\"id\":\"s_a\",\"status\":\"idle\",\"last_seq\":10}," ++
+            "\"items\":[{\"id\":\"i_10\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Current A\"}}],\"history_cursor\":\"10\"}",
+        .{ .ignore_unknown_fields = true },
+    );
+    const snap_b = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Snapshot,
+        arena,
+        "{\"snapshot_seq\":2,\"session\":{\"id\":\"s_b\",\"status\":\"idle\",\"last_seq\":2}," ++
+            "\"items\":[{\"id\":\"i_b1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Current B\"}}],\"history_cursor\":\"2\"}",
+        .{ .ignore_unknown_fields = true },
+    );
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.load_current(arena, "s_a", &snap_a, .existing);
+
+    // First dispatch sends session/items non-blockingly; second dispatch deduplicates.
+    try testing.expect(try link.begin_older_items_async(&app, &client, .session));
+    try testing.expect(!try link.begin_older_items_async(&app, &client, .session));
+    const req_id = find_async_id(&client, .session_items, "s_a").?;
+    try testing.expectEqual(@as(i64, 1), req_id);
+
+    // User switches rapidly to s_b before s_a's reply arrives.
+    try app.load_current(arena, "s_b", &snap_b, .existing);
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[" ++
+            "{\"id\":\"i_old\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Stale A\"}}],\"next\":\"5\"}}\n",
+    );
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .session_items);
+    // Stale reply for s_a is discarded without mutating s_b's timeline.
+    try testing.expectEqual(@as(u32, 1), app.timeline.row_count());
+    try testing.expectEqualStrings("Current B", app.timeline.row(0).body);
+}
+
+test "link: async queue/list and settings/read deduplicate and discard stale replies" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "qs-async", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"queue/list");
+    client.served.insert(.@"settings/read");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+
+    // Dispatch queue/list and settings/read non-blockingly and verify dedup.
+    try testing.expect(try link.begin_queue_list_async(&app, &client, "s_1"));
+    try testing.expect(!try link.begin_queue_list_async(&app, &client, "s_1"));
+    try testing.expect(try link.begin_settings_read_async(&app, &client, "s_1"));
+    try testing.expect(!try link.begin_settings_read_async(&app, &client, "s_1"));
+    const q_id = find_async_id(&client, .queue_list, "s_1").?;
+    const s_id = find_async_id(&client, .settings_read, "s_1").?;
+    var writer = peer.writer(io, &.{});
+    var buf: [512]u8 = undefined;
+    const replies = try std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"queue\":[" ++
+            "{{\"id\":\"q_1\",\"text\":\"queued msg\",\"mode\":\"queue\"}}]}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"settings\":[" ++
+            "{{\"key\":\"thinking\",\"scope\":\"session\",\"value\":\"high\"}}]}}}}\n",
+        .{ q_id, s_id },
+    );
+    try writer.interface.writeAll(replies);
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .queue_list);
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .settings_read);
+    try testing.expectEqual(@as(u32, 1), app.pending.count);
+    const status_file = @import("status.zig");
+    try testing.expectEqualStrings(
+        "high",
+        app.status.value_name(status_file.THINKING_SETTING).?,
+    );
+
+    // Switch away before a new queue/list + settings/read reply arrives: stale replies are dropped.
+    try testing.expect(try link.begin_queue_list_async(&app, &client, "s_1"));
+    try testing.expect(try link.begin_settings_read_async(&app, &client, "s_1"));
+    const stale_q = find_async_id(&client, .queue_list, "s_1").?;
+    const stale_s = find_async_id(&client, .settings_read, "s_1").?;
+    try app.set_current("s_2");
+
+    const stale_replies = try std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"queue\":[" ++
+            "{{\"id\":\"q_stale\",\"text\":\"should not land\",\"mode\":\"queue\"}}]}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"settings\":[" ++
+            "{{\"key\":\"thinking\",\"scope\":\"session\",\"value\":\"low\"}}]}}}}\n",
+        .{ stale_q, stale_s },
+    );
+    try writer.interface.writeAll(stale_replies);
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .queue_list);
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .settings_read);
+    try testing.expectEqual(@as(u32, 0), app.pending.count);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        app.status.value_name(status_file.THINKING_SETTING),
+    );
+}
+
+test "link: async project/sessions pagination and project draft read discard stale replies" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "proj-async", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"project/sessions");
+    client.served.insert(.@"settings/read");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_1", .title = "First", .status = .idle },
+    });
+    app.side.set_next_cursor("cur_1");
+    app.side.next_group = 0;
+
+    // Trigger .more_sessions via intent: returns non-blockingly and deduplicates.
+    app.intent = .more_sessions;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    try testing.expect(!try link.begin_more_sessions_async(&app, &client, .{ .id = "p_1" }));
+    const more_id = find_async_id(&client, .more_sessions, "cur_1").?;
+
+    // Start async project draft read while on start view (no open session).
+    try testing.expect(try link.begin_project_draft_async(&app, &client, .{ .id = "p_1" }));
+    try testing.expect(!try link.begin_project_draft_async(&app, &client, .{ .id = "p_1" }));
+    const draft_id = find_async_id(&client, .project_draft_read, "p_1").?;
+
+    var writer = peer.writer(io, &.{});
+    var buf: [512]u8 = undefined;
+    const replies = try std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessions\":[" ++
+            "{{\"id\":\"s_2\",\"title\":\"Second\",\"status\":\"idle\"}}]," ++
+            "\"next\":\"cur_2\"}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"settings\":[" ++
+            "{{\"key\":\"model\",\"scope\":\"project\",\"value\":\"fake/draft\"}}]}}}}\n",
+        .{ more_id, draft_id },
+    );
+    try writer.interface.writeAll(replies);
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .more_sessions);
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .project_draft_read);
+    try testing.expectEqual(@as(u32, 2), app.session_count());
+    try testing.expectEqualStrings("cur_2", app.side.next_cursor().?);
+    try testing.expectEqualStrings("fake/draft", app.status.model());
+
+    // A stale project draft reply arriving after opening a session is discarded.
+    try testing.expect(try link.begin_project_draft_async(&app, &client, .{ .id = "p_1" }));
+    const stale_draft_id = find_async_id(&client, .project_draft_read, "p_1").?;
+    try app.set_current("s_2");
+    const stale_reply = try std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"settings\":[" ++
+            "{{\"key\":\"model\",\"scope\":\"project\",\"value\":\"stale/model\"}}]}}}}\n",
+        .{stale_draft_id},
+    );
+    try writer.interface.writeAll(stale_reply);
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .project_draft_read);
+    try testing.expectEqualStrings("", app.status.model());
+}
+
+test "link: async vcs/diff routes via async_slots and discards stale reply on session switch" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "diff-async", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"vcs/diff");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_a");
+    app.diff.pick = .uncommitted;
+
+    // Trigger load_diff via intent -> dispatched on async_slots as .vcs_diff.
+    app.intent = .load_diff;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+    const diff_id = find_async_id(&client, .vcs_diff, "s_a").?;
+    try testing.expect(client.diff_wait_ms() != null);
+    // Switch session to s_b before s_a's diff arrives: stale reply must be discarded.
+    try app.set_current("s_b");
+    var writer = peer.writer(io, &.{});
+    var reply_buf: [512]u8 = undefined;
+    const stale_diff = try std.fmt.bufPrint(
+        &reply_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"diff\":\"\"," ++
+            "\"files\":[{{\"path\":\"stale.zig\",\"status\":\"modified\",\"added\":1}}]}}}}\n",
+        .{diff_id},
+    );
+    try writer.interface.writeAll(stale_diff);
+    try settle_async_kind(&app, &client, arena, .{ .id = "p_1" }, .vcs_diff);
+    try testing.expectEqual(@as(u32, 0), app.diff.count);
+}
+
+test "link: warm session cache hit restores instantly without blocking IPC and runs delta sync" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "warm-hit", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"session/subscribe");
+    client.served.insert(.@"session/unsubscribe");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_1", .title = "Session One", .status = .idle },
+        .{ .id = "s_2", .title = "Session Two", .status = .idle },
+    });
+
+    var writer = peer.writer(io, &.{});
+    var req_buf: [2048]u8 = undefined;
+    var reader = peer.reader(io, &req_buf);
+
+    // 1. Cold open s_1 (id 1): arms 150 ms hold (no previous session yet) and settles.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":2,\"snapshot\":{" ++
+            "\"snapshot_seq\":2,\"session\":{\"id\":\"s_1\",\"title\":\"Session One\"," ++
+            "\"status\":\"idle\",\"last_seq\":2},\"items\":[" ++
+            "{\"id\":\"i_1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Hello from S1\"}}]}}}\n",
+    );
+    try open_now(&app, &client, arena, "s_1");
+    try testing.expectEqualStrings("s_1", app.current().?);
+    try testing.expectEqual(@as(u32, 1), app.timeline.row_count());
+    _ = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+
+    // 2. Cold switch s_1 -> s_2 at t = 1000 ms: holds s_1 for 150 ms before s_2 arrives.
+    app.toasts.live_ms = 1000;
+    try link.open_sidebar(&app, &client, arena, "s_2");
+    try testing.expect(app.should_hold_previous(1000));
+    try testing.expect(app.should_hold_previous(1149));
+    try testing.expect(!app.should_hold_previous(1150));
+    try testing.expectEqualStrings("s_1", app.current().?);
+    try testing.expectEqualStrings("s_2", app.warm_sessions.pending_target().?);
+
+    // s_2 subscribe reply arrives -> hold clears, s_1 is stashed in warm_sessions.
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"s_2\",\"title\":\"Session Two\"," ++
+            "\"status\":\"idle\",\"last_seq\":1},\"items\":[" ++
+            "{\"id\":\"i_2\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Hello from S2\"}}]}}}\n",
+    );
+    try settle_open(&app, &client, arena);
+    try testing.expect(!app.should_hold_previous(1050));
+    try testing.expectEqualStrings("s_2", app.current().?);
+    try testing.expect(app.warm_sessions.contains("s_1"));
+    _ = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+
+    // 3. Warm switch s_2 -> s_1 WITHOUT writing ANY host reply yet!
+    // Must restore s_1's timeline immediately with zero blocking IPC and stash s_2.
+    try link.open_sidebar(&app, &client, arena, "s_1");
+    try testing.expectEqual(@as(?@TypeOf(app.opening.?), null), app.opening);
+    try testing.expect(!app.should_hold_previous(1050));
+    try testing.expectEqualStrings("s_1", app.current().?);
+    try testing.expectEqual(@as(u32, 1), app.timeline.row_count());
+    try testing.expectEqualStrings("Hello from S1", app.timeline.row(0).body);
+    try testing.expect(app.warm_sessions.contains("s_2"));
+
+    // Verify background delta sync went out with after_seq=2 and snapshot="none".
+    const delta_req = try reader.interface.takeDelimiterExclusive('\n');
+    reader.interface.toss(1);
+    try testing.expect(std.mem.find(u8, delta_req, "\"method\":\"session/subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, delta_req, "\"after_seq\":2") != null);
+    try testing.expect(std.mem.find(u8, delta_req, "\"snapshot\":\"none\"") != null);
+
+    // Delta reply + new live event arrive after the warm restore and reconcile seamlessly.
+    const delta_id = find_async_id(&client, .warm_delta_sync, "s_1").?;
+    var buf: [512]u8 = undefined;
+    const delta_reply = try std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"last_seq\":3}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"s_1\"," ++
+            "\"seq\":3,\"type\":\"item.completed\",\"data\":{{\"id\":\"i_3\"," ++
+            "\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"data\":{{\"text\":\"Delta reply\"}}}}}}}}\n",
+        .{delta_id},
+    );
+    try writer.interface.writeAll(delta_reply);
+    try settle_async_kind(&app, &client, arena, .{ .root = "/repo" }, .warm_delta_sync);
+    // Pump the live event right after the delta reply.
+    for (0..20) |_| {
+        if (app.timeline.row_count() >= 2) break;
+        _ = try link.read_connected(&app, &client, arena, .{ .root = "/repo" });
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expectEqual(@as(u32, 2), app.timeline.row_count());
+    try testing.expectEqualStrings("Delta reply", app.timeline.row(1).body);
 }
