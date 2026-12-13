@@ -10,6 +10,7 @@ const schema = @import("../store/schema.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 const hint_module = @import("../codemode/hint.zig");
 const project_notes = @import("../harness/project_notes.zig");
+const paths = @import("../platform/paths.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 pub const Stop = *const std.atomic.Value(bool);
@@ -207,6 +208,7 @@ fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
 
 const SessionTarget = struct {
     path: []const u8,
+    own_session: bool = false,
     cross: bool = false,
     cross_head: []const u8 = "",
     source: ?peer.Source = null,
@@ -545,8 +547,8 @@ fn target_of(
     };
     if (std.ascii.endsWithIgnoreCase(name, ".db")) {
         if (project_hint.len > 0) return error.UnregisteredFile;
-        if (try state_file(place, io, arena, name)) |state| {
-            return .{ .target = .{ .ymir = state } };
+        if (try registered_state_target(place, io, arena, name)) |registered| {
+            return .{ .target = registered };
         }
         return .{ .target = .{ .external = try external_path(arena, place.caller.cwd, name) } };
     }
@@ -557,32 +559,83 @@ fn target_of(
     };
 }
 
-/// The state folder's ymir.db when `name` is a path of that file. Null: another file.
-fn state_file(
+const RegisteredDb = enum {
+    ymir,
+    project,
+    planner,
+    session,
+
+    fn file_name(kind: RegisteredDb) []const u8 {
+        return switch (kind) {
+            inline else => |tag| @tagName(tag) ++ ".db",
+        };
+    }
+};
+
+/// Expands a leading `~/` or `~\` using the OS account home (falling back to the parent of
+/// `place.ymir`'s `.ymir` folder if OS account home lookup fails).
+fn expand_home(place: Query.Place, arena: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
+    if (name.len < 2 or name[0] != '~' or (name[1] != '/' and name[1] != '\\')) return name;
+    const tail = name[2..];
+    if (paths.account_home(arena)) |home| {
+        if (home.len > 0) return try std.fs.path.join(arena, &.{ home, tail });
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+    const state = place.ymir orelse return null;
+    const ymir_dir = std.fs.path.dirname(state.filename()) orelse return null;
+    const home = std.fs.path.dirname(ymir_dir) orelse return null;
+    if (home.len == 0) return null;
+    return try std.fs.path.join(arena, &.{ home, tail });
+}
+
+/// Matches `name` (after expanding a leading `~/` or `~\`) against the canonical paths of the
+/// registered state databases (`ymir`, `project`, `planner`, and caller's own `session`).
+/// Any unregistered copy at a different path returns null and falls through to `external_path`.
+fn registered_state_target(
     place: Query.Place,
     io: std.Io,
     arena: Allocator,
     name: []const u8,
-) Error!?sqlite.Db {
-    const state = place.ymir orelse return null;
-    const registered = state.filename();
-    if (registered.len == 0) return null;
+) Error!?Target {
     if (std.mem.findScalar(u8, name, 0) != null) return null;
+    const expanded = (try expand_home(place, arena, name)) orelse return null;
     const path = std.fs.path;
-    if (!path.isAbsolute(name) and !path.isAbsolute(place.caller.cwd)) return null;
-    const parts: []const []const u8 = if (path.isAbsolute(name))
-        &.{name}
+    if (!path.isAbsolute(expanded) and !path.isAbsolute(place.caller.cwd)) return null;
+    const parts: []const []const u8 = if (path.isAbsolute(expanded))
+        &.{expanded}
     else
-        &.{ place.caller.cwd, name };
-    const paths = [_][]const u8{ try path.resolveAlloc(arena, parts), registered };
-    var files: [paths.len][]const u8 = undefined;
-    for (paths, &files) |given, *file| {
-        file.* = canonical_path(io, arena, given) catch |err| switch (err) {
-            error.UnregisteredFile => return null,
+        &.{ place.caller.cwd, expanded };
+    const candidate_abs = try path.resolveAlloc(arena, parts);
+    const candidate = canonical_path(io, arena, candidate_abs) catch |err| switch (err) {
+        error.UnregisteredFile => return null,
+        else => |rest| return rest,
+    };
+    const candidate_base = path.basename(candidate);
+    for (std.enums.values(RegisteredDb)) |kind| {
+        if (!std.ascii.eqlIgnoreCase(candidate_base, kind.file_name())) continue;
+        const registered: []const u8 = switch (kind) {
+            .ymir => if (place.ymir) |state| state.filename() else "",
+            .project => place.project.filename(),
+            .planner => place.planner.filename(),
+            .session => place.session,
+        };
+        if (registered.len == 0) continue;
+        const reg_canon = canonical_path(io, arena, registered) catch |err| switch (err) {
+            error.UnregisteredFile => continue,
             else => |rest| return rest,
         };
+        if (std.mem.eql(u8, candidate, reg_canon)) {
+            return switch (kind) {
+                .ymir => .{ .ymir = place.ymir.? },
+                .project => .project,
+                .planner => .planner,
+                .session => .{ .session = .{ .path = place.session, .own_session = true } },
+            };
+        }
     }
-    return if (std.mem.eql(u8, files[0], files[1])) state else null;
+    return null;
 }
 
 // Accept only checkout paths. Screen both the request and the resolved path before opening.
@@ -723,6 +776,7 @@ const SNAPSHOT_SIZE = "PRAGMA page_size=4096; PRAGMA max_page_count=16384";
 const SNAPSHOT_ROWS_MAX = 1_000_000;
 const ScopedKind = enum { project, planner };
 const SourceSchema = enum { main, project, source };
+const CopyMode = enum { query, schema_only, all_rows };
 
 fn snapshot_plans(comptime source: SourceSchema) [:0]const u8 {
     const database = @tagName(source);
@@ -756,6 +810,7 @@ fn snapshot(
     arena: Allocator,
     kind: ScopedKind,
     args: DbArgs,
+    mode: CopyMode,
 ) Error!void {
     try connection.exec(SNAPSHOT_SIZE);
     try snapshot_scope(connection, place);
@@ -766,7 +821,7 @@ fn snapshot(
         try connection.exec(snapshot_plans(.source));
     }
     const database: SourceSchema = if (kind == .planner) .source else .project;
-    try copy_tables(connection, connection, arena, database, kind, args);
+    try copy_tables(connection, connection, arena, database, kind, args, mode);
     // No source file or scope table remains accessible when the user prepares SQL.
     if (kind == .planner) try connection.exec("DETACH DATABASE source");
     try connection.exec("DETACH DATABASE project; DROP TABLE temp.ymir_scope; " ++
@@ -780,13 +835,14 @@ fn snapshot_state(
     arena: Allocator,
     state: sqlite.Db,
     args: DbArgs,
+    mode: CopyMode,
 ) Error!void {
     const path = state.filename();
     if (path.len == 0) return error.UnregisteredFile;
     try connection.exec(SNAPSHOT_SIZE);
     try snapshot_scope(connection, place);
     try Query.attach(connection, "ATTACH DATABASE ? AS source", path);
-    try copy_tables_with_rules(connection, connection, arena, .source, YMIR_RULES, args);
+    try copy_tables_with_rules(connection, connection, arena, .source, YMIR_RULES, args, mode);
     // No source file or scope table remains accessible when the user prepares SQL.
     try connection.exec("DETACH DATABASE source; DETACH DATABASE project; " ++
         "DROP TABLE temp.ymir_scope; DROP TABLE temp.ymir_plans");
@@ -798,8 +854,8 @@ fn snapshot_cross_project(
     arena: Allocator,
     target: ProjectTarget,
     args: DbArgs,
+    mode: CopyMode,
 ) Error!void {
-    try connection.exec(SNAPSHOT_SIZE);
     try connection.exec("CREATE TEMP TABLE ymir_scope(id TEXT PRIMARY KEY); " ++
         "CREATE TEMP TABLE ymir_plans(id INTEGER PRIMARY KEY)");
     const project_path = try std.fs.path.join(arena, &.{ target.local, "project.db" });
@@ -849,6 +905,7 @@ fn snapshot_cross_project(
         database,
         if (target.kind == .planner) PLANNER_RULES else CROSS_PROJECT_RULES,
         args,
+        mode,
     );
     if (target.kind == .planner) try connection.exec("DETACH DATABASE source");
     try connection.exec("DETACH DATABASE project; DROP TABLE temp.ymir_scope; " ++
@@ -862,6 +919,7 @@ fn copy_tables(
     database: SourceSchema,
     kind: ScopedKind,
     args: DbArgs,
+    mode: CopyMode,
 ) Error!void {
     return copy_tables_with_rules(
         destination,
@@ -870,6 +928,7 @@ fn copy_tables(
         database,
         if (kind == .planner) PLANNER_RULES else PROJECT_RULES,
         args,
+        mode,
     );
 }
 
@@ -880,13 +939,39 @@ fn copy_tables_with_rules(
     database: SourceSchema,
     rules: []const Rule,
     args: DbArgs,
+    mode: CopyMode,
 ) Error!void {
-    const words = if (args.schema) "" else try std.ascii.allocLowerString(arena, args.sql);
-    for (rules) |rule| {
-        if (!args.schema and !has_word(words, rule.name)) continue;
-        if (try ordinary_table(source, @tagName(database), rule.name)) {
-            try materialize(destination, source, arena, database, rule);
-        }
+    switch (mode) {
+        .schema_only => {
+            for (rules) |rule| {
+                if (try ordinary_table(source, @tagName(database), rule.name)) {
+                    try materialize_schema(destination, source, arena, database, rule);
+                }
+            }
+        },
+        .all_rows => {
+            for (rules) |rule| {
+                if (try ordinary_table(source, @tagName(database), rule.name)) {
+                    try materialize(destination, source, arena, database, rule);
+                }
+            }
+        },
+        .query => {
+            const words = try std.ascii.allocLowerString(arena, args.sql);
+            const wants_catalog = has_word(words, "sqlite_master") or
+                has_word(words, "sqlite_schema");
+            for (rules) |rule| {
+                const by_name = has_word(words, rule.name);
+                if (!by_name and !wants_catalog) continue;
+                if (try ordinary_table(source, @tagName(database), rule.name)) {
+                    if (by_name) {
+                        try materialize(destination, source, arena, database, rule);
+                    } else {
+                        try materialize_schema(destination, source, arena, database, rule);
+                    }
+                }
+            }
+        },
     }
 }
 
@@ -948,6 +1033,25 @@ fn project_columns(
         }
     }
     return .{ .names = projection.written(), .sequence_key_end = key_end };
+}
+
+fn materialize_schema(
+    destination: sqlite.Db,
+    source: sqlite.Db,
+    arena: Allocator,
+    database: SourceSchema,
+    rule: Rule,
+) Error!void {
+    const columns = try project_columns(source, arena, database, rule.name);
+    if (columns.names.len == 0) return;
+    const end = columns.sequence_key_end orelse columns.names.len;
+    const key = if (columns.sequence_key_end != null)
+        " INTEGER PRIMARY KEY AUTOINCREMENT"
+    else
+        "";
+    try destination.exec(try arena.printSentinel("CREATE TABLE main.\"{s}\" ({s}{s}{s})", .{
+        rule.name, columns.names[0..end], key, columns.names[end..],
+    }, 0));
 }
 
 fn materialize(
@@ -1213,29 +1317,31 @@ fn read_db(
     };
     defer connection.close();
     try budget.install(connection);
+    const copy_mode: CopyMode = if (args.schema) .schema_only else .query;
     const policy: Policy = switch (target) {
         .project, .planner => scoped: {
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
             const kind: ScopedKind = if (target == .planner) .planner else .project;
-            try snapshot(connection, place, arena, kind, args);
+            try snapshot(connection, place, arena, kind, args, copy_mode);
             break :scoped .snapshot;
         },
         .cross_project => |pt| cross_proj: {
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
-            try snapshot_cross_project(connection, io, arena, pt, args);
+            try snapshot_cross_project(connection, io, arena, pt, args, copy_mode);
             break :cross_proj .snapshot;
         },
         .ymir => |state| state: {
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
-            try snapshot_state(connection, place, arena, state, args);
+            try snapshot_state(connection, place, arena, state, args, copy_mode);
             break :state .snapshot;
         },
         .session => |session| session: {
             try connection.exec("BEGIN");
-            try verify_session(place, connection, args.name);
+            const owner_name = if (session.own_session) "session" else args.name;
+            try verify_session(place, connection, owner_name);
             break :session if (session.cross) .cross_session else .session;
         },
         .external => unreachable,
@@ -1360,7 +1466,8 @@ fn read_path(
                 try Query.attach(source, "ATTACH DATABASE ? AS source", planner);
                 try source.exec(snapshot_plans(.source));
             }
-            try copy_tables(workspace, source, arena, .main, scoped, args);
+            const copy_mode: CopyMode = if (args.schema) .schema_only else .query;
+            try copy_tables(workspace, source, arena, .main, scoped, args, copy_mode);
             try workspace.exec("COMMIT");
             return execute_db(workspace, io, arena, args, .snapshot, failing, "", null);
         },
@@ -1447,7 +1554,7 @@ pub fn open_admitted_db(
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
             const kind: ScopedKind = if (target == .planner) .planner else .project;
-            try snapshot(connection, place, arena, kind, args);
+            try snapshot(connection, place, arena, kind, args, .all_rows);
             return .{ .opened = .{
                 .connection = connection,
                 .policy = .snapshot,
@@ -1460,7 +1567,7 @@ pub fn open_admitted_db(
             try budget.install(connection);
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
-            try snapshot_cross_project(connection, io, arena, pt, args);
+            try snapshot_cross_project(connection, io, arena, pt, args, .all_rows);
             return .{ .opened = .{
                 .connection = connection,
                 .policy = .snapshot,
@@ -1476,7 +1583,7 @@ pub fn open_admitted_db(
             try budget.install(connection);
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
-            try snapshot_state(connection, place, arena, state, args);
+            try snapshot_state(connection, place, arena, state, args, .all_rows);
             return .{ .opened = .{
                 .connection = connection,
                 .policy = .snapshot,
@@ -1488,7 +1595,8 @@ pub fn open_admitted_db(
             errdefer connection.close();
             try budget.install(connection);
             try connection.exec("BEGIN");
-            try verify_session(place, connection, db_name);
+            const owner_name = if (session.own_session) "session" else db_name;
+            try verify_session(place, connection, owner_name);
             const policy: Policy = if (session.cross) .cross_session else .session;
             const stat = try file_identity(io, session.path);
             return .{ .opened = .{
@@ -1564,7 +1672,7 @@ fn open_admitted_path(
                 try Query.attach(source, "ATTACH DATABASE ? AS source", planner);
                 try source.exec(snapshot_plans(.source));
             }
-            try copy_tables(workspace, source, arena, .main, scoped, args);
+            try copy_tables(workspace, source, arena, .main, scoped, args, .all_rows);
             try workspace.exec("COMMIT");
             source.close();
             return .{ .opened = .{
@@ -4324,6 +4432,192 @@ test "db read: session DB allows PRAGMA table_info and json_each on allowed tabl
     );
     try testing.expect(!cross_item.failed);
     try testing.expect(std.mem.find(u8, cross_item.text, "data") != null);
+}
+test "db read: registered state paths via tilde and worktree cwd, schema_only avoids TooBig, sqlite_master lists tables" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    try tmp.dir.createDirPath(io, ".ymir/local/runs/s_1");
+    try tmp.dir.createDirPath(io, ".ymir/local/worktrees/yw_sub");
+    try tmp.dir.createDirPath(io, "state/.ymir");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const wt_cwd = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", "yw_sub" });
+
+    const project_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, ".ymir", "local", "project.db" }),
+        0,
+    );
+    var project_db = try sqlite.Db.open(project_path, .read_write_create);
+    defer project_db.close();
+    for (schema.of(.project).objects) |object| try project_db.exec(object.sql);
+    try project_db.exec(
+        \\INSERT INTO run(id,parent,name,state,created,data,session,plan,step,answer)
+        \\  VALUES ('s_1', 'sup:s_1', 'main', 'running', 1, '{}', 's_1', '', 0, '');
+    );
+
+    const planner_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, ".ymir", "local", "planner.db" }),
+        0,
+    );
+    var planner_db = try sqlite.Db.open(planner_path, .read_write_create);
+    defer planner_db.close();
+    for (schema.of(.planner).objects) |object| try planner_db.exec(object.sql);
+    try planner_db.exec(
+        "INSERT INTO plan(id, cwd, session, title, state, created, updated) " ++
+            "VALUES (1, '/p', 's_1', 'p1', 1, 1, 1)",
+    );
+    const ymir_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "state", ".ymir", "ymir.db" }),
+        0,
+    );
+    var ymir_db = try sqlite.Db.open(ymir_path, .read_write_create);
+    defer ymir_db.close();
+    for (schema.of(.ymir).objects) |object| try ymir_db.exec(object.sql);
+    try ymir_db.exec("INSERT INTO kv(key, value, at) VALUES ('state', CAST('ok' AS BLOB), 1)");
+
+    const session_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, ".ymir", "local", "runs", "s_1", "session.db" }),
+        0,
+    );
+    {
+        var sdb = try sqlite.Db.open(session_path, .read_write_create);
+        defer sdb.close();
+        try sdb.exec(
+            \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+            \\INSERT INTO meta(k, id) VALUES (0, 's_1');
+            \\CREATE TABLE item(id INTEGER PRIMARY KEY, data TEXT);
+            \\INSERT INTO item(id, data) VALUES (1, 'hello-own-session');
+        );
+    }
+
+    // Unregistered copy of project.db placed inside the worktree must stay refused.
+    const copy_path = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ wt_cwd, "copy_project.db" }),
+        0,
+    );
+    {
+        var copy_db = try sqlite.Db.open(copy_path, .read_write_create);
+        defer copy_db.close();
+        for (schema.of(.project).objects) |object| try copy_db.exec(object.sql);
+    }
+
+    const place: Query.Place = .{
+        .project = project_db,
+        .planner = planner_db,
+        .session = session_path,
+        .ymir = ymir_db,
+        .caller = .{ .id = "s_1", .session = "s_1", .cwd = wt_cwd },
+    };
+
+    // 1. Tilde path to ymir.db resolves via OS account home and reads kv.
+    if (@import("../platform/paths.zig").account_home(arena)) |acct| {
+        const rel = relative_child(acct, ymir_path) orelse blk: {
+            var buf: std.ArrayList(u8) = .empty;
+            var it = std.mem.tokenizeAny(u8, acct, "/\\");
+            while (it.next() != null) try buf.appendSlice(arena, "../");
+            try buf.appendSlice(arena, std.mem.trimStart(u8, ymir_path, "/\\"));
+            break :blk buf.items;
+        };
+        const tilde_path = try std.mem.concat(arena, u8, &.{ "~/", rel });
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .name = tilde_path,
+            .sql = "SELECT key, value FROM kv WHERE key='state'",
+        }, .{});
+        const res = try db(place, io, arena, req, &stop, null, .{});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "ok") != null);
+    } else |_| {}
+    // 2. From a worktree cwd, passing registered project.db, planner.db, and own session.db works.
+    {
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .name = project_path,
+            .sql = "SELECT id FROM run",
+        }, .{});
+        const res = try db(place, io, arena, req, &stop, null, .{});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "s_1") != null);
+    }
+    {
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .name = planner_path,
+            .sql = "SELECT title FROM plan",
+        }, .{});
+        const res = try db(place, io, arena, req, &stop, null, .{});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "p1") != null);
+    }
+    {
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .name = session_path,
+            .sql = "SELECT data FROM item",
+        }, .{});
+        const res = try db(place, io, arena, req, &stop, null, .{});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "hello-own-session") != null);
+    }
+
+    // 3. Unregistered copy of project.db is still refused.
+    {
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .name = copy_path,
+            .sql = "SELECT id FROM run",
+        }, .{});
+        const res = try db(place, io, arena, req, &stop, null, .{});
+        try testing.expect(res.failed);
+    }
+
+    // Insert a >VALUE_BYTES_MAX blob into ymir.db kv before testing schema=true and sqlite_master.
+    const huge = try arena.alloc(u8, VALUE_BYTES_MAX + 64);
+    @memset(huge, 'x');
+    {
+        var ins = try ymir_db.prepare("INSERT INTO kv(key, value, at) VALUES ('big', ?1, 2)");
+        defer ins.finalize();
+        try ins.bind_blob(1, huge);
+        _ = try ins.step();
+    }
+    // 4. db{name="ymir", schema=true} succeeds even when kv has a >VALUE_BYTES_MAX blob.
+    {
+        const res = try db(
+            place,
+            io,
+            arena,
+            "{\"name\":\"ymir\",\"schema\":true}",
+            &stop,
+            null,
+            .{},
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "kv:") != null);
+        try testing.expect(std.mem.find(u8, res.text, "queue:") != null);
+    }
+
+    // 5. SELECT name FROM sqlite_master lists readable tables without copying rows.
+    {
+        const res = try db(
+            place,
+            io,
+            arena,
+            "{\"name\":\"ymir\",\"sql\":" ++
+                "\"SELECT name FROM sqlite_master WHERE type='table' ORDER BY name\"}",
+            &stop,
+            null,
+            .{},
+        );
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "kv") != null);
+        try testing.expect(std.mem.find(u8, res.text, "queue") != null);
+        try testing.expect(std.mem.find(u8, res.text, "usage_ledger") != null);
+    }
 }
 
 test {

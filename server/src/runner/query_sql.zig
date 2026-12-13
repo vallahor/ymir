@@ -2627,9 +2627,30 @@ fn json_str_field(obj: std.json.ObjectMap, key: []const u8) []const u8 {
 
 const NamedDb = Query.NamedDb;
 
-/// The refusal of a database that did not open. For a path that ends in the file name of a
-/// database with a name ("~/.ymir/ymir.db"), the next step gives the name: the default next
-/// step repeats the refused path.
+const RefusalTarget = enum {
+    named_db,
+    session_db,
+    internal_ymir_db,
+    external_db,
+};
+
+fn classify_refusal_target(db_name: []const u8) RefusalTarget {
+    if (std.meta.stringToEnum(NamedDb, std.fs.path.stem(db_name))) |named| {
+        return switch (named) {
+            .project, .planner, .ymir => .named_db,
+            .session => .session_db,
+        };
+    }
+    if (std.ascii.findIgnoreCase(db_name, ".ymir/") != null or
+        std.ascii.findIgnoreCase(db_name, ".ymir\\") != null)
+    {
+        return .internal_ymir_db;
+    }
+    return .external_db;
+}
+
+/// The refusal of a database that did not open. Always emits an actionable Next step that never
+/// repeats the refused path.
 fn admission_refusal(
     arena: Allocator,
     db_name: []const u8,
@@ -2639,16 +2660,55 @@ fn admission_refusal(
     const refused = try db_read.refusal(arena, "query", err);
     if (err != error.UnregisteredFile) return refused;
     if (!std.ascii.endsWithIgnoreCase(db_name, ".db")) return refused;
-    const named = std.meta.stringToEnum(NamedDb, std.fs.path.stem(db_name)) orelse return refused;
-    switch (named) {
-        .project, .planner, .ymir => {},
-        // "session" is the caller's session; the path can be the file of another one.
-        .session => return refused,
-    }
-    const next = try arena.print("query{{db=\"{t}\", from={s}, limit=20}}", .{
-        named, try file_query.quote_lua_string(arena, from_name),
-    });
-    return .{ .failed = true, .text = try format_error_prompt(arena, refused.text, next) };
+    return switch (classify_refusal_target(db_name)) {
+        .named_db => blk: {
+            const named = std.meta.stringToEnum(NamedDb, std.fs.path.stem(db_name)).?;
+            const next = try arena.print("query{{db=\"{t}\", from={s}, limit=20}}", .{
+                named, try file_query.quote_lua_string(arena, from_name),
+            });
+            break :blk .{
+                .failed = true,
+                .text = try format_error_prompt(arena, refused.text, next),
+            };
+        },
+        .session_db => blk: {
+            const next = if (from_name.len > 0)
+                try arena.print("transcript{{}} or query{{db=\"session\", from={s}, limit=20}}", .{
+                    try file_query.quote_lua_string(arena, from_name),
+                })
+            else
+                "transcript{} or query{db=\"session\", from=\"sqlite_master\", limit=20}";
+            break :blk .{
+                .failed = true,
+                .text = try format_error_prompt(arena, refused.text, next),
+            };
+        },
+        .internal_ymir_db => blk: {
+            const what = try arena.print(
+                "{s} (internal .ymir databases are not readable via query{{db=}} or sqlite3)",
+                .{refused.text},
+            );
+            const next = "db{name=\"project\", schema=true} or transcript{}";
+            break :blk .{
+                .failed = true,
+                .text = try format_error_prompt(arena, what, next),
+            };
+        },
+        .external_db => blk: {
+            const what = try arena.print(
+                "{s} (query{{db=}} only reads named Ymir DBs and .db files inside this checkout)",
+                .{refused.text},
+            );
+            const cmd = try arena.print("sqlite3 -readonly {s} '.tables'", .{db_name});
+            const next = try arena.print("run{{cmd={s}}}", .{
+                try file_query.quote_lua_string(arena, cmd),
+            });
+            break :blk .{
+                .failed = true,
+                .text = try format_error_prompt(arena, what, next),
+            };
+        },
+    };
 }
 
 const SqlHandleMeta = struct {

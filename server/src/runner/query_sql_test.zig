@@ -1522,3 +1522,59 @@ test "query_sql: render_sql_toon preserves T6 cross-session security banner" {
         try testing.expect(std.mem.startsWith(u8, r.text, expected_head));
     }
 }
+
+test "query_sql: admission_refusal gives accurate non-repeating Next step for internal and external dbs" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // 1. Internal .ymir/backends/*.db path: explains refusal, does not repeat path, one Next step.
+    {
+        const bad = "~/.ymir/backends/antigravity/s_1/antigravity-cli/conversations/abc.db";
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .db = bad,
+            .from = "sqlite_master",
+        }, .{});
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "internal .ymir") != null);
+        const next_idx = std.mem.find(u8, res.text, "Next step:") orelse return error.TestUnexpectedResult;
+        const next_tail = res.text[next_idx + "Next step:".len ..];
+        try testing.expect(std.mem.find(u8, next_tail, "Next step:") == null);
+        try testing.expect(std.mem.find(u8, next_tail, bad) == null);
+        try testing.expect(std.mem.find(u8, next_tail, "db{name=\"project\", schema=true}") != null);
+    }
+
+    // 2. External non-.ymir .db path outside checkout: suggests sqlite3 -readonly, not query{db=}.
+    {
+        const bad = "/tmp/other.db";
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .db = bad,
+            .from = "items",
+        }, .{});
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        const next_idx = std.mem.find(u8, res.text, "Next step:") orelse return error.TestUnexpectedResult;
+        const next_tail = res.text[next_idx + "Next step:".len ..];
+        try testing.expect(std.mem.find(u8, next_tail, "Next step:") == null);
+        try testing.expect(std.mem.find(u8, next_tail, "query{db=") == null);
+        try testing.expect(std.mem.find(u8, next_tail, "sqlite3 -readonly") != null);
+    }
+
+    // 3. Unregistered session.db path: suggests transcript{} / query{db="session"}, not bad path.
+    {
+        const bad = "/tmp/other_session/session.db";
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .db = bad,
+            .from = "agent_message",
+        }, .{});
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        const next_idx = std.mem.find(u8, res.text, "Next step:") orelse return error.TestUnexpectedResult;
+        const next_tail = res.text[next_idx + "Next step:".len ..];
+        try testing.expect(std.mem.find(u8, next_tail, "Next step:") == null);
+        try testing.expect(std.mem.find(u8, next_tail, bad) == null);
+        try testing.expect(std.mem.find(u8, next_tail, "transcript{}") != null);
+    }
+}

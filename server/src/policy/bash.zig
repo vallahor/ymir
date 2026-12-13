@@ -1322,20 +1322,56 @@ fn is_database_name(name: []const u8) bool {
     return false;
 }
 
+const BACKENDS_STATE_LOCK = "touches ymir's own state (internal .ymir/backends database; " ++
+    "not readable via sqlite3 or db{}); use db{name=\"project\"|\"planner\"|\"ymir\"|" ++
+    "\"session\", sql=\"SELECT ...\"} or transcript{} for Ymir state";
+
+/// Worktree root (`.../.ymir/local/worktrees/<self>`) when `cwd_low` is inside one.
+fn own_worktree_root(cwd_low: []const u8) ?[]const u8 {
+    const marker = "/.ymir/local/worktrees/";
+    const at = std.mem.findLast(u8, cwd_low, marker) orelse return null;
+    const after = cwd_low[at + marker.len ..];
+    const end = std.mem.findScalar(u8, after, '/') orelse after.len;
+    if (end == 0) return null;
+    return cwd_low[0 .. at + marker.len + end];
+}
+
+fn in_own_worktree(cwd_low: []const u8, path_low: []const u8) bool {
+    const root = own_worktree_root(cwd_low) orelse return false;
+    return path_low.len > root.len and
+        std.mem.startsWith(u8, path_low, root) and
+        path_low[root.len] == '/';
+}
+
 /// `sqlite3` on one of ymir's databases, or on a database in a `.ymir` folder.
 fn sqlite_lock(parser: *Parser, args: []const []const u8) Error!void {
+    const cwd_low = try lock_path(parser.arena, parser.context.cwd);
     for (args) |arg| {
-        const low = try std.ascii.allocLowerString(parser.arena, arg);
-        const name = basename(low);
-        if (StateDatabase.of(name)) |database| {
+        const raw_low = try lock_path(parser.arena, arg);
+        const raw_name = basename(raw_low);
+        const resolved = try resolve(parser, arg);
+        const res_low = try lock_path(parser.arena, resolved);
+        const res_name = basename(res_low);
+        const db_match = StateDatabase.of(raw_name) orelse StateDatabase.of(res_name);
+        if (db_match) |database| {
             const parts = [_][]const u8{
                 "touches ymir's own state (", database.file_name(), ")", database.hint(),
             };
             return parser.lock(try std.mem.concat(parser.arena, u8, &parts));
         }
-        if (std.mem.find(u8, low, ".ymir/") != null and is_database_name(name)) {
-            return parser.lock("touches ymir's own state" ++ STATE_HINT);
+        const clean_raw = raw_name[0 .. std.mem.findScalar(u8, raw_name, '?') orelse raw_name.len];
+        const clean_res = res_name[0 .. std.mem.findScalar(u8, res_name, '?') orelse res_name.len];
+        if (!is_database_name(clean_raw) and !is_database_name(clean_res)) continue;
+        const in_ymir = std.mem.find(u8, raw_low, ".ymir/") != null or
+            std.mem.find(u8, res_low, ".ymir/") != null;
+        if (!in_ymir) continue;
+        if (in_own_worktree(cwd_low, res_low)) continue;
+        if (std.mem.find(u8, raw_low, ".ymir/backends/") != null or
+            std.mem.find(u8, res_low, ".ymir/backends/") != null)
+        {
+            return parser.lock(BACKENDS_STATE_LOCK);
         }
+        return parser.lock("touches ymir's own state" ++ STATE_HINT);
     }
 }
 
@@ -1884,4 +1920,60 @@ test "resolve: home, relative and dot dot" {
         try resolve_path(arena.allocator(), context, "/etc/./x"),
     );
     try testing.expectEqualStrings("/h/a", try resolve_path(arena.allocator(), context, "$HOME/a"));
+}
+
+test "bash parse: sqlite3 allows own worktree db, locks cross-worktree and internal backends" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worktree: Context = .{ .cwd = "/w/proj/.ymir/local/worktrees/yw_x", .home = "/u/me" };
+
+    // Own worktree non-state .db files are allowed.
+    for ([_][]const u8{
+        "sqlite3 /w/proj/.ymir/local/worktrees/yw_x/test.db 'select 1'",
+        "sqlite3 /w/proj/.ymir/local/worktrees/yw_x/sub/app.db 'select 1'",
+        "sqlite3 build/test.db 'select 1'",
+    }) |command| {
+        const parsed = try parse(a, command, worktree);
+        try testing.expectEqual(@as(?[]const u8, null), parsed.hard_lock);
+    }
+
+    // Cross-worktree .db remains locked with exact existing message.
+    for ([_][]const u8{
+        "sqlite3 /w/proj/.ymir/local/worktrees/yw_y/x.db",
+        "sqlite3 ../yw_y/x.db",
+        "sqlite3 /w/proj/.ymir/local/worktrees/yw_x2/x.db",
+    }) |command| {
+        const parsed = try parse(a, command, worktree);
+        try testing.expectEqualStrings(
+            "touches ymir's own state" ++ STATE_HINT,
+            parsed.hard_lock orelse "(none)",
+        );
+    }
+
+    // StateDatabase inside own worktree stays locked as StateDatabase.
+    {
+        const parsed = try parse(
+            a,
+            "sqlite3 /w/proj/.ymir/local/worktrees/yw_x/project.db",
+            worktree,
+        );
+        try testing.expectEqualStrings(
+            "touches ymir's own state (project.db); " ++
+                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
+            parsed.hard_lock orelse "(none)",
+        );
+    }
+
+    // Internal ~/.ymir/backends/*.db stays locked with clear non-misleading reason.
+    {
+        const parsed = try parse(
+            a,
+            "sqlite3 ~/.ymir/backends/antigravity/s_1/antigravity-cli/conversations/abc.db",
+            worktree,
+        );
+        const lock = parsed.hard_lock orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, lock, "internal .ymir/backends") != null);
+        try testing.expect(std.mem.find(u8, lock, "not readable via sqlite3 or db{}") != null);
+    }
 }
