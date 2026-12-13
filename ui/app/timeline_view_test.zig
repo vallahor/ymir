@@ -8424,6 +8424,7 @@ test "continuous pixel scrolling: tool output and sideways scroll in pixels vs c
             .{i},
         );
     }
+    var fields: std.ArrayList(u8) = .empty;
     defer fields.deinit(gpa);
     try fields.print(gpa, "\"args\":{{\"command\":\"cat tall.txt\"}},\"output\":{f}", .{
         std.json.fmt(out_buf.items, .{}),

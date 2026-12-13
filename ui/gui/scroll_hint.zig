@@ -128,6 +128,7 @@ pub fn resolve(frame: *const ymui.Frame, density: f32, view: Rect) Resolved {
 }
 test "scroll_hint: resolves up to 4 non-overlapping regions and snaps fractional offsets" {
     const view: Rect = .{ .x = 0, .y = 0, .width = 1200, .height = 800 };
+    const sidebar: ymui.metrics.Rect = .{ .x = 0, .y = 32, .width = 240, .height = 700 };
     const timeline: ymui.metrics.Rect = .{ .x = 240, .y = 32, .width = 500, .height = 700 };
     const diff: ymui.metrics.Rect = .{ .x = 740, .y = 32, .width = 220, .height = 700 };
     const worker: ymui.metrics.Rect = .{ .x = 960, .y = 32, .width = 240, .height = 700 };
