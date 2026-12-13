@@ -130,6 +130,18 @@ pub const WorktreeItem = struct {
     }
 };
 
+/// Lifecycle state of an asynchronous Home Hub worktree/branch metadata fetch.
+pub const LoadState = enum(u8) {
+    /// Not yet requested for the current project.
+    idle,
+    /// Queued by the view; waiting for `link.perform` to dispatch the RPC.
+    requested,
+    /// RPC is in flight on the host link; view must not re-request.
+    loading,
+    /// Metadata received (or server returned error/unsupported).
+    loaded,
+};
+
 /// State of the Home Hub: inline worktree prompt, existing worktrees, session search filter,
 /// and optimistic start-phase feedback.
 pub const WorktreePrompt = struct {
@@ -140,10 +152,8 @@ pub const WorktreePrompt = struct {
     focus_next: bool = false,
     focus_draft: bool = false,
     base_picker_open: bool = false,
-    list_requested: bool = false,
-    branches_requested: bool = false,
-    list_loaded: bool = false,
-    branches_loaded: bool = false,
+    list_state: LoadState = .idle,
+    branches_state: LoadState = .idle,
     branch_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
     branch_len: u32 = 0,
     base_ref_bytes: [BASE_REF_BYTES_MAX]u8 = undefined,
@@ -220,8 +230,7 @@ pub const WorktreePrompt = struct {
             count += 1;
         }
         prompt.branch_count = count;
-        prompt.branches_loaded = true;
-        prompt.branches_requested = false;
+        prompt.branches_state = .loaded;
         if (prompt.base_ref_len == 0 and cur_len > 0) {
             prompt.set_base_ref(current[0..cur_len]);
         }
@@ -260,8 +269,7 @@ pub const WorktreePrompt = struct {
             count += 1;
         }
         prompt.worktree_count = count;
-        prompt.list_loaded = true;
-        prompt.list_requested = false;
+        prompt.list_state = .loaded;
     }
 
     pub fn worktree_items(prompt: *const WorktreePrompt) []const WorktreeItem {
@@ -272,29 +280,52 @@ pub const WorktreePrompt = struct {
         return prompt.branches[0..prompt.branch_count];
     }
 
+    pub fn wants_list_refresh(prompt: *const WorktreePrompt) bool {
+        return prompt.list_state == .requested;
+    }
+
+    pub fn wants_branches_refresh(prompt: *const WorktreePrompt) bool {
+        return prompt.branches_state == .requested;
+    }
+
+    pub fn request_list(prompt: *WorktreePrompt) void {
+        prompt.list_state = .requested;
+    }
+
+    pub fn request_branches(prompt: *WorktreePrompt) void {
+        prompt.branches_state = .requested;
+    }
+
+    pub fn mark_list_loaded(prompt: *WorktreePrompt) void {
+        prompt.list_state = .loaded;
+    }
+
+    pub fn mark_branches_loaded(prompt: *WorktreePrompt) void {
+        prompt.branches_state = .loaded;
+    }
+
     pub fn take_list_refresh(prompt: *WorktreePrompt) bool {
-        if (!prompt.list_requested) return false;
-        prompt.list_requested = false;
+        if (prompt.list_state != .requested) return false;
+        prompt.list_state = .loading;
         return true;
     }
 
     pub fn take_branches_refresh(prompt: *WorktreePrompt) bool {
-        if (!prompt.branches_requested) return false;
-        prompt.branches_requested = false;
+        if (prompt.branches_state != .requested) return false;
+        prompt.branches_state = .loading;
         return true;
     }
 
+    pub fn cancel_inflight_loads(prompt: *WorktreePrompt) void {
+        if (prompt.list_state == .loading) prompt.list_state = .idle;
+        if (prompt.branches_state == .loading) prompt.branches_state = .idle;
+    }
     pub fn reset_project(prompt: *WorktreePrompt) void {
-        prompt.list_loaded = false;
-        prompt.branches_loaded = false;
-        prompt.list_requested = true;
-        prompt.branches_requested = false;
+        prompt.list_state = .requested;
+        prompt.branches_state = .idle;
         prompt.worktree_count = 0;
         prompt.branch_count = 0;
         prompt.current_branch_len = 0;
-        prompt.base_ref_len = 0;
-        prompt.base_picker_open = false;
-        prompt.start_phase = .idle;
         prompt.busy = false;
         prompt.error_len = 0;
     }
@@ -534,11 +565,10 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
     if (try draw_recent(ctx, app, inner_width)) |index| action = .{ .open = index };
 
     const prompt = &app.start_worktree;
-    if (!prompt.no_project and !prompt.list_loaded and !prompt.list_requested) {
-        prompt.list_requested = true;
+    if (!prompt.no_project and prompt.list_state == .idle) {
+        prompt.list_state = .requested;
     }
     const start_busy = prompt.busy or prompt.start_phase != .idle;
-
     // Deferred-send draft composer: typing creates no session or runner (lesson 128).
     // Pressing Enter with non-empty text starts the chat (or worktree) and sends the prompt.
     {
@@ -631,8 +661,8 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             prompt.base_picker_open = false;
             prompt.error_len = 0;
             prompt.focus_next = prompt.open;
-            if (prompt.open and !prompt.branches_loaded) {
-                prompt.branches_requested = true;
+            if (prompt.open and prompt.branches_state == .idle) {
+                prompt.branches_state = .requested;
             }
             ctx.refresh(@src());
         }
@@ -640,11 +670,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
     starts.end(ctx);
 
     if (prompt.start_phase != .idle) {
-        if (try draw_start_phase_banner(ctx, prompt, inner_width)) {
-            prompt.cancel_start();
-            action = .cancel_start;
-            ctx.refresh(@src());
-        }
+        if (try draw_start_phase_banner(ctx, prompt, inner_width)) {}
     }
 
     if (!prompt.no_project and prompt.open) {

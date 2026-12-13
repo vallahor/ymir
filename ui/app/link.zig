@@ -1679,8 +1679,8 @@ pub fn has_pending_work(app: *const App) bool {
         app.settings_window.plugins.wanted != null or
         app.pending_undo != null or
         app.usage_page.wants_call() or
-        app.start_worktree.list_requested or
-        app.start_worktree.branches_requested or
+        app.start_worktree.wants_list_refresh() or
+        app.start_worktree.wants_branches_refresh() or
         app.git.worktrees_refresh_wanted or
         has_wt_git_action or
         (app.current() != null and app.settings_window.fff.wanted != null);
@@ -2414,7 +2414,7 @@ fn start_worktree(app: *App, client: *Client, arena: Allocator, project: Project
         },
     };
     app.start_worktree.close();
-    app.start_worktree.list_requested = true;
+    app.start_worktree.request_list();
     const wt_project: Project = .{ .root = created.path };
     const draft = capture_draft(app);
     try create(app, client, arena, wt_project);
@@ -2545,15 +2545,16 @@ pub fn begin_worktree_merge_async(
 }
 
 fn sync_worktrees(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
-    const wants_list = app.start_worktree.take_list_refresh() or app.git.take_worktrees_refresh();
-    if (wants_list) {
+    const start_wants_list = app.start_worktree.take_list_refresh();
+    const git_wants_list = app.git.take_worktrees_refresh();
+    if (start_wants_list or git_wants_list) {
         if (!try begin_worktree_list_async(client, project)) {
-            app.start_worktree.list_loaded = true;
+            app.start_worktree.mark_list_loaded();
         }
     }
     if (app.start_worktree.take_branches_refresh()) {
         if (!try begin_worktree_branches_async(client, project)) {
-            app.start_worktree.branches_loaded = true;
+            app.start_worktree.mark_branches_loaded();
         }
     }
     const maybe_action = app.pending_git_action;
@@ -6312,7 +6313,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                     .@"x-ymir/worktree/list",
                 ) catch |err| switch (err) {
                     error.Remote, error.Timeout => {
-                        app.start_worktree.list_loaded = true;
+                        app.start_worktree.mark_list_loaded();
                         changed = true;
                         continue;
                     },
@@ -6329,7 +6330,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                     .@"x-ymir/worktree/branches",
                 ) catch |err| switch (err) {
                     error.Remote, error.Timeout => {
-                        app.start_worktree.branches_loaded = true;
+                        app.start_worktree.mark_branches_loaded();
                         changed = true;
                         continue;
                     },
@@ -6557,6 +6558,7 @@ fn refresh_untitled_session(
 pub fn mark_disconnected(app: *App, client: *Client) void {
     client.close_link();
     app.palette_load.cancel();
+    app.start_worktree.cancel_inflight_loads();
     freeze_deliveries(app);
 }
 

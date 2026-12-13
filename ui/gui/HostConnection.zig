@@ -842,8 +842,7 @@ fn activate(connection: *HostConnection, app: *App, attached: Attached) link.Err
             try link.load_project_draft(app, client, arena, connection.project);
         } else {
             app.start_worktree.no_project = true;
-            app.start_worktree.list_loaded = true;
-            app.start_worktree.list_requested = false;
+            app.start_worktree.mark_list_loaded();
         }
     }
 }

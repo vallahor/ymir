@@ -733,3 +733,43 @@ test "sidebar new session buttons open Home Hub without swallowing project_new c
     try testing.expect(!app.start_worktree.no_project);
     try testing.expect(ctx.find_tag("start_view") != null);
 }
+
+test "home hub: worktree list load state does not re-request across redraws while in flight" {
+    const start_view = @import("start_view.zig");
+
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const app = &screen.app;
+
+    app.set_project_root("/repo/main-proj");
+    app.set_project("main-proj");
+    try screen.settle();
+
+    try testing.expectEqual(start_view.LoadState.requested, app.start_worktree.list_state);
+    try testing.expect(app.start_worktree.wants_list_refresh());
+    try testing.expect(app.start_worktree.take_list_refresh());
+    try testing.expectEqual(start_view.LoadState.loading, app.start_worktree.list_state);
+    try testing.expect(!app.start_worktree.wants_list_refresh());
+
+    // Redrawing Home Hub repeatedly while the RPC is in flight must not re-request it.
+    try screen.settle();
+    try screen.settle();
+    try testing.expectEqual(start_view.LoadState.loading, app.start_worktree.list_state);
+    try testing.expect(!app.start_worktree.wants_list_refresh());
+    try testing.expect(!app.start_worktree.take_list_refresh());
+
+    // A disconnect resets in-flight loads back to idle so the next Home Hub draw reloads once.
+    app.start_worktree.cancel_inflight_loads();
+    try testing.expectEqual(start_view.LoadState.idle, app.start_worktree.list_state);
+    try screen.settle();
+    try testing.expectEqual(start_view.LoadState.requested, app.start_worktree.list_state);
+
+    // Completing the load moves to loaded and stays quiet on subsequent frames.
+    try testing.expect(app.start_worktree.take_list_refresh());
+    app.start_worktree.set_worktrees(&.{});
+    try testing.expectEqual(start_view.LoadState.loaded, app.start_worktree.list_state);
+    try screen.settle();
+    try testing.expectEqual(start_view.LoadState.loaded, app.start_worktree.list_state);
+    try testing.expect(!app.start_worktree.wants_list_refresh());
+}

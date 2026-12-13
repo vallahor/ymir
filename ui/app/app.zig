@@ -7173,13 +7173,11 @@ pub const App = struct {
         app.start_worktree.base_picker_open = false;
         app.start_worktree.worktree_count = 0;
         app.start_worktree.branch_count = 0;
-        app.start_worktree.list_loaded = true;
-        app.start_worktree.list_requested = false;
-        app.start_worktree.branches_requested = false;
+        app.start_worktree.mark_list_loaded();
+        app.start_worktree.branches_state = .idle;
         app.start_worktree.error_len = 0;
         ctx.refresh(@src());
     }
-
     /// Leaves the open session (if any) and opens the Home Hub creation view with the draft
     /// composer focused. Creates no session and spawns no runner (lessons 128, 134).
     pub fn open_home_hub(app: *App, ctx: *Context) void {
@@ -7197,8 +7195,8 @@ pub const App = struct {
         app.start_worktree.cancel_start();
         app.start_worktree.error_len = 0;
         app.start_worktree.focus_draft = true;
-        if (!app.start_worktree.no_project) {
-            app.start_worktree.list_requested = true;
+        if (!app.start_worktree.no_project and app.start_worktree.list_state != .loading) {
+            app.start_worktree.request_list();
         }
         app.ask(.open_hub);
         ctx.refresh(@src());

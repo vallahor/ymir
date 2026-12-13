@@ -5505,3 +5505,59 @@ test "link: failed start_chat resets start_phase so Start chat does not stay stu
     try testing.expect(app.current() == null);
     try testing.expect(app.composer.notice().len > 0);
 }
+
+test "link: worktree list dispatches once in flight and does not starve open_sidebar" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{
+        .name = "wt-no-flood",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"x-ymir/worktree/list");
+    client.served.insert(.@"session/subscribe");
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_fast", .title = "Fast session", .status = .idle },
+    });
+    app.start_worktree.request_list();
+
+    // First perform dispatches exactly one x-ymir/worktree/list and moves to .loading.
+    try testing.expect(link.has_pending_work(&app));
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    try testing.expect(!link.has_pending_work(&app));
+    try testing.expectEqual(.loading, app.start_worktree.list_state);
+
+    // A second perform while still waiting for the reply must not dispatch another list RPC.
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    try testing.expect(!link.has_pending_work(&app));
+    try testing.expectEqual(.loading, app.start_worktree.list_state);
+    // Opening a session from the sidebar sends session/subscribe immediately behind that list.
+    app.ask(.{ .open = 0 });
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+
+    var read_buf: [2048]u8 = undefined;
+    var reader = peer.reader(io, &read_buf);
+    const line1 = try reader.interface.takeDelimiter('\n') orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, line1, "\"method\":\"x-ymir/worktree/list\"") != null);
+
+    const line2 = try reader.interface.takeDelimiter('\n') orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, line2, "\"method\":\"session/subscribe\"") != null);
+    link.mark_disconnected(&app, &client);
+    try testing.expectEqual(.idle, app.start_worktree.list_state);
+}
