@@ -428,11 +428,17 @@ pub const Bins = struct {
     /// Place each operation of `list` in the rectangles it touches. False at the limit of
     /// entries.
     pub fn fill(bins: *Bins, list: *const List) bool {
+        return bins.fill_bounds(list.storage.ink[0..list.op_count]);
+    }
+
+    /// Place each indexed item whose `bounds` is non-empty in the dirty rectangles it touches.
+    /// False at the limit of entries.
+    pub fn fill_bounds(bins: *Bins, bounds: []const Rect) bool {
         const s = bins.storage;
         const count = bins.region_count;
         @memset(s.marks[0..count], NONE);
         @memset(s.starts[0 .. count + 1], 0);
-        bins.place(list, .count);
+        bins.place_bounds(bounds, .count);
         var total: u32 = 0;
         for (s.starts[0 .. count + 1], 0..) |*start, index| {
             const size = start.*;
@@ -442,17 +448,17 @@ pub const Bins = struct {
             if (total > ENTRY_COUNT_MAX) return false;
         }
         @memset(s.marks[0..count], NONE);
-        bins.place(list, .write);
+        bins.place_bounds(bounds, .write);
         return true;
     }
 
     const Pass = enum { count, write };
 
-    fn place(bins: *Bins, list: *const List, comptime pass: Pass) void {
+    fn place_bounds(bins: *Bins, bounds: []const Rect, comptime pass: Pass) void {
         const s = bins.storage;
-        for (list.storage.ink[0..list.op_count], 0..) |ink, index| {
+        for (bounds, 0..) |ink, index| {
+            if (ink.is_empty() or ink.y < 0) continue;
             const op: u32 = @intCast(index);
-            std.debug.assert(!ink.is_empty() and ink.y >= 0);
             const top: u32 = @intCast(ink.y);
             const bottom = @min(top + @as(u32, @intCast(ink.height)), bins.band_count * bins.band);
             if (top >= bottom) continue;
@@ -474,7 +480,6 @@ pub const Bins = struct {
             }
         }
     }
-
     pub fn regions(bins: *const Bins) []const Rect {
         return bins.storage.regions[0..bins.region_count];
     }

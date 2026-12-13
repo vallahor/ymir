@@ -363,7 +363,7 @@ fn run(
             const frame_start_ns = now_ns(io);
             const reason: gui.frame_stats.Reason = if (pending) .host else .input;
             const frame = try renderer.draw(ctx, &app, null, reason);
-            schedule = .after_frame(&frame, renderer.now_ms());
+            schedule = .after_frame_interval(&frame, renderer.now_ms(), renderer.refresh_ms);
             pending = false;
             totals.builds += 1;
             totals.draw_ns += now_ns(io) - frame_start_ns;

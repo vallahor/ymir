@@ -180,7 +180,7 @@ pub fn draw(
             item.schedule = if (grew) .{ .input = true } else .{};
             continue;
         };
-        item.schedule = .after_frame(&frame, renderer.now_ms());
+        item.schedule = .after_frame_interval(&frame, renderer.now_ms(), renderer.refresh_ms);
         if (app.take_dock_redraw() or app.intent != .none) main_due = true;
     }
     return main_due;

@@ -80,7 +80,7 @@ pub const PixelRect = struct {
     }
 };
 
-fn to_pixel(value: f32, density: f32) i32 {
+pub fn to_pixel(value: f32, density: f32) i32 {
     return @intFromFloat(@round(std.math.clamp(value * density, -COORDINATE_MAX, COORDINATE_MAX)));
 }
 
@@ -575,7 +575,135 @@ pub fn paint(
     if (painter.depth != 0) try backend.clip(null);
     if (frame.extras.caret) |caret| try painter.paint_caret(caret, caret_color);
 }
-/// The corner radius of `rect` in physical pixels: at most half of each side and at most
+
+/// Paints only the binned command indices intersecting `region`, with `region` enforced as the
+/// base clip for every scissor, fade layer, and caret draw.
+pub fn paint_binned(
+    frame: *const Frame,
+    backend: anytype,
+    resources: Resources,
+    scale: Scale,
+    caret_color: Rgba,
+    region: PixelRect,
+    indices: []const u32,
+) Painter(@TypeOf(backend.*)).Error!void {
+    var painter: Painter(@TypeOf(backend.*)) = .{
+        .backend = backend,
+        .resources = resources,
+        .scale = scale,
+        .base_clip = region,
+    };
+    var image_clips: RegionClips = .init(frame.metrics.size);
+    for (indices) |cmd_index| {
+        const command = &frame.commands[cmd_index];
+        try dispatch_pixel_command(frame, command, &painter, &image_clips);
+    }
+    if (@hasDecl(@TypeOf(backend.*), "fade_reset")) try backend.fade_reset();
+    if (painter.depth != 0) try backend.clip(region);
+    if (frame.extras.caret) |caret| try painter.paint_caret(caret, caret_color);
+}
+
+/// Fallback when command-region bin entries exceed capacity: scans `cmd_bounds` directly and
+/// paints only commands intersecting `region`, returning the number of visited commands.
+pub fn paint_region_filtered(
+    frame: *const Frame,
+    backend: anytype,
+    resources: Resources,
+    scale: Scale,
+    caret_color: Rgba,
+    region: PixelRect,
+    cmd_bounds: []const PixelRect,
+) Painter(@TypeOf(backend.*)).Error!u64 {
+    var painter: Painter(@TypeOf(backend.*)) = .{
+        .backend = backend,
+        .resources = resources,
+        .scale = scale,
+        .base_clip = region,
+    };
+    var image_clips: RegionClips = .init(frame.metrics.size);
+    var visits: u64 = 0;
+    for (frame.commands, 0..) |*command, index| {
+        if (cmd_bounds[index].intersect(region).is_empty()) continue;
+        visits += 1;
+        try dispatch_pixel_command(frame, command, &painter, &image_clips);
+    }
+    if (@hasDecl(@TypeOf(backend.*), "fade_reset")) try backend.fade_reset();
+    if (painter.depth != 0) try backend.clip(region);
+    if (frame.extras.caret) |caret| try painter.paint_caret(caret, caret_color);
+    return visits;
+}
+
+const RegionClips = struct {
+    stack: [CLIP_DEPTH_MAX]Rect = undefined,
+    depth: u32 = 0,
+    viewport: Rect,
+
+    fn init(size: Size) RegionClips {
+        return .{ .viewport = .{ .width = size.width, .height = size.height } };
+    }
+
+    fn bounds(clips: *const RegionClips) Rect {
+        return if (clips.depth == 0) clips.viewport else clips.stack[clips.depth - 1];
+    }
+
+    fn push(clips: *RegionClips, box: Rect) void {
+        if (clips.depth == clips.stack.len) return;
+        clips.stack[clips.depth] = ymui.renderer.intersection(clips.bounds(), box);
+        clips.depth += 1;
+    }
+
+    fn pop(clips: *RegionClips) void {
+        if (clips.depth > 0) clips.depth -= 1;
+    }
+};
+
+fn dispatch_pixel_command(
+    frame: *const Frame,
+    command: *const Command,
+    painter: anytype,
+    image_clips: *RegionClips,
+) @TypeOf(painter.*).Error!void {
+    switch (command.kind) {
+        .scissor_start => |axes| {
+            image_clips.push(command.box);
+            try painter.scissor_start(frame, command, axes);
+        },
+        .scissor_end => {
+            image_clips.pop();
+            try painter.scissor_end(frame, command, {});
+        },
+        .image => |image| {
+            if (image.mask == .circle and frame.metrics.unit == .pixel) {
+                const bands = ymui.renderer.CircleBands.init(command.box, frame.metrics.density);
+                const viewport = image_clips.bounds();
+                for (0..bands.count) |row| {
+                    const box = ymui.renderer.intersection(viewport, bands.at(@intCast(row)));
+                    if (box.width <= 0 or box.height <= 0) continue;
+                    var cropped = image;
+                    cropped.uv = ymui.renderer.crop_uv(image.uv, command.box, box);
+                    var item = command.*;
+                    item.box = box;
+                    item.kind = .{ .image = cropped };
+                    const clip_cmd: Command = .{ .box = box, .z = command.z, .kind = .{
+                        .scissor_start = .{ .horizontal = true, .vertical = true },
+                    } };
+                    try painter.scissor_start(frame, &clip_cmd, clip_cmd.kind.scissor_start);
+                    try painter.image(frame, &item, cropped);
+                    try painter.scissor_end(frame, &clip_cmd, {});
+                }
+            } else {
+                try painter.image(frame, command, image);
+            }
+        },
+        .shape => |index| try painter.shape(frame, command, index),
+        .rectangle => |payload| try painter.rectangle(frame, command, payload),
+        .border => |payload| try painter.border(frame, command, payload),
+        .text => |payload| try painter.text(frame, command, payload),
+        .overlay_start => |payload| try painter.overlay_start(frame, command, payload),
+        .overlay_end => try painter.overlay_end(frame, command, {}),
+        .custom => |payload| try painter.custom(frame, command, payload),
+    }
+}
 /// RADIUS_PIXELS_MAX.
 pub fn corner_pixels(radius: f32, rect: PixelRect, density: f32) u16 {
     const wanted = @max(0, to_pixel(radius, density));
@@ -616,6 +744,7 @@ pub fn Painter(comptime Backend: type) type {
         resources: Resources,
         scale: Scale,
         clips: [CLIP_DEPTH_MAX]PixelRect = undefined,
+        base_clip: ?PixelRect = null,
         depth: u8 = 0,
         shape_tiles: u16 = 0,
         shape_work: u32 = 0,
@@ -647,9 +776,11 @@ pub fn Painter(comptime Backend: type) type {
                     .height = thickness,
                 },
             };
+            if (p.base_clip) |base| {
+                if (rect.intersect(base).is_empty()) return;
+            }
             if (!rect.is_empty()) try p.backend.fill(rect, color);
         }
-
         const has_gpu_shapes = @hasDecl(Backend, "gpu_active") and @hasDecl(Backend, "gpu_shape");
 
         fn gpu_active(p: *const P) bool {
@@ -1550,7 +1681,11 @@ pub fn Painter(comptime Backend: type) type {
         ) Error!void {
             if (p.depth >= CLIP_DEPTH_MAX) return error.ClipTooDeep;
             var rect = pixel_rect(command.box, p.scale.density);
-            if (p.depth > 0) rect = rect.intersect(p.clips[p.depth - 1]);
+            if (p.depth > 0) {
+                rect = rect.intersect(p.clips[p.depth - 1]);
+            } else if (p.base_clip) |base| {
+                rect = rect.intersect(base);
+            }
             p.clips[p.depth] = rect;
             p.depth += 1;
             try p.backend.clip(rect);
@@ -1559,7 +1694,8 @@ pub fn Painter(comptime Backend: type) type {
         pub fn scissor_end(p: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {
             if (p.depth == 0) return error.ClipUnbalanced;
             p.depth -= 1;
-            try p.backend.clip(if (p.depth > 0) p.clips[p.depth - 1] else null);
+            const next = if (p.depth > 0) p.clips[p.depth - 1] else p.base_clip;
+            try p.backend.clip(next);
         }
 
         /// Group opacity layer: draws commands inside onto a lazily allocated premultiplied
@@ -1577,7 +1713,11 @@ pub fn Painter(comptime Backend: type) type {
             );
             var region = pixel_rect(command.box, p.scale.density);
             region = if (region.is_empty()) window else region.intersect(window);
-            if (p.depth > 0) region = region.intersect(p.clips[p.depth - 1]);
+            if (p.depth > 0) {
+                region = region.intersect(p.clips[p.depth - 1]);
+            } else if (p.base_clip) |base| {
+                region = region.intersect(base);
+            }
             try p.backend.fade_start(region, payload.color.a);
         }
 
@@ -1585,7 +1725,6 @@ pub fn Painter(comptime Backend: type) type {
             if (!@hasDecl(Backend, "fade_end")) return;
             try p.backend.fade_end();
         }
-
         pub fn custom(
             p: *P,
             frame: *const Frame,
@@ -1659,7 +1798,7 @@ pub fn Painter(comptime Backend: type) type {
     };
 }
 
-fn shape_pixels(box: Rect, density: f32) PixelRect {
+pub fn shape_pixels(box: Rect, density: f32) PixelRect {
     const left = to_pixel(@floor(box.x * density), 1);
     const top = to_pixel(@floor(box.y * density), 1);
     const right = to_pixel(@ceil((box.x + box.width) * density), 1);
@@ -1667,18 +1806,17 @@ fn shape_pixels(box: Rect, density: f32) PixelRect {
     return .{ .x = left, .y = top, .width = right - left, .height = bottom - top };
 }
 
-fn is_hairline(frame: *const Frame, command: *const Command) bool {
+pub fn is_hairline(frame: *const Frame, command: *const Command) bool {
     const data = frame.user_data(command) orelse return false;
     return data.border == .hairline;
 }
 
 /// A hairline occupies one device pixel at every density. Other widths are logical.
-fn band(width: u16, density: f32, physical: bool) i32 {
+pub fn band(width: u16, density: f32, physical: bool) i32 {
     if (width == 0) return 0;
     if (physical) return 1;
     return @max(1, to_pixel(@floatFromInt(width), density));
 }
-
 fn midpoint_rgba(a: Rgba, b: Rgba) Rgba {
     return .{
         .r = @intCast((@as(u16, a.r) + b.r) / 2),

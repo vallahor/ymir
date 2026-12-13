@@ -195,3 +195,218 @@ test "window: color emoji draws full RGB in full, cached, capture_png, and after
     try testing.expect(blue_text_pixels > 10);
     try testing.expect(yellow_emoji_pixels > 10);
 }
+fn push_motion(window: *sdl.SDL_Window, x: f32, y: f32, state: sdl.SDL_MouseButtonFlags) !void {
+    sdl.SDL_PumpEvents();
+    sdl.SDL_FlushEvents(sdl.SDL_EVENT_FIRST, sdl.SDL_EVENT_LAST);
+    var ev = std.mem.zeroes(sdl.SDL_Event);
+    ev.type = sdl.SDL_EVENT_MOUSE_MOTION;
+    ev.motion.windowID = sdl.SDL_GetWindowID(window);
+    ev.motion.x = x;
+    ev.motion.y = y;
+    ev.motion.state = state;
+    try testing.expect(sdl.SDL_PushEvent(&ev));
+}
+
+test "window: hover-rect filter drops background wake and wakes on crossings, drag, or menu" {
+    const ymui = @import("ymui");
+    const gpa = testing.allocator;
+
+    try testing.expect(sdl.SDL_SetHintWithPriority(
+        sdl.SDL_HINT_VIDEO_DRIVER,
+        "dummy",
+        sdl.SDL_HINT_OVERRIDE,
+    ));
+    try testing.expect(sdl.SDL_SetHintWithPriority(
+        sdl.SDL_HINT_RENDER_DRIVER,
+        "software",
+        sdl.SDL_HINT_OVERRIDE,
+    ));
+
+    var r: Renderer = undefined;
+    try r.init(gpa, testing.io, .{ .width = 320, .height = 200 });
+    defer r.deinit();
+
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+
+    const Screen = struct {
+        menu: bool = false,
+        hover_box: ymui.metrics.Rect = .{},
+        pub fn run(self: *@This(), c: *ymui.Context) ymui.context.Error!void {
+            if (self.menu) c.menu_open_now = true;
+            _ = try ymui.box_begin(c, @src(), .{
+                .width = .grow,
+                .height = .grow,
+            });
+            const btn = try ymui.box_begin(c, @src(), .{
+                .width = .{ .fixed = 80 },
+                .height = .{ .fixed = 40 },
+                .fill = .surface,
+            });
+            if (c.target_of(btn)) |target| {
+                self.hover_box = target.box;
+                _ = c.hovered(target);
+            }
+            ymui.box_end(c);
+            ymui.box_end(c);
+        }
+    };
+
+    var screen: Screen = .{};
+    // Two frames settle element IDs and hover probes so `motion_all` becomes false.
+    _ = try ymui.renderer.run_frame(ctx, &r, &screen);
+    _ = try ymui.renderer.run_frame(ctx, &r, &screen);
+    try testing.expect(!ctx.motion_all());
+    try testing.expect(ctx.hover_rects().len > 0);
+    try testing.expect(screen.hover_box.width >= 79);
+
+    // Move mouse inside static background (far from button at 40..120, 40..80):
+    // pointer coords update, but `wait` does NOT wake with `.input`.
+    try push_motion(r.window, 250, 160, 0);
+    const bg1 = try r.wait(15, &.{});
+    try testing.expectEqual(ymui.renderer.Wake.timeout, bg1);
+    try testing.expectEqual(0, r.events().events.items.len);
+    try testing.expectEqual(ymui.metrics.Point{ .x = 250, .y = 160 }, r.latest_pointer().?);
+
+    // Second move still in static background also stays asleep.
+    try push_motion(r.window, 260, 170, 0);
+    const bg2 = try r.wait(15, &.{});
+    try testing.expectEqual(ymui.renderer.Wake.timeout, bg2);
+    try testing.expectEqual(0, r.events().events.items.len);
+    try testing.expectEqual(ymui.metrics.Point{ .x = 260, .y = 170 }, r.latest_pointer().?);
+
+    // Crossing into the button hover rect wakes immediately with `.input`.
+    const inside_x = screen.hover_box.x + screen.hover_box.width / 2;
+    const inside_y = screen.hover_box.y + screen.hover_box.height / 2;
+    try push_motion(r.window, inside_x, inside_y, 0);
+    const enter = try r.wait(50, &.{});
+    try testing.expectEqual(ymui.renderer.Wake.input, enter);
+    try testing.expectEqual(1, r.events().events.items.len);
+    _ = try ymui.renderer.run_frame(ctx, &r, &screen);
+
+    // Crossing back out into background wakes immediately with `.input`.
+    try push_motion(r.window, 250, 160, 0);
+    const leave = try r.wait(50, &.{});
+    try testing.expectEqual(ymui.renderer.Wake.input, leave);
+    _ = try ymui.renderer.run_frame(ctx, &r, &screen);
+
+    // Holding left mouse button (drag) wakes even in static background.
+    try push_motion(r.window, 255, 165, sdl.SDL_BUTTON_LMASK);
+    const drag_wake = try r.wait(50, &.{});
+    try testing.expectEqual(ymui.renderer.Wake.input, drag_wake);
+    _ = try ymui.renderer.run_frame(ctx, &r, &screen);
+
+    // Open menu sets `motion_all` so background motion wakes immediately.
+    screen.menu = true;
+    _ = try ymui.renderer.run_frame(ctx, &r, &screen);
+    try testing.expect(ctx.motion_all());
+    try push_motion(r.window, 270, 175, 0);
+    const menu_wake = try r.wait(50, &.{});
+    try testing.expectEqual(ymui.renderer.Wake.input, menu_wake);
+}
+
+test "window: dense 40K-glyph frame hashes tiles without OPS_MAX fallback and skips clean" {
+    const ymui = @import("ymui");
+    const gpa = testing.allocator;
+    const Command = ymui.command.Command;
+    const LINE_COUNT: usize = 2000;
+    const LINE_CHARS: usize = 20;
+    // 2000 commands * 20 glyphs = 40,000 glyphs (exceeds legacy 32K OPS_MAX primitive buffer).
+    comptime std.debug.assert(LINE_COUNT * LINE_CHARS == 40_000);
+    const line_a: [LINE_CHARS]u8 = @splat('A');
+    const line_b = "BBBB";
+    const text_buf = line_a ++ line_b.*;
+    const span_a: ymui.event.Span = .{ .start = 0, .len = LINE_CHARS };
+    const span_b: ymui.event.Span = .{ .start = LINE_CHARS, .len = line_b.len };
+
+    var r: Renderer = undefined;
+    try r.init(gpa, testing.io, .{
+        .target = .offscreen,
+        .paint_mode = .cached,
+        .width = 640,
+        .height = 640,
+    });
+    defer r.deinit();
+
+    const size_a = r.measure_text(.ui, &line_a);
+    const size_b = r.measure_text(.ui, line_b);
+
+    const commands = try gpa.alloc(Command, LINE_COUNT);
+    defer gpa.free(commands);
+    for (commands, 0..) |*cmd, i| {
+        const col: f32 = @floatFromInt((i % 2) * 320);
+        const row: f32 = @floatFromInt((i / 2) % 300 * 2);
+        cmd.* = .{
+            .box = .{ .x = col + 4, .y = row + 4, .width = size_a.width, .height = size_a.height },
+            .kind = .{ .text = .{
+                .text = span_a,
+                .color = .{ .r = 220, .g = 220, .b = 220, .a = 255 },
+            } },
+        };
+    }
+    // Frame 0: cold full paint of all 40K glyphs must NOT hit fallback.
+    try r.begin_frame();
+    try r.end_frame(&.{
+        .metrics = r.metrics(),
+        .commands = commands,
+        .data = &.{},
+        .text = &text_buf,
+    });
+    try testing.expect(!r.last_paint.fallback);
+    try testing.expectEqual(@as(u32, 100), r.last_paint.total_tiles);
+    try testing.expectEqual(@as(u32, 100), r.last_paint.dirty_tiles);
+    // Frame 1: identical 40K-glyph frame has 0 dirty tiles and skips paint and present.
+    try r.begin_frame();
+    try r.end_frame(&.{
+        .metrics = r.metrics(),
+        .commands = commands,
+        .data = &.{},
+        .text = &text_buf,
+    });
+    try testing.expect(!r.last_paint.fallback);
+    try testing.expectEqual(@as(u32, 0), r.last_paint.dirty_tiles);
+    try testing.expectEqual(@as(u32, 0), r.last_paint.replay_images);
+    try testing.expectEqual(@as(u32, 0), r.last_paint.replay_fills);
+    try testing.expectEqual(gui.window.PaintStats.Output.none, r.last_paint.output);
+
+    // Frame 2: edit a single line at the bottom-right tile only; clean tiles are skipped.
+    commands[LINE_COUNT - 1] = .{
+        .box = .{ .x = 580, .y = 580, .width = size_b.width, .height = size_b.height },
+        .kind = .{ .text = .{
+            .text = span_b,
+            .color = .{ .r = 80, .g = 240, .b = 120, .a = 255 },
+        } },
+    };
+    try r.end_frame(&.{
+        .metrics = r.metrics(),
+        .commands = commands,
+        .data = &.{},
+        .text = &text_buf,
+    });
+    try testing.expect(!r.last_paint.fallback);
+    try testing.expect(r.last_paint.dirty_tiles > 0);
+    try testing.expect(r.last_paint.dirty_tiles < 16);
+    try testing.expect(r.last_paint.replay_visits < LINE_COUNT / 2);
+
+    var cached_img = try r.capture(gpa);
+    defer cached_img.deinit(gpa);
+
+    var full: Renderer = undefined;
+    try full.init(gpa, testing.io, .{
+        .target = .offscreen,
+        .paint_mode = .full,
+        .width = 640,
+        .height = 640,
+    });
+    defer full.deinit();
+    try full.begin_frame();
+    try full.end_frame(&.{
+        .metrics = full.metrics(),
+        .commands = commands,
+        .data = &.{},
+        .text = &text_buf,
+    });
+    var full_img = try full.capture(gpa);
+    defer full_img.deinit(gpa);
+    try testing.expectEqualSlices(u8, full_img.pixels, cached_img.pixels);
+}

@@ -62,6 +62,44 @@ pub const Outcome = enum(u8) {
 /// The quit that a window asks of its loop.
 pub const Quit = enum(u8) { window_close, app_quit };
 
+/// Hover-rect filter applied to mouse motion events before enqueueing `.motion`.
+pub const MotionFilter = struct {
+    hover_rects: []const ymui.metrics.Rect = &.{},
+    track_rects: []const ymui.metrics.Rect = &.{},
+    motion_all: bool = true,
+    mods: Modifiers = .none,
+    drag_active: bool = false,
+};
+
+/// True when moving from `prev` to `next` enters or leaves any hoverable rectangle.
+pub fn hover_boundary_crossed(
+    hover_rects: []const ymui.metrics.Rect,
+    prev: ymui.metrics.Point,
+    next: ymui.metrics.Point,
+) bool {
+    for (hover_rects) |rect| {
+        if (rect.contains(prev) != rect.contains(next)) return true;
+    }
+    return false;
+}
+
+/// True when a mouse motion from `prev` to `next` should enqueue `.motion` and wake the frame loop.
+pub fn motion_should_enqueue(
+    filter: MotionFilter,
+    prev: ymui.metrics.Point,
+    next: ymui.metrics.Point,
+    button: ?event.MouseButton,
+    mods: Modifiers,
+) bool {
+    if (button != null or filter.drag_active or filter.motion_all) return true;
+    if (!mods.eql(filter.mods)) return true;
+    if (hover_boundary_crossed(filter.hover_rects, prev, next)) return true;
+    for (filter.track_rects) |rect| {
+        if (rect.contains(prev) or rect.contains(next)) return true;
+    }
+    return false;
+}
+
 pub const Options = struct {
     /// The modifier state at the event, for the pointer events (SDL gives it to keys only).
     pointer_mods: Modifiers = .none,
@@ -71,8 +109,12 @@ pub const Options = struct {
     paste_with_super: bool = @import("builtin").os.tag == .macos,
     /// Ctrl+A, E, B, F, N, P, D and H are the keys they stand for in a macOS text field.
     emacs_keys: bool = @import("builtin").os.tag == .macos,
+    /// Optional hover-rect motion filter; when set, `pointer` is updated on every pointer move
+    /// and `.motion` is enqueued only when `motion_should_enqueue` returns true.
+    motion_filter: ?MotionFilter = null,
+    /// Latest pointer coordinates in logical window units.
+    pointer: ?*ymui.metrics.Point = null,
 };
-
 pub fn modifiers(mod: c.SDL_Keymod) Modifiers {
     return .{
         .shift = mod & c.SDL_KMOD_SHIFT != 0,
@@ -233,6 +275,7 @@ pub fn translate(
         c.SDL_EVENT_WINDOW_RESIZED,
         c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
         c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
+        c.SDL_EVENT_WINDOW_DISPLAY_CHANGED,
         => return .resize,
         c.SDL_EVENT_WINDOW_FOCUS_GAINED => try list.append(gpa, .focus_gained),
         c.SDL_EVENT_WINDOW_FOCUS_LOST => try list.append(gpa, .focus_lost),
@@ -242,32 +285,45 @@ pub fn translate(
         c.SDL_EVENT_DROP_FILE => try drop_file(list, gpa, &sdl_event.drop),
         c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
             const button_event = &sdl_event.button;
+            const pos: ymui.metrics.Point = .{ .x = button_event.x, .y = button_event.y };
+            if (options.pointer) |p| p.* = pos;
             const button = mouse_button(button_event.button) orelse return .none;
             try list.append(gpa, .{ .mouse = .{
                 .button = button,
                 .action = if (button_event.down) .press else .release,
-                .position = .{ .x = button_event.x, .y = button_event.y },
+                .position = pos,
                 .mods = options.pointer_mods,
                 .clicks = std.math.clamp(button_event.clicks, 1, 3),
             } });
         },
         c.SDL_EVENT_MOUSE_MOTION => {
             const motion = &sdl_event.motion;
+            const next: ymui.metrics.Point = .{ .x = motion.x, .y = motion.y };
+            const button = held_button(motion.state);
+            if (options.motion_filter) |filter| {
+                const prev = if (options.pointer) |p| p.* else next;
+                if (options.pointer) |p| p.* = next;
+                if (!motion_should_enqueue(filter, prev, next, button, options.pointer_mods)) {
+                    return .none;
+                }
+            } else if (options.pointer) |p| {
+                p.* = next;
+            }
             try list.append_motion(gpa, .{
-                .position = .{ .x = motion.x, .y = motion.y },
+                .position = next,
                 .mods = options.pointer_mods,
-                .button = held_button(motion.state),
+                .button = button,
             });
         },
-        c.SDL_EVENT_MOUSE_WHEEL => try list.append(
-            gpa,
-            .{ .wheel = wheel(&sdl_event.wheel, options.pointer_mods) },
-        ),
+        c.SDL_EVENT_MOUSE_WHEEL => {
+            const item = wheel(&sdl_event.wheel, options.pointer_mods);
+            if (options.pointer) |p| p.* = item.position;
+            try list.append_wheel(gpa, item);
+        },
         else => {},
     }
     return .none;
 }
-
 /// SDL's wheel is positive away from the user; ymui's is positive down. A trackpad gives
 /// fractions of a line, and the scroll area keeps the rest of a row (ymui `scroll`).
 fn wheel(sdl_wheel: *const c.SDL_MouseWheelEvent, mods: Modifiers) event.Wheel {

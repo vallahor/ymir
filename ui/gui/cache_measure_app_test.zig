@@ -125,7 +125,7 @@ fn sequence(cached: bool, captures: *Captures) !Frames {
         const resets = renderer.atlas.resets;
         if (i == ATLAS_RESET_FRAME) {
             // Distinct large masks exhaust the real atlas shelves. No font setting changes.
-            for (1..33) |width| {
+            for (1..128) |width| {
                 _ = renderer.atlas.ring(128, @intCast(width));
                 if (renderer.atlas.resets != resets) break;
             }
