@@ -1644,8 +1644,12 @@ test "query_sql: sqlite_master catalog and error prompts preserve db and list sc
         );
         defer db.close();
         try db.exec(
-            \\CREATE TABLE IF NOT EXISTS item (id TEXT PRIMARY KEY, seq INTEGER, kind TEXT, data TEXT);
-            \\CREATE TABLE IF NOT EXISTS event (seq INTEGER PRIMARY KEY, type TEXT, turn TEXT, item TEXT, data TEXT);
+            \\CREATE TABLE IF NOT EXISTS item (
+            \\  id TEXT PRIMARY KEY, seq INTEGER, kind TEXT, data TEXT
+            \\);
+            \\CREATE TABLE IF NOT EXISTS event (
+            \\  seq INTEGER PRIMARY KEY, type TEXT, turn TEXT, item TEXT, data TEXT
+            \\);
             \\CREATE TABLE IF NOT EXISTS credentials (id INTEGER PRIMARY KEY, secret TEXT);
         );
     }
@@ -1673,7 +1677,7 @@ test "query_sql: sqlite_master catalog and error prompts preserve db and list sc
         try testing.expect(std.mem.find(u8, res.text, "credentials") == null);
     }
 
-    // 3. Combining sqlite_master with a data table via CTE on a direct session DB returns a refusal.
+    // 3. Combining sqlite_master with a data table via CTE on a direct session DB fails.
     {
         const req =
             \\{"db":"session","with":{"e":{"from":"event","select":["seq"]}},

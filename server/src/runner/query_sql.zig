@@ -1237,7 +1237,8 @@ const SqlBuilder = struct {
         const cols_list = try join_names(b.arena, names, 24);
         return b.invalid(if (dym.len > 0)
             try b.arena.print(
-                "query: unknown column '{s}' on related table '{s}'; did you mean '{s}'? (columns: {s})",
+                "query: unknown column '{s}' on related table '{s}'; did you mean '{s}'? " ++
+                    "(columns: {s})",
                 .{ leaf, cur_table.name, dym, cols_list },
             )
         else if (cols_list.len > 0)

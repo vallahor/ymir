@@ -182,7 +182,8 @@ const QUERY_LEAN =
     "prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|null|[\"not\"]=...}}. " ++
     "Tables: files (kind=\"dir\", depth=1), symbols, refs, callers, commits, blame; " ++
     "Ymir: sessions, runs, events, messages, mail, plans, steps, backlog, decisions (of=); " ++
-    "SQLite: db=\"session\"|\"project\"|\"ymir\"|\"<file.db>\" (from=\"sqlite_master\" lists tables). " ++
+    "SQLite: db=\"session\"|\"project\"|\"ymir\"|\"<file.db>\" (from=\"sqlite_master\" lists " ++
+    "tables). " ++
     "Pipe/page: from|paths|continue=r.qid; help(\"query\") / contract(\"query\")";
 pub const HEAD_FAILURES_LEAN =
     HEAD_FAILURES_LEAN_TOP ++ WHEN_LEAN_RW ++ FILES_LEAN_READ ++ FILES_LEAN_WRITE ++ QUERY_LEAN;
