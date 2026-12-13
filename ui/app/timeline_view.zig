@@ -2433,7 +2433,15 @@ pub const View = struct {
             view.rich_enabled != view.chat_rich_blocks or
             (width_or_mark_changed and (mode == .full or view.rows.items.len == 0 or
                 view.width_gen == std.math.maxInt(u32)));
+        const had_rows = view.rows.items.len > 0;
+        const width_resized = view.wrap_width > 0 and @abs(layout.width - view.wrap_width) > 0.5;
         if (hard_reset) {
+            if (had_rows and count > 0 and view.prepended == 0 and
+                !(width_resized and view.away) and
+                !view.restore_top and !view.follow_requested)
+            {
+                view.restore_scroll_anchor();
+            }
             view.rich_enabled = view.chat_rich_blocks;
             view.forget();
             view.wrap_width = layout.width;
@@ -5579,10 +5587,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         // the list offset moves by as many, so the same row stays at the top.
         if (view.prepended < view.line_starts.items.len and prepend_list != .none) {
             const lines = view.line_starts.items[view.prepended];
-            var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, prepend_list);
-            bookmark.state.offset +|= lines;
-            try bookmark.restore(ctx, prepend_list);
-
+            if (try ymui.scroll.ScrollBookmark.save_if_present(ctx, prepend_list)) |saved| {
+                var bookmark = saved;
+                bookmark.state.offset +|= lines;
+                try bookmark.restore(ctx, prepend_list);
+            }
             view.last_first +|= lines;
         }
         view.prepended = 0;
@@ -5662,8 +5671,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     var settle_target_row: u32 = 0;
     var settle_from_bottom = true;
     if (view.has_stale_width() and rows_now > 0) {
-        const pre_anchor: ?struct { row: u32, start: u32 } = if (pre_resize == null and view.away and
-            !view.follow_requested and view.last_list != .none and view.last_first < message_count)
+        const pre_anchor: ?struct { row: u32, start: u32 } = if (pre_resize == null and
+            !view.follow_requested and !view.restore_top and
+            view.last_list != .none and view.last_first < message_count)
         blk: {
             const a_row = view.row_of_line(view.last_first);
             break :blk .{ .row = a_row, .start = view.line_starts.items[a_row] };
@@ -5713,9 +5723,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (pre_anchor) |anc| {
                 const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
                 if (delta != 0) {
-                    var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
-                    bookmark.state.offset = shift_u32(bookmark.state.offset, delta);
-                    try bookmark.restore(ctx, view.last_list);
+                    if (try ymui.scroll.ScrollBookmark.save_if_present(
+                        ctx,
+                        view.last_list,
+                    )) |saved| {
+                        var bookmark = saved;
+                        bookmark.state.offset = shift_u32(bookmark.state.offset, delta);
+                        try bookmark.restore(ctx, view.last_list);
+                    }
                     view.last_first = shift_u32(view.last_first, delta);
                 }
             }
@@ -5729,8 +5744,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (view.has_stale_width() and !width_dirty_this_frame and !is_width_redo and !pre_relayed and
         prepend_list == .none and rows_now > 0 and !fill_budget.over())
     {
-        const settle_anchor: ?struct { row: u32, start: u32 } = if (view.away and
-            !view.follow_requested and view.last_list != .none and view.last_first < message_count)
+        const settle_anchor: ?struct { row: u32, start: u32 } = if (!view.follow_requested and
+            !view.restore_top and view.last_list != .none and view.last_first < message_count)
         blk: {
             const a_row = view.row_of_line(view.last_first);
             break :blk .{ .row = a_row, .start = view.line_starts.items[a_row] };
@@ -5750,9 +5765,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (settle_anchor) |anc| {
                 const delta = @as(i64, view.line_starts.items[anc.row]) - @as(i64, anc.start);
                 if (delta != 0) {
-                    var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
-                    bookmark.state.offset = shift_u32(bookmark.state.offset, delta);
-                    try bookmark.restore(ctx, view.last_list);
+                    if (try ymui.scroll.ScrollBookmark.save_if_present(
+                        ctx,
+                        view.last_list,
+                    )) |saved| {
+                        var bookmark = saved;
+                        bookmark.state.offset = shift_u32(bookmark.state.offset, delta);
+                        try bookmark.restore(ctx, view.last_list);
+                    }
                     view.last_first = shift_u32(view.last_first, delta);
                 }
             }
@@ -5861,32 +5881,43 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     if (!cells and last_first > 0 and view.last_list != .none) {
         if (ctx.box_of(outer)) |area_box| {
             if (ctx.box_of(view.last_list)) |list_box| {
-                var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, view.last_list);
-                const view_rows_f: f32 = @floatFromInt(row_budget);
-                const content_rows_f: f32 = view_rows_f + @as(f32, @floatFromInt(last_first));
-                var vbar: ymui.scroll.VerticalBar = .{
-                    .offset = @floatFromInt(@min(bookmark.state.offset, last_first)),
-                    .view_height = view_rows_f,
-                    .content_height = content_rows_f,
-                };
-                const drag_box: ymui.metrics.Rect = .{
-                    .x = area_box.x,
-                    .y = list_box.y,
-                    .width = area_box.width,
-                    .height = list_box.height,
-                };
-                if (ymui.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, drag_box, &vbar)) {
-                    bookmark.state.offset = @intCast(std.math.clamp(
-                        @as(i64, @intFromFloat(@round(vbar.offset))),
-                        0,
-                        last_first,
-                    ));
-                    bookmark.state.wheeled = true;
-                    bookmark.state.remainder = 0;
-                    try bookmark.restore(ctx, view.last_list);
-                    vbar_dragged = true;
-                    view.away = true;
-                    view.follow_requested = false;
+                if (try ymui.scroll.ScrollBookmark.save_if_present(
+                    ctx,
+                    view.last_list,
+                )) |saved| {
+                    var bookmark = saved;
+                    const view_rows_f: f32 = @floatFromInt(row_budget);
+                    const content_rows_f: f32 = view_rows_f + @as(f32, @floatFromInt(last_first));
+                    var vbar: ymui.scroll.VerticalBar = .{
+                        .offset = @floatFromInt(@min(bookmark.state.offset, last_first)),
+                        .view_height = view_rows_f,
+                        .content_height = content_rows_f,
+                    };
+                    const drag_box: ymui.metrics.Rect = .{
+                        .x = area_box.x,
+                        .y = list_box.y,
+                        .width = area_box.width,
+                        .height = list_box.height,
+                    };
+                    if (ymui.scroll.VerticalBar.drag(
+                        &view.vbar_grab,
+                        ctx,
+                        vbar_id,
+                        drag_box,
+                        &vbar,
+                    )) {
+                        bookmark.state.offset = @intCast(std.math.clamp(
+                            @as(i64, @intFromFloat(@round(vbar.offset))),
+                            0,
+                            last_first,
+                        ));
+                        bookmark.state.wheeled = true;
+                        bookmark.state.remainder = 0;
+                        try bookmark.restore(ctx, view.last_list);
+                        vbar_dragged = true;
+                        view.away = true;
+                        view.follow_requested = false;
+                    }
                 }
             }
         }
@@ -5915,6 +5946,27 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         null
     else
         view.reveal(count);
+    // If the retained ScrollState was evicted (e.g. a hidden frame or parent box change),
+    // seed it from the view's anchor/last_first instead of snapping back to line 0.
+    const fallback_offset: u32 = if (view.last_list != .none) blk: {
+        if ((view.away or finding or (view.cursor != null and view.cursor_pointed)) and
+            view.scroll_anchor.item_id != 0)
+        {
+            if (view.find_row_by_id(timeline, view.scroll_anchor.item_id)) |row| {
+                if (row + 1 < view.line_starts.items.len) {
+                    const row_start = view.line_starts.items[row];
+                    const row_end = view.line_starts.items[row + 1];
+                    const line_span = row_end -| row_start;
+                    const off = if (line_span > 0)
+                        @min(view.scroll_anchor.line_offset, line_span - 1)
+                    else
+                        0;
+                    break :blk @min(row_start +| off, last_first);
+                }
+            }
+        }
+        break :blk @min(view.last_first, last_first);
+    } else 0;
     const wheel_mask = view.rich_wheels.mask_outer(ctx, view.last_list);
     var window = window: {
         defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
@@ -5929,6 +5981,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .wheel_area = outer,
             .vbar_area = outer,
             .nudge = edge_rows(ctx, view.selection.edge),
+            .initial_offset = fallback_offset,
             .measured = if (!measured_rows) null else .{
                 .last_first = last_first,
                 .reveal_first = if (unseen_jump) |u_line|
@@ -5946,6 +5999,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             },
         });
     };
+    const pinned_to_tail = view.follow_requested or
+        (!view.away and !finding and view.cursor == null and !vbar_dragged and
+            unseen_jump == null and find_top == null and resize_top == null and
+            window.first >= last_first);
     // A wheel scroll, jump, or fold toggle can land `window.first` on rows still at an old width.
     // Lay out the newly visible rows (plus overscan) immediately while keeping `window.first` on
     // its row, then reclamp to the updated scroll end so shrinking rows leave no blank band.
@@ -5991,7 +6048,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 else
                     count -| row_budget;
                 const anchored = new_start + @min(first_rel, new_total -| 1);
-                window.first = @min(anchored, last_first);
+                window.first = if (pinned_to_tail) last_first else @min(anchored, last_first);
                 var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
                 bookmark.state.offset = window.first;
                 try bookmark.restore(ctx, window.id);

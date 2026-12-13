@@ -8822,3 +8822,130 @@ test "timeline_view: running bash tool renders status_text and clears it on comp
     const done_frame = try ymui.renderer.run_frame(ctx, &t, &app);
     try testing.expectError(error.LabelNotShown, prefix_box(&done_frame, "Checks 1/3"));
 }
+
+test "timeline_view: evicted scroll state restores last position instead of jumping to top" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena, 120);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 800, .height = 500 }, 1));
+    defer t.deinit();
+
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 24 };
+    try frame(&t, ctx, probe);
+    try frame(&t, ctx, probe);
+    const tail_first = view.last_first;
+    try testing.expect(tail_first > 20);
+
+    // Scroll to the middle of the chat (`away = true`).
+    view.away = true;
+    view.last_first = tail_first / 2;
+    view.restore_top = true;
+    try frame(&t, ctx, probe);
+    const mid_first = view.last_first;
+    const mid_item_id = view.scroll_anchor.item_id;
+    try testing.expect(view.away);
+    try testing.expect(mid_first > 5);
+    try testing.expect(mid_item_id != 0);
+
+    // Draw an unrelated frame so `ctx.store.sweep()` (`state_keep_frames = 0`) evicts ScrollState.
+    const Empty = struct {
+        pub fn run(_: *@This(), c: *Context) ymui.context.Error!void {
+            _ = try ymui.label(c, @src(), "hidden", .{});
+        }
+    };
+    var empty: Empty = .{};
+    _ = try ymui.renderer.run_frame(ctx, &t, &empty);
+    _ = try ymui.renderer.run_frame(ctx, &t, &empty);
+
+    // Returning without explicit `restore_top` must stay at `mid_first`, never jump to 0.
+    try frame(&t, ctx, probe);
+    try testing.expect(view.away);
+    try testing.expectEqual(mid_first, view.last_first);
+    try testing.expectEqual(mid_item_id, view.scroll_anchor.item_id);
+}
+
+test "timeline_view: lazy settle keeps viewport anchored when cursor_pointed is active" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena, ROWS_BIG);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 40));
+    defer t.deinit();
+
+    var clock_ns: u64 = 0;
+    var view: timeline_view.View = .{
+        .fill_clock = step_clock,
+        .fill_clock_ctx = &clock_ns,
+    };
+    defer view.deinit(gpa);
+    const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 38 };
+    try frame(&t, ctx, probe);
+    try testing.expect(view.has_stale_width());
+    const top_row_before = view.line_at(view.last_first).row;
+    try testing.expect(top_row_before > ROWS_BIG / 2);
+
+    // Point a row while still at the tail (`away == false`, `cursor_pointed == true`).
+    view.cursor = top_row_before;
+    view.cursor_pointed = true;
+
+    // Settling offscreen rows above must shift the scroll offset with `top_row_before`,
+    // never leaving the viewport near line 0.
+    for (0..ROWS_BIG) |_| {
+        if (!view.has_stale_width()) break;
+        try frame(&t, ctx, probe);
+    } else return error.NotSettled;
+    const top_row_after = view.line_at(view.last_first).row;
+    try testing.expectEqual(top_row_before, top_row_after);
+}
+
+test "timeline_view: lazy hard reset preserves scrolled-away row anchor" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena, 120);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 40));
+    defer t.deinit();
+
+    var clock_ns: u64 = 0;
+    var view: timeline_view.View = .{
+        .fill_clock = step_clock,
+        .fill_clock_ctx = &clock_ns,
+    };
+    defer view.deinit(gpa);
+    const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 38 };
+    for (0..200) |_| {
+        try frame(&t, ctx, probe);
+        if (!view.has_stale_width()) break;
+    } else return error.NotSettled;
+    const mid_first = view.last_first / 2;
+    view.away = true;
+    view.last_first = mid_first;
+    view.restore_top = true;
+    try frame(&t, ctx, probe);
+    const anchored_row = view.line_at(view.last_first).row;
+    try testing.expect(anchored_row > 20);
+
+    // Simulate a background path-cache generation bump triggering `hard_reset` under lazy mode.
+    view.paths_generation +%= 1;
+    for (0..200) |_| {
+        try frame(&t, ctx, probe);
+        if (!view.has_stale_width()) break;
+    } else return error.NotSettled;
+    try testing.expect(view.away);
+    try testing.expectEqual(anchored_row, view.line_at(view.last_first).row);
+}

@@ -236,6 +236,11 @@ pub const ScrollBookmark = struct {
         return .{ .state = (try ctx.state(ScrollState, id, 0, .{})).* };
     }
 
+    pub fn save_if_present(ctx: *Context, id: Id) Error!?ScrollBookmark {
+        if (ctx.store.peek(ScrollState, .{ .id = id, .slot = 0 }) == null) return null;
+        return try save(ctx, id);
+    }
+
     pub fn restore(bookmark: ScrollBookmark, ctx: *Context, id: Id) Error!void {
         (try ctx.state(ScrollState, id, 0, .{})).* = bookmark.state;
     }
@@ -356,6 +361,8 @@ pub const ScrollListOptions = struct {
     vbar_area: Id = .none,
     /// Rows to move this frame beside the wheel (a selection dragged past an edge).
     nudge: f32 = 0,
+    /// Offset used only when no retained `ScrollState` exists yet for this list.
+    initial_offset: u32 = 0,
 };
 
 /// The rows to draw: `first` up to `end` (not included).
@@ -392,7 +399,7 @@ pub fn clamp_offset(offset: i64, count: u32, rows: u16, reveal: ?u32) u32 {
 pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options: ScrollListOptions) Error!Window {
     assert(options.rows > 0);
     const id = try ctx.make_id(src, options.key);
-    const scroll = try ctx.state(ScrollState, id, 0, .{});
+    const scroll = try ctx.state(ScrollState, id, 0, .{ .offset = options.initial_offset });
     const max_offset: u32 = if (options.measured) |bounds|
         bounds.last_first
     else
