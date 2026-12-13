@@ -3944,13 +3944,36 @@ fn expect_prompt_variant(value: ?[]const u8, old: []const u8, new: []const u8) !
 }
 
 // no reference test: git grep -n 'prompt_variant' a0301b53d -- src
-// The existing main description snapshot pins the reference arm, including the Zig additions.
-test "prompt variant: the default description keeps every byte" {
-    try expect_prompt_variant(null, "", "");
+// The default setting is `lean`; `reference` still pins the full description byte-for-byte.
+test "prompt variant: default resolves to lean and reference keeps every byte" {
     try expect_prompt_variant("\"reference\"", "", "");
-    try expect_prompt_variant("\"invalid\"", "", "");
+    const layers = @import("../settings/layers.zig");
+    for ([_]?[]const u8{ null, "\"invalid\"" }) |value| {
+        var stack = layers.empty_stack();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (value) |json| {
+            stack.set(.global, .{ .members = &.{.{ .key = "prompt_variant", .value = json }} });
+        }
+        const variant = try layers.prompt_variant(arena, &stack);
+        try testing.expectEqual(.lean, variant);
+        const expected = try described_codemode(
+            arena,
+            .{ .form = .main, .variant = .lean, .tree_sitter = true },
+        );
+        const actual = try described_codemode(
+            arena,
+            .{ .form = .main, .variant = variant, .tree_sitter = true },
+        );
+        try testing.expectEqualStrings(expected, actual);
+        try testing.expect(prompt.preferred_of(&.{.{
+            .name = "codemode",
+            .description = actual,
+            .schema = "{}",
+        }}));
+    }
 }
-
 // no reference test: git grep -n 'prompt_variant' a0301b53d -- src
 test "prompt variant: batch_reads changes only the preference sentence" {
     try expect_prompt_variant(
