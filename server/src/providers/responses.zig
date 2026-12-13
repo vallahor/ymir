@@ -606,6 +606,7 @@ test "providers responses: gpt-6.3-astra supports low-xhigh and clamps off, none
         @as(?types.Effort, .low),
         try parse_effort_input("gpt-6.3-astra", "off"),
     );
+    try testing.expectEqual(
         @as(?types.Effort, .xhigh),
         try parse_effort_input("gpt-6.3-astra", "xhigh"),
     );

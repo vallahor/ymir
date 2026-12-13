@@ -124,15 +124,20 @@ fn host_of_url(base_url: []const u8) ?[]const u8 {
     return if (colon > 0) authority[0..colon] else null;
 }
 
+const LocalHost = enum {
+    localhost,
+    @"::1",
+    @"0.0.0.0",
+};
+
 fn is_local_url(base_url: []const u8) bool {
     const host = host_of_url(base_url) orelse return false;
-    if (std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.ascii.eqlIgnoreCase(host, "::1") or
-        std.mem.eql(u8, host, "0.0.0.0") or
-        is_loopback_ipv4(host))
-    {
-        return true;
+    var lower_buf: [16]u8 = undefined;
+    if (host.len <= lower_buf.len) {
+        const lower = std.ascii.lowerString(lower_buf[0..host.len], host);
+        if (std.meta.stringToEnum(LocalHost, lower) != null) return true;
     }
+    if (is_loopback_ipv4(host)) return true;
     return std.ascii.endsWithIgnoreCase(host, ".localhost") or
         std.ascii.endsWithIgnoreCase(host, ".local");
 }
