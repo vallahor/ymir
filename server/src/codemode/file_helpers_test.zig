@@ -2,9 +2,9 @@
 const std = @import("std");
 const testing = std.testing;
 const helpers = @import("file_helpers.zig");
+const unified_edit = @import("unified_edit.zig");
 
 const Allocator = std.mem.Allocator;
-
 /// Files in memory: reads give the text, find gives every path that holds the pattern's
 /// suffix after "*", writes are kept in order.
 const QidEntry = struct { id: []const u8, paths: []const []const u8 };
@@ -415,4 +415,87 @@ test "unified_edit: negative cases and atomic rollback write no files" {
         try testing.expect(std.mem.find(u8, out.text, "Next step:") != null);
     }
     try testing.expectEqual(@as(usize, 0), guard_fake.written.items.len);
+}
+
+test "unified_edit: disk recovery context bounds lines and bytes without showing staged bytes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. format_disk_context caps to 9 lines and 2048 bytes while staying valid UTF-8.
+    var long_disk: std.ArrayList(u8) = .empty;
+    for (1..21) |i| {
+        try long_disk.print(arena, "line-{d:0>2}: ", .{i});
+        // Multi-byte UTF-8 glyphs so truncation cannot split mid-codepoint.
+        for (0..80) |_| try long_disk.appendSlice(arena, "é");
+        try long_disk.append(arena, '\n');
+    }
+    const win = try unified_edit.format_disk_context(
+        arena,
+        "src/big.zig",
+        long_disk.items,
+        5,
+        18,
+    );
+    try testing.expect(win.text.len > 0);
+    try testing.expect(win.text.len <= unified_edit.RECOVERY_BYTES_MAX);
+    try testing.expect(win.truncated);
+    try testing.expect(win.last - win.first + 1 <= unified_edit.RECOVERY_LINES_MAX);
+    try testing.expect(std.unicode.utf8ValidateSlice(win.text));
+    try testing.expect(std.mem.find(u8, win.text, "  5\tline-05:") != null);
+
+    // 2. Out-of-range focus clamps to end of file and shows up to 9 trailing disk lines.
+    const small_disk = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
+    const tail_win = try unified_edit.format_disk_context(
+        arena,
+        "src/tail.zig",
+        small_disk,
+        99,
+        105,
+    );
+    try testing.expectEqual(@as(u32, 4), tail_win.first);
+    try testing.expectEqual(@as(u32, 12), tail_win.last);
+    try testing.expect(std.mem.find(u8, tail_win.text, "  12\tl12\n") != null);
+
+    // 3. Ambiguous bulk find (expect mismatch) includes disk lines, not replacement bytes.
+    var amb_fake: Fake = .{
+        .arena = arena,
+        .paths = &.{"src/a.zig"},
+        .texts = &.{"const x = DISK_OLD;\nconst y = DISK_OLD;\nconst z = 3;\n"},
+    };
+    const amb_out = try helpers.edit(
+        arena,
+        amb_fake.unified_files(),
+        try args(
+            arena,
+            "{\"paths\":[\"src/a.zig\"],\"find\":\"DISK_OLD\"," ++
+                "\"with\":\"STAGED_NEW\",\"expect\":1}",
+        ),
+    );
+    try testing.expect(amb_out.failed);
+    try testing.expect(std.mem.find(u8, amb_out.text, "expected 1 replacements, found 2") != null);
+    try testing.expect(std.mem.find(u8, amb_out.text, "  1\tconst x = DISK_OLD;\n") != null);
+    try testing.expect(std.mem.find(u8, amb_out.text, "STAGED_NEW") == null);
+    try testing.expectEqual(@as(usize, 0), amb_fake.written.items.len);
+
+    // 4. Multi-step failure never displays staged bytes from earlier steps as disk bytes.
+    var step_fake: Fake = .{
+        .arena = arena,
+        .paths = &.{"src/s.zig"},
+        .texts = &.{"const a = ORIGINAL_DISK;\nconst b = ORIGINAL_DISK;\n"},
+    };
+    const step_out = try helpers.edit(
+        arena,
+        step_fake.unified_files(),
+        try args(
+            arena,
+            "{\"paths\":[\"src/s.zig\"],\"expect\":1," ++
+                "\"steps\":[{\"find\":\"ORIGINAL_DISK\",\"with\":\"STAGED_MUTATION\"}]}",
+        ),
+    );
+    try testing.expect(step_out.failed);
+    try testing.expect(std.mem.find(u8, step_out.text, "expected 1 changes, found 2") != null);
+    try testing.expect(std.mem.find(u8, step_out.text, "  1\tconst a = ORIGINAL_DISK;\n") != null);
+    try testing.expect(std.mem.find(u8, step_out.text, "STAGED_MUTATION") == null);
+    try testing.expectEqual(@as(usize, 0), step_fake.written.items.len);
 }

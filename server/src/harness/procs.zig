@@ -1616,14 +1616,12 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     assert(request.profile < procs.profiles.len);
     // The switch is read before the lock: it can read the settings files.
     const plain = request.plain or (if (procs.sandbox) |switch_| !switch_.on() else false);
+    var retired_any = false;
+    defer if (retired_any) procs.wake();
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     if (request.job) {
-        var jobs: u32 = 0;
-        for (procs.slots) |slot| {
-            if (slot.job and slot.phase != .free) jobs += 1;
-        }
-        if (jobs >= JOBS_MAX) return error.TooManyJobs;
+        if (!procs.ensure_job_slot_locked(&retired_any)) return error.TooManyJobs;
     }
     const pooled = !IS_WINDOWS and request.streams == .split and !request.job;
     const model = pooled and request.keep_group;
@@ -2069,18 +2067,10 @@ pub fn job_start(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutO
     };
 }
 
-/// Keeps the record of an ended job a call read and gives its slot back to the thread. A full
-/// ring drops its oldest record.
-pub fn retire(procs: *Procs, id: SlotId) void {
-    const slot = &procs.slots[@backingInt(id)];
-    assert(slot.done.isSet());
+/// Archives an ended job slot into `procs.records` and marks it `.releasing`.
+/// Caller holds `procs.mutex`.
+fn archive_job_locked(procs: *Procs, slot: *Slot) void {
     assert(slot.job);
-    procs.mutex.lockUncancelable(procs.io);
-    defer {
-        slot.phase = .releasing;
-        procs.mutex.unlock(procs.io);
-        procs.wake();
-    }
     assert(slot.phase == .ended);
     const record = &procs.records[procs.records_next];
     procs.records_next = (procs.records_next + 1) % RECORDS_MAX;
@@ -2096,6 +2086,54 @@ pub fn retire(procs: *Procs, id: SlotId) void {
         @memcpy(record.spill_buffer[0..path.len], path);
         record.spill_len = @intCast(path.len);
     }
+    slot.phase = .releasing;
+}
+
+/// Ensures fewer than `JOBS_MAX` active background jobs occupy slots. When at capacity,
+/// automatically retires the oldest finished (`.ended`) job(s) into `procs.records` so their
+/// exit code and output remain readable. Returns false only when all `JOBS_MAX` slots are still
+/// actively running or starting. Caller holds `procs.mutex`.
+fn ensure_job_slot_locked(procs: *Procs, retired_any: *bool) bool {
+    var jobs: u32 = 0;
+    for (procs.slots) |slot| {
+        if (slot.job and slot.phase != .free and slot.phase != .releasing) jobs += 1;
+    }
+    while (jobs >= JOBS_MAX) {
+        var oldest_index: ?usize = null;
+        for (procs.slots, 0..) |slot, index| {
+            if (!slot.job or slot.phase != .ended) continue;
+            if (oldest_index) |best| {
+                const prev = procs.slots[best];
+                if (slot.ended_ns < prev.ended_ns or
+                    (slot.ended_ns == prev.ended_ns and slot.job_number < prev.job_number))
+                {
+                    oldest_index = index;
+                }
+            } else {
+                oldest_index = index;
+            }
+        }
+        const index = oldest_index orelse return false;
+        procs.archive_job_locked(&procs.slots[index]);
+        retired_any.* = true;
+        jobs -= 1;
+    }
+    return true;
+}
+
+/// Keeps the record of an ended job a call read and gives its slot back to the thread. A full
+/// ring drops its oldest record.
+pub fn retire(procs: *Procs, id: SlotId) void {
+    const slot = &procs.slots[@backingInt(id)];
+    assert(slot.done.isSet());
+    assert(slot.job);
+    var archived = false;
+    defer if (archived) procs.wake();
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    if (slot.phase != .ended) return;
+    procs.archive_job_locked(slot);
+    archived = true;
 }
 
 pub const PromoteResult = union(enum) {
@@ -2109,15 +2147,13 @@ pub const PromoteResult = union(enum) {
 /// finished before the lock was taken.
 pub fn promote_to_job(procs: *Procs, id: SlotId) PromoteResult {
     const slot = &procs.slots[@backingInt(id)];
+    var retired_any = false;
+    defer if (retired_any) procs.wake();
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     if (slot.phase == .ended or slot.done.isSet()) return .already_ended;
     assert(!slot.job);
-    var jobs: u32 = 0;
-    for (procs.slots) |other| {
-        if (other.job and other.phase != .free) jobs += 1;
-    }
-    if (jobs >= JOBS_MAX) return .too_many_jobs;
+    if (!procs.ensure_job_slot_locked(&retired_any)) return .too_many_jobs;
     procs.job_counter += 1;
     slot.job_number = procs.job_counter;
     slot.job = true;

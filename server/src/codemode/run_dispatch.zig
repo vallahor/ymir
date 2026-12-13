@@ -101,8 +101,8 @@ pub const FallbackReason = enum {
     missing_operand,
     multiple_operands,
     unsafe_argument,
+    outside_root,
 };
-
 /// Fallback plan when an input must run via the OS shell or process executor.
 pub const ShellFallback = struct {
     input: RunInput,
@@ -288,8 +288,18 @@ const BinResult = union(enum) {
 };
 
 /// Classifies `input` into either an unambiguous `NativeFastPath` or `.shell_fallback`.
-/// Any unescaped strings allocated during command tokenization live in `arena`.
+/// Classifies a `run{}` input without a known project root (absolute `ls` paths fall back).
 pub fn classify(arena: Allocator, input: RunInput) Allocator.Error!DispatchPlan {
+    return classify_in_root(arena, input, null);
+}
+
+/// Classifies a `run{}` input against an optional project `root` so repo-scoped fast paths such
+/// as `ls` only run natively when their target resolves inside `root`.
+pub fn classify_in_root(
+    arena: Allocator,
+    input: RunInput,
+    root: ?[]const u8,
+) Allocator.Error!DispatchPlan {
     const words: []const []const u8 = switch (input) {
         .command => |cmd| switch (try parse_strict_words(arena, cmd)) {
             .words => |w| w,
@@ -331,7 +341,7 @@ pub fn classify(arena: Allocator, input: RunInput) Allocator.Error!DispatchPlan 
         .wc => classify_wc(words),
         .stat => classify_stat(words),
         .df => classify_df(words),
-        .ls => classify_ls(words),
+        .ls => try classify_ls(arena, words, root),
         .rg => classify_rg(words),
         .grep => classify_grep(words),
         .find => classify_find(words),
@@ -372,7 +382,10 @@ pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.
             try w.print("disk_free{{path={f}}}", .{std.json.fmt(p, .{})})
         else
             try w.writeAll("disk_free{}"),
-        .list_dir => |f| try w.print("grep{{path={f}}}", .{std.json.fmt(f.path, .{})}),
+        .list_dir => |f| try w.print(
+            "query{{from=\"files\", path={f}, where={{depth=1}}}}",
+            .{std.json.fmt(f.path, .{})},
+        ),
         .grep => |g| {
             try w.print(
                 "grep{{pattern={f}, path={f}",
@@ -381,17 +394,33 @@ pub fn write_native_hint(w: *std.Io.Writer, path: NativeFastPath) std.Io.Writer.
             if (g.glob) |glob| {
                 try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
             }
-            if (g.fixed_strings) try w.writeAll(", fixed=true");
-            if (g.ignore_case) try w.writeAll(", ignore_case=true");
-            if (g.files_with_matches) try w.writeAll(", files=true");
+            if (g.fixed_strings) try w.writeAll(", literal=true");
+            if (g.ignore_case) try w.writeAll(", case=\"insensitive\"");
+            if (g.files_with_matches) try w.writeAll(", count=true");
             try w.writeByte('}');
         },
         .find_files => |f| {
-            try w.print("grep{{path={f}", .{std.json.fmt(f.path, .{})});
-            if (f.glob) |glob| {
-                try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
+            if (f.entry_type == .dir) {
+                try w.print("query{{from=\"files\", path={f}", .{std.json.fmt(f.path, .{})});
+                if (f.glob) |glob| {
+                    try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
+                }
+                if (f.max_depth) |depth| {
+                    try w.print(", where={{kind=\"dir\", depth={d}}}", .{depth});
+                } else {
+                    try w.writeAll(", where={kind=\"dir\"}");
+                }
+                try w.writeByte('}');
+            } else {
+                try w.print("grep{{path={f}", .{std.json.fmt(f.path, .{})});
+                if (f.glob) |glob| {
+                    try w.print(", glob={f}", .{std.json.fmt(glob, .{})});
+                }
+                if (f.max_depth) |depth| {
+                    try w.print(", depth={d}", .{depth});
+                }
+                try w.writeByte('}');
             }
-            try w.writeByte('}');
         },
         .git_read => |g| switch (g.op) {
             .status => try w.writeAll("git{}"),
@@ -698,8 +727,56 @@ fn classify_df(words: []const []const u8) BinResult {
     }
     return .{ .native = .{ .disk_free = .{ .path = path, .human_readable = human } } };
 }
+fn is_absolute_operand(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return true;
+    return path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':';
+}
 
-fn classify_ls(words: []const []const u8) BinResult {
+fn escapes_relative_root(path: []const u8) bool {
+    var depth: usize = 0;
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (depth == 0) return true;
+            depth -= 1;
+            continue;
+        }
+        depth += 1;
+    }
+    return false;
+}
+
+/// Resolves `raw` to a repo-relative path if and only if it stays inside `root`.
+/// Returns null for absolute paths outside `root` (or when `root` is null) and `..` escapes.
+pub fn repo_relative_path(
+    arena: Allocator,
+    raw: []const u8,
+    root: ?[]const u8,
+) Allocator.Error!?[]const u8 {
+    if (is_absolute_operand(raw)) {
+        const r = root orelse return null;
+        const root_trim = std.mem.trimEnd(u8, r, "/\\");
+        if (root_trim.len == 0) return null;
+        if (raw.len < root_trim.len) return null;
+        if (!std.mem.eql(u8, raw[0..root_trim.len], root_trim)) return null;
+        if (raw.len == root_trim.len) return ".";
+        if (raw[root_trim.len] != '/' and raw[root_trim.len] != '\\') return null;
+        const rel = std.mem.trim(u8, raw[root_trim.len + 1 ..], "/\\");
+        if (rel.len == 0) return ".";
+        if (escapes_relative_root(rel)) return null;
+        return try arena.dupe(u8, rel);
+    }
+    if (escapes_relative_root(raw)) return null;
+    return raw;
+}
+
+fn classify_ls(
+    arena: Allocator,
+    words: []const []const u8,
+    root: ?[]const u8,
+) Allocator.Error!BinResult {
     assert(words.len >= 1);
     var path: ?[]const u8 = null;
     var after_sep = false;
@@ -715,9 +792,12 @@ fn classify_ls(words: []const []const u8) BinResult {
         if (!is_valid_path_operand(w)) return .{ .fallback = .unsafe_argument };
         path = w;
     }
-    return .{ .native = .{ .list_dir = .{ .path = path orelse "." } } };
+    const resolved = if (path) |p|
+        (try repo_relative_path(arena, p, root)) orelse return .{ .fallback = .outside_root }
+    else
+        ".";
+    return .{ .native = .{ .list_dir = .{ .path = resolved } } };
 }
-
 fn classify_rg(words: []const []const u8) BinResult {
     assert(words.len >= 1);
     var out: FastGrep = .{ .pattern = "" };
@@ -1125,10 +1205,15 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     // ls [path]
     const ls_root = try classify(arena, .{ .command = "ls" });
     try testing.expectEqualStrings(".", ls_root.native.list_dir.path);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use query{from=\"files\", path=\".\", where={depth=1}}",
+        try format_native_hint(arena, ls_root.native),
+    );
     const ls_dir = try classify(arena, .{ .command = "ls server/src" });
     try testing.expectEqualStrings("server/src", ls_dir.native.list_dir.path);
     try testing.expectEqualStrings(
-        "hint: ran natively; next time use grep{path=\"server/src\"}",
+        "hint: ran natively; next time use " ++
+            "query{from=\"files\", path=\"server/src\", where={depth=1}}",
         try format_native_hint(arena, ls_dir.native),
     );
 
@@ -1140,22 +1225,47 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     try testing.expect(rg_plan.native.grep.ignore_case);
     try testing.expectEqualStrings(
         "hint: ran natively; next time use " ++
-            "grep{pattern=\"classify\", path=\"server/src\", glob=\"*.zig\", ignore_case=true}",
+            "grep{pattern=\"classify\", path=\"server/src\", glob=\"*.zig\", " ++
+            "case=\"insensitive\"}",
         try format_native_hint(arena, rg_plan.native),
     );
 
-    const grep_plan = try classify(arena, .{ .command = "grep -rnF TODO src" });
+    const grep_plan = try classify(arena, .{ .command = "grep -rnFl TODO src" });
     try testing.expectEqualStrings("TODO", grep_plan.native.grep.pattern);
     try testing.expectEqualStrings("src", grep_plan.native.grep.path);
     try testing.expect(grep_plan.native.grep.fixed_strings);
+    try testing.expect(grep_plan.native.grep.files_with_matches);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use " ++
+            "grep{pattern=\"TODO\", path=\"src\", literal=true, count=true}",
+        try format_native_hint(arena, grep_plan.native),
+    );
 
-    // find <path> -name <glob>
+    // find <path> -name <glob> [-maxdepth N] [-type d]
     const find_plan = try classify(arena, .{ .command = "find server/src -name '*.zig'" });
     try testing.expectEqualStrings("server/src", find_plan.native.find_files.path);
     try testing.expectEqualStrings("*.zig", find_plan.native.find_files.glob.?);
     try testing.expectEqualStrings(
         "hint: ran natively; next time use grep{path=\"server/src\", glob=\"*.zig\"}",
         try format_native_hint(arena, find_plan.native),
+    );
+    const find_depth = try classify(
+        arena,
+        .{ .command = "find server/src -maxdepth 2 -name '*.zig'" },
+    );
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use grep{path=\"server/src\", glob=\"*.zig\", depth=2}",
+        try format_native_hint(arena, find_depth.native),
+    );
+    const find_dirs = try classify(
+        arena,
+        .{ .command = "find server/src -maxdepth 1 -type d -name 'code*'" },
+    );
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use " ++
+            "query{from=\"files\", path=\"server/src\", glob=\"code*\", " ++
+            "where={kind=\"dir\", depth=1}}",
+        try format_native_hint(arena, find_dirs.native),
     );
 }
 
@@ -1310,4 +1420,59 @@ test "run_dispatch: ambiguous, chained, redirected, mutating, and build commands
     for (&many_args) |*slot| slot.* = "a";
     const many_plan = try classify(arena, .{ .argv = &many_args });
     try testing.expectEqual(FallbackReason.too_many_args, many_plan.shell_fallback.reason);
+}
+
+test "run_dispatch: ls outside project root falls back to shell while inside-root normalizes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Without root or outside root: absolute and parent-escaping paths fall back to shell.
+    const outside_cases = [_]RunInput{
+        .{ .argv = &.{ "ls", "/Users/example/projects" } },
+        .{ .command = "ls /tmp" },
+        .{ .command = "ls ../sibling" },
+        .{ .command = "ls a/../../outside" },
+        .{ .argv = &.{ "ls", "C:\\other\\dir" } },
+    };
+    for (outside_cases) |inp| {
+        const plan = try classify_in_root(arena, inp, "/workspace/repo");
+        try testing.expectEqual(
+            std.meta.Tag(DispatchPlan).shell_fallback,
+            std.meta.activeTag(plan),
+        );
+        try testing.expectEqual(FallbackReason.outside_root, plan.shell_fallback.reason);
+    }
+
+    // Sibling prefix "/workspace/repo-extra" must NOT match "/workspace/repo".
+    const sibling = try classify_in_root(
+        arena,
+        .{ .argv = &.{ "ls", "/workspace/repo-extra" } },
+        "/workspace/repo",
+    );
+    try testing.expectEqual(FallbackReason.outside_root, sibling.shell_fallback.reason);
+
+    // Absolute paths inside root normalize to repo-relative paths and emit query{from="files"...}.
+    const at_root = try classify_in_root(
+        arena,
+        .{ .argv = &.{ "ls", "/workspace/repo" } },
+        "/workspace/repo",
+    );
+    try testing.expectEqualStrings(".", at_root.native.list_dir.path);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use query{from=\"files\", path=\".\", where={depth=1}}",
+        try format_native_hint(arena, at_root.native),
+    );
+
+    const inside = try classify_in_root(
+        arena,
+        .{ .argv = &.{ "ls", "/workspace/repo/server/src" } },
+        "/workspace/repo",
+    );
+    try testing.expectEqualStrings("server/src", inside.native.list_dir.path);
+    try testing.expectEqualStrings(
+        "hint: ran natively; next time use " ++
+            "query{from=\"files\", path=\"server/src\", where={depth=1}}",
+        try format_native_hint(arena, inside.native),
+    );
 }

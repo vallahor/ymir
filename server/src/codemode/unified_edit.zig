@@ -10,6 +10,7 @@ const languages = @import("../settings/languages.zig");
 const grammars = @import("../syntax/grammars.zig");
 const ts = @import("../syntax/ts.zig");
 const file_helpers = @import("file_helpers.zig");
+const model_text = @import("../harness/model_text.zig");
 
 const Failure = file_helpers.Failure;
 const Files = file_helpers.Files;
@@ -20,7 +21,19 @@ const Insert = file_helpers.Insert;
 
 pub const EDITS_MAX: usize = 256;
 const TREE_DEPTH_MAX: usize = 512;
+/// Maximum numbered source lines emitted in disk-sourced edit recovery context.
+pub const RECOVERY_LINES_MAX: usize = 9;
+/// Maximum UTF-8 byte budget for disk-sourced edit recovery context.
+pub const RECOVERY_BYTES_MAX: usize = 2048;
 
+/// Bounded numbered disk-sourced source lines for edit failure recovery.
+pub const DiskWindow = struct {
+    text: []const u8 = "",
+    first: u32 = 0,
+    last: u32 = 0,
+    total: u32 = 0,
+    truncated: bool = false,
+};
 pub const EDIT_USAGE =
     "edit{path=\"a.zig\", lines={a,b}, replace=\"...\"} | " ++
     "edit{path=\"a.zig\", line=N, before|after=\"...\"} | " ++
@@ -850,12 +863,158 @@ fn resolve_targets(
 }
 
 // ---- Multi-file single-step replace execution
+// ---- Bounded disk-sourced recovery context
+
+fn utf8_prefix_len(text: []const u8, max_bytes: usize) usize {
+    if (text.len <= max_bytes) return text.len;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
+    return end;
+}
+
+/// Formats up to `RECOVERY_LINES_MAX` (9) numbered disk lines within `RECOVERY_BYTES_MAX` (2048)
+/// UTF-8-safe bytes around `[focus_first, focus_last]` (1-based inclusive). Callers MUST pass
+/// unmodified disk lines, never staged edit buffers.
+pub fn format_disk_lines(
+    arena: Allocator,
+    path: []const u8,
+    disk_lines: []const []const u8,
+    focus_first: u32,
+    focus_last: u32,
+) Allocator.Error!DiskWindow {
+    const total: u32 = @intCast(disk_lines.len);
+    if (total == 0) return .{ .total = 0 };
+
+    const clamped_first: u32 = @min(@max(focus_first, 1), total);
+    const clamped_last: u32 = @min(@max(focus_last, clamped_first), total);
+    const req_span: u32 = clamped_last - clamped_first + 1;
+    var truncated = req_span > RECOVERY_LINES_MAX;
+
+    var win_first: u32 = clamped_first;
+    var win_last: u32 = clamped_last;
+    if (req_span >= RECOVERY_LINES_MAX) {
+        win_last = clamped_first + @as(u32, RECOVERY_LINES_MAX) - 1;
+    } else {
+        const extra: u32 = @as(u32, RECOVERY_LINES_MAX) - req_span;
+        const want_before: u32 = extra / 2;
+        const want_after: u32 = extra - want_before;
+        const avail_before: u32 = clamped_first - 1;
+        const avail_after: u32 = total - clamped_last;
+        var before = @min(want_before, avail_before);
+        var after = @min(want_after, avail_after);
+        if (before < want_before) {
+            after = @min(avail_after, after + (want_before - before));
+        }
+        if (after < want_after) {
+            before = @min(avail_before, before + (want_after - after));
+        }
+        win_first = clamped_first - before;
+        win_last = clamped_last + after;
+    }
+
+    // Measure worst-case header size for model_text.read so total bytes stay <= RECOVERY_BYTES_MAX.
+    var hdr_probe: std.Io.Writer.Allocating = .init(arena);
+    model_text.read(&hdr_probe.writer, path, win_first, total, &.{""}) catch
+        return error.OutOfMemory;
+    const probe_row_len = std.fmt.count("  {d}\t\n", .{win_first});
+    const header_overhead = hdr_probe.written().len -| probe_row_len + 16;
+
+    // If expanded leading context would crowd out the focus line, trim leading context first.
+    var raw_sum: usize = header_overhead;
+    var li: u32 = win_first;
+    while (li <= win_last) : (li += 1) {
+        raw_sum += std.fmt.count("  {d}\t\n", .{li}) + disk_lines[li - 1].len;
+    }
+    while (raw_sum > RECOVERY_BYTES_MAX and win_first < clamped_first) {
+        raw_sum -|= std.fmt.count("  {d}\t\n", .{win_first}) + disk_lines[win_first - 1].len;
+        win_first += 1;
+    }
+
+    var bounded: [RECOVERY_LINES_MAX][]const u8 = undefined;
+    var shown_count: usize = 0;
+    var used_body: usize = 0;
+    const body_budget = RECOVERY_BYTES_MAX -| header_overhead;
+
+    var cur: u32 = win_first;
+    while (cur <= win_last and shown_count < RECOVERY_LINES_MAX) : (cur += 1) {
+        const line_raw = disk_lines[cur - 1];
+        const row_fixed = std.fmt.count("  {d}\t\n", .{cur});
+        if (used_body + row_fixed >= body_budget) {
+            if (cur <= clamped_last) truncated = true;
+            break;
+        }
+        const avail = body_budget - used_body - row_fixed;
+        if (line_raw.len <= avail) {
+            bounded[shown_count] = line_raw;
+            used_body += row_fixed + line_raw.len;
+            shown_count += 1;
+        } else {
+            const cut_max = if (avail > 3) avail - 3 else avail;
+            const cut = utf8_prefix_len(line_raw, cut_max);
+            const clipped = if (avail > 3)
+                try std.mem.concat(arena, u8, &.{ line_raw[0..cut], "..." })
+            else
+                line_raw[0..cut];
+            bounded[shown_count] = clipped;
+            used_body += row_fixed + clipped.len;
+            shown_count += 1;
+            truncated = true;
+            break;
+        }
+    }
+    if (shown_count == 0) return .{ .total = total, .truncated = true };
+    const shown_last: u32 = win_first + @as(u32, @intCast(shown_count)) - 1;
+    if (shown_last < clamped_last) truncated = true;
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    model_text.read(&out.writer, path, win_first, total, bounded[0..shown_count]) catch
+        return error.OutOfMemory;
+    return .{
+        .text = out.written(),
+        .first = win_first,
+        .last = shown_last,
+        .total = total,
+        .truncated = truncated,
+    };
+}
+
+/// Splits unmodified disk bytes into lines (stripping `\r` from `\r\n`) and formats a bounded
+/// numbered recovery window via `format_disk_lines`. Never pass staged edit output here.
+pub fn format_disk_context(
+    arena: Allocator,
+    path: []const u8,
+    disk_content: []const u8,
+    focus_first: u32,
+    focus_last: u32,
+) Allocator.Error!DiskWindow {
+    if (disk_content.len == 0) return .{ .total = 0 };
+    var lines: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < disk_content.len) : (i += 1) {
+        if (disk_content[i] == '\n') {
+            var end = i;
+            if (end > start and disk_content[end - 1] == '\r') end -= 1;
+            try lines.append(arena, disk_content[start..end]);
+            start = i + 1;
+        }
+    }
+    if (start < disk_content.len) {
+        var end = disk_content.len;
+        if (end > start and disk_content[end - 1] == '\r') end -= 1;
+        try lines.append(arena, disk_content[start..end]);
+    }
+    return format_disk_lines(arena, path, lines.items, focus_first, focus_last);
+}
+
+// ---- Single-step multi-file replace execution
 
 const ReplaceFile = struct {
     path: []const u8,
     count: u32,
     line: u32,
     preview: []const u8,
+    disk_content: []const u8,
 };
 
 fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecResult {
@@ -868,6 +1027,8 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
     var contents: std.ArrayList([]const u8) = .empty;
     var skipped: [3]u32 = .{ 0, 0, 0 };
     var total: u32 = 0;
+    var first_disk_path: []const u8 = "";
+    var first_disk_content: []const u8 = "";
 
     for (targets) |path| {
         const read = try files.read(arena, path);
@@ -896,6 +1057,10 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
                     .{try file_helpers.over_whole(arena, path, read.content.len)},
                 ),
             } };
+        }
+        if (first_disk_path.len == 0) {
+            first_disk_path = path;
+            first_disk_content = read.content;
         }
         var classifier: ?SyntaxClassifier = null;
         if (plan.keep != null) {
@@ -935,6 +1100,7 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
             .count = res.count,
             .line = shown.line,
             .preview = shown.text,
+            .disk_content = read.content,
         });
         try contents.append(arena, res.out);
         total += res.count;
@@ -949,14 +1115,27 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
 
     if (plan.expect) |want| {
         if (want != total) {
+            const ctx: DiskWindow = if (changed.items.len > 0)
+                try format_disk_context(
+                    arena,
+                    changed.items[0].path,
+                    changed.items[0].disk_content,
+                    changed.items[0].line,
+                    changed.items[0].line,
+                )
+            else if (targets.len == 1 and first_disk_content.len > 0)
+                try format_disk_context(arena, first_disk_path, first_disk_content, 1, 1)
+            else
+                .{};
             return .{ .result = .{
                 .ok = false,
                 .mode = .replace,
                 .text = try arena.print(
                     "Error: edit{{}}: expected {d} replacements, found {s}\n" ++
-                        "No file was written.\nNext step: inspect the matches above and " ++
+                        "No file was written.\n{s}" ++
+                        "Next step: inspect the matches above and " ++
                         "adjust the pattern, target scope, or expect count.",
-                    .{ want, w.items },
+                    .{ want, w.items, ctx.text },
                 ),
             } };
         }
@@ -1021,8 +1200,8 @@ const StepFile = struct {
     deleted: u32,
     line: u32,
     preview: []const u8,
+    disk_content: []const u8,
 };
-
 fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResult {
     const targets = switch (try resolve_targets(arena, files, plan.target)) {
         .ok => |paths| paths,
@@ -1050,7 +1229,10 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
     var skipped: [3]u32 = .{ 0, 0, 0 };
     var total_replaced: u32 = 0;
     var read_count: u32 = 0;
-
+    var first_disk_path: []const u8 = "";
+    var first_disk_content: []const u8 = "";
+    var first_missing_path: []const u8 = "";
+    var first_missing_disk: []const u8 = "";
     for (targets) |path| {
         const read = try files.read(arena, path);
         if (read.binary) continue;
@@ -1074,6 +1256,10 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         }
         read_count += 1;
         const original = read.content;
+        if (first_disk_path.len == 0) {
+            first_disk_path = path;
+            first_disk_content = original;
+        }
         const crlf = std.mem.find(u8, original, "\r\n") != null;
         var s = if (crlf)
             try std.mem.replaceOwned(u8, arena, original, "\r\n", "\n")
@@ -1216,6 +1402,10 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             if (item.lost and !item.placed and !item.there) break true;
         } else false;
         if (lost) {
+            if (first_missing_path.len == 0) {
+                first_missing_path = path;
+                first_missing_disk = original;
+            }
             try missing.append(arena, path);
             continue;
         }
@@ -1228,7 +1418,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         while (diff_at < s.len and diff_at < original.len and s[diff_at] == original[diff_at]) {
             diff_at += 1;
         }
-        const shown = file_helpers.preview_of(s, diff_at);
+        const shown = file_helpers.preview_of(original, @min(diff_at, original.len));
         try changed.append(arena, .{
             .path = path,
             .replaced = replaced,
@@ -1236,6 +1426,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             .deleted = deleted,
             .line = shown.line,
             .preview = shown.text,
+            .disk_content = original,
         });
         try contents.append(arena, s);
         try writes.append(arena, !std.mem.eql(u8, s, original));
@@ -1291,14 +1482,28 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
     if (plan.expect) |want| {
         const actual = if (has_find) total_replaced else edits_applied;
         if (want != actual) {
+            const ctx: DiskWindow = if (first_missing_disk.len > 0)
+                try format_disk_context(arena, first_missing_path, first_missing_disk, 1, 1)
+            else if (changed.items.len > 0)
+                try format_disk_context(
+                    arena,
+                    changed.items[0].path,
+                    changed.items[0].disk_content,
+                    changed.items[0].line,
+                    changed.items[0].line,
+                )
+            else if (targets.len == 1 and first_disk_content.len > 0)
+                try format_disk_context(arena, first_disk_path, first_disk_content, 1, 1)
+            else
+                .{};
             return .{ .result = .{
                 .ok = false,
                 .mode = .steps,
                 .text = try arena.print(
-                    "Error: edit{{}}: expected {d} changes, found {s}\nNo file was written.\n" ++
+                    "Error: edit{{}}: expected {d} changes, found {s}\nNo file was written.\n{s}" ++
                         "Next step: inspect the step counts above and adjust the steps, target " ++
                         "scope, or expect count.",
-                    .{ want, w.items },
+                    .{ want, w.items, ctx.text },
                 ),
             } };
         }

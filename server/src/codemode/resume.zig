@@ -25,8 +25,10 @@ const Value = value.Value;
 pub const KEEP_TTL_MS: i64 = 10 * 60 * 1000;
 /// A kept waiting run stays resumable longer so `continue{run="rN"}` does not race expiry.
 pub const WAIT_TTL_MS: i64 = 30 * 60 * 1000;
-/// A run whose memory is larger is not kept.
+/// A run whose memory is larger is not kept, and total ring memory stays within this cap.
 pub const KEEP_ARENA_MAX: usize = 64 << 20;
+/// Maximum number of kept runs retained in the session FIFO ring.
+pub const KEEP_RING_MAX: usize = 4;
 /// A failed run is kept only when the failed statement and the text after it hold this many
 /// bytes: the text a resume does not send again. Waiting runs are always kept.
 pub const RESUME_MIN_REST: usize = 1024;
@@ -35,11 +37,12 @@ pub const EXAMPLE_MAX: usize = 600;
 
 pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", code=[[...]]} as " ++
     "the only statement";
-pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; " ++
+pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings " ++
+    "(run is optional and defaults to the latest kept run); " ++
     "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; " ++
-    "resume{run=\"rN\", lines={a,b}, replace=[[...]]} or " ++
-    "resume{run=\"rN\", line=N, before|after|replace=[[...]]} patches the kept script by line; " ++
-    "resume{run=\"rN\", edit=K, lines={a,b}|line=N, replace|before|after=[[...]]} " ++
+    "resume{lines={a,b}, replace=[[...]]} or " ++
+    "resume{line=N, before|after|replace=[[...]]} patches the kept script by line; " ++
+    "resume{edit=K, lines={a,b}|line=N, replace|before|after=[[...]]} " ++
     "patches edit item K";
 pub const CONTINUE_ALONE = "continue{} is a whole script: send continue{run=\"rN\"} as the " ++
     "only statement";
@@ -164,10 +167,15 @@ pub const Kept = struct {
     }
 };
 
-/// The session's kept run: at most one. The agent runs codemode calls one at a time and folds
-/// between batches, on one thread: no lock.
+/// The session's kept runs: up to KEEP_RING_MAX in FIFO order (oldest first, newest last),
+/// bounded by KEEP_ARENA_MAX total arena capacity. The agent runs codemode calls one at a time
+/// and folds between batches, on one thread: no lock.
 pub const Slot = struct {
+    /// Most recent kept run (mirrors `ring[count - 1]`), or null when empty.
     kept: ?*Kept = null,
+    /// Kept runs in ascending age order: `ring[0]` is oldest, `ring[count - 1]` is newest.
+    ring: [KEEP_RING_MAX]?*Kept = @splat(null),
+    count: usize = 0,
     /// Why no run is kept, for the next resume that names one.
     why: Why = .none,
     /// The id of the last run kept.
@@ -177,9 +185,60 @@ pub const Slot = struct {
         slot.drop(.end);
     }
 
+    pub fn contains(slot: *const Slot, k: *const Kept) bool {
+        for (slot.ring[0..slot.count]) |item| {
+            if (item == k) return true;
+        }
+        return false;
+    }
+
+    pub fn find(slot: *const Slot, id: u32) ?*Kept {
+        for (slot.ring[0..slot.count]) |item| {
+            const k = item orelse continue;
+            if (k.id == id) return k;
+        }
+        return null;
+    }
+
+    fn sync_latest(slot: *Slot) void {
+        slot.kept = if (slot.count > 0) slot.ring[slot.count - 1] else null;
+    }
+
+    fn total_arena_bytes(slot: *const Slot) usize {
+        var total: usize = 0;
+        for (slot.ring[0..slot.count]) |item| {
+            const k = item orelse continue;
+            total += k.memory.queryCapacity();
+        }
+        return total;
+    }
+
+    fn remove_at(slot: *Slot, index: usize) *Kept {
+        assert(index < slot.count);
+        const k = slot.ring[index].?;
+        var i = index;
+        while (i + 1 < slot.count) : (i += 1) {
+            slot.ring[i] = slot.ring[i + 1];
+        }
+        slot.count -= 1;
+        slot.ring[slot.count] = null;
+        slot.sync_latest();
+        return k;
+    }
+
+    fn evict_oldest(slot: *Slot) void {
+        assert(slot.count > 0);
+        const oldest = slot.remove_at(0);
+        oldest.destroy();
+    }
+
     pub fn drop(slot: *Slot, why: Why) void {
-        const k = slot.kept orelse return;
-        k.destroy();
+        if (slot.count == 0) return;
+        for (slot.ring[0..slot.count]) |*item| {
+            if (item.*) |k| k.destroy();
+            item.* = null;
+        }
+        slot.count = 0;
         slot.kept = null;
         slot.why = why;
     }
@@ -192,9 +251,23 @@ pub const Slot = struct {
     }
 
     pub fn put(slot: *Slot, k: *Kept) void {
-        assert(slot.kept == null);
         assert(k.id > 0);
-        slot.kept = k;
+        assert(!slot.contains(k));
+        const incoming = k.memory.queryCapacity();
+        while (slot.count >= KEEP_RING_MAX) {
+            slot.evict_oldest();
+        }
+        while (slot.count > 0 and slot.total_arena_bytes() + incoming > KEEP_ARENA_MAX) {
+            slot.evict_oldest();
+        }
+        // Keep ring ordered by ascending run id so `put_back` of an older run preserves FIFO order.
+        var pos = slot.count;
+        while (pos > 0 and slot.ring[pos - 1].?.id > k.id) : (pos -= 1) {
+            slot.ring[pos] = slot.ring[pos - 1];
+        }
+        slot.ring[pos] = k;
+        slot.count += 1;
+        slot.sync_latest();
     }
 
     /// A taken run whose resume was refused goes back, unless the parses of refused resumes
@@ -218,37 +291,58 @@ pub const Slot = struct {
         refused: []const u8,
     };
 
-    /// The kept run `id` leaves the slot for its resume; `now_ms` null: no TTL.
-    pub fn take(slot: *Slot, arena: Allocator, id: u32, now_ms: ?i64) Allocator.Error!Taken {
-        const k = slot.kept orelse return .{ .refused = try gone(arena, id, slot.why.text()) };
-        if (k.id != id) return .{
-            .refused = switch (k.kind) {
-                .failed => try arena.print(
-                    "run r{d} is gone (the kept run is r{d}); send resume{{run=\"r{d}\", ...}} " ++
-                        "or the whole script",
-                    .{ id, k.id, k.id },
-                ),
-                .waiting => try arena.print(
-                    "run r{d} is gone (the kept wait run is r{d}); send " ++
-                        "continue{{run=\"r{d}\"}} or the whole script",
-                    .{ id, k.id, k.id },
-                ),
-            },
-        };
-        if (now_ms) |now| {
-            if (k.stamp_ms) |stamp| {
-                if (now - stamp > k.ttl_ms()) {
-                    const why: Why = switch (k.kind) {
-                        .failed => .ttl,
-                        .waiting => .wait_ttl,
-                    };
-                    slot.drop(why);
-                    return .{ .refused = try gone(arena, id, why.text()) };
-                }
+    /// Removes expired entries at `now_ms`. Returns the expiry reason for `requested_id` if that
+    /// entry expired, and updates `slot.why` if expiry empties the ring.
+    fn prune_expired(slot: *Slot, now_ms: i64, requested_id: ?u32) ?Why {
+        var requested_why: ?Why = null;
+        var last_why: ?Why = null;
+        var i: usize = 0;
+        while (i < slot.count) {
+            const k = slot.ring[i].?;
+            const expired = if (k.stamp_ms) |stamp| now_ms - stamp > k.ttl_ms() else false;
+            if (expired) {
+                const why: Why = switch (k.kind) {
+                    .failed => .ttl,
+                    .waiting => .wait_ttl,
+                };
+                if (requested_id != null and k.id == requested_id.?) requested_why = why;
+                last_why = why;
+                const removed = slot.remove_at(i);
+                removed.destroy();
+            } else {
+                i += 1;
             }
         }
-        slot.kept = null;
-        return .{ .kept = k };
+        if (slot.count == 0) {
+            if (requested_why orelse last_why) |w| slot.why = w;
+        }
+        return requested_why;
+    }
+
+    /// The kept run `id` (or the latest kept run when `id` is null) leaves the ring for its
+    /// resume; `now_ms` null: no TTL.
+    pub fn take(slot: *Slot, arena: Allocator, id: ?u32, now_ms: ?i64) Allocator.Error!Taken {
+        const expired_why = if (now_ms) |now| slot.prune_expired(now, id) else null;
+        const target_id = id orelse {
+            if (slot.count == 0) return .{ .refused = try no_kept(arena, slot.why) };
+            return .{ .kept = slot.remove_at(slot.count - 1) };
+        };
+        for (slot.ring[0..slot.count], 0..) |item, idx| {
+            const k = item orelse continue;
+            if (k.id == target_id) return .{ .kept = slot.remove_at(idx) };
+        }
+        if (slot.count == 0) {
+            const why = expired_why orelse slot.why;
+            return .{ .refused = try gone(arena, target_id, why.text()) };
+        }
+        return .{
+            .refused = try gone_with_available(
+                arena,
+                target_id,
+                expired_why,
+                slot.ring[0..slot.count],
+            ),
+        };
     }
 };
 
@@ -256,6 +350,44 @@ fn gone(arena: Allocator, id: u32, why: []const u8) Allocator.Error![]const u8 {
     return arena.print("run r{d} is gone ({s}); send the whole script again", .{ id, why });
 }
 
+fn no_kept(arena: Allocator, why: Why) Allocator.Error![]const u8 {
+    if (why == .none) return arena.dupe(u8, "no kept run to resume; send the whole script again");
+    return arena.print("no kept run to resume ({s}); send the whole script again", .{why.text()});
+}
+
+fn gone_with_available(
+    arena: Allocator,
+    id: u32,
+    expired_why: ?Why,
+    available: []const ?*Kept,
+) Allocator.Error![]const u8 {
+    assert(available.len > 0);
+    var ids: std.Io.Writer.Allocating = .init(arena);
+    for (available, 0..) |item, idx| {
+        const k = item.?;
+        if (idx > 0) ids.writer.writeAll(", ") catch return error.OutOfMemory;
+        ids.writer.print("r{d}", .{k.id}) catch return error.OutOfMemory;
+    }
+    const latest = available[available.len - 1].?;
+    const reason = if (expired_why) |w|
+        try arena.print(" ({s})", .{w.text()})
+    else
+        "";
+    return switch (latest.kind) {
+        .failed => arena.print(
+            "run r{d} is gone{s}.\n" ++
+                "Next step: available kept runs: {s}; send resume{{run=\"r{d}\", ...}} " ++
+                "(or omit run to resume the latest) or the whole script",
+            .{ id, reason, ids.written(), latest.id },
+        ),
+        .waiting => arena.print(
+            "run r{d} is gone{s}.\n" ++
+                "Next step: available kept runs: {s}; send continue{{run=\"r{d}\"}} " ++
+                "or the whole script",
+            .{ id, reason, ids.written(), latest.id },
+        ),
+    };
+}
 // ---- the call
 
 /// Which global call form triggered resumption.
@@ -280,7 +412,8 @@ pub const ResumeMode = enum {
 };
 
 pub const Args = struct {
-    id: u32,
+    /// Kept run id (`rN`), or null when `run` is omitted to default to the latest kept run.
+    id: ?u32 = null,
     mode: ResumeMode = .replace,
     call: CallKind = .resume_call,
     code: []const u8 = "",
@@ -388,7 +521,7 @@ pub fn parse_continue(
     const single = only_call(tree) orelse return .alone;
     if (single.kind != .continue_call) return .alone;
     return switch (try args_of(arena, tree, single.node, .continue_call)) {
-        .args => |args| .{ .spec = .{ .id = args.id } },
+        .args => |args| .{ .spec = .{ .id = args.id.? } },
         .usage => .usage,
         .alone => .alone,
         .other => .other,
@@ -488,7 +621,8 @@ fn args_of(
     const keys = tree.span_ids(tree.get(table, .list2));
     if (keys.len != values.len) return .usage;
     var run: []const u8 = "";
-    var args: Args = .{ .id = 0, .call = call_kind };
+    var has_run = false;
+    var args: Args = .{ .id = null, .call = call_kind };
     var has_code = false;
     var has_edit = false;
     var has_lines = false;
@@ -527,7 +661,10 @@ fn args_of(
                 if (kinds[item] != .string) return .usage;
                 const text = try arena.dupe(u8, tree.str_text(@intCast(tree.get(item, .v))));
                 switch (field) {
-                    .run => run = text,
+                    .run => {
+                        run = text;
+                        has_run = true;
+                    },
                     .code => {
                         args.code = text;
                         has_code = true;
@@ -549,10 +686,12 @@ fn args_of(
             },
         }
     }
-    args.id = parse_run_id(run) orelse return .usage;
+    if (has_run) {
+        args.id = parse_run_id(run) orelse return .usage;
+    }
     switch (call_kind) {
         .continue_call => {
-            if (has_code or has_edit or has_lines or has_line or has_last or
+            if (!has_run or has_code or has_edit or has_lines or has_line or has_last or
                 has_replace or has_before or has_after)
             {
                 return .usage;
@@ -615,7 +754,7 @@ fn args_of(
                 return .{ .args = args };
             }
             if (!has_code) {
-                if (has_replace) return .usage;
+                if (!has_run or has_replace) return .usage;
                 args.mode = .continue_wait;
                 return .{ .args = args };
             }
@@ -1852,10 +1991,10 @@ test "codemode resume: waiting run drops on fold, WAIT_TTL_MS, and effects" {
     slot.on_call(.read);
     try testing.expect(slot.kept == w1);
     try testing.expectEqualStrings(
-        "run r9 is gone (the kept wait run is r1); send continue{run=\"r1\"} or the whole script",
+        "run r9 is gone.\nNext step: available kept runs: r1; send continue{run=\"r1\"} " ++
+            "or the whole script",
         (try slot.take(arena, 9, 1_000 + KEEP_TTL_MS + 60_000)).refused,
     );
-
     // At 15 minutes (past KEEP_TTL_MS, within WAIT_TTL_MS), take succeeds.
     const taken = (try slot.take(arena, 1, 1_000 + KEEP_TTL_MS + 5 * 60 * 1000)).kept;
     slot.put_back(taken);
@@ -2075,4 +2214,119 @@ test "codemode resume: 1-line waiting run resumes verbatim via bare resume{run}"
     const end2 = try engine.resume_tree(&k.ev, th.host(), p2.ast, ready.from, slots, .{});
     try testing.expectEqual(engine.End.done, end2);
     try testing.expectEqualStrings("ok:2\n", th.out.items);
+}
+
+test "codemode resume: 4-slot FIFO ring retains older runs, allows omitted run, and evicts past 4" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = testing.allocator;
+
+    // Parsing resume{} without run defaults args.id to null; empty resume{} is still usage.
+    const no_run_code = (try form(gpa, arena, "resume{code=[[print(1)]]}")).args;
+    try testing.expectEqual(@as(?u32, null), no_run_code.id);
+    try testing.expectEqual(ResumeMode.replace, no_run_code.mode);
+    try testing.expectEqualStrings("print(1)", no_run_code.code);
+
+    const no_run_patch = (try form(gpa, arena, "resume{lines={10, 12}, replace=[[x]]}")).args;
+    try testing.expectEqual(@as(?u32, null), no_run_patch.id);
+    try testing.expectEqual(ResumeMode.patch, no_run_patch.mode);
+    try testing.expectEqual(@as(u32, 10), no_run_patch.pos_first);
+    try testing.expectEqual(@as(u32, 12), no_run_patch.pos_last);
+
+    const no_run_edit = (try form(gpa, arena, "resume{edit=2, line=4, after=[[y]]}")).args;
+    try testing.expectEqual(@as(?u32, null), no_run_edit.id);
+    try testing.expectEqual(ResumeMode.patch_edit, no_run_edit.mode);
+    try testing.expectEqual(@as(u32, 2), no_run_edit.edit_index);
+
+    try testing.expect(try form(gpa, arena, "resume{}") == .usage);
+    try testing.expect(try form(gpa, arena, "continue{}") == .usage);
+
+    // Fill 4 slots: r1, r2, r3, r4 all retained.
+    var slot: Slot = .{};
+    defer slot.deinit();
+    for (0..KEEP_RING_MAX) |_| {
+        const k = try Kept.create(gpa, 1 << 20);
+        k.id = slot.next_id();
+        slot.put(k);
+    }
+    try testing.expectEqual(@as(usize, 4), slot.count);
+    try testing.expectEqual(@as(u32, 4), slot.kept.?.id);
+    try testing.expect(slot.find(1) != null);
+    try testing.expect(slot.find(2) != null);
+    try testing.expect(slot.find(3) != null);
+    try testing.expect(slot.find(4) != null);
+
+    // Inserting r5 evicts r1 (FIFO), retaining r2..r5.
+    const k5 = try Kept.create(gpa, 1 << 20);
+    k5.id = slot.next_id();
+    slot.put(k5);
+    try testing.expectEqual(@as(usize, 4), slot.count);
+    try testing.expectEqual(@as(?*Kept, null), slot.find(1));
+    try testing.expectEqual(@as(u32, 5), slot.kept.?.id);
+
+    // Requesting evicted r1 lists currently available kept run IDs in Next step:.
+    const missing_r1 = (try slot.take(arena, 1, null)).refused;
+    try testing.expectEqualStrings(
+        "run r1 is gone.\nNext step: available kept runs: r2, r3, r4, r5; " ++
+            "send resume{run=\"r5\", ...} (or omit run to resume the latest) or the whole script",
+        missing_r1,
+    );
+
+    // Resuming an older run (r2) still in the ring succeeds while r3, r4, r5 stay kept.
+    const taken_r2 = (try slot.take(arena, 2, null)).kept;
+    try testing.expectEqual(@as(u32, 2), taken_r2.id);
+    taken_r2.destroy();
+    try testing.expectEqual(@as(usize, 3), slot.count);
+    try testing.expectEqual(@as(u32, 5), slot.kept.?.id);
+
+    // Putting a refused older run back preserves FIFO order and keeps newest as slot.kept.
+    const taken_r3 = (try slot.take(arena, 3, null)).kept;
+    slot.put_back(taken_r3);
+    try testing.expectEqual(@as(usize, 3), slot.count);
+    try testing.expectEqual(@as(u32, 5), slot.kept.?.id);
+    try testing.expectEqual(@as(u32, 3), slot.ring[0].?.id);
+
+    // Omitting run (null) takes the most recent kept run (r5), then r4, then r3.
+    const latest1 = (try slot.take(arena, null, null)).kept;
+    try testing.expectEqual(@as(u32, 5), latest1.id);
+    latest1.destroy();
+    const latest2 = (try slot.take(arena, null, null)).kept;
+    try testing.expectEqual(@as(u32, 4), latest2.id);
+    latest2.destroy();
+    const latest3 = (try slot.take(arena, null, null)).kept;
+    try testing.expectEqual(@as(u32, 3), latest3.id);
+    latest3.destroy();
+    try testing.expectEqual(@as(usize, 0), slot.count);
+    try testing.expectEqual(@as(?*Kept, null), slot.kept);
+
+    // Empty ring with omitted run gives a clean refusal.
+    const empty_ref = (try slot.take(arena, null, null)).refused;
+    try testing.expectEqualStrings(
+        "no kept run to resume; send the whole script again",
+        empty_ref,
+    );
+}
+
+test "codemode resume: ring enforces KEEP_ARENA_MAX total budget by evicting oldest runs" {
+    var slot: Slot = .{};
+    defer slot.deinit();
+    const gpa = testing.allocator;
+
+    const half_plus = (KEEP_ARENA_MAX / 2) + (1 << 20);
+    const k1 = try Kept.create(gpa, 1 << 20);
+    k1.id = slot.next_id();
+    _ = try k1.memory.allocator().alloc(u8, half_plus);
+    slot.put(k1);
+    try testing.expectEqual(@as(usize, 1), slot.count);
+
+    // Second run pushes total over KEEP_ARENA_MAX: k1 is evicted so total stays within budget.
+    const k2 = try Kept.create(gpa, 1 << 20);
+    k2.id = slot.next_id();
+    _ = try k2.memory.allocator().alloc(u8, half_plus);
+    slot.put(k2);
+    try testing.expectEqual(@as(usize, 1), slot.count);
+    try testing.expectEqual(@as(?*Kept, null), slot.find(1));
+    try testing.expectEqual(@as(u32, 2), slot.kept.?.id);
+    try testing.expect(slot.total_arena_bytes() <= KEEP_ARENA_MAX);
 }

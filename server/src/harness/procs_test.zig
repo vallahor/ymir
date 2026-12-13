@@ -2140,3 +2140,85 @@ test "harness procs: command_tail shows the model command without status_export"
     _ = try fixture.procs.take(second_id, arena);
     try testing.expectEqualStrings(second_command, second_call);
 }
+
+test "harness procs: 9th background job auto-reaps finished job and preserves record" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+
+    // Job 1 finishes quickly with a distinct exit code and output; jobs 2..8 stay running.
+    const slot1 = try fixture.procs.submit(.{
+        .command = "echo job1-done; exit 7",
+        .job = true,
+    });
+    const num1 = fixture.procs.job_number(slot1);
+    var running_slots: [Procs.JOBS_MAX]Procs.SlotId = undefined;
+    var running_count: usize = 0;
+    for (1..Procs.JOBS_MAX) |_| {
+        const s = try fixture.procs.submit(.{ .command = "sleep 30", .job = true });
+        running_slots[running_count] = s;
+        running_count += 1;
+    }
+
+    // Wait for job 1 to finish without calling retire(): it occupies an active slot in `.ended`.
+    try testing.expect(fixture.procs.wait(slot1, &fixture.no_stop, WAIT_NS, false));
+
+    // Spawning a 9th background job auto-reaps job 1 into records and succeeds!
+    const slot9 = try fixture.procs.submit(.{ .command = "sleep 30", .job = true });
+    running_slots[running_count] = slot9;
+    running_count += 1;
+    try testing.expectEqual(@as(usize, Procs.JOBS_MAX), running_count);
+
+    // Job 1 remains readable from records with its exit code and spill output intact.
+    const found1 = fixture.procs.find_job(num1) orelse return error.MissingJobRecord;
+    try testing.expect(found1 == .record);
+    const peek1 = try fixture.procs.peek_job(found1, arena);
+    try testing.expect(!peek1.running);
+    try testing.expectEqual(@as(u8, 7), peek1.end.?.exited);
+    try testing.expect(peek1.spill.len > 0);
+    const spill_bytes = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        peek1.spill,
+        arena,
+        .limited(4096),
+    );
+    try testing.expect(std.mem.find(u8, spill_bytes, "job1-done") != null);
+
+    // All 8 slots are now genuinely running: a 9th simultaneous job must return TooManyJobs.
+    try testing.expectError(
+        error.TooManyJobs,
+        fixture.procs.submit(.{ .command = "sleep 30", .job = true }),
+    );
+
+    // promote_to_job returns .too_many_jobs when all 8 run, and succeeds once one ends.
+    const fg_slot = try fixture.procs.submit(.{
+        .command = "sleep 30",
+        .streams = .split,
+    });
+    try testing.expectEqual(
+        Procs.PromoteResult.too_many_jobs,
+        fixture.procs.promote_to_job(fg_slot),
+    );
+    const killed_slot = running_slots[0];
+    const killed_num = fixture.procs.job_number(killed_slot);
+    fixture.procs.cancel(killed_slot, .kill);
+    try testing.expect(fixture.procs.wait(killed_slot, &fixture.no_stop, WAIT_NS, false));
+    const promoted = fixture.procs.promote_to_job(fg_slot);
+    try testing.expect(promoted == .promoted);
+    const found_killed = fixture.procs.find_job(killed_num) orelse return error.MissingJobRecord;
+    try testing.expect(found_killed == .record);
+
+    // Clean up all remaining running jobs.
+    fixture.procs.cancel(fg_slot, .kill);
+    try testing.expect(fixture.procs.wait(fg_slot, &fixture.no_stop, WAIT_NS, false));
+    fixture.procs.retire(fg_slot);
+    for (running_slots[1..running_count]) |s| {
+        fixture.procs.cancel(s, .kill);
+        try testing.expect(fixture.procs.wait(s, &fixture.no_stop, WAIT_NS, false));
+        fixture.procs.retire(s);
+    }
+}

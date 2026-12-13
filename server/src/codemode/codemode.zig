@@ -984,8 +984,8 @@ pub fn run(
         kept = try resume_module.Kept.create(gpa, options.mem_limit);
     }
     // A run that may be kept parses in the kept memory: its evaluator runs on the tree later.
-    // The memory goes with the run unless the run stays in the slot.
-    defer if (kept) |k| if (options.kept.?.kept != k) k.destroy();
+    // The memory goes with the run unless the run stays in the slot ring.
+    defer if (kept) |k| if (!options.kept.?.contains(k)) k.destroy();
     const parse_gpa = if (kept) |k| k.memory.allocator() else gpa;
     const source = try keep_text(kept, try repair.escapes(arena, script));
     var parser: Parser = undefined;
@@ -1664,7 +1664,7 @@ fn resume_run(
         slot.put(k);
     } else {
         k.destroy();
-        slot.why = if (end == .done) .done else .stop;
+        if (slot.count == 0) slot.why = if (end == .done) .done else .stop;
     }
     return result;
 }
@@ -1691,12 +1691,11 @@ fn has_effects(statements: []const failure_module.Stmt) bool {
     return false;
 }
 
-/// Decides before the report whether a failed run stays in the session's slot (true): a
-/// resume pays when the run ended at a script or tool error (no stop and no exit), no run is
-/// kept still (a script that only reads does not replace it), its memory is at most
-/// KEEP_ARENA_MAX, and the failed statement with the text after it holds at least
+/// Decides before the report whether a failed run stays in the session's ring (true): a
+/// resume pays when the run ended at a script or tool error (no stop and no exit), its memory
+/// is at most KEEP_ARENA_MAX, and the failed statement with the text after it holds at least
 /// RESUME_MIN_REST bytes. Sets the run's stop and the report's resume line; the caller puts
-/// the run in the slot after the report.
+/// the run in the ring after the report (evicting oldest entries if full or over budget).
 fn keep_plan(
     runner: *Runner,
     k: *resume_module.Kept,
@@ -1705,7 +1704,6 @@ fn keep_plan(
     tree: *const ast_module.Ast,
 ) Allocator.Error!bool {
     if (end != .failed or runner.stop != null) return false;
-    if (slot.kept != null) return false;
     const slots = k.ev.kept_slots orelse return false;
     // The capacity counts the parses in the kept memory too, not only the evaluator's.
     if (k.guard.over or k.memory.queryCapacity() > resume_module.KEEP_ARENA_MAX) return false;
@@ -2169,7 +2167,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     const gated = try gate_end(runner, s.end.end);
     const kept = s.kept;
     s.kept = null;
-    defer if (kept) |k| if (runner.options.kept.?.kept != k) k.destroy();
+    defer if (kept) |k| if (!runner.options.kept.?.contains(k)) k.destroy();
     var keep = false;
     if (kept) |k| {
         if (parsed and !s.end.syntax_error) {
@@ -10147,16 +10145,17 @@ fn format_pos_refusal(
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     w.print("{s}\n", .{reason}) catch return error.OutOfMemory;
-    const clamped_first: u32 = if (total == 0) 0 else @min(req_first, total);
+    const clamped_first: u32 = if (total == 0) 0 else @min(@max(req_first, 1), total);
     const clamped_last: u32 = if (total == 0) 0 else @min(@max(req_last, clamped_first), total);
-    var truncated = false;
-    if (clamped_first > 0 and clamped_last >= clamped_first) {
-        const cap_last = @min(clamped_last, clamped_first + 39);
-        truncated = cap_last < clamped_last;
-        const slice = id.lines[clamped_first - 1 .. cap_last];
-        const model_text_mod = @import("../harness/model_text.zig");
-        model_text_mod.read(w, id.display_path, clamped_first, total, slice) catch
-            return error.OutOfMemory;
+    const win = try unified_edit.format_disk_lines(
+        arena,
+        id.display_path,
+        id.lines,
+        req_first,
+        req_last,
+    );
+    if (win.text.len > 0) {
+        w.writeAll(win.text) catch return error.OutOfMemory;
         if (runner.options.session_store) |store| {
             if (runner.options.store_allocator) |store_gpa| {
                 if (runner.options.io) |io| {
@@ -10170,7 +10169,7 @@ fn format_pos_refusal(
                         id.mtime_ns,
                         total,
                         call_num,
-                        &.{.{ .first = clamped_first, .last = cap_last }},
+                        &.{.{ .first = win.first, .last = win.last }},
                     );
                 }
             }
@@ -10179,7 +10178,7 @@ fn format_pos_refusal(
     const quoted = try format_lua_quoted(arena, op_text);
     const retry_a = if (clamped_first > 0) clamped_first else 1;
     const retry_b = if (clamped_last >= retry_a) clamped_last else retry_a;
-    if (clamped_first > 0 and !truncated) {
+    if (clamped_first > 0 and !win.truncated) {
         w.print(
             "Retry: edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
             .{ raw_path, retry_a, retry_b, op_name, quoted },
@@ -10194,6 +10193,66 @@ fn format_pos_refusal(
     return out.written();
 }
 
+const PosItemSpan = struct {
+    index: usize,
+    first: u32,
+    last: u32,
+};
+
+fn pos_item_asc(_: void, a: PosItemSpan, b: PosItemSpan) bool {
+    if (a.first != b.first) return a.first < b.first;
+    if (a.last != b.last) return a.last < b.last;
+    return a.index < b.index;
+}
+
+fn format_overlap_refusal(
+    arena: Allocator,
+    runner: *Runner,
+    raw_path: []const u8,
+    before_id: ?unified_read.FileIdentity,
+    a: PosItemSpan,
+    b: PosItemSpan,
+) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    const display = if (before_id) |id| id.display_path else raw_path;
+    w.print(
+        "edit: positional edit ranges overlap (edit {d} lines {d}-{d} and edit {d} " ++
+            "lines {d}-{d} in {s}); combine or make ranges disjoint\n",
+        .{ a.index, a.first, a.last, b.index, b.first, b.last, display },
+    ) catch return error.OutOfMemory;
+    if (before_id) |id| {
+        const win = try unified_edit.format_disk_lines(
+            arena,
+            id.display_path,
+            id.lines,
+            @min(a.first, b.first),
+            @max(a.last, b.last),
+        );
+        if (win.text.len > 0) {
+            w.writeAll(win.text) catch return error.OutOfMemory;
+            if (runner.options.session_store) |store| {
+                if (runner.options.store_allocator) |store_gpa| {
+                    if (runner.options.io) |io| {
+                        const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
+                        store.mutex.lockUncancelable(io);
+                        defer store.mutex.unlock(io);
+                        try store.read_history.record_shown(
+                            store_gpa,
+                            id.canonical_path,
+                            id.bytes,
+                            id.mtime_ns,
+                            @intCast(id.lines.len),
+                            call_num,
+                            &.{.{ .first = win.first, .last = win.last }},
+                        );
+                    }
+                }
+            }
+        }
+    }
+    return std.mem.trimEnd(u8, out.written(), "\n");
+}
 fn hunk_desc(_: void, a: unified_read.LineHunk, b: unified_read.LineHunk) bool {
     return a.old_start > b.old_start;
 }
@@ -10258,9 +10317,9 @@ fn prepare_single_file_edit(
     }
 
     var hunks: std.ArrayList(unified_read.LineHunk) = .empty;
+    var spans: std.ArrayList(PosItemSpan) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
     var unshown: std.ArrayList([]const u8) = .empty;
-
     for (item_tables.items, 1..) |it, item_idx| {
         if (lua_has_key(ev, it, "prepend") or lua_has_key(ev, it, "append")) {
             const is_prepend = lua_has_key(ev, it, "prepend");
@@ -10522,6 +10581,29 @@ fn prepare_single_file_edit(
                 .old_count = 0,
                 .new_count = if (op_text.len == 0) 1 else new_cnt,
             });
+        }
+        try spans.append(scratch, .{ .index = item_idx, .first = eff_first, .last = eff_last });
+    }
+
+    if (spans.items.len > 1) {
+        std.mem.sort(PosItemSpan, spans.items, {}, pos_item_asc);
+        var si: usize = 0;
+        while (si + 1 < spans.items.len) : (si += 1) {
+            const prev = spans.items[si];
+            const curr = spans.items[si + 1];
+            if (prev.last >= curr.first) {
+                return eval.throw_at_caller(
+                    ev,
+                    try format_overlap_refusal(
+                        ev.arena,
+                        runner,
+                        raw_path,
+                        prep.before_id,
+                        prev,
+                        curr,
+                    ),
+                );
+            }
         }
     }
 
@@ -11380,8 +11462,11 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         else
             cmd_opt.?;
         shell_cmd_opt = shell_cmd;
-
-        const plan = try run_dispatch.classify(ev.arena, input);
+        const root_opt: ?[]const u8 = if (runner.options.root.len > 0)
+            runner.options.root
+        else
+            null;
+        const plan = try run_dispatch.classify_in_root(ev.arena, input, root_opt);
         const has_root = runner.options.root.len > 0 and runner.options.io != null;
         switch (plan) {
             .native => |fast| {
@@ -11747,35 +11832,41 @@ fn execute_native_fast_path(
             return "";
         },
         .list_dir => |ld| {
-            const ctx: unified_grep.GrepContext = .{
-                .io = io,
-                .root_path = root,
-                .stop = runner.options.stop,
-                .deadline_ms = scan_deadline_ms(runner),
-                .scratch_gpa = runner.gpa,
-            };
-            const res = unified_grep.execute(scratch, &ctx, .{
-                .pattern = null,
-                .path = normalize_root_path(ld.path),
-                .depth = ld.max_depth orelse 1,
-            }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Timeout => {
-                    // The script's deadline passed in the scan: the run stops as at any point.
-                    try eval.check_stop(ev, 0);
-                    return eval.throw_at_caller(
-                        ev,
-                        try unified_grep.format_error(ev.arena, err, ld.path),
-                    );
-                },
-                else => return eval.throw_at_caller(
-                    ev,
-                    try unified_grep.format_error(ev.arena, err, ld.path),
-                ),
-            };
-            return try ev.arena.dupe(u8, res.text);
+            const rel = normalize_root_path(ld.path);
+            const target_dir = if (rel.len == 0 or std.mem.eql(u8, rel, "."))
+                root
+            else
+                try std.fs.path.join(scratch, &.{ root, rel });
+            var dir = std.Io.Dir.cwd().openDir(io, target_dir, .{ .iterate = true }) catch
+                return null;
+            defer dir.close(io);
+            var names: std.ArrayList([]const u8) = .empty;
+            var it = dir.iterate();
+            const MAX_NATIVE_LS_ENTRIES: usize = 2000;
+            while (it.next(io) catch return null) |entry| {
+                if (entry.name.len == 0 or entry.name[0] == '.') continue;
+                if (names.items.len >= MAX_NATIVE_LS_ENTRIES) return null;
+                const label = if (entry.kind == .directory)
+                    try std.fmt.allocPrint(scratch, "{s}/", .{entry.name})
+                else
+                    try scratch.dupe(u8, entry.name);
+                try names.append(scratch, label);
+            }
+            const less_str = struct {
+                fn less(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.order(u8, a, b) == .lt;
+                }
+            }.less;
+            std.mem.sort([]const u8, names.items, {}, less_str);
+            var out: std.Io.Writer.Allocating = .init(ev.arena);
+            for (names.items, 0..) |name, idx| {
+                if (idx > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
+                out.writer.writeAll(name) catch return error.OutOfMemory;
+            }
+            return out.written();
         },
         .find_files => |ff| {
+            if (ff.entry_type == .dir) return null;
             const ctx: unified_grep.GrepContext = .{
                 .io = io,
                 .root_path = root,
@@ -11819,6 +11910,7 @@ fn execute_native_fast_path(
                 .glob = fg.glob,
                 .regex = !fg.fixed_strings,
                 .case = if (fg.ignore_case) .insensitive else .sensitive,
+                .count = fg.files_with_matches,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Timeout => {

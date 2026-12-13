@@ -4392,11 +4392,13 @@ test "codemode resume: a script that only reads keeps the run; one with effects 
     try go_kept(&r, &slot, "local r = read{path=\"a.txt\"}\nprint(r)");
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
-    // A read script that fails does not replace the kept run.
+    // A read script that fails is kept in the 4-slot ring alongside r1 (r1 is NOT lost).
     try go_kept(&r, &slot, "local r = read{path=\"a.txt\"}\nerror(\"x\")\nprint(r)" ++ PAD);
     try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "run r2 kept") == null);
-    try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
+    try expect_has(r.result.text, "run r2 kept");
+    try testing.expectEqual(@as(usize, 2), slot.count);
+    try testing.expect(slot.find(1) != null);
+    try testing.expectEqual(@as(u32, 2), slot.kept.?.id);
     // A script with effects drops it.
     try go_kept(&r, &slot, "text(\"other\") write{path=\"z.txt\", content=\"z\"}");
     try testing.expect(slot.kept == null);
@@ -4570,8 +4572,8 @@ test "codemode resume: the refusals run nothing and name why" {
     try go_kept(&r, &slot, KEPT_SCRIPT);
     try go_kept(&r, &slot, "resume{run=\"r7\", code=[[x()]]}");
     try testing.expectEqualStrings(
-        "[script error]\nrun r7 is gone (the kept run is r1); send resume{run=\"r1\", ...} " ++
-            "or the whole script",
+        "[script error]\nrun r7 is gone.\nNext step: available kept runs: r1; " ++
+            "send resume{run=\"r1\", ...} (or omit run to resume the latest) or the whole script",
         r.result.text,
     );
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]], replace=\"s9\"}");
@@ -9271,8 +9273,7 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     );
     try testing.expect(ov_same.is_error);
     try expect_has(ov_same.text, "overlap");
-
-    // 4. Forbidden spellings: prepend/append and mixing line/lines with between/insert.
+    try expect_has(ov_same.text, "  2\tL1\n");
     const bad_pre = try tree.run("edit{path='multi.txt', line=2, prepend='x'}");
     try testing.expect(bad_pre.is_error);
     try expect_has(bad_pre.text, "before");
@@ -10096,4 +10097,50 @@ test "codemode dispatch: tolerant mcp and builtin/plugin lookup with ambiguity r
     );
     try testing.expect(std.mem.indexOf(u8, amb_res.text, "collideHelper") != null);
     try testing.expect(std.mem.indexOf(u8, amb_res.text, "collide_helper") != null);
+}
+
+test "codemode resume: ring resumes older run, omits run for latest, and native ls lists subdirs" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+
+    // Two failing scripts keep both r1 and r2 in the ring.
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    try testing.expectEqual(@as(usize, 1), slot.count);
+    const script2 =
+        "local tag = \"second\"\n" ++
+        "error(\"fail2\")\n" ++
+        "print(tag)" ++ PAD;
+    try go_kept(&r, &slot, script2);
+    try testing.expectEqual(@as(usize, 2), slot.count);
+    try testing.expect(slot.find(1) != null);
+    try testing.expect(slot.find(2) != null);
+
+    // Omitting run defaults to the latest kept run (r2).
+    try go_kept(&r, &slot, "resume{code=[[tag = tag .. \"-ok\"]]}");
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("second-ok", r.result.text);
+    try testing.expectEqual(@as(usize, 1), slot.count);
+    try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
+
+    // Older run r1 is STILL resumable!
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = n + 1]]}");
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("read {\"path\":\"a.txt\"} 43", r.result.text);
+    try testing.expectEqual(@as(usize, 0), slot.count);
+
+    // Native ls on a directory containing only subdirectories lists them with trailing '/'
+    // and prints the query{from="files", ...} hint instead of "No matching files.".
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "only_dirs/alpha");
+    try tree.tmp.dir.createDirPath(io, "only_dirs/beta");
+    const ls_res = try tree.run("text(run{argv={'ls', 'only_dirs'}})");
+    try testing.expect(!ls_res.is_error);
+    try expect_has(ls_res.text, "alpha/\nbeta/");
+    try expect_has(ls_res.text, "query{from=\"files\", path=\"only_dirs\", where={depth=1}}");
+    try testing.expect(std.mem.find(u8, ls_res.text, "No matching files.") == null);
 }
