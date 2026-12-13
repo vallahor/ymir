@@ -111,6 +111,23 @@ pub const Store = struct {
             store.rows[@backingInt(slot)].live = true;
         }
     }
+    /// Marks `id` and its cached ancestors dirty while leaving sibling cached rows clean.
+    pub fn invalidate(store: *Store, id: Id) void {
+        if (id == .none) return;
+        for (store.rows) |*row| {
+            if (row.id != id) continue;
+            row.valid = false;
+            row.live = true;
+            var parent = row.parent;
+            while (parent) |slot| {
+                const ancestor = &store.rows[@backingInt(slot)];
+                ancestor.valid = false;
+                ancestor.live = true;
+                parent = ancestor.parent;
+            }
+            return;
+        }
+    }
     pub fn wake_at(store: *Store, time: u64, source: std.lang.SourceLocation) void {
         for (store.active_stack[0..store.active_depth]) |slot| {
             const row = &store.rows[@backingInt(slot)];
@@ -155,14 +172,13 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) conte
     const row = &store.rows[index];
     assert(row.mode == .absent);
     const slot: Slot = @fromBackingInt(@as(u8, @intCast(index)));
-    // The pointer over a view builds it: its own probes then see the moves in it.
-    const interactive = ctx.pointer_in(row.box) or ctx.events.items.len != 0 or
+    // Build the subtree when the pointer, relevant events, focus, or capture touch it.
+    const interactive = ctx.pointer_in(row.box) or events_touch(ctx, row.box) or
         owns_input(row, ctx.focus, ctx.capture);
     const clean = row.valid and row.id == id and row.key == input_hash and !row.live and
         !interactive and
         (row.wake == null or ctx.now_ms < row.wake.?.time) and
         row.layer == ctx.layer and row.depth == ctx.tabs.depth and
-        row.reduce_motion == ctx.reduce_motion and
         std.mem.eql(u16, &row.path, &ctx.tabs.path) and
         std.mem.eql(u16, &row.traps, &ctx.tabs.traps);
     row.parent = if (store.active_depth > 0) store.active_stack[store.active_depth - 1] else null;
@@ -212,8 +228,25 @@ pub fn end(ctx: *Context) void {
     ctx.views.rows[@backingInt(slot)].limit = .at(ctx);
 }
 
+fn events_touch(ctx: *const Context, box: Rect) bool {
+    for (ctx.events.items) |ev| {
+        switch (ev.data) {
+            .mouse => |m| if (box.contains(m.position)) return true,
+            .motion => |m| if (box.contains(m.position)) return true,
+            .wheel => |w| if (box.contains(w.position)) return true,
+            .drop => |d| if (d.source != .pointer or box.contains(d.position)) return true,
+            .wake => {},
+            .key => |k| if (k.code == .tab or k.code == .escape) return true,
+            .paste, .compose => {},
+            .resize, .focus_gained, .focus_lost => return true,
+        }
+    }
+    return false;
+}
+
 fn owns_input(row: *const Row, focused: Id, capture_id: Id) bool {
     if (!row.valid or (focused == .none and capture_id == .none)) return false;
+    if (row.id == focused or row.id == capture_id) return true;
     for (row.snapshot.data[0..row.snapshot.count.data]) |data| {
         if (data.id == focused or data.id == capture_id) return true;
     }
@@ -308,6 +341,14 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
     }
     for (s.hits[0..s.hits_len]) |hit| {
         ctx.views.boxes.putAssumeCapacity(hit.id, moved(hit.box, box.x, box.y));
+    }
+    const size_changed = box.width != row.box.width or box.height != row.box.height;
+    if (size_changed) {
+        row.live = true;
+        row.valid = false;
+        row.box = box;
+        ctx.redo_frame(@src());
+        return true;
     }
     if (!std.meta.eql(box, row.box) or ctx.pointer_in(box)) {
         row.live = true;

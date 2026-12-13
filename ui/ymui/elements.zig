@@ -544,13 +544,32 @@ pub const Element = enum(u32) {
         return e;
     }
 
-    /// Opt-in subtree caching via `ui/ymui/view.zig`: skips lowering children (and child view
-    /// `render`) while `cache_key`, view dirty state, and layout constraints stay unchanged.
-    pub fn cached(e: Element, cache_key: u64) Element {
+    /// Opt-in subtree caching via `ui/ymui/view.zig`: assigns a stable cache identity
+    /// (`cache_id`: `[]const u8`, integer key, `Id`, or `Key`) and generation stamp `gen`.
+    /// Skips lowering children (and child view `render`) while `gen`, view dirty state,
+    /// layout constraints, theme, density, scale, and pointer/focus state stay unchanged.
+    pub fn cached(e: Element, cache_id: anytype, gen: u64) Element {
         if (node_of(e)) |node| {
+            const T = @TypeOf(cache_id);
+            if (T == Id) {
+                assert(cache_id != .none);
+                node.name = .{ .id = cache_id };
+            } else if (T == Key) {
+                switch (cache_id) {
+                    .none => {},
+                    .number => |n| node.name = .{ .key = n },
+                    .text => |s| node.name = .{ .text = s },
+                }
+            } else if (comptime is_string_type(T)) {
+                node.name = .{ .text = cache_id };
+            } else if (@typeInfo(T) == .int or @typeInfo(T) == .comptime_int) {
+                node.name = .{ .key = @intCast(cache_id) };
+            } else {
+                @compileError("cached id must be []const u8, integer, Id, or Key");
+            }
             if (ensure_extra(window_now(), node)) |x| {
                 node.flags.cached = true;
-                x.cache_key = cache_key;
+                x.cache_key = gen;
             }
         }
         return e;
@@ -1115,7 +1134,7 @@ const Fired = struct { listener: ListenerIndex, detail: Detail };
 const DISMISSED_MAX = 32;
 const Dismissed = struct { id: Id = .none, cause: DismissCause = .outside_press };
 const VIEW_EPOCHS_MAX = 64;
-const ViewEpoch = struct { ptr: usize = 0, epoch: u64 = 0 };
+const ViewEpoch = struct { ptr: usize = 0, id: Id = .none, epoch: u64 = 0 };
 
 /// The per-frame element store of a Context (gpui's `Window` for the build).
 pub const Window = struct {
@@ -1132,10 +1151,11 @@ pub const Window = struct {
     /// Dismissals recorded for `.dismiss_outside()` elements during the current frame.
     dismissed_items: [DISMISSED_MAX]Dismissed = @splat(.{}),
     dismissed_len: u8 = 0,
-    /// Per-view dirty epochs preserved across frames so `cx.notify()` invalidates only that view.
+    /// Per-view dirty epochs and cached ids preserved across frames so `cx.notify()`
+    /// invalidates only that view's cached subtree (and its cached ancestors).
     view_epochs: [VIEW_EPOCHS_MAX]ViewEpoch = @splat(.{}),
     view_epoch_next: u8 = 0,
-    /// The first full array of the build; `mount` returns it.
+    view_epoch_clock: u64 = 0,
     failure: ?Error = null,
     notified: bool = false,
     dispatching: bool = false,
@@ -1250,24 +1270,47 @@ pub const Window = struct {
         window.fail(err);
     }
 
-    /// Marks `target` dirty so only its cached subtree rebuilds on the next frame, without
-    /// requesting an immediate `redo_frame`.
+    /// Marks `target` dirty so only its cached subtree (and cached ancestors) rebuilds on
+    /// the next frame, requesting a redraw without forcing a full-frame `redo_frame`.
     pub fn notify_view(window: *Window, target: *const anyopaque) void {
         const key = @intFromPtr(target);
         window.notified = true;
+        window.view_epoch_clock +%= 1;
+        if (window.view_epoch_clock == 0) window.view_epoch_clock = 1;
+        const next_epoch = window.view_epoch_clock;
+        const ctx = window.context();
+        if (ctx.refresh_source == null) ctx.refresh_source = @src();
         for (&window.view_epochs) |*slot| {
             if (slot.ptr == key) {
-                slot.epoch +%= 1;
+                slot.epoch = next_epoch;
+                if (slot.id != .none) ctx.views.invalidate(slot.id);
                 return;
             }
             if (slot.ptr == 0) {
-                slot.* = .{ .ptr = key, .epoch = 1 };
+                slot.* = .{ .ptr = key, .id = .none, .epoch = next_epoch };
                 return;
             }
         }
         const victim = &window.view_epochs[window.view_epoch_next % VIEW_EPOCHS_MAX];
         window.view_epoch_next +%= 1;
-        victim.* = .{ .ptr = key, .epoch = victim.epoch +% 1 };
+        victim.* = .{ .ptr = key, .id = .none, .epoch = next_epoch };
+    }
+
+    fn bind_view_id(window: *Window, target: *const anyopaque, id: Id) void {
+        const key = @intFromPtr(target);
+        for (&window.view_epochs) |*slot| {
+            if (slot.ptr == key) {
+                slot.id = id;
+                return;
+            }
+            if (slot.ptr == 0) {
+                slot.* = .{ .ptr = key, .id = id, .epoch = 0 };
+                return;
+            }
+        }
+        const victim = &window.view_epochs[window.view_epoch_next % VIEW_EPOCHS_MAX];
+        window.view_epoch_next +%= 1;
+        victim.* = .{ .ptr = key, .id = id, .epoch = 0 };
     }
 
     fn mark_dirty(window: *Window, index: ViewIndex) void {
@@ -1285,7 +1328,6 @@ pub const Window = struct {
         }
         return 0;
     }
-
     /// Stores a transient caller-owned value reference for this `mount`; cleared when `mount`
     /// exits.
     pub fn add_ref(window: *Window, ptr: *anyopaque) ?ViewIndex {
@@ -1550,7 +1592,7 @@ pub fn widget(value: Widget) Element {
 }
 
 /// A nested child view rendered within the current `mount` without resetting `Window`.
-/// Combine with `.id(...)` and `.cached(key)` to skip `render_fn` while the child view is clean.
+/// Combine with `.cached(id, gen)` to skip `render_fn` while the child view is clean.
 pub fn view(
     comptime V: type,
     target: *V,
@@ -1849,6 +1891,82 @@ fn src_and_key(node: *const Node, position: u32) struct { SourceLocation, Key } 
         .id => |value| .{ NAME_SRC, .{ .number = @backingInt(value) } },
     };
 }
+fn is_string_type(comptime T: type) bool {
+    if (T == []const u8 or T == []u8) return true;
+    const info = @typeInfo(T);
+    if (info != .pointer or info.pointer.size != .one) return false;
+    const child = @typeInfo(info.pointer.child);
+    return child == .array and child.array.child == u8;
+}
+
+fn hash_f32(hasher: *std.hash.Wyhash, value: f32) void {
+    const bits: u32 = @bitCast(value);
+    hasher.update(std.mem.asBytes(&bits));
+}
+
+fn hash_sizing(hasher: *std.hash.Wyhash, sizing: Sizing) void {
+    const tag: u8 = @backingInt(sizing);
+    hasher.update(std.mem.asBytes(&tag));
+    switch (sizing) {
+        .fit, .grow => {},
+        .fixed => |v| hash_f32(hasher, v),
+        .percent => |v| hash_f32(hasher, v),
+    }
+}
+
+/// Mixes `gen`, view dirty `epoch`, layout constraints, and inherited text paint into the
+/// cache stamp passed to `ui/ymui/view.zig`.
+fn cached_effective_key(
+    node: *const Node,
+    x: *const Extra,
+    parent_direction: Direction,
+    inherit: Inherit,
+    epoch: u64,
+) u64 {
+    var hasher: std.hash.Wyhash = .init(x.cache_key);
+    hasher.update(std.mem.asBytes(&epoch));
+    hash_sizing(&hasher, node.width);
+    hash_sizing(&hasher, node.height);
+    hash_f32(&hasher, x.width_min);
+    hash_f32(&hasher, x.width_max);
+    hash_f32(&hasher, x.height_min);
+    hash_f32(&hasher, x.height_max);
+    const fixed_fields = [_]u8{
+        @backingInt(node.direction),
+        @backingInt(parent_direction),
+        @backingInt(node.justify),
+        @backingInt(node.items),
+        @backingInt(node.gap),
+        @intFromBool(node.flags.grow_main),
+        @intFromBool(node.flags.control),
+        @backingInt(node.control),
+        @backingInt(node.padding.left),
+        @backingInt(node.padding.right),
+        @backingInt(node.padding.top),
+        @backingInt(node.padding.bottom),
+        @backingInt(inherit.color),
+        @backingInt(inherit.role),
+        inherit.opacity,
+        @as(u8, @bitCast(inherit.mods)),
+    };
+    hasher.update(&fixed_fields);
+    if (x.pad_exact) |pad| {
+        hasher.update(&.{1});
+        hash_f32(&hasher, pad.top);
+        hash_f32(&hasher, pad.right);
+        hash_f32(&hasher, pad.bottom);
+        hash_f32(&hasher, pad.left);
+    } else hasher.update(&.{0});
+    if (x.inset_x) |v| {
+        hasher.update(&.{1});
+        hash_f32(&hasher, v);
+    } else hasher.update(&.{0});
+    if (x.inset_y) |v| {
+        hasher.update(&.{1});
+        hash_f32(&hasher, v);
+    } else hasher.update(&.{0});
+    return hasher.final();
+}
 
 /// Lowers the tree in tree order with a stack of the open elements (no recursion).
 fn lower_tree(ctx: *Context, window: *Window, root: Element) Error!Id {
@@ -1889,10 +2007,11 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
                 if (node.flags.cached) {
                     const opened = try open_div(ctx, window, node, position, inherit, direction);
                     if (current == root) root_id = opened.id;
+                    window.bind_view_id(target_ptr, opened.id);
                     const src, _ = src_and_key(node, position);
                     const epoch = window.view_epoch(target_ptr);
-                    const cache_key = read_extra(window, node).cache_key;
-                    const effective_key = cache_key ^ (epoch *% 0x9e37_79b9_7f4a_7c15);
+                    const x = read_extra(window, node);
+                    const effective_key = cached_effective_key(node, x, direction, inherit, epoch);
                     if (try view_file.begin(ctx, src, effective_key)) {
                         const child_root = cv.render(window, cv.view);
                         if (window.failure) |err| return err;
@@ -1916,7 +2035,9 @@ fn lower_tree_at(ctx: *Context, window: *Window, root: Element, start: Start) Er
                 var view_active = false;
                 if (node.flags.cached) {
                     const src, _ = src_and_key(node, position);
-                    if (!try view_file.begin(ctx, src, read_extra(window, node).cache_key)) {
+                    const x = read_extra(window, node);
+                    const effective_key = cached_effective_key(node, x, direction, inherit, 0);
+                    if (!try view_file.begin(ctx, src, effective_key)) {
                         try close_opened(ctx, window, opened);
                         // Skip lowering cached children; fall through to sibling advance.
                         while (true) {

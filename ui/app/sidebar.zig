@@ -545,6 +545,8 @@ pub const Side = struct {
     /// O(1) normalized directory path -> project group index.
     path_index: ProjectPathIndex = .empty,
     path_index_valid: bool = false,
+    /// Last sidebar footer width for quantized `.cached("side_foot", gen)` stamping.
+    foot_width: f32 = 0,
     /// The clock of the ages, in seconds since 1970; 0: no ages.
     now_s: i64 = 0,
     /// The first line in view, and the scroll state of the wheel.
@@ -2535,7 +2537,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         });
     }
     try ymui.spacer(ctx, @src(), .none);
-    try draw_foot(app, ctx, sizes);
+    try draw_foot(app, ctx, frame.width - 2 * pad - border);
     column.end(ctx);
 }
 
@@ -3073,34 +3075,64 @@ fn sync_status_more_usage(app: *App, ctx: *Context) void {
     }
 }
 
+const FootCx = elements.Cx(App);
+
 /// The footer of the sidebar: the settings gear at the bottom left and Usage on the right.
-fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
-    const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).tag("side_foot")
-        .flex_row().w(.grow).h(.{ .fixed = sizes.foot }).items_center());
+/// Cached via `.cached("side_foot", gen)` with quantized width so unchanged streaming frames
+/// replay its commands without rebuilding the footer buttons.
+fn draw_foot(app: *App, ctx: *Context, width: f32) Error!void {
+    app.side.foot_width = width;
+    try elements.mount(ctx, App, app, render_foot_root);
+}
+
+fn render_foot_root(app: *App, window: *elements.Window, _: *FootCx) Element {
+    const ctx = window.context();
+    const sizes: Sizes = .of(&ctx.metrics, app.spacing);
+    const width_q: u32 = @intFromFloat(@max(0, @round(app.side.foot_width)));
+    var hasher: std.hash.Wyhash = .init(0);
+    std.hash.autoHash(&hasher, width_q);
+    std.hash.autoHash(&hasher, @as(u32, @bitCast(sizes.foot)));
+    std.hash.autoHash(&hasher, @as(u32, @bitCast(sizes.action_button)));
+    std.hash.autoHash(&hasher, @backingInt(ctx.metrics.unit));
+    return elements.view(App, app, render_foot_body)
+        .tag("side_foot")
+        .flex_row()
+        .w(.grow)
+        .h(.{ .fixed = sizes.foot })
+        .items_center()
+        .cached("side_foot", hasher.final());
+}
+
+fn render_foot_body(app: *App, window: *elements.Window, cx: *FootCx) Element {
+    const ctx = window.context();
+    const sizes: Sizes = .of(&ctx.metrics, app.spacing);
     const button = sizes.action_button;
-    const look: kit.IconButton.Options = .{
-        .shape = .action,
-        .side = button,
-        .tag = "side_settings",
-        .tooltip_text = "Settings",
-    };
-    if (try kit.IconButton.button(ctx, @src(), .oct_gear, look)) {
-        app.toggle_settings_window(ctx);
-    }
+    var row = div().flex_row().size_full().items_center();
+    _ = row.child(
+        kit.IconButton.action("side_settings", .oct_gear, button)
+            .tag("side_settings")
+            .tooltip("Settings")
+            .on_click(cx.listener(on_foot_settings)),
+    );
     if (ctx.metrics.unit == .pixel) {
-        try ymui.spacer(ctx, @src(), .none);
-        const usage_look: kit.IconButton.Options = .{
-            .shape = .action,
-            .side = button,
-            .tag = "side_usage",
-            .tooltip_text = "Usage",
-            .accessible_label = "Usage",
-        };
-        if (try kit.IconButton.button(ctx, @src(), .chart_no_axes_column, usage_look)) {
-            app.open_usage_screen(ctx, .global);
-        }
+        _ = row.child(div().size_full());
+        _ = row.child(
+            kit.IconButton.action("side_usage", .chart_no_axes_column, button)
+                .tag("side_usage")
+                .tooltip("Usage")
+                .accessible_label("Usage")
+                .on_click(cx.listener(on_foot_usage)),
+        );
     }
-    row.end(ctx);
+    return row;
+}
+
+fn on_foot_settings(app: *App, cx: *FootCx) void {
+    app.toggle_settings_window(cx.window.context());
+}
+
+fn on_foot_usage(app: *App, cx: *FootCx) void {
+    app.open_usage_screen(cx.window.context(), .global);
 }
 
 /// The height of a line of the list.
@@ -5676,4 +5708,37 @@ test "sidebar: a folder that is the end of another folder of its name shows its 
     // Three parts of "/b/a/ymir" reach its root: it shows whole too.
     try testing.expectEqualStrings("/b/a/ymir", path_tail("/b/a/ymir", 3));
     try testing.expectEqualStrings("a/ymir", path_tail("/b/a/ymir", 2));
+}
+
+// no reference test: git grep -n "cached(" a0301b53d -- src/gui finds no element subtree cache.
+test "sidebar: cached footer replays across steady frames and handles settings click" {
+    const gpa = testing.allocator;
+    var app = App.init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_1", .title = "Stream", .status = .running },
+    });
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const foot_id = ctx.find_tag("side_foot") orelse return error.TagNotFound;
+    var found_valid_row = false;
+    for (ctx.views.rows) |row| {
+        if (row.id == foot_id and row.valid) found_valid_row = true;
+    }
+    try testing.expect(found_valid_row);
+
+    const replays_before = ctx.views.total.replays;
+    const builds_before = ctx.views.total.builds;
+    _ = try ymui.renderer.run_frame(ctx, &t, &app);
+    try testing.expect(ctx.views.total.replays > replays_before);
+    try testing.expectEqual(builds_before, ctx.views.total.builds);
+
+    // Clicking the cached Settings button invalidates on pointer entry and toggles Settings.
+    try testing.expect(!app.settings_window.shown);
+    try t.click_tag(ctx, "side_settings");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.settings_window.shown);
 }

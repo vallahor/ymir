@@ -109,13 +109,13 @@ const Chips = struct {
         return .none;
     }
 
-    /// One changing label beside a 200-chip column wrapped in `.cached(1)`.
+    /// One changing label beside a 200-chip column wrapped in `.cached("chips_panel", 1)`.
     fn render_cached(chips: *Chips, window: *elements.Window, cx: *Cx) Element {
         _ = window;
         chips.tick +%= 1;
         return elements.div().flex_col().gap(.sm)
             .child(cx.fmt("Frame {d}", .{chips.tick}))
-            .child(elements.view(Chips, chips, Chips.render).id("chips_panel").cached(1));
+            .child(elements.view(Chips, chips, Chips.render).cached("chips_panel", 1));
     }
 
     fn row_height_of(index: u32) f32 {
