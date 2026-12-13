@@ -5,6 +5,7 @@
 const std = @import("std");
 const c = @import("sdl");
 const ymui = @import("ymui");
+const gpu_shapes = @import("gpu_shapes.zig");
 const Rect = @import("paint.zig").PixelRect;
 const Shape = @import("toast_shadow.zig").Shape;
 const Painter = @This();
@@ -14,6 +15,20 @@ const Rgba = ymui.command.Rgba;
 pub const MASK_COUNT_MAX = 8;
 /// The largest mask side, in physical pixels; SDL renderers take at least this.
 const MASK_SIDE_MAX = 8192;
+
+/// Encodes an analytic Gaussian box shadow for the GPU SDF fragment shader.
+/// The geometry and blur sigma match `Shape.alpha` so GPU and software paths stay aligned.
+pub fn gpu_cmd(shape: Shape, ink: Rgba) gpu_shapes.Cmd {
+    const rect: gpu_shapes.RectF = .{
+        .x = shape.center_x - shape.half_width,
+        .y = shape.center_y - shape.half_height,
+        .width = 2.0 * shape.half_width,
+        .height = 2.0 * shape.half_height,
+    };
+    const r = shape.radius;
+    return gpu_shapes.rect_cmd(rect, .{ r, r, r, r })
+        .with_shadow(ink, shape.sigma, .{ 0, 0 }, 0, false);
+}
 
 const Key = struct { shape: Shape, ink: Rgba, area: Rect };
 

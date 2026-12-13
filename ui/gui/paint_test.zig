@@ -2134,3 +2134,264 @@ test "gui paint: placed run cache matches uncached across colors, clips and bypa
         try std.testing.expectEqualStrings(rec_uncached.written(), rec_cached.written());
     }
 }
+
+const GpuProbe = struct {
+    const gpu_shapes = @import("gpu_shapes.zig");
+    const FadeEvent = struct {
+        kind: enum { start, end, reset },
+        region: PixelRect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+        alpha: u8 = 0,
+    };
+
+    active: bool,
+    fills: u32 = 0,
+    images: u32 = 0,
+    shadows: u32 = 0,
+    cmds: std.ArrayList(gpu_shapes.Cmd) = .empty,
+    fades: std.ArrayList(FadeEvent) = .empty,
+
+    pub const Error = error{OutOfMemory};
+
+    fn deinit(b: *GpuProbe) void {
+        b.cmds.deinit(gpa);
+        b.fades.deinit(gpa);
+    }
+
+    pub fn gpu_active(b: *const GpuProbe) bool {
+        return b.active;
+    }
+
+    pub fn gpu_shape(b: *GpuProbe, cmd: gpu_shapes.Cmd, _: PixelRect) Error!void {
+        try b.cmds.append(gpa, cmd);
+    }
+
+    pub fn fill(b: *GpuProbe, _: PixelRect, _: Rgba) Error!void {
+        b.fills += 1;
+    }
+
+    pub fn clip(_: *GpuProbe, _: ?PixelRect) Error!void {}
+    pub fn flush(_: *GpuProbe) Error!void {}
+    pub fn upload(_: *GpuProbe, _: *const font.Atlas, _: font.Area) Error!void {}
+
+    pub fn image(b: *GpuProbe, _: font.Area, _: PixelRect, _: Rgba) Error!void {
+        b.images += 1;
+    }
+
+    pub fn shadow(
+        b: *GpuProbe,
+        _: @import("toast_shadow.zig").Shape,
+        _: PixelRect,
+        _: Rgba,
+    ) Error!void {
+        b.shadows += 1;
+    }
+
+    pub fn fade_start(b: *GpuProbe, region: PixelRect, alpha: u8) Error!void {
+        try b.fades.append(gpa, .{ .kind = .start, .region = region, .alpha = alpha });
+    }
+
+    pub fn fade_end(b: *GpuProbe) Error!void {
+        try b.fades.append(gpa, .{ .kind = .end });
+    }
+
+    pub fn fade_reset(b: *GpuProbe) Error!void {
+        try b.fades.append(gpa, .{ .kind = .reset });
+    }
+};
+
+test "gui paint: GPU SDF routing vs software fallback for rects, borders, shadows, and fades" {
+    const gpu_shapes = @import("gpu_shapes.zig");
+    const blue: Rgba = .{ .r = 20, .g = 80, .b = 220, .a = 200 };
+    const border_rgba: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 90 };
+    const shadow_rgba: Rgba = .{ .r = 0, .g = 0, .b = 0, .a = 80 };
+
+    const commands = [_]Command{
+        // Rounded fill only.
+        .{
+            .box = .{ .x = 10, .y = 10, .width = 80, .height = 30 },
+            .kind = .{ .rectangle = .{ .color = blue, .radius = 8, .square_bottom = true } },
+        },
+        // Paired bordered rounded rect (surface_distance = 1): single GPU quad, no double-blend.
+        .{
+            .box = .{ .x = 10, .y = 50, .width = 100, .height = 40 },
+            .surface_distance = 1,
+            .kind = .{ .rectangle = .{ .color = blue, .radius = 10 } },
+        },
+        .{
+            .box = .{ .x = 10, .y = 50, .width = 100, .height = 40 },
+            .surface_distance = 1,
+            .kind = .{ .border = .{
+                .color = border_rgba,
+                .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 },
+                .radius = 10,
+            } },
+        },
+        // Unpaired dashed rounded border.
+        .{
+            .box = .{ .x = 10, .y = 100, .width = 80, .height = 30 },
+            .kind = .{ .border = .{
+                .color = border_rgba,
+                .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 },
+                .radius = 6,
+                .dash = .{ .on = 4, .off = 2 },
+            } },
+        },
+        // Popup shadow on a menu/popover layer (non-toast z): GPU Gaussian SDF shadow!
+        .{
+            .box = .{ .x = 20, .y = 140, .width = 120, .height = 50 },
+            .z = ymui.layer.Layer.menu.z(),
+            .kind = .{ .custom = .{ .popup_shadow = .{
+                .color = shadow_rgba,
+                .radius = 8,
+                .blur = 6,
+                .offset_y = 3,
+            } } },
+        },
+        // Toast shadow: GPU Gaussian SDF shadow when active, ShadowPainter when software.
+        .{
+            .box = .{ .x = 20, .y = 200, .width = 120, .height = 36 },
+            .z = ymui.layer.Layer.toast.z(),
+            .kind = .{ .custom = .{ .popup_shadow = .{
+                .color = shadow_rgba,
+                .radius = 8,
+                .blur = 4,
+                .offset_y = 2,
+            } } },
+        },
+        // Group opacity fade layer.
+        .{
+            .box = .{ .x = 5, .y = 5, .width = 50, .height = 40 },
+            .kind = .{ .overlay_start = .{ .color = .{ .r = 255, .g = 255, .b = 255, .a = 128 } } },
+        },
+        .{
+            .box = .{ .x = 10, .y = 10, .width = 20, .height = 20 },
+            .kind = .{ .rectangle = .{ .color = RED } },
+        },
+        .{ .box = .{}, .kind = .overlay_end },
+    };
+
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
+
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+
+    // GPU active path: single-quad SDF commands for rounded rects, borders, and ALL shadows.
+    var gpu_probe: GpuProbe = .{ .active = true };
+    defer gpu_probe.deinit();
+    try paint.paint(&frame, &gpu_probe, fixture.resources(), scale_of(2), RED);
+    try std.testing.expectEqual(@as(usize, 5), gpu_probe.cmds.items.len);
+    try std.testing.expectEqual(@as(u32, 0), gpu_probe.images);
+    try std.testing.expectEqual(@as(u32, 0), gpu_probe.shadows);
+    // 1 square rect inside overlay_start used plain fill.
+    try std.testing.expectEqual(@as(u32, 1), gpu_probe.fills);
+
+    // Verify rounded rect with square_bottom.
+    try std.testing.expectEqual([4]u8{ 16, 16, 0, 0 }, gpu_probe.cmds.items[0].radii);
+    try std.testing.expectEqual(gpu_shapes.FillKind.solid, gpu_probe.cmds.items[0].fill);
+    // Verify paired bordered rounded rect has both fill and inside stroke in one command.
+    try std.testing.expectEqual(gpu_shapes.FillKind.solid, gpu_probe.cmds.items[1].fill);
+    try std.testing.expectEqual(@as(f32, 2), gpu_probe.cmds.items[1].stroke);
+    try std.testing.expectEqual(
+        gpu_shapes.StrokePlace.inside,
+        gpu_probe.cmds.items[1].flags.stroke_place,
+    );
+    // Verify dashed border.
+    try std.testing.expect(gpu_probe.cmds.items[2].flags.dashed);
+    try std.testing.expectEqual(@as(f32, 8), gpu_probe.cmds.items[2].param);
+    try std.testing.expectEqual(@as(f32, 4), gpu_probe.cmds.items[2].ext[0]);
+    // Verify both popup AND toast shadows emitted analytic OP_SHADOW commands.
+    try std.testing.expectEqual(gpu_shapes.Op.shadow, gpu_probe.cmds.items[3].op);
+    try std.testing.expectEqual(@as(f32, 12), gpu_probe.cmds.items[3].blur);
+    try std.testing.expectEqual(gpu_shapes.Op.shadow, gpu_probe.cmds.items[4].op);
+    try std.testing.expectEqual(@as(f32, 8), gpu_probe.cmds.items[4].blur);
+
+    // Verify fade_start / fade_end / fade_reset calls.
+    try std.testing.expectEqual(@as(usize, 3), gpu_probe.fades.items.len);
+    try std.testing.expectEqual(@as(u8, 128), gpu_probe.fades.items[0].alpha);
+    try std.testing.expectEqual(
+        PixelRect{ .x = 10, .y = 10, .width = 100, .height = 80 },
+        gpu_probe.fades.items[0].region,
+    );
+
+    // Software fallback path: zero GPU commands, uses atlas corners, bands, and ShadowPainter.
+    var sw_probe: GpuProbe = .{ .active = false };
+    defer sw_probe.deinit();
+    try paint.paint(&frame, &sw_probe, fixture.resources(), scale_of(2), RED);
+    try std.testing.expectEqual(@as(usize, 0), sw_probe.cmds.items.len);
+    try std.testing.expect(sw_probe.images > 0);
+    try std.testing.expect(sw_probe.fills > 1);
+    try std.testing.expectEqual(@as(u32, 1), sw_probe.shadows);
+}
+
+test "gui paint: GPU linear/radial gradients and SDF shape conversion with fallback" {
+    const gpu_shapes = @import("gpu_shapes.zig");
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+
+    var gpu_probe: GpuProbe = .{ .active = true };
+    defer gpu_probe.deinit();
+    var p: paint.Painter(GpuProbe) = .{
+        .backend = &gpu_probe,
+        .resources = fixture.resources(),
+        .scale = scale_of(2),
+    };
+    const box: ymui.metrics.Rect = .{ .x = 10, .y = 20, .width = 100, .height = 40 };
+    try p.fill_linear(box, 6, RED, WHITE, .{ .x = 10, .y = 20 }, .{ .x = 110, .y = 60 });
+    try p.fill_radial(box, 6, RED, WHITE, .{ .x = 60, .y = 40 }, 30);
+    try std.testing.expectEqual(@as(usize, 2), gpu_probe.cmds.items.len);
+    try std.testing.expectEqual(gpu_shapes.FillKind.linear, gpu_probe.cmds.items[0].fill);
+    try std.testing.expectEqual(gpu_shapes.FillKind.radial, gpu_probe.cmds.items[1].fill);
+
+    // Software fallback turns gradients into solid rounded fills.
+    var sw_probe: GpuProbe = .{ .active = false };
+    defer sw_probe.deinit();
+    var p_sw: paint.Painter(GpuProbe) = .{
+        .backend = &sw_probe,
+        .resources = fixture.resources(),
+        .scale = scale_of(2),
+    };
+    try p_sw.fill_linear(box, 6, RED, WHITE, .{ .x = 10, .y = 20 }, .{ .x = 110, .y = 60 });
+    try std.testing.expectEqual(@as(usize, 0), sw_probe.cmds.items.len);
+    try std.testing.expect(sw_probe.images > 0 or sw_probe.fills > 0);
+
+    // SDF shape conversions: line -> capsule, 3-point polygon -> triangle, polyline -> null.
+    const origin: ymui.metrics.Point = .{ .x = 10, .y = 20 };
+    const line_pts = [_]ymui.metrics.Point{ .{ .x = 0, .y = 0 }, .{ .x = 20, .y = 10 } };
+    const line_cmd = paint.try_gpu_shape(origin, .{
+        .kind = .line,
+        .points = .empty,
+        .paint = .{ .width = 3 },
+        .fill = .{},
+        .stroke = RED,
+    }, &line_pts, 2).?;
+    try std.testing.expectEqual(gpu_shapes.ShapeKind.capsule, line_cmd.shape);
+    try std.testing.expectEqual(@as(f32, 3), line_cmd.param);
+
+    const tri_pts = [_]ymui.metrics.Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 10, .y = 0 },
+        .{ .x = 5, .y = 10 },
+    };
+    const tri_cmd = paint.try_gpu_shape(origin, .{
+        .kind = .polygon,
+        .points = .empty,
+        .paint = .{ .width = 1 },
+        .fill = RED,
+        .stroke = WHITE,
+    }, &tri_pts, 1).?;
+    try std.testing.expectEqual(gpu_shapes.ShapeKind.triangle, tri_cmd.shape);
+
+    // Dashed curves return null so they use the CPU rasterizer.
+    try std.testing.expectEqual(@as(?gpu_shapes.Cmd, null), paint.try_gpu_shape(origin, .{
+        .kind = .line,
+        .points = .empty,
+        .paint = .{ .width = 2, .dash = .{ .on = 4, .off = 4 } },
+        .fill = .{},
+        .stroke = RED,
+    }, &line_pts, 1));
+}
