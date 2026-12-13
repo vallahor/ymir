@@ -177,13 +177,17 @@ fn project_frames(
     failure: test_report.Failure,
     sources: *Sources,
 ) Allocator.Error![]test_report.Frame {
-    var raw = try test_report.log_frames(arena, failure.log_excerpt);
+    var raw: []const test_report.Frame = if (failure.frames.len > 0)
+        failure.frames
+    else
+        try test_report.log_frames(arena, failure.log_excerpt);
     if (raw.len == 0 and failure.path.len > 0 and failure.line > 0) {
         const own: test_report.Frame = .{ .path = failure.path, .line = failure.line };
         raw = try arena.dupe(test_report.Frame, &.{own});
     }
     var out: std.ArrayList(test_report.Frame) = .empty;
     next: for (raw) |frame| {
+        if (frame.line == 0) continue;
         const path = try resolve_file(
             arena,
             io,
@@ -780,4 +784,40 @@ test "test context: each check error of a cached package is one build failure pe
         report.failures[0].log_excerpt,
     );
     try testing.expectEqualStrings("src/a/y.odin", report.failures[1].path);
+}
+
+test "test context: enrich preserves parser frames for zig test failures" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.createDirPath(io, "src");
+    try dir.dir.writeFile(io, .{
+        .sub_path = "src/helper.zig",
+        .data = "pub fn check(v: u32) !void {\n    if (v != 2) return error.Bad;\n}\n",
+    });
+    try dir.dir.writeFile(io, .{
+        .sub_path = "src/helper_test.zig",
+        .data = "test \"helper\" {\n    try check(1);\n}\n",
+    });
+    const root = try dir.dir.realPathFileAlloc(io, ".", arena);
+    const parsed_frames = [_]test_report.Frame{
+        .{ .path = try std.fs.path.join(arena, &.{ root, "src/helper.zig" }), .line = 2 },
+        .{ .path = try std.fs.path.join(arena, &.{ root, "src/helper_test.zig" }), .line = 2 },
+    };
+    var failures = [_]test_report.Failure{.{
+        .name = "helper",
+        .path = "src/helper_test.zig",
+        .line = 2,
+        .message = "error.Bad",
+        .log_excerpt = "error: 'helper_test.test.helper' failed:",
+        .frames = &parsed_frames,
+    }};
+    try enrich(arena, io, root, root, &.{}, &.{}, null, &failures);
+    try testing.expectEqual(@as(usize, 2), failures[0].frames.len);
+    try testing.expectEqualStrings("src/helper.zig", failures[0].frames[0].path);
+    try testing.expectEqual(@as(u32, 2), failures[0].frames[0].line);
+    try testing.expectEqualStrings("src/helper_test.zig", failures[0].frames[1].path);
 }

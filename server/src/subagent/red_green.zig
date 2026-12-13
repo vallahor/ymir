@@ -333,6 +333,36 @@ pub fn green(record: Record, test_name: Named) bool {
     return record.ok and covered(record, test_name);
 }
 
+/// True when `records` holds a passing run at `now` that explicitly filtered `test_name`
+/// and executed at least one test (`passed > 0`).
+pub fn has_explicit_green_at(
+    records: []const Record,
+    test_name: Named,
+    now: []const u8,
+) bool {
+    if (now.len == 0) return false;
+    for (records) |record| {
+        if (record.names.len == 0 or record.passed == 0) continue;
+        if (!std.mem.eql(u8, record.state, now)) continue;
+        if (green(record, test_name)) return true;
+    }
+    return false;
+}
+
+/// Returns the single package argument from the most recent recorded `.tests` run that
+/// explicitly filtered `test_name` (for example `tests{packages={"test_app"}, names={"..."}}`).
+pub fn recorded_package(records: []const Record, test_name: Named) ?[]const u8 {
+    var i = records.len;
+    while (i > 0) {
+        i -= 1;
+        const record = records[i];
+        if (!record.ran or record.kind != .tests) continue;
+        if (record.names.len == 0 or record.items.len != 1) continue;
+        if (covered(record, test_name)) return record.items[0];
+    }
+    return null;
+}
+
 pub const History = union(enum) { verified: []const u8, stale: []const u8, missing: []const u8 };
 
 pub fn history(
@@ -668,4 +698,54 @@ test "red green: inferred_tests and derive_not_checked cover red->green and acce
     );
     try testing.expectEqual(@as(usize, 1), nc.len);
     try testing.expectEqualStrings("zig build gui_test", nc[0]);
+}
+
+test "red green: has_explicit_green_at requires filtered passing run at HEAD and recorded_package resolves step" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = switch (try names(arena, .{ .string = "app: restores focus" }, 8)) {
+        .tests => |t| t[0],
+        .why => return error.BadName,
+    };
+
+    // Unfiltered passing run must not count as explicit proof for a newly-added test name.
+    const unfiltered = [_]Record{.{
+        .kind = .tests,
+        .cmd = "zig build test_server -Dui=none",
+        .state = "head9999",
+        .ok = true,
+        .exit = 0,
+        .passed = 42,
+    }};
+    try testing.expect(!has_explicit_green_at(&unfiltered, parsed, "head9999"));
+    try testing.expectEqual(@as(?[]const u8, null), recorded_package(&unfiltered, parsed));
+
+    // Zero-test filtered run must not count as green.
+    const zero_passed = [_]Record{.{
+        .kind = .tests,
+        .items = &.{"test_app"},
+        .names = &.{"app: restores focus"},
+        .state = "head9999",
+        .ok = true,
+        .exit = 0,
+        .passed = 0,
+    }};
+    try testing.expect(!has_explicit_green_at(&zero_passed, parsed, "head9999"));
+
+    // Filtered run at HEAD with passed > 0 counts and supplies its package step.
+    const explicit = [_]Record{.{
+        .kind = .tests,
+        .items = &.{"test_app"},
+        .names = &.{"app: restores focus"},
+        .state = "head9999",
+        .ok = true,
+        .exit = 0,
+        .passed = 1,
+    }};
+    try testing.expect(has_explicit_green_at(&explicit, parsed, "head9999"));
+    try testing.expect(!has_explicit_green_at(&explicit, parsed, "other111"));
+    try testing.expectEqualStrings("test_app", recorded_package(&explicit, parsed).?);
 }

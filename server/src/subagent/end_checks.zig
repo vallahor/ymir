@@ -84,6 +84,8 @@ pub fn is_zero_test_run(output: []const u8) bool {
         "[no test files]",
         "testing: warning: no tests to run",
         "No test files found",
+        "no selected test matches ",
+        "no test matched",
     };
     for (exact_markers) |marker| {
         if (std.mem.find(u8, output, marker) != null) return true;
@@ -457,11 +459,12 @@ test "end_checks: is_zero_test_run detects zero-test runners without false posit
         "testing: warning: no tests to run\nPASS",
         "No test files found, exiting with code 0",
         "Tests  0 passed (0)",
+        "error: no selected test matches \"new regression test\"",
+        "0 tests ran: no test matched in server",
     };
     for (zero_outputs) |out| {
         try testing.expect(is_zero_test_run(out));
     }
-
     const real_outputs = [_][]const u8{
         "",
         "All 12 tests passed.",

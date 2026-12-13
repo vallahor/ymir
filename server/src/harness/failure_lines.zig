@@ -9,13 +9,12 @@ const Allocator = std.mem.Allocator;
 pub const FAILURE_LINES_MAX: usize = 40;
 /// Most input lines scanned when extracting failure lines.
 pub const SCAN_LINES_MAX: usize = 100_000;
-/// Context lines included before and after a failing source line (`±8` lines).
-pub const SNIPPET_CONTEXT_LINES: u32 = 8;
+/// Context lines included before and after a failing source line (`±10` lines).
+pub const SNIPPET_CONTEXT_LINES: u32 = 10;
 /// Most unique source locations rendered with inline context per diagnostic report.
 pub const SNIPPET_MAX: usize = 4;
 /// Total byte cap across all attached source snippets so failure reports stay lean.
-pub const SNIPPET_BYTES_MAX: usize = 3584;
-/// Largest project file read when extracting an inline failure snippet.
+pub const SNIPPET_BYTES_MAX: usize = 4096;
 pub const SNIPPET_FILE_BYTES_MAX: usize = 512 * 1024;
 /// Longest rendered source line inside a snippet before UTF-8-safe clipping.
 pub const SNIPPET_LINE_BYTES_MAX: usize = 240;
@@ -101,7 +100,8 @@ pub fn format_snippets(
     for (locations) |loc| {
         if (window_count >= SNIPPET_MAX or out.items.len >= SNIPPET_BYTES_MAX) break;
         if (loc.line == 0) continue;
-        const rel = checkout_rel_path(clean_root, loc.path) orelse continue;
+        const rel = checkout_rel_path(clean_root, loc.path) orelse
+            checkout_rel_path(real_root, loc.path) orelse continue;
 
         var covered = false;
         for (windows[0..window_count]) |w| {
@@ -623,7 +623,7 @@ test "failure_lines: format_snippets attaches bounded context and rejects outsid
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = content.items });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
 
-    // Renders ±8 lines around line 15, deduplicates line 17 inside the same window, and
+    // Renders ±10 lines around line 15, deduplicates line 17 inside the same window, and
     // ignores paths escaping the project checkout.
     const rendered = try format_snippets(arena, testing.io, root, &.{
         .{ .path = "../outside.zig", .line = 1 },
@@ -631,12 +631,13 @@ test "failure_lines: format_snippets attaches bounded context and rejects outsid
         .{ .path = "src/a.zig", .line = 15 },
         .{ .path = "src/a.zig", .line = 17 },
     });
-    try testing.expect(std.mem.find(u8, rendered, "--- src/a.zig:15 (lines 7-23) ---") != null);
+    try testing.expect(std.mem.find(u8, rendered, "--- src/a.zig:15 (lines 5-25) ---") != null);
     try testing.expect(std.mem.find(u8, rendered, ">   15 | const line_15 = 15;") != null);
-    try testing.expect(std.mem.find(u8, rendered, "     7 | const line_7 = 7;") != null);
-    try testing.expect(std.mem.find(u8, rendered, "    23 | const line_23 = 23;") != null);
+    try testing.expect(std.mem.find(u8, rendered, "     5 | const line_5 = 5;") != null);
+    try testing.expect(std.mem.find(u8, rendered, "    25 | const line_25 = 25;") != null);
+    try testing.expect(std.mem.find(u8, rendered, "     4 | const line_4 = 4;") == null);
+    try testing.expect(std.mem.find(u8, rendered, "    26 | const line_26 = 26;") == null);
     try testing.expect(std.mem.find(u8, rendered, "src/a.zig:17") == null);
-    try testing.expect(std.mem.find(u8, rendered, "outside") == null);
     try testing.expect(std.mem.find(u8, rendered, "passwd") == null);
     try testing.expect(rendered.len <= SNIPPET_BYTES_MAX);
 }

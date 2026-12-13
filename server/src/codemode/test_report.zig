@@ -905,7 +905,53 @@ pub fn report_text(
     return out.written();
 }
 
-/// Appends bounded checkout source snippets (`±8` lines) for failing test locations.
+/// Formats bounded checkout source snippets (`±10` lines) for failing test and compile locations.
+pub fn snippets_for(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    report: Report,
+    count: u32,
+) Allocator.Error![]const u8 {
+    if (root.len == 0 or report.failures.len == 0) return "";
+    const shown = report.failures[0..@min(count, report.failures.len)];
+    var locs: std.ArrayList(failure_lines.FileLine) = .empty;
+    for (shown) |f| {
+        if (locs.items.len >= failure_lines.FAILURE_LINES_MAX) break;
+        const before = locs.items.len;
+        const row = row_of(f);
+        if (row.path.len > 0 and row.line > 0) {
+            try locs.append(arena, .{ .path = row.path, .line = row.line });
+        }
+        for (f.frames) |frame| {
+            if (locs.items.len >= failure_lines.FAILURE_LINES_MAX) break;
+            if (frame.path.len > 0 and frame.line > 0) {
+                try locs.append(arena, .{ .path = frame.path, .line = frame.line });
+            }
+        }
+        if (f.path.len > 0 and f.line > 0 and locs.items.len < failure_lines.FAILURE_LINES_MAX) {
+            try locs.append(arena, .{ .path = f.path, .line = f.line });
+        }
+        if (locs.items.len == before) {
+            if (failure_lines.parse_file_line(std.mem.trim(u8, f.message, " \t\r\n"))) |loc| {
+                try locs.append(arena, loc);
+            }
+        }
+        if (locs.items.len == before and f.log_excerpt.len > 0) {
+            const excerpt_lines = try failure_lines.failure_lines_of_text(arena, f.log_excerpt);
+            for (excerpt_lines) |line| {
+                if (locs.items.len >= failure_lines.FAILURE_LINES_MAX) break;
+                const trimmed = std.mem.trimStart(u8, line, " \t");
+                if (failure_lines.parse_file_line(trimmed)) |loc| {
+                    try locs.append(arena, loc);
+                }
+            }
+        }
+    }
+    return failure_lines.format_snippets(arena, io, root, locs.items);
+}
+
+/// Appends bounded checkout source snippets (`±10` lines) for failing test locations.
 pub fn attach_snippets(
     arena: Allocator,
     io: std.Io,
@@ -914,26 +960,10 @@ pub fn attach_snippets(
     report: Report,
     count: u32,
 ) Allocator.Error![]const u8 {
-    if (root.len == 0 or report.failures.len == 0) return text;
-    const shown = report.failures[0..@min(count, report.failures.len)];
-    var locs: std.ArrayList(failure_lines.FileLine) = .empty;
-    for (shown) |f| {
-        if (locs.items.len >= failure_lines.FAILURE_LINES_MAX) break;
-        const row = row_of(f);
-        if (row.path.len > 0 and row.line > 0) {
-            try locs.append(arena, .{ .path = row.path, .line = row.line });
-            continue;
-        }
-        if (f.path.len > 0 and f.line > 0) {
-            try locs.append(arena, .{ .path = f.path, .line = f.line });
-            continue;
-        }
-        if (failure_lines.parse_file_line(std.mem.trim(u8, f.message, " \t\r\n"))) |loc| {
-            try locs.append(arena, loc);
-        }
-    }
-    const snippets = try failure_lines.format_snippets(arena, io, root, locs.items);
+    if (std.mem.find(u8, text, "Source at the failures:\n") != null) return text;
+    const snippets = try snippets_for(arena, io, root, report, count);
     if (snippets.len == 0) return text;
+    if (std.mem.find(u8, text, snippets) != null) return text;
     return std.mem.concat(arena, u8, &.{ text, "\n", snippets });
 }
 
@@ -1688,4 +1718,74 @@ test "test_report: attach_snippets adds bounded source context for failing test 
     try testing.expect(
         std.mem.find(u8, with_ctx, ">    3 |     try expectEqual(5, got);") != null,
     );
+}
+
+test "test_report: attach_snippets covers ±10 lines for compile errors and raw log excerpts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var content: std.ArrayList(u8) = .empty;
+    for (1..31) |i| try content.print(arena, "const n_{d} = {d};\n", .{ i, i });
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/compile_err.zig", .data = content.items });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    const compile_failures = [_]Failure{.{
+        .name = "build",
+        .path = "src/compile_err.zig",
+        .line = 15,
+        .message = "undeclared identifier",
+    }};
+    const compile_rep: Report = .{ .failed = 1, .failures = &compile_failures };
+    const base_compile = try report_text(arena, compile_rep, false, .tests, 1, FAILURES_SHOWN_MAX);
+    const with_compile = try attach_snippets(
+        arena,
+        testing.io,
+        root,
+        base_compile,
+        compile_rep,
+        FAILURES_SHOWN_MAX,
+    );
+    try testing.expect(
+        std.mem.find(u8, with_compile, "--- src/compile_err.zig:15 (lines 5-25) ---") != null,
+    );
+    try testing.expect(std.mem.find(u8, with_compile, "     5 | const n_5 = 5;") != null);
+    try testing.expect(std.mem.find(u8, with_compile, ">   15 | const n_15 = 15;") != null);
+    try testing.expect(std.mem.find(u8, with_compile, "    25 | const n_25 = 25;") != null);
+
+    // Fallback when a failure has no parsed path/line but log_excerpt holds compiler diagnostics.
+    const raw_rep = try without_result(
+        arena,
+        .{},
+        .tests,
+        1,
+        "",
+        "zig build test_server",
+        "src/compile_err.zig:15:10: error: undeclared identifier\n",
+    );
+    const base_raw = try report_text(arena, raw_rep, false, .tests, 1, FAILURES_SHOWN_MAX);
+    const with_raw = try attach_snippets(
+        arena,
+        testing.io,
+        root,
+        base_raw,
+        raw_rep,
+        FAILURES_SHOWN_MAX,
+    );
+    try testing.expect(
+        std.mem.find(u8, with_raw, "--- src/compile_err.zig:15 (lines 5-25) ---") != null,
+    );
+    // Idempotent if called again.
+    const again = try attach_snippets(
+        arena,
+        testing.io,
+        root,
+        with_raw,
+        raw_rep,
+        FAILURES_SHOWN_MAX,
+    );
+    try testing.expectEqualStrings(with_raw, again);
 }

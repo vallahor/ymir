@@ -23,7 +23,7 @@ pub const Item = struct {
     source: []const u8 = "",
 };
 
-/// Attaches bounded checkout source snippets (`±8` lines) for failing `check` items.
+/// Attaches bounded checkout source snippets (`±10` lines) for failing `check` items.
 pub fn attach_snippets(
     arena: Allocator,
     io: std.Io,
@@ -31,7 +31,7 @@ pub fn attach_snippets(
     report: []const u8,
     items: []const Item,
 ) Allocator.Error![]const u8 {
-    if (items.len == 0 or root.len == 0) return report;
+    if (root.len == 0) return report;
     if (std.mem.find(u8, report, "Source at the failures:\n") != null) return report;
     var locs: std.ArrayList(failure_lines.FileLine) = .empty;
     // Prioritize error-severity items before warnings and notes.
@@ -45,7 +45,10 @@ pub fn attach_snippets(
             try locs.append(arena, .{ .path = it.path, .line = @intCast(line_i) });
         }
     }
-    const snippets = try failure_lines.format_snippets(arena, io, root, locs.items);
+    const snippets = if (locs.items.len > 0)
+        try failure_lines.format_snippets(arena, io, root, locs.items)
+    else
+        try failure_lines.snippets_of_text(arena, io, root, report);
     if (snippets.len == 0) return report;
     return std.mem.concat(arena, u8, &.{ report, "\n", snippets });
 }
@@ -210,4 +213,28 @@ test "check_items: attach_snippets appends bounded context for project failures"
     const with_ctx = report ++ "\n\nSource at the failures:\nsrc/bad.zig:1-3\n";
     const unchanged = try attach_snippets(arena, testing.io, root, with_ctx, items);
     try testing.expectEqualStrings(with_ctx, unchanged);
+}
+
+test "check_items: attach_snippets renders ±10 lines around failing checkout lines" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var content: std.ArrayList(u8) = .empty;
+    for (1..31) |i| try content.print(arena, "const v_{d} = {d};\n", .{ i, i });
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/wide.zig", .data = content.items });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const report = "zig src: 2 errors, 0 warnings\nsrc/wide.zig:15:5: error: bad\n" ++
+        "src/wide.zig:18:5: error: nearby";
+    const items = try parse(arena, report);
+    const enriched = try attach_snippets(arena, testing.io, root, report, items);
+    try testing.expect(std.mem.find(u8, enriched, "--- src/wide.zig:15 (lines 5-25) ---") != null);
+    try testing.expect(std.mem.find(u8, enriched, "     5 | const v_5 = 5;") != null);
+    try testing.expect(std.mem.find(u8, enriched, ">   15 | const v_15 = 15;") != null);
+    try testing.expect(std.mem.find(u8, enriched, "    25 | const v_25 = 25;") != null);
+    try testing.expect(std.mem.find(u8, enriched, "--- src/wide.zig:18") == null);
 }

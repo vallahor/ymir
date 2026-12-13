@@ -131,10 +131,23 @@ pub fn call(
         }));
     }
     const items = try list_of(arena, fields, "args");
+    const project_root = if (context.root.len > 0) context.root else checks.launch;
     // A package named as its path is the same package: "src/agent/" with dirs ["src/{arg}"].
-    if (k == .tests) for (items) |*item| {
-        item.* = runner_item(r.dirs, item.*);
-    };
+    // For Zig `zig build {args}` runners, resolve friendly short aliases (`app` -> `test_app`)
+    // only when `test_<name>` exists in `build.zig`.
+    if (k == .tests and items.len > 0) {
+        const zig_steps: []const []const u8 = if (project_root.len > 0 and
+            checks_config.is_zig_build_args_runner(r))
+            try checks_config.discover_zig_steps(arena, context.io, project_root)
+        else
+            &.{};
+        for (items) |*item| {
+            item.* = runner_item(r.dirs, item.*);
+            if (zig_steps.len > 0) {
+                item.* = try checks_config.resolve_zig_package(arena, zig_steps, item.*);
+            }
+        }
+    }
     const names = try list_of(arena, fields, "names");
     const a = action orelse return refused(ACTION_REFUSAL);
     const args: ParseArgs = .{
@@ -399,7 +412,38 @@ fn parse(
         if (std.mem.eql(u8, f.name, test_report.NO_MATCH)) no_match = true;
     }
     if (!no_match) try test_record(arena, context, args, report, ok, exit_code);
-    const result = try report_json(arena, report, ok, args.kind, args.log, exit_code);
+    const project_root = if (root.len > 0) root else context.checks.launch;
+    var extras: ReportExtras = .{};
+    if (!ok) {
+        if (args.kind == .tests and project_root.len > 0) {
+            if (checks_config.missing_zig_step(output)) |missing| {
+                extras.hint = try checks_config.missing_step_hint(
+                    arena,
+                    context.io,
+                    project_root,
+                    args.runner,
+                    missing,
+                );
+            }
+        }
+        if (project_root.len > 0 and report.failures.len > 0 and extras.hint.len == 0) {
+            extras.snippets = try test_report.snippets_for(
+                arena,
+                context.io,
+                project_root,
+                report,
+                test_report.FAILURES_SHOWN_MAX,
+            );
+        }
+    } else if (args.kind == .tests and args.items.len == 0 and project_root.len > 0) {
+        extras.hint = try checks_config.ui_only_changes_note(
+            arena,
+            context.io,
+            project_root,
+            args.runner,
+        );
+    }
+    const result = try report_json_with(arena, report, ok, args.kind, args.log, exit_code, extras);
     if (ticket) |pending| {
         if (ok and args.stopped.len == 0 and !report.timed_out and report.not_ran.len == 0) {
             try save_pass(arena, context, &args, pending, report, result);
@@ -551,6 +595,10 @@ const EXCERPT_LIMITS = [_]u32{ 1200, 300, 0 };
 
 /// How much of a report the JSON keeps: the frames and commits, the bodies, the whole text.
 const Detail = enum(u2) { all, no_frames, no_bodies, first_line };
+const ReportExtras = struct {
+    hint: []const u8 = "",
+    snippets: []const u8 = "",
+};
 
 /// The report as one JSON object of at most JSON_BYTES_MAX bytes. Past it, before a failure is
 /// dropped: the frames and commits go, then the bodies, then the text keeps its first line;
@@ -563,6 +611,18 @@ fn report_json(
     log: []const u8,
     exit_code: i64,
 ) Allocator.Error![]const u8 {
+    return report_json_with(arena, report, ok, kind, log, exit_code, .{});
+}
+
+fn report_json_with(
+    arena: Allocator,
+    report: test_report.Report,
+    ok: bool,
+    kind: checks_config.Kind,
+    log: []const u8,
+    exit_code: i64,
+    extras: ReportExtras,
+) Allocator.Error![]const u8 {
     var out: []const u8 = "";
     for (EXCERPT_LIMITS) |limit| {
         var count: u32 = JSON_FAILURES_MAX;
@@ -572,7 +632,7 @@ fn report_json(
                     .limit = limit,
                     .count = count,
                     .detail = detail,
-                });
+                }, extras);
                 if (out.len <= JSON_BYTES_MAX) return out;
             }
         }
@@ -598,6 +658,7 @@ fn json_with(
     log: []const u8,
     exit_code: i64,
     shape: Cut,
+    extras: ReportExtras,
 ) Allocator.Error![]const u8 {
     var b: std.ArrayList(u8) = .empty;
     try b.print(arena, "{{\"ok\":{},\"kind\":\"{t}\",\"passed\":{d},\"failed\":{d}," ++
@@ -694,6 +755,16 @@ fn json_with(
     var text = try test_report.report_text(arena, report, ok, kind, exit_code, shape.count);
     if (shape.detail == .first_line) {
         if (std.mem.findScalar(u8, text, '\n')) |end| text = text[0..end];
+    } else {
+        if (extras.hint.len > 0) {
+            text = try std.mem.concat(arena, u8, &.{ text, "\n", extras.hint });
+        }
+        const include_snippets = shape.detail == .all or shape.detail == .no_frames;
+        if (include_snippets and extras.snippets.len > 0 and
+            std.mem.find(u8, text, "Source at the failures:\n") == null)
+        {
+            text = try std.mem.concat(arena, u8, &.{ text, "\n", extras.snippets });
+        }
     }
     try b.print(arena, "],\"text\":{s},\"log\":{s}}}", .{
         try quoted(arena, text),
@@ -1197,4 +1268,113 @@ test "test run tool: reference runner example from language settings" {
     try testing.expect(std.mem.find(u8, headless.text, "e.g.") == null);
     config.languages = try languages.merge(arena, &.{});
     try testing.expectEqualStrings("", try config.example(arena));
+}
+
+test "test run tool: zig short alias resolution, missing step hint, and inline failure snippets" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, ".ymir");
+    try tmp.dir.createDirPath(io, "spill");
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/checks.json",
+        .data =
+        \\{"runners":[{"id":"tests","run":["zig","build","{args}","-Dfilter={name}"],
+        \\  "args":["test_server","-Dui=none"],"format":"zig"}]}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "build.zig",
+        .data =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.step("test_server", "server");
+        \\    _ = b.step("test_app", "app");
+        \\    _ = b.step("ui_test", "ui");
+        \\}
+        ,
+    });
+    var src_buf: std.ArrayList(u8) = .empty;
+    for (1..31) |i| try src_buf.print(arena, "const line_{d} = {d};\n", .{ i, i });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/demo.zig", .data = src_buf.items });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const checks_file = try std.fs.path.join(arena, &.{ root, ".ymir/checks.json" });
+    const spill = try std.fs.path.join(arena, &.{ root, "spill" });
+    const ctx: Context = .{
+        .io = io,
+        .checks = .{ .io = io, .files = &.{checks_file}, .launch = root },
+        .log_dir = spill,
+        .root = root,
+    };
+
+    // Short alias "app" resolves to "test_app"; exact step "ui_test" stays unchanged.
+    const cmd_app = try call(
+        arena,
+        ctx,
+        "{\"action\":\"command\",\"kind\":\"tests\",\"args\":[\"app\"]}",
+    );
+    try testing.expect(!cmd_app.failed);
+    const app_obj = (try std.json.parseFromSliceLeaky(std.json.Value, arena, cmd_app.text, .{})).object;
+    try testing.expectEqualStrings("zig build test_app", text_of(app_obj, "key"));
+
+    const cmd_ui = try call(
+        arena,
+        ctx,
+        "{\"action\":\"command\",\"kind\":\"tests\",\"args\":[\"ui_test\"]}",
+    );
+    try testing.expect(!cmd_ui.failed);
+    const ui_obj = (try std.json.parseFromSliceLeaky(std.json.Value, arena, cmd_ui.text, .{})).object;
+    try testing.expectEqualStrings("zig build ui_test", text_of(ui_obj, "key"));
+
+    // Missing step log appends valid test steps and copy-paste Next step hint.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "spill/missing.log",
+        .data = "error: no step named 'ui'\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "spill/missing.log.rc", .data = "1\n" });
+    const missing_log = try std.fs.path.join(arena, &.{ root, "spill/missing.log" });
+    const missing_res = try call(arena, ctx, try arena.print(
+        "{{\"action\":\"parse\",\"kind\":\"tests\",\"args\":[\"ui\"],\"log\":{s}}}",
+        .{try quoted(arena, missing_log)},
+    ));
+    try testing.expect(!missing_res.failed);
+    const missing_obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        missing_res.text,
+        .{},
+    )).object;
+    const missing_text = text_of(missing_obj, "text");
+    try expect_fragment("Valid test steps: test_server, test_app, ui_test", missing_text);
+    try expect_fragment("Next step: tests{packages={\"ui_test\"}}", missing_text);
+
+    // Compile error log attaches ±10 inline source context in report text.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "spill/compile.log",
+        .data = "src/demo.zig:15:7: error: undeclared identifier\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "spill/compile.log.rc", .data = "1\n" });
+    const compile_log = try std.fs.path.join(arena, &.{ root, "spill/compile.log" });
+    const compile_res = try call(arena, ctx, try arena.print(
+        "{{\"action\":\"parse\",\"kind\":\"tests\",\"log\":{s}}}",
+        .{try quoted(arena, compile_log)},
+    ));
+    try testing.expect(!compile_res.failed);
+    const compile_obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        compile_res.text,
+        .{},
+    )).object;
+    const compile_text = text_of(compile_obj, "text");
+    try expect_fragment("--- src/demo.zig:15 (lines 5-25) ---", compile_text);
+    try expect_fragment(">   15 | const line_15 = 15;", compile_text);
+    try expect_fragment("     5 | const line_5 = 5;", compile_text);
+    try expect_fragment("    25 | const line_25 = 25;", compile_text);
 }

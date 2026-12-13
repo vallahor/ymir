@@ -20,9 +20,12 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const json5 = @import("../settings/json5.zig");
 const changed_files = @import("../harness/changed_files.zig");
+const git_run = @import("../git/run.zig");
 
 const EXAMPLE_DEPTH_MAX: u32 = 64;
-
+const ZIG_BUILD_BYTES_MAX: usize = 512 * 1024;
+const ZIG_STEPS_MAX: usize = 256;
+const ZIG_HINT_STEPS_MAX: usize = 16;
 /// The most runners a config keeps; more are a config error the loader reports.
 pub const RUNNERS_MAX: u32 = 64;
 
@@ -399,6 +402,491 @@ pub fn runner_of(arena: Allocator, config: Config, command: []const u8) Allocato
     return null;
 }
 
+/// True when `r` runs `zig build` with a `{args}` placeholder for step/package arguments.
+pub fn is_zig_build_args_runner(r: *const Runner) bool {
+    if (r.run.len < 3) return false;
+    if (!std.mem.eql(u8, r.run[0], "zig") or !std.mem.eql(u8, r.run[1], "build")) return false;
+    for (r.run[2..]) |word| {
+        if (std.mem.eql(u8, word, "{args}")) return true;
+    }
+    return false;
+}
+
+/// True when `name` follows standard Zig test step naming (`test`, `test_*`, `*_test`, etc.).
+pub fn is_zig_test_step(name: []const u8) bool {
+    return std.mem.eql(u8, name, "test") or
+        std.mem.eql(u8, name, "tests") or
+        std.mem.startsWith(u8, name, "test_") or
+        std.mem.startsWith(u8, name, "tests_") or
+        std.mem.endsWith(u8, name, "_test") or
+        std.mem.endsWith(u8, name, "_tests");
+}
+
+const ImportEntry = struct { alias: []const u8, path: []const u8 };
+const EnumLoopBinding = struct { var_name: []const u8, mod: []const u8, enum_name: []const u8 };
+
+/// Discovers `b.step(...)` step names from `<root>/build.zig`, including comptime
+/// `inline for (@typeInfo(...).@"enum".field_names)` prefix loops.
+pub fn discover_zig_steps(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+) Allocator.Error![]const []const u8 {
+    if (root.len == 0) return &.{};
+    const build_path = try std.fs.path.join(arena, &.{ root, "build.zig" });
+    const raw = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        build_path,
+        arena,
+        .limited(ZIG_BUILD_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    const src = try arena.dupeSentinel(u8, raw, 0);
+    const tokens = try tokenize_zig(arena, src);
+
+    var imports: std.ArrayList(ImportEntry) = .empty;
+    var bindings: std.ArrayList(EnumLoopBinding) = .empty;
+    var steps: std.ArrayList([]const u8) = .empty;
+
+    for (tokens, 0..) |tok, i| {
+        // const <alias> = @import("<rel_path>");
+        if (tok.tag == .keyword_const and i + 5 < tokens.len and
+            tokens[i + 1].tag == .identifier and
+            tokens[i + 2].tag == .equal and
+            tokens[i + 3].tag == .builtin and
+            std.mem.eql(u8, tok_slice(src, tokens[i + 3]), "@import") and
+            tokens[i + 4].tag == .l_paren and
+            tokens[i + 5].tag == .string_literal)
+        {
+            if (unquote_zig_string(tok_slice(src, tokens[i + 5]))) |rel_path| {
+                if (is_safe_rel_zig_path(rel_path)) {
+                    try imports.append(arena, .{
+                        .alias = tok_slice(src, tokens[i + 1]),
+                        .path = rel_path,
+                    });
+                }
+            }
+        }
+
+        // inline for (@typeInfo(mod.Enum).@"enum".field_names) |var|
+        if (tok.tag == .keyword_inline and i + 10 < tokens.len and
+            tokens[i + 1].tag == .keyword_for and
+            tokens[i + 2].tag == .l_paren and
+            tokens[i + 3].tag == .builtin and
+            std.mem.eql(u8, tok_slice(src, tokens[i + 3]), "@typeInfo") and
+            tokens[i + 4].tag == .l_paren)
+        {
+            var mod: []const u8 = "";
+            var enum_name: []const u8 = "";
+            var j = i + 5;
+            if (j + 2 < tokens.len and tokens[j].tag == .identifier and
+                tokens[j + 1].tag == .period and tokens[j + 2].tag == .identifier)
+            {
+                mod = tok_slice(src, tokens[j]);
+                enum_name = tok_slice(src, tokens[j + 2]);
+                j += 3;
+            } else if (j < tokens.len and tokens[j].tag == .identifier) {
+                enum_name = tok_slice(src, tokens[j]);
+                j += 1;
+            }
+            if (enum_name.len > 0 and j + 7 < tokens.len and
+                tokens[j].tag == .r_paren and
+                tokens[j + 1].tag == .period and
+                tokens[j + 2].tag == .identifier and
+                tokens[j + 3].tag == .period and
+                tokens[j + 4].tag == .identifier and
+                std.mem.eql(u8, tok_slice(src, tokens[j + 4]), "field_names") and
+                tokens[j + 5].tag == .r_paren and
+                tokens[j + 6].tag == .pipe and
+                tokens[j + 7].tag == .identifier)
+            {
+                try bindings.append(arena, .{
+                    .var_name = tok_slice(src, tokens[j + 7]),
+                    .mod = mod,
+                    .enum_name = enum_name,
+                });
+            }
+        }
+
+        // <builder>.step("literal", ...) or <builder>.step("prefix_" ++ var, ...)
+        if (tok.tag == .period and i + 3 < tokens.len and
+            tokens[i + 1].tag == .identifier and
+            std.mem.eql(u8, tok_slice(src, tokens[i + 1]), "step") and
+            tokens[i + 2].tag == .l_paren and
+            tokens[i + 3].tag == .string_literal)
+        {
+            const lit = unquote_zig_string(tok_slice(src, tokens[i + 3])) orelse continue;
+            if (i + 5 < tokens.len and tokens[i + 4].tag == .plus_plus and
+                tokens[i + 5].tag == .identifier)
+            {
+                const var_name = tok_slice(src, tokens[i + 5]);
+                for (bindings.items) |binding| {
+                    if (!std.mem.eql(u8, binding.var_name, var_name)) continue;
+                    const fields = try enum_fields_for(
+                        arena,
+                        io,
+                        root,
+                        src,
+                        tokens,
+                        imports.items,
+                        binding,
+                    );
+                    for (fields) |field| {
+                        const combined = try std.mem.concat(arena, u8, &.{ lit, field });
+                        try append_unique_step(arena, &steps, combined);
+                    }
+                }
+            } else {
+                try append_unique_step(arena, &steps, lit);
+            }
+        }
+    }
+    return steps.items;
+}
+
+/// Discovers valid test step names from `build.zig` and any non-flag defaults in `r.args`.
+pub fn discover_zig_test_steps(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    r: *const Runner,
+) Allocator.Error![]const []const u8 {
+    const all = try discover_zig_steps(arena, io, root);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (all) |step| {
+        if (is_zig_test_step(step)) try append_unique_step(arena, &out, step);
+    }
+    for (r.args) |arg| {
+        if (arg.len > 0 and arg[0] != '-') try append_unique_step(arena, &out, arg);
+    }
+    return out.items;
+}
+
+/// Maps short package aliases (e.g. `"app"` -> `"test_app"`) when `test_<item>` exists in
+/// `build.zig`, preserving exact step names and flags unchanged.
+pub fn resolve_zig_package(
+    arena: Allocator,
+    steps: []const []const u8,
+    item: []const u8,
+) Allocator.Error![]const u8 {
+    if (item.len == 0 or item[0] == '-' or std.mem.findScalar(u8, item, '/') != null) {
+        return item;
+    }
+    if (is_zig_test_step(item)) return item;
+    const candidate = try std.mem.concat(arena, u8, &.{ "test_", item });
+    for (steps) |step| {
+        if (std.mem.eql(u8, step, candidate)) return candidate;
+    }
+    return item;
+}
+
+/// Extracts the missing step name from `zig build` error output (`error: no step named '...'`).
+pub fn missing_zig_step(output: []const u8) ?[]const u8 {
+    const marker = "error: no step named '";
+    const at = std.mem.find(u8, output, marker) orelse return null;
+    const rest = output[at + marker.len ..];
+    const end = std.mem.findScalar(u8, rest, '\'') orelse return null;
+    const name = rest[0..end];
+    if (name.len == 0 or std.mem.findScalar(u8, name, '\n') != null) return null;
+    return name;
+}
+
+/// Formats a copy-paste hint listing valid `build.zig` test steps when a requested step is missing.
+pub fn missing_step_hint(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    r: *const Runner,
+    missing: []const u8,
+) Allocator.Error![]const u8 {
+    const valid = try discover_zig_test_steps(arena, io, root, r);
+    if (valid.len == 0) return "";
+    const best = pick_suggested_step(valid, r.args, missing);
+    const shown_len = @min(valid.len, ZIG_HINT_STEPS_MAX);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "Valid test steps: ");
+    for (valid[0..shown_len], 0..) |step, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, step);
+    }
+    if (valid.len > shown_len) {
+        try out.print(arena, " (+{d} more)", .{valid.len - shown_len});
+    }
+    try out.print(
+        arena,
+        "\nNext step: tests{{packages={{{s}}}}}",
+        .{try std.json.Stringify.valueAlloc(arena, best, .{})},
+    );
+    return out.items;
+}
+
+/// Returns a helpful note when `tests{}` runs default server-only args while only `ui/` files
+/// changed in the working tree. Keeps default runner execution unchanged.
+pub fn ui_only_changes_note(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    r: *const Runner,
+) Allocator.Error![]const u8 {
+    if (root.len == 0 or !is_zig_build_args_runner(r)) return "";
+    var default_step: []const u8 = "";
+    var skips_ui = false;
+    for (r.args) |arg| {
+        if (std.mem.eql(u8, arg, "-Dui=none") or std.mem.eql(u8, arg, "test_server")) {
+            skips_ui = true;
+        }
+        if (default_step.len == 0 and arg.len > 0 and arg[0] != '-') default_step = arg;
+    }
+    if (!skips_ui) return "";
+
+    const status = try git_run.run(
+        arena,
+        io,
+        null,
+        root,
+        &.{ "status", "--porcelain", "-uall" },
+        64 * 1024,
+    );
+    if (!status.success or status.output.len == 0) return "";
+
+    var ui_paths: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, status.output, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len < 4) continue;
+        var path = line[3..];
+        if (std.mem.find(u8, path, " -> ")) |arrow| path = path[arrow + 4 ..];
+        if (path.len >= 2 and path[0] == '"' and path[path.len - 1] == '"') {
+            path = path[1 .. path.len - 1];
+        }
+        if (path.len == 0) continue;
+        if (!std.mem.startsWith(u8, path, "ui/")) return "";
+        try ui_paths.append(arena, path);
+    }
+    if (ui_paths.items.len == 0) return "";
+
+    const valid = try discover_zig_test_steps(arena, io, root, r);
+    if (valid.len == 0) return "";
+    var suggested: std.ArrayList([]const u8) = .empty;
+    for (ui_paths.items) |path| {
+        const rest = path["ui/".len..];
+        const slash = std.mem.findScalar(u8, rest, '/') orelse continue;
+        const sub = rest[0..slash];
+        if (sub.len == 0) continue;
+        const cand = try std.mem.concat(arena, u8, &.{ "test_", sub });
+        for (valid) |step| {
+            if (std.mem.eql(u8, step, cand)) {
+                try append_unique_step(arena, &suggested, step);
+                break;
+            }
+        }
+    }
+    if (suggested.items.len == 0) {
+        for ([_][]const u8{ "ui_test", "gui_test" }) |fallback| {
+            for (valid) |step| {
+                if (std.mem.eql(u8, step, fallback)) {
+                    try append_unique_step(arena, &suggested, step);
+                    break;
+                }
+            }
+        }
+    }
+    if (suggested.items.len == 0) return "";
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(
+        arena,
+        "Note: only ui/ files changed; default tests{{}} ran {s}. Next step: tests{{packages={{",
+        .{if (default_step.len > 0) default_step else "default"},
+    );
+    for (suggested.items, 0..) |step, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, step, .{}));
+    }
+    try out.appendSlice(arena, "}}");
+    return out.items;
+}
+
+fn pick_suggested_step(
+    valid: []const []const u8,
+    default_args: []const []const u8,
+    missing: []const u8,
+) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, missing, "/");
+    const needle = if (std.mem.findScalarLast(u8, trimmed, '/')) |slash|
+        trimmed[slash + 1 ..]
+    else
+        trimmed;
+    if (needle.len > 0) {
+        for (valid) |step| {
+            if (step.len == "test_".len + needle.len and
+                std.mem.startsWith(u8, step, "test_") and
+                std.ascii.eqlIgnoreCase(step["test_".len..], needle))
+            {
+                return step;
+            }
+            if (step.len == needle.len + "_test".len and
+                std.mem.endsWith(u8, step, "_test") and
+                std.ascii.eqlIgnoreCase(step[0..needle.len], needle))
+            {
+                return step;
+            }
+        }
+        for (valid) |step| {
+            if (std.ascii.findIgnoreCase(step, needle) != null) return step;
+        }
+    }
+    for (default_args) |arg| {
+        if (arg.len == 0 or arg[0] == '-') continue;
+        for (valid) |step| {
+            if (std.mem.eql(u8, step, arg)) return step;
+        }
+    }
+    return valid[0];
+}
+
+fn tokenize_zig(arena: Allocator, src: [:0]const u8) Allocator.Error![]const std.zig.Token {
+    var tokenizer: std.zig.Tokenizer = .init(src);
+    var out: std.ArrayList(std.zig.Token) = .empty;
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        try out.append(arena, tok);
+    }
+    return out.items;
+}
+
+fn tok_slice(src: [:0]const u8, tok: std.zig.Token) []const u8 {
+    return src[tok.loc.start..tok.loc.end];
+}
+
+fn unquote_zig_string(raw: []const u8) ?[]const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
+    const inner = raw[1 .. raw.len - 1];
+    if (inner.len == 0 or std.mem.findScalar(u8, inner, '\\') != null) return null;
+    return inner;
+}
+
+fn is_safe_rel_zig_path(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or !std.mem.endsWith(u8, path, ".zig")) return false;
+    if (std.mem.findScalar(u8, path, '\\') != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+fn append_unique_step(
+    arena: Allocator,
+    list: *std.ArrayList([]const u8),
+    step: []const u8,
+) Allocator.Error!void {
+    if (step.len == 0 or list.items.len >= ZIG_STEPS_MAX) return;
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, step)) return;
+    }
+    try list.append(arena, step);
+}
+
+fn enum_fields_for(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    build_src: [:0]const u8,
+    build_tokens: []const std.zig.Token,
+    imports: []const ImportEntry,
+    binding: EnumLoopBinding,
+) Allocator.Error![]const []const u8 {
+    if (binding.mod.len == 0) {
+        return extract_enum_fields(arena, build_src, build_tokens, binding.enum_name);
+    }
+    var rel: ?[]const u8 = null;
+    for (imports) |imp| {
+        if (std.mem.eql(u8, imp.alias, binding.mod)) {
+            rel = imp.path;
+            break;
+        }
+    }
+    const import_rel = rel orelse return &.{};
+    const full = try std.fs.path.join(arena, &.{ root, import_rel });
+    const raw = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        full,
+        arena,
+        .limited(ZIG_BUILD_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    const mod_src = try arena.dupeSentinel(u8, raw, 0);
+    const mod_tokens = try tokenize_zig(arena, mod_src);
+    return extract_enum_fields(arena, mod_src, mod_tokens, binding.enum_name);
+}
+
+fn extract_enum_fields(
+    arena: Allocator,
+    src: [:0]const u8,
+    tokens: []const std.zig.Token,
+    enum_name: []const u8,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (tokens, 0..) |tok, i| {
+        if (tok.tag != .keyword_const or i + 4 >= tokens.len) continue;
+        if (tokens[i + 1].tag != .identifier or
+            !std.mem.eql(u8, tok_slice(src, tokens[i + 1]), enum_name)) continue;
+        if (tokens[i + 2].tag != .equal or tokens[i + 3].tag != .keyword_enum) continue;
+        var j = i + 4;
+        if (j < tokens.len and tokens[j].tag == .l_paren) {
+            var paren_depth: u32 = 1;
+            j += 1;
+            while (j < tokens.len and paren_depth > 0) : (j += 1) {
+                if (tokens[j].tag == .l_paren) paren_depth += 1;
+                if (tokens[j].tag == .r_paren) paren_depth -= 1;
+            }
+        }
+        if (j >= tokens.len or tokens[j].tag != .l_brace) continue;
+        j += 1;
+        var depth: u32 = 1;
+        var expect_field = true;
+        while (j < tokens.len and depth > 0) : (j += 1) {
+            const t = tokens[j].tag;
+            if (t == .l_brace) {
+                depth += 1;
+                continue;
+            }
+            if (t == .r_brace) {
+                depth -= 1;
+                continue;
+            }
+            if (depth != 1) continue;
+            if (expect_field) {
+                if (t == .keyword_pub or t == .keyword_fn or t == .keyword_const or
+                    t == .keyword_var or t == .keyword_test or t == .keyword_comptime)
+                {
+                    break;
+                }
+                if (t == .identifier) {
+                    var name = tok_slice(src, tokens[j]);
+                    if (name.len > 3 and std.mem.startsWith(u8, name, "@\"") and
+                        name[name.len - 1] == '"')
+                    {
+                        name = name[2 .. name.len - 1];
+                    }
+                    try append_unique_step(arena, &out, name);
+                    expect_field = false;
+                }
+            } else if (t == .comma) {
+                expect_field = true;
+            }
+        }
+        break;
+    }
+    return out.items;
+}
+
 fn string_of(v: ?Value) []const u8 {
     const value = v orelse return "";
     return if (value == .string) value.string else "";
@@ -727,4 +1215,132 @@ test "checks config: plan argv parses, overrides by layer, and substitutes {base
     try builder.apply(arena, "{\"plan\": [\"custom-plan\", \"--base={base}\"]}", null);
     const overridden = try plan_command(arena, builder.config().plan, "origin/main");
     try std.testing.expectEqualStrings("custom-plan --base=origin/main", overridden);
+}
+
+test "checks config: discovers build.zig test steps, resolves short aliases, and hints on missing" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "tools");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "tools/roots.zig",
+        .data = "pub const Root = enum { server, app, gui, tui, client, ymui };\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "build.zig",
+        .data =
+        \\const std = @import("std");
+        \\const roots = @import("tools/roots.zig");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.step("test", "Run all");
+        \\    _ = b.step("ui_test", "Run UI");
+        \\    _ = b.step("gui", "Install GUI");
+        \\    inline for (@typeInfo(roots.Root).@"enum".field_names) |name| {
+        \\        _ = b.step("test_" ++ name, "Run " ++ name);
+        \\    }
+        \\}
+        ,
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const runner: Runner = .{
+        .id = "tests",
+        .run = &.{ "zig", "build", "{args}", "-Dfilter={name}" },
+        .args = &.{ "test_server", "-Dui=none" },
+        .format = "zig",
+    };
+    try std.testing.expect(is_zig_build_args_runner(&runner));
+
+    const steps = try discover_zig_steps(arena, io, root);
+    try std.testing.expectEqualStrings("test_app", try resolve_zig_package(arena, steps, "app"));
+    try std.testing.expectEqualStrings("test_gui", try resolve_zig_package(arena, steps, "gui"));
+    try std.testing.expectEqualStrings("test_tui", try resolve_zig_package(arena, steps, "tui"));
+    try std.testing.expectEqualStrings("test_client", try resolve_zig_package(arena, steps, "client"));
+    try std.testing.expectEqualStrings("test_server", try resolve_zig_package(arena, steps, "server"));
+    try std.testing.expectEqualStrings("test_ymui", try resolve_zig_package(arena, steps, "ymui"));
+    // Exact step names and unknown aliases stay unchanged.
+    try std.testing.expectEqualStrings("ui_test", try resolve_zig_package(arena, steps, "ui_test"));
+    try std.testing.expectEqualStrings("test_app", try resolve_zig_package(arena, steps, "test_app"));
+    try std.testing.expectEqualStrings("bogus", try resolve_zig_package(arena, steps, "bogus"));
+    try std.testing.expectEqualStrings("-Dui=none", try resolve_zig_package(arena, steps, "-Dui=none"));
+
+    try std.testing.expectEqualStrings("ui", missing_zig_step("error: no step named 'ui'\n").?);
+    const hint_ui = try missing_step_hint(arena, io, root, &runner, "ui");
+    try std.testing.expect(std.mem.find(u8, hint_ui, "Valid test steps:") != null);
+    try std.testing.expect(std.mem.find(u8, hint_ui, "test_app") != null);
+    try std.testing.expect(
+        std.mem.find(u8, hint_ui, "Next step: tests{packages={\"ui_test\"}}") != null,
+    );
+    const hint_path = try missing_step_hint(arena, io, root, &runner, "ui/app");
+    try std.testing.expect(
+        std.mem.find(u8, hint_path, "Next step: tests{packages={\"test_app\"}}") != null,
+    );
+}
+
+test "checks config: discovers repo build.zig steps and notes ui-only changes for default args" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    const repo_steps = try discover_zig_steps(arena, io, ".");
+    try std.testing.expectEqualStrings("test_app", try resolve_zig_package(arena, repo_steps, "app"));
+    try std.testing.expectEqualStrings("test_gui", try resolve_zig_package(arena, repo_steps, "gui"));
+    try std.testing.expectEqualStrings("test_tui", try resolve_zig_package(arena, repo_steps, "tui"));
+    try std.testing.expectEqualStrings(
+        "test_client",
+        try resolve_zig_package(arena, repo_steps, "client"),
+    );
+    try std.testing.expectEqualStrings(
+        "test_server",
+        try resolve_zig_package(arena, repo_steps, "server"),
+    );
+    try std.testing.expectEqualStrings(
+        "test_ymui",
+        try resolve_zig_package(arena, repo_steps, "ymui"),
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ui/app");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "build.zig",
+        .data =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.step("test_server", "server");
+        \\    _ = b.step("test_app", "app");
+        \\}
+        ,
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const init_res = try git_run.run(arena, io, null, root, &.{ "init", "-q" }, 4096);
+    if (!init_res.success) return error.SkipZigTest;
+    _ = try git_run.run(arena, io, null, root, &.{ "add", "build.zig" }, 4096);
+    _ = try git_run.run(arena, io, null, root, &.{
+        "-c",     "user.name=Test",
+        "-c",     "user.email=test@example.com",
+        "commit", "-q",
+        "-m",     "init",
+    }, 4096);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/app/panel.zig", .data = "pub const x = 1;\n" });
+
+    const runner: Runner = .{
+        .id = "tests",
+        .run = &.{ "zig", "build", "{args}", "-Dfilter={name}" },
+        .args = &.{ "test_server", "-Dui=none" },
+        .format = "zig",
+    };
+    const ui_note = try ui_only_changes_note(arena, io, root, &runner);
+    try std.testing.expect(
+        std.mem.find(u8, ui_note, "Next step: tests{packages={\"test_app\"}}") != null,
+    );
+
+    // Once a non-ui file changes too, no ui-only note is emitted.
+    try tmp.dir.createDirPath(io, "server");
+    try tmp.dir.writeFile(io, .{ .sub_path = "server/main.zig", .data = "pub const y = 2;\n" });
+    try std.testing.expectEqualStrings("", try ui_only_changes_note(arena, io, root, &runner));
 }

@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const red_green = @import("../subagent/red_green.zig");
+const end_checks = @import("../subagent/end_checks.zig");
 const git = @import("../subagent/git_exec.zig").git;
 const git_facts = @import("../subagent/git_facts.zig");
 const checks = @import("../codemode/checks_config.zig");
@@ -130,33 +131,112 @@ fn test_path(path: []const u8) bool {
     return std.mem.endsWith(u8, stem, "Test") or std.mem.endsWith(u8, stem, "Tests") or std.mem.endsWith(u8, stem, "Spec");
 }
 
-const Outcome = union(enum) { red: []const u8, green: []const u8, no_run: []const u8 };
+pub const Outcome = union(enum) {
+    red: []const u8,
+    green: []const u8,
+    /// Zero tests matched the filter (for example a newly-added test absent at base).
+    not_at_base: []const u8,
+    /// Head's test files failed to compile against the base tree in a Zig runner.
+    build_error: []const u8,
+    no_run: []const u8,
+};
 
-fn compare(arena: Allocator, io: Io, runtime: Runtime, input: Input, tree: []const u8, fork: []const u8, head: []const u8, applied: u32) Allocator.Error!Result {
+fn compare(
+    arena: Allocator,
+    io: Io,
+    runtime: Runtime,
+    input: Input,
+    tree: []const u8,
+    fork: []const u8,
+    head: []const u8,
+    applied: u32,
+) Allocator.Error!Result {
     const base = git_facts.short(fork);
-    const at_base = try one(arena, io, runtime, input, tree);
-    const red_detail = switch (at_base) {
+    const at_base = try one(arena, io, runtime, input, tree, true, applied);
+    const base_prefix = switch (at_base) {
         .red => |why| try arena.print("fails at base {s} ({s})", .{ base, why }),
         .green => |why| return .{ .verdict = .not_red_at_base, .detail = try arena.print(
             "passes at base {s} with the head's {d} test file(s){s}: it proves nothing",
             .{ base, applied, try parenthesized(arena, why) },
         ) },
+        .not_at_base => try arena.print("new test at head (not present at base {s})", .{base}),
+        .build_error => |why| try arena.print(
+            "fails to compile at base {s} with head's test(s) ({s})",
+            .{ base, why },
+        ),
         .no_run => |why| return .{ .detail = try arena.print("at base {s}: {s}", .{ base, why }) },
     };
-    for (input.records) |record| {
-        if (std.mem.eql(u8, record.state, input.now) and red_green.green(record, input.test_name)) {
-            return .{ .verdict = .verified, .detail = try arena.print("{s}; passes at head (recorded run)", .{red_detail}) };
+    const need_explicit_head = switch (at_base) {
+        .not_at_base, .build_error => true,
+        .red, .green, .no_run => false,
+    };
+    if (need_explicit_head) {
+        if (red_green.has_explicit_green_at(input.records, input.test_name, input.now)) {
+            return .{
+                .verdict = .verified,
+                .detail = try arena.print("{s}; passes at head (recorded run)", .{base_prefix}),
+            };
+        }
+    } else {
+        for (input.records) |record| {
+            if (std.mem.eql(u8, record.state, input.now) and
+                red_green.green(record, input.test_name))
+            {
+                return .{
+                    .verdict = .verified,
+                    .detail = try arena.print("{s}; passes at head (recorded run)", .{base_prefix}),
+                };
+            }
         }
     }
-    return switch (try one(arena, io, runtime, input, input.cwd)) {
-        .green => |why| .{ .verdict = .verified, .detail = try arena.print("{s}; passes at head {s}{s}", .{
-            red_detail, git_facts.short(head), try parenthesized(arena, why),
-        }) },
-        .red => |why| .{ .verdict = .not_green_at_head, .detail = try arena.print("{s}; fails at head too ({s})", .{ red_detail, why }) },
-        .no_run => |why| .{ .verdict = .not_green_at_head, .detail = try arena.print("{s}; no result at head: {s}", .{ red_detail, why }) },
+    const at_head = try one(arena, io, runtime, input, input.cwd, false, applied);
+    return finish_with_head(arena, base_prefix, head, at_head);
+}
+
+pub fn finish_with_head(
+    arena: Allocator,
+    base_prefix: []const u8,
+    head: []const u8,
+    at_head: Outcome,
+) Allocator.Error!Result {
+    return switch (at_head) {
+        .green => |why| .{ .verdict = .verified, .detail = try arena.print(
+            "{s}; passes at head {s}{s}",
+            .{ base_prefix, git_facts.short(head), try parenthesized(arena, why) },
+        ) },
+        .red => |why| .{ .verdict = .not_green_at_head, .detail = try arena.print(
+            "{s}; fails at head too ({s})",
+            .{ base_prefix, why },
+        ) },
+        .not_at_base => |why| .{ .verdict = .not_green_at_head, .detail = try arena.print(
+            "{s}; 0 tests matched at head {s}{s}",
+            .{ base_prefix, git_facts.short(head), try parenthesized(arena, why) },
+        ) },
+        .build_error => |why| .{ .verdict = .not_green_at_head, .detail = try arena.print(
+            "{s}; fails to compile at head ({s})",
+            .{ base_prefix, why },
+        ) },
+        .no_run => |why| .{ .verdict = .not_green_at_head, .detail = try arena.print(
+            "{s}; no result at head: {s}",
+            .{ base_prefix, why },
+        ) },
     };
 }
 
+/// Uses a recorded package step (such as `test_app`) when the caller named a test without an
+/// explicit `package` override.
+pub fn effective_test_name(
+    test_name: red_green.Named,
+    records: []const red_green.Record,
+) red_green.Named {
+    if (test_name.explicit_package) return test_name;
+    const pkg = red_green.recorded_package(records, test_name) orelse return test_name;
+    return .{
+        .@"test" = test_name.@"test",
+        .package = pkg,
+        .explicit_package = true,
+    };
+}
 fn parenthesized(arena: Allocator, why: []const u8) Allocator.Error![]const u8 {
     return if (why.len == 0) "" else arena.print(" ({s})", .{why});
 }
@@ -222,21 +302,39 @@ pub fn build_command(
     };
 }
 
-fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8) Allocator.Error!Outcome {
+fn one(
+    arena: Allocator,
+    io: Io,
+    runtime: Runtime,
+    input: Input,
+    dir: []const u8,
+    is_base: bool,
+    applied: u32,
+) Allocator.Error!Outcome {
     const available = seconds_left(io, input);
     if (available < 5) return .{ .no_run = "no time left in this script" };
     const config = try runtime.harness.checks.reread(arena);
-    const runner = config.runner("tests") orelse return .{ .no_run = "the project has no tests runner (.ymir/checks.json runners)" };
+    const runner = config.runner("tests") orelse
+        return .{ .no_run = "the project has no tests runner (.ymir/checks.json runners)" };
     var timeout = @min(RUN_S_MAX, available);
     if (runner.timeout_s > 0) timeout = @min(timeout, runner.timeout_s);
-    const test_name = input.test_name;
+    const test_name = effective_test_name(input.test_name, input.records);
     const built = try build_command(arena, runner, test_name);
     const command = try arena.print(
         "(cd -- {s} && {s})",
         .{ try checks.shell_quote(arena, dir), built.command },
     );
-    const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command, .timeout = timeout }, .{});
-    switch (runtime.gate.check(.{ .id = "red-green", .name = "bash", .args = args, .stop = input.stop })) {
+    const args = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = command, .timeout = timeout },
+        .{},
+    );
+    switch (runtime.gate.check(.{
+        .id = "red-green",
+        .name = "bash",
+        .args = args,
+        .stop = input.stop,
+    })) {
         .allow => {},
         .deny => |why| return .{ .no_run = try arena.dupe(u8, why) },
         .ask => |approval| return .{ .no_run = try arena.dupe(u8, approval.policy) },
@@ -248,7 +346,12 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
         killed: ?[]const u8 = null,
         spill: ?[]const u8 = null,
     };
-    const detail = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const detail = std.json.parseFromSliceLeaky(
+        Details,
+        arena,
+        result.details_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .no_run = result.text },
     };
@@ -264,16 +367,46 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
         result.text;
     const format = if (runner.format.len > 0) runner.format else "lines";
     var report = try parsers.parse(arena, config.parsers, format, output, .{ .io = io });
-    if (exit == 0) {
-        if (report.failed == 0 and report.failures.len == 0) return .{
+    if (exit != 0 and report.failures.len == 0) {
+        report = try test_report.without_result(arena, report, .tests, exit, "", command, output);
+    }
+    return classify_outcome(arena, format, built, test_name, report, exit, output, is_base, applied);
+}
+
+pub fn classify_outcome(
+    arena: Allocator,
+    format: []const u8,
+    built: BuiltCommand,
+    test_name: red_green.Named,
+    report: test_report.Report,
+    exit: i64,
+    output: []const u8,
+    is_base: bool,
+    applied: u32,
+) Allocator.Error!Outcome {
+    if (exit == 0 and report.failed == 0 and report.failures.len == 0) {
+        const zero_ran = report.passed == 0 and report.cached == 0 and
+            report.cached_tests == 0 and
+            (end_checks.is_zero_test_run(output) or
+                (!built.whole and report.ok_uncounted == 0));
+        if (zero_ran) return .{ .not_at_base = first_text(output) };
+        return .{
             .green = if (report.cached > 0 and report.passed == 0) "the runner's cache" else "",
         };
-    } else if (report.failures.len == 0) {
-        report = try test_report.without_result(arena, report, .tests, exit, "", command, output);
+    }
+    for (report.failures) |failure| {
+        if (std.mem.eql(u8, failure.name, test_report.NO_MATCH)) {
+            return .{ .not_at_base = first_text(failure.message) };
+        }
+    }
+    if (!built.whole and end_checks.is_zero_test_run(output)) {
+        return .{ .not_at_base = first_text(output) };
     }
     for (report.failures) |failure| {
         const name = try red_green.failure_id(arena, failure.pkg, failure.name);
-        if (red_green.matches(name, test_name.@"test")) return .{ .red = first_text(failure.message) };
+        if (red_green.matches(name, test_name.@"test")) {
+            return .{ .red = first_text(failure.message) };
+        }
         if (!built.whole and std.mem.eql(u8, format, "zig") and
             !std.mem.eql(u8, failure.name, "build") and
             std.mem.find(u8, failure.name, test_name.@"test") != null)
@@ -281,19 +414,31 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
             return .{ .red = first_text(failure.message) };
         }
     }
-    if (built.whole) return .{ .red = if (report.failures.len > 0)
-        first_text(report.failures[0].message)
-    else
-        try arena.print("exit {d}", .{exit}) };
+    if (built.whole) {
+        return .{ .red = if (report.failures.len > 0)
+            first_text(report.failures[0].message)
+        else
+            try arena.print("exit {d}", .{exit}) };
+    }
+    if (is_base and applied > 0 and std.mem.eql(u8, format, "zig") and report.failures.len > 0) {
+        var all_build = true;
+        for (report.failures) |failure| {
+            if (!std.mem.eql(u8, failure.name, "build")) {
+                all_build = false;
+                break;
+            }
+        }
+        if (all_build) return .{ .build_error = first_text(report.failures[0].message) };
+    }
     if (report.failures.len > 0) {
         const failure = report.failures[0];
         return .{ .no_run = try arena.print("the test gave no result ({s}: {s})", .{
-            try red_green.failure_id(arena, failure.pkg, failure.name), first_text(failure.message),
+            try red_green.failure_id(arena, failure.pkg, failure.name),
+            first_text(failure.message),
         }) };
     }
     return .{ .no_run = try arena.print("the test gave no result (exit {d})", .{exit}) };
 }
-
 fn first_text(text: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, text, SPACE);
     const first = trimmed[0 .. std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len];
@@ -389,4 +534,132 @@ test "red_green_run: builds zig test command from checks config" {
     const cmd_pkg = try build_command(arena, &pkg_runner, pkg_test);
     try testing.expect(!cmd_pkg.whole);
     try testing.expectEqualStrings("NAMES=pk.red sh run_tests.sh pk", cmd_pkg.command);
+}
+
+test "red_green_run: classifies new-test-only-at-head, base pass, and compile-red cleanly" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const new_test: red_green.Named = .{
+        .@"test" = "fix: handles empty input",
+        .package = "fix: handles empty input",
+    };
+    const built: BuiltCommand = .{ .command = "zig build test_server", .whole = false };
+
+    // 1. tools/test_impact.zig reports unmatched filter at base -> not_at_base (not could_not_run).
+    const no_match_out = "error: no selected test matches \"fix: handles empty input\"\n";
+    const no_match_rep = try test_report.without_result(
+        arena,
+        .{},
+        .tests,
+        1,
+        "",
+        built.command,
+        no_match_out,
+    );
+    const out_missing = try classify_outcome(
+        arena,
+        "zig",
+        built,
+        new_test,
+        no_match_rep,
+        1,
+        no_match_out,
+        true,
+        0,
+    );
+    try testing.expect(out_missing == .not_at_base);
+
+    // 2. Exit 0 with 0 tests executed at base -> not_at_base (not false not_red_at_base).
+    const zero_out = "All 0 tests passed.\n";
+    const zero_rep = try test_report.parse(arena, .zig, zero_out);
+    const out_zero = try classify_outcome(
+        arena,
+        "zig",
+        built,
+        new_test,
+        zero_rep,
+        0,
+        zero_out,
+        true,
+        0,
+    );
+    try testing.expect(out_zero == .not_at_base);
+
+    // 3. Existing test passes at base -> green (so compare returns genuine not_red_at_base).
+    const pass_out = "All 1 tests passed.\n";
+    const pass_rep = try test_report.parse(arena, .zig, pass_out);
+    const out_pass = try classify_outcome(
+        arena,
+        "zig",
+        built,
+        new_test,
+        pass_rep,
+        0,
+        pass_out,
+        true,
+        1,
+    );
+    try testing.expect(out_pass == .green);
+
+    // 4. Zig compile error at base when head's test file was applied -> build_error; at head -> no_run.
+    const compile_out = "server/src/x_test.zig:10:5: error: no field named 'foo'\n";
+    const compile_rep = try test_report.parse(arena, .zig, compile_out);
+    const out_compile_base = try classify_outcome(
+        arena,
+        "zig",
+        built,
+        new_test,
+        compile_rep,
+        1,
+        compile_out,
+        true,
+        1,
+    );
+    try testing.expect(out_compile_base == .build_error);
+    const out_compile_head = try classify_outcome(
+        arena,
+        "zig",
+        built,
+        new_test,
+        compile_rep,
+        1,
+        compile_out,
+        false,
+        1,
+    );
+    try testing.expect(out_compile_head == .no_run);
+
+    // 5. finish_with_head verifies new test passing at head and catches 0-match/failure at head.
+    const ok_res = try finish_with_head(
+        arena,
+        "new test at head (not present at base abc1234)",
+        "def567890",
+        .{ .green = "" },
+    );
+    try testing.expectEqual(red_green.Verdict.verified, ok_res.verdict);
+
+    const typo_res = try finish_with_head(
+        arena,
+        "new test at head (not present at base abc1234)",
+        "def567890",
+        .{ .not_at_base = "All 0 tests passed." },
+    );
+    try testing.expectEqual(red_green.Verdict.not_green_at_head, typo_res.verdict);
+
+    // 6. effective_test_name picks recorded package step for UI test filters.
+    const recs = [_]red_green.Record{.{
+        .kind = .tests,
+        .items = &.{"test_app"},
+        .names = &.{"fix: handles empty input"},
+        .state = "def567890",
+        .ok = true,
+        .exit = 0,
+        .passed = 1,
+    }};
+    const eff = effective_test_name(new_test, &recs);
+    try testing.expect(eff.explicit_package);
+    try testing.expectEqualStrings("test_app", eff.package);
 }
