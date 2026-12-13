@@ -67,6 +67,24 @@ const GIT_READ_COMMANDS = std.StaticStringMap(GitRead).initComptime(.{
     .{ "blame", .blame },
 });
 
+const GIT_WRITE_COMMANDS = std.StaticStringMap(void).initComptime(.{
+    .{ "add", {} },
+    .{ "commit", {} },
+    .{ "cherry-pick", {} },
+    .{ "merge", {} },
+    .{ "rebase", {} },
+    .{ "switch", {} },
+    .{ "branch", {} },
+    .{ "tag", {} },
+    .{ "stash", {} },
+    .{ "restore", {} },
+    .{ "reset", {} },
+    .{ "fetch", {} },
+    .{ "pull", {} },
+    .{ "push", {} },
+    .{ "rm", {} },
+    .{ "mv", {} },
+});
 const GitGlobalFlag = enum { takes_value, standalone };
 
 const GIT_GLOBAL_FLAGS = std.StaticStringMap(GitGlobalFlag).initComptime(.{
@@ -101,8 +119,7 @@ const GIT_DIFF_FLAGS = std.StaticStringMap(GitDiffFlag).initComptime(.{
 });
 
 pub const GIT_READ_TEXT = prompts.GIT_READ_TEXT;
-
-/// A shell wrapper a native call or helper covers without run{}.
+pub const GIT_WRITE_HINT = prompts.GIT_WRITE_HINT;
 pub const NativeRead = prompts.NativeRead;
 
 pub const NATIVE_READ_TEXT = prompts.NATIVE_READ_TEXT;
@@ -121,11 +138,12 @@ pub const Shell = struct {
     shown: std.EnumSet(Habit) = .empty,
     /// Read-only git helper hints already shown in this shell.
     git_read_shown: std.EnumSet(GitRead) = .empty,
+    /// Mutating git.<verb>{} hint already shown in this shell.
+    git_write_shown: bool = false,
     /// Native helper hints already shown in this shell.
     native_read_shown: std.EnumSet(NativeRead) = .empty,
     /// The runner line was shown.
     runner_shown: bool = false,
-
     /// The hint lines of bash command `command`, "\n"-joined; "" none. A failed call gets only
     /// its habit line. `checks`: the project's runners, read again for the runner line.
     pub fn hint(
@@ -140,6 +158,7 @@ pub const Shell = struct {
         if (failed) return line;
         if (line.len == 0) line = try shell.runner_once(io, arena, command, checks);
         var nav = try bash_nav(arena, command);
+        if (nav.len == 0) nav = try shell.git_write_once(io, arena, command);
         if (nav.len == 0) nav = try shell.git_read_once(io, arena, command);
         if (nav.len == 0) nav = try shell.native_read_once(io, arena, command);
         if (line.len == 0) return nav;
@@ -204,6 +223,21 @@ pub const Shell = struct {
         return line;
     }
 
+    /// The mutating git.<verb>{} hint for `command`, at most once per shell.
+    fn git_write_once(
+        shell: *Shell,
+        io: Io,
+        arena: Allocator,
+        command: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (!try has_git_write(arena, command)) return "";
+        shell.mutex.lockUncancelable(io);
+        defer shell.mutex.unlock(io);
+        if (shell.git_write_shown) return "";
+        shell.git_write_shown = true;
+        return GIT_WRITE_HINT;
+    }
+
     /// The read-only git helper hint for `command`, at most once per subcommand per shell.
     fn git_read_once(
         shell: *Shell,
@@ -218,7 +252,6 @@ pub const Shell = struct {
         shell.git_read_shown.insert(kind);
         return GIT_READ_TEXT.get(kind);
     }
-
     /// The native helper hint for `command`, at most once per kind per shell.
     fn native_read_once(
         shell: *Shell,
@@ -564,6 +597,21 @@ pub fn native_read_of(arena: Allocator, command: []const u8) Allocator.Error!?Na
     return null;
 }
 
+/// True if `command` contains a mutating git subcommand covered by `git.<verb>{}`.
+pub fn has_git_write(arena: Allocator, command: []const u8) Allocator.Error!bool {
+    var start: usize = 0;
+    var segments: u32 = 0;
+    while (segments < PARTS_MAX) : (segments += 1) {
+        const segment = split_end(command, start);
+        if (try git_subcommand_of(arena, command[start..segment.end])) |sub| {
+            if (GIT_WRITE_COMMANDS.has(sub.name)) return true;
+        }
+        if (segment.width == 0) break;
+        start = segment.end + segment.width;
+    }
+    return false;
+}
+
 /// The first read-only git subcommand in `command` that codemode's `git{}` helper
 /// covers; null for mutating/plumbing git commands and `git diff --cached` / `--staged`.
 pub fn git_read_of(arena: Allocator, command: []const u8) Allocator.Error!?GitRead {
@@ -578,7 +626,12 @@ pub fn git_read_of(arena: Allocator, command: []const u8) Allocator.Error!?GitRe
     return null;
 }
 
-fn segment_git_read(arena: Allocator, segment: []const u8) Allocator.Error!?GitRead {
+const GitSubcommand = struct {
+    name: []const u8,
+    rest: []const []const u8,
+};
+
+fn git_subcommand_of(arena: Allocator, segment: []const u8) Allocator.Error!?GitSubcommand {
     const w = try nav_words(arena, segment);
     assert(w.len <= PARTS_MAX);
     if (w.len < 2) return null;
@@ -602,9 +655,14 @@ fn segment_git_read(arena: Allocator, segment: []const u8) Allocator.Error!?GitR
         break;
     }
     if (index >= w.len) return null;
-    const kind = GIT_READ_COMMANDS.get(w[index]) orelse return null;
+    return .{ .name = w[index], .rest = w[index + 1 ..] };
+}
+
+fn segment_git_read(arena: Allocator, segment: []const u8) Allocator.Error!?GitRead {
+    const sub = try git_subcommand_of(arena, segment) orelse return null;
+    const kind = GIT_READ_COMMANDS.get(sub.name) orelse return null;
     if (kind == .diff) {
-        for (w[index + 1 ..]) |arg| {
+        for (sub.rest) |arg| {
             const flag = GIT_DIFF_FLAGS.get(arg) orelse continue;
             switch (flag) {
                 .staged => return null,
@@ -1276,17 +1334,13 @@ test "shell hints: read-only git commands suggest query{} helpers once per subco
         );
     }
 
-    const negatives = [_][]const u8{
-        "git diff --cached",
-        "git diff --staged",
-        "git -C repo diff --stat --cached",
+    // Mutating git commands covered by git.<verb>{} emit GIT_WRITE_HINT once per shell.
+    const write_positives = [_][]const u8{
         "git add -A && git commit -m \"x\"",
+        "cd repo && git add a.lua && git commit -q -m \"x\" && git push -q",
         "git mv a b",
         "git cherry-pick abc",
-        "git worktree remove foo",
-        "git rev-parse HEAD",
         "git branch -d foo",
-        "git checkout main",
         "git switch -c feat",
         "git merge main",
         "git rebase main",
@@ -1297,6 +1351,38 @@ test "shell hints: read-only git commands suggest query{} helpers once per subco
         "git reset --hard HEAD",
         "git stash",
         "git tag v1",
+        "git restore a.zig",
+    };
+    for (write_positives) |command| {
+        var write_shell: Shell = .{};
+        try testing.expectEqualStrings(
+            GIT_WRITE_HINT,
+            try write_shell.hint(io, arena, command, false, .{}),
+        );
+        // Shown at most once per shell.
+        try testing.expectEqualStrings("", try write_shell.hint(io, arena, command, false, .{}));
+    }
+    // Chained write + read git gets GIT_WRITE_HINT first, then the read hint on repeat.
+    {
+        var chain_shell: Shell = .{};
+        const chained = "cd repo && git add a.lua && git commit -m \"x\" && git push; git log -3";
+        try testing.expectEqualStrings(
+            GIT_WRITE_HINT,
+            try chain_shell.hint(io, arena, chained, false, .{}),
+        );
+        try testing.expectEqualStrings(
+            log_hint,
+            try chain_shell.hint(io, arena, chained, false, .{}),
+        );
+        try testing.expectEqualStrings("", try chain_shell.hint(io, arena, chained, false, .{}));
+    }
+    const negatives = [_][]const u8{
+        "git diff --cached",
+        "git diff --staged",
+        "git -C repo diff --stat --cached",
+        "git worktree remove foo",
+        "git rev-parse HEAD",
+        "git checkout main",
         "git init",
         "git clone https://example.com/r.git",
         "git merge-base HEAD main",

@@ -84,15 +84,20 @@ pub const PROMPT_HEAD_READ = GLOSSARY_TOP ++ QID_READ ++ GLOSSARY_MID ++
     ROUTING_READ ++ ROUTING_REST ++ GUARD_READ ++ GUARD_COMMON ++
     RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
 const GUARDRAILS_HEAD = "Guardrails:\n";
-/// Lean heads (`PromptVariant.lean`): omit GLOSSARY_* and ROUTING_* (covered by codemode tool
-/// description), keeping Guardrails intact.
-pub const PROMPT_HEAD_LEAN = GUARDRAILS_HEAD ++ GUARD_EDIT ++ GUARD_COMMON ++
-    RESOLVE ++ DELEGATE_RULE ++ MAIL_RULE ++ GUARD_STYLE;
-pub const PROMPT_HEAD_EDIT_LEAN = GUARDRAILS_HEAD ++ GUARD_EDIT ++ GUARD_COMMON ++
-    RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
-pub const PROMPT_HEAD_READ_LEAN = GUARDRAILS_HEAD ++ GUARD_READ ++ GUARD_COMMON ++
-    RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
-
+const GUARD_TOOLING_LEAN =
+    "- MUST: use codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}, " ++
+    "pr{}, issue{}) + Lua; not git/gh/cat/sed/rg/jq in run{}.\n";
+const GUARD_TOOLING_READ_LEAN =
+    "- MUST: use codemode built-ins (read{}, grep{}, query{}, git.<verb>{}, " ++
+    "pr{}, issue{}) + Lua; not git/gh/cat/sed/rg/jq in run{}.\n";
+/// Lean heads (`PromptVariant.lean`): omit GLOSSARY_* and ROUTING_* (keeping a 1-line tooling
+/// guardrail; full routing details live in the codemode tool description), keeping Guardrails.
+pub const PROMPT_HEAD_LEAN = GUARDRAILS_HEAD ++ GUARD_TOOLING_LEAN ++ GUARD_EDIT ++
+    GUARD_COMMON ++ RESOLVE ++ DELEGATE_RULE ++ MAIL_RULE ++ GUARD_STYLE;
+pub const PROMPT_HEAD_EDIT_LEAN = GUARDRAILS_HEAD ++ GUARD_TOOLING_LEAN ++ GUARD_EDIT ++
+    GUARD_COMMON ++ RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
+pub const PROMPT_HEAD_READ_LEAN = GUARDRAILS_HEAD ++ GUARD_TOOLING_READ_LEAN ++ GUARD_READ ++
+    GUARD_COMMON ++ RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
 pub const PROMPT_MAIN = "\n\n" ++
     "Role: main. Stay available to the user. One slice: subagent.<verb>{} (or inline=true + " ++
     "deliver{}). 2+ slices, fan-out, or code+review: workflow.start{name=... | code=...}. " ++

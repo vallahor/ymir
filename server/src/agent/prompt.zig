@@ -1005,18 +1005,19 @@ test "agent prompt: lean omits glossary and routing while keeping guardrails and
     try testing.expect(std.mem.find(u8, lean_main, "Ymir Glossary:") == null);
     try testing.expect(std.mem.find(u8, lean_main, "\nRouting:\n") == null);
     try testing.expect(std.mem.startsWith(u8, lean_main, "Guardrails:\n"));
+    try testing.expect(std.mem.find(u8, lean_main, "MUST: use codemode built-ins") != null);
     try testing.expect(std.mem.find(u8, lean_main, PROMPT_MAIN) != null);
     try testing.expect(std.mem.find(u8, lean_main, PROMPT_GUIDE) != null);
     try testing.expect(std.mem.find(u8, lean_main, PROMPT_STYLE) != null);
     const saved = ref_main.len - lean_main.len;
     try testing.expect(saved >= 1100 and saved <= 1500);
-
     // Subagent and read-only roles also omit glossary/routing under lean.
     for ([_]Role{ .subagent, .reviewer, .oracle }) |role| {
         const lean = head_of_variant(role, outcome_pieces.DEFAULT, .lean);
         try testing.expect(std.mem.find(u8, lean, "Ymir Glossary:") == null);
         try testing.expect(std.mem.find(u8, lean, "\nRouting:\n") == null);
         try testing.expect(std.mem.startsWith(u8, lean, "Guardrails:\n"));
+        try testing.expect(std.mem.find(u8, lean, "MUST: use codemode built-ins") != null);
     }
 }
 

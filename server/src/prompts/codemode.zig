@@ -158,12 +158,15 @@ const WHEN_LEAN_RW =
     "  edit read lines -> edit{path, lines={a,b}, replace=...} | line=N, before|after=... | " ++
     "edits={{lines={a,b}, replace=...}, ...}\n" ++
     "  multi-file edit -> edit{glob|paths|qid, steps={...}, expect=N}; write{path, content}\n" ++
+    "  git / GitHub -> git{} / git.<verb>{} (add, commit, push, status, diff, log, ...), " ++
+    "pr{}, issue{} (not git/gh in run{})\n" ++
     "  verify -> local ok, report = check{paths={p}}; tests{} once after the last edit\n" ++
     "  stopped script -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
 const WHEN_LEAN_RO =
     "When -> tool:\n" ++
     WHEN_LEAN_READS ++
-    "  history -> query{from=\"blame\"|\"commits\"}\n" ++
+    "  git / history -> git{} / git.<verb>{}, query{from=\"blame\"|\"commits\"} " ++
+    "(not git in run{})\n" ++
     "  verify -> local ok, report = check{paths={p}}; tests{names={...}}\n";
 const FILES_LEAN_READ =
     "  Files: MUST: batch every read the next step needs in one script; use lines={a,b} " ++
@@ -329,18 +332,21 @@ const SEARCH_LEAN_PRE =
     "(pipes to ";
 const SEARCH_LEAN_POST =
     " via paths=r.qid; context/expand/body return text, no qid). " ++
-    "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / git.<verb>{} " ++
-    "(status, diff, log, show, branch, commit; git.log{limit=N}), pr.<verb>{}, issue.<verb>{} " ++
-    "(signature(\"git\"|\"pr\"|\"issue\")); db{name=\"session\"|\"project\"|\"ymir\", " ++
+    "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / " ++
+    "git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, pull, fetch, " ++
+    "switch, branch, stash, restore, reset; git.log{limit=N}), pr.<verb>{}, " ++
+    "issue.<verb>{} (signature(\"git\"|\"pr\"|\"issue\")); " ++
+    "db{name=\"session\"|\"project\"|\"ymir\", " ++
     "schema=true|sql=...} (raw SQLite; call schema=true before writing SQL, never guess " ++
     "table/column names; prefer query{} for Ymir state); " ++
     "lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
     "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
-    "{ok,exit,state,text,tail,ms,job} stays for builds and project scripts; MUST: use Lua " ++
-    "5.4 + codemode for text, JSON, and data (never run inline python/node/ruby/perl in " ++
-    "run{}, blocked). http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
+    "{ok,exit,state,text,tail,ms,job} stays ONLY for builds, tests, and project scripts; " ++
+    "MUST: use codemode built-ins and Lua 5.4 instead of shelling out in run{} " ++
+    "(read{}/grep{}/query{}/edit{}/git{}/git.<verb>{}/pr{}/issue{}, never " ++
+    "cat/sed/rg/find/ls/jq/git/gh or inline python/node/ruby/perl, blocked). " ++
+    "http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
     "lines?|line?, replace?}. " ++
-    "Lua: .. joins numbers/booleans directly (never tostring(x); nil in .. gives [err#N]); " ++
     "[=[...]=], fmt(\"%s %d %v\", ...), re.* (RE2), string.* (Lua patterns), " ++
     "text_result works with .., " ++
     "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++

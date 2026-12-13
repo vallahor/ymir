@@ -434,7 +434,9 @@ pub const shell = struct {
             "without run{}",
     });
 
-    /// A shell wrapper a native call or helper covers without run{}.
+    pub const GIT_WRITE_HINT =
+        "hint: use git.<verb>{dir?, ...} (git.add, git.commit, git.push, ...) instead of " ++
+        "git in run{}; signature(\"git\")";
     pub const NativeRead = enum { find, grep, json, stat, disk };
 
     pub const NATIVE_READ_TEXT = std.enums.EnumArray(NativeRead, []const u8).init(.{
