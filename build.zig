@@ -612,6 +612,7 @@ pub fn build(b: *std.Build) void {
         .build_id = build_id,
         .version = version,
         .state_db = state_db,
+        .sqlite = sqlite,
         .state_paths = state_paths,
         .safe_root = safe_root,
         .pty = pty,
@@ -897,6 +898,7 @@ const UiOptions = struct {
     build_id: []const u8,
     version: []const u8,
     state_db: *std.Build.Module,
+    sqlite: *std.Build.Module,
     state_paths: *std.Build.Module,
     safe_root: *std.Build.Module,
     pty: *std.Build.Module,
@@ -979,6 +981,7 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
     });
     client.addImport("safe_root", opt.safe_root);
     client.addImport("state_paths", opt.state_paths);
+    client.addImport("sqlite", opt.sqlite);
     const client_no_fixture_options = b.addOptions();
     client_no_fixture_options.addOption([]const u8, "ymir_server", "");
     client.addOptions("test_options", client_no_fixture_options);
@@ -1022,6 +1025,7 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
     });
     client_test.addImport("safe_root", opt.safe_root);
     client_test.addImport("state_paths", opt.state_paths);
+    client_test.addImport("sqlite", opt.sqlite);
     const client_fixture_options = b.addOptions();
     client_fixture_options.addOptionPath("ymir_server", opt.server_exe.getEmittedBin());
     client_test.addOptions("test_options", client_fixture_options);
@@ -2096,6 +2100,13 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
         }));
     }
     if (std.mem.eql(u8, name, "restart")) {
+        const host_sqlite = b.createModule(.{
+            .root_source_file = b.path("shared/sqlite.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .link_libc = true,
+        });
+        link_sqlite(b, &.{host_sqlite}, b.graph.host);
         const restart_client = b.createModule(.{
             .root_source_file = b.path("ui/client/root.zig"),
             .target = b.graph.host,
@@ -2103,6 +2114,7 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .imports = &.{
                 .{ .name = "safe_root", .module = host_shared.safe_root },
                 .{ .name = "state_paths", .module = host_shared.state_paths },
+                .{ .name = "sqlite", .module = host_sqlite },
             },
         });
         const client_test_opts = b.addOptions();
