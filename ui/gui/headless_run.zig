@@ -2764,17 +2764,18 @@ const Runner = struct {
                 const target = page.custom_remove_name();
                 var write: u8 = 0;
                 for (0..runner.scripted_custom_count) |i| {
-                    const existing = runner.scripted_custom_names[i][0..runner.scripted_custom_name_lens[i]];
+                    const len = runner.scripted_custom_name_lens[i];
+                    const existing = runner.scripted_custom_names[i][0..len];
                     if (std.mem.eql(u8, existing, target)) continue;
                     if (write != i) {
                         runner.scripted_custom_names[write] = runner.scripted_custom_names[i];
-                        runner.scripted_custom_name_lens[write] = runner.scripted_custom_name_lens[i];
+                        runner.scripted_custom_name_lens[write] = len;
                         runner.scripted_custom_urls[write] = runner.scripted_custom_urls[i];
-                        runner.scripted_custom_url_lens[write] = runner.scripted_custom_url_lens[i];
+                        const url_len = runner.scripted_custom_url_lens[i];
+                        runner.scripted_custom_url_lens[write] = url_len;
                     }
                     write += 1;
                 }
-                runner.scripted_custom_count = write;
                 runner.fill_scripted_providers(.custom_remove, "Removed");
             },
             .models => page.fill_models(.{ .models = &.{}, .message = "" }),
