@@ -792,7 +792,8 @@ pub const Cleaner = struct {
             }
             const live = tree_live(scheduler, run.wt_path);
             const phase: Job.Phase = if (run.needs_you()) .trim else .check;
-            if (phase == .trim and (!cleaner.trim_start or live or i < cleaner.trim_cursor)) continue;
+            if (phase == .trim and
+                (!cleaner.trim_start or live or i < cleaner.trim_cursor)) continue;
             const index: u32 = @intCast(i);
             if (cleaner.reserves(index)) continue;
             if (cleaner.reserves_artifacts(run.wt_path, run.wt_branch)) continue;
@@ -1076,7 +1077,9 @@ pub const Cleaner = struct {
         }
         if (job.worktree_removed or job.already_gone) {
             try run.set(scheduler.actor.gpa, "wt_path", "");
-            if (job.branch_removed or job.already_gone) try run.set(scheduler.actor.gpa, "wt_branch", "");
+            if (job.branch_removed or job.already_gone) {
+                try run.set(scheduler.actor.gpa, "wt_branch", "");
+            }
         }
         try scheduler.send(.{ .cleaned = .{
             .run = job.index,
@@ -1423,8 +1426,8 @@ fn trim_or_reconcile(job: *Job) void {
         job.why = Why.ALREADY_GONE;
     }
 }
-/// Canonicalizes `full` even when the final path component does not exist on disk by resolving
-/// its parent directory when present. Returns `null` on non-absolute paths or unexpected I/O errors.
+/// Canonicalizes `full` even when the final component does not exist on disk by resolving its
+/// parent directory when present. Returns `null` on non-absolute paths or unexpected I/O errors.
 fn canonical_absent_path(
     io: Io,
     full: []const u8,
@@ -1460,7 +1463,9 @@ fn worktree_registry_absent(
         error.Canceled => return error.Canceled,
         else => return false,
     }
-    const res = git(io, memory, repo, &.{ "worktree", "list", "--porcelain", "-z" }) catch |err| switch (err) {
+    const res = git(io, memory, repo, &.{
+        "worktree", "list", "--porcelain", "-z",
+    }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };
@@ -4321,7 +4326,7 @@ test "subagents cleanup: merged finish lists unowned commitments or keeps text" 
     try testing.expectEqualStrings(exp2, s.actor.get(idx2).cleanup_why);
 }
 
-test "subagents cleanup: startup reconciles needs_you when worktree and branch are absent, fails closed otherwise" {
+test "subagents cleanup: startup reconciles absent needs_you and fails closed otherwise" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -4334,12 +4339,21 @@ test "subagents cleanup: startup reconciles needs_you when worktree and branch a
 
     // 1. Run whose worktree and branch are both absent.
     var gone_buf: [prep_module.PATH_MAX]u8 = undefined;
-    const gone_path = try std.mem.print(&gone_buf, "{s}/{s}/yw_gone", .{ root, prep_module.TREES_DIR });
+    const gone_path = try std.mem.print(
+        &gone_buf,
+        "{s}/{s}/yw_gone",
+        .{ root, prep_module.TREES_DIR },
+    );
 
     // 2. Run whose worktree is absent, but branch still exists in Git.
     var alive_buf: [prep_module.PATH_MAX]u8 = undefined;
-    const alive_path = try std.mem.print(&alive_buf, "{s}/{s}/yw_branch_alive", .{ root, prep_module.TREES_DIR });
-    try testing.expect((try git(io, memory, root, &.{ "branch", "ymir/yw_branch_alive" })) == .succeeded);
+    const alive_path = try std.mem.print(
+        &alive_buf,
+        "{s}/{s}/yw_branch_alive",
+        .{ root, prep_module.TREES_DIR },
+    );
+    const mk_br = try git(io, memory, root, &.{ "branch", "ymir/yw_branch_alive" });
+    try testing.expect(mk_br == .succeeded);
 
     // 3. Run whose worktree directory was deleted on disk, but stays prunable in Git registry.
     var prunable_buf: [1024]u8 = undefined;
@@ -4423,7 +4437,11 @@ test "subagents cleanup: startup trim_cursor reconciles needs_you past CLEAN_MAX
         try s.actor.get(idx).set(gpa, "cleanup_why", why);
     }
     var gone_buf: [prep_module.PATH_MAX]u8 = undefined;
-    const gone_path = try std.mem.print(&gone_buf, "{s}/{s}/yw_fifth", .{ root, prep_module.TREES_DIR });
+    const gone_path = try std.mem.print(
+        &gone_buf,
+        "{s}/{s}/yw_fifth",
+        .{ root, prep_module.TREES_DIR },
+    );
     const i_fifth = try test_ended_run(&s, "yw_fifth", gone_path);
     try s.actor.get(i_fifth).set(gpa, "cleanup_why", why);
 
