@@ -1649,3 +1649,74 @@ test "session panel keep: script and fold survive >64 switches via LRU and root 
     try T.expect(app.view.open.isSet(1));
     try T.expect(app.view.output_full.isSet(1));
 }
+
+test "center tab strip: overflow wheel scroll, reverse setting, chevrons, and active tab reveal" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    var subs: [7]client.wire.SubagentInfo = undefined;
+    for (&subs, 0..) |*sub, idx| {
+        sub.* = .{
+            .session = try std.fmt.allocPrint(alloc, "del_{d}", .{idx + 1}),
+            .state = "running",
+            .name = try std.fmt.allocPrint(alloc, "Task number {d} for the strip", .{idx + 1}),
+            .agent = "reviewer",
+            .role = "reviewer",
+        };
+    }
+    _ = app.load_subagents(&subs);
+    for (0..subs.len) |idx| {
+        app.open_subagent(@intCast(idx));
+        app.toggle_subagent_tab_pin(@intCast(idx));
+    }
+    app.activate_subagent_tab(null);
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 820, .height = 600 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    // Strip overflows: right chevron is drawn, left chevron is not at offset 0.
+    try T.expect(ctx.find_tag("tabs_scroll_right") != null);
+    try T.expect(ctx.find_tag("tabs_scroll_left") == null);
+    try T.expectEqual(@as(f32, 0), app.diff.center_tabs_scroll.offset);
+
+    // Vertical wheel over the strip scrolls right (positive offset) and reveals left chevron.
+    const strip_box = ctx.box_of(ctx.find_tag("center_tabs").?).?;
+    const mid: ymui.metrics.Point = .{
+        .x = strip_box.x + strip_box.width / 2,
+        .y = strip_box.y + strip_box.height / 2,
+    };
+    try t.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = 0, .y = -600 } } });
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.diff.center_tabs_scroll.offset > 0);
+    try T.expect(ctx.find_tag("tabs_scroll_left") != null);
+
+    // Horizontal wheel left scrolls back toward 0.
+    const scrolled = app.diff.center_tabs_scroll.offset;
+    try t.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = -600, .y = 0 } } });
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.diff.center_tabs_scroll.offset < scrolled);
+
+    // Reverse tab scrolling flips horizontal/vertical wheel direction.
+    app.client_settings.tabs_wheel_reverse = true;
+    try t.push(.{ .wheel = .{ .position = mid, .delta = .{ .x = -600, .y = 0 } } });
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.diff.center_tabs_scroll.offset > 0);
+
+    // Clicking left chevron steps back; activating last hidden tab reveals it whole.
+    app.diff.center_tabs_scroll.offset = 0;
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "tabs_scroll_right");
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.diff.center_tabs_scroll.offset > 0);
+
+    app.diff.center_tabs_scroll.offset = 0;
+    _ = try t.settle(ctx, &app);
+    app.activate_subagent_tab(6);
+    _ = try t.settle(ctx, &app);
+    try T.expect(app.diff.center_tabs_scroll.offset > 0);
+}

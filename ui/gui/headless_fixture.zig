@@ -56,8 +56,9 @@ pub const HostState = struct {
     set_model_error: []const u8 = "",
     /// When set, `subagents/resume` refuses with this error text instead of resuming.
     resume_error: []const u8 = "",
+    /// When true, the scripted run starts with an empty provider list (`providers_none() == true`).
+    first_run: bool = false,
 };
-
 /// Parses a `host.json` payload into `HostState`. Caller owns the returned `std.json.Parsed`.
 pub fn parse_host_state(
     gpa: Allocator,

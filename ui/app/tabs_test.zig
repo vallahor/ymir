@@ -40,3 +40,42 @@ test "state tabs: the user's order, the pinned first" {
     defer back.deinit(gpa);
     try testing.expectEqual(4, back.tab_orders.get("center|/s").?.items.len);
 }
+
+test "tabs StripScroll: wheel axes, reverse setting, step_next/prev, and reveal" {
+    const StripScroll = tabs.StripScroll;
+    // Vertical wheel down (dy < 0) scrolls right; horizontal wheel left (dx < 0) scrolls left.
+    try testing.expect(StripScroll.wheel_step(0, -600, false) > 0);
+    try testing.expect(StripScroll.wheel_step(-600, 0, false) < 0);
+    // Reverse tab scrolling flips both axes.
+    try testing.expect(StripScroll.wheel_step(0, -600, true) < 0);
+    try testing.expect(StripScroll.wheel_step(-600, 0, true) > 0);
+
+    const starts = [_]f32{ 0, 120, 240, 360, 480 };
+    const widths = [_]f32{ 110, 110, 110, 110, 110 };
+    const content_w: f32 = 590;
+    const viewport_w: f32 = 300;
+
+    // Initial offset 0: tab 2 (240..350) is partially hidden -> step_next reveals it whole (50).
+    const s1 = StripScroll.step_next(&starts, &widths, content_w, viewport_w, 0);
+    try testing.expectEqual(@as(f32, 50), s1);
+    const s2 = StripScroll.step_next(&starts, &widths, content_w, viewport_w, s1);
+    try testing.expectEqual(@as(f32, 170), s2);
+    // step_prev from 170 reveals tab 1 (120) whole, then tab 0 (0).
+    try testing.expectEqual(
+        @as(f32, 120),
+        StripScroll.step_prev(&starts, &widths, content_w, viewport_w, s2),
+    );
+    try testing.expectEqual(
+        @as(f32, 0),
+        StripScroll.step_prev(&starts, &widths, content_w, viewport_w, 120),
+    );
+    // reveal brings hidden right tab 4 (480..590) or hidden left tab 0 wholly into view.
+    try testing.expectEqual(
+        @as(f32, 290),
+        StripScroll.reveal(&starts, &widths, content_w, viewport_w, 0, 4),
+    );
+    try testing.expectEqual(
+        @as(f32, 0),
+        StripScroll.reveal(&starts, &widths, content_w, viewport_w, 290, 0),
+    );
+}

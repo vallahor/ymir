@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const timeline_layout = @import("timeline_layout.zig");
 
 const Context = ymui.Context;
 const RowView = @import("ymir_client").timeline.RowView;
@@ -356,9 +357,12 @@ pub const Toasts = struct {
             },
             // The failed answer after a retry_exhausted notice toasts the same error.
             .notice => if (row.body.len > 0 and row.detail.notice.code != .retry_exhausted) {
+                var err_buf: [512]u8 = undefined;
+                const condensed = timeline_layout.condense_error_notice(row.body, &err_buf);
+                const shown = if (condensed.has_details) condensed.summary else row.body;
                 switch (row.detail.notice.level) {
-                    .info, .warning => toasts.push(.info, row.body, now_ms +| ERROR_MS),
-                    .@"error" => toasts.push_error(row.body, now_ms),
+                    .info, .warning => toasts.push(.info, shown, now_ms +| ERROR_MS),
+                    .@"error" => toasts.push_error(shown, now_ms),
                 }
             },
             else => {},
@@ -930,4 +934,36 @@ test "toasts: CacheWatch rolling window and session cap" {
     try std.testing.expectEqual(null, watch.observe("s2", 0, CacheWatch.MISS_WRITE));
     try std.testing.expectEqual(null, watch.observe("s2", 0, CacheWatch.MISS_WRITE));
     try std.testing.expectEqual(null, watch.observe("s2", 0, CacheWatch.MISS_WRITE));
+}
+
+test "toasts: observe_item condenses retry proxy JSON notices without leaking raw payload" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: @import("ymir_client").timeline.Timeline = .init(std.testing.allocator);
+    defer timeline.deinit();
+    const payload =
+        "{\"snapshot_seq\":1,\"session\":{\"id\":\"s\",\"status\":\"running\",\"last_seq\":1}," ++
+        "\"items\":[{\"id\":\"n\",\"kind\":\"notice\",\"status\":\"completed\",\"data\":{" ++
+        "\"level\":\"warning\",\"text\":\"Retrying in 2s (attempt 1 of 10): 502 " ++
+        "{\\\"error\\\":\\\"acp-proxy failure: upstream-reset\\\"," ++
+        "\\\"upstreamFailure\\\":{\\\"code\\\":\\\"ECONNRESET\\\"," ++
+        "\\\"hint\\\":\\\"upstream/network reset before the response — " ++
+        "check upstream\\\"}}\"}}]}";
+    const snap = try std.json.parseFromSliceLeaky(
+        @import("ymir_client").wire.Snapshot,
+        arena,
+        payload,
+        .{ .ignore_unknown_fields = true },
+    );
+    try timeline.load(arena, snap);
+
+    var toasts: Toasts = .{};
+    toasts.observe_item(&timeline.row(0), 100);
+    try std.testing.expectEqual(@as(u32, 1), toasts.count);
+    const shown = toasts.items()[0].text();
+    try std.testing.expect(
+        std.mem.find(u8, shown, "retry 1/10: 502 · upstream/network reset") != null,
+    );
+    try std.testing.expect(std.mem.find(u8, shown, "acp-proxy failure") == null);
 }

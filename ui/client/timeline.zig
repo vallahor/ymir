@@ -166,6 +166,8 @@ pub const Tool = struct {
     executed: Span = .{},
     /// Live Lua display JSON from `item.updated` (`x-ymir/lua_display`); empty when absent.
     lua_display: Span = .{},
+    /// Live transient tool progress line from `item.updated` (`status_text`); empty when absent.
+    status_text: Span = .{},
     /// Whether this tool call carries a message row (`x-ymir/message`).
     is_message: bool = false,
 };
@@ -302,6 +304,8 @@ pub const RowView = struct {
     executed: []const u8 = "",
     /// Live Lua display JSON (`Tool.lua_display`); empty for other rows.
     lua_display: []const u8 = "",
+    /// Live transient tool progress line (`Tool.status_text`); empty for other rows.
+    status_text: []const u8 = "",
     detail: Detail,
     steer: bool = false,
     automatic: bool = false,
@@ -565,6 +569,10 @@ pub const Timeline = struct {
                 timeline.text(data.detail.tool.lua_display)
             else
                 "",
+            .status_text = if (data.detail == .tool)
+                timeline.text(data.detail.tool.status_text)
+            else
+                "",
             .detail = data.detail,
             .steer = data.steer,
             .automatic = data.automatic,
@@ -817,6 +825,7 @@ pub const Timeline = struct {
                         try timeline.set(&tool.lua_display, json);
                     }
                 }
+                if (data.state != .running) try timeline.set(&tool.status_text, "");
                 tool.is_message = fields.@"x-ymir/message";
                 const run_id: []const u8 = if (fields.args == .object)
                     string_field(fields.args.object, "run") orelse
@@ -936,6 +945,7 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.run);
             timeline.drop(detail_old.tool.executed);
             timeline.drop(detail_old.tool.lua_display);
+            timeline.drop(detail_old.tool.status_text);
         }
         const is_compacting = data.kind == .compaction and data.state == .running;
         if (was_compacting) timeline.running_compactions -= 1;
@@ -1031,15 +1041,18 @@ pub const Timeline = struct {
         return .applied;
     }
 
-    /// `item.updated`: updates live `x-ymir/lua_display` on tool rows and replaces code spans
-    /// for the fields named in `x-ymir/highlight`.
+    /// `item.updated`: updates live `x-ymir/lua_display` and `status_text` on tool rows and
+    /// replaces code spans for the fields named in `x-ymir/highlight`.
     fn update_item(
         timeline: *Timeline,
         scratch: Allocator,
         update: wire.ItemUpdatedData,
     ) Error!Change {
         const has_lua_display = if (update.@"x-ymir/lua_display") |v| v != .null else false;
-        if (update.@"x-ymir/highlight" == .null and !has_lua_display) return .ignored;
+        const has_status_text = update.status_text != null;
+        if (update.@"x-ymir/highlight" == .null and !has_lua_display and !has_status_text) {
+            return .ignored;
+        }
         const index = timeline.find(update.item) orelse return .ignored;
         var changed = false;
         if (has_lua_display) {
@@ -1052,6 +1065,15 @@ pub const Timeline = struct {
                 );
                 if (!std.mem.eql(u8, timeline.text(detail.tool.lua_display), json)) {
                     try timeline.set(&detail.tool.lua_display, json);
+                    changed = true;
+                }
+            }
+        }
+        if (update.status_text) |status| {
+            const detail = &timeline.rows.items(.detail)[index];
+            if (detail.* == .tool) {
+                if (!std.mem.eql(u8, timeline.text(detail.tool.status_text), status)) {
+                    try timeline.set(&detail.tool.status_text, status);
                     changed = true;
                 }
             }
@@ -1196,6 +1218,7 @@ pub const Timeline = struct {
                 move(old, &fresh, &tool.run);
                 move(old, &fresh, &tool.executed);
                 move(old, &fresh, &tool.lua_display);
+                move(old, &fresh, &tool.status_text);
             },
             .request => |*request_row| {
                 move(old, &fresh, &request_row.answer_text);
@@ -1219,8 +1242,8 @@ fn shift_row(row: *Row, bytes: u32, spans: u32, rows: u32) void {
     switch (row.detail) {
         .tool => |*tool| {
             const texts = [_]*Span{
-                &tool.subject,   &tool.call_id, &tool.block,    &tool.patch,
-                &tool.verb_text, &tool.run,     &tool.executed, &tool.lua_display,
+                &tool.subject,     &tool.call_id, &tool.block, &tool.patch,
+                &tool.status_text,
             };
             for (texts) |span| span.start += bytes;
             if (tool.parent.get()) |parent| tool.parent = .of(parent + rows);
@@ -2334,4 +2357,37 @@ test "timeline: turn.started and turn.completed update session_status immediatel
         \\"data":{"turn":"t_2","status":"interrupted"}}
     ));
     try testing.expectEqual(wire.SessionStatus.interrupted, timeline.session_status);
+}
+
+test "timeline: item.updated stores tool status_text and clears it when the tool completes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","seq":1,"type":"item.started","data":{"id":"c0",
+        \\"kind":"tool_call","status":"running",
+        \\"data":{"tool":"bash","args":{"command":"./test.sh"}}}}
+    ));
+    try testing.expectEqualStrings("", timeline.row(0).status_text);
+
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated",
+        \\"data":{"item":"c0","status_text":"Checks 1/3 · agent"}}
+    ));
+    try testing.expectEqualStrings("Checks 1/3 · agent", timeline.row(0).status_text);
+
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated",
+        \\"data":{"item":"c0","status_text":"Checks 2/3 · harness"}}
+    ));
+    try testing.expectEqualStrings("Checks 2/3 · harness", timeline.row(0).status_text);
+    try testing.expectEqualStrings("Checks 2/3 · harness", timeline.row(0).status_text);
+
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","seq":2,"type":"item.completed","data":{"id":"c0",
+        \\"kind":"tool_call","status":"completed","data":{"tool":"bash","output":"ok"}}}
+    ));
 }

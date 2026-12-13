@@ -54,7 +54,7 @@ const CHATGPT_IN = "Signed in to ChatGPT";
 const CHECKING = "Checking…";
 const ZAI_NOTE = "Use a key for this endpoint. GLM 5.3 is listed as a published fallback; " ++
     "availability depends on your account. Coding Plan and API keys are separate.";
-const CUSTOM_TITLE = "Custom (OpenAI-compatible)";
+const CUSTOM_TITLE = "Custom URL (OpenAI-compatible)";
 const CUSTOM_KIND = "Any OpenAI-compatible server (Ollama, LM Studio, vLLM, a proxy)";
 const CUSTOM_NOTE = "A server that speaks OpenAI's API (Ollama, LM Studio, vLLM, a proxy): " ++
     "ymir asks its /models first, then saves it in its env file";
@@ -898,7 +898,7 @@ fn provider_tile(
             unreachable,
         .file => if (provider.sign_in) CHATGPT_IN else "Key in ymir's env file",
     };
-    _ = try SettingsRow.new(provider.name())
+    const row = try SettingsRow.new(provider.name())
         .key(.{ .number = index })
         .description(how)
         .begin(ctx, @src());
@@ -907,10 +907,10 @@ fn provider_tile(
         .tag = "provider_open",
     });
     SettingsRow.end(ctx);
-    return opened;
+    return opened or row_clicked(ctx, row.id);
 }
 
-/// The "Custom (OpenAI-compatible)" tile (reference: src/gui/app_providers.odin:692, :698).
+/// The "Custom URL (OpenAI-compatible)" tile (reference: src/gui/app_providers.odin:692, :698).
 fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool) Error!bool {
     var desc_buf: [256]u8 = undefined;
     const desc: []const u8 = if (providers.custom_count > 0) blk: {
@@ -922,7 +922,7 @@ fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool)
         }
         break :blk writer.buffered();
     } else CUSTOM_KIND;
-    _ = try SettingsRow.new(CUSTOM_TITLE)
+    const row = try SettingsRow.new(CUSTOM_TITLE)
         .key(.{ .text = "custom" })
         .description(desc)
         .begin(ctx, @src());
@@ -931,9 +931,22 @@ fn custom_tile(ctx: *ymui.Context, providers: *const Providers, connected: bool)
         .tag = "provider_custom_open",
     });
     SettingsRow.end(ctx);
-    return opened;
+    return opened or row_clicked(ctx, row.id);
 }
 
+/// True when a left click landed on the provider settings row itself (outside its button).
+fn row_clicked(ctx: *ymui.Context, id: ymui.Id) bool {
+    const target = ctx.target_of(id) orelse return false;
+    var fired = false;
+    for (ctx.frame_events()) |*event| {
+        if (event.data != .mouse or ctx.match(event, target, @src()) != .yes) continue;
+        const mouse = event.data.mouse;
+        if (mouse.button != .left or mouse.action != .press) continue;
+        ctx.handle(event, @src());
+        fired = true;
+    }
+    return fired;
+}
 /// One labeled provider text field with optional masking (reference: src/gui/app_providers.odin:729).
 fn prov_field(
     ctx: *ymui.Context,
@@ -1914,4 +1927,63 @@ test "settings providers: native form lists subscription accounts, adds and remo
     try testing.expectEqual(wire.PoolSlotKind.oauth_token, providers.pool.slot_kind);
     try testing.expectEqualStrings("sk-ant-oat-3", providers.pool.pending_secret());
     try testing.expectEqual(@as(u32, 0), providers.account_token_len);
+}
+test "settings providers: clicking a provider or custom tile row opens its form" {
+    var palette: palette_file.Palette = .{};
+    const providers = &palette.providers;
+    const ctx = try ymui.Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var screen: ymui.testing.Testing = .init(
+        testing.allocator,
+        .pixels(.{ .width = 1000, .height = 900 }, 1),
+    );
+    defer screen.deinit();
+    const probe: PageProbe = .{ .palette = &palette };
+
+    providers.fill(.{
+        .env_file = "~/.ymir/env",
+        .providers = &.{
+            .{ .id = "zai", .name = "Z.ai Coding Plan", .key_env = "ZAI_API_KEY" },
+        },
+        .claude = .{ .known = true, .logged_in = false },
+    }, .list);
+    _ = try screen.settle(ctx, probe);
+    const frame1 = try ymui.renderer.run_frame(ctx, &screen, probe);
+
+    try testing.expect(std.mem.find(u8, screen.recorded(), "Add a provider") != null);
+    try testing.expect(
+        std.mem.find(u8, screen.recorded(), "Custom URL (OpenAI-compatible)") != null,
+    );
+
+    // Clicking the row body (not only the Connect button) opens the Z.ai key form.
+    var zai_point: ?ymui.metrics.Point = null;
+    for (frame1.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, frame1.bytes(cmd.kind.text.text), "Z.ai Coding Plan")) {
+            zai_point = .{ .x = cmd.box.x + 8, .y = cmd.box.y + cmd.box.height / 2 };
+            break;
+        }
+    }
+    try testing.expect(zai_point != null);
+    try screen.click(zai_point.?);
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(View{ .provider = 0 }, providers.view);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "API key") != null);
+
+    providers.view = .list;
+    _ = try screen.settle(ctx, probe);
+    const frame2 = try ymui.renderer.run_frame(ctx, &screen, probe);
+    var custom_point: ?ymui.metrics.Point = null;
+    for (frame2.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, frame2.bytes(cmd.kind.text.text), "Custom URL (OpenAI-compatible)")) {
+            custom_point = .{ .x = cmd.box.x + 8, .y = cmd.box.y + cmd.box.height / 2 };
+            break;
+        }
+    }
+    try testing.expect(custom_point != null);
+    try screen.click(custom_point.?);
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(View.custom, providers.view);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "Base URL") != null);
 }

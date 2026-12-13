@@ -160,7 +160,84 @@ fn same(saved: []const []const u8, tabs: []const Tab) bool {
     return true;
 }
 
-/// Draw the center strip at the same height as the other split.
+/// Horizontal scroll state and pure geometry helpers for an overflowing tab strip.
+pub const StripScroll = struct {
+    offset: f32 = 0,
+    last_active: ?u32 = null,
+    last_count: u32 = 0,
+
+    pub fn clamp(offset: f32, content_width: f32, viewport_width: f32) f32 {
+        const max_offset = @max(@as(f32, 0), content_width - viewport_width);
+        return std.math.clamp(offset, 0, max_offset);
+    }
+
+    /// Converts a mouse wheel event `(dx, dy)` into horizontal strip scroll delta.
+    /// Positive delta advances the viewport toward the right (moving tabs left).
+    pub fn wheel_step(dx: f32, dy: f32, reverse: bool) f32 {
+        const raw = if (@abs(dx) > @abs(dy)) dx else -dy;
+        return if (reverse) -raw else raw;
+    }
+
+    /// Scrolls right to reveal the next tab whose right edge extends past the viewport.
+    pub fn step_next(
+        starts: []const f32,
+        widths: []const f32,
+        content_width: f32,
+        viewport_width: f32,
+        offset: f32,
+    ) f32 {
+        assert(starts.len == widths.len);
+        const right_edge = offset + viewport_width;
+        for (starts, widths) |start, width| {
+            const end = start + width;
+            if (end > right_edge + 0.5) {
+                return clamp(end - viewport_width, content_width, viewport_width);
+            }
+        }
+        return clamp(content_width - viewport_width, content_width, viewport_width);
+    }
+
+    /// Scrolls left to reveal the previous tab whose left edge lies before the viewport.
+    pub fn step_prev(
+        starts: []const f32,
+        widths: []const f32,
+        content_width: f32,
+        viewport_width: f32,
+        offset: f32,
+    ) f32 {
+        assert(starts.len == widths.len);
+        var i: usize = starts.len;
+        while (i > 0) {
+            i -= 1;
+            if (starts[i] < offset - 0.5) {
+                return clamp(starts[i], content_width, viewport_width);
+            }
+        }
+        return 0;
+    }
+
+    /// Scrolls minimally so the tab at `index` is wholly visible within
+    /// `[offset, offset + viewport]`.
+    pub fn reveal(
+        starts: []const f32,
+        widths: []const f32,
+        content_width: f32,
+        viewport_width: f32,
+        offset: f32,
+        index: usize,
+    ) f32 {
+        assert(starts.len == widths.len);
+        if (index >= starts.len) return clamp(offset, content_width, viewport_width);
+        const start = starts[index];
+        const end = start + widths[index];
+        if (start < offset) return clamp(start, content_width, viewport_width);
+        if (end > offset + viewport_width) {
+            return clamp(end - viewport_width, content_width, viewport_width);
+        }
+        return clamp(offset, content_width, viewport_width);
+    }
+};
+
 pub fn draw(ctx: *ymui.context.Context, sizes: Sizes) ymui.context.Error!void {
     var strip = sizes;
     try ymui.elements.mount(ctx, Sizes, &strip, render);

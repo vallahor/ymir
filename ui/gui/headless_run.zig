@@ -114,6 +114,24 @@ const SCRIPTED_MODELS: []const wire.ModelInfo = &.{
     .{ .provider = "other", .id = "other-small", .name = "Other Small" },
 };
 
+/// Built-in provider descriptors served by the scripted link for Settings > Providers.
+const SCRIPTED_PROVIDERS = [_]wire.ProviderInfo{
+    .{
+        .id = "claude-subscription",
+        .name = "Claude Subscription",
+        .key_env = "YMIR_CLAUDE_ACCESS_TOKEN",
+        .verify = false,
+    },
+    .{ .id = "anthropic", .name = "Anthropic", .key_env = "ANTHROPIC_API_KEY", .verify = true },
+    .{ .id = "openai", .name = "OpenAI", .key_env = "OPENAI_API_KEY", .verify = true },
+    .{ .id = "openai-chatgpt", .name = "ChatGPT", .sign_in = true, .verify = false },
+    .{ .id = "google", .name = "Google AI Studio", .key_env = "GEMINI_API_KEY", .verify = true },
+    .{ .id = "deepseek", .name = "DeepSeek", .key_env = "DEEPSEEK_API_KEY", .verify = true },
+    .{ .id = "mistral", .name = "Mistral", .key_env = "MISTRAL_API_KEY", .verify = true },
+    .{ .id = "zai", .name = "Z.ai Coding Plan", .key_env = "ZAI_API_KEY", .verify = false },
+    .{ .id = "zai-api", .name = "Z.ai API", .key_env = "ZAI_GENERAL_API_KEY", .verify = false },
+};
+
 /// Settings served by the scripted link. The setting choices stay in the app.
 const SCRIPTED_SETTINGS = settings: {
     @setEvalBranchQuota(2000);
@@ -647,6 +665,12 @@ const Runner = struct {
     oracle_owner: [64]u8 = undefined,
     oracle_owner_len: u8 = 0,
     btw_seq: u32 = 0,
+    scripted_provider_keys: [SCRIPTED_PROVIDERS.len]wire.KeySource = @splat(.none),
+    scripted_custom_count: u8 = 0,
+    scripted_custom_names: [8][64]u8 = undefined,
+    scripted_custom_name_lens: [8]u8 = @splat(0),
+    scripted_custom_urls: [8][256]u8 = undefined,
+    scripted_custom_url_lens: [8]u16 = @splat(0),
 
     const SubagentModelOverride = struct {
         session: []const u8,
@@ -1094,8 +1118,10 @@ const Runner = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadHostState => return runner.fail("host.json: bad wire payload"),
             };
+        if (runner.host_state.?.value.first_run) {
+            runner.fill_scripted_providers(.list, "");
+        }
     }
-
     fn string_listed(list: []const []const u8, needle: []const u8) bool {
         for (list) |item| {
             if (std.mem.eql(u8, item, needle)) return true;
@@ -1943,6 +1969,7 @@ const Runner = struct {
         );
         const busy = mic_clicked or host_changed or frame.refresh != null or
             runner.app.intent != .none or
+            runner.app.palette.providers.wanted != null or
             runner.app.host_status.action != .none or local_due or
             export_request != null or image_opened or storage_changed or
             github_changed or terminal_changed or plan_exported or runner.app.plan.read_pending;
@@ -2649,7 +2676,111 @@ const Runner = struct {
             },
         }
         if (app.plan.take_read()) try runner.apply_scripted_plan(arena);
+        if (app.palette.providers.take_wanted()) |call| {
+            runner.perform_scripted_providers(call);
+        }
         try runner.poll_scripted_subagent_diffs(arena);
+    }
+
+    fn fill_scripted_providers(
+        runner: *Runner,
+        call: ymir_app.settings_providers.Call,
+        message: []const u8,
+    ) void {
+        var list: [SCRIPTED_PROVIDERS.len]wire.ProviderInfo = SCRIPTED_PROVIDERS;
+        for (&list, runner.scripted_provider_keys) |*item, key_state| {
+            item.key = key_state;
+        }
+        var custom: [8]wire.CustomProvider = undefined;
+        for (0..runner.scripted_custom_count) |i| {
+            custom[i] = .{
+                .name = runner.scripted_custom_names[i][0..runner.scripted_custom_name_lens[i]],
+                .url = runner.scripted_custom_urls[i][0..runner.scripted_custom_url_lens[i]],
+            };
+        }
+        runner.app.palette.providers.fill(.{
+            .env_file = "~/.ymir/env",
+            .providers = &list,
+            .custom = custom[0..runner.scripted_custom_count],
+            .claude = .{ .known = true, .logged_in = false },
+            .message = message,
+        }, call);
+    }
+
+    fn perform_scripted_providers(
+        runner: *Runner,
+        call: ymir_app.settings_providers.Call,
+    ) void {
+        const page = &runner.app.palette.providers;
+        switch (call) {
+            .list => runner.fill_scripted_providers(.list, ""),
+            .set => |index| {
+                const target_id = page.id(index);
+                var message: []const u8 = "Checked and saved";
+                for (SCRIPTED_PROVIDERS, 0..) |item, i| {
+                    if (std.mem.eql(u8, item.id, target_id)) {
+                        runner.scripted_provider_keys[i] = .file;
+                        if (!item.verify) {
+                            message = "Saved (this provider has nothing ymir can check it with)";
+                        }
+                        break;
+                    }
+                }
+                runner.fill_scripted_providers(.{ .set = index }, message);
+            },
+            .remove => |index| {
+                const target_id = page.id(index);
+                for (SCRIPTED_PROVIDERS, 0..) |item, i| {
+                    if (std.mem.eql(u8, item.id, target_id)) {
+                        runner.scripted_provider_keys[i] = .none;
+                        break;
+                    }
+                }
+                runner.fill_scripted_providers(.{ .remove = index }, "Key removed");
+            },
+            .custom_save => {
+                const url = page.custom_url();
+                const name = page.custom_name();
+                if (std.mem.find(u8, url, "127.0.0.1:9") != null or
+                    (!std.mem.startsWith(u8, url, "http://") and
+                        !std.mem.startsWith(u8, url, "https://")))
+                {
+                    page.refused("The provider refused it (connection refused)");
+                    return;
+                }
+                if (runner.scripted_custom_count < runner.scripted_custom_names.len) {
+                    const slot = runner.scripted_custom_count;
+                    const n_take = @min(name.len, runner.scripted_custom_names[slot].len);
+                    const u_take = @min(url.len, runner.scripted_custom_urls[slot].len);
+                    @memcpy(runner.scripted_custom_names[slot][0..n_take], name[0..n_take]);
+                    runner.scripted_custom_name_lens[slot] = @intCast(n_take);
+                    @memcpy(runner.scripted_custom_urls[slot][0..u_take], url[0..u_take]);
+                    runner.scripted_custom_url_lens[slot] = @intCast(u_take);
+                    runner.scripted_custom_count += 1;
+                }
+                runner.fill_scripted_providers(.custom_save, "Checked and saved");
+            },
+            .custom_remove => {
+                const target = page.custom_remove_name();
+                var write: u8 = 0;
+                for (0..runner.scripted_custom_count) |i| {
+                    const len = runner.scripted_custom_name_lens[i];
+                    const existing = runner.scripted_custom_names[i][0..len];
+                    if (std.mem.eql(u8, existing, target)) continue;
+                    if (write != i) {
+                        runner.scripted_custom_names[write] = runner.scripted_custom_names[i];
+                        runner.scripted_custom_name_lens[write] = len;
+                        runner.scripted_custom_urls[write] = runner.scripted_custom_urls[i];
+                        const url_len = runner.scripted_custom_url_lens[i];
+                        runner.scripted_custom_url_lens[write] = url_len;
+                    }
+                    write += 1;
+                }
+                runner.fill_scripted_providers(.custom_remove, "Removed");
+            },
+            .models => page.fill_models(.{ .models = &.{}, .message = "" }),
+            .sign_in, .cancel, .sign_out => page.refused("No open session"),
+        }
     }
 
     /// An armed `agent-fail` refuses this command: the composer shows the error.
@@ -4090,6 +4221,7 @@ pub fn run(
     app.pulls.project = true;
     app.terminals.available = @import("TerminalRuntime.zig").supported;
     app.set_project_root(project_root);
+    app.set_project(std.fs.path.basename(project_root));
     if (!options.real) {
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }

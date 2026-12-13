@@ -6,7 +6,6 @@ audit_usage_weekly_only: 2026-12-04 product-defect: audit: F3b (ui-audit-1204.md
 a11y_keys_commits: 2026-11-22 product-defect: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_menus: 2026-12-03 script-timing: subagents fixture runs; fails at line 9: still drawn after 5000 ms
 a11y_keys_tips: 2026-11-22 product-defect: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
-bash_progress: 2026-12-03 product-defect: the running bash row does not draw the tool_execution_status line: does not draw "=Checks 1/3 · agent" (line 10)
 bash_progress_nested: 2026-11-22 product-defect: does not draw "2 retained calls" (line 10)
 breadcrumb: 2026-12-03 product-defect: subagents fixture runs; fails at line 8: not drawn: "=launch" #1
 btw_tabs: 2026-12-05 product-defect: /btw opens via Cmd+N, but running subagents do not auto-open center tabs (line 17: item 2 is not right of the one before, 67 <= 320.5); later also needs acp_delegate tabs and Oracle center tab
@@ -19,8 +18,6 @@ context_reduction_estimates: 2026-11-22 product-defect: does not draw "History s
 diff_copy: 2026-11-22 product-defect: does not draw "a.txt" (line 18)
 diff_files: 2026-11-22 product-defect: does not draw "a.txt" (line 18)
 diff_select: 2026-11-22 product-defect: does not draw "a.txt" (line 20)
-error_line: 2026-11-22 product-defect: does not draw "retry 1/10: 502 · upstream/network reset" (line 10)
-first_run: 2026-12-03 product-defect: the empty timeline draws only "Send a prompt to start": no project name and no "No model provider is set up yet" notice with Set up a provider (line 5)
 footers: 2026-11-22 product-defect: does not draw "what time is it" (line 18)
 grammars_notice: 2026-11-22 real-resource: needs host state: grammars
 images: 2026-12-03 real-resource: needs a fixture: no images builder in tools/gate/headless_fixture.zig (the session with the images is not made): does not draw "Done." (line 7)
@@ -37,7 +34,6 @@ out_links: 2026-11-22 product-defect: timeline: the tool row of a command: does 
 palette_actions: 2026-11-22 product-defect: the Actions menu: does not draw "Actions" (line 5)
 panel_keep_subagent: 2026-12-03 product-defect: subagents fixture runs; fails at line 9: not drawn: "a01.txt" #1
 plugins_client: 2026-11-22 product-defect: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
-providers: 2026-12-03 product-defect: Settings → Providers stays at "Loading…": does not draw "=Add a provider" (line 8)
 qa2_bg_events: 2026-11-22 product-defect: timeline: no ask_user card (=Block, line 20)
 qa2_narrow: 2026-11-22 product-defect: sidebar: no search field: does not draw "Search" (line 7)
 qa_agent_exit: 2026-11-22 product-defect: timeline: the Working-for status: does not draw "Working for" (line 21)

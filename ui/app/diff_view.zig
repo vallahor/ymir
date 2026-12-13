@@ -393,8 +393,9 @@ pub const DiffView = struct {
     /// The tabs that drag a panel to another dock place: Main (the chat) and the panel tab.
     dock_main: ymui.Id = .none,
     dock_views: ymui.Id = .none,
+    /// Horizontal scroll state of the center tab strip when tabs overflow.
+    center_tabs_scroll: @import("tabs.zig").StripScroll = .{},
     files_list: std.ArrayList(File) = .empty,
-    /// Slice view over `files_list.items` for direct indexing by callers and tests.
     files: []File = &.{},
     count: u32 = 0,
     paths_buf: std.ArrayList(u8) = .empty,
@@ -1062,12 +1063,184 @@ pub fn main_strip(
     sizes: Sizes,
     app: *App,
     underlined: bool,
+    width: f32,
 ) Error!bool {
-    try strip_begin(ctx, sizes, "center_tabs");
+    const StripScroll = @import("tabs.zig").StripScroll;
+    const subagents_max = @import("subagent_tabs.zig").SUBAGENTS_MAX;
     const active = app.active_subagent_tab();
     const btw_on = app.btw_active();
     const btw_shown = app.btw_tab();
+    const sub_count = app.subagent_tab_count();
+    const pixels = ctx.metrics.unit == .pixel;
+
     view.dock_main = try ctx.make_id(@src(), .none);
+    const btw_id = if (btw_shown) try ctx.make_id(@src(), .none) else ymui.Id.none;
+    var ids: [subagents_max]ymui.Id = undefined;
+    for (0..sub_count) |i| {
+        const subagent: u32 = @intCast(i);
+        // Use the session identity: a fresh roster may assign the subagent another index.
+        ids[i] = try ctx.make_id(@src(), .{
+            .number = app.subagents.view_keys[app.subagents.index_at(subagent)],
+        });
+    }
+
+    const strip_id = try ctx.make_id(@src(), .none);
+    const tab_gap: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.tab_gap)) else 0;
+    const tab_chrome = Tab.chrome(.of(&ctx.metrics));
+
+    // Measure each tab's start/width using last frame's box (falling back to chrome + text).
+    var starts: [subagents_max + 2]f32 = undefined;
+    var widths: [subagents_max + 2]f32 = undefined;
+    var tab_count: usize = 0;
+    var cursor_x: f32 = 0;
+
+    const main_w = if (ctx.box_of(view.dock_main)) |b|
+        b.width
+    else
+        tab_chrome + ctx.text_size(.small, "Main").width;
+    starts[tab_count] = cursor_x;
+    widths[tab_count] = main_w;
+    cursor_x += main_w + tab_gap;
+    tab_count += 1;
+
+    if (btw_shown) {
+        const btw_w = if (ctx.box_of(btw_id)) |b|
+            b.width
+        else
+            tab_chrome + ctx.text_size(.small, "/btw").width;
+        starts[tab_count] = cursor_x;
+        widths[tab_count] = btw_w;
+        cursor_x += btw_w + tab_gap;
+        tab_count += 1;
+    }
+
+    // Account for the `+` launcher button between Main/btw and subagent tabs.
+    const plus_w: f32 = if (pixels) sizes.strip_button + tab_gap else 2;
+    cursor_x += plus_w;
+
+    for (0..sub_count) |i| {
+        const subagent: u32 = @intCast(i);
+        var title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
+        var label_buf: [SUBAGENT_TAB_BYTES_MAX]u8 = undefined;
+        const caption = subagent_tab_caption(
+            app.subagent_tab_display_title(subagent, &title_buf),
+            &label_buf,
+        );
+        const w = if (ctx.box_of(ids[i])) |b|
+            b.width
+        else
+            tab_chrome + ctx.text_size(.small, caption).width;
+        starts[tab_count] = cursor_x;
+        widths[tab_count] = w;
+        cursor_x += w + tab_gap;
+        tab_count += 1;
+    }
+    const content_width = @max(@as(f32, 0), cursor_x - tab_gap);
+    const strip_width = if (pixels and width > 0)
+        width
+    else if (ctx.box_of(strip_id)) |b|
+        b.width
+    else
+        content_width;
+    const overflow = pixels and strip_width > 0 and content_width > strip_width + 0.5;
+    const active_slot: u32 = if (active) |sub_idx|
+        sub_idx + (if (btw_shown) @as(u32, 2) else 1)
+    else if (btw_on and btw_shown)
+        1
+    else
+        0;
+    var scroll = &view.center_tabs_scroll;
+    const btn_step = sizes.strip_button + tab_gap;
+    var viewport_width = strip_width;
+    if (overflow) {
+        // Reserve room for any visible scroll chevron buttons at the edges.
+        const tentative_left = scroll.offset > 0.5;
+        const tentative_right = scroll.offset + strip_width < content_width - 0.5;
+        const reserved = (if (tentative_left) btn_step else 0) +
+            (if (tentative_right) btn_step else 0);
+        viewport_width = @max(@as(f32, 1), strip_width - reserved);
+        scroll.offset = StripScroll.clamp(scroll.offset, content_width, viewport_width);
+
+        if (scroll.last_active != active_slot or scroll.last_count != tab_count) {
+            scroll.offset = StripScroll.reveal(
+                starts[0..tab_count],
+                widths[0..tab_count],
+                content_width,
+                viewport_width,
+                scroll.offset,
+                active_slot,
+            );
+        }
+        if (ctx.target_of(strip_id)) |target| {
+            for (ctx.frame_events()) |*event| {
+                if (event.data != .wheel or ctx.match(event, target, @src()) != .yes) continue;
+                const delta = StripScroll.wheel_step(
+                    event.data.wheel.delta.x,
+                    event.data.wheel.delta.y,
+                    app.client_settings.tabs_wheel_reverse,
+                );
+                if (delta != 0) {
+                    const next = StripScroll.clamp(
+                        scroll.offset + delta,
+                        content_width,
+                        viewport_width,
+                    );
+                    if (next != scroll.offset) {
+                        scroll.offset = next;
+                        ctx.refresh(@src());
+                    }
+                    ctx.handle(event, @src());
+                }
+            }
+        }
+    } else {
+        scroll.offset = 0;
+    }
+    scroll.last_active = active_slot;
+    scroll.last_count = @intCast(tab_count);
+
+    const show_left = overflow and scroll.offset > 0.5;
+    const show_right = overflow and scroll.offset + viewport_width < content_width - 0.5;
+
+    const outline = Tab.outline(ctx);
+    var outer_tree = elements.open(ctx);
+    defer outer_tree.close();
+    var strip = try outer_tree.begin(ctx, div().with_id(strip_id).tag("center_tabs")
+        .w(if (pixels and width > 0) .{ .fixed = strip_width } else .grow)
+        .h(.{ .fixed = sizes.strip }).bg(if (pixels) .tab_bar else .none)
+        .border(if (outline) .hairline else .none).border_color(.tab_outline)
+        .border_sides(.{ .left = false, .top = false, .right = false }).overlay_border()
+        .items_end());
+    defer strip.end(ctx);
+    if (show_left) {
+        var btn_box = try strip.begin(ctx, div().at(@src()).h(.{ .fixed = sizes.tab_height })
+            .items_center());
+        if (try square(
+            ctx,
+            @src(),
+            .chevron_left,
+            sizes.strip_button,
+            false,
+            false,
+            "tabs_scroll_left",
+        )) {
+            scroll.offset = StripScroll.step_prev(
+                starts[0..tab_count],
+                widths[0..tab_count],
+                content_width,
+                viewport_width,
+                scroll.offset,
+            );
+            ctx.refresh(@src());
+        }
+        btn_box.end(ctx);
+    }
+
+    var viewport = try strip.begin(ctx, if (overflow)
+        div().at(@src()).w(.{ .fixed = viewport_width }).h(.{ .fixed = sizes.tab_height })
+            .gap(.tab_gap).overflow_x_hidden().child_offset(-scroll.offset, 0)
+    else
+        div().at(@src()).w(.grow).h(.{ .fixed = sizes.tab_height }).gap(.tab_gap));
     {
         var tree = elements.open(ctx);
         defer tree.close();
@@ -1085,7 +1258,6 @@ pub fn main_strip(
         if (active != null or btw_on) ctx.refresh(@src());
     }
     if (btw_shown) {
-        const btw_id = try ctx.make_id(@src(), .none);
         {
             var tree = elements.open(ctx);
             defer tree.close();
@@ -1114,14 +1286,9 @@ pub fn main_strip(
     const picked = try view_launcher(view, ctx, sizes, .center, app, &app.terminals);
     var act: TabAction = .none;
     var index: u32 = 0;
-    var ids: [@import("subagent_tabs.zig").SUBAGENTS_MAX]ymui.Id = undefined;
-    for (0..app.subagent_tab_count()) |i| {
+    for (0..sub_count) |i| {
         const subagent: u32 = @intCast(i);
         var buf: [TAG_BYTES_MAX]u8 = undefined;
-        // Use the session identity: a fresh roster may assign the subagent another index.
-        ids[i] = try ctx.make_id(@src(), .{
-            .number = app.subagents.view_keys[app.subagents.index_at(subagent)],
-        });
         var title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
         var label_buf: [SUBAGENT_TAB_BYTES_MAX]u8 = undefined;
         const pinned = app.subagent_tab_pinned(subagent);
@@ -1153,8 +1320,33 @@ pub fn main_strip(
             index = subagent;
         }
     }
-    try drop_subagent(ctx, app, ids[0..app.subagent_tab_count()]);
-    strip_end(ctx);
+    try drop_subagent(ctx, app, ids[0..sub_count]);
+    viewport.end(ctx);
+
+    if (show_right) {
+        var btn_box = try strip.begin(ctx, div().at(@src()).h(.{ .fixed = sizes.tab_height })
+            .items_center());
+        if (try square(
+            ctx,
+            @src(),
+            .chevron_right,
+            sizes.strip_button,
+            false,
+            false,
+            "tabs_scroll_right",
+        )) {
+            scroll.offset = StripScroll.step_next(
+                starts[0..tab_count],
+                widths[0..tab_count],
+                content_width,
+                viewport_width,
+                scroll.offset,
+            );
+            ctx.refresh(@src());
+        }
+        btn_box.end(ctx);
+    }
+
     // The tab list must stay valid until all its elements close.
     switch (act) {
         .none => return picked,
