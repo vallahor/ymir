@@ -10568,11 +10568,11 @@ fn record_single_file_edit_map(
         try store.read_history.record_tool_edit(
             store_gpa,
             after_id.canonical_path,
+            before_id.bytes,
             after_id.bytes,
             after_id.mtime_ns,
             hunks,
         );
-    } else if (after_id.lines.len > 0 and hunks.len > 0) {
         // File had no prior read_history entry: record the edited post-edit line spans so
         // follow-up edits on this region do not warn again and external changes are caught.
         const after_total: u32 = @intCast(after_id.lines.len);

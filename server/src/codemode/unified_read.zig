@@ -99,6 +99,9 @@ pub const ReadHistory = struct {
         call_num: u32,
     };
 
+    /// Maximum lines hashed per tracked file for prefix-unchanged edit authorization (~512 KiB).
+    const LINE_HASHES_MAX: usize = 65_536;
+
     const FileRecord = struct {
         valid: bool = false,
         has_edit_state: bool = false,
@@ -122,6 +125,13 @@ pub const ReadHistory = struct {
         view_shown: std.ArrayList(LineRange) = .empty,
         edit_hunks: std.ArrayList(LineHunk) = .empty,
         written_ranges: std.ArrayList(LineRange) = .empty,
+        /// Per-line hashes (including trailing `\n`) for the snapshot backing `shown`.
+        line_hashes: std.ArrayList(u64) = .empty,
+        /// Per-line hashes (including trailing `\n`) for the post-edit snapshot.
+        edit_line_hashes: std.ArrayList(u64) = .empty,
+        /// Last valid authorized ranges + line hashes preserved across single-file `invalidate`.
+        stale_shown: std.ArrayList(LineRange) = .empty,
+        stale_line_hashes: std.ArrayList(u64) = .empty,
     };
 
     pub fn deinit(self: *ReadHistory, gpa: Allocator) void {
@@ -134,11 +144,14 @@ pub const ReadHistory = struct {
             entry.value_ptr.view_shown.deinit(gpa);
             entry.value_ptr.edit_hunks.deinit(gpa);
             entry.value_ptr.written_ranges.deinit(gpa);
+            entry.value_ptr.line_hashes.deinit(gpa);
+            entry.value_ptr.edit_line_hashes.deinit(gpa);
+            entry.value_ptr.stale_shown.deinit(gpa);
+            entry.value_ptr.stale_line_hashes.deinit(gpa);
         }
         self.files.deinit(gpa);
         self.* = .{};
     }
-
     /// Starts a new codemode call in this session and returns its 1-based call number.
     pub fn begin_call(self: *ReadHistory) u32 {
         self.call_seq += 1;
@@ -163,12 +176,30 @@ pub const ReadHistory = struct {
             rec.view_shown.clearRetainingCapacity();
             rec.edit_hunks.clearRetainingCapacity();
             rec.written_ranges.clearRetainingCapacity();
+            rec.line_hashes.clearRetainingCapacity();
+            rec.edit_line_hashes.clearRetainingCapacity();
+            rec.stale_shown.clearRetainingCapacity();
+            rec.stale_line_hashes.clearRetainingCapacity();
         }
     }
 
-    /// Invalidates a single file's shown state immediately (on write or external invalidation).
+    /// Invalidates a single file's shown state immediately (on write or external invalidation),
+    /// retaining its last authorized ranges and per-line hashes so edits strictly above later
+    /// changes remain safe without re-reading.
     pub fn invalidate(self: *ReadHistory, canonical_path: []const u8) void {
         if (self.files.getPtr(canonical_path)) |rec| {
+            if (rec.valid and rec.shown.items.len > 0 and rec.line_hashes.items.len > 0) {
+                std.mem.swap(std.ArrayList(LineRange), &rec.stale_shown, &rec.shown);
+                std.mem.swap(std.ArrayList(u64), &rec.stale_line_hashes, &rec.line_hashes);
+            } else if (rec.has_edit_state and rec.written_ranges.items.len > 0 and
+                rec.edit_line_hashes.items.len > 0)
+            {
+                std.mem.swap(std.ArrayList(LineRange), &rec.stale_shown, &rec.written_ranges);
+                std.mem.swap(std.ArrayList(u64), &rec.stale_line_hashes, &rec.edit_line_hashes);
+            } else {
+                rec.stale_shown.clearRetainingCapacity();
+                rec.stale_line_hashes.clearRetainingCapacity();
+            }
             rec.valid = false;
             rec.has_edit_state = false;
             rec.dedup_call_num = 0;
@@ -178,9 +209,10 @@ pub const ReadHistory = struct {
             rec.view_shown.clearRetainingCapacity();
             rec.edit_hunks.clearRetainingCapacity();
             rec.written_ranges.clearRetainingCapacity();
+            rec.line_hashes.clearRetainingCapacity();
+            rec.edit_line_hashes.clearRetainingCapacity();
         }
     }
-
     /// Removes `read{}` dedup entries recorded during `call_num` (used when a call's output was
     /// truncated or spilled so a subsequent `read{}` does not hide lines the model never saw).
     pub fn invalidate_dedup_call(self: *ReadHistory, call_num: u32) void {
@@ -312,14 +344,17 @@ pub const ReadHistory = struct {
                 rec.view_shown.clearRetainingCapacity();
                 rec.edit_hunks.clearRetainingCapacity();
                 rec.written_ranges.clearRetainingCapacity();
+                rec.edit_line_hashes.clearRetainingCapacity();
+                rec.stale_shown.clearRetainingCapacity();
+                rec.stale_line_hashes.clearRetainingCapacity();
                 rec.has_edit_state = false;
                 rec.has_edit_digest = false;
                 rec.valid = true;
                 rec.sha256 = digest;
                 rec.size = bytes.len;
                 rec.mtime_ns = mtime_ns;
+                try hash_lines_into(gpa, &rec.line_hashes, bytes);
             }
-            rec.total_lines = total_lines;
             rec.call_num = call_num;
             for (ranges) |r| {
                 if (r.first > 0 and r.last >= r.first) try rec.shown.append(gpa, r);
@@ -363,7 +398,9 @@ pub const ReadHistory = struct {
             rec.shown.deinit(gpa);
             rec.dedup_shown.deinit(gpa);
             rec.dedup_entries.deinit(gpa);
+            rec.line_hashes.deinit(gpa);
         }
+        try hash_lines_into(gpa, &rec.line_hashes, bytes);
         for (ranges) |r| {
             if (r.first > 0 and r.last >= r.first) try rec.shown.append(gpa, r);
         }
@@ -396,6 +433,7 @@ pub const ReadHistory = struct {
         self: *ReadHistory,
         gpa: Allocator,
         canonical_path: []const u8,
+        before_bytes: []const u8,
         new_bytes: []const u8,
         new_mtime_ns: ?i96,
         hunks: []const LineHunk,
@@ -403,6 +441,11 @@ pub const ReadHistory = struct {
         const rec = self.files.getPtr(canonical_path) orelse return;
         if (!rec.valid and !rec.has_edit_state) return;
         if (rec.valid) {
+            const before_sha = sha256_bytes(before_bytes);
+            if (rec.size != before_bytes.len or !std.mem.eql(u8, &rec.sha256, &before_sha)) {
+                const prefix = unchanged_prefix_lines(rec.line_hashes.items, before_bytes);
+                clamp_ranges_max(&rec.shown, prefix);
+            }
             rec.view_shown.clearRetainingCapacity();
             try rec.view_shown.appendSlice(gpa, rec.shown.items);
             rec.shown.clearRetainingCapacity();
@@ -411,17 +454,29 @@ pub const ReadHistory = struct {
             rec.dedup_call_num = 0;
             rec.edit_hunks.clearRetainingCapacity();
             rec.written_ranges.clearRetainingCapacity();
+            rec.line_hashes.clearRetainingCapacity();
+            rec.stale_shown.clearRetainingCapacity();
+            rec.stale_line_hashes.clearRetainingCapacity();
             rec.valid = false;
             rec.has_edit_state = true;
+        } else {
+            const before_sha = sha256_bytes(before_bytes);
+            if (rec.edit_size != before_bytes.len or
+                !std.mem.eql(u8, &rec.edit_sha256, &before_sha))
+            {
+                const prefix = unchanged_prefix_lines(rec.edit_line_hashes.items, before_bytes);
+                clamp_ranges_max(&rec.written_ranges, prefix);
+                clamp_view_shown_by_prefix(&rec.view_shown, rec.edit_hunks.items, prefix);
+            }
         }
         try rec.edit_hunks.appendSlice(gpa, hunks);
         try update_written_ranges(gpa, &rec.written_ranges, hunks);
+        try hash_lines_into(gpa, &rec.edit_line_hashes, new_bytes);
         rec.has_edit_digest = true;
         rec.edit_sha256 = sha256_bytes(new_bytes);
         rec.edit_size = new_bytes.len;
         rec.edit_mtime_ns = new_mtime_ns;
     }
-
     fn update_written_ranges(
         gpa: Allocator,
         ranges: *std.ArrayList(LineRange),
@@ -496,32 +551,41 @@ pub const ReadHistory = struct {
     ) EditRangeResolution {
         const rec = self.files.getPtr(canonical_path) orelse return .not_shown;
         if (rec.valid and rec.shown.items.len > 0) {
-            if (!record_matches(rec, bytes, mtime_ns)) {
-                rec.valid = false;
-                rec.has_edit_state = false;
-                rec.shown.clearRetainingCapacity();
-                return .changed;
-            }
-            for (rec.shown.items) |r| {
-                if (r.first <= first and last <= r.last) {
-                    return .{ .exact = .{ .first = first, .last = last } };
+            const matched = record_matches(rec, bytes, mtime_ns);
+            const prefix: u32 = if (matched)
+                std.math.maxInt(u32)
+            else
+                unchanged_prefix_lines(rec.line_hashes.items, bytes);
+            if (last <= prefix) {
+                for (rec.shown.items) |r| {
+                    if (r.first <= first and last <= r.last) {
+                        return .{ .exact = .{ .first = first, .last = last } };
+                    }
                 }
+                return .not_shown;
             }
-            return .not_shown;
+            rec.valid = false;
+            rec.has_edit_state = false;
+            rec.shown.clearRetainingCapacity();
+            rec.line_hashes.clearRetainingCapacity();
+            rec.stale_shown.clearRetainingCapacity();
+            rec.stale_line_hashes.clearRetainingCapacity();
+            return .changed;
         }
         if (rec.has_edit_state and
             (rec.view_shown.items.len > 0 or rec.written_ranges.items.len > 0))
         {
-            if (!edit_matches(rec, bytes, mtime_ns)) {
-                rec.has_edit_state = false;
-                rec.view_shown.clearRetainingCapacity();
-                rec.edit_hunks.clearRetainingCapacity();
-                rec.written_ranges.clearRetainingCapacity();
-                return .changed;
-            }
+            const matched = edit_matches(rec, bytes, mtime_ns);
+            const prefix: u32 = if (matched)
+                std.math.maxInt(u32)
+            else
+                unchanged_prefix_lines(rec.edit_line_hashes.items, bytes);
             for (rec.written_ranges.items) |r| {
                 if (r.first <= first and last <= r.last) {
-                    return .{ .exact = .{ .first = first, .last = last } };
+                    if (last <= prefix) {
+                        return .{ .exact = .{ .first = first, .last = last } };
+                    }
+                    break;
                 }
             }
             var covered = false;
@@ -531,35 +595,69 @@ pub const ReadHistory = struct {
                     break;
                 }
             }
-            if (!covered) return .not_shown;
-            var cur_first: u32 = first;
-            var cur_last: u32 = last;
-            for (rec.edit_hunks.items) |h| {
-                if (h.old_count == 0) {
-                    if (h.old_start <= cur_first) {
-                        cur_first += h.new_count;
-                        cur_last += h.new_count;
-                    } else if (h.old_start <= cur_last) {
-                        return .touched;
-                    }
-                } else {
-                    const h_end = h.old_start + h.old_count - 1;
-                    if (h_end < cur_first) {
-                        const delta: i64 = @as(i64, h.new_count) - @as(i64, h.old_count);
-                        cur_first = @intCast(@as(i64, cur_first) + delta);
-                        cur_last = @intCast(@as(i64, cur_last) + delta);
-                    } else if (h.old_start <= cur_last) {
-                        return .touched;
+            if (covered) {
+                var cur_first: u32 = first;
+                var cur_last: u32 = last;
+                var touched = false;
+                for (rec.edit_hunks.items) |h| {
+                    if (h.old_count == 0) {
+                        if (h.old_start <= cur_first) {
+                            cur_first += h.new_count;
+                            cur_last += h.new_count;
+                        } else if (h.old_start <= cur_last) {
+                            touched = true;
+                            break;
+                        }
+                    } else {
+                        const h_end = h.old_start + h.old_count - 1;
+                        if (h_end < cur_first) {
+                            const delta: i64 = @as(i64, h.new_count) - @as(i64, h.old_count);
+                            cur_first = @intCast(@as(i64, cur_first) + delta);
+                            cur_last = @intCast(@as(i64, cur_last) + delta);
+                        } else if (h.old_start <= cur_last) {
+                            touched = true;
+                            break;
+                        }
                     }
                 }
+                if (touched) {
+                    if (matched) return .touched;
+                } else if (cur_last <= prefix) {
+                    if (cur_first == first and cur_last == last) {
+                        return .{ .exact = .{ .first = cur_first, .last = cur_last } };
+                    }
+                    return .{ .mapped = .{
+                        .orig = .{ .first = first, .last = last },
+                        .mapped = .{ .first = cur_first, .last = cur_last },
+                    } };
+                }
+            } else if (matched) {
+                return .not_shown;
             }
-            if (cur_first == first and cur_last == last) {
-                return .{ .exact = .{ .first = cur_first, .last = cur_last } };
+            if (!matched) {
+                rec.has_edit_state = false;
+                rec.view_shown.clearRetainingCapacity();
+                rec.edit_hunks.clearRetainingCapacity();
+                rec.written_ranges.clearRetainingCapacity();
+                rec.edit_line_hashes.clearRetainingCapacity();
+                rec.stale_shown.clearRetainingCapacity();
+                rec.stale_line_hashes.clearRetainingCapacity();
+                return .changed;
             }
-            return .{ .mapped = .{
-                .orig = .{ .first = first, .last = last },
-                .mapped = .{ .first = cur_first, .last = cur_last },
-            } };
+            return .not_shown;
+        }
+        if (rec.stale_shown.items.len > 0 and rec.stale_line_hashes.items.len > 0) {
+            const prefix = unchanged_prefix_lines(rec.stale_line_hashes.items, bytes);
+            if (last <= prefix) {
+                for (rec.stale_shown.items) |r| {
+                    if (r.first <= first and last <= r.last) {
+                        return .{ .exact = .{ .first = first, .last = last } };
+                    }
+                }
+                return .not_shown;
+            }
+            rec.stale_shown.clearRetainingCapacity();
+            rec.stale_line_hashes.clearRetainingCapacity();
         }
         if (!rec.ever_shown) return .not_shown;
         const expected_size = if (rec.has_edit_digest) rec.edit_size else rec.size;
@@ -589,6 +687,78 @@ pub const ReadHistory = struct {
         }
         const digest = sha256_bytes(bytes);
         return std.mem.eql(u8, &rec.edit_sha256, &digest);
+    }
+
+    fn hash_lines_into(
+        gpa: Allocator,
+        out: *std.ArrayList(u64),
+        bytes: []const u8,
+    ) Allocator.Error!void {
+        out.clearRetainingCapacity();
+        var pos: usize = 0;
+        while (pos < bytes.len) {
+            if (out.items.len >= LINE_HASHES_MAX) {
+                out.clearRetainingCapacity();
+                return;
+            }
+            const nl = std.mem.findScalarPos(u8, bytes, pos, '\n');
+            const end = if (nl) |idx| idx + 1 else bytes.len;
+            try out.append(gpa, std.hash.Wyhash.hash(0, bytes[pos..end]));
+            pos = end;
+        }
+    }
+
+    fn unchanged_prefix_lines(saved: []const u64, bytes: []const u8) u32 {
+        if (saved.len == 0) return 0;
+        var pos: usize = 0;
+        var matched: u32 = 0;
+        while (pos < bytes.len and matched < saved.len) {
+            const nl = std.mem.findScalarPos(u8, bytes, pos, '\n');
+            const end = if (nl) |idx| idx + 1 else bytes.len;
+            if (std.hash.Wyhash.hash(0, bytes[pos..end]) != saved[matched]) break;
+            matched += 1;
+            pos = end;
+        }
+        return matched;
+    }
+
+    fn clamp_ranges_max(ranges: *std.ArrayList(LineRange), max_line: u32) void {
+        if (max_line == 0) {
+            ranges.clearRetainingCapacity();
+            return;
+        }
+        var write_idx: usize = 0;
+        for (ranges.items) |r| {
+            if (r.first > max_line) continue;
+            ranges.items[write_idx] = .{
+                .first = r.first,
+                .last = @min(r.last, max_line),
+            };
+            write_idx += 1;
+        }
+        ranges.shrinkRetainingCapacity(write_idx);
+    }
+
+    fn clamp_view_shown_by_prefix(
+        view_shown: *std.ArrayList(LineRange),
+        hunks: []const LineHunk,
+        max_post_line: u32,
+    ) void {
+        var cap: i64 = max_post_line;
+        var idx: usize = hunks.len;
+        while (idx > 0) {
+            idx -= 1;
+            const h = hunks[idx];
+            const h_start: i64 = h.old_start;
+            const h_new_end: i64 = h_start + h.new_count;
+            if (cap < h_start) continue;
+            if (cap < h_new_end) {
+                cap = h_start - 1;
+            } else {
+                cap -= @as(i64, h.new_count) - @as(i64, h.old_count);
+            }
+        }
+        clamp_ranges_max(view_shown, if (cap <= 0) 0 else @intCast(cap));
     }
 };
 
@@ -2767,11 +2937,11 @@ test "unified_read: ReadHistory untouched invalidation, written_ranges, and exte
     try hist.record_tool_edit(
         gpa,
         "/ws/a.zig",
+        v1,
         v2,
         102,
         &.{.{ .old_start = 2, .old_count = 2, .new_count = 4 }},
     );
-    // Immediate follow-up edit inside newly written lines 2-5 resolves as exact.
     try testing.expectEqual(
         EditRangeResolution{ .exact = .{ .first = 3, .last = 4 } },
         hist.resolve_edit_range("/ws/a.zig", v2, 102, 3, 4),
@@ -2793,6 +2963,67 @@ test "unified_read: ReadHistory untouched invalidation, written_ranges, and exte
     try testing.expectEqual(
         EditRangeResolution.changed,
         hist.resolve_edit_range("/ws/a.zig", v_ext, 103, 3, 4),
+    );
+}
+
+test "unified_read: ReadHistory allows positional edit when changes occur strictly after requested lines" {
+    const gpa = testing.allocator;
+    var hist: ReadHistory = .{};
+    defer hist.deinit(gpa);
+
+    const v1 = "l1\nl2\nl3\nl4\nl5\nl6\n";
+    try hist.record_shown(gpa, "/ws/a.zig", v1, 100, 6, 1, &.{.{ .first = 1, .last = 6 }});
+
+    // External change on line 5 leaves lines 1-4 byte-for-byte identical.
+    const v_tail_changed = "l1\nl2\nl3\nl4\nCHANGED5\nl6\n";
+    try testing.expectEqual(
+        EditRangeResolution{ .exact = .{ .first = 2, .last = 4 } },
+        hist.resolve_edit_range("/ws/a.zig", v_tail_changed, 101, 2, 4),
+    );
+    // Requesting line 5 (at the changed line) or line 6 (after it) still refuses with .changed.
+    try testing.expectEqual(
+        EditRangeResolution.changed,
+        hist.resolve_edit_range("/ws/a.zig", v_tail_changed, 101, 5, 5),
+    );
+
+    // Changing line 2's terminator (EOF vs \n) invalidates line 2, while line 1 remains safe.
+    const no_nl = "l1\nl2";
+    const with_nl = "l1\nl2\nl3\n";
+    try hist.record_shown(gpa, "/ws/b.zig", no_nl, 200, 2, 2, &.{.{ .first = 1, .last = 2 }});
+    try testing.expectEqual(
+        EditRangeResolution{ .exact = .{ .first = 1, .last = 1 } },
+        hist.resolve_edit_range("/ws/b.zig", with_nl, 201, 1, 1),
+    );
+    try testing.expectEqual(
+        EditRangeResolution.changed,
+        hist.resolve_edit_range("/ws/b.zig", with_nl, 201, 2, 2),
+    );
+
+    // After a tool edit + later external formatting below the target, editing above succeeds,
+    // and record_tool_edit trims lines past the external change so they cannot be authorized later.
+    try hist.record_shown(gpa, "/ws/c.zig", v1, 300, 6, 3, &.{.{ .first = 1, .last = 6 }});
+    const c_after_ext = "l1\nl2\nl3\nl4\nFMT5\nl6\n";
+    try testing.expectEqual(
+        EditRangeResolution{ .exact = .{ .first = 1, .last = 2 } },
+        hist.resolve_edit_range("/ws/c.zig", c_after_ext, 301, 1, 2),
+    );
+    const c_after_edit = "L1\nL2\nl3\nl4\nFMT5\nl6\n";
+    try hist.record_tool_edit(
+        gpa,
+        "/ws/c.zig",
+        c_after_ext,
+        c_after_edit,
+        302,
+        &.{.{ .old_start = 1, .old_count = 2, .new_count = 2 }},
+    );
+    // Line 3-4 (still before FMT5) stay exact; line 5-6 (at/after FMT5) were trimmed to .not_shown.
+    try testing.expectEqual(
+        EditRangeResolution{ .exact = .{ .first = 3, .last = 4 } },
+        hist.resolve_edit_range("/ws/c.zig", c_after_edit, 302, 3, 4),
+    );
+    try testing.expectEqual(
+        EditRangeResolution.not_shown,
+        hist.resolve_edit_range("/ws/c.zig", c_after_edit, 302, 5, 5),
     );
 }
 

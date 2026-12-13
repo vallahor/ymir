@@ -9743,7 +9743,6 @@ test "codemode edit and grep: scoped read invalidation, refusal retry, and grep 
     try testing.expect(!f_ed2.is_error);
     const f_chk = try tree.run("text(read{path='follow.txt', whole=true})");
     try testing.expectEqualStrings("f1\nw1\nW2_FIX\nW3_FIX\nw4\nf4\nf5\n", f_chk.text);
-
     // 4. grep({...}, {structured=true}) exposes .rows equal to .items on native grep route.
     const gr = try tree.run(
         \\local g = grep({pattern='W2_FIX', path='follow.txt', context=1}, {structured=true})
@@ -9755,6 +9754,37 @@ test "codemode edit and grep: scoped read invalidation, refusal retry, and grep 
     try testing.expectEqualStrings("ok", gr.text);
 }
 
+test "codemode edit: allows positional edit when changes occur after requested lines" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "tail.zig",
+        .data = "l1\nl2\nl3\nl4\nl5\nl6\n",
+    });
+    const rd = try tree.run("text(read{path='tail.zig', lines={1, 6}})");
+    try testing.expect(!rd.is_error);
+
+    // External change strictly after line 3 (e.g. formatter or append on line 5).
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "tail.zig",
+        .data = "l1\nl2\nl3\nl4\nEXT5\nl6\n",
+    });
+    const ed_above = try tree.run("text(edit{path='tail.zig', lines={1, 2}, replace='A1\\nA2'})");
+    try testing.expect(!ed_above.is_error);
+    try testing.expect(std.mem.find(u8, ed_above.text, "changed since last read") == null);
+
+    // External change before or at the requested line still refuses with changed since last read.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "tail.zig",
+        .data = "EXT1\nA2\nl3\nl4\nEXT5\nl6\n",
+    });
+    const ed_below = try tree.run("edit{path='tail.zig', lines={3, 4}, replace='B3\\nB4'}");
+    try testing.expect(ed_below.is_error);
+    try expect_has(ed_below.text, "changed since last read");
+}
 test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, and taint guard" {
     var tree: GrepTree = undefined;
     try tree.init();
