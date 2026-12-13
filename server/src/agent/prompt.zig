@@ -27,6 +27,9 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const PROMPT_HEAD = prompts.PROMPT_HEAD;
 pub const PROMPT_HEAD_EDIT = prompts.PROMPT_HEAD_EDIT;
 pub const PROMPT_HEAD_READ = prompts.PROMPT_HEAD_READ;
+pub const PROMPT_HEAD_LEAN = prompts.PROMPT_HEAD_LEAN;
+pub const PROMPT_HEAD_EDIT_LEAN = prompts.PROMPT_HEAD_EDIT_LEAN;
+pub const PROMPT_HEAD_READ_LEAN = prompts.PROMPT_HEAD_READ_LEAN;
 pub const PROMPT_MAIN = prompts.PROMPT_MAIN;
 pub const PROMPT_START_SCOUT = prompts.PROMPT_START_SCOUT;
 pub const PROMPT_STYLE = prompts.PROMPT_STYLE;
@@ -102,24 +105,39 @@ fn with_check_in_edit(comptime head: []const u8) []const u8 {
 const PROMPT_HEAD_CHECK_IN_EDIT = with_check_in_edit(PROMPT_HEAD);
 const PROMPT_HEAD_EDIT_CHECK_IN_EDIT = with_check_in_edit(PROMPT_HEAD_EDIT);
 
+const HeadStyle = enum { standard, check_in_edit, lean };
+
 /// The common head for the role's capabilities: read-only roles get no edit, claim or
 /// delegation text; subagents get no delegation text.
-fn prompt_head_for(comptime role: Role, comptime check_in_edit_call: bool) []const u8 {
-    if (!role.can_edit()) return PROMPT_HEAD_READ;
-    if (!role.can_delegate()) {
-        return if (check_in_edit_call) PROMPT_HEAD_EDIT_CHECK_IN_EDIT else PROMPT_HEAD_EDIT;
+fn prompt_head_for(comptime role: Role, comptime style: HeadStyle) []const u8 {
+    if (!role.can_edit()) {
+        return switch (style) {
+            .lean => PROMPT_HEAD_READ_LEAN,
+            .standard, .check_in_edit => PROMPT_HEAD_READ,
+        };
     }
-    return if (check_in_edit_call) PROMPT_HEAD_CHECK_IN_EDIT else PROMPT_HEAD;
+    if (!role.can_delegate()) {
+        return switch (style) {
+            .lean => PROMPT_HEAD_EDIT_LEAN,
+            .check_in_edit => PROMPT_HEAD_EDIT_CHECK_IN_EDIT,
+            .standard => PROMPT_HEAD_EDIT,
+        };
+    }
+    return switch (style) {
+        .lean => PROMPT_HEAD_LEAN,
+        .check_in_edit => PROMPT_HEAD_CHECK_IN_EDIT,
+        .standard => PROMPT_HEAD,
+    };
 }
 
 fn head_text(
     comptime role: Role,
     comptime line: OutcomeLine,
-    comptime check_in_edit_call: bool,
+    comptime style: HeadStyle,
 ) []const u8 {
     const tpl = if (line == .tpl) "\n" ++ OUTCOME_TPL else "";
     const guide = if (line == .guide and role.can_edit()) PROMPT_GUIDE else "";
-    return prompt_head_for(role, check_in_edit_call) ++
+    return prompt_head_for(role, style) ++
         tpl ++
         role_text(role) ++
         guide ++
@@ -144,13 +162,28 @@ pub fn head_of_variant(
         .tpl
     else
         .none;
-    const check_edit = variant == .check_in_edit_call;
+    const style: HeadStyle = switch (variant) {
+        .check_in_edit_call => .check_in_edit,
+        .lean => .lean,
+        .reference,
+        .batch_reads,
+        .ready_edit,
+        .exact_anchor,
+        .scout_at_search,
+        .shell_pairs,
+        .guide_single_read,
+        .shell_result,
+        => .standard,
+    };
     return switch (role) {
         inline else => |known_role| switch (line) {
-            inline else => |known_line| if (check_edit)
-                comptime head_text(known_role, known_line, true)
-            else
-                comptime head_text(known_role, known_line, false),
+            inline else => |known_line| switch (style) {
+                inline else => |known_style| comptime head_text(
+                    known_role,
+                    known_line,
+                    known_style,
+                ),
+            },
         },
     };
 }
@@ -181,7 +214,7 @@ pub fn shell_head_variant(
 }
 
 /// The head of the main role with the default outcome pieces: fixed text only.
-pub const HEAD_MAIN = head_text(.main, .guide, false);
+pub const HEAD_MAIN = head_text(.main, .guide, .standard);
 
 /// The most instruction files in the tail.
 pub const INSTRUCTIONS_MAX: u32 = 32;
@@ -948,8 +981,43 @@ test "orch-verbs summarize: summarizer role prompt text is pinned" {
     try testing.expect(std.mem.find(u8, head, want_role) != null);
 }
 
-test "agent prompt: subagent role head has canonical role line" {
+test "agent prompt: subagent role head has canonical role line and role-aware done guidance" {
     try testing.expect(std.mem.find(u8, PROMPT_SUBAGENT, "Role: subagent.") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_SUBAGENT, "checks=\"from_run\"") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        PROMPT_SUBAGENT,
+        "using the exact fields required by your role/brief",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        PROMPT_SUBAGENT,
+        "for code/fix roles, host auto-fills checks, red_green, git, and not_checked",
+    ) != null);
+}
+
+test "agent prompt: lean omits glossary and routing while keeping guardrails and role text" {
+    const ref_main = head_of_variant(.main, outcome_pieces.DEFAULT, .reference);
+    const lean_main = head_of_variant(.main, outcome_pieces.DEFAULT, .lean);
+    try testing.expectEqualStrings(head_of(.main, outcome_pieces.DEFAULT), ref_main);
+    try testing.expect(std.mem.find(u8, ref_main, "Ymir Glossary:") != null);
+    try testing.expect(std.mem.find(u8, ref_main, "\nRouting:\n") != null);
+    try testing.expect(std.mem.find(u8, lean_main, "Ymir Glossary:") == null);
+    try testing.expect(std.mem.find(u8, lean_main, "\nRouting:\n") == null);
+    try testing.expect(std.mem.startsWith(u8, lean_main, "Guardrails:\n"));
+    try testing.expect(std.mem.find(u8, lean_main, PROMPT_MAIN) != null);
+    try testing.expect(std.mem.find(u8, lean_main, PROMPT_GUIDE) != null);
+    try testing.expect(std.mem.find(u8, lean_main, PROMPT_STYLE) != null);
+    const saved = ref_main.len - lean_main.len;
+    try testing.expect(saved >= 1100 and saved <= 1500);
+
+    // Subagent and read-only roles also omit glossary/routing under lean.
+    for ([_]Role{ .subagent, .reviewer, .oracle }) |role| {
+        const lean = head_of_variant(role, outcome_pieces.DEFAULT, .lean);
+        try testing.expect(std.mem.find(u8, lean, "Ymir Glossary:") == null);
+        try testing.expect(std.mem.find(u8, lean, "\nRouting:\n") == null);
+        try testing.expect(std.mem.startsWith(u8, lean, "Guardrails:\n"));
+    }
 }
 
 test "agent prompt: tail includes Model line only when Parts.model is provided" {

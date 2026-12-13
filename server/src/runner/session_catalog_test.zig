@@ -4075,6 +4075,30 @@ test "prompt variant: shell_result keeps description and system prompt byte-iden
     );
 }
 
+test "prompt variant: lean parses from settings and shrinks description and system prompt" {
+    const layers = @import("../settings/layers.zig");
+    var stack = layers.empty_stack();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    stack.set(.global, .{ .members = &.{.{
+        .key = "prompt_variant",
+        .value = "\"lean\"",
+    }} });
+    const variant = try layers.prompt_variant(arena, &stack);
+    try testing.expectEqual(.lean, variant);
+
+    const ref_head = prompt.head_of_variant(.main, outcome_pieces.DEFAULT, .reference);
+    const lean_head = prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant);
+    try testing.expect(lean_head.len < ref_head.len);
+    try testing.expect(std.mem.find(u8, lean_head, "Ymir Glossary:") == null);
+
+    const ref_desc = try described_codemode(arena, .{ .form = .main, .variant = .reference });
+    const lean_desc = try described_codemode(arena, .{ .form = .main, .variant = .lean });
+    const saved_pct = ((ref_desc.len - lean_desc.len) * 100) / ref_desc.len;
+    try testing.expect(saved_pct >= 45 and saved_pct <= 52);
+}
+
 test "session catalog: codemode descriptions gate delegation and report helper by role" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

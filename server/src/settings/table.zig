@@ -165,6 +165,7 @@ pub const PromptVariant = enum(u8) {
     check_in_edit_call,
     guide_single_read,
     shell_result,
+    lean,
 };
 const PROMPT_VARIANT_VALUES = values: {
     const variants = std.enums.values(PromptVariant);

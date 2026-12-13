@@ -81,6 +81,8 @@ jobs: std.ArrayList(Job) = .empty,
 sliced_reads: std.ArrayList([]u8) = .empty,
 /// Line ranges shown by read{} calls in this session (for old_text_edit).
 read_ranges: std.ArrayList(ReadRange) = .empty,
+/// True when a `tests{}` call ran since the last non-failed edit or write.
+tests_ran_since_edit: bool = false,
 
 /// A background job of the session: its number (b1: 1) and its command.
 const Job = struct {
@@ -255,7 +257,15 @@ fn set(guide: *Guide, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
 
 pub fn pick(guide: *Guide, kind: Kind) bool {
     const limit: u8 = switch (kind) {
-        .search, .single_read, .sliced_read, .old_text_edit, .clone, .tests, .route_inline => 1,
+        .search,
+        .single_read,
+        .sliced_read,
+        .old_text_edit,
+        .clone,
+        .tests,
+        .repeat_tests,
+        .route_inline,
+        => 1,
         else => GUIDE_HINT_MAX,
     };
     if (guide.fired.get(kind) >= limit) return false;
@@ -351,6 +361,7 @@ pub fn turn(
                     state.reset_baseline();
                     guide.mutated = false;
                     guide.failed = false;
+                    guide.tests_ran_since_edit = false;
                 },
                 .changed => try guide.set(&state.last_line, ""),
             }
@@ -377,6 +388,7 @@ pub fn turn(
                             state.reset_baseline();
                             guide.mutated = false;
                             guide.failed = false;
+                            guide.tests_ran_since_edit = false;
                         },
                         .changed => try guide.set(&state.last_line, ""),
                     }
@@ -565,13 +577,20 @@ pub fn hint(
     assert(calls.len <= CALLS_MAX);
     guide.last_route_kind = null;
     var sliced_hit = false;
+    var repeat_tests_hit = false;
     for (calls) |call| {
-        if (try guide.track(context, call)) sliced_hit = true;
+        const hit = try guide.track(context, call);
+        if (hit.sliced_read) sliced_hit = true;
+        if (hit.repeat_tests) repeat_tests_hit = true;
     }
     const route = try route_module.evaluate(guide, arena, context, calls);
     if (route.len > 0) {
         guide.clear_prev_reads();
         return route;
+    }
+    if (repeat_tests_hit and !guide.phase.batch_edit and !explored and guide.pick(.repeat_tests)) {
+        guide.clear_prev_reads();
+        return TEXT.get(.repeat_tests);
     }
     if (guide.phase.batch_edit or guide.failed or explored) {
         guide.clear_prev_reads();
@@ -674,19 +693,42 @@ pub fn hint(
     return "";
 }
 
-/// State from one call: a scout result's id and scope, a test file read, read ranges, and
-/// sliced reads on files <= SLICED_READ_LINES_MAX lines. Returns true if this call is a 2nd+
-/// sliced read on the same <= SLICED_READ_LINES_MAX-line file.
-fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!bool {
+const TrackHit = struct {
+    sliced_read: bool = false,
+    repeat_tests: bool = false,
+};
+
+fn is_tests_call(call: Call) bool {
     if (call.refused) return false;
-    const tool = tool_of(call) orelse return false;
+    if (eql(call.name, "tests")) return true;
+    if (!eql(call.name, "test_run")) return false;
+    var scratch: [8192]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+    const args = parse(fixed.allocator(), call.args) orelse return false;
+    return eql(text_of(args, "action"), "command") and eql(text_of(args, "kind"), "tests");
+}
+
+/// State from one call: a scout result's id and scope, a test file read, read ranges, sliced
+/// reads on files <= SLICED_READ_LINES_MAX lines, and repeated `tests{}` runs without an edit.
+fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!TrackHit {
+    if (call.refused) return .{};
+    if (is_tests_call(call)) {
+        const repeated = guide.tests_ran_since_edit;
+        guide.tests_ran_since_edit = true;
+        return .{ .repeat_tests = repeated };
+    }
+    const tool = tool_of(call) orelse return .{};
+    if (tool == .edit or tool == .write) {
+        if (!call.failed) guide.tests_ran_since_edit = false;
+        return .{};
+    }
     if (tool == .read) {
-        if (call.failed) return false;
+        if (call.failed) return .{};
         var scratch: [8192]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-        const args = parse(fixed.allocator(), call.args) orelse return false;
+        const args = parse(fixed.allocator(), call.args) orelse return .{};
         const path = relative(text_of(args, "path"), context.cwd);
-        if (path.len == 0) return false;
+        if (path.len == 0) return .{};
         if (test_file(path)) try guide.remember_test_file(path);
         const total = read_total_lines(call.text);
         try guide.record_read_ranges(path, args, call.text, total);
@@ -694,7 +736,7 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!bool {
             int_of(args, "offset") != null or int_of(args, "limit") != null;
         if (is_sliced and total != null and total.? <= SLICED_READ_LINES_MAX) {
             for (guide.sliced_reads.items) |known| {
-                if (eql(known, path)) return true;
+                if (eql(known, path)) return .{ .sliced_read = true };
             }
             if (guide.sliced_reads.items.len < TRACKED_MAX) {
                 const copy = try guide.gpa.dupe(u8, path);
@@ -702,20 +744,20 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!bool {
                 try guide.sliced_reads.append(guide.gpa, copy);
             }
         }
-        return false;
+        return .{};
     }
-    if (tool != .query) return false;
+    if (tool != .query) return .{};
     guide.scouted = true;
-    const at = std.mem.find(u8, call.text, "Evidence s") orelse return false;
+    const at = std.mem.find(u8, call.text, "Evidence s") orelse return .{};
     const rest = call.text[at + "Evidence ".len ..];
-    const space = std.mem.findScalar(u8, rest, ' ') orelse return false;
-    const scope_at = std.mem.find(u8, rest, "(scope: ") orelse return false;
-    if (space == 0) return false;
+    const space = std.mem.findScalar(u8, rest, ' ') orelse return .{};
+    const scope_at = std.mem.find(u8, rest, "(scope: ") orelse return .{};
+    if (space == 0) return .{};
     const scope = rest[scope_at + "(scope: ".len ..];
-    const end = std.mem.findAny(u8, scope, ";)") orelse return false;
+    const end = std.mem.findAny(u8, scope, ";)") orelse return .{};
     try guide.set(&guide.scout_id, rest[0..space]);
     try guide.set(&guide.scope, scope[0..end]);
-    return false;
+    return .{};
 }
 
 fn remember_test_file(guide: *Guide, path: []const u8) error{OutOfMemory}!void {
@@ -2308,4 +2350,130 @@ test "guide: a write outside the checkout is no change; a hidden pipe pass is no
         });
         try testing.expectEqual(case.kind, op.kind);
     }
+}
+
+test "guide repeat_tests: 2nd tests{} with no edit fires repeat_tests" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const context: Context = .{ .io = testing.io };
+    const want = TEXT.get(.repeat_tests);
+
+    // Direct tests{} call repeated without an edit.
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const run_tests = [_]Call{.{
+            .name = "codemode",
+            .args = "{\"code\":\"tests{}\"}",
+            .nested = &.{.{ .name = "tests", .args = "{}" }},
+        }};
+        const first = try guide.turn(arena, context, &run_tests, false);
+        try testing.expect(std.mem.find(u8, first, want) == null);
+        const second = try guide.turn(arena, context, &run_tests, false);
+        try testing.expectEqualStrings(try arena.print("{s}{s}", .{ PREFIX, want }), second);
+    }
+
+    // Runtime test_run command/parse sequence repeated after a failed test without an edit.
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const edit_and_test = [_]Call{.{
+            .name = "codemode",
+            .args = "{\"code\":\"edit+tests\"}",
+            .nested = &.{
+                .{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" },
+                .{
+                    .name = "test_run",
+                    .args = "{\"action\":\"command\",\"kind\":\"tests\",\"args\":[\"src\"]}",
+                },
+                .{ .name = "bash", .args = "{\"command\":\"./test.sh src\"}", .failed = true },
+                .{
+                    .name = "test_run",
+                    .args = "{\"action\":\"parse\",\"kind\":\"tests\"}",
+                    .text = "{\"ok\":false,\"failed\":1}",
+                },
+            },
+        }};
+        const first = try guide.turn(arena, context, &edit_and_test, false);
+        try testing.expect(std.mem.find(u8, first, want) == null);
+        try testing.expect(guide.failed);
+
+        const repeat_test = [_]Call{.{
+            .name = "codemode",
+            .args = "{\"code\":\"tests{}\"}",
+            .nested = &.{
+                .{
+                    .name = "test_run",
+                    .args = "{\"action\":\"command\",\"kind\":\"tests\",\"args\":[\"src\"]}",
+                },
+                .{ .name = "bash", .args = "{\"command\":\"./test.sh src\"}", .failed = true },
+                .{
+                    .name = "test_run",
+                    .args = "{\"action\":\"parse\",\"kind\":\"tests\"}",
+                    .text = "{\"ok\":false,\"failed\":1}",
+                },
+            },
+        }};
+        const second = try guide.turn(arena, context, &repeat_test, false);
+        try testing.expectEqualStrings(try arena.print("{s}{s}", .{ PREFIX, want }), second);
+    }
+}
+
+test "guide repeat_tests: tests{} -> edit{} -> tests{} does not trigger repeat_tests" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const context: Context = .{ .io = testing.io };
+    const want = TEXT.get(.repeat_tests);
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const run_tests = [_]Call{.{
+        .name = "codemode",
+        .args = "{\"code\":\"tests{}\"}",
+        .nested = &.{.{ .name = "tests", .args = "{}" }},
+    }};
+    const run_edit = [_]Call{.{
+        .name = "codemode",
+        .args = "{\"code\":\"edit{}\"}",
+        .nested = &.{.{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" }},
+    }};
+    const run_write = [_]Call{.{
+        .name = "codemode",
+        .args = "{\"code\":\"write{}\"}",
+        .nested = &.{.{ .name = "write", .args = "{\"path\":\"src/b.zig\"}" }},
+    }};
+
+    const r1 = try guide.turn(arena, context, &run_tests, false);
+    try testing.expect(std.mem.find(u8, r1, want) == null);
+    _ = try guide.turn(arena, context, &run_edit, false);
+    const r2 = try guide.turn(arena, context, &run_tests, false);
+    try testing.expect(std.mem.find(u8, r2, want) == null);
+    _ = try guide.turn(arena, context, &run_write, false);
+    const r3 = try guide.turn(arena, context, &run_tests, false);
+    try testing.expect(std.mem.find(u8, r3, want) == null);
+}
+
+test "guide repeat_tests: fires at most once per session" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const context: Context = .{ .io = testing.io };
+    const want = TEXT.get(.repeat_tests);
+
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+
+    const run_tests = [_]Call{.{
+        .name = "codemode",
+        .args = "{\"code\":\"tests{}\"}",
+        .nested = &.{.{ .name = "tests", .args = "{}" }},
+    }};
+    _ = try guide.turn(arena, context, &run_tests, false);
+    const second = try guide.turn(arena, context, &run_tests, false);
+    try testing.expectEqualStrings(try arena.print("{s}{s}", .{ PREFIX, want }), second);
+    const third = try guide.turn(arena, context, &run_tests, false);
+    try testing.expect(std.mem.find(u8, third, want) == null);
 }

@@ -3,4 +3,4 @@ Choose safe, reversible implementation details without repeated approval. Ask th
 Report blockers and review-ready results, not routine approval requests. Use pushed mail; wait when the user explicitly asks you to wait, or when blocked with no useful work, not in polling or wait loops.
 Trace every changed line to the brief. Remove only orphans your change created. Put assumptions and unrelated defects in the final report, not the diff.
 Use bare globals (query{}, grep{}, read{}, edit{}, write{}, git{}, pr{}, issue{}, run{}, help()) and batch all independent reads and searches you need next in one script.
-End work with done{status="pass"|"issues"|"blocked", summary="...", checks="from_run", issues={...}, not_checked={...}} (host fills checks, red_green, git, not_checked; pass red_green={"<test name>"} for fix/bug tasks).
+End work with done{status="pass"|"issues"|"blocked", summary="...", ...} using the exact fields required by your role/brief (for code/fix roles, host auto-fills checks, red_green, git, and not_checked; pass red_green={"<test name>"} on fix tasks).

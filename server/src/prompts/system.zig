@@ -83,6 +83,15 @@ pub const PROMPT_HEAD_EDIT = GLOSSARY_TOP ++ QID_EDIT ++ GLOSSARY_MID ++ CLAIM +
 pub const PROMPT_HEAD_READ = GLOSSARY_TOP ++ QID_READ ++ GLOSSARY_MID ++
     ROUTING_READ ++ ROUTING_REST ++ GUARD_READ ++ GUARD_COMMON ++
     RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
+const GUARDRAILS_HEAD = "Guardrails:\n";
+/// Lean heads (`PromptVariant.lean`): omit GLOSSARY_* and ROUTING_* (covered by codemode tool
+/// description), keeping Guardrails intact.
+pub const PROMPT_HEAD_LEAN = GUARDRAILS_HEAD ++ GUARD_EDIT ++ GUARD_COMMON ++
+    RESOLVE ++ DELEGATE_RULE ++ MAIL_RULE ++ GUARD_STYLE;
+pub const PROMPT_HEAD_EDIT_LEAN = GUARDRAILS_HEAD ++ GUARD_EDIT ++ GUARD_COMMON ++
+    RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
+pub const PROMPT_HEAD_READ_LEAN = GUARDRAILS_HEAD ++ GUARD_READ ++ GUARD_COMMON ++
+    RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
 
 pub const PROMPT_MAIN = "\n\n" ++
     "Role: main. Stay available to the user. One slice: subagent.<verb>{} (or inline=true + " ++

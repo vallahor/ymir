@@ -42,6 +42,23 @@ const HEAD_CALLS_POST =
     "  Call globals directly";
 pub const HEAD_CALLS = HEAD_CALLS_PRE ++ "edit{}, write{}, " ++ HEAD_CALLS_POST;
 pub const HEAD_CALLS_RO = HEAD_CALLS_PRE ++ HEAD_CALLS_POST;
+/// Lean head up to the call-order clause (`PromptVariant.lean`).
+const HEAD_CALLS_LEAN_PRE =
+    "Bounded Lua 5.4 over Ymir bare globals (native permissions apply; completed effects are " ++
+    "not rolled back).\n" ++
+    "Calls: call built-ins as bare globals (read{}, ";
+const HEAD_CALLS_LEAN_POST =
+    "grep{}, query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
+    "mcp.<server>.<tool>{}). {structured=true} as 2nd arg returns tool-specific fields " ++
+    "(read: {path,first,last,total,lines}; symbol/outline/region: {path,items={{name,first," ++
+    "last,path?}}}, no top-level lines/text; wrong fields list valid ones). help(\"topic\"), " ++
+    "signature(name), contract(name): live docs.\n" ++
+    "  tests{packages?, names?, seconds?} -> r; text(r.text) prints counts/failures/leaks; " ++
+    "fields (r.ok, r.passed, r.ran, r.cached, r.failed, r.failures, r.leaks, r.log) drive " ++
+    "branching.\n" ++
+    "  Call globals directly";
+pub const HEAD_CALLS_LEAN = HEAD_CALLS_LEAN_PRE ++ "edit{}, write{}, " ++ HEAD_CALLS_LEAN_POST;
+pub const HEAD_CALLS_RO_LEAN = HEAD_CALLS_LEAN_PRE ++ HEAD_CALLS_LEAN_POST;
 /// The call-order clause of the head without the `order` piece.
 pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited " ++
     "only when the code uses it.";
@@ -114,6 +131,54 @@ const QUERY_LINE =
 pub const HEAD_FAILURES =
     HEAD_FAILURES_TOP ++ WHEN_RW ++ FILES_READ ++ FILES_WRITE ++ QUERY_LINE;
 pub const HEAD_FAILURES_RO = HEAD_FAILURES_TOP ++ WHEN_RO ++ FILES_READ ++ ".\n" ++ QUERY_LINE;
+/// Lean failures, intent table, files, and hot query tables (`PromptVariant.lean`).
+const HEAD_FAILURES_LEAN_TOP =
+    "\n" ++
+    "Failures: syntax errors run no code; pcall catches errors, not effects; catch " ++
+    "read-only misses with pcall. Plain run{} nonzero exits raise; structured run{} returns " ++
+    "ok=false/exit (refusals raise). check{}/tests{} return failures without raising: " ++
+    "inspect before acting.\n" ++
+    "CRITICAL: never replay writes that already ran. MUST: patch a stopped script with " ++
+    "resume{run=\"rN\", ...}; resume a paused wait with continue{run=\"rN\"} alone.\n" ++
+    "Output: IMPORTANT: nothing prints unless you text(...)/print(...) it or return it. " ++
+    "IMPORTANT: local ok, report, items = check{paths?={...}} returns 3 values, not a " ++
+    "table: emit report, not only ok. Keep failures/logs; never repeat effects for output.\n\n";
+const WHEN_LEAN_READS =
+    "  known files -> read{paths={...}} whole in one script (400 lines/file; read{path} 800)\n" ++
+    "  known symbol -> query{from=\"symbols\"|\"refs\"|\"callers\"} (AST rows)\n" ++
+    "  text search -> grep{pattern, body=true} (hits + whole definitions)\n";
+const WHEN_LEAN_RW =
+    "When -> tool:\n" ++
+    WHEN_LEAN_READS ++
+    "  edit read lines -> edit{path, lines={a,b}, replace=...} | line=N, before|after=... | " ++
+    "edits={...}\n" ++
+    "  multi-file edit -> edit{glob|paths|qid, steps={...}, expect=N}; write{path, content}\n" ++
+    "  verify -> local ok, report = check{paths={p}}; tests{} once after the last edit\n" ++
+    "  stopped script -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
+const WHEN_LEAN_RO =
+    "When -> tool:\n" ++
+    WHEN_LEAN_READS ++
+    "  history -> query{from=\"blame\"|\"commits\"}\n" ++
+    "  verify -> local ok, report = check{paths={p}}; tests{names={...}}\n";
+const FILES_LEAN_READ =
+    "  Files: MUST: batch every read the next step needs in one script; use lines={a,b} " ++
+    "only past 800 lines. read{path, lines?, whole?, json?, jsonl?, tail?, match?, region?, " ++
+    "symbol?, symbols?, outline?, paths?, qid?}; unchanged re-reads return only new lines";
+const FILES_LEAN_WRITE =
+    ". MUST: after reading, edit by position (inclusive lines from read{}; shifts remapped; " ++
+    "validated before write). CRITICAL: never edit by position lines you did not read in " ++
+    "this session.\n";
+const QUERY_LEAN =
+    "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
+    "limit?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|contains|like|" ++
+    "prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|null|[\"not\"]=...}}. " ++
+    "Hot tables: files (kind=\"dir\", depth=1), symbols, refs, callers, commits, blame, " ++
+    "runs, mail, db=. Pipe/page: from|paths|continue=r.qid; help(\"query\") / " ++
+    "contract(\"query\")";
+pub const HEAD_FAILURES_LEAN =
+    HEAD_FAILURES_LEAN_TOP ++ WHEN_LEAN_RW ++ FILES_LEAN_READ ++ FILES_LEAN_WRITE ++ QUERY_LEAN;
+pub const HEAD_FAILURES_RO_LEAN =
+    HEAD_FAILURES_LEAN_TOP ++ WHEN_LEAN_RO ++ FILES_LEAN_READ ++ ".\n" ++ QUERY_LEAN;
 /// Appended to the Query line only when the agent can delegate (`subagent.code`).
 pub const SCOUT_CLONE_HANDOFF =
     "; handoff: subagent.code{task=..., accept={\"<check>\"}, query={{clone=r.qid}}}";
@@ -245,6 +310,43 @@ pub const HEAD_SEARCH =
 pub const HEAD_SEARCH_RO =
     SEARCH_PRE ++ "read" ++ SEARCH_POST ++ COMBOS_MID ++
     SHELL_AND_LUA_PRE ++ LUA_BLOCK ++ HELPERS_RO;
+/// Lean search, forge, run/Lua note, and 3 high-value combos (`PromptVariant.lean`).
+const SEARCH_LEAN_PRE =
+    "  Search & Forge: grep{pattern?|patterns?, path?, glob?, ext?, regex?, literal?, " ++
+    "count?, limit?, depth?, context?, expand?, body?} -> {rows,paths,qid,total,text} " ++
+    "(pipes to ";
+const SEARCH_LEAN_POST =
+    " via paths=r.qid; context/expand/body return text, no qid). " ++
+    "git{} / git.<verb>{}, pr.<verb>{}, issue.<verb>{} (signature(\"git\"|\"pr\"|\"issue\")); " ++
+    "lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
+    "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait?} " ++
+    "({structured=true} -> {ok,exit,text,tail,spill,ms,timed_out,job,state}) stays for " ++
+    "builds and project scripts; MUST: use Lua 5.4 + codemode for text, JSON, and data " ++
+    "(never run inline python/node/ruby/perl in run{}, blocked). http{...}; " ++
+    "mcp.<server>.<tool>{...}; resume{run=\"rN\", edit?, lines?|line?, replace?}. " ++
+    "Lua: .. joins numbers/booleans (never tostring(n); nil in .. gives [err#N]); " ++
+    "[=[...]=], fmt(), re.* (RE2), string.* (Lua patterns), text_result works with .., " ++
+    "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++
+    "help(\"topic\") for more.\n\n" ++
+    "Combos:\n";
+const COMBOS_LEAN_RW =
+    "Batch read + edit + check: text(read{paths={\"src/a.c\",\"src/b.c\"}}); " ++
+    "edit{path=\"src/a.c\",lines={10,14},replace=\"...\"}; " ++
+    "local ok,report=check{paths={\"src/a.c\"}}; text(report)\n" ++
+    "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
+    "text(read{paths=g.qid})\n" ++
+    "Multi-file refactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold\\b]=]," ++
+    "with=\"new\",regex=true,kinds={\"code\"}}},expect=3})";
+const COMBOS_LEAN_RO =
+    "Batch read: text(read{paths={\"src/a.c\",\"src/b.c\"}})\n" ++
+    "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
+    "text(read{paths=g.qid})\n" ++
+    "Pipeline: local s=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; " ++
+    "text(query{from=s.qid,to=\"callers\",callee=\"send\"})";
+pub const HEAD_SEARCH_LEAN =
+    SEARCH_LEAN_PRE ++ "read/edit" ++ SEARCH_LEAN_POST ++ COMBOS_LEAN_RW;
+pub const HEAD_SEARCH_RO_LEAN =
+    SEARCH_LEAN_PRE ++ "read" ++ SEARCH_LEAN_POST ++ COMBOS_LEAN_RO;
 /// The head with every optional line and the parallel-calls clause.
 pub const DESC_HEAD =
     HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++ LSP_LINE ++
@@ -350,6 +452,12 @@ pub const REVERT = "Undo: local e=edit({...},{structured=true}) ... e:revert(); 
     "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
     "Hash-checked: a file changed by someone else is a conflict; created files are removed; " ++
     "no git needed. A restore after a failure: revert{m, always=true}.";
+pub const EXPECT_LEAN =
+    "Outcomes: expect=\"ok\"|\"fail\"|\"any\" and always=true control error stops " ++
+    "(help(\"expect\")).";
+pub const REVERT_LEAN =
+    "Undo: e:revert() or local m=mark{} ... revert(m) / revert{m, always=true} " ++
+    "(help(\"revert\")).";
 
 pub const TPL = "One call: verify, and in the same script read the failing lines if it fails: " ++
     "local r=tests{...}; if not r.ok then <read the failure ranges with lines={a,b}> end";

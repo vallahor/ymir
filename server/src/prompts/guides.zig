@@ -28,6 +28,8 @@ pub const Kind = enum {
     tests,
     /// One change repeated in several files: edit{steps=...} (an extra line).
     edits,
+    /// tests{} ran twice in a row with no intervening edit or write.
+    repeat_tests,
     /// Main started 2+ loose lanes or a 2nd lane while one runs outside a workflow.
     route_loose,
     /// Main edited a checkout file with no open inline stage and no live child for it.
@@ -101,6 +103,9 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
         "differs from the total. Limit: an insert is a whole line next to the statement of " ++
         "the first match of its regex (last=true: the last); a file without a match is not " ++
         "changed and is listed in missing.",
+    .repeat_tests = "tests{} ran twice in a row with no edit in between. Inspect the failure " ++
+        "output or log and edit the code before re-running tests, or pass names={\"...\"} to " ++
+        "narrow.",
     .route_loose = "These lanes belong together: use workflow.start{name=\"lane\", args={...}} " ++
         "or workflow.start{code=[=[local a=subagent.%s{task=args.a, accept=args.accept_a}; " ++
         "local r=subagent.review{of=a.run}]=], args={...}} " ++

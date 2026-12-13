@@ -21,15 +21,21 @@ pub const BASH_PREFERENCE = prompts.BASH_PREFERENCE;
 
 const HEAD_CALLS = prompts.HEAD_CALLS;
 const HEAD_CALLS_RO = prompts.HEAD_CALLS_RO;
+const HEAD_CALLS_LEAN = prompts.HEAD_CALLS_LEAN;
+const HEAD_CALLS_RO_LEAN = prompts.HEAD_CALLS_RO_LEAN;
 pub const ORDER_FROM = prompts.ORDER_FROM;
 pub const ORDER = prompts.ORDER;
 const HEAD_FAILURES = prompts.HEAD_FAILURES;
 const HEAD_FAILURES_RO = prompts.HEAD_FAILURES_RO;
+const HEAD_FAILURES_LEAN = prompts.HEAD_FAILURES_LEAN;
+const HEAD_FAILURES_RO_LEAN = prompts.HEAD_FAILURES_RO_LEAN;
 pub const SCOUT_CLONE_HANDOFF = prompts.SCOUT_CLONE_HANDOFF;
 pub const LSP_LINE = prompts.LSP_LINE;
 pub const TS_LINE = prompts.TS_LINE;
 const HEAD_SEARCH = prompts.HEAD_SEARCH;
 const HEAD_SEARCH_RO = prompts.HEAD_SEARCH_RO;
+const HEAD_SEARCH_LEAN = prompts.HEAD_SEARCH_LEAN;
+const HEAD_SEARCH_RO_LEAN = prompts.HEAD_SEARCH_RO_LEAN;
 pub const DESC_HEAD = prompts.DESC_HEAD;
 pub const DELEGATE = prompts.DELEGATE;
 pub const DELEGATE_ORCHESTRATOR = prompts.DELEGATE_ORCHESTRATOR;
@@ -43,6 +49,8 @@ pub const REPORT_HELPER = prompts.REPORT_HELPER;
 pub const PROJECT_HEAD = prompts.PROJECT_HEAD;
 pub const EXPECT = prompts.EXPECT;
 const REVERT = prompts.REVERT;
+pub const EXPECT_LEAN = prompts.EXPECT_LEAN;
+const REVERT_LEAN = prompts.REVERT_LEAN;
 const TPL = prompts.TPL;
 /// The agent the description is for (docs 03b section 1.2).
 pub const Form = enum {
@@ -111,9 +119,15 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         if (!options.tools_only) try out.appendSlice(arena, DIRECT_CLAUSE);
         try out.appendSlice(arena, PREFERENCE_TAIL ++ "\n");
     }
-    try out.appendSlice(arena, if (editable) HEAD_CALLS else HEAD_CALLS_RO);
+    const lean = options.variant == .lean;
+    try out.appendSlice(arena, if (lean)
+        (if (editable) HEAD_CALLS_LEAN else HEAD_CALLS_RO_LEAN)
+    else
+        (if (editable) HEAD_CALLS else HEAD_CALLS_RO));
     try out.appendSlice(arena, if (options.outcome.contains(.order)) ORDER else ORDER_FROM);
-    if (editable and options.variant == .exact_anchor) {
+    if (lean) {
+        try out.appendSlice(arena, if (editable) HEAD_FAILURES_LEAN else HEAD_FAILURES_RO_LEAN);
+    } else if (editable and options.variant == .exact_anchor) {
         try append_variant(
             &out,
             arena,
@@ -167,6 +181,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             .guide_single_read,
             .shell_result,
             => try out.appendSlice(arena, HEAD_SEARCH),
+            .lean => try out.appendSlice(arena, HEAD_SEARCH_LEAN),
         }
     } else {
         switch (options.variant) {
@@ -202,6 +217,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             .guide_single_read,
             .shell_result,
             => try out.appendSlice(arena, HEAD_SEARCH_RO),
+            .lean => try out.appendSlice(arena, HEAD_SEARCH_RO_LEAN),
         }
     }
     if (options.powershell) {
@@ -242,9 +258,11 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         try out.appendSlice(arena, PROJECT_HEAD);
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
     }
-    if (options.outcome.contains(.expect)) try out.appendSlice(arena, "\n" ++ EXPECT);
+    if (options.outcome.contains(.expect)) {
+        try out.appendSlice(arena, if (lean) "\n" ++ EXPECT_LEAN else "\n" ++ EXPECT);
+    }
     if (editable and outcome_pieces.revert_on(options.outcome)) {
-        try out.appendSlice(arena, "\n" ++ REVERT);
+        try out.appendSlice(arena, if (lean) "\n" ++ REVERT_LEAN else "\n" ++ REVERT);
     }
     // With the guide on, it provides the template after an edit instead.
     if (options.outcome.contains(.tpl) and !options.outcome.contains(.guide)) {
@@ -786,6 +804,77 @@ test "codemode description: marker budget and zero frequency markers on check/te
         const desc = try build(arena, opts);
         try testing.expect(std.mem.count(u8, desc, "MUST") <= 5);
         var it = std.mem.splitScalar(u8, desc, '\n');
+        while (it.next()) |line| {
+            const has_marker = std.mem.find(u8, line, "MUST") != null or
+                std.mem.find(u8, line, "CRITICAL") != null;
+            if (has_marker) {
+                try testing.expect(std.mem.find(u8, line, "tests{") == null);
+            }
+        }
+    }
+}
+
+test "codemode description: lean shrinks rendered bytes by 45-52% while keeping safety rules" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const ref_main = try build(arena, .{ .form = .main, .variant = .reference });
+    const lean_main = try build(arena, .{ .form = .main, .variant = .lean });
+    const saved_pct = ((ref_main.len - lean_main.len) * 100) / ref_main.len;
+    errdefer std.debug.print(
+        "lean main savings: ref={d} lean={d} saved={d}%\n",
+        .{ ref_main.len, lean_main.len, saved_pct },
+    );
+    try testing.expect(saved_pct >= 45 and saved_pct <= 52);
+
+    // High-ROI safety & behavioral rules stay intact.
+    for ([_][]const u8{
+        "read{paths={...}}",
+        "edit{path, lines={a,b}, replace=...}",
+        "never edit by position lines you did not read in this session",
+        "never replay writes that already ran",
+        "resume{run=\"rN\", ...}",
+        "continue{run=\"rN\"}",
+        "nothing prints unless you text(...)/print(...) it or return it",
+        "local ok, report, items = check{paths?={...}} returns 3 values",
+        "emit report, not only ok",
+        "query={{clone=r.qid}}",
+        "workflow.start{",
+        "deliver{status=\"pass\", summary=\"...\"}",
+        "help(\"query\")",
+        "signature(\"git\"|\"pr\"|\"issue\")",
+        "help(\"expect\")",
+        "help(\"revert\")",
+    }) |must_keep| {
+        try testing.expect(std.mem.find(u8, lean_main, must_keep) != null);
+    }
+
+    // Cold verb lists & duplicate sections are omitted under lean.
+    for ([_][]const u8{
+        "git.status|diff|log|show",
+        "Helpers (\"-> a, b\"",
+        "Shell to codemode (",
+    }) |cut_text| {
+        try testing.expect(std.mem.find(u8, lean_main, cut_text) == null);
+    }
+
+    // All forms stay within marker budget and significantly smaller than reference.
+    const forms = [_]Options{
+        .{ .form = .main, .variant = .lean },
+        .{ .form = .orchestrator, .variant = .lean },
+        .{ .form = .subagent, .report = true, .variant = .lean },
+        .{ .form = .subagent, .report = false, .variant = .lean },
+        .{ .form = .oracle, .variant = .lean },
+    };
+    for (forms) |opts| {
+        var ref_opts = opts;
+        ref_opts.variant = .reference;
+        const ref_desc = try build(arena, ref_opts);
+        const lean_desc = try build(arena, opts);
+        try testing.expect(lean_desc.len < ref_desc.len);
+        try testing.expect(std.mem.count(u8, lean_desc, "MUST") <= 5);
+        var it = std.mem.splitScalar(u8, lean_desc, '\n');
         while (it.next()) |line| {
             const has_marker = std.mem.find(u8, line, "MUST") != null or
                 std.mem.find(u8, line, "CRITICAL") != null;
