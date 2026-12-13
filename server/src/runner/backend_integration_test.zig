@@ -1610,8 +1610,8 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
         products.ANTIGRAVITY.mcp_max_response_bytes,
     );
 
-    // 1M-context ANTIGRAVITY keeps 20 KB structured/code output inline without spilling.
-    hook.output_bytes = 20 * 1024;
+    // Output under ANTIGRAVITY's clamped code cap stays inline without spilling.
+    hook.output_bytes = huge_code_cap - 512;
     hook.payload_kind = .code;
     const inline_resp = try send_mcp_request(
         sock_path,
@@ -1623,7 +1623,8 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
     try testing.expect(std.mem.find(u8, inline_resp, "truncated for ACP") == null);
     try testing.expect(std.mem.find(u8, inline_resp, "mcp-spill-") == null);
 
-    // Same 20 KB as raw bash/log output spills at the tighter inline_raw_bytes cap (16 KiB).
+    // Oversized 20 KB raw bash/log output spills and stays <= huge_raw_cap.
+    hook.output_bytes = 20 * 1024;
     hook.payload_kind = .raw;
     const raw_resp = try send_mcp_request(
         sock_path,
@@ -1643,7 +1644,7 @@ test "backend_integration: acp mid-turn piggyback drains steer_queue and caps ov
         try testing.expect(raw_text.len <= huge_raw_cap);
     }
 
-    // Oversized 48 KB code output spills to file and stays <= huge dynamic cap (40 KiB <= 64 KiB).
+    // Oversized 48 KB code output spills to file and stays <= huge_code_cap.
     hook.output_bytes = 48 * 1024;
     hook.payload_kind = .code;
     const big_resp = try send_mcp_request(

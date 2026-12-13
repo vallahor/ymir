@@ -173,11 +173,14 @@ pub const ANTIGRAVITY: Descriptor = .{
             "acp",
             "--gemini-dir",
             "{folder_rel_home}",
+            "--log-file",
+            "{folder}/acp.log",
             "--agent",
             "ymir",
             "--disable-telemetry",
             "--dangerously-skip-permissions",
         } },
+        .{ .tokens = &.{ "--app-data-dir", "{app_data_dir}" }, .optional = true },
     },
     .env_drop = &.{
         "GEMINI_API_KEY",
@@ -363,13 +366,33 @@ pub fn claude_extra_env(
     return out;
 }
 
+/// Returns extra environment entries for Antigravity. Default sessions return empty so macOS
+/// Keychain login stays intact; opt-in `isolated_storage` forces file storage and isolates
+/// `GEMINI_HOME` inside `session_dir`.
+pub fn agy_extra_env(
+    arena: Allocator,
+    isolated_storage: bool,
+    session_dir: []const u8,
+) Allocator.Error![]const EnvSet {
+    if (!isolated_storage) return &.{};
+    const gemini_home = try std.fs.path.join(arena, &.{ session_dir, "gemini" });
+    const out = try arena.alloc(EnvSet, 2);
+    out[0] = .{ .key = "AGY_ACP_FORCE_FILE_STORAGE", .value = "1" };
+    out[1] = .{ .key = "GEMINI_HOME", .value = gemini_home };
+    return out;
+}
+
 /// Inputs used to render a backend's session-folder files.
 pub const FileRenderContext = struct {
     /// Absolute path to the `ymir-server` binary.
     ymir_server_exe: []const u8 = "",
     /// Private Unix socket path passed to `ymir-server --mcp-stdio <socket>`.
-    /// When empty for `agy_mcp_config_json`, writes `{"mcpServers":{}}` (used by `/usage`).
+    /// When empty for `agy_mcp_config_json` (and HTTP is unset), writes `{"mcpServers":{}}`.
     mcp_socket: []const u8 = "",
+    /// Loopback HTTP MCP endpoint URL (`http://127.0.0.1:<port>/mcp`) when enabled.
+    mcp_http_url: []const u8 = "",
+    /// Per-instance bearer token paired with `mcp_http_url`.
+    mcp_http_token: []const u8 = "",
     /// Ymir's system prompt text.
     system_prompt: []const u8 = "",
     /// Ymir's rules block (appended to `system_md` when `rules_place == .system`).
@@ -394,6 +417,8 @@ pub fn render_template(
         .agy_agent_md => render_agy_agent_md(arena, ctx.system_prompt),
         .agy_mcp_config_json => render_agy_mcp_config_json(
             arena,
+            ctx.mcp_http_url,
+            ctx.mcp_http_token,
             ctx.ymir_server_exe,
             ctx.mcp_socket,
         ),
@@ -451,10 +476,27 @@ fn render_agy_agent_md(
 
 fn render_agy_mcp_config_json(
     arena: Allocator,
+    mcp_http_url: []const u8,
+    mcp_http_token: []const u8,
     ymir_server_exe: []const u8,
     mcp_socket: []const u8,
 ) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
+    if (mcp_http_url.len > 0 and mcp_http_token.len > 0) {
+        try out.appendSlice(
+            arena,
+            "{\"mcpServers\":{\"ymir\":{\"disabled\":false,\"serverUrl\":",
+        );
+        try wire.append_json_string(&out, arena, mcp_http_url);
+        try out.appendSlice(arena, ",\"headers\":{\"Authorization\":");
+        const auth = try std.fmt.allocPrint(arena, "Bearer {s}", .{mcp_http_token});
+        try wire.append_json_string(&out, arena, auth);
+        try out.appendSlice(
+            arena,
+            "},\"timeoutSeconds\":-1,\"tools\":{\"codemode\":{\"eager\":true}}}}}",
+        );
+        return out.toOwnedSlice(arena);
+    }
     if (ymir_server_exe.len == 0 or mcp_socket.len == 0) {
         try out.appendSlice(arena, "{\"mcpServers\":{}}");
         return out.toOwnedSlice(arena);
@@ -505,6 +547,8 @@ pub const LaunchValues = struct {
     ymir_server_exe: []const u8 = "",
     /// Private Unix socket path for `ymir-server --mcp-stdio` (used by Codex `-c mcp_servers=...`).
     mcp_socket: []const u8 = "",
+    /// Optional Antigravity `--app-data-dir` path (set only when isolated storage is opted in).
+    app_data_dir: []const u8 = "",
 };
 
 /// Builds `PlaceholderValues` for `desc` from `launch`, allocating strings in `arena`.
@@ -552,6 +596,7 @@ pub fn build_placeholder_values(
     return .{
         .folder = launch.folder,
         .folder_rel_home = rel_home,
+        .app_data_dir = launch.app_data_dir,
         .mcp_config = mcp_config,
         .system_file = system_file,
         .model = launch.model,
@@ -741,6 +786,8 @@ test "backend_products: antigravity argv expansion with folder_rel_home" {
         "acp",
         "--gemini-dir",
         ".ymir/backends/antigravity/s1",
+        "--log-file",
+        "/Users/alice/.ymir/backends/antigravity/s1/acp.log",
         "--agent",
         "ymir",
         "--disable-telemetry",
@@ -749,6 +796,25 @@ test "backend_products: antigravity argv expansion with folder_rel_home" {
     try testing.expectEqual(want1.len, argv1.len);
     for (want1, argv1) |w, g| try testing.expectEqualStrings(w, g);
 
+    // Optional --app-data-dir is included only when app_data_dir is set.
+    const isolated = try build_placeholder_values(arena, &ANTIGRAVITY, .{
+        .folder = "/Users/alice/.ymir/backends/antigravity/s1",
+        .home = "/Users/alice",
+        .app_data_dir = "/Users/alice/.ymir/backends/antigravity/s1/app-data",
+    });
+    const argv_iso = try descriptor.resolve_argv(
+        arena,
+        "/Users/alice/.local/bin/agy",
+        &ANTIGRAVITY,
+        isolated,
+    );
+    try testing.expectEqual(want1.len + 2, argv_iso.len);
+    try testing.expectEqualStrings("--app-data-dir", argv_iso[want1.len]);
+    try testing.expectEqualStrings(
+        "/Users/alice/.ymir/backends/antigravity/s1/app-data",
+        argv_iso[want1.len + 1],
+    );
+
     // Folder outside HOME (under /tmp) uses ../ traversal.
     const under_tmp = try build_placeholder_values(arena, &ANTIGRAVITY, .{
         .folder = "/tmp/ymir-probe/antigravity/s2",
@@ -756,6 +822,7 @@ test "backend_products: antigravity argv expansion with folder_rel_home" {
     });
     const argv2 = try descriptor.resolve_argv(arena, "agy", &ANTIGRAVITY, under_tmp);
     try testing.expectEqualStrings("../../tmp/ymir-probe/antigravity/s2", argv2[3]);
+    try testing.expectEqualStrings("/tmp/ymir-probe/antigravity/s2/acp.log", argv2[5]);
 }
 
 // no reference test: `git grep -n "render_template\|agy_agent_md" a0301b53d` finds nothing;
@@ -1124,4 +1191,101 @@ test "backend_products: codex review hardening (plugins, view_image, auto_review
         if (std.mem.startsWith(u8, entry, "PATH=")) saw_path = true;
     }
     try testing.expect(saw_path);
+}
+
+test "backend_products: antigravity mcp_config renders HTTP, stdio fallback, and empty" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // HTTP loopback transport takes precedence when URL and token are set.
+    const http_json = try render_template(arena, .agy_mcp_config_json, .every_prompt, .{
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/sock/agy.sock",
+        .mcp_http_url = "http://127.0.0.1:43210/mcp",
+        .mcp_http_token = "tok-secret-123",
+    });
+    try testing.expectEqualStrings(
+        "{\"mcpServers\":{\"ymir\":{\"disabled\":false," ++
+            "\"serverUrl\":\"http://127.0.0.1:43210/mcp\"," ++
+            "\"headers\":{\"Authorization\":\"Bearer tok-secret-123\"}," ++
+            "\"timeoutSeconds\":-1,\"tools\":{\"codemode\":{\"eager\":true}}}}}",
+        http_json,
+    );
+    const parsed_http = try std.json.parseFromSlice(std.json.Value, arena, http_json, .{});
+    const ymir_http = parsed_http.value.object.get("mcpServers").?.object.get("ymir").?.object;
+    try testing.expectEqual(false, ymir_http.get("disabled").?.bool);
+    try testing.expectEqualStrings(
+        "http://127.0.0.1:43210/mcp",
+        ymir_http.get("serverUrl").?.string,
+    );
+    const hdrs = ymir_http.get("headers").?.object;
+    try testing.expectEqualStrings("Bearer tok-secret-123", hdrs.get("Authorization").?.string);
+
+    // Falls back to stdio when HTTP fields are empty.
+    const stdio_json = try render_template(arena, .agy_mcp_config_json, .every_prompt, .{
+        .ymir_server_exe = "/usr/local/bin/ymir-server",
+        .mcp_socket = "/tmp/sock/agy.sock",
+    });
+    try testing.expectEqualStrings(
+        "{\"mcpServers\":{\"ymir\":{\"command\":\"/usr/local/bin/ymir-server\"," ++
+            "\"args\":[\"--mcp-stdio\",\"/tmp/sock/agy.sock\"]," ++
+            "\"timeoutSeconds\":-1,\"tools\":{\"codemode\":{\"eager\":true}}}}}",
+        stdio_json,
+    );
+
+    // Emits empty mcpServers when neither HTTP nor stdio is configured (e.g. /usage).
+    const empty_json = try render_template(arena, .agy_mcp_config_json, .every_prompt, .{});
+    try testing.expectEqualStrings("{\"mcpServers\":{}}", empty_json);
+}
+
+test "backend_products: agy_extra_env isolated storage survives env_drop and prefix" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Default (isolated_storage == false) returns empty so macOS Keychain login stays intact.
+    const default_env = try agy_extra_env(arena, false, "/tmp/ymir/s1");
+    try testing.expectEqual(@as(usize, 0), default_env.len);
+
+    // Opt-in (isolated_storage == true) sets AGY_ACP_FORCE_FILE_STORAGE=1 and GEMINI_HOME.
+    const iso_env = try agy_extra_env(arena, true, "/tmp/ymir/s1");
+    try testing.expectEqual(@as(usize, 2), iso_env.len);
+    try testing.expectEqualStrings("AGY_ACP_FORCE_FILE_STORAGE", iso_env[0].key);
+    try testing.expectEqualStrings("1", iso_env[0].value);
+    try testing.expectEqualStrings("GEMINI_HOME", iso_env[1].key);
+    try testing.expectEqualStrings("/tmp/ymir/s1/gemini", iso_env[1].value);
+
+    // Verify BackendChild.build_env drops inherited host GEMINI_HOME and AGY_ACP_* while keeping
+    // the explicit extra_env_set overrides.
+    var runner_env: std.process.Environ.Map = .init(arena);
+    try runner_env.put("GEMINI_HOME", "/host/gemini");
+    try runner_env.put("AGY_ACP_FORCE_FILE_STORAGE", "0");
+    try runner_env.put("AGY_ACP_INHERITED", "drop-me");
+    try runner_env.put("PATH", "/usr/bin");
+
+    const built_default = try BackendChild.build_env(
+        arena,
+        &runner_env,
+        &ANTIGRAVITY,
+        "/tmp/t",
+        default_env,
+    );
+    try testing.expect(!env_has_key(built_default, "GEMINI_HOME"));
+    try testing.expect(!env_has_key(built_default, "AGY_ACP_FORCE_FILE_STORAGE"));
+    try testing.expect(!env_has_key(built_default, "AGY_ACP_INHERITED"));
+
+    const built_iso = try BackendChild.build_env(
+        arena,
+        &runner_env,
+        &ANTIGRAVITY,
+        "/tmp/t",
+        iso_env,
+    );
+    try testing.expectEqualStrings(
+        "/tmp/ymir/s1/gemini",
+        env_get_value(built_iso, "GEMINI_HOME").?,
+    );
+    try testing.expectEqualStrings("1", env_get_value(built_iso, "AGY_ACP_FORCE_FILE_STORAGE").?);
+    try testing.expect(!env_has_key(built_iso, "AGY_ACP_INHERITED"));
 }

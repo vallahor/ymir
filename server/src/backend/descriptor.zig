@@ -56,6 +56,7 @@ pub const TemplateId = enum {
 pub const Placeholder = enum {
     folder,
     folder_rel_home,
+    app_data_dir,
     mcp_config,
     system_file,
     model,
@@ -68,6 +69,7 @@ pub const Placeholder = enum {
 pub const PlaceholderValues = struct {
     folder: []const u8 = "",
     folder_rel_home: []const u8 = "",
+    app_data_dir: []const u8 = "",
     mcp_config: []const u8 = "",
     system_file: []const u8 = "",
     model: []const u8 = "",
@@ -79,6 +81,7 @@ pub const PlaceholderValues = struct {
         return switch (placeholder) {
             .folder => self.folder,
             .folder_rel_home => self.folder_rel_home,
+            .app_data_dir => self.app_data_dir,
             .mcp_config => self.mcp_config,
             .system_file => self.system_file,
             .model => self.model,

@@ -364,6 +364,9 @@ pub const Config = struct {
     usage_recorder: usage_ledger.UsageRecorder = .none,
     /// Optional subagent run id included in `usage_ledger` dedupe keys.
     usage_run_id: []const u8 = "",
+    /// Opt-in isolated storage for Antigravity (`AGY_ACP_FORCE_FILE_STORAGE=1`, `--app-data-dir`,
+    /// `GEMINI_HOME`). Default `false` preserves macOS Keychain login.
+    isolated_storage: bool = false,
     /// Optional L4 child seam override for deterministic unit/integration tests.
     test_child_ops: ?Session.ChildOps = null,
     /// Optional codemode execution hook for deterministic tests.
@@ -587,6 +590,7 @@ child_shutdown: bool = false,
 /// Tracked turn and approval state under `mu`.
 turn_active: bool = false,
 turn_terminal_emitted: bool = false,
+turn_saw_output: bool = false,
 runner_message_open: bool = false,
 /// Monotonic deadline (ns) for an in-flight ACP browser sign-in wait.
 auth_wait_deadline_ns: ?u64 = null,
@@ -997,6 +1001,21 @@ pub fn handshake_in_progress(self: *BackendDriver) bool {
         self.auth_wait_deadline_ns == null;
 }
 
+fn is_starting(self: *BackendDriver) bool {
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    return self.initialized and self.session.state == .starting;
+}
+
+fn session_ready_for_mcp_gate(self: *BackendDriver) bool {
+    self.mu.lockUncancelable(self.io);
+    defer self.mu.unlock(self.io);
+    if (!self.initialized) return false;
+    return switch (self.session.state) {
+        .ready, .in_turn, .cancelling, .folding => true,
+        .idle, .starting, .dead => false,
+    };
+}
 /// Acquires the bounded cross-process lock protecting Antigravity spawn + ACP `initialize`.
 pub fn acquire_agy_handshake_lock(
     io: std.Io,
@@ -1166,6 +1185,7 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
         self.disarm_auth_wait_locked();
         self.turn_active = true;
         self.turn_terminal_emitted = false;
+        self.turn_saw_output = false;
         self.turn_usage_reported = false;
         self.recorded_in_turn_calls = 0;
         self.prompt_seq += 1;
@@ -1692,6 +1712,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 self.disarm_auth_wait_locked();
                 self.turn_active = true;
                 self.turn_terminal_emitted = false;
+                self.turn_saw_output = false;
                 self.turn_usage_reported = false;
                 self.recorded_in_turn_calls = 0;
                 self.usage_turn_seq += 1;
@@ -1721,6 +1742,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     }
                 }
                 if (d.kind == .text and d.delta.len > 0) {
+                    self.turn_saw_output = true;
                     if (!self.runner_message_open) {
                         try self.push_simple_output_locked(.message_start);
                         self.runner_message_open = true;
@@ -1747,6 +1769,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     try self.push_failure_locked(msg);
                     emitted = true;
                 } else if (m.text.len > 0) {
+                    self.turn_saw_output = true;
                     if (!self.runner_message_open) {
                         try self.push_simple_output_locked(.message_start);
                     }
@@ -1824,6 +1847,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 }
             },
             .tool_execution_start => |t| {
+                self.turn_saw_output = true;
                 if (!self.pending_call.active) self.begin_pending_call_locked();
                 const now_ns = self.clock.monotonic_ns();
                 if (self.pending_call.first_ns == null) self.pending_call.first_ns = now_ns;
@@ -1859,6 +1883,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 emitted = true;
             },
             .tool_execution_end => |t| {
+                self.turn_saw_output = true;
                 // Flush the preceding assistant call (with its toolCall block) before writing
                 // the toolResult row so session.db keeps native assistant -> toolResult order.
                 if (self.pending_call.has_recordable_data()) {
@@ -2064,6 +2089,51 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     try self.queue_stats_delta_locked(self.session.stats);
                 }
                 if (!self.turn_terminal_emitted) {
+                    if (self.config.product == .antigravity and
+                        !s.aborted and
+                        s.stop != .@"error")
+                    {
+                        const maybe_dir = session_folder(
+                            self.gpa,
+                            self.desc,
+                            &self.config,
+                        ) catch null;
+                        defer if (maybe_dir) |d| self.gpa.free(d);
+                        if (maybe_dir) |session_dir| {
+                            const sid = self.session.get_state().session_id;
+                            switch (verify_agy_turn_completion(
+                                self.gpa,
+                                session_dir,
+                                sid,
+                                self.config.isolated_storage,
+                            )) {
+                                .verified_final, .unavailable => {},
+                                .silent_abort => |reason| {
+                                    var msg_buf: [128]u8 = undefined;
+                                    const msg = std.fmt.bufPrint(
+                                        &msg_buf,
+                                        "Antigravity turn ended silently ({s})",
+                                        .{agy_abort_reason_label(reason)},
+                                    ) catch "Antigravity turn ended silently";
+                                    if (!self.turn_saw_output) {
+                                        try self.push_failure_locked(msg);
+                                        emitted = true;
+                                        continue;
+                                    }
+                                    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                                    errdefer arena_state.deinit();
+                                    const copy = try arena_state.allocator().dupe(u8, msg);
+                                    try self.outputs.append(self.gpa, .{
+                                        .arena = arena_state,
+                                        .output = .{ .note = .{
+                                            .level = .warning,
+                                            .text = copy,
+                                        } },
+                                    });
+                                },
+                            }
+                        }
+                    }
                     self.turn_terminal_emitted = true;
                     if (!s.aborted and !self.turn_usage_reported) {
                         self.turn_usage_reported = true;
@@ -2347,6 +2417,7 @@ fn mcp_config(self: *BackendDriver) McpServer.Config {
         else
             null,
         .spill_dir = self.spill_dir_buf.items,
+        .enable_http = (self.config.product == .antigravity),
     };
 }
 
@@ -2866,10 +2937,12 @@ const ChildThreadState = struct {
     loop: *Loop,
     child: BackendChild = undefined,
     child_live: bool = false,
+    saw_stderr: bool = false,
     cancel_timer: ?Loop.TimerId = null,
     auth_wait_timer: ?Loop.TimerId = null,
     handshake_lock: ?FileLock = null,
     handshake_lock_deadline_ns: u64 = 0,
+    mcp_clients_at_launch: u32 = 0,
 
     fn callbacks(self: *ChildThreadState) BackendChild.Callbacks {
         return .{
@@ -2892,9 +2965,19 @@ const ChildThreadState = struct {
         if (self.handshake_lock == null) return;
         const expired = self.handshake_lock_deadline_ns != 0 and
             self.driver.clock.monotonic_ns() >= self.handshake_lock_deadline_ns;
-        if (expired or !self.driver.handshake_in_progress()) {
+        if (expired) {
             self.release_handshake_lock();
+            return;
         }
+        if (self.driver.handshake_in_progress()) return;
+        if (self.driver.config.product == .antigravity and
+            self.driver.session_ready_for_mcp_gate())
+        {
+            if (self.driver.mcp) |*srv| {
+                if (srv.initialized_clients() <= self.mcp_clients_at_launch) return;
+            }
+        }
+        self.release_handshake_lock();
     }
 
     fn on_line_cb(ctx: ?*anyopaque, line: []const u8) void {
@@ -2907,6 +2990,7 @@ const ChildThreadState = struct {
 
     fn on_err_line_cb(ctx: ?*anyopaque, line: []const u8) void {
         const st: *ChildThreadState = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.trim(u8, line, " \t\r\n").len > 0) st.saw_stderr = true;
         st.driver.feed_stderr_line(line) catch |err| {
             std.log.warn("backend_driver: feed_stderr_line failed: {t}", .{err});
         };
@@ -2915,7 +2999,33 @@ const ChildThreadState = struct {
 
     fn on_exit_cb(ctx: ?*anyopaque, info: BackendChild.ExitInfo) void {
         const st: *ChildThreadState = @ptrCast(@alignCast(ctx.?));
-        st.driver.feed_exit(info) catch |err| {
+        var exit_info = info;
+        var log_diag: ?[]u8 = null;
+        defer if (log_diag) |d| st.driver.gpa.free(d);
+        const no_reason = exit_info.stop_reason == null or exit_info.stop_reason.?.len == 0;
+        if (st.driver.config.product == .antigravity and
+            no_reason and
+            !st.saw_stderr and
+            st.driver.is_starting())
+        {
+            if (session_folder(st.driver.gpa, st.driver.desc, &st.driver.config)) |dir| {
+                defer st.driver.gpa.free(dir);
+                const http_token = if (st.driver.mcp) |*srv| srv.http_token() else "";
+                log_diag = read_agy_log_diagnostic(
+                    st.driver.gpa,
+                    st.driver.io,
+                    dir,
+                    http_token,
+                );
+                if (log_diag) |diag| exit_info.stop_reason = diag;
+            } else |err| {
+                std.log.warn(
+                    "backend_driver: antigravity session folder lookup failed: {t}",
+                    .{err},
+                );
+            }
+        }
+        st.driver.feed_exit(exit_info) catch |err| {
             std.log.warn("backend_driver: feed_exit failed: {t}", .{err});
         };
         st.release_handshake_lock();
@@ -2928,6 +3038,7 @@ const ChildThreadState = struct {
         effort: []const u8,
     ) void {
         self.release_handshake_lock();
+        self.saw_stderr = false;
         if (self.child_live) {
             self.child.close();
             self.child.deinit();
@@ -2977,13 +3088,22 @@ const ChildThreadState = struct {
         const session_dir = session_folder(arena, desc, &self.driver.config) catch return;
 
         const mcp_sock = if (self.driver.mcp) |*srv| srv.socket_path() else "";
+        const mcp_http_url = if (self.driver.mcp) |*srv| srv.http_url() else "";
+        const mcp_http_token = if (self.driver.mcp) |*srv| srv.http_token() else "";
         const files = products.render_files(arena, desc, .{
             .ymir_server_exe = self.driver.config.ymir_server_exe,
             .mcp_socket = mcp_sock,
+            .mcp_http_url = mcp_http_url,
+            .mcp_http_token = mcp_http_token,
             .system_prompt = self.driver.config.system_prompt,
             .rules_block = self.driver.config.rules_block,
         }) catch return;
 
+        const app_data_dir = if (self.driver.config.product == .antigravity and
+            self.driver.config.isolated_storage)
+            std.fs.path.join(arena, &.{ session_dir, "app-data" }) catch return
+        else
+            "";
         const values = products.build_placeholder_values(arena, desc, .{
             .folder = session_dir,
             .home = self.driver.config.home,
@@ -2993,14 +3113,26 @@ const ChildThreadState = struct {
             .context_window = desc.window_default,
             .ymir_server_exe = self.driver.config.ymir_server_exe,
             .mcp_socket = mcp_sock,
+            .app_data_dir = app_data_dir,
         }) catch return;
         const argv = descriptor.resolve_argv(arena, exe_path, desc, values) catch return;
 
-        const extra_env = if (self.driver.config.product == .@"claude-code")
-            products.claude_extra_env(arena, self.driver.config.oauth_token) catch return
+        const extra_env = switch (self.driver.config.product) {
+            .@"claude-code" => products.claude_extra_env(
+                arena,
+                self.driver.config.oauth_token,
+            ) catch return,
+            .antigravity => products.agy_extra_env(
+                arena,
+                self.driver.config.isolated_storage,
+                session_dir,
+            ) catch return,
+            .codex => &[_]descriptor.EnvSet{},
+        };
+        self.mcp_clients_at_launch = if (self.driver.mcp) |*srv|
+            srv.initialized_clients()
         else
-            &[_]descriptor.EnvSet{};
-
+            0;
         if (self.driver.config.product == .antigravity) {
             if (acquire_agy_handshake_lock(
                 self.driver.io,
@@ -3536,5 +3668,411 @@ fn record_tool_result_log_locked(
         if (append(self.log.context, at_ms, row, 0)) |n| {
             if (n > self.last_seen_log_row) self.last_seen_log_row = n;
         }
+    }
+}
+
+const AGY_LOG_TAIL_BYTES: usize = 4096;
+const AGY_LOG_DIAG_MAX_BYTES: usize = 240;
+
+fn agy_abort_reason_label(reason: backend.agy_db.AbortReason) []const u8 {
+    return switch (reason) {
+        .quota => "quota exhausted",
+        .planner_aborted => "planner aborted",
+        .error_step => "error step",
+        .empty => "empty turn",
+    };
+}
+
+fn is_safe_agy_session_id(session_id: []const u8) bool {
+    if (session_id.len == 0) return false;
+    if (std.mem.eql(u8, session_id, ".") or std.mem.eql(u8, session_id, "..")) return false;
+    if (std.mem.find(u8, session_id, "..") != null) return false;
+    for (session_id) |ch| {
+        if (ch == '/' or ch == '\\' or ch == 0) return false;
+    }
+    return true;
+}
+
+fn verify_agy_turn_completion(
+    gpa: Allocator,
+    session_dir: []const u8,
+    session_id: []const u8,
+    isolated_storage: bool,
+) backend.agy_db.TurnVerification {
+    if (isolated_storage and session_dir.len > 0 and is_safe_agy_session_id(session_id)) {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const db_name = std.fmt.allocPrint(arena, "{s}.db", .{session_id}) catch null;
+        const isolated_db = if (db_name) |name|
+            std.fs.path.join(
+                arena,
+                &.{ session_dir, "app-data", "conversations", name },
+            ) catch null
+        else
+            null;
+        if (isolated_db) |db_path| {
+            const isolated = backend.agy_db.verify_db_path(gpa, db_path);
+            if (isolated != .unavailable) return isolated;
+        }
+    }
+    return backend.agy_db.verify_turn_completion(gpa, session_dir, session_id);
+}
+
+/// Reads a bounded tail (<= 4 KB) of `<session_dir>/acp.log` and extracts a concise single-line
+/// diagnostic with `Bearer <token>` values and any literal `mcp_http_token` redacted.
+fn read_agy_log_diagnostic(
+    gpa: Allocator,
+    io: std.Io,
+    session_dir: []const u8,
+    mcp_http_token: []const u8,
+) ?[]u8 {
+    const log_path = std.fs.path.join(gpa, &.{ session_dir, "acp.log" }) catch return null;
+    defer gpa.free(log_path);
+
+    const file = std.Io.Dir.cwd().openFile(io, log_path, .{}) catch return null;
+    defer file.close(io);
+
+    const stat = file.stat(io) catch return null;
+    if (stat.size == 0) return null;
+
+    const start_offset: u64 = if (stat.size > AGY_LOG_TAIL_BYTES)
+        stat.size - AGY_LOG_TAIL_BYTES
+    else
+        0;
+    const to_read: usize = @intCast(stat.size - start_offset);
+    var raw_buf: [AGY_LOG_TAIL_BYTES]u8 = undefined;
+    const got = file.readPositionalAll(io, raw_buf[0..to_read], start_offset) catch return null;
+    if (got == 0) return null;
+
+    return extract_agy_log_line(gpa, raw_buf[0..got], mcp_http_token);
+}
+
+fn extract_agy_log_line(
+    gpa: Allocator,
+    tail: []const u8,
+    mcp_http_token: []const u8,
+) ?[]u8 {
+    var line: []const u8 = "";
+    var it = std.mem.splitBackwardsScalar(u8, tail, '\n');
+    while (it.next()) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        if (trimmed.len > 0) {
+            line = trimmed;
+            break;
+        }
+    }
+    if (line.len == 0) return null;
+
+    var bearer_redacted: std.ArrayList(u8) = .empty;
+    defer bearer_redacted.deinit(gpa);
+    redact_bearer_tokens(gpa, &bearer_redacted, line) catch return null;
+
+    var scrubbed: std.ArrayList(u8) = .empty;
+    defer scrubbed.deinit(gpa);
+    scrub_literal_token(gpa, &scrubbed, bearer_redacted.items, mcp_http_token) catch return null;
+
+    const clipped = truncate_utf8(scrubbed.items, AGY_LOG_DIAG_MAX_BYTES);
+    if (clipped.len == 0) return null;
+    return gpa.dupe(u8, clipped) catch null;
+}
+
+fn redact_bearer_tokens(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    input: []const u8,
+) Allocator.Error!void {
+    const prefix = "Bearer";
+    var i: usize = 0;
+    while (i < input.len) {
+        if (i + prefix.len < input.len and
+            std.ascii.eqlIgnoreCase(input[i .. i + prefix.len], prefix) and
+            (input[i + prefix.len] == ' ' or input[i + prefix.len] == '\t'))
+        {
+            try out.appendSlice(gpa, "Bearer ");
+            i += prefix.len;
+            while (i < input.len and (input[i] == ' ' or input[i] == '\t')) : (i += 1) {}
+            while (i < input.len and !is_bearer_delim(input[i])) : (i += 1) {}
+            try out.appendSlice(gpa, "[redacted]");
+            continue;
+        }
+        try out.append(gpa, input[i]);
+        i += 1;
+    }
+}
+
+fn scrub_literal_token(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    input: []const u8,
+    token: []const u8,
+) Allocator.Error!void {
+    if (token.len == 0) {
+        try out.appendSlice(gpa, input);
+        return;
+    }
+    var i: usize = 0;
+    while (i < input.len) {
+        if (std.mem.find(u8, input[i..], token)) |rel| {
+            try out.appendSlice(gpa, input[i .. i + rel]);
+            try out.appendSlice(gpa, "[redacted]");
+            i += rel + token.len;
+        } else {
+            try out.appendSlice(gpa, input[i..]);
+            break;
+        }
+    }
+}
+
+fn is_bearer_delim(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n' or
+        ch == '"' or ch == '\'' or ch == ',' or ch == '}' or ch == ']' or ch == ')';
+}
+
+test "backend_driver: mcp_config enables HTTP only for antigravity" {
+    const testing = std.testing;
+    const SystemClock = @import("../clock.zig").SystemClock;
+    var clk: SystemClock = .{ .io = testing.io };
+    var agy = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+    });
+    defer agy.deinit();
+    try testing.expect(agy.mcp_config().enable_http);
+
+    var claude = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .@"claude-code",
+        .cwd = "/tmp",
+    });
+    defer claude.deinit();
+    try testing.expect(!claude.mcp_config().enable_http);
+
+    var codex = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .codex,
+        .cwd = "/tmp",
+    });
+    defer codex.deinit();
+    try testing.expect(!codex.mcp_config().enable_http);
+}
+
+test "backend_driver: read_agy_log_diagnostic reads bounded tail and redacts Bearer tokens" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+
+    // Missing file returns null.
+    try testing.expect(
+        read_agy_log_diagnostic(testing.allocator, testing.io, dir_path, "") == null,
+    );
+
+    // Write > 4 KB prefix followed by a final diagnostic line with single-space, multi-space,
+    // tab-separated Bearer tokens, and a raw literal MCP HTTP token.
+    const raw_secret = "mcp-raw-secret-token-42";
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(testing.allocator);
+    try content.appendNTimes(testing.allocator, 'x', 5000);
+    try content.appendSlice(
+        testing.allocator,
+        "\nERROR: Authorization: Bearer super-secret-999 " ++
+            "retry Bearer  double-space-tok " ++
+            "and Bearer\ttab-tok " ++
+            "raw=" ++ raw_secret ++ " failed\n\n",
+    );
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "acp.log", .data = content.items });
+
+    const diag = read_agy_log_diagnostic(
+        testing.allocator,
+        testing.io,
+        dir_path,
+        raw_secret,
+    ) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(diag);
+    try testing.expect(std.mem.find(u8, diag, "super-secret-999") == null);
+    try testing.expect(std.mem.find(u8, diag, "double-space-tok") == null);
+    try testing.expect(std.mem.find(u8, diag, "tab-tok") == null);
+    try testing.expect(std.mem.find(u8, diag, raw_secret) == null);
+    try testing.expect(std.mem.find(u8, diag, "Bearer [redacted]") != null);
+    try testing.expect(std.mem.find(u8, diag, "raw=[redacted]") != null);
+    try testing.expect(std.mem.findScalar(u8, diag, '\n') == null);
+}
+
+test "backend_driver: antigravity end-of-turn agy_db verification" {
+    const testing = std.testing;
+    const sqlite = @import("../store/sqlite.zig");
+    const StubChild = struct {
+        dummy: u8 = 0,
+        fn start(_: *anyopaque, _: Session.ChildStartOptions) Session.ChildStartResult {
+            return .ok;
+        }
+        fn write_line(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn stop(_: *anyopaque) void {}
+        fn ops(self: *@This()) Session.ChildOps {
+            return .{
+                .ctx = self,
+                .start_fn = start,
+                .write_line_fn = write_line,
+                .stop_fn = stop,
+            };
+        }
+    };
+    var stub: StubChild = .{};
+
+    const Case = struct {
+        sid: []const u8,
+        db_sql: ?[:0]const u8,
+        send_text: bool,
+        expect_failure: bool,
+        expect_warning_note: bool,
+        expect_reason: ?[]const u8,
+    };
+    const cases = [_]Case{
+        // 1. Verified plannerFinal -> .done (no warning, no failure).
+        .{
+            .sid = "sid-final",
+            .db_sql =
+            \\CREATE TABLE steps (id INTEGER PRIMARY KEY, type TEXT, status TEXT, payload TEXT);
+            \\INSERT INTO steps (type, status, payload) VALUES ('plannerFinal', 'completed', 'ok');
+            ,
+            .send_text = true,
+            .expect_failure = false,
+            .expect_warning_note = false,
+            .expect_reason = null,
+        },
+        // 2. Silent quota abort with no assistant output -> .failure mentioning reason.
+        .{
+            .sid = "sid-quota-silent",
+            .db_sql =
+            \\CREATE TABLE steps (id INTEGER PRIMARY KEY, type TEXT, status TEXT, error TEXT);
+            \\INSERT INTO steps (type, status, error)
+            \\VALUES ('planner', 'failed', 'RESOURCE_EXHAUSTED');
+            ,
+            .send_text = false,
+            .expect_failure = true,
+            .expect_warning_note = false,
+            .expect_reason = "quota exhausted",
+        },
+        // 3. Silent planner_aborted with partial output -> warning .note + .done.
+        .{
+            .sid = "sid-aborted-partial",
+            .db_sql =
+            \\CREATE TABLE steps (id INTEGER PRIMARY KEY, type TEXT, status TEXT);
+            \\INSERT INTO steps (type, status) VALUES ('plannerAborted', 'aborted');
+            ,
+            .send_text = true,
+            .expect_failure = false,
+            .expect_warning_note = true,
+            .expect_reason = "planner aborted",
+        },
+        // 4. Missing DB -> strictly fail-open .done.
+        .{
+            .sid = "sid-missing-db",
+            .db_sql = null,
+            .send_text = false,
+            .expect_failure = false,
+            .expect_warning_note = false,
+            .expect_reason = null,
+        },
+    };
+
+    for (cases) |tc| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const ymir_home = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(ymir_home);
+
+        if (tc.db_sql) |sql| {
+            const conv_dir = try std.fs.path.join(testing.allocator, &.{
+                ymir_home,
+                "backends",
+                "antigravity",
+                "s1",
+                "antigravity-cli",
+                "conversations",
+            });
+            defer testing.allocator.free(conv_dir);
+            try std.Io.Dir.cwd().createDirPath(testing.io, conv_dir);
+
+            const db_name = try std.fmt.allocPrint(testing.allocator, "{s}.db", .{tc.sid});
+            defer testing.allocator.free(db_name);
+            const db_path_z = try std.fs.path.joinZ(testing.allocator, &.{ conv_dir, db_name });
+            defer testing.allocator.free(db_path_z);
+            var db = try sqlite.Db.open(db_path_z, .read_write_create);
+            defer db.close();
+            try db.exec(sql);
+        }
+
+        const SystemClock = @import("../clock.zig").SystemClock;
+        var clk: SystemClock = .{ .io = testing.io };
+        var drv = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+            .product = .antigravity,
+            .cwd = "/tmp",
+            .ymir_home = ymir_home,
+            .session_id = "s1",
+            .test_child_ops = stub.ops(),
+        });
+        defer drv.deinit();
+
+        const ag = drv.agent();
+        try ag.prompt(.{ .text = "hello" });
+        // Complete ACP handshake (initialize -> session/new) with tc.sid.
+        try drv.feed_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}");
+        const sess_line = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"{s}\"}}}}",
+            .{tc.sid},
+        );
+        defer testing.allocator.free(sess_line);
+        try drv.feed_line(sess_line);
+
+        if (tc.send_text) {
+            try drv.feed_line(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" ++
+                    "\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+                    "\"content\":{\"type\":\"text\",\"text\":\"partial reply\"}}}}",
+            );
+        }
+        // Finish turn with ACP end_turn (id 3 is session/prompt).
+        try drv.feed_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}",
+        );
+
+        var saw_done = false;
+        var saw_failure = false;
+        var saw_warning_note = false;
+        while (ag.next()) |out| {
+            switch (out) {
+                .done => saw_done = true,
+                .failure => |f| {
+                    saw_failure = true;
+                    if (tc.expect_reason) |reason| {
+                        try testing.expect(std.mem.find(u8, f.text, reason) != null);
+                    }
+                },
+                .note => |n| {
+                    if (n.level == .warning) {
+                        saw_warning_note = true;
+                        if (tc.expect_reason) |reason| {
+                            try testing.expect(std.mem.find(u8, n.text, reason) != null);
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        if (tc.expect_failure) {
+            try testing.expect(saw_failure);
+            try testing.expect(!saw_done);
+        } else {
+            try testing.expect(!saw_failure);
+            try testing.expect(saw_done);
+        }
+        try testing.expectEqual(tc.expect_warning_note, saw_warning_note);
     }
 }
