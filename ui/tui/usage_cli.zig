@@ -5,6 +5,7 @@
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 
+const renderer = @import("renderer.zig");
 const Writer = std.Io.Writer;
 const Client = ymir_client.Client;
 const discover = ymir_client.discover;
@@ -157,15 +158,16 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = discover.server_next_to_self(io, &server_buffer) catch |err|
         return fail(err_out, "no server next to this program: {t}\n", .{err});
+    var child_env = try renderer.child_env_without_resume_token(init.gpa, init.environ_map);
+    defer child_env.deinit();
     var client: Client = try .init(init.gpa, io, .{ .name = "ymir" });
     defer client.deinit();
     var started = discover.connect_or_start(&client, io, socket_path, .{
-        .environ_map = init.environ_map,
+        .environ_map = &child_env,
         .server_path = server_path,
         .args = &.{ "--project", dir },
         .exit_with_parent = true,
     }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
-    // A host that this run started ends with the run; a host that was already there stays.
     defer if (started) |*host| {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);

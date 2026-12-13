@@ -182,3 +182,37 @@ test "tui editor unit: the keys of the actions" {
     };
     for (cases) |case| try testing.expectEqual(case.action, Editor.Action.of(case.key));
 }
+
+test "tui editor unit: Shift+Backspace, Shift+Delete, and prefill cursor at end" {
+    const shift: event.Modifiers = .{ .shift = true };
+    try testing.expectEqual(
+        Editor.Action.delete_back,
+        Editor.Action.of(.{ .code = .backspace, .mods = shift }),
+    );
+    try testing.expectEqual(
+        Editor.Action.delete_forward,
+        Editor.Action.of(.{ .code = .delete, .mods = shift }),
+    );
+
+    const editor = try testing.allocator.create(Editor);
+    defer testing.allocator.destroy(editor);
+    const ring = try ring_new();
+    defer testing.allocator.destroy(ring);
+
+    // Prefilled text places the cursor at the end, not byte 0.
+    try testing.expect(editor.prefill("hello"));
+    try testing.expectEqual(@as(u32, 5), editor.cursor);
+    editor.apply(ring, Editor.Action.of(.{ .code = .backspace, .mods = shift }).?);
+    try testing.expectEqualStrings("hell", editor.text());
+    try testing.expectEqual(@as(u32, 4), editor.cursor);
+
+    // Move left once, then Shift+Delete removes the character after the cursor.
+    editor.apply(ring, .left);
+    editor.apply(ring, Editor.Action.of(.{ .code = .delete, .mods = shift }).?);
+    try testing.expectEqualStrings("hel", editor.text());
+    try testing.expectEqual(@as(u32, 3), editor.cursor);
+
+    // Replace also leaves the cursor at the end of the text.
+    try testing.expect(editor.replace("prefilled value"));
+    try testing.expectEqual(@as(u32, 15), editor.cursor);
+}

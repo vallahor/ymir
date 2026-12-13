@@ -196,6 +196,41 @@ fn decode(text: []const u8, position: usize, end: *usize) u21 {
     return cp;
 }
 
+/// True when every byte is printable ASCII (0x20..=0x7e): display width equals byte length.
+pub fn is_printable_ascii(bytes: []const u8) bool {
+    for (bytes) |byte| {
+        if (byte < 0x20 or byte >= 0x7f) return false;
+    }
+    return true;
+}
+
+/// Terminal display width of `text` in cells; fast-paths pure printable ASCII without segmenting.
+pub fn display_width(text: []const u8, method: WidthMethod) u32 {
+    if (is_printable_ascii(text)) return @intCast(text.len);
+    var segmenter: Segmenter = .{ .text = text, .method = method };
+    var width: u32 = 0;
+    for (0..text.len) |_| {
+        const grapheme = segmenter.next() orelse break;
+        width += grapheme.width;
+    }
+    return width;
+}
+
+/// Terminal display width of `text`, stopping once it exceeds `cap`. Pure printable ASCII prefix
+/// up to `cap + 1` bytes resolves directly without grapheme segmentation.
+pub fn display_width_capped(text: []const u8, method: WidthMethod, cap: u32) u32 {
+    const check_len = @min(text.len, @as(usize, cap) + 1);
+    if (is_printable_ascii(text[0..check_len])) return @intCast(check_len);
+    var segmenter: Segmenter = .{ .text = text, .method = method };
+    var width: u32 = 0;
+    for (0..text.len) |_| {
+        const grapheme = segmenter.next() orelse break;
+        width += grapheme.width;
+        if (width > cap) break;
+    }
+    return width;
+}
+
 /// Splits UTF-8 text into the graphemes that the width method draws. Control codepoints and
 /// clusters of width 0 draw nothing and are dropped.
 pub const Segmenter = struct {
@@ -480,6 +515,15 @@ pub const Buffer = struct {
     /// Writes UTF-8 text from x, y to the right, one grapheme per step; returns the columns
     /// it took (also the clipped ones). Graphemes in the clip only; no wrap.
     pub fn write_text(buffer: *Buffer, x: i32, y: i32, text: []const u8, style: Style, method: WidthMethod) i32 {
+        if (is_printable_ascii(text)) {
+            var column = x;
+            for (text) |byte| {
+                if (column >= buffer.clip.right) break;
+                buffer.put(column, y, .codepoint(byte), 1, style);
+                column += 1;
+            }
+            return column - x;
+        }
         var segmenter: Segmenter = .{ .text = text, .method = method };
         var column = x;
         // Each grapheme takes at least one byte.

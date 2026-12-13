@@ -378,3 +378,75 @@ test "tui clipboard: a copy goes to the terminal as OSC 52; a copy over the limi
     len = read_available(pty.master, &output, 0);
     try testing.expectEqual(0, len);
 }
+
+test "tui tty: EPIPE write returns TerminalLost, Windows Ctrl+Break restores cleanly" {
+    const tty = @import("tty.zig");
+    try testing.expect(tty.is_terminal_loss_errno(.PIPE));
+    try testing.expect(tty.is_terminal_loss_errno(.IO));
+    try testing.expect(tty.is_terminal_loss_errno(.NXIO));
+    try testing.expect(!tty.is_terminal_loss_errno(.AGAIN));
+
+    const Ctrl = tty.ConsoleCtrlEvent;
+    try testing.expect(tty.handle_console_ctrl_event(@backingInt(Ctrl.ctrl_break)));
+    try testing.expect(tty.handle_console_ctrl_event(@backingInt(Ctrl.ctrl_close)));
+    try testing.expect(tty.handle_console_ctrl_event(@backingInt(Ctrl.ctrl_logoff)));
+    try testing.expect(tty.handle_console_ctrl_event(@backingInt(Ctrl.ctrl_shutdown)));
+    try testing.expect(!tty.handle_console_ctrl_event(@backingInt(Ctrl.ctrl_c)));
+    try testing.expect(!tty.handle_console_ctrl_event(99));
+
+    // Ignore SIGPIPE locally, close read end of a pipe, and verify write_all reports TerminalLost.
+    var prev_pipe: posix.Sigaction = undefined;
+    const ign: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(.PIPE, &ign, &prev_pipe);
+    defer posix.sigaction(.PIPE, &prev_pipe, null);
+
+    var pipe_fds: [2]posix.fd_t = undefined;
+    try testing.expectEqual(0, c.pipe(&pipe_fds));
+    _ = c.close(pipe_fds[0]);
+    defer _ = c.close(pipe_fds[1]);
+    try testing.expectError(error.TerminalLost, tty.write_all(pipe_fds[1], "lost"));
+}
+
+test "tui osc 7501 and 7577: PTY emission respects transitions and NO_COLOR guard" {
+    const gpa = testing.allocator;
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+
+    var r: renderer.Renderer = undefined;
+    try r.init(gpa, testing.io, 1, 1, .{ .depth = .truecolor, .osc_status = true });
+    defer r.deinit();
+    r.set_resume_token("resume-tok-1");
+    try r.open_terminal(.{ .path = pty.path() });
+    defer pty.close_master();
+
+    var output: [OUTPUT_BYTES_MAX]u8 = undefined;
+    _ = read_available(pty.master, &output, 0);
+
+    // Entering permission, repeating permission (deduped), transitioning to question, clearing.
+    r.blocked_set(.permission);
+    r.blocked_set(.permission);
+    r.blocked_set(.question);
+    r.blocked_set(null);
+    r.emit_resume(.@"suspend");
+    r.emit_resume(.@"resume");
+    const len = read_available(pty.master, &output, 0);
+    try testing.expectEqualStrings(
+        "\x1b]7501;state=blocked:kind=permission\x1b\\" ++
+            "\x1b]7501;state=blocked:kind=question\x1b\\" ++
+            "\x1b]7501;state=clear\x1b\\" ++
+            "\x1b]7577;resume-tok-1;suspend\x1b\\" ++
+            "\x1b]7577;resume-tok-1;resume\x1b\\",
+        output[0..len],
+    );
+
+    // NO_COLOR (depth == .none) suppresses OSC 7501 emission.
+    r.options.depth = .none;
+    r.blocked_set(.login);
+    const suppressed = read_available(pty.master, &output, 0);
+    try testing.expectEqual(@as(usize, 0), suppressed);
+}

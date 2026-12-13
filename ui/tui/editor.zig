@@ -201,17 +201,29 @@ pub fn insert(editor: *Editor, bytes: []const u8, kind: InsertKind) bool {
     return true;
 }
 
-/// Replaces the whole text, as one undo step; false when `bytes` do not fit.
+/// Replaces the whole text, as one undo step, with cursor at the end; false when `bytes` do
+/// not fit.
 pub fn replace(editor: *Editor, bytes: []const u8) bool {
     if (bytes.len > BYTES_MAX) return false;
     const had_text = editor.len > 0;
     if (had_text) editor.erase(0, editor.len, .{});
     editor.record(.insert, 0, bytes, .{ .joined = had_text });
     editor.splice_insert(0, bytes);
+    editor.cursor = editor.len;
     editor.last = .other;
     return true;
 }
 
+/// Loads initial prefilled text into the editor with the cursor at the end and a clean undo
+/// history; false when `bytes` do not fit.
+pub fn prefill(editor: *Editor, bytes: []const u8) bool {
+    if (bytes.len > BYTES_MAX) return false;
+    editor.* = .{};
+    @memcpy(editor.bytes[0..bytes.len], bytes);
+    editor.len = @intCast(bytes.len);
+    editor.cursor = editor.len;
+    return true;
+}
 /// Erases `first` to `end` as one undo step: a paste token goes whole.
 pub fn erase_span(editor: *Editor, first: u32, end: u32) void {
     editor.erase(first, end, .{});
