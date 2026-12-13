@@ -4433,7 +4433,7 @@ test "db read: session DB allows PRAGMA table_info and json_each on allowed tabl
     try testing.expect(!cross_item.failed);
     try testing.expect(std.mem.find(u8, cross_item.text, "data") != null);
 }
-test "db read: registered state paths via tilde and worktree cwd, schema_only avoids TooBig, sqlite_master lists tables" {
+test "db read: registered paths via tilde/worktree, schema_only avoids TooBig, sqlite_master" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
