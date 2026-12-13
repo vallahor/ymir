@@ -255,7 +255,7 @@ fn set(guide: *Guide, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
 
 pub fn pick(guide: *Guide, kind: Kind) bool {
     const limit: u8 = switch (kind) {
-        .search, .single_read, .sliced_read, .old_text_edit, .clone, .tests => 1,
+        .search, .single_read, .sliced_read, .old_text_edit, .clone, .tests, .route_inline => 1,
         else => GUIDE_HINT_MAX,
     };
     if (guide.fired.get(kind) >= limit) return false;

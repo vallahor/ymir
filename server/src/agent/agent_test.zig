@@ -13247,18 +13247,31 @@ test "guide: live route_inline fires on main edit and silences with open stage" 
     var stub: RouteStubTools = .{};
     const inline_marker =
         "[ymir guide] You are doing a code stage by hand: subagent.code{inline=true, task=...}";
-
     // 1. Default `.none` route_state leaves route_inline inactive (zero prompt change).
     const r_none = try run_one_route_batch(EDIT_CALL, .none, &stub, gpa);
     defer gpa.free(r_none);
     try testing.expect(std.mem.find(u8, r_none, inline_marker) == null);
 
-    // 2. Wired main route_state without an open inline stage fires route_inline.
+    // 2. Single direct edit with no active coordination stays silent.
+    const r_small = try run_one_route_batch(EDIT_CALL, source.route_state(), &stub, gpa);
+    defer gpa.free(r_small);
+    try testing.expect(std.mem.find(u8, r_small, inline_marker) == null);
+
+    // 3. Wired main route_state with active non-edit coordination fires route_inline.
+    try subagent_db.run_put(coord.db, gpa, &.{
+        .id = "w_inv_1",
+        .parent = "sup:s_ri",
+        .kind = .investigate,
+        .role = .subagent,
+        .state = .running,
+        .created_ms = 20_000,
+        .started_ms = 20_000,
+    }, "s_ri", null);
     const r_fire = try run_one_route_batch(EDIT_CALL, source.route_state(), &stub, gpa);
     defer gpa.free(r_fire);
     try testing.expect(std.mem.find(u8, r_fire, inline_marker) != null);
 
-    // 3. Opening an inline stage silences route_inline.
+    // 4. Opening an inline stage silences route_inline.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     _ = try subagent_db.inline_stage_open(

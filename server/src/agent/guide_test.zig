@@ -2468,59 +2468,101 @@ test "guide: route_loose stays silent when one start verb, workflow, review of e
     }, &eval_ended, false));
 }
 
-test "guide: route_inline fires for main checkout edit with no open inline stage" {
+test "guide: route_inline fires once on multi-file prod edit or active coordination" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    var guide: Guide = .init(testing.allocator);
-    defer guide.deinit();
+    const want = PREFIX ++ "You are doing a code stage by hand: subagent.code{inline=true, " ++
+        "task=...} returns its checklist and the fields deliver{} needs; then " ++
+        "deliver{verb=\"code\", ...}.";
 
-    const edit_call = [_]Call{.{
-        .name = "edit",
-        .args = "{\"path\":\"/w/src/app.zig\",\"old\":\"a\",\"new\":\"b\"}",
-    }};
+    // Plain 1-2 prod-file edits stay silent (do small tasks directly).
+    var small: Guide = .init(testing.allocator);
+    defer small.deinit();
+    const two_edits = [_]Call{
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+    };
     const ctx: Context = .{
         .io = testing.io,
         .cwd = "/w",
         .route = .{ .role = .main, .inline_verb = .code },
     };
-    const out = try guide.turn(arena, ctx, &edit_call, false);
-    try testing.expectEqualStrings(
-        PREFIX ++ "You are doing a code stage by hand: subagent.code{inline=true, task=...} " ++
-            "returns its checklist and the fields deliver{} needs; then " ++
-            "deliver{verb=\"code\", ...}.",
-        out,
-    );
+    const out_two = try small.turn(arena, ctx, &two_edits, false);
+    try testing.expect(std.mem.find(u8, out_two, "code stage by hand") == null);
+
+    // A 3rd distinct prod file crosses the multi-file threshold and fires once.
+    const third_edit = [_]Call{.{
+        .name = "edit",
+        .args = "{\"path\":\"/w/src/c.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+    }};
+    try testing.expectEqualStrings(want, try small.turn(arena, ctx, &third_edit, false));
+
+    // Limit is 1 per session: a 4th prod edit does not nag again.
+    const fourth_edit = [_]Call{.{
+        .name = "edit",
+        .args = "{\"path\":\"/w/src/d.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+    }};
+    const out_fourth = try small.turn(arena, ctx, &fourth_edit, false);
+    try testing.expect(std.mem.find(u8, out_fourth, "code stage by hand") == null);
+
+    // Active coordination (e.g., live non-edit child) triggers on the first prod edit.
+    var coord: Guide = .init(testing.allocator);
+    defer coord.deinit();
+    const live = [_][]const u8{"yw_inv"};
+    const one_edit = [_]Call{.{
+        .name = "edit",
+        .args = "{\"path\":\"/w/src/app.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+    }};
+    const coord_ctx: Context = .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main, .inline_verb = .code, .live_children = &live },
+    };
+    try testing.expectEqualStrings(want, try coord.turn(arena, coord_ctx, &one_edit, false));
 }
 
-test "guide: route_inline stays silent when stage open, scratch file, live child, or C17 on" {
+test "guide: route_inline stays silent when verified, failed, test/doc-only, open stage, live edit child, or C17" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
 
-    const edit_call = [_]Call{.{
-        .name = "edit",
-        .args = "{\"path\":\"/w/src/app.zig\",\"old\":\"a\",\"new\":\"b\"}",
-    }};
+    const three_prod = [_]Call{
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/c.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+    };
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
         .cwd = "/w",
         .route = .{ .role = .main, .inline_stage_open = true },
-    }, &edit_call, false));
+    }, &three_prod, false));
 
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
         .cwd = "/w",
         .route = .{ .role = .main, .c17_enabled = true },
-    }, &edit_call, false));
+    }, &three_prod, false));
 
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
         .cwd = "/w",
         .route = .{ .role = .main, .has_live_child_for_edit = true },
-    }, &edit_call, false));
+    }, &three_prod, false));
+
+    // Doc-only and test-only edits never fire route_inline even across 3+ files.
+    const docs_and_tests = [_]Call{
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/a_test.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/b_test.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "write", .args = "{\"path\":\"/w/docs/notes.md\",\"content\":\"hi\"}" },
+    };
+    try testing.expectEqualStrings("", try guide.hint(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &docs_and_tests, false));
 
     const run_write = [_]Call{.{
         .name = "write",
@@ -2541,6 +2583,50 @@ test "guide: route_inline stays silent when stage open, scratch file, live child
         .cwd = "/w",
         .route = .{ .role = .main },
     }, &outside_write, false));
+
+    // A batch that already passes verification keeps its Done line instead of route_inline.
+    var verified: Guide = .init(testing.allocator);
+    defer verified.deinit();
+    const edit_and_pass = [_]Call{
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/c.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{
+            .name = "bash",
+            .args = "{\"command\":\"zig build test\"}",
+            .text = "ok",
+        },
+    };
+    const out_done = try verified.turn(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .answer = &.{"Done when: `zig build test`."},
+        .route = .{ .role = .main },
+    }, &edit_and_pass, false);
+    try testing.expect(std.mem.find(u8, out_done, "code stage by hand") == null);
+    try testing.expect(std.mem.find(u8, out_done, "Done:") != null);
+
+    // A batch whose verification fails keeps the failure line instead of route_inline.
+    var failing: Guide = .init(testing.allocator);
+    defer failing.deinit();
+    const edit_and_fail = [_]Call{
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"/w/src/c.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{
+            .name = "bash",
+            .args = "{\"command\":\"zig build check\"}",
+            .text = "src/a.zig:10: error: boom",
+            .failed = true,
+        },
+    };
+    const out_fail = try failing.turn(arena, .{
+        .io = testing.io,
+        .cwd = "/w",
+        .route = .{ .role = .main },
+    }, &edit_and_fail, false);
+    try testing.expect(std.mem.find(u8, out_fail, "code stage by hand") == null);
+    try testing.expect(std.mem.find(u8, out_fail, "The verification failed") != null);
 }
 
 test "guide: route_result fires for refused result or empty pass_schema" {

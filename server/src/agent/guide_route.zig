@@ -160,7 +160,9 @@ pub const RouteState = struct {
 
 const STATUS_POLL_WINDOW_SECONDS: u64 = 30;
 const NESTED_CALLS_MAX: usize = 4096;
-
+/// Minimum distinct production checkout files mutated by hand before `route_inline` fires
+/// without active coordination context.
+pub const INLINE_PROD_FILES_MIN: usize = 3;
 const RouteCallKind = enum {
     subagent_native,
     subagent_code,
@@ -375,24 +377,39 @@ fn hint_inline(
     if (route.inline_stage_open or route.c17_enabled or route.has_live_child_for_edit) {
         return null;
     }
-    var checkout_edit = false;
+    // Never interrupt verified or failing batches: preserve Done, C7, and failure guidance.
+    switch (guide.phase.phase) {
+        .done, .checked, .failed, .hard => return null,
+        .none, .explore, .changed => {},
+    }
+
+    var seen: [INLINE_PROD_FILES_MIN][]const u8 = undefined;
+    var prod_count: usize = 0;
+    for (guide.phase.changed.items) |path| {
+        _ = record_prod_path(&seen, &prod_count, path, context.cwd);
+    }
+
+    var batch_edits_prod = false;
     for (calls) |call| {
         if (call.refused) continue;
-        if (call_edits_checkout(arena, call, context.cwd)) {
-            checkout_edit = true;
-            break;
+        if (collect_call_prod_paths(arena, call, context.cwd, &seen, &prod_count)) {
+            batch_edits_prod = true;
         }
         const nested_count = @min(call.nested.len, NESTED_CALLS_MAX);
         for (call.nested[0..nested_count]) |nested| {
             if (nested.refused) continue;
-            if (call_edits_checkout(arena, nested, context.cwd)) {
-                checkout_edit = true;
-                break;
+            if (collect_call_prod_paths(arena, nested, context.cwd, &seen, &prod_count)) {
+                batch_edits_prod = true;
             }
         }
-        if (checkout_edit) break;
     }
-    if (!checkout_edit) return null;
+    if (!batch_edits_prod) return null;
+
+    const active_coordination = route.in_workflow or
+        route.live_children.len > 0 or
+        route.ended_pass != null;
+    if (!active_coordination and prod_count < INLINE_PROD_FILES_MIN) return null;
+
     if (!guide.pick(.route_inline)) return null;
     const verb = route.inline_verb.label();
     return try fill_alloc(arena, Guide.TEXT.get(.route_inline), &.{ verb, verb, verb });
@@ -523,20 +540,47 @@ fn hint_review(
     });
 }
 
-fn call_edits_checkout(arena: Allocator, call: Guide.Call, cwd: []const u8) bool {
+fn collect_call_prod_paths(
+    arena: Allocator,
+    call: Guide.Call,
+    cwd: []const u8,
+    seen: *[INLINE_PROD_FILES_MIN][]const u8,
+    count: *usize,
+) bool {
     const args = parse_object(arena, call.args);
     if (classify_call(call.name, args) != .edit_call) return false;
+    var edited_prod = false;
     const path = text_of(args, "path");
-    if (is_checkout_path(path, cwd)) return true;
+    if (record_prod_path(seen, count, path, cwd)) edited_prod = true;
     if (field(args, "paths")) |paths_val| {
         if (paths_val == .array) {
-            const count = @min(paths_val.array.items.len, NESTED_CALLS_MAX);
-            for (paths_val.array.items[0..count]) |item| {
-                if (item == .string and is_checkout_path(item.string, cwd)) return true;
+            const limit = @min(paths_val.array.items.len, NESTED_CALLS_MAX);
+            for (paths_val.array.items[0..limit]) |item| {
+                if (item == .string and record_prod_path(seen, count, item.string, cwd)) {
+                    edited_prod = true;
+                }
             }
         }
     }
-    return false;
+    return edited_prod;
+}
+
+fn record_prod_path(
+    seen: *[INLINE_PROD_FILES_MIN][]const u8,
+    count: *usize,
+    path: []const u8,
+    cwd: []const u8,
+) bool {
+    const rel = checkout_rel_path(path, cwd) orelse return false;
+    if (std.mem.endsWith(u8, rel, ".md") or Guide.test_file(rel)) return false;
+    for (seen[0..count.*]) |existing| {
+        if (std.mem.eql(u8, existing, rel)) return true;
+    }
+    if (count.* < seen.len) {
+        seen[count.*] = rel;
+        count.* += 1;
+    }
+    return true;
 }
 
 /// Classifies a direct or bare-global call into its route category.
@@ -575,27 +619,27 @@ pub fn classify_call(name: []const u8, args: ?Value) ParsedCall {
     };
 }
 
-fn is_checkout_path(path: []const u8, cwd: []const u8) bool {
-    if (path.len == 0) return false;
+fn checkout_rel_path(path: []const u8, cwd: []const u8) ?[]const u8 {
+    if (path.len == 0) return null;
     var rel: []const u8 = path;
     if (path[0] == '/') {
-        if (cwd.len == 0) return false;
+        if (cwd.len == 0) return null;
         const clean_cwd = std.mem.trimEnd(u8, cwd, "/");
-        if (!std.mem.startsWith(u8, path, clean_cwd)) return false;
+        if (!std.mem.startsWith(u8, path, clean_cwd)) return null;
         const rest = path[clean_cwd.len..];
-        if (rest.len == 0 or rest[0] != '/') return false;
+        if (rest.len == 0 or rest[0] != '/') return null;
         rel = std.mem.trimStart(u8, rest, "/");
     } else {
         var step: usize = 0;
         while (step < 64 and std.mem.startsWith(u8, rel, "./")) : (step += 1) rel = rel[2..];
-        if (std.mem.startsWith(u8, rel, "../") or std.mem.eql(u8, rel, "..")) return false;
+        if (std.mem.startsWith(u8, rel, "../") or std.mem.eql(u8, rel, "..")) return null;
     }
-    if (rel.len == 0) return false;
-    if (std.mem.startsWith(u8, rel, ".ymir/local/runs/")) return false;
-    if (std.mem.startsWith(u8, rel, ".ymir/local/scratch/")) return false;
-    if (std.mem.startsWith(u8, rel, ".ymir/local/worktrees/")) return false;
-    if (std.mem.startsWith(u8, rel, "scratch/")) return false;
-    return true;
+    if (rel.len == 0) return null;
+    if (std.mem.startsWith(u8, rel, ".ymir/local/runs/")) return null;
+    if (std.mem.startsWith(u8, rel, ".ymir/local/scratch/")) return null;
+    if (std.mem.startsWith(u8, rel, ".ymir/local/worktrees/")) return null;
+    if (std.mem.startsWith(u8, rel, "scratch/")) return null;
+    return rel;
 }
 
 fn fill_alloc(
