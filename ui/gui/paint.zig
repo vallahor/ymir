@@ -1044,11 +1044,19 @@ pub fn Painter(comptime Backend: type) type {
         /// first while their old coverage is still on the texture.
         fn upload(p: *P) Error!void {
             const atlas = p.resources.atlas;
-            const area = atlas.dirty orelse return;
+            const alpha_area = atlas.dirty;
+            const color_area = atlas.color_dirty;
+            if (alpha_area == null and color_area == null) return;
             if (atlas.coverage_generation != atlas.uploaded_generation) try p.backend.flush();
-            try p.backend.upload(atlas, area);
+            if (alpha_area) |area| {
+                try p.backend.upload(atlas, area);
+                atlas.dirty = null;
+            }
+            if (color_area) |area| {
+                try p.backend.upload(atlas, area);
+                atlas.color_dirty = null;
+            }
             atlas.uploaded_generation = atlas.coverage_generation;
-            atlas.dirty = null;
         }
 
         /// The text starts at the box's left edge and its line sits in the middle of the box.

@@ -61,6 +61,8 @@ pub const PIXELS_MAX = 160;
 pub const RUN_CODEPOINTS_MAX = 4096;
 /// The side of the atlas bitmap, in pixels: one coverage byte each, 4 MiB.
 pub const ATLAS_SIDE = 2048;
+/// The side of the RGBA32 color-emoji atlas bitmap, in pixels: 4 bytes each, 1 MiB.
+pub const COLOR_ATLAS_SIDE = 512;
 /// The entries the atlas holds. Past it, or when the bitmap is full, the atlas starts empty.
 pub const ENTRIES_MAX = 16384;
 /// The largest corner radius of a mask, in physical pixels.
@@ -70,8 +72,9 @@ pub const RADIUS_PIXELS_MAX = 128;
 const PADDING = 1;
 /// The largest glyph bitmap side: a larger glyph (only a broken font has one) draws nothing.
 pub const GLYPH_SIDE_MAX = 512;
+/// The largest color glyph bitmap side that fits in the color-emoji atlas with padding.
+pub const COLOR_GLYPH_SIDE_MAX = COLOR_ATLAS_SIDE - PADDING;
 const REPLACEMENT: u21 = 0xfffd;
-/// The turns of a turned icon: a rotation goes to the nearest of these steps of a whole turn.
 pub const TURN_STEPS = 32;
 /// The largest side of a turned icon bitmap: a larger icon draws unturned.
 const TURN_SIDE_MAX = 256;
@@ -83,6 +86,7 @@ const SHAPE_PARTS_MAX = 8;
 
 comptime {
     assert(GLYPH_SIDE_MAX + PADDING <= ATLAS_SIDE);
+    assert(COLOR_GLYPH_SIDE_MAX + PADDING <= COLOR_ATLAS_SIDE);
     assert(2 * RADIUS_PIXELS_MAX + PADDING <= ATLAS_SIDE);
     // The widest shape, a tofu of two cells at the largest size, fits a glyph box.
     assert(2 * PIXELS_MAX < GLYPH_SIDE_MAX);
@@ -358,6 +362,15 @@ pub const Fonts = struct {
         }
     }
 
+    pub const AdvanceStats = struct { hits: u64 = 0, misses: u64 = 0 };
+
+    pub fn advance_stats(fonts: *const Fonts) AdvanceStats {
+        var stats: AdvanceStats = .{};
+        if (system.available) if (fonts.native) |set| {
+            system.ym_fonts_advance_stats(set, &stats.hits, &stats.misses);
+        };
+        return stats;
+    }
     /// The change of the pen between `previous` and `item` at the em size `pixels`, in
     /// physical pixels: the kerning of a pair of one proportional face, else 0.
     pub fn kern(fonts: *const Fonts, previous: Glyph, item: Glyph, pixels: u16) f32 {
@@ -604,12 +617,21 @@ pub const Run = struct {
     }
 };
 
+/// Which atlas texture holds an area's pixels.
+pub const AtlasKind = enum(u8) {
+    /// One coverage byte per pixel, tinted by the text or shape color.
+    alpha,
+    /// Straight RGBA32 color pixels (color emoji), drawn with white RGB and text alpha.
+    color,
+};
+
 /// A box of the atlas, in its pixels.
 pub const Area = struct {
     x: u16 = 0,
     y: u16 = 0,
     width: u16 = 0,
     height: u16 = 0,
+    kind: AtlasKind = .alpha,
 
     pub fn is_empty(area: Area) bool {
         return area.width == 0 or area.height == 0;
@@ -617,11 +639,12 @@ pub const Area = struct {
 
     /// The smallest area that holds both.
     pub fn join(a: Area, b: Area) Area {
+        assert(a.kind == b.kind);
         const x0 = @min(a.x, b.x);
         const y0 = @min(a.y, b.y);
         const x1 = @max(a.x + a.width, b.x + b.width);
         const y1 = @max(a.y + a.height, b.y + b.height);
-        return .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
+        return .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0, .kind = a.kind };
     }
 };
 
@@ -786,15 +809,24 @@ fn shape_of(item: Glyph, pixels: u16, cell: f32) Shape {
 }
 
 pub const Atlas = struct {
+    gpa: std.mem.Allocator,
     /// One coverage byte per pixel, row after row, ATLAS_SIDE × ATLAS_SIDE.
     pixels: []u8,
+    /// Dedicated RGBA32 color-emoji atlas, allocated lazily on first color glyph.
+    color_pixels: ?[]u8 = null,
     entries: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
     /// The shelf packer: entries go left to right on a shelf as high as its highest entry.
     shelf_x: u16 = 0,
     shelf_y: u16 = 0,
     shelf_height: u16 = 0,
+    /// The shelf packer for the RGBA32 color-emoji atlas.
+    color_shelf_x: u16 = 0,
+    color_shelf_y: u16 = 0,
+    color_shelf_height: u16 = 0,
     /// The area written since the last `take_dirty`.
     dirty: ?Area = null,
+    /// The color-atlas area written since the last upload.
+    color_dirty: ?Area = null,
     /// How many times the atlas started empty again.
     resets: u32 = 0,
     /// Changes to coverage at previously issued coordinates (including resets).
@@ -807,12 +839,13 @@ pub const Atlas = struct {
         const pixels = try gpa.alloc(u8, ATLAS_SIDE * ATLAS_SIDE);
         errdefer gpa.free(pixels);
         @memset(pixels, 0);
-        var atlas: Atlas = .{ .pixels = pixels };
+        var atlas: Atlas = .{ .gpa = gpa, .pixels = pixels };
         try atlas.entries.ensureTotalCapacity(gpa, ENTRIES_MAX);
         return atlas;
     }
 
     pub fn deinit(atlas: *Atlas, gpa: std.mem.Allocator) void {
+        if (atlas.color_pixels) |color| gpa.free(color);
         atlas.entries.deinit(gpa);
         gpa.free(atlas.pixels);
         atlas.* = undefined;
@@ -826,7 +859,14 @@ pub const Atlas = struct {
 
     /// A new texture needs all bytes, even when their coverage has not changed.
     pub fn request_full_upload(atlas: *Atlas) void {
-        atlas.dirty = .{ .width = ATLAS_SIDE, .height = ATLAS_SIDE };
+        atlas.dirty = .{ .width = ATLAS_SIDE, .height = ATLAS_SIDE, .kind = .alpha };
+        if (atlas.color_pixels != null) {
+            atlas.color_dirty = .{
+                .width = COLOR_ATLAS_SIDE,
+                .height = COLOR_ATLAS_SIDE,
+                .kind = .color,
+            };
+        }
     }
 
     /// The area to upload before the next draw from the atlas, if one changed.
@@ -835,6 +875,30 @@ pub const Atlas = struct {
         return atlas.dirty;
     }
 
+    /// The color-atlas area to upload before the next draw, if one changed.
+    pub fn take_color_dirty(atlas: *Atlas) ?Area {
+        defer atlas.color_dirty = null;
+        return atlas.color_dirty;
+    }
+
+    /// Releases the RGBA32 color-emoji backing buffer and drops its cached entries.
+    pub fn release_color(atlas: *Atlas) bool {
+        const color = atlas.color_pixels orelse return false;
+        atlas.gpa.free(color);
+        atlas.color_pixels = null;
+        atlas.color_shelf_x = 0;
+        atlas.color_shelf_y = 0;
+        atlas.color_shelf_height = 0;
+        atlas.color_dirty = null;
+        var it = atlas.entries.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.area.kind == .color) {
+                atlas.entries.removeByPtr(entry.key_ptr);
+            }
+        }
+        atlas.coverage_generation += 1;
+        return true;
+    }
     /// The entry of `item` at the em size `pixels`; drawn on the first ask. A glyph with no
     /// pixels (a space) has an empty area.
     pub fn glyph(atlas: *Atlas, fonts: *const Fonts, item: Glyph, pixels: u16) Entry {
@@ -897,26 +961,50 @@ pub const Atlas = struct {
     ) Entry {
         if (system.available and item.index > 0xffff) {
             var box: [4]i16 = undefined;
+            var format: system.DrawFormat = .alpha;
             const bitmap = system.ym_fonts_draw(
                 fonts.native.?,
                 item.index,
                 pixels,
                 GLYPH_SIDE_MAX,
                 phase,
-                outlined,
+                &format,
                 &box,
             ) orelse return .{};
-            const area = atlas.reserve(@intCast(box[2]), @intCast(box[3]));
-            for (0..area.height) |row| {
-                const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
-                const dst = atlas.pixels[start..][0..area.width];
-                const src = bitmap[row * area.width ..][0..area.width];
-                if (outlined.*) {
-                    for (dst, src) |*out, alpha| out.* = COVERAGE[alpha];
-                } else @memcpy(dst, src);
+            const width: u16 = @intCast(box[2]);
+            const height: u16 = @intCast(box[3]);
+            switch (format) {
+                .outline, .alpha => {
+                    outlined.* = format == .outline;
+                    const area = atlas.reserve(width, height);
+                    for (0..area.height) |row| {
+                        const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
+                        const dst = atlas.pixels[start..][0..area.width];
+                        const src = bitmap[row * area.width ..][0..area.width];
+                        if (format == .outline) {
+                            for (dst, src) |*out, alpha| out.* = COVERAGE[alpha];
+                        } else @memcpy(dst, src);
+                    }
+                    atlas.mark_dirty(area);
+                    return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };
+                },
+                .rgba => {
+                    outlined.* = false;
+                    if (width > COLOR_GLYPH_SIDE_MAX or height > COLOR_GLYPH_SIDE_MAX) return .{};
+                    const color_pixels = atlas.ensure_color_pixels() orelse return .{};
+                    const area = atlas.reserve_color(width, height);
+                    const row_bytes = @as(usize, area.width) * 4;
+                    for (0..area.height) |row| {
+                        const start =
+                            ((@as(usize, area.y) + row) * COLOR_ATLAS_SIDE + area.x) * 4;
+                        const dst = color_pixels[start..][0..row_bytes];
+                        const src = bitmap[row * row_bytes ..][0..row_bytes];
+                        @memcpy(dst, src);
+                    }
+                    atlas.mark_color_dirty(area);
+                    return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };
+                },
             }
-            atlas.mark_dirty(area);
-            return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };
         }
         return atlas.draw_bitmap(fonts.info(item.face), @intCast(item.index), pixels, 0);
     }
@@ -1260,6 +1348,41 @@ pub const Atlas = struct {
         assert(area.x + area.width <= ATLAS_SIDE and area.y + area.height <= ATLAS_SIDE);
         return area;
     }
+    fn ensure_color_pixels(atlas: *Atlas) ?[]u8 {
+        if (atlas.color_pixels) |buf| return buf;
+        const buf = atlas.gpa.alloc(u8, COLOR_ATLAS_SIDE * COLOR_ATLAS_SIDE * 4) catch return null;
+        @memset(buf, 0);
+        atlas.color_pixels = buf;
+        atlas.color_dirty = .{
+            .width = COLOR_ATLAS_SIDE,
+            .height = COLOR_ATLAS_SIDE,
+            .kind = .color,
+        };
+        return buf;
+    }
+
+    fn reserve_color(atlas: *Atlas, width: u16, height: u16) Area {
+        assert(width > 0 and height > 0);
+        assert(width + PADDING <= COLOR_ATLAS_SIDE and height + PADDING <= COLOR_ATLAS_SIDE);
+        if (atlas.color_shelf_x + width + PADDING > COLOR_ATLAS_SIDE) {
+            atlas.color_shelf_y += atlas.color_shelf_height;
+            atlas.color_shelf_x = 0;
+            atlas.color_shelf_height = 0;
+        }
+        if (atlas.color_shelf_y + height + PADDING > COLOR_ATLAS_SIDE) atlas.reset();
+        const area: Area = .{
+            .x = atlas.color_shelf_x,
+            .y = atlas.color_shelf_y,
+            .width = width,
+            .height = height,
+            .kind = .color,
+        };
+        atlas.color_shelf_x += width + PADDING;
+        atlas.color_shelf_height = @max(atlas.color_shelf_height, height + PADDING);
+        assert(area.x + area.width <= COLOR_ATLAS_SIDE and
+            area.y + area.height <= COLOR_ATLAS_SIDE);
+        return area;
+    }
 
     /// Drops every entry and clears the bitmap. A draw already sent keeps its pixels: the
     /// window uploads the cleared bitmap before the next draw from it.
@@ -1269,12 +1392,22 @@ pub const Atlas = struct {
         atlas.shelf_y = 0;
         atlas.shelf_height = 0;
         @memset(atlas.pixels, 0);
+        atlas.color_shelf_x = 0;
+        atlas.color_shelf_y = 0;
+        atlas.color_shelf_height = 0;
+        if (atlas.color_pixels) |color| @memset(color, 0);
         atlas.mark_all_dirty();
         atlas.resets += 1;
     }
 
     fn mark_dirty(atlas: *Atlas, area: Area) void {
+        assert(area.kind == .alpha);
         atlas.dirty = if (atlas.dirty) |dirty| dirty.join(area) else area;
+    }
+
+    fn mark_color_dirty(atlas: *Atlas, area: Area) void {
+        assert(area.kind == .color);
+        atlas.color_dirty = if (atlas.color_dirty) |dirty| dirty.join(area) else area;
     }
 };
 

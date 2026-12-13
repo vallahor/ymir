@@ -18,19 +18,28 @@ _Static_assert(face_limit < (1 << 11), "slot and Unicode scalar must fit the loo
 typedef struct {
     CTFontRef face[face_limit + 1];
     unsigned count;
+    CGColorSpaceRef srgb;
     char ui_family[128];
     char code_family[128];
     bool ui_missing;
     bool code_missing;
     uint32_t code[lookup_count], glyph[lookup_count];
+    uint32_t advance_key[lookup_count];
+    double advance_em[lookup_count];
+    uint64_t advance_hits;
+    uint64_t advance_misses;
     uint64_t pair_code[lookup_count];
     float pair_em[lookup_count];
-    uint8_t scratch[bitmap_side_max * bitmap_side_max];
+    uint8_t scratch[bitmap_side_max * bitmap_side_max * 4];
 } Faces;
 
 Faces *ym_fonts_open(void) {
     Faces *set = calloc(1, sizeof(*set));
-    if (set) set->count = base_slots;
+    if (set) {
+        set->count = base_slots;
+        set->srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!set->srgb) set->srgb = CGColorSpaceCreateDeviceRGB();
+    }
     return set;
 }
 
@@ -79,6 +88,8 @@ static void clear_face_group(Faces *set, bool code) {
     set->count = base_slots;
     memset(set->code, 0, sizeof(set->code));
     memset(set->glyph, 0, sizeof(set->glyph));
+    memset(set->advance_key, 0, sizeof(set->advance_key));
+    memset(set->advance_em, 0, sizeof(set->advance_em));
     memset(set->pair_code, 0, sizeof(set->pair_code));
     memset(set->pair_em, 0, sizeof(set->pair_em));
 }
@@ -147,6 +158,7 @@ unsigned ym_fonts_face(Faces *set, unsigned kind, unsigned points) {
 
 void ym_fonts_close(Faces *set) {
     for (unsigned i = 1; i <= set->count; ++i) if (set->face[i]) CFRelease(set->face[i]);
+    if (set->srgb) CGColorSpaceRelease(set->srgb);
     free(set);
 }
 
@@ -241,10 +253,25 @@ bool ym_fonts_metrics(Faces *set, unsigned slot, unsigned px, float *ascent, flo
 }
 
 float ym_fonts_advance(Faces *set, uint32_t key, unsigned px) {
-    CTFontRef f = set->face[key >> 16];
-    CGGlyph g = key;
-    return CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, &g, NULL, 1)
-        * px / CTFontGetSize(f);
+    unsigned slot = key >> 16;
+    if (!slot || slot > face_limit || !set->face[slot]) return 0;
+    unsigned i = (key * 2654435761u) >> 20;
+    if (set->advance_key[i] != key) {
+        CTFontRef f = set->face[slot];
+        CGGlyph g = (CGGlyph)key;
+        set->advance_em[i] = CTFontGetAdvancesForGlyphs(
+            f, kCTFontOrientationHorizontal, &g, NULL, 1) / CTFontGetSize(f);
+        set->advance_key[i] = key;
+        set->advance_misses += 1;
+    } else {
+        set->advance_hits += 1;
+    }
+    return (float)(set->advance_em[i] * px);
+}
+
+void ym_fonts_advance_stats(const Faces *set, uint64_t *hits, uint64_t *misses) {
+    *hits = set ? set->advance_hits : 0;
+    *misses = set ? set->advance_misses : 0;
 }
 
 // Measure only positioning that this two-glyph run can actually draw. Substitutions,
@@ -357,33 +384,83 @@ static bool draw_outline(Faces *set, CTFontRef face, CGGlyph glyph, unsigned px,
     return ctx != NULL;
 }
 
+enum { draw_alpha = 0, draw_outline_mask = 1, draw_rgba = 2 };
+
+static void unpremultiply_rgba(uint8_t *pixels, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t *p = pixels + i * 4;
+        uint8_t a = p[3];
+        if (a == 0) {
+            p[0] = p[1] = p[2] = 0;
+        } else if (a < 255) {
+            unsigned r = ((unsigned)p[0] * 255u + (unsigned)(a / 2u)) / a;
+            unsigned g = ((unsigned)p[1] * 255u + (unsigned)(a / 2u)) / a;
+            unsigned b = ((unsigned)p[2] * 255u + (unsigned)(a / 2u)) / a;
+            p[0] = r > 255u ? 255u : (uint8_t)r;
+            p[1] = g > 255u ? 255u : (uint8_t)g;
+            p[2] = b > 255u ? 255u : (uint8_t)b;
+        }
+    }
+}
+
 // The temporary bitmap has tightly packed rows, unlike the atlas subrectangle.
 // Return its top-left offset in the renderer's downward-growing coordinates.
 const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned limit,
-                   unsigned phase, bool *outlined, int16_t box[4]) {
+                   unsigned phase, uint8_t *format, int16_t box[4]) {
     uint8_t *scratch = set->scratch;
+    unsigned slot = key >> 16;
+    if (!slot || slot > face_limit || !set->face[slot]) return NULL;
     if (limit > bitmap_side_max || phase >= 4) return NULL;
-    *outlined = draw_outline(set, set->face[key >> 16], (CGGlyph)key, px, limit, phase, box);
-    if (*outlined) return scratch;
-    // Bitmap faces (including color emoji) retain their original drawing path.
-    CTFontRef f = CTFontCreateCopyWithAttributes(set->face[key >> 16], px, NULL, NULL);
+    CTFontRef base = set->face[slot];
+    if (draw_outline(set, base, (CGGlyph)key, px, limit, phase, box)) {
+        *format = draw_outline_mask;
+        return scratch;
+    }
+    bool is_color = (CTFontGetSymbolicTraits(base) & kCTFontColorGlyphsTrait) != 0;
+    CTFontRef f = CTFontCreateCopyWithAttributes(base, px, NULL, NULL);
     if (!f) return NULL;
-    CGGlyph g = key;
+    CGGlyph g = (CGGlyph)key;
     CGRect r = CTFontGetBoundingRectsForGlyphs(f, kCTFontOrientationHorizontal, &g, NULL, 1);
     bool drawn = false;
     if (!CGRectIsEmpty(r)) {
         double x = floor(CGRectGetMinX(r)) - 1, y = floor(CGRectGetMinY(r)) - 1;
         double w = ceil(CGRectGetMaxX(r)) + 1 - x, h = ceil(CGRectGetMaxY(r)) + 1 - y;
         if (w > 0 && h > 0 && w <= limit && h <= limit && fabs(x) < 32767 && fabs(y+h) < 32767) {
-            memset(scratch, 0, (size_t)w * (size_t)h);
-            CGContextRef ctx = CGBitmapContextCreate(scratch, w, h, 8, w, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
-            if (ctx) {
-                CGContextSetShouldSmoothFonts(ctx, false);
-                CGPoint pos = {-x, -y};
-                CTFontDrawGlyphs(f, &g, &pos, 1, ctx);
-                CGContextRelease(ctx);
-                box[0] = x; box[1] = -(y+h); box[2] = w; box[3] = h;
-                drawn = true;
+            size_t width = (size_t)w, height = (size_t)h;
+            if (is_color) {
+                memset(scratch, 0, width * height * 4);
+                CGContextRef ctx = set->srgb ? CGBitmapContextCreate(
+                    scratch, width, height, 8, width * 4, set->srgb,
+                    (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+                ) : NULL;
+                if (ctx) {
+                    CGContextSetAllowsAntialiasing(ctx, true);
+                    CGContextSetShouldAntialias(ctx, true);
+                    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                    CGPoint pos = {-x, -y};
+                    CTFontDrawGlyphs(f, &g, &pos, 1, ctx);
+                    CGContextRelease(ctx);
+                    unpremultiply_rgba(scratch, width * height);
+                    box[0] = (int16_t)x; box[1] = (int16_t)-(y+h);
+                    box[2] = (int16_t)w; box[3] = (int16_t)h;
+                    *format = draw_rgba;
+                    drawn = true;
+                }
+            } else {
+                memset(scratch, 0, width * height);
+                CGContextRef ctx = CGBitmapContextCreate(
+                    scratch, width, height, 8, width, NULL, (CGBitmapInfo)kCGImageAlphaOnly
+                );
+                if (ctx) {
+                    CGContextSetShouldSmoothFonts(ctx, false);
+                    CGPoint pos = {-x, -y};
+                    CTFontDrawGlyphs(f, &g, &pos, 1, ctx);
+                    CGContextRelease(ctx);
+                    box[0] = (int16_t)x; box[1] = (int16_t)-(y+h);
+                    box[2] = (int16_t)w; box[3] = (int16_t)h;
+                    *format = draw_alpha;
+                    drawn = true;
+                }
             }
         }
     }
