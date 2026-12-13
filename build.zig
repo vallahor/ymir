@@ -222,7 +222,21 @@ pub fn build(b: *std.Build) void {
     for (modules) |module| module.addImport("state_db", state_db);
     link_sqlite(b, &.{sqlite}, target);
     for (modules) |module| module.addImport("sqlite", sqlite);
-    link_tree_sitter(b, &modules, target);
+    const syntax_rules = create_syntax_rules_module(b);
+    if (target.query.isNative()) {
+        link_tree_sitter(b, &.{ server, server_test, conformance_server, syntax_rules }, target);
+    } else {
+        link_tree_sitter(b, &modules, target);
+        link_tree_sitter(b, &.{syntax_rules}, b.graph.host);
+    }
+    const ast_lint_mod = b.createModule(.{
+        .root_source_file = b.path("tools/ast_lint.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{.{ .name = "syntax_rules", .module = syntax_rules }},
+    });
+    const ast_lint_exe = b.addExecutable(.{ .name = "ast_lint", .root_module = ast_lint_mod });
     _ = link_stb_png(b, &modules, target, optimize);
     // The native plugin examples the plugin tests load: the custom wire in Zig and a tool in C.
     const custom_wire_native = b.addLibrary(.{
@@ -557,6 +571,12 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&b.addTest(.{ .root_module = module }).step);
         check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
     }
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = ast_lint_mod,
+        .filters = test_filters,
+    })).step);
+    check.dependOn(&b.addTest(.{ .root_module = ast_lint_mod }).step);
+    check.dependOn(&ast_lint_exe.step);
     add_ui(b, .{
         .target = target,
         .optimize = optimize,
@@ -662,6 +682,14 @@ pub fn build(b: *std.Build) void {
     merge_plan.has_side_effects = true;
     b.step("merge_plan", "Plan merge order, conflicts and test filters for branches")
         .dependOn(&merge_plan.step);
+    // `zig build ast_lint -- [--root DIR] [--rules-dir DIR] [--quiet] [PATH...]`: evaluates
+    // declarative `.ymir/rules/*.zon` AST rules across project files.
+    const ast_lint_run = b.addRunArtifact(ast_lint_exe);
+    ast_lint_run.setCwd(b.path("."));
+    ast_lint_run.addPassthruArgs();
+    ast_lint_run.has_side_effects = true;
+    b.step("ast_lint", "Evaluate declarative .ymir/rules/*.zon AST rules")
+        .dependOn(&ast_lint_run.step);
 
     // `zig build branch_ledger -- [--repo PATH | --db PATH] [--now-ms MS] [--max-age-hours H]`:
     // prints the branch ledger rows of a project and fails when any merge_pending row is >= 24h.
@@ -2142,13 +2170,32 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
     return module;
 }
 
+/// Stages the minimal syntax rule engine sources under one module root for `tools/ast_lint.zig`.
+fn create_syntax_rules_module(b: *std.Build) *std.Build.Module {
+    const wf = b.addWriteFiles();
+    _ = wf.addCopyFile(b.path("server/src/syntax/root.zig"), "syntax/root.zig");
+    _ = wf.addCopyFile(b.path("server/src/syntax/ast_rules.zig"), "syntax/ast_rules.zig");
+    _ = wf.addCopyFile(b.path("server/src/syntax/ast_rules_test.zig"), "syntax/ast_rules_test.zig");
+    _ = wf.addCopyFile(b.path("server/src/syntax/ast_query.zig"), "syntax/ast_query.zig");
+    _ = wf.addCopyFile(b.path("server/src/syntax/grammars.zig"), "syntax/grammars.zig");
+    _ = wf.addCopyFile(b.path("server/src/syntax/ts.zig"), "syntax/ts.zig");
+    _ = wf.addCopyDirectory(b.path("server/src/syntax/queries"), "syntax/queries", .{});
+    _ = wf.addCopyFile(b.path("server/src/scout/finder.zig"), "scout/finder.zig");
+    _ = wf.addCopyFile(b.path("server/src/search/stop.zig"), "search/stop.zig");
+    const entry = wf.add("root.zig", "pub const syntax = @import(\"syntax/root.zig\");\n");
+    return b.createModule(.{
+        .root_source_file = entry,
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+    });
+}
 /// The tool program tools/NAME.zig, built for this machine.
 fn tool_exe(b: *std.Build, name: []const u8) *std.Build.Step.Compile {
     return b.addExecutable(.{ .name = name, .root_module = tool_module(b, name) });
 }
 
 /// A grammar built into the binary: its build.zig.zon dependency, the folder of its
-/// `parser.c` and whether it has a `scanner.c`. server/src/syntax/grammars.zig lists the same ids.
 const BuiltinGrammar = struct {
     dependency: []const u8,
     src: []const u8,
