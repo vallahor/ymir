@@ -121,6 +121,7 @@ text 960,106 104x16 role=ui color=strong "diff_view.zig"
 scissor_end 0,0 0x0
 text 1073,108 12x12 role=ui color=faint "⧉" icon=copy
 text 1097,108 12x12 role=ui color=faint "▯" icon=file
+text 1121,108 12x12 role=ui color=faint "✓" icon=check
 text 1353,106 32x16 role=mono color=success "+142"
 scissor_end 0,0 0x0
 scissor_start 858,130 540x32
@@ -133,6 +134,7 @@ text 960,138 80x16 role=ui color=strong "toasts.zig"
 scissor_end 0,0 0x0
 text 1049,140 12x12 role=ui color=faint "⧉" icon=copy
 text 1073,140 12x12 role=ui color=faint "▯" icon=file
+text 1097,140 12x12 role=ui color=faint "✓" icon=check
 text 1361,138 24x16 role=mono color=success "+61"
 scissor_end 0,0 0x0
 scissor_start 858,162 540x32
@@ -145,6 +147,7 @@ text 944,170 104x16 role=ui color=strong "gui-parity.md"
 scissor_end 0,0 0x0
 text 1057,172 12x12 role=ui color=faint "⧉" icon=copy
 text 1081,172 12x12 role=ui color=faint "▯" icon=file
+text 1105,172 12x12 role=ui color=faint "✓" icon=check
 text 1361,170 24x16 role=mono color=success "+23"
 scissor_end 0,0 0x0
 scissor_start 858,194 540x32
@@ -156,6 +159,7 @@ text 904,202 72x16 role=ui color=strong "build.zig"
 scissor_end 0,0 0x0
 text 985,204 12x12 role=ui color=faint "⧉" icon=copy
 text 1009,204 12x12 role=ui color=faint "▯" icon=file
+text 1033,204 12x12 role=ui color=faint "✓" icon=check
 text 1361,202 24x16 role=mono color=success "+12"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

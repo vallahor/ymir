@@ -243,6 +243,7 @@ test "diff toolbar: view controls match recorded frame before component move" {
         \\scissor_end 0,0 0x0
         \\text 143,76 12x12 role=ui color=faint "⧉" icon=copy
         \\text 167,76 12x12 role=ui color=faint "▯" icon=file
+        \\text 191,76 12x12 role=ui color=faint "✓" icon=check
         \\text 480,74 24x16 role=mono color=success "+12"
         \\text 511,74 16x16 role=mono color=danger "-3"
         \\scissor_end 0,0 0x0

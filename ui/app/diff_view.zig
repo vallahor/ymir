@@ -40,10 +40,13 @@ const assert = std.debug.assert;
 pub const Error = ymui.context.Error;
 
 /// The files the view keeps; the rest of a longer list does not show.
-pub const FILES_MAX: u32 = 256;
-/// The bytes of all the paths of the list.
-pub const PATH_BYTES_MAX: u32 = 32 << 10;
-/// The bytes of a branch name.
+pub const FILES_MAX: u32 = 4096;
+/// The bytes of all the paths of the list (backed by a dynamic buffer).
+pub const PATH_BYTES_MAX: u32 = 1 << 20;
+/// Maximum bytes of a single directory path while compacting folder chains.
+const SINGLE_PATH_BYTES_MAX: usize = 4096;
+/// Files preserved in fixed-size per-session `PanelKeep.open_mask`.
+const KEEP_FILES_MAX: u32 = 512;
 pub const BRANCH_BYTES_MAX: u32 = 128;
 /// The copy button shows its check this long after a click.
 pub const COPIED_MS: u64 = 1500;
@@ -114,6 +117,10 @@ pub const File = struct {
     binary: bool = false,
     /// Its section is open: the arrow points down.
     open: bool,
+    /// Reviewed / marked as viewed by the user (tracked across reloads by `content_hash`).
+    viewed: bool = false,
+    /// Content fingerprint (`path` + patch bytes + line counts) for viewed-state persistence.
+    content_hash: u64 = 0,
     /// The sideways scroll of its code, in px.
     scroll_x: f32 = 0,
 };
@@ -164,6 +171,7 @@ const FOLDED_DIRS_MAX = 128;
 const TREE_NODES_MAX = FILES_MAX * 2;
 const TREE_INDENT_PX: f32 = 8;
 const ERROR_BYTES_MAX = 256;
+const VIEWED_LABEL_BYTES_MAX = 32;
 
 const TreeNode = struct {
     is_dir: bool,
@@ -236,12 +244,10 @@ pub const PanelKeep = struct {
     pick: Pick = .changes,
     turn: u32 = 0,
     picked_file: ?u32 = null,
-    open_mask: [FILES_MAX]bool = @splat(false),
+    open_mask: [KEEP_FILES_MAX]bool = @splat(false),
     open_count: u32 = 0,
     scroll: f32 = 0,
     scroll_h: f32 = 0,
-    scroll_x: f32 = 0,
-    /// The list's top row (`Body.first`) and its line selection: the view's own scroll.
     first: u32 = 0,
     selection: @FieldType(body_file.Body, "selection") = null,
 };
@@ -379,7 +385,7 @@ pub const DiffView = struct {
     base_menu: bool = false,
     base_button: ymui.Id = .none,
     jump: ?u32 = null,
-    layout_cache: [FILES_MAX]SectionLayout = @splat(.{}),
+    layout_cache: std.ArrayList(SectionLayout) = .empty,
     scroll_anchor: ?ScrollAnchor = null,
     layout_key: LayoutKey = .{},
     launcher: Launcher = .closed,
@@ -387,16 +393,20 @@ pub const DiffView = struct {
     /// The tabs that drag a panel to another dock place: Main (the chat) and the panel tab.
     dock_main: ymui.Id = .none,
     dock_views: ymui.Id = .none,
-    files: [FILES_MAX]File = undefined,
+    files_list: std.ArrayList(File) = .empty,
+    /// Slice view over `files_list.items` for direct indexing by callers and tests.
+    files: []File = &.{},
     count: u32 = 0,
-    paths: [PATH_BYTES_MAX]u8 = undefined,
+    paths_buf: std.ArrayList(u8) = .empty,
+    paths: []u8 = &.{},
     paths_len: u32 = 0,
+    /// Set of `File.content_hash` entries marked viewed; survives reload when patch is unchanged.
+    viewed_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     head_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
     head_len: u8 = 0,
     base_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
     base_len: u8 = 0,
     reveal: ?Reveal = null,
-    /// The toolbar's toggles.
     split: bool = false,
     wrap: bool = true,
     /// Show whitespace-only changes. Pilcrow selects the inverse (ignore whitespace).
@@ -430,17 +440,32 @@ pub const DiffView = struct {
         base_name: []const u8,
     ) LoadError!void {
         if (files.len > FILES_MAX) return error.TooManyFiles;
+        for (files) |file| if (file.path.len > PATH_BYTES_MAX) return error.PathsTooLong;
         // Only the descriptors move. Patch bytes and their highlights stay together.
-        var sorted: [FILES_MAX]FileInput = undefined;
-        const items = sorted[0..files.len];
-        @memcpy(items, files);
-        for (items) |file| if (file.path.len > PATH_BYTES_MAX) return error.PathsTooLong;
+        const items = try view.gpa.dupe(FileInput, files);
+        defer view.gpa.free(items);
         std.sort.pdq(FileInput, items, {}, path_less);
         return view.load_ordered(items, head_name, base_name);
     }
 
     fn path_less(_: void, lhs: FileInput, rhs: FileInput) bool {
         return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+    }
+
+    fn compute_file_hash(file: FileInput) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(file.path);
+        hasher.update(&.{0});
+        hasher.update(file.old_path);
+        hasher.update(&.{0});
+        hasher.update(std.mem.asBytes(&file.add));
+        hasher.update(std.mem.asBytes(&file.del));
+        hasher.update(file.patch);
+        for (file.parts) |part| {
+            hasher.update(&.{1});
+            hasher.update(part.text);
+        }
+        return hasher.final();
     }
 
     /// Git already put the files in its configured order. Keep it.
@@ -458,6 +483,12 @@ pub const DiffView = struct {
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
         try view.rows.load(view.gpa, files);
         view.clear_layout_cache();
+        try view.files_list.resize(view.gpa, files.len);
+        try view.layout_cache.resize(view.gpa, files.len);
+        for (view.layout_cache.items) |*entry| entry.* = .{};
+        try view.paths_buf.resize(view.gpa, bytes);
+        view.files = view.files_list.items;
+        view.paths = view.paths_buf.items;
         view.find.invalidate();
         view.source = .git;
         view.jump = null;
@@ -465,7 +496,7 @@ pub const DiffView = struct {
         view.paths_len = 0;
         view.tests_count = 0;
         view.error_len = 0;
-        const open = view.rows.body_lines() <= DEFAULT_OPEN_LINES;
+        const default_open = view.rows.body_lines() <= DEFAULT_OPEN_LINES;
         for (files, 0..) |file, index| {
             const start = view.paths_len;
             @memcpy(view.paths[start..][0..file.path.len], file.path);
@@ -483,6 +514,8 @@ pub const DiffView = struct {
                 .changed => if (file.old_path.len > 0) .renamed else .modified,
             };
             if (file.is_test) view.tests_count += 1;
+            const hash = compute_file_hash(file);
+            const is_viewed = view.viewed_hashes.contains(hash);
             view.files[index] = .{
                 .icon = .from_path(file.path),
                 .path_start = start,
@@ -495,7 +528,9 @@ pub const DiffView = struct {
                 .is_test = file.is_test,
                 .omitted = file.omitted,
                 .binary = file.binary,
-                .open = if (file.omitted) false else open,
+                .open = if (file.omitted or is_viewed) false else default_open,
+                .viewed = is_viewed,
+                .content_hash = hash,
             };
         }
         view.count = @intCast(files.len);
@@ -627,17 +662,24 @@ pub const DiffView = struct {
     }
 
     fn clear_layout_cache(view: *DiffView) void {
-        for (&view.layout_cache) |*entry| entry.deinit(view.gpa);
+        for (view.layout_cache.items) |*entry| entry.deinit(view.gpa);
         view.scroll_anchor = null;
         view.layout_key = .{};
     }
 
+    pub fn deinit(view: *DiffView) void {
+        view.clear();
+    }
+
     pub fn clear(view: *DiffView) void {
         view.clear_layout_cache();
+        view.layout_cache.deinit(view.gpa);
+        view.files_list.deinit(view.gpa);
+        view.paths_buf.deinit(view.gpa);
+        view.viewed_hashes.deinit(view.gpa);
         view.rows.deinit(view.gpa);
         view.* = .{ .gpa = view.gpa };
     }
-
     pub fn path(view: *const DiffView, index: u32) []const u8 {
         assert(index < view.count);
         const file = view.files[index];
@@ -655,6 +697,102 @@ pub const DiffView = struct {
     }
 
     pub const Totals = struct { add: u64, del: u64 };
+    pub const ViewedCounts = struct { viewed: u32 = 0, total: u32 = 0 };
+
+    /// Count of viewed and total visible files (respecting `hide_tests`).
+    pub fn viewed_counts(view: *const DiffView) ViewedCounts {
+        var counts: ViewedCounts = .{};
+        for (view.files[0..view.count]) |file| {
+            if (view.hide_tests and file.is_test) continue;
+            counts.total += 1;
+            if (file.viewed) counts.viewed += 1;
+        }
+        return counts;
+    }
+
+    /// Marks `index` as viewed or unviewed, updating hash tracking and collapsing viewed files.
+    pub fn set_viewed(view: *DiffView, index: u32, viewed: bool) std.mem.Allocator.Error!void {
+        assert(index < view.count);
+        const file = &view.files[index];
+        file.viewed = viewed;
+        if (viewed) {
+            try view.viewed_hashes.put(view.gpa, file.content_hash, {});
+            file.open = false;
+            view.body.clear_selection();
+            if (view.bar_file == index) view.bar_file = null;
+        } else {
+            _ = view.viewed_hashes.remove(file.content_hash);
+            if (!file.omitted) file.open = true;
+        }
+    }
+
+    /// Toggles viewed state for `index` and returns the new state.
+    pub fn toggle_viewed(view: *DiffView, index: u32) std.mem.Allocator.Error!bool {
+        assert(index < view.count);
+        const next = !view.files[index].viewed;
+        try view.set_viewed(index, next);
+        return next;
+    }
+
+    /// First visible file index (skipping hidden tests), or null when none are visible.
+    pub fn first_visible_file(view: *const DiffView) ?u32 {
+        for (view.files[0..view.count], 0..) |file, i| {
+            if (view.hide_tests and file.is_test) continue;
+            return @intCast(i);
+        }
+        return null;
+    }
+
+    /// Finds the next (or previous when `reverse`) visible unviewed file index, wrapping around.
+    pub fn next_unviewed(view: *const DiffView, from: ?u32, reverse: bool) ?u32 {
+        if (view.count == 0) return null;
+        const n = view.count;
+        const start: u32 = if (from) |cur|
+            if (reverse) (cur + n - 1) % n else (cur + 1) % n
+        else if (reverse)
+            n - 1
+        else
+            0;
+        var step: u32 = 0;
+        while (step < n) : (step += 1) {
+            const idx: u32 = if (reverse)
+                (start + n - (step % n)) % n
+            else
+                (start + step) % n;
+            const file = view.files[idx];
+            if (view.hide_tests and file.is_test) continue;
+            if (!file.viewed) return idx;
+        }
+        return null;
+    }
+
+    /// Handles diff-pane keyboard shortcuts: `v` toggles viewed on active file; `n`/`p` jump to
+    /// next/previous unviewed file. Returns true when the key was handled.
+    pub fn handle_viewed_key(view: *DiffView, key: ymui.event.Key) bool {
+        if (key.action != .press or key.code != .codepoint or !key.mods.is_none()) return false;
+        if (view.count == 0) return false;
+        switch (key.codepoint) {
+            'v' => {
+                const target = view.picked_file orelse
+                    view.bar_file orelse
+                    view.first_visible_file() orelse
+                    return false;
+                if (target >= view.count) return false;
+                view.picked_file = target;
+                _ = view.toggle_viewed(target) catch return false;
+                return true;
+            },
+            'n', 'p' => {
+                const reverse = key.codepoint == 'p';
+                const target = view.next_unviewed(view.picked_file, reverse) orelse return false;
+                view.picked_file = target;
+                if (!view.files[target].omitted) view.files[target].open = true;
+                view.jump_to(target);
+                return true;
+            },
+            else => return false,
+        }
+    }
 
     /// The added and the removed lines of all visible files (excluding hidden test files).
     pub fn totals(view: *const DiffView) Totals {
@@ -689,8 +827,9 @@ pub const DiffView = struct {
         keep.pick = view.pick;
         keep.turn = view.turn;
         keep.picked_file = view.picked_file;
-        keep.open_count = view.count;
-        for (view.files[0..view.count], 0..) |file, i| {
+        const saved = @min(view.count, KEEP_FILES_MAX);
+        keep.open_count = saved;
+        for (view.files[0..saved], 0..) |file, i| {
             keep.open_mask[i] = file.open;
         }
         keep.scroll = scroll;
@@ -704,8 +843,9 @@ pub const DiffView = struct {
     /// src/gui/app_panel_keep.odin:159).
     pub fn put_keep(view: *DiffView, keep: *const PanelKeep) void {
         assert(keep.seen);
-        if (keep.open_count == view.count) {
-            for (view.files[0..view.count], keep.open_mask[0..view.count]) |*file, open| {
+        const saved = @min(view.count, KEEP_FILES_MAX);
+        if (keep.open_count == saved) {
+            for (view.files[0..saved], keep.open_mask[0..saved]) |*file, open| {
                 file.open = open;
             }
         }
@@ -723,7 +863,7 @@ pub const DiffView = struct {
         view.pick = keep.pick;
         view.turn = keep.turn;
         view.picked_file = keep.picked_file;
-        const n = @min(view.count, keep.open_count);
+        const n = @min(@min(view.count, keep.open_count), KEEP_FILES_MAX);
         for (0..n) |i| {
             view.files[i].open = keep.open_mask[i];
         }
@@ -1491,10 +1631,13 @@ fn draw_toolbar(
 ) Error!bool {
     const before = controls(view);
     const totals = view.totals();
+    const viewed = view.viewed_counts();
     const has_branches = view.head_len > 0 and !view.subagent.active;
     const narrow = pane_width <= sizes.narrow;
     const toolbar_id = try ctx.make_id(@src(), .none);
     const measure = try ctx.state(ToolbarMeasure, toolbar_id, 0, .{});
+    const viewed_mix: u64 = (@as(u64, viewed.viewed) *% 0x9e3779b97f4a7c15) ^
+        (@as(u64, viewed.total) *% 0xbf58476d1ce4e5b9);
     const content_key = view_key.hash(.{ .toolbar_measure = .{
         .unit = @backingInt(ctx.metrics.unit),
         .line = ctx.metrics.line,
@@ -1506,7 +1649,7 @@ fn draw_toolbar(
         .has_branches = has_branches,
         .base = if (has_branches) view.base() else "",
         .narrow = has_branches and narrow,
-    } });
+    } }) ^ viewed_mix;
     sync_toolbar_measure(ctx, measure, content_key, has_branches);
     if (!measure.measured) ctx.redo_frame(@src());
 
@@ -1532,7 +1675,7 @@ fn draw_toolbar(
         .measured = measure.measured,
         .loading = view.loading,
         .spin_ms = if (view.loading) ctx.now_ms else 0,
-    } });
+    } }) ^ viewed_mix;
     var pass: ToolbarPass = .{
         .view = view,
         .sizes = sizes,
@@ -1541,6 +1684,7 @@ fn draw_toolbar(
         .source = source,
         .source_max = fit.source_max,
         .totals = totals,
+        .viewed = viewed,
         .part = .all,
     };
     const cells = ctx.metrics.unit == .cell;
@@ -1565,9 +1709,6 @@ fn draw_toolbar(
         try tool_tips(view, ctx);
         return !std.meta.eql(before, controls(view));
     }
-
-    // The bottom border must not move the single terminal row above its clip; in pixels it
-    // takes no room.
     const row = try elements.open(ctx).begin_and_close(ctx, toolbar_row(sizes).at(@src())
         .tag("diff_toolbar").py(if (cells) .sm else .none).gap(row_gap)
         .border(.thin).border_sides(bottom_line).overlay_border());
@@ -1599,13 +1740,13 @@ const ToolbarPass = struct {
     source: []const u8,
     source_max: f32,
     totals: DiffView.Totals,
+    viewed: DiffView.ViewedCounts = .{},
     /// A compact toolbar puts the items and the views on two rows.
     part: enum { items, views, all },
     head_buffer: [BRANCH_BYTES_MAX + Picker.ELLIPSIS.len]u8 = undefined,
+    viewed_buffer: [VIEWED_LABEL_BYTES_MAX]u8 = undefined,
 };
 const ToolbarCx = elements.Cx(ToolbarPass);
-
-/// Draws one part of the toolbar into the open row and keeps the ids of its controls.
 fn mount_toolbar(ctx: *Context, pass: *ToolbarPass, measure: *ToolbarMeasure) Error!void {
     const view = pass.view;
     if (pass.part != .views) view.wants_refresh = false;
@@ -1652,11 +1793,25 @@ fn render_toolbar(pass: *ToolbarPass, window: *elements.Window, cx: *ToolbarCx) 
     row = row.child(div().flex_1());
     var right = div().tag("diff_toolbar_right").flex_row().gap(gap).items_center();
     if (view.count > 0) {
+        if (pass.viewed.total > 0 and pass.viewed.viewed > 0) {
+            const viewed_lbl = std.mem.print(
+                &pass.viewed_buffer,
+                "{d} / {d} viewed",
+                .{ pass.viewed.viewed, pass.viewed.total },
+            ) catch "";
+            const viewed_color: ColorToken = if (pass.viewed.viewed == pass.viewed.total)
+                .success
+            else
+                .muted;
+            right = right.child(div().tag("diff_viewed_progress").flex_row().items_center()
+                .child(elements.text(viewed_lbl).text_role(.small).text_color(viewed_color)
+                .whitespace_nowrap()))
+                .child(Gap.w(m.gap(.xs)));
+        }
         const stat = DiffStat.new(pass.totals.add, pass.totals.del, m.gap(.sm));
         right = right.child(div().tag("diff_counts").flex_row().items_center().child(stat))
             .child(Gap.w(m.gap(.xs)));
     }
-    // While a load runs the loader turns in place of refresh (src/gui/app_panel.odin:153).
     const refresh = IconButton.fixed("refresh", .refresh, sizes.tool_button)
         .loading(view.loading);
     right = right.child(refresh.tag("refresh").no_tab_stop().on_click(cx.listener(refresh_now)));
@@ -1966,7 +2121,7 @@ fn row_visual_lines(store: *const patch.Store, row_id: u32, cols: u32) u32 {
 }
 
 fn ensure_pairs(view: *DiffView, file_index: u32) []const SplitPair {
-    const entry = &view.layout_cache[file_index];
+    const entry = &view.layout_cache.items[file_index];
     if (entry.pairs_built) return entry.pairs;
     const section = view.rows.section(file_index);
     var pair_count: usize = 0;
@@ -2069,7 +2224,7 @@ fn section_layout(
     }
     const cols = body_file.code_columns(g, left_w, section.digits, pixel);
     const full_cols = body_file.code_columns(g, list_width, section.digits, pixel);
-    const entry = &view.layout_cache[file_index];
+    const entry = &view.layout_cache.items[file_index];
     if (entry.cum.len != unit_count + 1 or entry.cum_cols != cols or
         entry.cum_full != full_cols or entry.cum_split != view.split)
     {
@@ -2707,11 +2862,11 @@ const RowPass = struct {
     percent: u8,
     action: RowAction = .none,
 };
-const RowAction = enum(u8) { none, toggle, copy, open, stage };
+const RowAction = enum(u8) { none, toggle, copy, open, stage, toggle_viewed };
 const RowCx = elements.Cx(RowPass);
 
-/// A file's row: the arrow, the file icon, the path, the copy and open buttons, the totals. A
-/// click on the row opens or closes its section.
+/// A file's row: the arrow, the file icon, the path, the copy and open buttons, viewed toggle,
+/// and the totals. A click on the row opens or closes its section.
 fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum {
     none,
     changed,
@@ -2725,6 +2880,7 @@ fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum 
         .toggle => {
             if (file.omitted) return .none;
             file.open = !file.open;
+            view.picked_file = index;
             if (!file.open) {
                 view.body.clear_selection();
                 if (view.bar_file == index) view.bar_file = null;
@@ -2738,6 +2894,12 @@ fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum 
         },
         .open => return .open,
         .stage => view.pending_stage_action = .{ .stage_file = index },
+        .toggle_viewed => {
+            view.picked_file = index;
+            _ = view.toggle_viewed(index) catch |err| {
+                std.log.warn("diff_view: toggle_viewed failed: {t}", .{err});
+            };
+        },
     }
     return .changed;
 }
@@ -2770,19 +2932,25 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
         div().w(.{ .fixed = sizes.row_icon })
     else
         icon_cell(pixels, ymui.components.Chevron.new(file.open), sizes.row_icon);
+    const name_color: ColorToken = if (file.viewed) .muted else path_color(view, index);
     row = row
         .child(lead)
         .child(icon_cell(pixels, ymui.components.Icon.file(file.icon), sizes.row_icon))
         .child(Gap.w(if (pixels) m.gap(.toolbar_pad) else 0))
-        .child(row_path(view.path(index), path_color(view, index)))
+        .child(row_path(view.path(index), name_color))
         .child(Gap.w(gap))
         .child(IconButton.row("copy", if (copied) .check else .copy, button)
             .tag(frame_tag(window, "copy", index)).no_tab_stop().selected(copied)
             .on_click(row_listener(cx, .copy)))
         .child(Gap.w(gap))
         .child(IconButton.row("open", .file, button)
-        .tag(frame_tag(window, "open", index)).no_tab_stop()
-        .on_click(row_listener(cx, .open)));
+            .tag(frame_tag(window, "open", index)).no_tab_stop()
+            .on_click(row_listener(cx, .open)))
+        .child(Gap.w(gap))
+        .child(IconButton.row("viewed", .check, button)
+        .tag(frame_tag(window, "viewed", index)).no_tab_stop().selected(file.viewed)
+        .tooltip(if (file.viewed) "Marked as viewed (v)" else "Mark as viewed (v)")
+        .on_click(row_listener(cx, .toggle_viewed)));
     if (view.stage_buttons) {
         row = row.child(Gap.w(gap)).child(IconButton.row("stage", .plus, button)
             .tag(frame_tag(window, "stage", index)).no_tab_stop()
@@ -2803,7 +2971,6 @@ fn render_file_row(pass: *RowPass, window: *elements.Window, cx: *RowCx) Element
         .child(DiffStat.new(file.add, file.del, count_gap))
         .child(Gap.w(overhang));
 }
-
 fn row_listener(cx: *const RowCx, action: RowAction) elements.Listener {
     return cx.listener_with(row_act, @backingInt(action));
 }
@@ -2855,20 +3022,36 @@ fn path_text(bytes: []const u8, color: ColorToken) Element {
 /// Builds a hierarchical pre-order folder tree from the visible files, compacting single-child
 /// directory chains (`a/b` -> `"a / b"`).
 /// reference: src/gui/app_panel.odin:563-670 (tree_layout, draw_tree)
+const TreeBuffers = struct {
+    nodes: std.ArrayList(TreeNode) = .empty,
+    text: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *TreeBuffers, gpa: std.mem.Allocator) void {
+        self.nodes.deinit(gpa);
+        self.text.deinit(gpa);
+        self.* = .{};
+    }
+};
+
+/// Builds a hierarchical pre-order folder tree from the visible files, compacting single-child
+/// directory chains (`a/b` -> `"a / b"`).
+/// reference: src/gui/app_panel.odin:563-670 (tree_layout, draw_tree)
 fn build_tree_nodes(
     view: *const DiffView,
-    nodes: *[TREE_NODES_MAX]TreeNode,
-    text_buf: *[PATH_BYTES_MAX * 2]u8,
-) u32 {
-    var indices: [FILES_MAX]u32 = undefined;
-    var n_files: u32 = 0;
+    gpa: std.mem.Allocator,
+    out: *TreeBuffers,
+) std.mem.Allocator.Error!void {
+    out.nodes.clearRetainingCapacity();
+    out.text.clearRetainingCapacity();
+    var indices: std.ArrayList(u32) = .empty;
+    defer indices.deinit(gpa);
+    try indices.ensureTotalCapacity(gpa, view.count);
     for (0..view.count) |i_usize| {
         const i: u32 = @intCast(i_usize);
         if (view.hide_tests and view.files[i].is_test) continue;
-        indices[n_files] = i;
-        n_files += 1;
+        indices.appendAssumeCapacity(i);
     }
-    if (n_files == 0) return 0;
+    if (indices.items.len == 0) return;
     // Sort indices by path lexicographically so siblings are contiguous.
     const Ctx = struct {
         v: *const DiffView,
@@ -2876,36 +3059,28 @@ fn build_tree_nodes(
             return std.mem.order(u8, c.v.path(a), c.v.path(b)) == .lt;
         }
     };
-    std.sort.pdq(u32, indices[0..n_files], Ctx{ .v = view }, Ctx.less);
-
-    var node_count: u32 = 0;
-    var text_len: u32 = 0;
-    build_tree_range(view, indices[0..n_files], "", 0, nodes, &node_count, text_buf, &text_len);
-    return node_count;
+    std.sort.pdq(u32, indices.items, Ctx{ .v = view }, Ctx.less);
+    try build_tree_range(view, gpa, indices.items, "", 0, out);
 }
 
 fn push_tree_text(
-    buf: *[PATH_BYTES_MAX * 2]u8,
-    len: *u32,
+    gpa: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
     s: []const u8,
-) struct { start: u32, len: u32 } {
-    const start = len.*;
-    const copy = @min(s.len, buf.len - start);
-    @memcpy(buf[start..][0..copy], s[0..copy]);
-    len.* += @intCast(copy);
-    return .{ .start = start, .len = @intCast(copy) };
+) std.mem.Allocator.Error!struct { start: u32, len: u32 } {
+    const start: u32 = @intCast(buf.items.len);
+    try buf.appendSlice(gpa, s);
+    return .{ .start = start, .len = @intCast(s.len) };
 }
 
 fn build_tree_range(
     view: *const DiffView,
+    gpa: std.mem.Allocator,
     indices: []const u32,
     prefix: []const u8,
     depth: u8,
-    nodes: *[TREE_NODES_MAX]TreeNode,
-    node_count: *u32,
-    text_buf: *[PATH_BYTES_MAX * 2]u8,
-    text_len: *u32,
-) void {
+    out: *TreeBuffers,
+) std.mem.Allocator.Error!void {
     // First emit subdirectories (grouped by first segment under prefix), then direct files.
     var i: usize = 0;
     while (i < indices.len) {
@@ -2929,13 +3104,13 @@ fn build_tree_range(
             if (!std.mem.startsWith(u8, orel, seg)) break;
         }
         // Compact single-child directory chains where every item in [i..j] shares a deeper segment.
-        var comp_buf: [PATH_BYTES_MAX]u8 = undefined;
+        var comp_buf: [SINGLE_PATH_BYTES_MAX]u8 = undefined;
         var comp_len: usize = 0;
         const init_copy = @min(seg.len - 1, comp_buf.len);
         @memcpy(comp_buf[0..init_copy], seg[0..init_copy]);
         comp_len = init_copy;
 
-        var next_prefix_buf: [PATH_BYTES_MAX]u8 = undefined;
+        var next_prefix_buf: [SINGLE_PATH_BYTES_MAX]u8 = undefined;
         var next_prefix_len: usize = 0;
         const pcopy = @min(prefix.len, next_prefix_buf.len);
         @memcpy(next_prefix_buf[0..pcopy], prefix[0..pcopy]);
@@ -2970,11 +3145,11 @@ fn build_tree_range(
             @memcpy(comp_buf[comp_len..][0 .. cand.len - 1], cand[0 .. cand.len - 1]);
             comp_len += cand.len - 1;
         }
-        if (node_count.* < TREE_NODES_MAX) {
+        if (out.nodes.items.len < TREE_NODES_MAX) {
             const dir_path = next_prefix_buf[0 .. next_prefix_len - 1];
-            const p_ref = push_tree_text(text_buf, text_len, dir_path);
-            const n_ref = push_tree_text(text_buf, text_len, comp_buf[0..comp_len]);
-            nodes[node_count.*] = .{
+            const p_ref = try push_tree_text(gpa, &out.text, dir_path);
+            const n_ref = try push_tree_text(gpa, &out.text, comp_buf[0..comp_len]);
+            try out.nodes.append(gpa, .{
                 .is_dir = true,
                 .depth = depth,
                 .file_index = 0,
@@ -2982,18 +3157,15 @@ fn build_tree_range(
                 .path_len = p_ref.len,
                 .name_start = n_ref.start,
                 .name_len = n_ref.len,
-            };
-            node_count.* += 1;
+            });
         }
-        build_tree_range(
+        try build_tree_range(
             view,
+            gpa,
             indices[i..j],
             next_prefix_buf[0..next_prefix_len],
             depth +| 1,
-            nodes,
-            node_count,
-            text_buf,
-            text_len,
+            out,
         );
         i = j;
     }
@@ -3005,10 +3177,10 @@ fn build_tree_range(
         else
             full;
         if (std.mem.findScalar(u8, rel, '/') != null) continue;
-        if (node_count.* >= TREE_NODES_MAX) break;
-        const p_ref = push_tree_text(text_buf, text_len, full);
-        const n_ref = push_tree_text(text_buf, text_len, rel);
-        nodes[node_count.*] = .{
+        if (out.nodes.items.len >= TREE_NODES_MAX) break;
+        const p_ref = try push_tree_text(gpa, &out.text, full);
+        const n_ref = try push_tree_text(gpa, &out.text, rel);
+        try out.nodes.append(gpa, .{
             .is_dir = false,
             .depth = depth,
             .file_index = file_idx,
@@ -3016,8 +3188,7 @@ fn build_tree_range(
             .path_len = p_ref.len,
             .name_start = n_ref.start,
             .name_len = n_ref.len,
-        };
-        node_count.* += 1;
+        });
     }
 }
 
@@ -3025,17 +3196,18 @@ fn build_tree_range(
 /// file rows with icons, counts, status badge (`A`/`M`/`D`/`R`/`U`), and path tooltips.
 /// reference: src/gui/app_panel.odin:563-688 (tree_layout, draw_tree, file_status)
 fn draw_tree(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
-    var nodes_buf: [TREE_NODES_MAX]TreeNode = undefined;
-    var text_buf: [PATH_BYTES_MAX * 2]u8 = undefined;
-    const node_count = build_tree_nodes(view, &nodes_buf, &text_buf);
-    const nodes = nodes_buf[0..node_count];
+    var tree_bufs: TreeBuffers = .{};
+    defer tree_bufs.deinit(view.gpa);
+    build_tree_nodes(view, view.gpa, &tree_bufs) catch return;
+    const nodes = tree_bufs.nodes.items;
+    const text_slice = tree_bufs.text.items;
 
     var has_dirs = false;
     var any_dir_open = false;
     for (nodes) |node| {
         if (!node.is_dir) continue;
         has_dirs = true;
-        if (!view.is_dir_folded(text_buf[node.path_start..][0..node.path_len])) {
+        if (!view.is_dir_folded(text_slice[node.path_start..][0..node.path_len])) {
             any_dir_open = true;
         }
     }
@@ -3043,15 +3215,13 @@ fn draw_tree(view: *DiffView, ctx: *Context, sizes: Sizes) Error!void {
     var pass: TreePass = .{
         .view = view,
         .nodes = nodes,
-        .text = &text_buf,
+        .text = text_slice,
         .sizes = sizes,
         .has_dirs = has_dirs,
         .any_dir_open = any_dir_open,
     };
     try elements.mount(ctx, TreePass, &pass, render_tree);
 }
-
-/// What the file tree's tree reads. It lives for one `mount`.
 const TreePass = struct {
     view: *DiffView,
     nodes: []const TreeNode,
@@ -3478,17 +3648,18 @@ test "diff view: file_status badges, test-file filter, subagent toolbar width, a
     view.hide_tests = true;
     try std.testing.expectEqual(@as(u32, 1), view.visible_count());
 
-    var nodes_buf: [TREE_NODES_MAX]TreeNode = undefined;
-    var text_buf: [PATH_BYTES_MAX * 2]u8 = undefined;
-    const node_count = build_tree_nodes(&view, &nodes_buf, &text_buf);
-    try std.testing.expectEqual(@as(u32, 2), node_count);
-    try std.testing.expect(nodes_buf[0].is_dir);
-    const dir_path = text_buf[nodes_buf[0].path_start..][0..nodes_buf[0].path_len];
+    var tree_bufs: TreeBuffers = .{};
+    defer tree_bufs.deinit(std.testing.allocator);
+    try build_tree_nodes(&view, std.testing.allocator, &tree_bufs);
+    try std.testing.expectEqual(@as(usize, 2), tree_bufs.nodes.items.len);
+    const n0 = tree_bufs.nodes.items[0];
+    const n1 = tree_bufs.nodes.items[1];
+    try std.testing.expect(n0.is_dir);
+    const dir_path = tree_bufs.text.items[n0.path_start..][0..n0.path_len];
     try std.testing.expectEqualStrings("src/gui", dir_path);
-    try std.testing.expect(!nodes_buf[1].is_dir);
-    const file_name = text_buf[nodes_buf[1].name_start..][0..nodes_buf[1].name_len];
+    try std.testing.expect(!n1.is_dir);
+    const file_name = tree_bufs.text.items[n1.name_start..][0..n1.name_len];
     try std.testing.expectEqualStrings("app_panel.zig", file_name);
-
     view.subagent.set(true, "/repo/.ymir/worktrees/w1", "main", false, false);
     try std.testing.expect(view.subagent.active);
     try std.testing.expectEqualStrings("/repo/.ymir/worktrees/w1", view.subagent.worktree());
@@ -3682,6 +3853,119 @@ test "diff view: file header controls keep clicks while code drags still cross t
     try t.click(over_hdr);
     _ = try t.settle(ctx, &screen);
     try testing.expect(view.files[0].open);
+}
+
+test "diff view: uncapped >256 files load cleanly and build folder tree without TooManyFiles" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const count: usize = 300;
+    var inputs = try gpa.alloc(FileInput, count);
+    defer gpa.free(inputs);
+    var path_names = try gpa.alloc([]u8, count);
+    defer {
+        for (path_names) |p| gpa.free(p);
+        gpa.free(path_names);
+    }
+    for (0..count) |i| {
+        path_names[i] = try std.fmt.allocPrint(gpa, "pkg_{d}/file_{d}.zig", .{ i / 20, i });
+        inputs[i] = .{
+            .path = path_names[i],
+            .add = 2,
+            .del = 1,
+            .patch = "@@ -1,1 +1,2 @@\n-old\n+new1\n+new2\n",
+        };
+    }
+
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.deinit();
+    try view.load(inputs, "feat/big", "main");
+    try testing.expectEqual(@as(u32, count), view.count);
+    try testing.expectEqual(@as(u64, count * 2), view.totals().add);
+    try testing.expectEqual(@as(u64, count), view.totals().del);
+
+    var tree_bufs: TreeBuffers = .{};
+    defer tree_bufs.deinit(gpa);
+    try build_tree_nodes(&view, gpa, &tree_bufs);
+    try testing.expect(tree_bufs.nodes.items.len > count);
+}
+
+test "diff view: per-file viewed toggle, toolbar progress, reload hash tracking, and v/n/p keys" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const files = [_]FileInput{
+        .{ .path = "a.zig", .add = 1, .del = 0, .patch = "@@ -1,1 +1,2 @@\n a\n+b\n" },
+        .{ .path = "b.zig", .add = 1, .del = 0, .patch = "@@ -1,1 +1,2 @@\n c\n+d\n" },
+        .{ .path = "c.zig", .add = 1, .del = 0, .patch = "@@ -1,1 +1,2 @@\n e\n+f\n" },
+    };
+
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.deinit();
+    try view.load(&files, "feat", "main");
+    try testing.expectEqual(@as(u32, 0), view.viewed_counts().viewed);
+    try testing.expectEqual(@as(u32, 3), view.viewed_counts().total);
+
+    // `v` marks file 0 viewed and collapses it.
+    try testing.expect(view.handle_viewed_key(.{
+        .code = .codepoint,
+        .codepoint = 'v',
+        .action = .press,
+    }));
+    try testing.expect(view.files[0].viewed);
+    try testing.expect(!view.files[0].open);
+    try testing.expectEqual(@as(u32, 1), view.viewed_counts().viewed);
+
+    // `n` jumps to next unviewed (file 1), then `n` again to file 2, then `p` back to file 1.
+    try testing.expect(view.handle_viewed_key(.{
+        .code = .codepoint,
+        .codepoint = 'n',
+        .action = .press,
+    }));
+    try testing.expectEqual(@as(?u32, 1), view.picked_file);
+    try testing.expect(view.handle_viewed_key(.{
+        .code = .codepoint,
+        .codepoint = 'n',
+        .action = .press,
+    }));
+    try testing.expectEqual(@as(?u32, 2), view.picked_file);
+    try testing.expect(view.handle_viewed_key(.{
+        .code = .codepoint,
+        .codepoint = 'p',
+        .action = .press,
+    }));
+    try testing.expectEqual(@as(?u32, 1), view.picked_file);
+
+    // Reloading keeps viewed state for unchanged file 0 and resets if patch changes.
+    var updated = files;
+    updated[1].patch = "@@ -1,1 +1,2 @@\n c\n+d_changed\n";
+    try view.set_viewed(1, true);
+    try view.load(&updated, "feat", "main");
+    try testing.expect(view.files[0].viewed);
+    try testing.expect(!view.files[1].viewed);
+
+    // Headless render: clicking `viewed_1` toggles viewed and shows `N / M viewed` in toolbar.
+    const Screen = struct {
+        v: *DiffView,
+        pub fn run(self: *@This(), ctx: *Context) Error!void {
+            _ = try draw(self.v, ctx, false, null, .{
+                .width = ctx.metrics.size.width,
+                .code_font = 13,
+            });
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 800, .height = 600 }, 1));
+    defer t.deinit();
+    var screen: Screen = .{ .v = &view };
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(ctx.find_tag("diff_viewed_progress") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "1 / 3 viewed") != null);
+
+    try t.click_tag(ctx, "viewed_1");
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.files[1].viewed);
+    try testing.expect(std.mem.find(u8, t.recorded(), "2 / 3 viewed") != null);
 }
 
 test {
