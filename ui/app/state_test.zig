@@ -478,8 +478,8 @@ test "state: the settings round trip" {
             .notice = 0,
             .queue = 8,
             .subagent_row = 22,
+            .sidebar_icon = 18,
         },
-        .subagents_max = 6,
         .subagents_max_session = 3,
         .subagents_extra = 2,
         .subagents_cleanup_s = 30,
@@ -518,6 +518,32 @@ test "state: the settings round trip" {
     try testing.expectEqual(null, state_file.project_mode(&got, "/other"));
 }
 
+test "state: sidebar_icon defaults when omitted and clamps out-of-range values" {
+    var legacy = try parse_text(
+        \\{"version":1,"settings":{"spacing":{"subagent_row":26}}}
+    );
+    defer legacy.deinit(gpa);
+    try testing.expectEqual(26, legacy.settings.spacing.subagent_row);
+    try testing.expectEqual(14, legacy.settings.spacing.sidebar_icon);
+
+    var low = try parse_text(
+        \\{"version":1,"settings":{"spacing":{"sidebar_icon":4}}}
+    );
+    defer low.deinit(gpa);
+    try testing.expectEqual(state_file.SPACING_ICON_MIN, low.settings.spacing.sidebar_icon);
+
+    var high = try parse_text(
+        \\{"version":1,"settings":{"spacing":{"sidebar_icon":99}}}
+    );
+    defer high.deinit(gpa);
+    try testing.expectEqual(state_file.SPACING_ICON_MAX, high.settings.spacing.sidebar_icon);
+
+    var valid = try parse_text(
+        \\{"version":1,"settings":{"spacing":{"sidebar_icon":16}}}
+    );
+    defer valid.deinit(gpa);
+    try testing.expectEqual(16, valid.settings.spacing.sidebar_icon);
+}
 // The removed decision-model settings: an old file that has them loads; they are not saved again.
 test "state: the decide settings are ignored" {
     var old = try parse_text(

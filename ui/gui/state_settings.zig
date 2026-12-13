@@ -88,6 +88,7 @@ pub const Spacing = struct {
     notice: i32 = 3,
     queue: i32 = 12,
     subagent_row: i32 = 24,
+    sidebar_icon: i32 = 14,
 };
 pub const Settings = struct {
     codemode_preferred: bool = true,
@@ -186,6 +187,7 @@ pub fn validate(settings: *Settings) error{InvalidState}!void {
     settings.stub_days = std.math.clamp(settings.stub_days, 0, 3650);
     settings.spacing.scale = std.math.clamp(settings.spacing.scale, 25, 200);
     settings.spacing.subagent_row = std.math.clamp(settings.spacing.subagent_row, 18, 40);
+    settings.spacing.sidebar_icon = std.math.clamp(settings.spacing.sidebar_icon, 10, 20);
     inline for (.{ "message", "footer", "reply", "run", "tool_row", "notice", "queue" }) |gap| {
         const field = &@field(settings.spacing, gap);
         field.* = std.math.clamp(field.*, 0, 40);

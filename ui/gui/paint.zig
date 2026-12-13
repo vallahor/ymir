@@ -945,7 +945,7 @@ pub fn Painter(comptime Backend: type) type {
             if (bytes.len == 0 or payload.color.a == 0) return;
             if (data) |item| if (item.icon != .none) {
                 const scale = p.scale.ui * p.scale.density;
-                const em = item.icon_size.pixels(item.icon);
+                const em = item.icon_em();
                 const pixels = std.math.clamp(@round(em * scale), font.PIXELS_MIN, font.PIXELS_MAX);
                 const px: u16 = @intFromFloat(pixels);
                 if (item.file_icon) |file_icon| {

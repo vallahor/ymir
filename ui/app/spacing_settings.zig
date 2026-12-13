@@ -69,6 +69,11 @@ pub fn draw(
         .min = Spacing.SUBAGENT_ROW_MIN,
         .max = Spacing.SUBAGENT_ROW_MAX,
     });
+    try number_row(ctx, @src(), .none, "Sidebar icons", "px", &spacing.sidebar_icon, .{
+        .default = Spacing.DEFAULT.sidebar_icon,
+        .min = Spacing.SIDEBAR_ICON_MIN,
+        .max = Spacing.SIDEBAR_ICON_MAX,
+    });
 }
 
 fn scale_row(ctx: *Context, value: *i32) Error!void {

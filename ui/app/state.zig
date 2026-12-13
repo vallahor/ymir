@@ -56,6 +56,8 @@ pub const SPACING_SCALE_MAX: i32 = 200;
 pub const SPACING_GAP_MAX: i32 = 40;
 pub const SPACING_ROW_MIN: i32 = 18;
 pub const SPACING_ROW_MAX: i32 = 40;
+pub const SPACING_ICON_MIN: i32 = 10;
+pub const SPACING_ICON_MAX: i32 = 20;
 
 /// Bytes below are C0 control characters.
 const CONTROL_END: u21 = 0x20;
@@ -111,6 +113,7 @@ pub const Spacing = struct {
     notice: i32 = 3,
     queue: i32 = 12,
     subagent_row: i32 = 24,
+    sidebar_icon: i32 = 14,
 };
 
 /// What a composer trigger symbol opens.
@@ -429,6 +432,7 @@ pub fn settings_clamp(settings: *Settings) void {
         @field(spacing, gap) = std.math.clamp(@field(spacing, gap), 0, SPACING_GAP_MAX);
     }
     spacing.subagent_row = std.math.clamp(spacing.subagent_row, SPACING_ROW_MIN, SPACING_ROW_MAX);
+    spacing.sidebar_icon = std.math.clamp(spacing.sidebar_icon, SPACING_ICON_MIN, SPACING_ICON_MAX);
     if (!triggers_valid(s.triggers)) s.triggers = TRIGGERS_DEFAULT;
 }
 

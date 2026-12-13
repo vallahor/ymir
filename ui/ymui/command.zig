@@ -561,11 +561,18 @@ pub const UserData = struct {
     link: Span = .empty,
     icon: Icon = .none,
     icon_size: IconSize = .normal,
+    /// Custom icon em size in logical pixels at UI scale 1 (0 uses `icon_size`).
+    icon_pixels: f32 = 0,
     /// A clockwise turn of the icon about its center, in radians. A terminal ignores it.
     rotation: f32 = 0,
     file_icon: ?FileIcon = null,
     /// The test tag of the element (G9), in the frame's text.
     tag: Span = .empty,
+
+    /// Icon em size in logical pixels at UI scale 1.
+    pub fn icon_em(data: UserData) f32 {
+        return if (data.icon_pixels > 0) data.icon_pixels else data.icon_size.pixels(data.icon);
+    }
 };
 
 /// An opaque key into the image store of the renderer. The kit never reads its bytes.

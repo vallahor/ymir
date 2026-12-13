@@ -29,8 +29,8 @@ const sidebar_plan = @import("sidebar_plan.zig");
 const ctx_menu_file = @import("ctx_menu.zig");
 const CleanupDialog = @import("CleanupDialog.zig");
 const state_file = @import("state.zig");
+const Spacing = @import("spacing.zig");
 const toasts_file = @import("toasts.zig");
-
 const Context = ymui.Context;
 const elements = ymui.elements;
 const kit = ymui.components;
@@ -120,12 +120,17 @@ const Sizes = struct {
     subagent_arrow: f32,
     subagent_title_left: f32,
     subagent_indent: f32,
+    /// Sidebar icon em sizes at UI scale 1 (for `UserData.icon_pixels`; 0 in cells).
+    session_icon_em: f32,
+    child_icon_em: f32,
+    /// Rendered sidebar icon em sizes in logical pixels (snapped to device pixels; 0 in cells).
+    session_icon: f32,
+    child_icon: f32,
     /// The width of a tree line; cells draw none.
     tree_line: f32,
     /// The gap between two adjacent row fills, so they never touch (rule A11, user decision
     /// 2026-12-05): `Space.menu_row_gap`, which `of` sets.
     row_gap: f32,
-
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
         .search = 32,
@@ -150,6 +155,10 @@ const Sizes = struct {
         .subagent_arrow = 14,
         .subagent_title_left = 6,
         .subagent_indent = SUBAGENT_INDENT,
+        .session_icon_em = 14,
+        .child_icon_em = 12,
+        .session_icon = 14,
+        .child_icon = 12,
         .tree_line = 1,
         .row_gap = 0,
     };
@@ -178,14 +187,37 @@ const Sizes = struct {
         .subagent_arrow = 1,
         .subagent_title_left = 1,
         .subagent_indent = 2,
+        .session_icon_em = 0,
+        .child_icon_em = 0,
+        .session_icon = 0,
+        .child_icon = 0,
         .tree_line = 0,
         .row_gap = 0,
     };
 
-    fn of(frame_metrics: *const ymui.Metrics) Sizes {
+    fn of(frame_metrics: *const ymui.Metrics, spacing: Spacing) Sizes {
         var sizes = switch (frame_metrics.unit) {
             .cell => CELLS,
-            .pixel => scaled(frame_metrics.line / PIXEL_LINE),
+            .pixel => blk: {
+                const scale = frame_metrics.line / PIXEL_LINE;
+                const density = if (frame_metrics.density > 0) frame_metrics.density else 1;
+                var s = scaled(scale);
+                s.subagent = spacing.subagent_height(frame_metrics, s.subagent);
+                const icon_px: f32 = @floatFromInt(std.math.clamp(
+                    spacing.sidebar_icon,
+                    Spacing.SIDEBAR_ICON_MIN,
+                    Spacing.SIDEBAR_ICON_MAX,
+                ));
+                s.session_icon_em = icon_px;
+                s.child_icon_em = icon_px - 2;
+                s.session_icon = @round(s.session_icon_em * scale * density) / density;
+                s.child_icon = @round(s.child_icon_em * scale * density) / density;
+                s.icon_tile = @max(14, icon_px + 2) * scale;
+                s.subagent_arrow = @max(12, icon_px) * scale;
+                s.subagent_indent = icon_px * scale;
+                s.tree_line = @max(1, @round(PIXELS.tree_line * density)) / density;
+                break :blk s;
+            },
         };
         sizes.row_gap = frame_metrics.gap(.menu_row_gap);
         return sizes;
@@ -200,7 +232,6 @@ const Sizes = struct {
         return sizes;
     }
 };
-
 /// A short text kept in place: a project's name or its branch.
 pub const Name = struct {
     bytes: [NAME_BYTES_MAX]u8 = undefined,
@@ -1768,19 +1799,24 @@ fn add_children(app: *App, owner: u32, card: bool) void {
     }
     for (list, 0..) |entry, pos| {
         if (!keep[pos]) continue;
-        const base_depth: u8 = if (is_cur)
+        const depth: u8 = if (is_cur)
             subagent_depth(
                 app.subagents.meta[entry.index].kind,
                 app.subagents.session_id(entry.index),
-            )
-        else
-            app.side.background.meta[entry.index].depth;
+            ) +| entry.depth
+        else if (entry.depth > 0)
+            entry.depth
+        else blk: {
+            const parent_id = app.side.background.meta[entry.index].parent_id.get();
+            if (parent_id.len == 0 or std.mem.startsWith(u8, parent_id, "sup:")) break :blk 0;
+            break :blk app.side.background.meta[entry.index].depth;
+        };
         const has_detail = is_cur and app.subagents.meta[entry.index].has_now_detail();
         app.side.add(.{
             .line = .{ .child = .{
                 .owner = owner,
                 .index = entry.index,
-                .depth = base_depth +| entry.depth,
+                .depth = depth,
                 .has_detail = has_detail,
             } },
             .card = card,
@@ -2306,8 +2342,7 @@ pub fn sync_active_session_attention(app: *App) void {
 }
 
 pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
-    var sizes: Sizes = .of(&ctx.metrics);
-    sizes.subagent = app.spacing.subagent_height(&ctx.metrics, sizes.subagent);
+    const sizes: Sizes = .of(&ctx.metrics, app.spacing);
     const cells = ctx.metrics.unit == .cell;
     sync_active_session_attention(app);
     var waiting_list: WaitingList = .{};
@@ -3292,10 +3327,14 @@ fn draw_session(
     if (session.tree_children and sizes.tree_line > 0) {
         // The tree's first line leaves the pyramid's bottom (lesson 205) and runs on through
         // the row gap to the first child.
-        const pyramid = ink_half(.pyramid, ymui.command.IconSize.medium.pixels(.pyramid));
-        const bottom = look.height / 2 + pyramid.y;
+        const density = if (ctx.metrics.density > 0) ctx.metrics.density else 1;
+        const pyramid = snap_ink(.{
+            .center = .{ .x = tree_trunk_x(sizes, card), .y = look.height / 2 },
+            .half = ink_half(.pyramid, sizes.session_icon),
+        }, density);
+        const bottom = pyramid.center.y + pyramid.half.y;
         try tree_segment(ctx, 0, .{
-            .x = tree_trunk_x(sizes, card) - sizes.tree_line / 2,
+            .x = pyramid.center.x - sizes.tree_line / 2,
             .y = bottom,
             .width = sizes.tree_line,
             .height = look.height + row_gap - bottom,
@@ -3318,7 +3357,15 @@ fn draw_session(
     const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
     if (ctx.metrics.unit == .pixel) {
         const ink = if (tinted) ctx.options.theme.session_current_ink else null;
-        try kit.IconTile.put(ctx, @src(), mark.icon, sizes.icon_tile, icon_color, ink);
+        try sidebar_icon_tile(
+            ctx,
+            @src(),
+            mark.icon,
+            sizes.icon_tile,
+            sizes.session_icon_em,
+            icon_color,
+            ink,
+        );
     } else if (ungrouped and current) {
         _ = try ymui.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
     } else {
@@ -3703,7 +3750,7 @@ fn ink_half(icon: Icon, pixels: f32) ymui.metrics.Point {
     const grid: ymui.metrics.Point = switch (icon) {
         // Geist geometric hierarchy icons (tools/icon_glyphs.zig, 24-unit grid, stroke width 2):
         // outer stroke edge from the glyph ink center on the middle row (x) and bottom center (y).
-        .layers_2 => .{ .x = 6.64, .y = 9.1 },
+        .layers_2 => .{ .x = 10.3, .y = 9.1 },
         .pyramid => .{ .x = 7.03, .y = 10.15 },
         .diamond => .{ .x = 10.3, .y = 10.3 },
         .square => .{ .x = 9.25, .y = 9.25 },
@@ -3767,18 +3814,26 @@ fn draw_tree_lines(
     const half = width / 2;
     const trunk = tree_trunk_x(sizes, card);
     const parent = trunk + @as(f32, @floatFromInt(level)) * sizes.subagent_indent;
-    const middle = icon.center.y;
+    const elbow_y = if (ctx.metrics.density > 0) blk: {
+        const density = ctx.metrics.density;
+        const line_px: u32 = @intFromFloat(@max(1, @round(width * density)));
+        break :blk if (line_px % 2 == 1)
+            @floor((icon.center.y - half) * density + 0.01) / density
+        else
+            @round((icon.center.y - half) * density) / density;
+    } else icon.center.y - half;
+    const middle = elbow_y + half;
     // Each end stops on the outer edge of the icon's stroke.
     const left_ink = icon.center.x - icon.half.x;
     try tree_segment(ctx, 0, .{
         .x = parent - half,
         .y = 0,
         .width = width,
-        .height = middle + half,
+        .height = elbow_y + width,
     }, limit);
     try tree_segment(ctx, 1, .{
         .x = parent - half,
-        .y = middle - half,
+        .y = elbow_y,
         .width = left_ink - (parent - half),
         .height = width,
     }, limit);
@@ -3794,7 +3849,6 @@ fn draw_tree_lines(
         try tree_segment(ctx, 3 + @as(u32, @intCast(k)), .{
             .x = x - half,
             .y = 0,
-            .width = width,
             .height = height,
         }, limit);
     }
@@ -3807,6 +3861,30 @@ fn draw_tree_lines(
             .height = height - bottom,
         }, limit);
     }
+}
+
+/// Fixed square with a custom-em sidebar icon centered inside it.
+fn sidebar_icon_tile(
+    ctx: *Context,
+    comptime src: SourceLocation,
+    icon: Icon,
+    side: f32,
+    icon_em: f32,
+    color: ColorToken,
+    ink: ?ymui.command.Rgba,
+) Error!void {
+    const dim: ymui.element.Sizing = .{ .fixed = side };
+    const box = try elements.open(ctx).begin_and_close(ctx, div().at(src).w(dim).h(dim)
+        .justify_center().items_center());
+    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+        .icon = icon,
+        .icon_size = .medium,
+        .color = color,
+        .ink_override = ink,
+        .wrap = .none,
+    });
+    if (icon_em > 0) ctx.data.items[ctx.data.items.len - 1].icon_pixels = icon_em;
+    box.end(ctx);
 }
 
 /// The leading icon of a nested row (subagent_arrow_icon, src/gui/app_sidebar.odin:599-612): a
@@ -3822,6 +3900,9 @@ fn subagent_arrow_icon(ctx: *Context, sizes: Sizes, icon: Icon, color: ColorToke
         .color = color,
         .wrap = .none,
     });
+    if (sizes.child_icon_em > 0) {
+        ctx.data.items[ctx.data.items.len - 1].icon_pixels = sizes.child_icon_em;
+    }
     box.end(ctx);
     return arrow;
 }
@@ -4160,7 +4241,7 @@ fn draw_child(
         child.tree,
         snap_ink(.{
             .center = .{ .x = row_left + sizes.subagent_arrow / 2, .y = name_top + icon_middle },
-            .half = ink_half(role_icon, ymui.command.IconSize.small.pixels(role_icon)),
+            .half = ink_half(role_icon, sizes.child_icon),
         }, density),
     );
     outer.end(ctx);
@@ -4221,16 +4302,23 @@ fn draw_btw(
     if (!btw.oracle and sizes.tree_line > 0) {
         // A tree row at level 0: its line takes the arrow's place (lesson 205); its lines run
         // on through the row gap.
+        const density = if (ctx.metrics.density > 0) ctx.metrics.density else 1;
         const center_x = tree_trunk_x(sizes, card) + sizes.subagent_indent;
-        const icon_size = ymui.command.IconSize.medium.pixels(.message_square);
-        try draw_tree_lines(ctx, sizes, card, sizes.row + gap, clip_bottom, 0, btw.tree, .{
+        try draw_tree_lines(ctx, sizes, card, sizes.row + gap, clip_bottom, 0, btw.tree, snap_ink(.{
             .center = .{ .x = center_x, .y = sizes.row / 2 },
-            .half = ink_half(.message_square, icon_size),
-        });
+            .half = ink_half(.message_square, sizes.session_icon),
+        }, density));
         try line.lower(ctx, kit.Gap.w(center_x - sizes.icon_tile / 2));
         // A side conversation, not a subagent: the square names a subagent (lesson 205).
-        try line.lower(ctx, kit.IconTile.new(.message_square, sizes.icon_tile).text_color(color));
-        try line.lower(ctx, kit.Gap.w(sizes.subagent_title_left));
+        try sidebar_icon_tile(
+            ctx,
+            @src(),
+            .message_square,
+            sizes.icon_tile,
+            sizes.session_icon_em,
+            color,
+            null,
+        );
         try line.lower(ctx, kit.SideRow.meta(btw_label, ink));
     } else if (!btw.oracle) {
         try line.lower(ctx, kit.Gap.w(indent));

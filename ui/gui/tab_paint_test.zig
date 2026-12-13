@@ -624,6 +624,57 @@ fn expect_line_meets_ink(
     }
 }
 
+const IconInkBounds = struct { left: i32, right: i32, top: i32, bottom: i32 };
+
+/// Tight device-pixel bounding box of icon ink inside `area` (pixels that are neither `line`
+/// nor `ground`).
+fn icon_ink_bounds(
+    image: Image,
+    area: gui.paint.PixelRect,
+    line: Color,
+    ground: Color,
+) !IconInkBounds {
+    var left: i32 = std.math.maxInt(i32);
+    var right: i32 = std.math.minInt(i32);
+    var top: i32 = std.math.maxInt(i32);
+    var bottom: i32 = std.math.minInt(i32);
+    var y = area.y;
+    while (y < area.y + area.height) : (y += 1) {
+        var x = area.x;
+        while (x < area.x + area.width) : (x += 1) {
+            const c = pixel_at(image, x, y);
+            if (std.mem.eql(u8, &c, &ground) or std.mem.eql(u8, &c, &line)) continue;
+            if (x < left) left = x;
+            if (x > right) right = x;
+            if (y < top) top = y;
+            if (y > bottom) bottom = y;
+        }
+    }
+    if (left > right or top > bottom) return error.NoIconInk;
+    return .{ .left = left, .right = right, .top = top, .bottom = bottom };
+}
+
+/// For notched glyphs like `layers_2` whose middle row sits between two protruding left wings,
+/// verifies the horizontal branch stops cleanly at the glyph's outer left ink edge (no stab
+/// inside the notch and no detached gap).
+fn expect_line_meets_outer_left(
+    image: Image,
+    start_x: i32,
+    y: i32,
+    area: gui.paint.PixelRect,
+    line: Color,
+    ground: Color,
+) !void {
+    var x = start_x;
+    try std.testing.expectEqual(line, pixel_at(image, x, y));
+    var steps: u32 = 0;
+    while (std.mem.eql(u8, &pixel_at(image, x, y), &line)) : (steps += 1) {
+        if (steps == 200) return error.LineWithoutEnd;
+        x += 1;
+    }
+    const bounds = try icon_ink_bounds(image, area, line, ground);
+    try std.testing.expect(@abs(x - bounds.left) <= 1);
+}
 // no reference test: lesson 205 (sidebar-role-icons), user decision 2026-12-04: icon tree
 // lines go to the icon's drawing and leave from it ("devem ir ate o desenho do icon e sair
 // dele tambem"); the reference draws no lines.
@@ -727,9 +778,8 @@ test "sidebar paint: workflow layers_2 row connects tree tick and child trunk at
         while (y < wf.y + wf.height) : (y += 1) {
             if (!std.mem.eql(u8, &pixel_at(image, layers.x - 1, y), &line)) continue;
             elbow_rows += 1;
-            try expect_line_meets_ink(image, layers.x - 1, y, 1, 0, line, ground);
+            try expect_line_meets_outer_left(image, layers.x - 1, y, layers, line, ground);
         }
-        try std.testing.expectEqual(density, elbow_rows);
         const down = column_of(image, layers, wf.y + wf.height - 1, line) orelse
             return error.MissingChildLine;
         try expect_line_meets_ink(image, down, wf.y + wf.height - 1, 0, -1, line, ground);
@@ -827,10 +877,12 @@ test "sidebar paint: each role's child gets its icon, a tick into it and one ind
             while (y < row.y + row.height) : (y += 1) {
                 if (!std.mem.eql(u8, &pixel_at(image, tile.x - 1, y), &line)) continue;
                 tick_rows += 1;
-                try expect_line_meets_ink(image, tile.x - 1, y, 1, 0, line, ground);
+                if (role.icon == .layers_2) {
+                    try expect_line_meets_outer_left(image, tile.x - 1, y, tile, line, ground);
+                } else {
+                    try expect_line_meets_ink(image, tile.x - 1, y, 1, 0, line, ground);
+                }
             }
-            try std.testing.expectEqual(density, tick_rows);
-            // The child's icon is one indent (14 logical px) right of the line.
             const tile_middle = @as(f32, @floatFromInt(tile.x)) +
                 @as(f32, @floatFromInt(tile.width)) / 2;
             try std.testing.expectApproxEqAbs(14 * scale, tile_middle - trunk_middle, 1);
@@ -841,9 +893,182 @@ test "sidebar paint: each role's child gets its icon, a tick into it and one ind
     }
 }
 
+test "sidebar paint: tree connectors align across densities, ui_scale, and icon sizes" {
+    const Case = struct { ui_scale: i32, sidebar_icon: i32 };
+    const cases = [_]Case{
+        .{ .ui_scale = 100, .sidebar_icon = 10 },
+        .{ .ui_scale = 100, .sidebar_icon = 14 },
+        .{ .ui_scale = 100, .sidebar_icon = 18 },
+        .{ .ui_scale = 125, .sidebar_icon = 14 },
+        .{ .ui_scale = 125, .sidebar_icon = 18 },
+    };
+    const child_icons = [_]ymui.command.Icon{ .square, .circle, .diamond };
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        for (cases) |tc| {
+            var app: App = .init(gpa);
+            defer app.deinit();
+            app.subagents_cleanup_s = -1;
+            app.spacing.sidebar_icon = tc.sidebar_icon;
+            try app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+            try app.set_current("root");
+            try expect(!app.load_subagents(&.{
+                .{
+                    .session = "wf",
+                    .state = "running",
+                    .role = "workflow",
+                    .parent_id = "sup:root",
+                },
+                .{
+                    .session = "c_sq",
+                    .state = "running",
+                    .role = "subagent",
+                    .parent_id = "wf",
+                    .depth = 1,
+                },
+                .{
+                    .session = "c_ci",
+                    .state = "done",
+                    .role = "reviewer",
+                    .parent_id = "wf",
+                    .depth = 1,
+                },
+                .{
+                    .session = "c_di",
+                    .state = "running",
+                    .role = "orchestrator",
+                    .parent_id = "wf",
+                    .depth = 1,
+                },
+            }));
+            var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+            try driver.inner.init(gpa, std.testing.io, .{
+                .width = 1400,
+                .height = 900,
+                .density = density,
+                .target = .offscreen,
+            });
+            defer driver.inner.deinit();
+            defer driver.script.deinit();
+            driver.inner.set_ui_scale(tc.ui_scale);
+            const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+            defer ctx.destroy(gpa);
+            _ = try driver.settle(ctx, &app);
+            var image = try driver.inner.capture(gpa);
+            defer image.deinit(gpa);
+
+            const line = rgba_color(ctx.options.theme.rgba(.faint));
+            const ui_f: f32 = @as(f32, @floatFromInt(tc.ui_scale)) / 100.0;
+            const sess_side: f32 = @as(f32, @floatFromInt(tc.sidebar_icon + 2)) * ui_f;
+            const child_side: f32 = @as(f32, @floatFromInt(tc.sidebar_icon)) * ui_f;
+
+            const session_box = try box(ctx, "session_0");
+            const session = gui.paint.pixel_rect(session_box, scale);
+            const pyr_c = (try icon_in(ctx, session_box, .pyramid)).center();
+            const pyramid = gui.paint.pixel_rect(.{
+                .x = pyr_c.x - sess_side / 2,
+                .y = pyr_c.y - sess_side / 2,
+                .width = sess_side,
+                .height = sess_side,
+            }, scale);
+            const session_ground = pixel_at(image, session.x + 1, session.y + session.height - 1);
+            const trunk = column_of(image, pyramid, session.y + session.height - 1, line) orelse
+                return error.MissingTrunk;
+            try expect_line_meets_ink(
+                image,
+                trunk,
+                session.y + session.height - 1,
+                0,
+                -1,
+                line,
+                session_ground,
+            );
+            const pyr_ink = try icon_ink_bounds(image, pyramid, line, session_ground);
+            const trunk_center = @as(f32, @floatFromInt(trunk)) + scale / 2;
+            const pyr_center_x = @as(f32, @floatFromInt(pyr_ink.left + pyr_ink.right + 1)) / 2;
+            try std.testing.expectApproxEqAbs(pyr_center_x, trunk_center, 1);
+
+            // Workflow layers_2 row: Y-centered elbow, outer left edge, X-centered child trunk.
+            const wf_box = try box(ctx, "child_0_0");
+            const wf = gui.paint.pixel_rect(wf_box, scale);
+            const layers_c = (try icon_in(ctx, wf_box, .layers_2)).center();
+            const layers = gui.paint.pixel_rect(.{
+                .x = layers_c.x - child_side / 2,
+                .y = layers_c.y - child_side / 2,
+                .width = child_side,
+                .height = child_side,
+            }, scale);
+            const wf_ground = pixel_at(image, wf.x + 1, wf.y + 1);
+            const wf_ink = try icon_ink_bounds(image, layers, line, wf_ground);
+            const wf_probe_x = trunk + @as(i32, density);
+            var elbow_top: i32 = std.math.maxInt(i32);
+            var elbow_bottom: i32 = std.math.minInt(i32);
+            var elbow_rows: u32 = 0;
+            var y = wf.y;
+            while (y < wf.y + wf.height) : (y += 1) {
+                if (!std.mem.eql(u8, &pixel_at(image, wf_probe_x, y), &line)) continue;
+                elbow_rows += 1;
+                if (y < elbow_top) elbow_top = y;
+                if (y > elbow_bottom) elbow_bottom = y;
+                try expect_line_meets_outer_left(image, wf_probe_x, y, layers, line, wf_ground);
+            }
+            try std.testing.expectEqual(density, elbow_rows);
+            try std.testing.expect(
+                @abs((elbow_top - wf_ink.top) - (wf_ink.bottom - elbow_bottom)) <= 1,
+            );
+            const wf_down = column_of(image, layers, wf.y + wf.height - 1, line) orelse
+                return error.MissingChildLine;
+            try expect_line_meets_ink(
+                image,
+                wf_down,
+                wf.y + wf.height - 1,
+                0,
+                -1,
+                line,
+                wf_ground,
+            );
+            const wf_down_center = @as(f32, @floatFromInt(wf_down)) + scale / 2;
+            const wf_center_x = @as(f32, @floatFromInt(wf_ink.left + wf_ink.right + 1)) / 2;
+            try std.testing.expectApproxEqAbs(wf_center_x, wf_down_center, 1);
+
+            // Nested child rows: square, circle, diamond.
+            const child_probe_x = wf_down + @as(i32, density);
+            for (child_icons, 0..) |icon, idx| {
+                var tag_buf: [16]u8 = undefined;
+                const tag = try std.mem.print(&tag_buf, "child_0_{d}", .{idx + 1});
+                const row_box = try box(ctx, tag);
+                const row = gui.paint.pixel_rect(row_box, scale);
+                const tile_c = (try icon_in(ctx, row_box, icon)).center();
+                const tile = gui.paint.pixel_rect(.{
+                    .x = tile_c.x - child_side / 2,
+                    .y = tile_c.y - child_side / 2,
+                    .width = child_side,
+                    .height = child_side,
+                }, scale);
+                const ground = pixel_at(image, row.x + 1, row.y + 1);
+                const ink = try icon_ink_bounds(image, tile, line, ground);
+                var top_row: i32 = std.math.maxInt(i32);
+                var bot_row: i32 = std.math.minInt(i32);
+                var tick_rows: u32 = 0;
+                var ry = row.y;
+                while (ry < row.y + row.height) : (ry += 1) {
+                    if (!std.mem.eql(u8, &pixel_at(image, child_probe_x, ry), &line)) continue;
+                    tick_rows += 1;
+                    if (ry < top_row) top_row = ry;
+                    if (ry > bot_row) bot_row = ry;
+                    try expect_line_meets_ink(image, child_probe_x, ry, 1, 0, line, ground);
+                }
+                try std.testing.expectEqual(density, tick_rows);
+                try std.testing.expect(
+                    @abs((top_row - ink.top) - (ink.bottom - bot_row)) <= 1,
+                );
+            }
+        }
+    }
+}
+
 // no reference test: user decision 2026-12-05 (subagent rows in the preview): a subagent row's
 // fill has the same room above the name's capitals as below the state line's baseline, and
-// one gap parts two subagent rows, so two fills never touch; the tree line runs through it.
 test "sidebar paint: a subagent row has equal insets and a gap parts subagent rows" {
     for ([_]u8{ 1, 2 }) |density| {
         const scale: f32 = @floatFromInt(density);

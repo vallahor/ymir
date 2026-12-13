@@ -2593,3 +2593,91 @@ test "sidebar groups: a stale list still ends a row that the open read from the 
     const found = s.app.subagents.find("bw_4") orelse return error.NoSubagent;
     try T.expectEqual(.done, s.app.subagents.states[@backingInt(found)]);
 }
+
+test "sidebar tree: background workflow matches current depth and TreeLines" {
+    var s = try Screen.init();
+    defer s.deinit();
+    const hierarchy = [_]client.wire.SubagentInfo{
+        .{
+            .session = "wf_0",
+            .state = "running",
+            .role = "workflow",
+            .name = "deploy",
+            .parent_id = "sup:root",
+            .depth = 0,
+            .started_ms = 1000,
+        },
+        .{
+            .session = "sub_0",
+            .state = "running",
+            .role = "subagent",
+            .parent_id = "wf_0",
+            .depth = 1,
+            .started_ms = 2000,
+        },
+        .{
+            .session = "sub_1",
+            .state = "running",
+            .role = "subagent",
+            .parent_id = "wf_0",
+            .depth = 1,
+            .started_ms = 2001,
+        },
+        .{
+            .session = "sub_2",
+            .state = "running",
+            .role = "subagent",
+            .parent_id = "wf_0",
+            .depth = 1,
+            .started_ms = 2002,
+        },
+        .{
+            .session = "sub_3",
+            .state = "running",
+            .role = "subagent",
+            .parent_id = "wf_0",
+            .depth = 1,
+            .started_ms = 2003,
+        },
+    };
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root", .status = .running },
+        .{ .id = "other", .title = "Other", .status = .idle },
+    });
+    try s.app.set_current("root");
+    try s.load_subagents(&hierarchy);
+
+    const RowState = struct { depth: u8, tree: @import("sidebar.zig").TreeLines };
+    var active_rows: [5]RowState = undefined;
+    var active_n: usize = 0;
+    for (s.app.side.lines()) |item| {
+        if (item.line != .child) continue;
+        if (item.line.child.owner != 0) continue;
+        active_rows[active_n] = .{ .depth = item.line.child.depth, .tree = item.line.child.tree };
+        active_n += 1;
+    }
+    try T.expectEqual(0, active_rows[0].depth);
+    try T.expect(active_rows[0].tree.children);
+    for (1..5) |k| {
+        try T.expectEqual(1, active_rows[k].depth);
+        try T.expect(!active_rows[k].tree.children);
+        try T.expectEqual(k < 4, active_rows[k].tree.more);
+    }
+
+    // Switch to another session so "root" renders from background subagent storage.
+    try s.app.side.background.append("root", &hierarchy, &.{});
+    try s.app.set_current("other");
+    try s.load_subagents(&.{});
+    var bg_rows: [5]RowState = undefined;
+    var bg_n: usize = 0;
+    for (s.app.side.lines()) |item| {
+        if (item.line != .child) continue;
+        bg_rows[bg_n] = .{ .depth = item.line.child.depth, .tree = item.line.child.tree };
+        bg_n += 1;
+    }
+    try T.expectEqual(active_n, bg_n);
+    for (0..active_n) |k| {
+        try T.expectEqual(active_rows[k].depth, bg_rows[k].depth);
+        try T.expectEqual(active_rows[k].tree, bg_rows[k].tree);
+    }
+}

@@ -11,13 +11,15 @@ tool_row: i32 = 2,
 notice: i32 = 3,
 queue: i32 = 12,
 subagent_row: i32 = 24,
-
+sidebar_icon: i32 = 14,
 pub const DEFAULT: Spacing = .{};
 pub const SCALE_MIN = 25;
 pub const SCALE_MAX = 200;
 pub const GAP_MAX = 40;
 pub const SUBAGENT_ROW_MIN = 18;
 pub const SUBAGENT_ROW_MAX = 40;
+pub const SIDEBAR_ICON_MIN = 10;
+pub const SIDEBAR_ICON_MAX = 20;
 pub const UI_FONT_DEFAULT = 14;
 pub const UI_FONT_MIN = 11;
 pub const UI_FONT_MAX = 20;
