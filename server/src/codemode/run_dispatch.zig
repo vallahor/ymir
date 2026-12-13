@@ -41,16 +41,17 @@ pub const FastGrep = struct {
     files_with_matches: bool = false,
 };
 
-/// Fast-path parameters for `ls [path]` and `find <path> -name <glob>`.
+/// Fast-path parameters for `ls [flags] [path]` and `find <path> -name <glob>`.
 pub const FastFind = struct {
     path: []const u8,
     glob: ?[]const u8 = null,
     max_depth: ?u32 = null,
     entry_type: EntryType = .any,
+    show_hidden: bool = false,
+    dirs_only: bool = false,
 
     pub const EntryType = enum { any, file, dir };
 };
-
 /// Fast-path parameters for `stat <path>`.
 pub const FastStat = struct {
     path: []const u8,
@@ -780,10 +781,24 @@ fn classify_ls(
     assert(words.len >= 1);
     var path: ?[]const u8 = null;
     var after_sep = false;
+    var show_hidden = false;
+    var dirs_only = false;
     for (words[1..]) |w| {
         if (!after_sep) {
             if (is_double_dash(w)) {
                 after_sep = true;
+                continue;
+            }
+            if (w.len >= 2 and w[0] == '-') {
+                if (w[1] == '-') return .{ .fallback = .unsupported_flag };
+                for (w[1..]) |ch| {
+                    switch (ch) {
+                        'a', 'A' => show_hidden = true,
+                        'd' => dirs_only = true,
+                        'l', '1', 'h', 'F' => {},
+                        else => return .{ .fallback = .unsupported_flag },
+                    }
+                }
                 continue;
             }
             if (is_flag(w)) return .{ .fallback = .unsupported_flag };
@@ -796,7 +811,11 @@ fn classify_ls(
         (try repo_relative_path(arena, p, root)) orelse return .{ .fallback = .outside_root }
     else
         ".";
-    return .{ .native = .{ .list_dir = .{ .path = resolved } } };
+    return .{ .native = .{ .list_dir = .{
+        .path = resolved,
+        .show_hidden = show_hidden,
+        .dirs_only = dirs_only,
+    } } };
 }
 fn classify_rg(words: []const []const u8) BinResult {
     assert(words.len >= 1);
@@ -1211,12 +1230,25 @@ test "run_dispatch: stat, df, ls, rg/grep, and find fast paths" {
     );
     const ls_dir = try classify(arena, .{ .command = "ls server/src" });
     try testing.expectEqualStrings("server/src", ls_dir.native.list_dir.path);
+    try testing.expect(!ls_dir.native.list_dir.show_hidden);
+    try testing.expect(!ls_dir.native.list_dir.dirs_only);
     try testing.expectEqualStrings(
         "hint: ran natively; next time use " ++
             "query{from=\"files\", path=\"server/src\", where={depth=1}}",
         try format_native_hint(arena, ls_dir.native),
     );
-
+    const ls_la = try classify(arena, .{ .command = "ls -la server/src" });
+    try testing.expectEqualStrings("server/src", ls_la.native.list_dir.path);
+    try testing.expect(ls_la.native.list_dir.show_hidden);
+    try testing.expect(!ls_la.native.list_dir.dirs_only);
+    const ls_alh = try classify(arena, .{ .command = "ls -alh -1F" });
+    try testing.expectEqualStrings(".", ls_alh.native.list_dir.path);
+    try testing.expect(ls_alh.native.list_dir.show_hidden);
+    try testing.expect(!ls_alh.native.list_dir.dirs_only);
+    const ls_d = try classify(arena, .{ .command = "ls -Ad server/src" });
+    try testing.expectEqualStrings("server/src", ls_d.native.list_dir.path);
+    try testing.expect(ls_d.native.list_dir.show_hidden);
+    try testing.expect(ls_d.native.list_dir.dirs_only);
     // rg and grep
     const rg_plan = try classify(arena, .{ .command = "rg -i -g '*.zig' classify server/src" });
     try testing.expectEqualStrings("classify", rg_plan.native.grep.pattern);
@@ -1380,7 +1412,9 @@ test "run_dispatch: ambiguous, chained, redirected, mutating, and build commands
         .{ .cmd = "tail -f app.log", .reason = .unsupported_flag },
         .{ .cmd = "tail --follow app.log", .reason = .unsupported_flag },
         .{ .cmd = "tail -n +5 a.txt", .reason = .unsupported_flag },
-        .{ .cmd = "ls -la src", .reason = .unsupported_flag },
+        .{ .cmd = "ls -R src", .reason = .unsupported_flag },
+        .{ .cmd = "ls -lt src", .reason = .unsupported_flag },
+        .{ .cmd = "ls -S src", .reason = .unsupported_flag },
         .{ .cmd = "wc a.txt", .reason = .unsupported_flag },
         .{ .cmd = "wc -c a.txt", .reason = .unsupported_flag },
         .{ .cmd = "stat -c %s a.txt", .reason = .unsupported_flag },

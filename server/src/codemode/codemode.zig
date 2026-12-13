@@ -729,6 +729,11 @@ const Runner = struct {
     wait_still_waiting: bool = false,
     /// Visible status lines emitted during auto-rewait slices.
     wait_status_lines: std.ArrayList([]const u8) = .empty,
+    /// Bounded UTF-8 preview of the last completed top-level tool/helper call's text, used to
+    /// auto-echo when a script finishes cleanly with no explicit print/text/return output.
+    last_call_text: []const u8 = "",
+    /// True if a termination or mail coordination tool (`done{}`, `deliver{}`, `msg{}`) ran.
+    silent_tool_ran: bool = false,
 
     fn deinit_local_handles(runner: *Runner) void {
         if (runner.local_handles) |*store| {
@@ -3293,10 +3298,12 @@ fn lua_table_call_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]
         ev.err = NIL;
         return lib.ret1(ev, message);
     };
-    if (top and enabled) try entry_miss(ev, runner, name, null, form, out);
+    if (top) {
+        if (enabled) try entry_miss(ev, runner, name, null, form, out);
+        try record_last_call_value(ev, runner, out);
+    }
     return out;
 }
-
 fn bind_entry(ev: *Eval, name: []const u8) LuaFailure!void {
     const global = value.raw_get_str(&ev.o, ev.globals, name);
     if (global.kind == .table) {
@@ -3388,10 +3395,12 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         ev.err = NIL;
         return lib.ret1(ev, message);
     };
-    if (top and enabled) try entry_miss(ev, runner, name, helper, form, out);
+    if (top) {
+        if (enabled) try entry_miss(ev, runner, name, helper, form, out);
+        try record_last_call_value(ev, runner, out);
+    }
     return out;
 }
-
 /// The expect= field of a helper's named arguments, else of its result options table ("ok"
 /// when none), and the arguments the helper takes: without a text expect= and without always=.
 fn entry_expect(
@@ -3511,10 +3520,14 @@ fn mark_read(runner: *Runner, t: TableId, key: Value, ev: *const Eval) void {
     if (!miss.set or miss.watch != t or key.kind != .string) return;
     const name = value.as_str(&ev.o, key);
     for (OUTCOME_FIELDS) |field| {
-        if (std.mem.eql(u8, field, name)) miss.handled = true;
+        if (std.mem.eql(u8, field, name)) {
+            miss.handled = true;
+            return;
+        }
     }
+    const ExtraOutcomeField = enum { state, tail };
+    if (std.meta.stringToEnum(ExtraOutcomeField, name) != null) miss.handled = true;
 }
-
 /// The helper's result says it failed: check's false, or a table whose ok is false.
 fn entry_failed(ev: *Eval, helper: ?helpers.Helper, out: []const Value) bool {
     if (out.len == 0) return false;
@@ -3799,6 +3812,12 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const read = try call_fields(ev, tool.name, args, runner.helper_call);
     const fields = read.fields;
     var form = read.form;
+    const decoded_target: catalog_module.CallName = .decode(tool.name);
+    if (!runner.helper_call and runner.helper_depth == 0 and decoded_target == .builtin and
+        (decoded_target.builtin == .bash or decoded_target.builtin == .powershell))
+    {
+        form.structured = true;
+    }
     var dropped: []const []const u8 = &.{};
     // The field check sees a table or no argument; another value is ignored.
     if (tool.strict and (given.kind == .nil or given.kind == .table)) {
@@ -5836,6 +5855,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         else => false,
     };
     if (!is_read_helper) try eval.check_tainted_args(ev, args);
+    if (helper == .done or helper == .deliver or helper == .msg) runner.silent_tool_ran = true;
     const name = @tagName(helper);
     if (helper == .plan or helper == .msg) {
         const first = lib.arg(args, 0);
@@ -7195,9 +7215,9 @@ fn give_result(
         };
         if (exit_field) ev.watch = v.u.t;
     }
+    try record_last_call_text(runner, text);
     return lib.ret1(ev, v);
 }
-
 /// Build the script result from the public fields of the completion, not its wire details.
 fn bash_run(
     ev: *Eval,
@@ -7214,6 +7234,11 @@ fn bash_run(
     const metadata = try bash_metadata(ev, details);
     if (metadata.kind != .table or value.raw_get_str(store, metadata.u.t, "exit").kind == .nil) {
         if (ok) {
+            try value.raw_set_str(store, arena, out, "ok", value.bool_value(true));
+            try value.raw_set_str(store, arena, out, "exit", value.int_value(0));
+            const st = try value.str_copy(store, arena, "exited");
+            try value.raw_set_str(store, arena, out, "state", st);
+            try value.raw_set_str(store, arena, out, "tail", rendered);
             try value.raw_set_str(store, arena, out, "metadata", metadata);
         } else {
             try value.raw_set_str(store, arena, out, "ok", value.bool_value(false));
@@ -7310,10 +7335,17 @@ fn completed_bash(
     inline for (.{ "exit", "ms", "killed", "spill", "lines", "bytes", "job" }) |key| {
         try value.raw_set_str(store, arena, out, key, value.raw_get_str(store, metadata, key));
     }
-    if (value.truthy(job)) {
-        const state = value.raw_get_str(store, metadata, "state");
-        try value.raw_set_str(store, arena, out, "state", state);
+    var state = value.raw_get_str(store, metadata, "state");
+    if (state.kind != .string or value.as_str(store, state).len == 0) {
+        const state_str: []const u8 = if (timed_out)
+            "timed_out"
+        else if (killed.kind == .string and value.as_str(store, killed).len > 0)
+            "killed"
+        else
+            "exited";
+        state = try value.str_copy(store, arena, state_str);
     }
+    try value.raw_set_str(store, arena, out, "state", state);
     var tail = value.raw_get_str(store, metadata, "tail");
     if (tail.kind == .nil and !(value.truthy(job) and status_only)) {
         tail = try value.str_copy(store, arena, "");
@@ -7371,8 +7403,6 @@ fn structured_value(
         try value.raw_set_str(&ev.o, ev.arena, t, field, NIL);
     }
     try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
-    const items = value.raw_get_str(&ev.o, t, "items").kind != .nil;
-    const items_read = kept == .read and items;
     const direct_grep = form.grep_fields != null and !result.failed;
     if (kept == .find or kept == .ls) {
         // The public list has items, not the native details' paths or entries.
@@ -7386,9 +7416,7 @@ fn structured_value(
     }
     if (form.raw_read_path != null and !result.failed) {
         t = try raw_read_result(ev, form.raw_read_path.?, result.text, outcome);
-    } else if (!items_read and !direct_grep and
-        value.raw_get_str(&ev.o, t, "text").kind == .nil)
-    {
+    } else if (!direct_grep and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
         try value.raw_set_str(
             &ev.o,
             ev.arena,
@@ -7397,6 +7425,7 @@ fn structured_value(
             try value.str_copy(&ev.o, ev.arena, result.text),
         );
     }
+    if (kept == .read) ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(
         &ev.o,
@@ -7451,6 +7480,7 @@ fn raw_read_result(
     raw: []const u8,
     metatable_fields: TableId,
 ) LuaFailure!TableId {
+    _ = metatable_fields;
     const header, var rest = std.mem.cutScalar(u8, raw, '\n') orelse return eval.throw(
         ev,
         "[string \"ymir-prelude\"]:2015: attempt to perform arithmetic on a nil value " ++
@@ -7490,18 +7520,23 @@ fn raw_read_result(
     const last = std.math.add(i64, first - 1, count) catch return eval.throw(ev, invalid_header);
     try value.raw_set_str(&ev.o, ev.arena, page, "path", path);
     try value.raw_set_str(&ev.o, ev.arena, page, "first", value.int_value(first));
-    try value.raw_set_str(&ev.o, ev.arena, page, "last", value.int_value(last));
-    try value.raw_set_str(&ev.o, ev.arena, page, "lines", value.table_value(lines));
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        page,
+        "lines",
+        try recent_text.lines_list(ev, lines),
+    );
     if (total >= 0) try value.raw_set_str(&ev.o, ev.arena, page, "total", value.int_value(total));
     if (total < 0 or last < total) {
         const next = std.math.add(i64, last, 1) catch return eval.throw(ev, invalid_header);
         try value.raw_set_str(&ev.o, ev.arena, page, "next", value.int_value(next));
     }
     const text = try value.str_copy(&ev.o, ev.arena, joined.items);
-    try value.raw_set_str(&ev.o, ev.arena, metatable_fields, "text", text);
+    try value.raw_set_str(&ev.o, ev.arena, page, "text", text);
+    ev.o.tables.items(.meta)[@backingInt(page)] = .text;
     return page;
 }
-
 // reference: src/native_eval/structured.odin:110, 284
 fn structured_grep_result(ev: *Eval, fields: TableId, text: []const u8) LuaFailure!Value {
     const grep_result = @import("grep_result.zig");
@@ -7595,7 +7630,12 @@ fn outcome_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
         if (method.kind == .function) return lib.ret1(ev, method);
     }
     mark_read(runner_of(ev), t.u.t, k, ev);
-    return lib.ret1(ev, value.raw_get(&ev.o, outcome.u.t, k));
+    const got = value.raw_get(&ev.o, outcome.u.t, k);
+    if (got.kind != .nil) return lib.ret1(ev, got);
+    if (ev.o.tables.items(.meta)[@backingInt(t.u.t)] == .text) {
+        return lib.ret1(ev, value.raw_get(&ev.o, ev.string_lib, k));
+    }
+    return lib.ret1(ev, NIL);
 }
 
 /// Before the top-level statement `k`: a failure the script did not read stops the run here
@@ -8077,6 +8117,44 @@ fn timed_out_text(runner: *const Runner) Allocator.Error![]const u8 {
     if (kind == .compute_lua and runner.options.session_store == null) return head;
     return arena.print("{s}\n{s}", .{ head, try hint_module.timeout_advice(arena, kind, limit_s) });
 }
+const AUTO_ECHO_BYTES_MAX: usize = 4096;
+const EXPLICIT_RANGE_DEDUP_BYPASS_MAX: u32 = 250;
+
+fn utf8_prefix_bounded(raw: []const u8, max: usize) []const u8 {
+    if (raw.len <= max) return raw;
+    var end = max;
+    var steps: u32 = 0;
+    while (end > 0 and steps < 4 and (raw[end] & 0xc0) == 0x80) : (steps += 1) end -= 1;
+    return raw[0..end];
+}
+
+fn record_last_call_text(runner: *Runner, raw: []const u8) Allocator.Error!void {
+    if (runner.helper_depth > 0 or runner.helper_call) return;
+    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return;
+    runner.last_call_text = try runner.arena.dupe(
+        u8,
+        utf8_prefix_bounded(raw, AUTO_ECHO_BYTES_MAX),
+    );
+}
+
+fn record_last_call_value(
+    ev: *Eval,
+    runner: *Runner,
+    vals: []const Value,
+) Allocator.Error!void {
+    if (runner.helper_depth > 0 or runner.helper_call or vals.len == 0) return;
+    const v = vals[0];
+    const s: []const u8 = switch (v.kind) {
+        .string => value.as_str(&ev.o, v),
+        .table => blk: {
+            const tv = value.raw_get_str(&ev.o, v.u.t, "text");
+            if (tv.kind == .string) break :blk value.as_str(&ev.o, tv);
+            break :blk "";
+        },
+        else => "",
+    };
+    try record_last_call_text(runner, s);
+}
 
 fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator.Error!Result {
     const end: engine.End = switch (engine_end) {
@@ -8106,9 +8184,16 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         texts = if (texts.len > 0) try std.mem.concat(arena, u8, &.{ texts, "\n", line }) else line;
     }
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
+    const has_explicit_output =
+        texts.len > 0 or console.len > 0 or runner.returned.len > 0;
     try part(&w, arena, "", texts);
     try part(&w, arena, "console", console);
     try part(&w, arena, if (texts.len > 0 or console.len > 0) "returned" else "", runner.returned);
+    if (end == .done and !has_explicit_output and !runner.silent_tool_ran and
+        runner.last_call_text.len > 0)
+    {
+        try part(&w, arena, "", runner.last_call_text);
+    }
     if (runner.soft_concat_notes.items.len > 0) {
         var footer: std.ArrayList(u8) = .empty;
         for (runner.soft_concat_notes.items, 0..) |note, i| {
@@ -8908,7 +8993,16 @@ fn try_default_capped_read(
         .structured = false,
         .number = 0,
     });
-    return try value.str_copy(&ev.o, ev.arena, rendered.text);
+    const slice = if (rendered.last > 0) id.lines[0..rendered.last] else &.{};
+    return try build_delegated_read_table(
+        ev,
+        raw_path,
+        rendered.text,
+        if (rendered.last > 0) 1 else 0,
+        rendered.last,
+        total,
+        slice,
+    );
 }
 
 fn is_dedup_delegated_read(ev: *Eval, tbl: TableId) bool {
@@ -8995,9 +9089,10 @@ fn try_dedup_delegated_read(
         prev_call = info.call_num;
         shown_copy = try scratch.dupe(unified_read.LineRange, info.shown);
     }
-
     const off_v = value.raw_get_str(&ev.o, tbl, "offset");
     const lim_v = value.raw_get_str(&ev.o, tbl, "limit");
+    const has_explicit_range =
+        (off_v.kind == .int and off_v.u.i > 0) or (lim_v.kind == .int and lim_v.u.i > 0);
     const off_raw: u32 = if (off_v.kind == .int and off_v.u.i > 0) @intCast(off_v.u.i) else 1;
     const lim_raw: u32 = if (lim_v.kind == .int and lim_v.u.i > 0)
         @intCast(lim_v.u.i)
@@ -9008,9 +9103,14 @@ fn try_dedup_delegated_read(
     const clamped = off_raw > total;
     const first: u32 = if (clamped) (total -| @max(lim_raw, 1)) + 1 else off_raw;
     const last: u32 = if (clamped) total else @min(total, first +| lim_raw -| 1);
+    const requested_span: u32 = if (last >= first) (last - first) + 1 else 0;
+    if (has_explicit_range and requested_span > 0 and
+        requested_span <= EXPLICIT_RANGE_DEDUP_BYPASS_MAX)
+    {
+        return null;
+    }
     const asked = [_]unified_read.LineRange{.{ .first = first, .last = last }};
     const unseen = try unified_read.subtract_shown(scratch, &asked, shown_copy);
-
     const header = try unified_read.format_unchanged_header(scratch, prev_call, shown_copy);
     const rendered = try unified_read.render_unseen_ranges(
         scratch,
@@ -9045,7 +9145,9 @@ fn try_dedup_delegated_read(
         .structured = false,
         .number = 0,
     });
-    return try value.str_copy(&ev.o, ev.arena, combined);
+    try record_last_call_text(runner, combined);
+    const slice = if (first > 0 and last >= first) id.lines[first - 1 .. last] else &.{};
+    return try build_delegated_read_table(ev, raw_path, combined, first, last, total, slice);
 }
 
 const ShownFileMap = std.StringHashMapUnmanaged(std.ArrayList(unified_read.LineRange));
@@ -9428,15 +9530,29 @@ fn apply_unified_read_dedup(
         raw_path,
     )) orelse return original_text;
     const total: u32 = @intCast(id.lines.len);
-
     var asked: std.ArrayList(unified_read.LineRange) = .empty;
+    var requested_lines: u64 = 0;
     for (entries) |e| {
         if (e.first > 0 and e.last >= e.first) {
             try asked.append(scratch, .{ .first = e.first, .last = e.last });
+            requested_lines += @as(u64, e.last - e.first) + 1;
         }
     }
     if (asked.items.len == 0) return original_text;
-
+    if (requested_lines <= EXPLICIT_RANGE_DEDUP_BYPASS_MAX) {
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        try store.read_history.record_shown(
+            store_gpa,
+            id.canonical_path,
+            id.bytes,
+            id.mtime_ns,
+            total,
+            runner.read_call_num,
+            asked.items,
+        );
+        return original_text;
+    }
     var shown_copy: []unified_read.LineRange = &.{};
     var prev_call: u32 = 0;
     var was_unchanged = false;
@@ -9506,6 +9622,198 @@ fn has_unified_read_options(ev: *Eval, tbl: TableId) bool {
     if (value.raw_get_str(&ev.o, tbl, "region").kind == .table) return true;
     return false;
 }
+fn is_definition_read_table(ev: *Eval, tbl: TableId) bool {
+    const keys = [_][]const u8{ "outline", "symbol", "symbols", "region", "kinds", "body" };
+    for (keys) |k| {
+        const v = value.raw_get_str(&ev.o, tbl, k);
+        if (v.kind != .nil and !(v.kind == .bool and !v.u.b)) return true;
+    }
+    return false;
+}
+
+fn build_delegated_read_table(
+    ev: *Eval,
+    raw_path: []const u8,
+    text_bytes: []const u8,
+    first: u32,
+    last: u32,
+    total: u32,
+    line_slice: []const []const u8,
+) LuaFailure!Value {
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    if (raw_path.len > 0) try set_str(ev, out, "path", raw_path);
+    try set_val(ev, out, "first", value.int_value(@intCast(first)));
+    try set_val(ev, out, "last", value.int_value(@intCast(last)));
+    try set_val(ev, out, "total", value.int_value(@intCast(total)));
+    if (last < total) {
+        try set_val(ev, out, "next", value.int_value(@intCast(last + 1)));
+    }
+    const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    for (line_slice, 0..) |ln, idx| try set_idx_str(ev, ltbl, idx + 1, ln);
+    try set_val(ev, out, "lines", try recent_text.lines_list(ev, ltbl));
+    try set_str(ev, out, "text", text_bytes);
+    return helpers.text_result(ev, out);
+}
+
+fn parse_outline_or_symbol_items(ev: *Eval, raw_path: []const u8, text_bytes: []const u8) LuaFailure!TableId {
+    const items = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var count: usize = 0;
+    // Parse outline TOON rows: symbols[N]{kind,name,lines,...}:\n  fn,alpha,1-5,...
+    if (std.mem.find(u8, text_bytes, "symbols[")) |sym_at| {
+        if (std.mem.findPos(u8, text_bytes, sym_at, ":\n")) |hdr_end| {
+            const hdr = text_bytes[sym_at..hdr_end];
+            const brace_open = std.mem.findScalar(u8, hdr, '{');
+            const brace_close = std.mem.findScalar(u8, hdr, '}');
+            const sep: u8 = if (std.mem.findScalar(u8, hdr, '\t') != null) '\t' else ',';
+            var cols: [8][]const u8 = undefined;
+            var ncols: usize = 0;
+            if (brace_open) |bo| if (brace_close) |bc| if (bc > bo + 1) {
+                var cit = std.mem.splitScalar(u8, hdr[bo + 1 .. bc], sep);
+                while (cit.next()) |col| {
+                    if (ncols >= cols.len) break;
+                    const trimmed = if (std.mem.findScalar(u8, col, ':')) |c| col[0..c] else col;
+                    cols[ncols] = trimmed;
+                    ncols += 1;
+                }
+            };
+            var lit = std.mem.splitScalar(u8, text_bytes[hdr_end + 2 ..], '\n');
+            while (lit.next()) |line| {
+                if (!std.mem.startsWith(u8, line, "  ")) break;
+                const row_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+                var fit = std.mem.splitScalar(u8, line[2..], sep);
+                var ci: usize = 0;
+                while (fit.next()) |cell| : (ci += 1) {
+                    if (ci >= ncols) break;
+                    const cname = cols[ci];
+                    if (std.mem.eql(u8, cname, "lines")) {
+                        if (std.mem.findScalar(u8, cell, '-')) |dash| {
+                            const f = std.fmt.parseInt(i64, cell[0..dash], 10) catch 0;
+                            const l = std.fmt.parseInt(i64, cell[dash + 1 ..], 10) catch f;
+                            if (f > 0) {
+                                try set_val(ev, row_tbl, "first", value.int_value(f));
+                                try set_val(ev, row_tbl, "last", value.int_value(l));
+                            }
+                        } else if (std.fmt.parseInt(i64, cell, 10)) |f| {
+                            try set_val(ev, row_tbl, "first", value.int_value(f));
+                            try set_val(ev, row_tbl, "last", value.int_value(f));
+                        } else |_| {}
+                    } else {
+                        try set_str(ev, row_tbl, cname, cell);
+                    }
+                }
+                count += 1;
+                try set_idx(ev, items, count, value.table_value(row_tbl));
+            }
+            return items;
+        }
+    }
+    // Parse symbol/region definition headers: "<name> · <path>:<first>-<last> ..."
+    var lit = std.mem.splitScalar(u8, text_bytes, '\n');
+    while (lit.next()) |line| {
+        const dot = " \xc2\xb7 ";
+        const first_dot = std.mem.find(u8, line, dot) orelse continue;
+        const sym_name = std.mem.trim(u8, line[0..first_dot], " ");
+        if (sym_name.len == 0) continue;
+        const after_dot = line[first_dot + dot.len ..];
+        const next_dot = std.mem.find(u8, after_dot, dot) orelse after_dot.len;
+        const loc = std.mem.trim(u8, after_dot[0..next_dot], " ");
+        const colon = std.mem.lastIndexOfScalar(u8, loc, ':') orelse continue;
+        const span = loc[colon + 1 ..];
+        const dash = std.mem.findScalar(u8, span, '-');
+        const first = std.fmt.parseInt(i64, if (dash) |d| span[0..d] else span, 10) catch continue;
+        const last = if (dash) |d| (std.fmt.parseInt(i64, span[d + 1 ..], 10) catch first) else first;
+        const row_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_str(ev, row_tbl, "name", sym_name);
+        try set_str(ev, row_tbl, "path", if (colon > 0) loc[0..colon] else raw_path);
+        try set_val(ev, row_tbl, "first", value.int_value(first));
+        try set_val(ev, row_tbl, "last", value.int_value(last));
+        count += 1;
+        try set_idx(ev, items, count, value.table_value(row_tbl));
+    }
+    return items;
+}
+
+fn wrap_delegated_read_text(
+    ev: *Eval,
+    raw_path: []const u8,
+    text_val: Value,
+    is_def_read: bool,
+) LuaFailure!Value {
+    const s = value.as_str(&ev.o, text_val);
+    if (is_def_read) {
+        const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+        if (raw_path.len > 0) try set_str(ev, out, "path", raw_path);
+        const items = try parse_outline_or_symbol_items(ev, raw_path, s);
+        try set_val(ev, out, "items", value.table_value(items));
+        try set_val(ev, out, "text", text_val);
+        return helpers.text_result(ev, out);
+    }
+    // Parse fx2 page header: "lines: <first>-<last> of <total>\ntext[...]:\n  <num>\t<line>"
+    const lines_marker = "\nlines: ";
+    const at_opt = if (std.mem.startsWith(u8, s, "lines: "))
+        @as(?usize, 0)
+    else if (std.mem.find(u8, s, lines_marker)) |pos|
+        pos + 1
+    else
+        null;
+    if (at_opt) |at| {
+        const after_label = s[at + "lines: ".len ..];
+        const eol = std.mem.findScalar(u8, after_label, '\n') orelse after_label.len;
+        const header_line = after_label[0..eol];
+        if (std.mem.find(u8, header_line, " of ")) |of_pos| {
+            const span = header_line[0..of_pos];
+            const total_str = std.mem.trim(u8, header_line[of_pos + " of ".len ..], " \r");
+            if (std.mem.findScalar(u8, span, '-')) |dash| {
+                const first_opt = std.fmt.parseInt(u32, span[0..dash], 10) catch null;
+                const last_opt = std.fmt.parseInt(u32, span[dash + 1 ..], 10) catch null;
+                const total_opt = std.fmt.parseInt(u32, total_str, 10) catch null;
+                if (first_opt != null and last_opt != null and total_opt != null) {
+                    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+                    if (raw_path.len > 0) try set_str(ev, out, "path", raw_path);
+                    const first = first_opt.?;
+                    const last = last_opt.?;
+                    const total = total_opt.?;
+                    try set_val(ev, out, "first", value.int_value(@intCast(first)));
+                    try set_val(ev, out, "last", value.int_value(@intCast(last)));
+                    try set_val(ev, out, "total", value.int_value(@intCast(total)));
+                    if (last < total) {
+                        try set_val(ev, out, "next", value.int_value(@intCast(last + 1)));
+                    }
+                    const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                    const body_start_search = at + "lines: ".len + eol;
+                    if (std.mem.findPos(u8, s, body_start_search, "\ntext[")) |t_at| {
+                        if (std.mem.findPos(u8, s, t_at, ":\n")) |hdr_end| {
+                            var lit = std.mem.splitScalar(u8, s[hdr_end + 2 ..], '\n');
+                            var idx: usize = 0;
+                            while (lit.next()) |row| {
+                                if (!std.mem.startsWith(u8, row, "  ")) break;
+                                const tab = std.mem.findScalarPos(u8, row, 2, '\t') orelse break;
+                                if (tab == 2) break;
+                                _ = std.fmt.parseInt(u32, row[2..tab], 10) catch break;
+                                idx += 1;
+                                try set_idx_str(ev, ltbl, idx, row[tab + 1 ..]);
+                            }
+                        }
+                    }
+                    try set_val(ev, out, "lines", try recent_text.lines_list(ev, ltbl));
+                    try set_val(ev, out, "text", text_val);
+                    return helpers.text_result(ev, out);
+                }
+            }
+        }
+    }
+    // Non-fx2 fallback (e.g., empty file or fake catalog response).
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    if (raw_path.len > 0) try set_str(ev, out, "path", raw_path);
+    const list = try line_list(ev, s);
+    const count: i64 = @intCast(list.count);
+    try set_val(ev, out, "first", value.int_value(if (count > 0) 1 else 0));
+    try set_val(ev, out, "last", value.int_value(count));
+    try set_val(ev, out, "total", value.int_value(count));
+    try set_val(ev, out, "lines", try recent_text.lines_list(ev, list.table));
+    try set_val(ev, out, "text", text_val);
+    return helpers.text_result(ev, out);
+}
 
 fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
@@ -9553,12 +9861,14 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                 const out_vals = try eval.call_value(ev, read_fn, fwd[0..n]);
                 const is_outline = fields_val.kind == .table and
                     value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "outline"));
+                const is_def_read = fields_val.kind == .table and
+                    is_definition_read_table(ev, fields_val.u.t);
+                const p_v = if (fields_val.kind == .table)
+                    value.raw_get_str(&ev.o, fields_val.u.t, "path")
+                else
+                    NIL;
+                const raw_p = if (p_v.kind == .string) value.as_str(&ev.o, p_v) else "";
                 if (!is_outline and out_vals.len > 0) {
-                    const p_v = if (fields_val.kind == .table)
-                        value.raw_get_str(&ev.o, fields_val.u.t, "path")
-                    else
-                        NIL;
-                    const raw_p = if (p_v.kind == .string) value.as_str(&ev.o, p_v) else "";
                     if (out_vals[0].kind == .string) {
                         if (track_dedup and raw_p.len > 0) {
                             try record_delegated_read_text(
@@ -9588,12 +9898,15 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                         );
                     }
                 }
+                if (out_vals.len > 0 and out_vals[0].kind == .string) {
+                    const wrapped = try wrap_delegated_read_text(ev, raw_p, out_vals[0], is_def_read);
+                    return lib.ret1(ev, wrapped);
+                }
                 return out_vals;
             }
         }
         return eval.throw(ev, "read: tool is not available");
     }
-
     var fwd: [3]Value = undefined;
     var fwd_n: usize = 0;
     if (args.len > 0) {
@@ -9642,9 +9955,9 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "read", null, form, out);
     }
+    try record_last_call_value(ev, runner, out);
     return out;
 }
-
 fn execute_unified_read(
     ev: *Eval,
     runner: *Runner,
@@ -9939,7 +10252,7 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
             .lines => |ls| {
                 const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
                 for (ls, 0..) |ln, li| try set_idx_str(ev, ltbl, li + 1, ln);
-                try set_val(ev, et, "lines", value.table_value(ltbl));
+                try set_val(ev, et, "lines", try recent_text.lines_list(ev, ltbl));
             },
             .json_value => |jv| {
                 const dv = try json_value_to_lua(ev, jv);
@@ -10661,28 +10974,33 @@ fn record_single_file_edit_map(
             after_id.mtime_ns,
             hunks,
         );
+    } else {
         // File had no prior read_history entry: record the edited post-edit line spans so
         // follow-up edits on this region do not warn again and external changes are caught.
         const after_total: u32 = @intCast(after_id.lines.len);
         const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
         var after_ranges: std.ArrayList(unified_read.LineRange) = .empty;
-        var shift: i64 = 0;
-        var ri: usize = hunks.len;
-        while (ri > 0) {
-            ri -= 1;
-            const h = hunks[ri];
-            const start_i = @as(i64, h.old_start) + shift;
-            const clamped_start: u32 = @intCast(std.math.clamp(start_i, 1, @as(i64, after_total)));
-            const span_end: u32 = if (h.new_count > 0)
-                @min(after_total, clamped_start + h.new_count - 1)
-            else
-                clamped_start;
-            const anchor_start: u32 = if (h.old_count == 0 and clamped_start > 1)
-                clamped_start - 1
-            else
-                clamped_start;
-            try after_ranges.append(scratch, .{ .first = anchor_start, .last = span_end });
-            shift += @as(i64, h.new_count) - @as(i64, h.old_count);
+        if (after_total > 0) {
+            var shift: i64 = 0;
+            var ri: usize = hunks.len;
+            while (ri > 0) {
+                ri -= 1;
+                const h = hunks[ri];
+                const start_i = @as(i64, h.old_start) + shift;
+                const clamped_start: u32 = @intCast(
+                    std.math.clamp(start_i, 1, @as(i64, after_total)),
+                );
+                const span_end: u32 = if (h.new_count > 0)
+                    @min(after_total, clamped_start + h.new_count - 1)
+                else
+                    clamped_start;
+                const anchor_start: u32 = if (h.old_count == 0 and clamped_start > 1)
+                    clamped_start - 1
+                else
+                    clamped_start;
+                try after_ranges.append(scratch, .{ .first = anchor_start, .last = span_end });
+                shift += @as(i64, h.new_count) - @as(i64, h.old_count);
+            }
         }
         try store.read_history.record_shown(
             store_gpa,
@@ -10866,9 +11184,9 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "edit", null, form, out);
     }
+    try record_last_call_value(ev, runner, out);
     return out;
 }
-
 fn execute_unified_edit(
     ev: *Eval,
     runner: *Runner,
@@ -11080,8 +11398,8 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     } else if (given.kind != .table) {
         return eval.throw_at_caller(ev, "grep: expected a table of options or a pattern string");
     }
-
-    if (args.len > 1 or has_native_grep_options(ev, fields_val.u.t)) {
+    const has_multi_paths = value.raw_get_str(&ev.o, fields_val.u.t, "paths").kind != .nil;
+    if (!has_multi_paths and (args.len > 1 or has_native_grep_options(ev, fields_val.u.t))) {
         if (value.raw_get_str(&ev.o, fields_val.u.t, "pattern").kind != .nil) {
             if (runner.helper_tools) |ht| {
                 const grep_fn = value.raw_get_str(&ev.o, ht, "grep");
@@ -11178,6 +11496,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "grep", null, form, out);
     }
+    try record_last_call_value(ev, runner, out);
     return out;
 }
 
@@ -11192,7 +11511,49 @@ fn execute_unified_grep(
         ev,
         try tool_fields.refusal(ev.arena, "grep", problems.items, &GREP_FIELDS),
     );
-    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
+    var effective_fields = fields_val;
+    const paths_v = value.raw_get_str(&ev.o, fields_val.u.t, "paths");
+    if (paths_v.kind == .string) {
+        const qid = value.as_str(&ev.o, paths_v);
+        const hstore = runner.handle_store_const() orelse {
+            return eval.throw_at_caller(
+                ev,
+                try ev.arena.print("grep: unknown handle '{s}'", .{qid}),
+            );
+        };
+        const handle = hstore.get(qid) orelse {
+            return eval.throw_at_caller(
+                ev,
+                try ev.arena.print("grep: unknown handle '{s}'", .{qid}),
+            );
+        };
+        if (handle.paths.len == 0) {
+            const store = runner.handle_store();
+            const out_qid = try ev.arena.print("q{d}-gr", .{store.next_seq()});
+            const empty_res: unified_grep.GrepResult = .{
+                .mode = .content,
+                .rows = .{ .content = &.{} },
+                .unique_paths = &.{},
+                .total = 0,
+                .truncated = false,
+                .text = "summary: 0 occurrences in 0 files\nshown: none\n",
+            };
+            _ = try empty_res.register_handle(store, out_qid, "{}");
+            return lib.ret1(ev, try grep_result_to_lua(ev, empty_res, out_qid));
+        }
+        const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+        var k = NIL;
+        while (value.table_next(&ev.o, fields_val.u.t, k)) |entry| {
+            if (entry.k.kind == .nil) break;
+            k = entry.k;
+            try value.raw_set(&ev.o, ev.arena, copy, entry.k, entry.v);
+        }
+        const resolved_paths = try value.new_table(&ev.o, ev.arena, 0, .array);
+        for (handle.paths, 0..) |p, idx| try set_idx_str(ev, resolved_paths, idx + 1, p);
+        try set_val(ev, copy, "paths", value.table_value(resolved_paths));
+        effective_fields = value.table_value(copy);
+    }
+    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{effective_fields}));
     const req = unified_grep.parse_request_json(ev.arena, encoded) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return eval.throw_at_caller(
@@ -11217,6 +11578,12 @@ fn execute_unified_grep(
             .deadline_ms = scan_deadline_ms(runner),
             .scratch_gpa = backing,
         };
+        const err_path = if (req.path.len > 0)
+            req.path
+        else if (req.paths.len > 0)
+            req.paths[0]
+        else
+            "";
         const res = unified_grep.execute(scratch_arena.allocator(), &ctx, req) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -11225,12 +11592,12 @@ fn execute_unified_grep(
                     try eval.check_stop(ev, 0);
                     return eval.throw_at_caller(
                         ev,
-                        try unified_grep.format_error(ev.arena, err, req.path),
+                        try unified_grep.format_error(ev.arena, err, err_path),
                     );
                 },
                 else => return eval.throw_at_caller(
                     ev,
-                    try unified_grep.format_error(ev.arena, err, req.path),
+                    try unified_grep.format_error(ev.arena, err, err_path),
                 ),
             };
         if (req.pattern != null) {
@@ -11488,14 +11855,6 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                             try ev.arena.print("{s}\n{s}", .{ body, hint })
                         else
                             hint;
-                        const opts_arg = lib.arg(args, 1);
-                        const is_structured = (opts_arg.kind == .table and
-                            value.truthy(value.raw_get_str(&ev.o, opts_arg.u.t, "structured"))) or
-                            (tbl_opt != null and
-                                value.truthy(value.raw_get_str(&ev.o, tbl_opt.?, "structured")));
-                        if (!is_structured) {
-                            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, full));
-                        }
                         const line_count: i64 = if (full.len == 0)
                             0
                         else
@@ -11508,6 +11867,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                         try set_str(ev, out, "text", full);
                         try set_val(ev, out, "ok", value.bool_value(true));
                         try set_val(ev, out, "exit", value.int_value(0));
+                        try set_str(ev, out, "state", "exited");
                         try set_val(ev, out, "ms", value.int_value(elapsed_ms));
                         try set_val(ev, out, "timed_out", value.bool_value(false));
                         try set_val(ev, out, "lines", value.int_value(line_count));
@@ -11515,6 +11875,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                         try set_str(ev, out, "tail", tail);
                         try set_val(ev, out, "native", value.bool_value(true));
                         try set_str(ev, out, "hint", hint);
+                        try record_last_call_text(runner, full);
                         return lib.ret1(ev, try bash_result(ev, out));
                     }
                 }
@@ -11585,14 +11946,27 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         try eval.call_value(ev, shell_fn, &.{ value.table_value(bash_args), args[1] })
     else
         try eval.call_value(ev, shell_fn, &.{value.table_value(bash_args)});
-    if (unknown_keys.items.len > 0 and out_vals.len > 0 and out_vals[0].kind == .string) {
+    if (unknown_keys.items.len > 0 and out_vals.len > 0) {
         const plural = if (unknown_keys.items.len == 1) "" else "s";
         const joined = try std.mem.join(ev.arena, ", ", unknown_keys.items);
-        const note = try ev.arena.print(
-            "{s}\n(ignored unknown field{s} {s}; fields: {s})",
-            .{ value.as_str(&ev.o, out_vals[0]), plural, joined, RUN_FIELDS_TEXT },
-        );
-        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, note));
+        if (out_vals[0].kind == .string) {
+            const note = try ev.arena.print(
+                "{s}\n(ignored unknown field{s} {s}; fields: {s})",
+                .{ value.as_str(&ev.o, out_vals[0]), plural, joined, RUN_FIELDS_TEXT },
+            );
+            try record_last_call_text(runner, note);
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, note));
+        } else if (out_vals[0].kind == .table) {
+            const tv = value.raw_get_str(&ev.o, out_vals[0].u.t, "text");
+            if (tv.kind == .string) {
+                const note = try ev.arena.print(
+                    "{s}\n(ignored unknown field{s} {s}; fields: {s})",
+                    .{ value.as_str(&ev.o, tv), plural, joined, RUN_FIELDS_TEXT },
+                );
+                try set_str(ev, out_vals[0].u.t, "text", note);
+                try record_last_call_text(runner, note);
+            }
+        }
     }
     return out_vals;
 }
@@ -11841,11 +12215,19 @@ fn execute_native_fast_path(
             var dir = std.Io.Dir.cwd().openDir(io, target_dir, .{ .iterate = true }) catch
                 return null;
             defer dir.close(io);
+            if (ld.dirs_only) {
+                const shown = if (rel.len == 0) "." else rel;
+                return if (std.mem.endsWith(u8, shown, "/"))
+                    try ev.arena.dupe(u8, shown)
+                else
+                    try std.fmt.allocPrint(ev.arena, "{s}/", .{shown});
+            }
             var names: std.ArrayList([]const u8) = .empty;
             var it = dir.iterate();
             const MAX_NATIVE_LS_ENTRIES: usize = 2000;
             while (it.next(io) catch return null) |entry| {
-                if (entry.name.len == 0 or entry.name[0] == '.') continue;
+                if (entry.name.len == 0) continue;
+                if (!ld.show_hidden and entry.name[0] == '.') continue;
                 if (names.items.len >= MAX_NATIVE_LS_ENTRIES) return null;
                 const label = if (entry.kind == .directory)
                     try std.fmt.allocPrint(scratch, "{s}/", .{entry.name})

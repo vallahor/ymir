@@ -36,6 +36,8 @@ pub const DEFAULT_MAX_FILES: u32 = 250;
 pub const CONTEXT_MAX: u32 = 10;
 /// Maximum patterns in a single `grep{patterns={...}}` call.
 pub const PATTERNS_MAX: usize = 32;
+/// Maximum paths in a single `grep{paths={...}}` call.
+pub const PATHS_MAX: usize = 512;
 /// Maximum file size scanned during content grep (4 MiB).
 pub const FILE_BYTES_MAX: usize = 4 << 20;
 /// Maximum bytes probed for binary NUL detection.
@@ -80,8 +82,8 @@ pub const CaseMode = enum {
 /// The fields of a grep{} request in the order an error lists them: the names of `RequestField`
 /// without the call options.
 pub const REQUEST_FIELDS = [_][]const u8{
-    "pattern", "patterns", "path",  "glob", "ext",   "regex",
-    "case",    "count",    "depth", "max",  "limit", "context",
+    "pattern", "patterns", "path",  "paths", "glob",  "ext",     "regex",
+    "case",    "count",    "depth", "max",   "limit", "context",
 };
 
 comptime {
@@ -94,6 +96,7 @@ const RequestField = enum {
     pattern,
     patterns,
     path,
+    paths,
     glob,
     ext,
     regex,
@@ -107,7 +110,6 @@ const RequestField = enum {
     expect,
     always,
 };
-
 /// Typed error set for unified `grep{}` execution and request parsing.
 pub const GrepError = Allocator.Error || error{
     InvalidRequest,
@@ -124,6 +126,7 @@ pub const GrepRequest = struct {
     pattern: ?[]const u8 = null,
     patterns: []const []const u8 = &.{},
     path: []const u8 = "",
+    paths: []const []const u8 = &.{},
     glob: ?[]const u8 = null,
     ext: ?[]const u8 = null,
     regex: bool = true,
@@ -132,7 +135,6 @@ pub const GrepRequest = struct {
     depth: ?u32 = null,
     max: ?u32 = null,
     context: u32 = 0,
-
     /// Resolves the closed `GrepMode` from the request fields.
     pub fn resolve_mode(self: GrepRequest) GrepMode {
         if (self.patterns.len > 0) return if (self.count) .count else .content;
@@ -292,6 +294,17 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
                 if (v != .string) return error.InvalidRequest;
                 req.path = v.string;
             },
+            .paths => {
+                if (v != .array) return error.InvalidRequest;
+                const items = v.array.items;
+                if (items.len == 0 or items.len > PATHS_MAX) return error.InvalidRequest;
+                const list = try arena.alloc([]const u8, items.len);
+                for (items, 0..) |item, idx| {
+                    if (item != .string or item.string.len == 0) return error.InvalidRequest;
+                    list[idx] = item.string;
+                }
+                req.paths = list;
+            },
             .glob => {
                 if (v != .string) return error.InvalidRequest;
                 req.glob = v.string;
@@ -336,6 +349,7 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
     if (req.patterns.len > 0) {
         if (req.pattern) |p| if (p.len > 0) return error.InvalidRequest;
     }
+    if (req.paths.len > 0 and req.path.len > 0) return error.InvalidRequest;
     return req;
 }
 
@@ -373,7 +387,7 @@ pub fn format_error(
         error.InvalidRequest => std.fmt.allocPrint(
             arena,
             "Error: invalid grep request arguments.\n" ++
-                "Next step: pass pattern?, path?, glob?, ext?, regex?, case?, count?, " ++
+                "Next step: pass pattern?, path?, paths?, glob?, ext?, regex?, case?, count?, " ++
                 "depth?, limit?/max?, context?.",
             .{},
         ),
@@ -412,22 +426,17 @@ pub fn execute(
         if (req.patterns.len > PATTERNS_MAX) return error.InvalidRequest;
         for (req.patterns) |p| if (p.len == 0) return error.InvalidRequest;
     }
+    if (req.paths.len > 0) {
+        if (req.path.len > 0 or req.paths.len > PATHS_MAX) return error.InvalidRequest;
+        for (req.paths) |p| if (p.len == 0) return error.InvalidRequest;
+    }
     const mode = req.resolve_mode();
     if (req.count and mode == .files) return error.InvalidRequest;
-
-    if (std.mem.findScalar(u8, req.path, 0) != null) return error.MissingPath;
-    const norm_base = normalize_base_path(req.path);
 
     var root_dir = Io.Dir.openDirAbsolute(ctx.io, ctx.root_path, .{}) catch {
         return error.IoError;
     };
     defer root_dir.close(ctx.io);
-
-    const opened = confine.open_entry_path(ctx.io, root_dir, norm_base) catch |err| switch (err) {
-        error.Missing, error.NulByte => return error.MissingPath,
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
-    };
 
     const max_rows = resolve_max_rows(mode, req.max);
     const out_budget = resolve_output_budget(ctx);
@@ -448,28 +457,10 @@ pub fn execute(
         try validate_regex(scratch_gpa, req.pattern.?, ic, &regex_cache);
     }
 
-    const candidates = switch (opened) {
-        .file => |file| blk: {
-            var f = file;
-            const st = f.stat(ctx.io) catch {
-                f.close(ctx.io);
-                return error.IoError;
-            };
-            f.close(ctx.io);
-            if (!matches_filters(norm_base, req.glob, req.ext)) {
-                break :blk &[_]CandidateFile{};
-            }
-            const one = try arena.alloc(CandidateFile, 1);
-            one[0] = .{ .rel_path = norm_base, .size = st.size };
-            break :blk one;
-        },
-        .folder => |dir| blk: {
-            var d = dir;
-            d.close(ctx.io);
-            break :blk try discover_files(arena, ctx, root_dir, norm_base, req);
-        },
-    };
-
+    const candidates = if (req.paths.len > 0)
+        try collect_candidates_multi(arena, ctx, root_dir, req)
+    else
+        try collect_candidates_single(arena, ctx, root_dir, req.path, req);
     if (req.patterns.len > 0) {
         return run_multi_pattern(
             arena,
@@ -516,6 +507,62 @@ pub fn execute(
     };
 }
 
+fn collect_candidates_single(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    raw_path: []const u8,
+    req: GrepRequest,
+) GrepError![]const CandidateFile {
+    if (std.mem.findScalar(u8, raw_path, 0) != null) return error.MissingPath;
+    const norm_base = normalize_base_path(raw_path);
+    const opened = confine.open_entry_path(ctx.io, root_dir, norm_base) catch |err| switch (err) {
+        error.Missing, error.NulByte => return error.MissingPath,
+        error.Canceled => return error.Canceled,
+        else => return error.IoError,
+    };
+    return switch (opened) {
+        .file => |file| blk: {
+            var f = file;
+            const st = f.stat(ctx.io) catch {
+                f.close(ctx.io);
+                return error.IoError;
+            };
+            f.close(ctx.io);
+            if (!matches_filters(norm_base, req.glob, req.ext)) {
+                break :blk &[_]CandidateFile{};
+            }
+            const one = try arena.alloc(CandidateFile, 1);
+            one[0] = .{ .rel_path = norm_base, .size = st.size };
+            break :blk one;
+        },
+        .folder => |dir| blk: {
+            var d = dir;
+            d.close(ctx.io);
+            break :blk try discover_files(arena, ctx, root_dir, norm_base, req);
+        },
+    };
+}
+
+fn collect_candidates_multi(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    req: GrepRequest,
+) GrepError![]const CandidateFile {
+    var out: std.ArrayList(CandidateFile) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (req.paths) |raw_path| {
+        try check_limits(ctx);
+        const batch = try collect_candidates_single(arena, ctx, root_dir, raw_path, req);
+        for (batch) |cand| {
+            const gop = try seen.getOrPut(arena, cand.rel_path);
+            if (!gop.found_existing) try out.append(arena, cand);
+        }
+    }
+    std.mem.sortUnstable(CandidateFile, out.items, {}, candidate_less);
+    return out.items;
+}
 fn run_multi_pattern(
     arena: Allocator,
     scratch_gpa: Allocator,
@@ -2393,4 +2440,44 @@ test "unified_grep: whole-file literal scan matches regex on CRLF, context, case
             }
         }
     }
+}
+
+test "unified_grep: paths array searches multiple files and folders with dedup" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const target = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "const other = 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/c.zig", .data = "const target = 3;\n" });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root_abs };
+
+    // Parse paths array from JSON and verify search hits both files without scanning b.zig.
+    const parsed = try parse_request_json(
+        arena,
+        "{\"pattern\":\"target\",\"paths\":[\"a.zig\",\"sub\",\"a.zig\"]}",
+    );
+    try testing.expectEqual(@as(usize, 3), parsed.paths.len);
+
+    const res = try execute(arena, &ctx, parsed);
+    try testing.expectEqual(@as(u32, 2), res.total);
+    try testing.expectEqual(@as(usize, 2), res.unique_paths.len);
+    try testing.expectEqualStrings("a.zig", res.unique_paths[0]);
+    try testing.expectEqualStrings("sub/c.zig", res.unique_paths[1]);
+
+    // Reject path + paths together and empty paths.
+    try testing.expectError(
+        error.InvalidRequest,
+        parse_request_json(arena, "{\"pattern\":\"target\",\"path\":\"a.zig\",\"paths\":[\"b.zig\"]}"),
+    );
+    try testing.expectError(
+        error.InvalidRequest,
+        parse_request_json(arena, "{\"pattern\":\"target\",\"paths\":[]}"),
+    );
 }

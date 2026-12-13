@@ -447,20 +447,19 @@ test "codemode recent text: data fields of a plain result call its tool again as
     r.fake.tools = &Fake.WIDE;
     try r.go(
         \\local r = read{path="lines.txt"}
-        \\text(r.lines[2] .. " " .. #r.lines)
+        \\text(r.lines[1] .. " " .. #r.lines)
         \\for l in r:lines() do text(l) end
         \\local b = run{command="x"}
-        \\text(tostring(b.exit) .. " " .. tostring(b.ok) .. " " .. b.tail)
-        \\text(b.text == b and "same" or "other")
+        \\text(tostring(b.exit) .. " " .. tostring(b.ok) .. " " .. b.state .. " " .. b.tail)
+        \\text(tostring(b) == b.text and "same" or "other")
     , r.opts());
-    try testing.expectEqual(5, r.fake.calls.items.len);
-    try testing.expectEqualStrings("read {\"path\":\"lines.txt\",\"raw\":true}", r.fake.calls.items[1]);
-    try testing.expectEqualStrings("read {\"path\":\"lines.txt\",\"raw\":true}", r.fake.calls.items[3]);
-    try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[4]);
-    const want = "two 2\nread {\"path\":\"lines.txt\"}\n0 true bash {\"command\":\"x\"}\nsame";
+    try testing.expectEqual(2, r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[0]);
+    try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[1]);
+    const want = "read {\"path\":\"lines.txt\"} 1\nread {\"path\":\"lines.txt\"}\n" ++
+        "0 true exited bash {\"command\":\"x\"}\nsame";
     try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
 }
-
 test "codemode recent text: a one-line text is its path; another text has no data field" {
     var r: Run = .init();
     defer r.deinit();
@@ -775,7 +774,7 @@ test "codemode: a runtime slip gets the hint of its fix in the note" {
 test "codemode: a nil field of a helper result names the field and the fields it has" {
     const Want = struct { use: []const u8, text: []const u8 };
     // The fields of a structured read of lines.
-    const fields = "has fields path, first, last, lines, total";
+    const fields = "has fields path, first, last, lines, total, text";
     const cases = [_]Want{
         .{
             .use = "for l in string.lines(r.content) do text(l) end",
@@ -931,23 +930,22 @@ test "codemode: the skill global calls the skill tool when the catalog has it" {
 
 test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {
     var r: Run = .init();
-    defer r.deinit();
     try r.go(
-        \\print(pcall(run, {command="x", fail=true}))
+        \\print(pcall(write, {path="x", fail=true}))
         \\write{path="a.txt", content="1"}
-        \\run{command="y", fail=true}
+        \\write{path="y", fail=true}
         \\write{path="b.txt"}
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
     try testing.expectEqualStrings(
-        \\false bash {"command":"x","fail":true}
+        \\false write {"path":"x","fail":true}
         \\
-        \\[tool error: run]
-        \\bash {"command":"y","fail":true}
-        \\summary: call 3 failed (line 3): run; 1 ok; 1 not run
+        \\[tool error: write]
+        \\write {"path":"y","fail":true}
+        \\summary: call 3 failed (line 3): write y; 1 ok; 1 not run
         \\calls[2]{n,status,tool,arg:raw}:
-        \\  1,failed,run,
+        \\  1,failed,write,x
         \\  2,ok,write,a.txt
         \\not_run[1]{line,code:raw}:
         \\  4,write{path="b.txt"}
@@ -982,9 +980,9 @@ test "codemode: structured bash serializes the run and its metadata" {
         \\assert(tostring(b) == b.text)
         \\local data = json.decode(json.encode(b))
         \\assert(data.ok == false and data.exit == 1 and data.metadata.exit == 1)
-        \\assert(data.timed_out == false and data.tail == "")
+        \\assert(data.timed_out == false and data.tail == "" and data.state == "exited")
         \\assert(data.text == 'bash {"command":"bad","fail":true}')
-        \\local count = 0; for k in pairs(data) do count = count + 1 end; assert(count == 6)
+        \\local count = 0; for k in pairs(data) do count = count + 1 end; assert(count == 7)
         \\text("bash envelope")
     , r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
@@ -1409,7 +1407,7 @@ test "codemode: expect in the result options uses the call outcome" {
     var r: Run = .init();
     defer r.deinit();
     try r.go("run({job='b1',wait=1200},{structured=true,expect='any'})", r.opts());
-    try testing.expectEqualStrings("(no output)", r.result.text);
+    try testing.expectEqualStrings("bash {\"job\":\"b1\",\"wait\":1200}", r.result.text);
     try testing.expectEqualStrings("bash {\"job\":\"b1\",\"wait\":1200}", r.fake.calls.items[0]);
 
     try r.go("print(run({command='x', fail=true}, {expect='any'}))", r.opts());
@@ -1602,7 +1600,7 @@ test "codemode: nested script call: the observer sees each call start and end, n
     try testing.expectEqualStrings(
         "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
             "start 2 bash {\"command\":\"x\",\"fail\":true}\nend 2 bash " ++
-            "{\"command\":\"x\",\"fail\":true} [] failed\n",
+            "{\"command\":\"x\",\"fail\":true} [{\"exit\":1}] failed\n",
         observed.lines.items,
     );
 }
@@ -6863,17 +6861,18 @@ test "codemode stage2a: bare run native fast-path, argv quoting, shell fallback,
         arena,
         disk.catalog(),
         \\local plain = run{cmd="cat note.txt"}
-        \\assert(type(plain) == "string")
+        \\assert(type(plain) == "table" and plain.ok == true and plain.exit == 0)
+        \\assert(plain.state == "exited" and plain.native == true)
+        \\assert(tostring(plain) == plain.text and ("x=" .. plain):find("x=", 1, true))
         \\assert(plain:find("alpha", 1, true))
         \\assert(plain:find("hint: ran natively; next time use", 1, true))
         \\local r = run({cmd="cat note.txt"}, {structured=true})
-        \\assert(r.ok == true and r.exit == 0 and r.native == true)
+        \\assert(r.ok == true and r.exit == 0 and r.native == true and r.state == "exited")
         \\assert(r.timed_out == false and type(r.ms) == "number")
         \\assert(r.lines >= 1 and r.bytes == #r.text)
         \\assert(r.tail:find("alpha", 1, true))
         \\assert(r.hint:find("hint: ran natively; next time use", 1, true))
         \\assert(r.text:find("alpha", 1, true))
-        \\local ok_stdout, err_stdout = pcall(function() return r.stdout end)
         \\assert(not ok_stdout and err_stdout:find("no field 'stdout'; use r.text", 1, true))
         \\return r.hint
     ,
@@ -8126,8 +8125,8 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
         .{
             .code = "text(grep{pattern='alpha', pth='.', zz=1})",
             .text = "[script error]\ngrep: unknown field pth (did you mean path?); unknown " ++
-                "field zz; fields: pattern, patterns, path, glob, ext, regex, case, count, " ++
-                "depth, max, limit, context, expand, body",
+                "field zz; fields: pattern, patterns, path, paths, glob, ext, regex, case, " ++
+                "count, depth, max, limit, context, expand, body",
         },
         .{
             .code = "text(stat{pth='a.txt'})",
@@ -8979,30 +8978,29 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
         .data = "one\ntwo\nthree\nfour\nfive\nsix\n",
     });
 
-    // Call 1: initial read shows lines 1-3.
+    // Call 1: initial read shows lines 1-6.
+    const want_1_6 =
+        "path: re.txt\nlines: 1-6 of 6\ntext[6\t]{line\ttext:raw}:\n" ++
+        "  1\tone\n  2\ttwo\n  3\tthree\n  4\tfour\n  5\tfive\n  6\tsix\n";
+    try tree.expect_text(want_1_6, "text(read{path='re.txt'})");
+
+    // Call 2: bare whole-file re-read returns compact unchanged header, no duplicate text.
+    try tree.expect_text(
+        "unchanged since call 1; shown lines 1-6\n",
+        "text(read{path='re.txt'})",
+    );
+
+    // Call 3: explicit bounded range <= 250 lines bypasses elision for recovery reads.
     const want_1_3 =
         "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
         "  1\tone\n  2\ttwo\n  3\tthree\n";
     try tree.expect_text(want_1_3, "text(read{path='re.txt', lines={1, 3}})");
 
-    // Call 2: exact re-read returns one line, no duplicate text.
-    try tree.expect_text(
-        "unchanged since call 1; shown lines 1-3\n",
-        "text(read{path='re.txt', lines={1, 3}})",
-    );
-
-    // Call 3: overlapping range returns header + only unseen lines 4-5.
-    const want_unseen_4_5 =
-        "unchanged since call 1; shown lines 1-3\n" ++
-        "path: re.txt\nlines: 4-5 of 6\ntext[2\t]{line\ttext:raw}:\n" ++
-        "  4\tfour\n  5\tfive\n";
-    try tree.expect_text(want_unseen_4_5, "text(read{path='re.txt', lines={2, 5}})");
-
-    // Call 4: offset/limit covered by 1-5 returns one line referencing call 3.
-    try tree.expect_text(
-        "unchanged since call 3; shown lines 1-5\n",
-        "text(read{path='re.txt', offset=1, limit=5})",
-    );
+    // Call 4: explicit offset/limit <= 250 lines also bypasses elision.
+    const want_1_5 =
+        "path: re.txt\nlines: 1-5 of 6\ntext[5\t]{line\ttext:raw}:\n" ++
+        "  1\tone\n  2\ttwo\n  3\tthree\n  4\tfour\n  5\tfive\n";
+    try tree.expect_text(want_1_5, "text(read{path='re.txt', offset=1, limit=5})");
 
     // Call 5: whole=true always returns full text and records lines 1-6.
     try tree.expect_text(
@@ -9010,20 +9008,19 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
         "text(read{path='re.txt', whole=true})",
     );
 
-    // Call 6: subsequent slice after whole=true is deduplicated.
+    // Call 6: bare re-read after whole=true is deduplicated against call 5.
     try tree.expect_text(
         "unchanged since call 5; shown lines 1-6\n",
-        "text(read{path='re.txt', lines={1, 6}})",
+        "text(read{path='re.txt'})",
     );
 
-    // Call 7 + 8: edit invalidates the file; next read returns full lines.
+    // Call 7 + 8: edit invalidates the file; next bare read returns full lines.
     const edited = try tree.run("edit{path='re.txt', line=2, replace='TWO'}");
     try testing.expect(!edited.is_error);
     const want_after_edit =
-        "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
-        "  1\tone\n  2\tTWO\n  3\tthree\n";
-    try tree.expect_text(want_after_edit, "text(read{path='re.txt', lines={1, 3}})");
-
+        "path: re.txt\nlines: 1-6 of 6\ntext[6\t]{line\ttext:raw}:\n" ++
+        "  1\tone\n  2\tTWO\n  3\tthree\n  4\tfour\n  5\tfive\n  6\tsix\n";
+    try tree.expect_text(want_after_edit, "text(read{path='re.txt'})");
     // Call 9 + 10: write invalidates even if content looks similar.
     const wrote = try tree.run(
         "write{path='re.txt', content='one\\nTWO\\nthree\\nfour\\nfive\\nsix\\n'}",
@@ -9206,7 +9203,7 @@ test "codemode read: default read returns whole file up to cap and cut line name
     // Following the cut line's one-call suggestion reads the remaining 200 lines cleanly.
     const r_rest = try tree.run("text(read{path='big.txt', lines={801, 1000}})");
     try testing.expect(!r_rest.is_error);
-    try expect_has(r_rest.text, "unchanged since call 2; shown lines 1-800\n");
+    try testing.expect(std.mem.find(u8, r_rest.text, "unchanged since call") == null);
     try expect_has(r_rest.text, "lines: 801-1000 of 1000\n");
     try expect_has(r_rest.text, "  1000\trow 1000\n");
 }
@@ -10174,4 +10171,261 @@ test "codemode read: unified read accepts full=true as alias for whole=true" {
     );
     try testing.expect(!direct.is_error);
     try testing.expect(std.mem.find(u8, direct.text, "line-one") != null);
+}
+
+test "codemode hybrid run and read: default .text-tagged results, r.state, and outcome gate" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    const zig_src =
+        \\pub fn alpha() u32 {
+        \\    return 1;
+        \\}
+        \\pub fn beta() u32 {
+        \\    return 2;
+        \\}
+        \\
+    ;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = zig_src });
+
+    // 1. Delegated read{} returns hybrid .text-tagged table by default; {structured=true} is a no-op.
+    const r_read = try tree.run(
+        \\local r = read{path="a.zig", limit=1}
+        \\assert(r.path == "a.zig" and r.first == 1 and r.last == 1 and r.total == 6)
+        \\assert(r.lines[1] == "pub fn alpha() u32 {" and #r.lines == 1)
+        \\assert(r:find("alpha", 1, true) ~= nil)
+        \\assert(("x=" .. r):find("x=path: a.zig", 1, true) ~= nil)
+        \\local cnt = 0; for _ in r:lines() do cnt = cnt + 1 end; assert(cnt >= 3)
+        \\local rs = read({path="a.zig", limit=1}, {structured=true})
+        \\assert(rs.total == 6 and rs:find("alpha", 1, true) ~= nil)
+        \\local o = read{path="a.zig", outline=true}
+        \\assert(o.items ~= nil and #o.items >= 2 and o:find("alpha", 1, true) ~= nil)
+        \\local s = read{path="a.zig", symbol="alpha"}
+        \\assert(s.items ~= nil and s:find("return 1", 1, true) ~= nil)
+        \\text(r)
+    );
+    try testing.expect(!r_read.is_error);
+    try expect_has(r_read.text, "pub fn alpha() u32 {");
+
+    // 2. Native and shell run{} return hybrid .text-tagged table with r.state always set.
+    const r_run = try tree.run(
+        \\local n = run{cmd="cat a.zig"}
+        \\assert(n.ok == true and n.exit == 0 and n.state == "exited")
+        \\assert(n:find("alpha", 1, true) ~= nil and ("x=" .. n):find("x=", 1, true) ~= nil)
+        \\local lcnt = 0; for _ in string.lines(n) do lcnt = lcnt + 1 end; assert(lcnt >= 6)
+        \\local sh = run{cmd="printf 'hello-run\\n'"}
+        \\assert(sh.ok == true and sh.exit == 0 and sh.state == "exited")
+        \\assert(sh:find("hello-run", 1, true) ~= nil)
+        \\assert(("x=" .. sh):find("x=hello-run", 1, true) ~= nil)
+        \\local scnt = 0; for _ in sh.text:lines() do scnt = scnt + 1 end; assert(scnt >= 1)
+        \\text(sh)
+    );
+    errdefer std.debug.print("r_run failed: {s}\n", .{r_run.text});
+    try testing.expect(!r_run.is_error);
+    try expect_has(r_run.text, "hello-run");
+    // 3. completed_bash populates foreground state for exited, timed_out, and killed.
+    const StateCase = struct { details: []const u8, want: []const u8 };
+    for ([_]StateCase{
+        .{ .details = "{\"exit\":0}", .want = "exited" },
+        .{ .details = "{\"exit\":124,\"killed\":\"timeout\"}", .want = "timed_out" },
+        .{ .details = "{\"exit\":137,\"killed\":\"cancelled\"}", .want = "killed" },
+    }) |sc| {
+        var r: Run = .init();
+        defer r.deinit();
+        r.fake.completion = sc.details;
+        try r.go("local b = run{command='x', expect='any'}; return b.state", r.opts());
+        try testing.expect(!r.result.failed);
+        try testing.expectEqualStrings(sc.want, r.result.text);
+    }
+
+    // 4. Critical safety invariant: unchecked failing run{} halts before next effect;
+    //    inspecting r.ok / r.exit / r.state / r.tail marks miss.handled and proceeds.
+    {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(
+            \\local b = run{command="t", fail=true}
+            \\write{path="skipped.txt"}
+        , r.opts());
+        try testing.expect(r.result.failed);
+        try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+        try expect_has(r.result.text, "run failed (expected ok); write{path=\"skipped.txt\"} not run");
+    }
+    for ([_][]const u8{ "b.ok", "b.exit", "b.state", "b.tail" }) |expr| {
+        var r: Run = .init();
+        defer r.deinit();
+        const code = try r.arena.allocator().print(
+            "local b = run{{command='t', fail=true}}\nlocal _ = {s}\nwrite{{path='ok.txt'}}\ntext('ran')",
+            .{expr},
+        );
+        try r.go(code, r.opts());
+        try testing.expect(!r.result.failed);
+        try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+        try testing.expectEqualStrings("ran", r.result.text);
+    }
+}
+
+test "codemode report: silent-script auto-echo emits last call text cleanly and respects boundaries" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "small.txt", .data = "hello auto-echo\n" });
+
+    // 1. Silent script auto-echoes the last completed call's text.
+    const silent = try tree.run("read{path='small.txt'}");
+    try testing.expect(!silent.is_error);
+    try expect_has(silent.text, "hello auto-echo");
+
+    // 2. Explicit output emits ONLY what was printed/returned (no extra auto-echo).
+    const explicit = try tree.run("read{path='small.txt'}\ntext('explicit-only')");
+    try testing.expect(!explicit.is_error);
+    try testing.expectEqualStrings("explicit-only", explicit.text);
+
+    // 3. Pure Lua script with no tool call still returns "(no output)".
+    const none = try tree.run("local x = 1 + 2");
+    try testing.expect(!none.is_error);
+    try testing.expectEqualStrings("(no output)", none.text);
+
+    // 4. Multi-byte UTF-8 text > 4096 bytes is bounded to <= 4096 bytes on a valid UTF-8 boundary.
+    var utf8_buf: std.ArrayList(u8) = .empty;
+    defer utf8_buf.deinit(testing.allocator);
+    // 3-byte UTF-8 char '€' (0xE2 0x82 0xAC) repeated 1500 times = 4500 bytes (> 4096).
+    for (0..1500) |_| try utf8_buf.appendSlice(testing.allocator, "\xe2\x82\xac");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "wide.txt", .data = utf8_buf.items });
+    const bounded = try tree.run("read{path='wide.txt', whole=true}");
+    try testing.expect(!bounded.is_error);
+    try testing.expect(bounded.text.len > 0 and bounded.text.len <= 4096);
+    try testing.expect(std.unicode.utf8ValidateSlice(bounded.text));
+
+    // 5. Coordination termination/mail tool (done{}) suppresses auto-echo.
+    var r: Run = .init();
+    defer r.deinit();
+    const FakeCoord = struct {
+        fn call(
+            _: *anyopaque,
+            arena: std.mem.Allocator,
+            _: helpers_module.Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) error{OutOfMemory}!Result {
+            return .{ .text = try arena.dupe(u8, "done ok") };
+        }
+    };
+    var dummy: u8 = 0;
+    var o = r.opts();
+    o.coordination = .{ .context = &dummy, .call = FakeCoord.call };
+    try r.go("read{path='a.txt'}\nmsg{text='hi'}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("(no output)", r.result.text);
+}
+
+test "codemode read dedup and edit map: explicit <=250-line range bypasses elision and unread edit records state" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(testing.allocator);
+    for (1..351) |ln| {
+        try big.print(testing.allocator, "line-{d}\n", .{ln});
+    }
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big.items });
+
+    // Initial full read of 350 lines.
+    const r1 = try tree.run("text(read{path='big.txt'})");
+    try testing.expect(!r1.is_error);
+    try expect_has(r1.text, "lines: 1-350 of 350\n");
+
+    // Bare re-read is still deduplicated.
+    const r_bare = try tree.run("text(read{path='big.txt'})");
+    try testing.expect(!r_bare.is_error);
+    try expect_has(r_bare.text, "unchanged since call 1; shown lines 1-350\n");
+
+    // Explicit bounded lines={100,120} (21 lines <= 250) bypasses elision.
+    const r_lines = try tree.run("text(read{path='big.txt', lines={100, 120}})");
+    try testing.expect(!r_lines.is_error);
+    try testing.expect(std.mem.find(u8, r_lines.text, "unchanged since call") == null);
+    try expect_has(r_lines.text, "  100\tline-100\n");
+    try expect_has(r_lines.text, "  120\tline-120\n");
+
+    // Explicit bounded offset=100, limit=20 (20 lines <= 250) bypasses elision.
+    const r_off = try tree.run("text(read{path='big.txt', offset=100, limit=20})");
+    try testing.expect(!r_off.is_error);
+    try testing.expect(std.mem.find(u8, r_off.text, "unchanged since call") == null);
+    try expect_has(r_off.text, "  100\tline-100\n");
+    try expect_has(r_off.text, "  119\tline-119\n");
+
+    // Large explicit range > 250 lines still deduplicates.
+    const r_large = try tree.run("text(read{path='big.txt', lines={1, 300}})");
+    try testing.expect(!r_large.is_error);
+    try expect_has(r_large.text, "unchanged since call");
+
+    // Unread edit records post-edit spans via the else branch in record_single_file_edit_map,
+    // so a follow-up edit on the same line does not warn again.
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "unread.txt", .data = "a\nb\nc\n" });
+    const e1 = try tree.run("text(edit{path='unread.txt', line=2, replace='B1'})");
+    try testing.expect(!e1.is_error);
+    try expect_has(e1.text, "not previously read in this session");
+    const e2 = try tree.run("text(edit{path='unread.txt', line=2, replace='B2'})");
+    try testing.expect(!e2.is_error);
+    try testing.expect(std.mem.find(u8, e2.text, "not previously read") == null);
+}
+
+test "codemode ls flags and grep paths symmetry: native ls -la/-d and grep{paths=...}" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.createDirPath(io, "sub");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = ".hidden", .data = "secret\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const needle = 1;\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "other.zig", .data = "const needle = 99;\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "sub/b.zig", .data = "const needle = 2;\n" });
+
+    // Native ls -la includes dotfiles; native ls -d lists directory itself.
+    const ls_la = try tree.run("text(run{cmd='ls -la'})");
+    try testing.expect(!ls_la.is_error);
+    try expect_has(ls_la.text, ".hidden");
+    try expect_has(ls_la.text, "a.zig");
+    try expect_has(ls_la.text, "sub/");
+    try expect_has(ls_la.text, "hint: ran natively");
+
+    const ls_d = try tree.run("text(run{cmd='ls -d sub'})");
+    try testing.expect(!ls_d.is_error);
+    try expect_has(ls_d.text, "sub/\nhint: ran natively");
+
+    // Non-directory target and unsupported flags (-R) fall back to shell.
+    const ls_file = try tree.run("text(run{cmd='ls -l a.zig'})");
+    try testing.expect(!ls_file.is_error);
+    try testing.expect(std.mem.find(u8, ls_file.text, "hint: ran natively") == null);
+    try expect_has(ls_file.text, "a.zig");
+
+    const ls_rec = try tree.run("text(run{cmd='ls -R'})");
+    try testing.expect(!ls_rec.is_error);
+    try testing.expect(std.mem.find(u8, ls_rec.text, "hint: ran natively") == null);
+
+    // grep{paths={...}} searches listed paths only and accepts a qid handle string.
+    const g_arr = try tree.run(
+        \\local g = grep{paths={"a.zig", "sub"}, pattern="needle"}
+        \\assert(g.total == 2 and #g.paths == 2)
+        \\text(g.paths[1] .. "," .. g.paths[2])
+    );
+    try testing.expect(!g_arr.is_error);
+    try testing.expectEqualStrings("a.zig,sub/b.zig", g_arr.text);
+
+    const g_qid = try tree.run(
+        \\local files = grep{path="sub"}
+        \\local hits = grep{paths=files.qid, pattern="needle"}
+        \\assert(hits.total == 1 and hits.paths[1] == "sub/b.zig")
+        \\text(hits.paths[1])
+    );
+    try testing.expect(!g_qid.is_error);
+    try testing.expectEqualStrings("sub/b.zig", g_qid.text);
 }
