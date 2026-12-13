@@ -762,6 +762,7 @@ fn method_label(method: wire.Method) []const u8 {
         .@"x-ymir/payload" => "Load payload",
         .@"x-ymir/session/trash" => "Trash session",
         .@"x-ymir/session/untrash" => "Restore session",
+        .@"x-ymir/session/reload" => "Reload session",
         .@"x-ymir/sessions/open" => "Load open sessions",
         .@"x-ymir/host/summary" => "Load host summary",
         .@"x-ymir/host/shutdown" => "Stop host",

@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const c = std.c;
 const host = @import("host.zig");
 const host_peer = @import("peer.zig");
+const runners = @import("runners.zig");
 const Host = host.Host;
 const store = @import("../store/store.zig");
 const db_module = @import("../subagent/db.zig");
@@ -242,8 +243,11 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
         .cleaner = cleaner,
     };
     const exe = h.config.subagent_exe;
-    // A YMIR_SUBAGENT_AGENT command replaces the binary: there is nothing to pin.
-    const pinned = exe.len != 0 and agent_command(h.config.subagent_env) == null;
+    // A YMIR_SUBAGENT_AGENT command replaces the binary, and a dynamic runner_bin resolves
+    // freshly per spawn: neither pins a frozen binary at open.
+    const pinned = exe.len != 0 and
+        h.config.runner_bin.len == 0 and
+        agent_command(h.config.subagent_env) == null;
     if (pinned) project.source = pin_module.Source.open(h.io, exe) catch failed: {
         pin_failed(exe);
         break :failed null;
@@ -1386,14 +1390,19 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
         project.source = null;
     }
     const agent = agent_command(h.config.subagent_env);
-    if (agent == null and project.runner_exe().len == 0) {
+    var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const exe = if (agent == null)
+        runners.resolve_runner_exe(arena, h.io, h.config.runner_bin, project.runner_exe()).path
+    else
+        "";
+    if (agent == null and exe.len == 0) {
         proc.start_failure = .no_binary;
         proc.state = .ended;
         return;
     }
-    var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
-    defer arena_state.deinit();
-    const options = start_options(arena_state.allocator(), h, project, run) catch |err| {
+    const options = start_options(arena, h, project, run, exe) catch |err| {
         std.log.debug("subagents: the start options of run {s} failed: {t}", .{ run.id, err });
         proc.start_failure = .no_options;
         proc.state = .ended;
@@ -1444,6 +1453,7 @@ fn start_options(
     h: *Host,
     project: *Project,
     run: *const Run,
+    exe: []const u8,
 ) !Child.Options {
     const root = h.projects.items[project.index].root;
     const run_folder = try paths.run_file(arena, .native, root, .run, run.id);
@@ -1477,7 +1487,7 @@ fn start_options(
             if (argv.items.len >= AGENT_WORDS_MAX) return error.AgentTooLong;
             try argv.append(arena, word);
         }
-    } else try argv.appendSlice(arena, &.{ project.runner_exe(), "--run", "--subagent" });
+    } else try argv.appendSlice(arena, &.{ exe, "--run", "--subagent" });
     try argv.appendSlice(arena, &.{
         "--session",
         run.id,

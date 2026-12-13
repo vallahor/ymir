@@ -2429,6 +2429,19 @@ pub const XSessionUntrashParams = struct {
 pub const XSessionUntrashResult = struct {
     restored: bool,
 };
+pub const XSessionReloadParams = struct {
+    session: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    force: bool = false,
+    pub const omit_empty = .{"force"};
+};
+
+pub const XSessionReloadResult = struct {
+    session: []const u8,
+    reloaded: bool,
+    was_running: bool,
+};
 
 pub const XOpenSessionsOp = enum { get, set };
 
@@ -2676,6 +2689,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/providers/pool", XPoolParams, XPoolResult),
     types("x-ymir/session/trash", XSessionTrashParams, XSessionTrashResult),
     types("x-ymir/session/untrash", XSessionUntrashParams, XSessionUntrashResult),
+    types("x-ymir/session/reload", XSessionReloadParams, XSessionReloadResult),
     types("x-ymir/sessions/open", XOpenSessionsParams, XOpenSessionsResult),
     types("x-ymir/host/summary", XHostSummaryParams, XHostSummaryResult),
     types("x-ymir/host/shutdown", XHostShutdownParams, XHostShutdownResult),

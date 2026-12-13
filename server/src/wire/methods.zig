@@ -165,6 +165,7 @@ pub const table = [_]Method{
     // subagent cleanup resolution and worktree creation.
     entry("x-ymir/session/trash", .admin, .client, experimental, .host),
     entry("x-ymir/session/untrash", .admin, .client, experimental, .host),
+    entry("x-ymir/session/reload", .drive, .client, experimental, .host),
     entry("x-ymir/sessions/open", .drive, .client, experimental, .host),
     entry("x-ymir/host/summary", .view, .client, experimental, .host),
     entry("x-ymir/host/shutdown", .admin, .client, experimental, .host),
@@ -241,8 +242,8 @@ comptime {
 // no reference test: git grep -n -i 'nets\|petri' a0301b53d -- src (the reference has no nets)
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    // 103: 100 plus x-ymir/usage.{summary,price_override,price_refresh}.
-    try testing.expectEqual(@as(usize, 103), table.len);
+    // 104: 103 plus x-ymir/session/reload.
+    try testing.expectEqual(@as(usize, 104), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -257,9 +258,9 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("subagents/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("subagents/set_model").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    // 77: 76 plus vcs/status, served by the runner since TUI U2.
+    // 78: 77 plus x-ymir/session/reload, served by the host for per-session hot reload.
     try testing.expectEqual(Served.runner, get(find("vcs/status").?).served);
-    try testing.expectEqual(@as(usize, 77), advertised.len);
+    try testing.expectEqual(@as(usize, 78), advertised.len);
     const usage_summary_method = get(find("x-ymir/usage.summary").?);
     try testing.expectEqual(Level.view, usage_summary_method.level);
     try testing.expect(usage_summary_method.flags.experimental);
@@ -286,6 +287,11 @@ test "methods: table lookups and the advertised list" {
         try testing.expect(admin_gui.flags.experimental);
         try testing.expectEqual(Served.host, admin_gui.served);
     }
+    const session_reload = get(find("x-ymir/session/reload").?);
+    try testing.expectEqual(Level.drive, session_reload.level);
+    try testing.expect(session_reload.flags.experimental);
+    try testing.expect(!session_reload.flags.mutating);
+    try testing.expectEqual(Served.host, session_reload.served);
     try testing.expectEqual(Level.drive, get(find("x-ymir/sessions/open").?).level);
     try testing.expectEqual(Served.host, get(find("x-ymir/sessions/open").?).served);
     try testing.expectEqual(Level.view, get(find("x-ymir/host/summary").?).level);

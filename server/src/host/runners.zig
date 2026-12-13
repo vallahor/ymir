@@ -269,6 +269,7 @@ fn make_launch(
     const arena = memory.allocator();
     const request: host.StartRequest = .{
         .gpa = gpa,
+        .io = h.io,
         .root = try arena.dupe(u8, h.projects.items[index].root),
         .session = try arena.dupe(u8, session),
         .cwd = try arena.dupe(u8, cwd),
@@ -1213,9 +1214,23 @@ pub const Busy = enum {
     }
 };
 
+/// Scope of the busy check when stopping a runner.
+pub const BusyScope = enum {
+    /// Closing or trashing a session: another subscribed client also blocks the action.
+    close,
+    /// Hot-reloading a session runner: subscriptions stay attached, so only active work
+    /// (starting, in-flight request/command, open ask, running turn, unreadable store) blocks.
+    reload,
+};
+
 /// Why session/close keeps the runner; null: idle. `closer`: the client that closes it; null
 /// (the idle check): every subscribed client counts.
 pub fn busy(h: *Host, closer: ?Ref, slot: u32) ?Busy {
+    return busy_with(h, closer, slot, .close);
+}
+
+/// Why stopping a runner is blocked under `scope`; null: idle.
+pub fn busy_with(h: *Host, closer: ?Ref, slot: u32, scope: BusyScope) ?Busy {
     const entry = &h.runners[slot];
     if (!entry.ready) return .starting;
     const ref = runner_ref(h, slot);
@@ -1227,12 +1242,18 @@ pub fn busy(h: *Host, closer: ?Ref, slot: u32) ?Busy {
     while (asks.next()) |item| {
         if (!item.resolved and std.mem.eql(u8, item.session, entry.session)) return .waiting;
     }
-    for (h.clients, 0..) |*client_entry, client_slot| {
-        if (!client_entry.live) continue;
-        if (closer) |closing| {
-            if (closing.slot == client_slot) continue;
-        }
-        if (host.find_sub(h, @intCast(client_slot), entry.session) != null) return .open_elsewhere;
+    switch (scope) {
+        .close => {
+            for (h.clients, 0..) |*client_entry, client_slot| {
+                if (!client_entry.live) continue;
+                if (closer) |closing| {
+                    if (closing.slot == client_slot) continue;
+                }
+                if (host.find_sub(h, @intCast(client_slot), entry.session) != null)
+                    return .open_elsewhere;
+            }
+        },
+        .reload => {},
     }
     const db_path = session_module.db_path(
         h.gpa,
@@ -1582,8 +1603,69 @@ pub fn release_owned(h: *Host) void {
 // stderr on `<log_dir>/runner-<id>.log`. With --state the environment also gets
 // `YMIR_STATE_DIR=DIR`: the programs the runner starts (bash, scripts, checks) get its env.
 
+pub const ResolvedExe = struct {
+    path: []const u8,
+    owned: bool,
+    fell_back: bool = false,
+
+    pub fn deinit(self: ResolvedExe, gpa: std.mem.Allocator) void {
+        if (self.owned) gpa.free(self.path);
+    }
+};
+
+/// Resolves the runner executable freshly for a single spawn.
+/// When `configured` is empty, returns `fallback` unchanged.
+/// When `configured` is set, resolves symlinks via `paths.real_path` and checks that the target is
+/// an executable regular file. If missing or unusable (for example mid-swap during a rebuild), logs
+/// a warning and falls back cleanly to `fallback`.
+pub fn resolve_runner_exe(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    configured: []const u8,
+    fallback: []const u8,
+) ResolvedExe {
+    if (configured.len == 0) {
+        return .{ .path = fallback, .owned = false, .fell_back = false };
+    }
+    const resolved = paths.real_path(gpa, io, configured) catch |err| {
+        std.log.warn(
+            "host: runner binary {s} is unavailable ({t}); falling back to {s}",
+            .{ configured, err, fallback },
+        );
+        return .{ .path = fallback, .owned = false, .fell_back = true };
+    };
+    const stat = std.Io.Dir.cwd().statFile(io, resolved, .{}) catch |err| {
+        gpa.free(resolved);
+        std.log.warn(
+            "host: runner binary {s} cannot be inspected ({t}); falling back to {s}",
+            .{ configured, err, fallback },
+        );
+        return .{ .path = fallback, .owned = false, .fell_back = true };
+    };
+    if (stat.kind != .file) {
+        gpa.free(resolved);
+        std.log.warn(
+            "host: runner binary {s} is not a regular file; falling back to {s}",
+            .{ configured, fallback },
+        );
+        return .{ .path = fallback, .owned = false, .fell_back = true };
+    }
+    std.Io.Dir.cwd().access(io, resolved, .{ .execute = true }) catch |err| {
+        gpa.free(resolved);
+        std.log.warn(
+            "host: runner binary {s} is not executable ({t}); falling back to {s}",
+            .{ configured, err, fallback },
+        );
+        return .{ .path = fallback, .owned = false, .fell_back = true };
+    };
+    return .{ .path = resolved, .owned = true, .fell_back = false };
+}
+
 pub const ProcessStarter = struct {
     exe: []const u8,
+    /// Dynamic runner executable path (un-resolved symlink or path) resolved freshly on every
+    /// spawn; empty uses `exe` directly.
+    runner_bin: []const u8 = "",
     env: []const []const u8,
     log_dir: []const u8,
     state: []const u8 = "",
@@ -1594,10 +1676,12 @@ pub const ProcessStarter = struct {
 
     fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
         const self: *ProcessStarter = @ptrCast(@alignCast(context));
+        const resolved = resolve_runner_exe(request.gpa, request.io, self.runner_bin, self.exe);
+        defer resolved.deinit(request.gpa);
         var argv_buffer: [16][]const u8 = undefined;
         var argc: usize = 0;
         for ([_][]const u8{
-            self.exe,
+            resolved.path,
             "--run",
             "--root",
             request.root,
@@ -1720,4 +1804,95 @@ fn open_log(dir: []const u8, session: []const u8) OpenLogError!?Fd {
     );
     if (fd < 0) return error.OpenFailed;
     return fd;
+}
+test "runners: resolve_runner_exe follows retargeted symlinks and falls back when missing" {
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Empty configured path returns fallback untouched without allocation.
+    const unchanged = resolve_runner_exe(testing.allocator, io, "", "/fallback/ymir-server");
+    defer unchanged.deinit(testing.allocator);
+    try testing.expectEqualStrings("/fallback/ymir-server", unchanged.path);
+    try testing.expect(!unchanged.owned);
+    try testing.expect(!unchanged.fell_back);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const bin_a = try paths.join(arena, .native, &.{ base, "ymir-a" });
+    const bin_b = try paths.join(arena, .native, &.{ base, "ymir-b" });
+    const non_exec = try paths.join(arena, .native, &.{ base, "plain" });
+    const missing = try paths.join(arena, .native, &.{ base, "missing" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = bin_a, .data = "#!/bin/sh\nexit 0\n" });
+    try cwd.writeFile(io, .{ .sub_path = bin_b, .data = "#!/bin/sh\nexit 0\n" });
+    try cwd.writeFile(io, .{ .sub_path = non_exec, .data = "not executable\n" });
+    if (builtin.os.tag != .windows) {
+        const bin_a_z = try arena.dupeSentinel(u8, bin_a, 0);
+        const bin_b_z = try arena.dupeSentinel(u8, bin_b, 0);
+        const non_exec_z = try arena.dupeSentinel(u8, non_exec, 0);
+        try testing.expectEqual(@as(c_int, 0), c.chmod(bin_a_z, 0o755));
+        try testing.expectEqual(@as(c_int, 0), c.chmod(bin_b_z, 0o755));
+        try testing.expectEqual(@as(c_int, 0), c.chmod(non_exec_z, 0o644));
+    }
+
+    // Explicit executable path resolves cleanly.
+    const explicit = resolve_runner_exe(testing.allocator, io, bin_a, "/fallback/ymir-server");
+    defer explicit.deinit(testing.allocator);
+    try testing.expectEqualStrings(bin_a, explicit.path);
+    try testing.expect(explicit.owned);
+    try testing.expect(!explicit.fell_back);
+
+    // Missing path falls back to default without crashing.
+    const missing_res = resolve_runner_exe(testing.allocator, io, missing, "/fallback/ymir-server");
+    defer missing_res.deinit(testing.allocator);
+    try testing.expectEqualStrings("/fallback/ymir-server", missing_res.path);
+    try testing.expect(!missing_res.owned);
+    try testing.expect(missing_res.fell_back);
+
+    // Non-file directory path falls back cleanly.
+    const dir_res = resolve_runner_exe(testing.allocator, io, base, "/fallback/ymir-server");
+    defer dir_res.deinit(testing.allocator);
+    try testing.expectEqualStrings("/fallback/ymir-server", dir_res.path);
+    try testing.expect(dir_res.fell_back);
+
+    if (builtin.os.tag != .windows) {
+        // Non-executable file falls back cleanly.
+        const non_exec_res = resolve_runner_exe(
+            testing.allocator,
+            io,
+            non_exec,
+            "/fallback/ymir-server",
+        );
+        defer non_exec_res.deinit(testing.allocator);
+        try testing.expectEqualStrings("/fallback/ymir-server", non_exec_res.path);
+        try testing.expect(non_exec_res.fell_back);
+
+        // Symlink retargeted between two spawns resolves to the new target on the second call.
+        const link = try paths.join(arena, .native, &.{ base, "current" });
+        const link_next = try paths.join(arena, .native, &.{ base, "current.next" });
+        try tmp.dir.symLink(io, bin_a, "current", .{});
+        const first = resolve_runner_exe(testing.allocator, io, link, "/fallback/ymir-server");
+        defer first.deinit(testing.allocator);
+        try testing.expectEqualStrings(bin_a, first.path);
+        try testing.expect(!first.fell_back);
+
+        try tmp.dir.symLink(io, bin_b, "current.next", .{});
+        try std.Io.Dir.rename(cwd, link_next, cwd, link, io);
+        const second = resolve_runner_exe(testing.allocator, io, link, "/fallback/ymir-server");
+        defer second.deinit(testing.allocator);
+        try testing.expectEqualStrings(bin_b, second.path);
+        try testing.expect(!second.fell_back);
+
+        // Broken symlink falls back cleanly.
+        try tmp.dir.symLink(io, missing, "current.next", .{});
+        try std.Io.Dir.rename(cwd, link_next, cwd, link, io);
+        const broken = resolve_runner_exe(testing.allocator, io, link, "/fallback/ymir-server");
+        defer broken.deinit(testing.allocator);
+        try testing.expectEqualStrings("/fallback/ymir-server", broken.path);
+        try testing.expect(broken.fell_back);
+    }
 }
