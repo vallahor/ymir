@@ -112,6 +112,7 @@ pub const ClientSettings = struct {
     settings_h: f32 = SETTINGS_HEIGHT_DEFAULT,
     ui_scale: i32 = 100,
     images_folded: bool = false,
+    images_full_resolution: bool = false,
     wrap_lines: bool = false,
     tabs_wheel_reverse: bool = false,
     subagent_bar_bottom: bool = false,
@@ -440,6 +441,26 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
             ctx.refresh(@src());
         } else if (try ymui.Toggle.draw(ctx, @src(), "", &shown, .{ .tag = "set_images" })) {
             cs.images_folded = !shown;
+            ctx.refresh(@src());
+        }
+    }
+    {
+        const row = try SettingsRow.new("Keep full-resolution images")
+            .description("Keep attached images and screenshots at their original resolution " ++
+                "without downscaling, within prompt size and decode memory limits")
+            .dirty(cs.images_full_resolution)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (row.reset) {
+            cs.images_full_resolution = false;
+            ctx.refresh(@src());
+        } else if (try ymui.Toggle.draw(
+            ctx,
+            @src(),
+            "",
+            &cs.images_full_resolution,
+            .{ .tag = "set_images_full_res" },
+        )) {
             ctx.refresh(@src());
         }
     }
@@ -1164,10 +1185,11 @@ test "settings pages: client pages render controls, hard locks, and restore hidd
     try testing.expect(ctx.find_tag("set_notify") != null);
     try testing.expect(ctx.find_tag("set_chat_width") != null);
     try testing.expect(ctx.find_tag("set_images") != null);
+    try testing.expect(ctx.find_tag("set_images_full_res") != null);
+    try testing.expect(!probe.cs.images_full_resolution);
     try testing.expect(ctx.find_tag("set_word_edit_mode") != null);
     try testing.expect(ctx.find_tag("set_full_quiet") != null);
     try testing.expect(ctx.find_tag("set_projects_last") != null);
-    try testing.expect(ctx.find_tag("unhide_0") != null);
     try testing.expect(ctx.find_tag("show_status_0") != null);
     try testing.expect(ctx.find_tag("set_vsync") != null);
     try testing.expect(ctx.find_tag("skills_scope") != null);

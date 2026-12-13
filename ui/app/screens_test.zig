@@ -3965,3 +3965,94 @@ test "app Diff vbar: code lines and clip stay clear of the vertical scrollbar" {
         try testing.expect(saw_code);
     }
 }
+
+test "settings palette: Up/Down wrap, command/setting rank with tie-break, choice closes" {
+    const palette_file = @import("palette.zig");
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, cells_wide);
+    defer t.deinit();
+
+    // Commands and settings rank by better match first; equal-score tie keeps commands first.
+    const commands: wire.CommandsListResult = .{
+        .commands = &.{
+            .{ .name = "reload_settings" },
+            .{ .name = "set_mode" },
+        },
+    };
+    const settings = [_]wire.SettingSchema{
+        .{
+            .key = "codemode_preferred",
+            .type = .boolean,
+            .scopes = &.{.session},
+            .default = .{ .bool = true },
+        },
+        .{ .key = "search", .type = .string, .scopes = &.{.session} },
+        .{ .key = "theme", .type = .string, .scopes = &.{.global} },
+    };
+    try app.palette.fill(gpa, commands, .{}, &settings);
+
+    var row_buf: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    // "set_mode" (8 chars, command) and "settings" (8 chars, setting) tie on "set": command first,
+    // while both outrank "reload_settings" (word-start match).
+    const ranked = app.palette.top_rows("set", &app.status, &row_buf);
+    try testing.expectEqual(@as(usize, 3), ranked.len);
+    try testing.expectEqualStrings("set_mode", ranked[0].label);
+    try testing.expectEqualStrings("settings", ranked[1].label);
+    try testing.expectEqualStrings("reload_settings", ranked[2].label);
+    try testing.expectEqual(ranked[0].score, ranked[1].score);
+    try testing.expect(ranked[1].score > ranked[2].score);
+
+    // Better match wins even when the setting outranks the command ("setti" matches "settings" at
+    // prefix and "reload_settings" only at word start).
+    const setting_wins = app.palette.top_rows("setti", &app.status, &row_buf);
+    try testing.expectEqual(@as(usize, 2), setting_wins.len);
+    try testing.expectEqualStrings("settings", setting_wins[0].label);
+    try testing.expectEqualStrings("reload_settings", setting_wins[1].label);
+
+    // Open settings palette: Up from 0 wraps to last row; Down from last wraps to 0.
+    app.palette.open_settings();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(@as(u32, 0), app.palette.cursor);
+
+    const count = app.palette.rows(&app.status, &row_buf).len;
+    try testing.expect(count >= 3);
+
+    try t.press_key(.up, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(@as(u32, @intCast(count - 1)), app.palette.cursor);
+
+    try t.press_key(.down, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(@as(u32, 0), app.palette.cursor);
+
+    // Activating a boolean setting choice closes the palette and emits write_setting.
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.palette.shown);
+    try testing.expect(app.take_intent() == .write_setting);
+}
+
+test "app settings: images_full_resolution defaults false and syncs to composer and pipeline" {
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, pixels_wide);
+    defer t.deinit();
+
+    try testing.expect(!app.client_settings.images_full_resolution);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.composer.images.full_resolution);
+    try testing.expect(!app.images.full_resolution);
+
+    app.client_settings.images_full_resolution = true;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.composer.images.full_resolution);
+    try testing.expect(app.images.full_resolution);
+}

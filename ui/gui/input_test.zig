@@ -394,6 +394,9 @@ test "gui input: each event goes to the window of its window id" {
     var wheel = blank(c.SDL_EVENT_MOUSE_WHEEL);
     wheel.wheel.windowID = 12;
     try std.testing.expectEqual(input.Route{ .float = 3 }, input.route(&wheel, MAIN, &floats));
+    var pinch = blank(c.SDL_EVENT_PINCH_UPDATE);
+    pinch.pinch.windowID = 9;
+    try std.testing.expectEqual(input.Route{ .float = 1 }, input.route(&pinch, MAIN, &floats));
     var focus = blank(c.SDL_EVENT_WINDOW_FOCUS_GAINED);
     focus.window.windowID = 9;
     try std.testing.expectEqual(input.Route{ .float = 1 }, input.route(&focus, MAIN, &floats));
@@ -410,4 +413,35 @@ test "gui input: each event goes to the window of its window id" {
     var late = blank(c.SDL_EVENT_MOUSE_MOTION);
     late.motion.windowID = 40;
     try std.testing.expectEqual(input.Route.none, input.route(&late, MAIN, &floats));
+}
+
+test "gui input: SDL3 pinch updates forward, coalesce, and ignore invalid scales" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    var pointer: ymui.metrics.Point = .{ .x = 120, .y = 80 };
+
+    const begin = blank(c.SDL_EVENT_PINCH_BEGIN);
+    _ = try feed(&list, begin, .{ .pointer = &pointer });
+    try std.testing.expectEqual(0, list.events.items.len);
+
+    var first = blank(c.SDL_EVENT_PINCH_UPDATE);
+    first.pinch.scale = 1.25;
+    _ = try feed(&list, first, .{ .pointer = &pointer });
+
+    pointer = .{ .x = 130, .y = 90 };
+    var second = blank(c.SDL_EVENT_PINCH_UPDATE);
+    second.pinch.scale = 1.2;
+    _ = try feed(&list, second, .{ .pointer = &pointer });
+
+    var invalid = blank(c.SDL_EVENT_PINCH_UPDATE);
+    invalid.pinch.scale = 0;
+    _ = try feed(&list, invalid, .{ .pointer = &pointer });
+
+    const end = blank(c.SDL_EVENT_PINCH_END);
+    _ = try feed(&list, end, .{ .pointer = &pointer });
+
+    try std.testing.expectEqual(1, list.events.items.len);
+    const merged = list.events.items[0].data.pinch;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), merged.scale, 0.001);
+    try std.testing.expectEqual(ymui.metrics.Point{ .x = 130, .y = 90 }, merged.position);
 }

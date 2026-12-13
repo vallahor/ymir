@@ -625,6 +625,7 @@ pub const App = struct {
     stopping_ms: ?u64 = null,
     composer: composer_file.Composer = .{},
     images: ImagePipeline = .empty,
+    image_viewport_id: ymui.Id = .none,
     queues: queue_file.Sessions = .{},
     pending: queue_file.Queue = .{},
     side: sidebar.Side,
@@ -3701,6 +3702,8 @@ pub const App = struct {
         var title_buffer: [WINDOW_TITLE_BYTES_MAX]u8 = undefined;
         try ctx.set_title(app.window_title(&title_buffer));
         if (ctx.copy_failed) |failure| app.toasts.push_copy_failed(failure, ctx.now_ms);
+        app.composer.images.full_resolution = app.client_settings.images_full_resolution;
+        app.images.full_resolution = app.client_settings.images_full_resolution;
         try app.images.begin_frame(
             app.gpa,
             @intFromPtr(&app.view),
@@ -4982,13 +4985,34 @@ pub const App = struct {
         }
     }
 
+    /// Applies trackpad pinch-to-zoom and Cmd/Ctrl + wheel zoom to the active image preview.
+    fn handle_image_preview_zoom(app: *App, ctx: *Context, width: f32) void {
+        if (app.images.tabs.items.len == 0 or app.image_viewport_id == .none) return;
+        const box = ctx.box_of(app.image_viewport_id) orelse return;
+        const entry = app.images.cache.get(app.images.panel) orelse return;
+        if (entry.source == null or entry.width == 0 or entry.height == 0) return;
+        const body_width = @max(1, width);
+        const vp_h = @max(1, @min(body_width, ctx.metrics.size.height * 0.65));
+        const img_w: f32 = @floatFromInt(entry.width);
+        const img_h: f32 = @floatFromInt(entry.height);
+        const scale = @max(1, ctx.metrics.density);
+        const fit = ImagePipeline.fit_zoom(body_width, vp_h, img_w, img_h, scale);
+        if (app.images.zoom <= 0) {
+            app.images.at_x = img_w / 2;
+            app.images.at_y = img_h / 2;
+        }
+        _ = app.images.take_preview_zoom(ctx, box, img_w, img_h, fit, scale);
+    }
+
     /// The right pane's card: an image, a terminal or the surface the views show.
     fn draw_views_card(app: *App, ctx: *Context, width: f32) Error!void {
         const zone = ctx.zone_begin(@src());
         defer ctx.zone_end(zone);
         try frame_layout.card_begin(ctx, @src(), .right, width);
         const pane_action: diff_view.Action = if (app.composer.image_preview.shown) image: {
+            app.handle_image_preview_zoom(ctx, width);
             try app.composer.image_preview.draw(app.gpa, &app.images, ctx, width);
+            app.image_viewport_id = ctx.find_tag("image_viewport") orelse .none;
             break :image .none;
         } else if (app.terminals.selected != null)
             try app.draw_terminal(ctx)

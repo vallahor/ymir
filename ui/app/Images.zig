@@ -14,6 +14,7 @@ const div = elements.div;
 entries: std.MultiArrayList(Entry) = .empty,
 bytes: std.ArrayList(u8) = .empty,
 pasted: u32 = 0,
+full_resolution: bool = false,
 
 pub const empty: Images = .{};
 pub const COUNT_MAX = 8;
@@ -25,7 +26,9 @@ pub const READ_BYTES_MAX: u32 = 40 * 1024 * 1024;
 const SHRINK_TARGET_BYTES: u32 = 512 * 1024;
 const SHRINK_MAX_SIDE: c_int = 1568;
 const SHRINK_FALLBACK_SIDES = [_]c_int{ 1280, 1024 };
-const SHRINK_PIXELS_MAX: u64 = 64 * 1024 * 1024;
+/// Maximum decoded pixel count (64 MP -> 256 MiB RGBA) enforced across all resolution modes.
+pub const DECODE_PIXELS_MAX: u64 = 64 * 1024 * 1024;
+pub const DECODE_BYTES_MAX: u64 = DECODE_PIXELS_MAX * RGBA_BYTES;
 const RGBA_BYTES: c_int = 4;
 const RGB_BYTES: c_int = 3;
 const JPEG_QUALITY_HIGH: c_int = 85;
@@ -126,12 +129,46 @@ pub const Error = Allocator.Error || error{
     Unreadable,
 };
 
+pub const ResolutionMode = enum(u8) {
+    downscale,
+    full_resolution,
+};
+
+pub const DecodeCapStatus = enum(u8) {
+    ok,
+    exceeds_memory_cap,
+    unprobed,
+};
+
+pub fn resolution_mode(images: *const Images) ResolutionMode {
+    return if (images.full_resolution) .full_resolution else .downscale;
+}
+
+/// Header-only probe enforcing the safe decoded pixel/memory cap without allocating pixels.
+pub fn check_decode_caps(data: []const u8) DecodeCapStatus {
+    if (data.len == 0 or data.len > std.math.maxInt(c_int)) return .unprobed;
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var comp: c_int = 0;
+    if (stb.stbi_info_from_memory(data.ptr, @intCast(data.len), &w, &h, &comp) == 0) {
+        return .unprobed;
+    }
+    if (w <= 0 or h <= 0) return .unprobed;
+    const pixel_count = std.math.mul(u64, @intCast(w), @intCast(h)) catch
+        return .exceeds_memory_cap;
+    const rgba_bytes = std.math.mul(u64, pixel_count, @as(u64, RGBA_BYTES)) catch
+        return .exceeds_memory_cap;
+    if (pixel_count > DECODE_PIXELS_MAX or rgba_bytes > DECODE_BYTES_MAX) {
+        return .exceeds_memory_cap;
+    }
+    return .ok;
+}
+
 pub fn deinit(images: *Images, gpa: Allocator) void {
     images.entries.deinit(gpa);
     images.bytes.deinit(gpa);
     images.* = undefined;
 }
-
 pub fn path_is_image(path: []const u8) bool {
     const ext = std.fs.path.extension(std.fs.path.basenameWindows(path));
     for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp" }) |candidate| {
@@ -215,18 +252,30 @@ pub fn insert(
     if (remaining_budget == 0) {
         return if (chip.data.len > PROMPT_BYTES_MAX) error.TooLarge else error.TooMuch;
     }
+    switch (check_decode_caps(chip.data)) {
+        .exceeds_memory_cap => return error.TooLarge,
+        .ok, .unprobed => {},
+    }
     var shrunk_bytes: ?[]u8 = null;
     defer if (shrunk_bytes) |buf| gpa.free(buf);
     var stored_data: []const u8 = chip.data;
     var mime: Mime = sniffed_mime;
-    switch (try shrink_for_prompt(gpa, chip.data, sniffed_mime, remaining_budget)) {
-        .keep => {},
-        .shrunk => |s| {
-            shrunk_bytes = s.bytes;
-            stored_data = s.bytes;
-            mime = s.mime;
+    switch (images.resolution_mode()) {
+        .downscale => switch (try shrink_for_prompt(
+            gpa,
+            chip.data,
+            sniffed_mime,
+            remaining_budget,
+        )) {
+            .keep => {},
+            .shrunk => |s| {
+                shrunk_bytes = s.bytes;
+                stored_data = s.bytes;
+                mime = s.mime;
+            },
+            .too_much => return error.TooMuch,
         },
-        .too_much => return error.TooMuch,
+        .full_resolution => {},
     }
     if (stored_data.len > PROMPT_BYTES_MAX) return error.TooLarge;
     if (stored_data.len > remaining_budget) return error.TooMuch;
@@ -303,13 +352,12 @@ fn shrink_for_prompt(
     const over_size = data.len > SHRINK_TARGET_BYTES or data.len > remaining_budget;
     if (!over_size and long_edge <= SHRINK_MAX_SIDE) return .keep;
     const pixel_count = @as(u64, @intCast(w)) * @as(u64, @intCast(h));
-    if (pixel_count > SHRINK_PIXELS_MAX) return .keep;
+    if (pixel_count > DECODE_PIXELS_MAX) return .keep;
 
     const pixels = stb.stbi_load_from_memory(data.ptr, length, &w, &h, &comp, RGBA_BYTES);
     if (pixels == null) return .keep;
     defer stb.stbi_image_free(pixels);
     if (w <= 0 or h <= 0) return .keep;
-
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -1602,4 +1650,80 @@ test "composer images: unrotated large JPEG shrinks; EXIF-rotated JPEG is left u
         const rot_id = rot_images.image_id(std.mem.trim(u8, rot_chip, " ")).?;
         try testing.expectEqualSlices(u8, rotated, rot_images.content(rot_id));
     }
+}
+
+fn make_test_ihdr_png(width: u32, height: u32) [45]u8 {
+    var out: [45]u8 = undefined;
+    @memcpy(out[0..8], "\x89PNG\r\n\x1a\n");
+    std.mem.writeInt(u32, out[8..12], 13, .big);
+    @memcpy(out[12..16], "IHDR");
+    std.mem.writeInt(u32, out[16..20], width, .big);
+    std.mem.writeInt(u32, out[20..24], height, .big);
+    out[24] = 8;
+    out[25] = 6;
+    out[26] = 0;
+    out[27] = 0;
+    out[28] = 0;
+    const ihdr_crc = std.hash.Crc32.hash(out[12..29]);
+    std.mem.writeInt(u32, out[29..33], ihdr_crc, .big);
+    std.mem.writeInt(u32, out[33..37], 0, .big);
+    @memcpy(out[37..41], "IEND");
+    const iend_crc = std.hash.Crc32.hash(out[37..41]);
+    std.mem.writeInt(u32, out[41..45], iend_crc, .big);
+    return out;
+}
+
+test "composer images: full_resolution toggle keeps original PNG dimensions and enforces caps" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // A 2200x1400 crisp UI PNG exceeds SHRINK_MAX_SIDE (1568) while fitting PROMPT_BYTES_MAX.
+    const raw_png = try make_test_png(alloc, 2200, 1400, 0x55aa55aa, false);
+    try testing.expect(raw_png.len <= PROMPT_BYTES_MAX);
+    try testing.expectEqual(DecodeCapStatus.ok, check_decode_caps(raw_png));
+
+    // Default (full_resolution = false) preserves downscaling behavior.
+    var downscaled: Images = .empty;
+    defer downscaled.deinit(testing.allocator);
+    try testing.expect(!downscaled.full_resolution);
+    try testing.expectEqual(ResolutionMode.downscale, downscaled.resolution_mode());
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const down_chip = try downscaled.insert(testing.allocator, &scratch, .{
+        .source = "ui.png",
+        .data = raw_png,
+        .text = "",
+        .caret = 0,
+    });
+    const down_id = downscaled.image_id(std.mem.trim(u8, down_chip, " ")).?;
+    const down_dims = try expect_decodable_image(downscaled.content(down_id), SHRINK_MAX_SIDE);
+    try testing.expectEqual(SHRINK_MAX_SIDE, down_dims.w);
+
+    // Enabling full_resolution keeps the original bytes and dimensions intact.
+    var full: Images = .empty;
+    defer full.deinit(testing.allocator);
+    full.full_resolution = true;
+    try testing.expectEqual(ResolutionMode.full_resolution, full.resolution_mode());
+    const full_chip = try full.insert(testing.allocator, &scratch, .{
+        .source = "ui.png",
+        .data = raw_png,
+        .text = "",
+        .caret = 0,
+    });
+    const full_id = full.image_id(std.mem.trim(u8, full_chip, " ")).?;
+    const stored_full = full.content(full_id);
+    try testing.expectEqualSlices(u8, raw_png, stored_full);
+    const full_dims = try expect_decodable_image(stored_full, 2200);
+    try testing.expectEqual(@as(c_int, 2200), full_dims.w);
+    try testing.expectEqual(@as(c_int, 1400), full_dims.h);
+
+    // Safe decode memory caps still reject extreme-dimension images even in full-resolution mode.
+    const bomb_png = make_test_ihdr_png(10_000, 10_000);
+    try testing.expectEqual(DecodeCapStatus.exceeds_memory_cap, check_decode_caps(&bomb_png));
+    try testing.expectError(error.TooLarge, full.insert(testing.allocator, &scratch, .{
+        .source = "bomb.png",
+        .data = &bomb_png,
+        .text = "",
+        .caret = 0,
+    }));
 }

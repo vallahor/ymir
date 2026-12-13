@@ -114,6 +114,13 @@ pub const Wheel = struct {
     delta: Point,
 };
 
+/// A trackpad pinch/magnify gesture update at the pointer position.
+/// `scale` is a multiplicative factor relative to the previous update (> 1 zooms in, < 1 out).
+pub const Pinch = struct {
+    position: Point,
+    mods: Modifiers = .none,
+    scale: f32,
+};
 pub const Paste = struct {
     text: Span,
     /// The paste was longer than the renderer's limit; `text` is its start.
@@ -146,6 +153,7 @@ pub const Data = union(enum) {
     mouse: Mouse,
     motion: Motion,
     wheel: Wheel,
+    pinch: Pinch,
     paste: Paste,
     compose: Compose,
     drop: Drop,
@@ -227,6 +235,24 @@ pub const EventList = struct {
         }
         try list.append(gpa, .{ .wheel = wheel });
     }
+
+    /// Consecutive pinch events with the same modifiers coalesce by multiplying their scales,
+    /// keeping the latest pointer position. Invalid scales are ignored.
+    pub fn append_pinch(list: *EventList, gpa: std.mem.Allocator, pinch: Pinch) Error!void {
+        if (!std.math.isFinite(pinch.scale) or pinch.scale <= 0) return;
+        if (list.events.items.len > 0) {
+            const last = &list.events.items[list.events.items.len - 1].data;
+            if (last.* == .pinch and last.pinch.mods.eql(pinch.mods)) {
+                const combined = last.pinch.scale * pinch.scale;
+                if (std.math.isFinite(combined) and combined > 0) {
+                    last.pinch.scale = combined;
+                }
+                last.pinch.position = pinch.position;
+                return;
+            }
+        }
+        try list.append(gpa, .{ .pinch = pinch });
+    }
     /// Copy text into the list; the span names it in later events.
     pub fn append_text(
         list: *EventList,
@@ -290,6 +316,15 @@ pub const EventList = struct {
                     wheel.position.y,
                     wheel.delta.x,
                     wheel.delta.y,
+                });
+            },
+            .pinch => |pinch| {
+                try w.writeAll("pinch ");
+                try write_mods(w, pinch.mods);
+                try w.print("{d:.3} at {d},{d}", .{
+                    pinch.scale,
+                    pinch.position.x,
+                    pinch.position.y,
                 });
             },
             .paste => |paste| {
@@ -417,6 +452,37 @@ test "the event list coalesces consecutive wheel events with matching modifiers"
     try testing.expectEqual(Point{ .x = 7, .y = 8 }, items[1].data.wheel.position);
     try testing.expect(items[1].data.wheel.mods.eql(.{ .shift = true }));
     try testing.expectEqual(Point{ .x = 0, .y = 4 }, items[3].data.wheel.delta);
+}
+
+test "the event list coalesces consecutive pinch events with matching modifiers" {
+    const gpa = testing.allocator;
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    try list.append_pinch(gpa, .{ .position = .{ .x = 10, .y = 20 }, .scale = 1.25 });
+    try list.append_pinch(gpa, .{ .position = .{ .x = 12, .y = 24 }, .scale = 1.2 });
+    try list.append_pinch(gpa, .{
+        .position = .{ .x = 15, .y = 30 },
+        .mods = .{ .ctrl = true },
+        .scale = 0.8,
+    });
+    // Non-positive or non-finite pinch scales are ignored.
+    try list.append_pinch(gpa, .{ .position = .{ .x = 15, .y = 30 }, .scale = 0 });
+    try list.append_pinch(gpa, .{ .position = .{ .x = 15, .y = 30 }, .scale = -1.0 });
+    try list.append_pinch(gpa, .{
+        .position = .{ .x = 15, .y = 30 },
+        .scale = std.math.nan(f32),
+    });
+    const items = list.events.items;
+    try testing.expectEqual(2, items.len);
+    try testing.expectApproxEqAbs(@as(f32, 1.5), items[0].data.pinch.scale, 0.001);
+    try testing.expectEqual(Point{ .x = 12, .y = 24 }, items[0].data.pinch.position);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), items[1].data.pinch.scale, 0.001);
+    try testing.expect(items[1].data.pinch.mods.eql(.{ .ctrl = true }));
+
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try list.describe(0, &w);
+    try testing.expectEqualStrings("pinch 1.500 at 12,24", w.buffered());
 }
 
 test "the event list refuses events past its limit" {

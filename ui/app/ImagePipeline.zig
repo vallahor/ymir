@@ -28,8 +28,17 @@ pub const THUMB_HEIGHT_MAX: f32 = 240;
 pub const THUMB_WIDTH_MAX: f32 = 480;
 /// Logical pixel gap above, below and between inline thumbnails.
 pub const THUMB_GAP: f32 = 6;
+/// Minimum zoom ratio relative to fit zoom and absolute lower bound.
+pub const ZOOM_MIN_RATIO: f32 = 0.25;
+pub const ZOOM_MIN_ABS: f32 = 0.01;
 /// Maximum zoom in screen pixels per image pixel.
 pub const ZOOM_MAX: f32 = 32;
+
+pub const ZoomInput = enum(u8) {
+    none,
+    pinch,
+    modifier_wheel,
+};
 /// Failed retries for a retryable source before marking it unreadable.
 pub const RETRIES_MAX: u32 = 40;
 /// Known dimensions kept before trimming uncached entries.
@@ -142,6 +151,8 @@ tabs: std.ArrayList(Tab) = .empty,
 panel: []u8 = &.{},
 /// True when the image tab is currently shown in the right panel.
 panel_on: bool = false,
+/// When true, attached images keep original resolution within safe decode memory caps.
+full_resolution: bool = false,
 /// Current panel view state: `zoom == 0` means Fit.
 zoom: f32 = 0,
 at_x: f32 = 0,
@@ -839,10 +850,22 @@ pub fn read_next(
         try pipeline.complete_load(gpa, src, .{ .failed = .{ .retryable = sent } }, now_ms);
         return .completed;
     };
+    switch (Images.check_decode_caps(bytes)) {
+        .exceeds_memory_cap => {
+            gpa.free(bytes);
+            try pipeline.complete_load(
+                gpa,
+                src,
+                .{ .failed = .{ .retryable = false, .reason = .decoded_limit } },
+                now_ms,
+            );
+            return .completed;
+        },
+        .ok, .unprobed => {},
+    }
     taken = true;
     return .{ .ready = .{ .src = src, .bytes = bytes } };
 }
-
 /// The decoded bytes of sent image "entry:<id>#<n>" from the user row `<id>` of `timelines`;
 /// null: no such row or image yet. A "ts:" source names no row: the timeline rows have ids.
 fn read_sent(
@@ -893,12 +916,19 @@ pub fn read_file(io: std.Io, gpa: Allocator, src: []const u8) ReadError![]u8 {
     if (stat.size > FILE_BYTES_MAX) return error.TooLarge;
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    return reader.interface.allocRemaining(gpa, .limited(FILE_BYTES_MAX + 1)) catch |err|
-        switch (err) {
+    const bytes = reader.interface.allocRemaining(gpa, .limited(FILE_BYTES_MAX + 1)) catch |err|
+        return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.ReadFailed => error.Unreadable,
             error.StreamTooLong => error.TooLarge,
         };
+    switch (Images.check_decode_caps(bytes)) {
+        .exceeds_memory_cap => {
+            gpa.free(bytes);
+            return error.TooLarge;
+        },
+        .ok, .unprobed => return bytes,
+    }
 }
 
 /// Compute bounded inline thumbnail dimensions or placeholder dimensions.
@@ -1166,6 +1196,40 @@ pub fn fit_zoom(
     return @min(@min(avail_w / img_width, avail_h / img_height), 2 * scale);
 }
 
+/// Clamp a preview zoom value into `[min_zoom, ZOOM_MAX * scale]`, recovering cleanly from
+/// non-finite values.
+pub fn clamp_zoom(zoom: f32, fit: f32, scale: f32) f32 {
+    assert(scale > 0);
+    const min_zoom = @max(@min(fit, 1) * ZOOM_MIN_RATIO, ZOOM_MIN_ABS);
+    const max_zoom = @max(ZOOM_MAX * scale, min_zoom);
+    if (!std.math.isFinite(zoom)) return std.math.clamp(fit, min_zoom, max_zoom);
+    return std.math.clamp(zoom, min_zoom, max_zoom);
+}
+
+/// Apply a multiplicative zoom `factor` around the pointer while keeping the image point under
+/// the pointer fixed and clamping to `[min_zoom, max_zoom]`.
+pub fn zoom_by_factor(
+    current: ViewTransform,
+    mouse_x: f32,
+    mouse_y: f32,
+    center_x: f32,
+    center_y: f32,
+    factor: f32,
+    fit: f32,
+    scale: f32,
+) ViewTransform {
+    assert(current.zoom > 0 and scale > 0);
+    if (!std.math.isFinite(factor) or factor <= 0) return current;
+    const img_x = current.at_x + (mouse_x - center_x) / current.zoom;
+    const img_y = current.at_y + (mouse_y - center_y) / current.zoom;
+    const next_zoom = clamp_zoom(current.zoom * factor, fit, scale);
+    return .{
+        .zoom = next_zoom,
+        .at_x = img_x - (mouse_x - center_x) / next_zoom,
+        .at_y = img_y - (mouse_y - center_y) / next_zoom,
+    };
+}
+
 /// Apply wheel zoom around the pointer while keeping the image point under the pointer fixed.
 /// reference: src/gui/app_images.odin:640-644
 pub fn zoom_around_pointer(
@@ -1179,17 +1243,77 @@ pub fn zoom_around_pointer(
     scale: f32,
 ) ViewTransform {
     assert(current.zoom > 0 and scale > 0);
-    const img_x = current.at_x + (mouse_x - center_x) / current.zoom;
-    const img_y = current.at_y + (mouse_y - center_y) / current.zoom;
     const factor = std.math.pow(f32, 1.0025, wheel_y / scale);
-    const min_zoom = @min(fit, 1) * 0.25;
-    const max_zoom = ZOOM_MAX * scale;
-    const next_zoom = std.math.clamp(current.zoom * factor, min_zoom, max_zoom);
-    return .{
-        .zoom = next_zoom,
-        .at_x = img_x - (mouse_x - center_x) / next_zoom,
-        .at_y = img_y - (mouse_y - center_y) / next_zoom,
-    };
+    return zoom_by_factor(current, mouse_x, mouse_y, center_x, center_y, factor, fit, scale);
+}
+
+/// Handle trackpad pinch-to-zoom and Cmd/Ctrl + wheel zoom inside the image preview viewport.
+pub fn take_preview_zoom(
+    pipeline: *ImagePipeline,
+    ctx: *ymui.Context,
+    box: ymui.metrics.Rect,
+    img_w: f32,
+    img_h: f32,
+    fit: f32,
+    scale: f32,
+) ZoomInput {
+    assert(img_w > 0 and img_h > 0 and scale > 0);
+    var handled_kind: ZoomInput = .none;
+    const center_x = box.x + box.width / 2;
+    const center_y = box.y + box.height / 2;
+    for (ctx.frame_events()) |*event| {
+        if (event.handled) continue;
+        switch (event.data) {
+            .pinch => |pinch| {
+                if (!box.contains(pinch.position)) continue;
+                const cur_zoom = if (pipeline.zoom > 0) pipeline.zoom else fit;
+                const cur_x = if (pipeline.zoom > 0) pipeline.at_x else img_w / 2;
+                const cur_y = if (pipeline.zoom > 0) pipeline.at_y else img_h / 2;
+                const next = zoom_by_factor(
+                    .{ .zoom = cur_zoom, .at_x = cur_x, .at_y = cur_y },
+                    pinch.position.x,
+                    pinch.position.y,
+                    center_x,
+                    center_y,
+                    pinch.scale,
+                    fit,
+                    scale,
+                );
+                pipeline.zoom = next.zoom;
+                pipeline.at_x = next.at_x;
+                pipeline.at_y = next.at_y;
+                ctx.handle(event, @src());
+                ctx.refresh(@src());
+                handled_kind = .pinch;
+            },
+            .wheel => |wheel| {
+                if (!wheel.mods.ctrl and !wheel.mods.super) continue;
+                if (!box.contains(wheel.position)) continue;
+                const cur_zoom = if (pipeline.zoom > 0) pipeline.zoom else fit;
+                const cur_x = if (pipeline.zoom > 0) pipeline.at_x else img_w / 2;
+                const cur_y = if (pipeline.zoom > 0) pipeline.at_y else img_h / 2;
+                const wheel_factor = std.math.pow(f32, 1.0025, -wheel.delta.y * 40);
+                const next = zoom_by_factor(
+                    .{ .zoom = cur_zoom, .at_x = cur_x, .at_y = cur_y },
+                    wheel.position.x,
+                    wheel.position.y,
+                    center_x,
+                    center_y,
+                    wheel_factor,
+                    fit,
+                    scale,
+                );
+                pipeline.zoom = next.zoom;
+                pipeline.at_x = next.at_x;
+                pipeline.at_y = next.at_y;
+                ctx.handle(event, @src());
+                ctx.refresh(@src());
+                handled_kind = .modifier_wheel;
+            },
+            else => {},
+        }
+    }
+    return handled_kind;
 }
 
 /// Compute clipped destination box and normalized UV coordinates for a zoomed/panned image.

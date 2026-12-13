@@ -1026,9 +1026,12 @@ pub const Context = struct {
             .mouse => |mouse| mouse.position,
             .motion => |motion| motion.position,
             .wheel => |wheel| wheel.position,
+            .pinch => |pinch| pinch.position,
             .drop => |drop| drop.position,
         };
-        if (event.data == .wheel) return ctx.point_route(position, target, true);
+        if (event.data == .wheel or event.data == .pinch) {
+            return ctx.point_route(position, target, true);
+        }
         if (ctx.capture != .none) return if (ctx.capture == target.id) .yes else .captured;
         return ctx.match_point(position, target);
     }
@@ -1736,6 +1739,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
                 ctx.mods = motion.mods;
             },
             .wheel => |wheel| ctx.pointer_position = wheel.position,
+            .pinch => |pinch| ctx.pointer_position = pinch.position,
             .compose => |compose| {
                 ctx.set_composition(input.events.text(compose.text), compose.cursor);
             },

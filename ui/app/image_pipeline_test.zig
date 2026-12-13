@@ -616,3 +616,160 @@ test "image pipeline: read_next reads the mem store, read_file regular local fil
         ImagePipeline.read_file(io, gpa, "/nonexistent-ymir-img.png"),
     );
 }
+
+fn make_ihdr_png(width: u32, height: u32) [45]u8 {
+    var out: [45]u8 = undefined;
+    @memcpy(out[0..8], "\x89PNG\r\n\x1a\n");
+    std.mem.writeInt(u32, out[8..12], 13, .big);
+    @memcpy(out[12..16], "IHDR");
+    std.mem.writeInt(u32, out[16..20], width, .big);
+    std.mem.writeInt(u32, out[20..24], height, .big);
+    out[24] = 8;
+    out[25] = 6;
+    out[26] = 0;
+    out[27] = 0;
+    out[28] = 0;
+    const ihdr_crc = std.hash.Crc32.hash(out[12..29]);
+    std.mem.writeInt(u32, out[29..33], ihdr_crc, .big);
+    std.mem.writeInt(u32, out[33..37], 0, .big);
+    @memcpy(out[37..41], "IEND");
+    const iend_crc = std.hash.Crc32.hash(out[37..41]);
+    std.mem.writeInt(u32, out[41..45], iend_crc, .big);
+    return out;
+}
+
+test "image pipeline: zoom_by_factor and clamp_zoom enforce min/max bounds and pointer anchor" {
+    const fit: f32 = 0.8;
+    const min_zoom = @max(@min(fit, 1) * ImagePipeline.ZOOM_MIN_RATIO, ImagePipeline.ZOOM_MIN_ABS);
+    try testing.expectApproxEqAbs(min_zoom, ImagePipeline.clamp_zoom(0.0001, fit, 1), 0.0001);
+    try testing.expectApproxEqAbs(
+        ImagePipeline.ZOOM_MAX * 2,
+        ImagePipeline.clamp_zoom(500.0, fit, 2),
+        0.001,
+    );
+    try testing.expectApproxEqAbs(
+        fit,
+        ImagePipeline.clamp_zoom(std.math.nan(f32), fit, 1),
+        0.0001,
+    );
+
+    const cur: ImagePipeline.ViewTransform = .{ .zoom = 1.0, .at_x = 120, .at_y = 80 };
+    const zoomed = ImagePipeline.zoom_by_factor(cur, 260, 190, 200, 150, 1.5, fit, 1.0);
+    try testing.expectApproxEqAbs(@as(f32, 1.5), zoomed.zoom, 0.001);
+    const before_ix = cur.at_x + (260.0 - 200.0) / cur.zoom;
+    const after_ix = zoomed.at_x + (260.0 - 200.0) / zoomed.zoom;
+    try testing.expectApproxEqAbs(before_ix, after_ix, 0.01);
+
+    // Invalid factors leave transform untouched.
+    const unchanged = ImagePipeline.zoom_by_factor(cur, 260, 190, 200, 150, 0, fit, 1.0);
+    try testing.expectEqual(cur, unchanged);
+    const nan_unchanged = ImagePipeline.zoom_by_factor(
+        cur,
+        260,
+        190,
+        200,
+        150,
+        std.math.nan(f32),
+        fit,
+        1.0,
+    );
+    try testing.expectEqual(cur, nan_unchanged);
+}
+
+test "image pipeline: preview pinch and Cmd/Ctrl wheel zoom clamp cleanly in App lightbox" {
+    const gpa = testing.allocator;
+    var app: App = .init(gpa);
+    defer app.deinit();
+
+    try load_snapshot(
+        &app.timeline,
+        gpa,
+        "{\"id\":\"u0\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Shot [Image #1]\"}}",
+    );
+    try app.images.refs_update(gpa, 1, 1, &app.timeline, &app.paths);
+    try app.images.panel_open(gpa, "entry:u0#1", 0, 1);
+    app.show_image();
+    try app.images.complete_load(gpa, "entry:u0#1", .{ .ready = .{
+        .source = @fromBackingInt(@intCast(3)),
+        .width = 400,
+        .height = 200,
+    } }, 10);
+
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 700 }, 1));
+    defer t.deinit();
+
+    _ = try t.settle(ctx, &app);
+    const vp_id = ctx.find_tag("image_viewport") orelse return error.MissingViewport;
+    const vp = ctx.box_of(vp_id) orelse return error.MissingViewportBox;
+    const center = vp.center();
+
+    // Pinch outside viewport is ignored.
+    try t.push(.{ .pinch = .{ .position = .{ .x = 2, .y = 2 }, .scale = 2.0 } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(@as(f32, 0), app.images.zoom);
+
+    // Trackpad pinch inside viewport zooms in and clamps at ZOOM_MAX.
+    try t.push(.{ .pinch = .{ .position = center, .scale = 2.0 } });
+    _ = try t.settle(ctx, &app);
+    const after_pinch = app.images.zoom;
+    try testing.expect(after_pinch > 0);
+
+    try t.push(.{ .pinch = .{ .position = center, .scale = 1000.0 } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectApproxEqAbs(ImagePipeline.ZOOM_MAX, app.images.zoom, 0.01);
+
+    // Extreme pinch-out clamps cleanly at min_zoom (never 0 or negative).
+    try t.push(.{ .pinch = .{ .position = center, .scale = 0.0001 } });
+    _ = try t.settle(ctx, &app);
+    const fit = ImagePipeline.fit_zoom(vp.width, vp.height, 400, 200, 1);
+    const expected_min = @max(
+        @min(fit, 1) * ImagePipeline.ZOOM_MIN_RATIO,
+        ImagePipeline.ZOOM_MIN_ABS,
+    );
+    try testing.expectApproxEqAbs(expected_min, app.images.zoom, 0.01);
+    const before_cmd = app.images.zoom;
+    try t.push(.{ .wheel = .{
+        .position = center,
+        .mods = .{ .super = true },
+        .delta = .{ .x = 0, .y = -5.0 },
+    } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.images.zoom > before_cmd);
+
+    const before_ctrl = app.images.zoom;
+    try t.push(.{ .wheel = .{
+        .position = center,
+        .mods = .{ .ctrl = true },
+        .delta = .{ .x = 0, .y = 5.0 },
+    } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.images.zoom < before_ctrl);
+}
+
+test "image pipeline: read_next and read_file enforce decode memory caps" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var pipe: ImagePipeline = .empty;
+    defer pipe.deinit(gpa);
+    var tl: Timeline = .init(gpa);
+    defer tl.deinit();
+
+    const bomb = make_ihdr_png(10_000, 10_000);
+    var key_buf: [24]u8 = undefined;
+    const mem_key = try pipe.mem_src(gpa, &bomb, null, &key_buf);
+    _ = try pipe.get(gpa, mem_key, 0);
+    const read = (try pipe.read_next(gpa, &.{&tl}, 10)) orelse return error.NoLoad;
+    try testing.expectEqual(ImagePipeline.Read.completed, read);
+    const cached = pipe.cache.get(mem_key) orelse return error.NoCacheEntry;
+    try testing.expectEqual(@as(?ymui.images.Failure, .decoded_limit), cached.failure);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bomb.png", .data = &bomb });
+    const abs = try tmp.dir.realPathFileAlloc(io, "bomb.png", gpa);
+    defer gpa.free(abs);
+    try testing.expectError(error.TooLarge, ImagePipeline.read_file(io, gpa, abs));
+}

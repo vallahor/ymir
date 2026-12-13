@@ -250,6 +250,10 @@ fn window_of(sdl_event: *const c.SDL_Event) c.SDL_WindowID {
         c.SDL_EVENT_MOUSE_MOTION => sdl_event.motion.windowID,
         c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => sdl_event.button.windowID,
         c.SDL_EVENT_MOUSE_WHEEL => sdl_event.wheel.windowID,
+        c.SDL_EVENT_PINCH_BEGIN,
+        c.SDL_EVENT_PINCH_UPDATE,
+        c.SDL_EVENT_PINCH_END,
+        => sdl_event.pinch.windowID,
         c.SDL_EVENT_DROP_BEGIN,
         c.SDL_EVENT_DROP_FILE,
         c.SDL_EVENT_DROP_TEXT,
@@ -320,6 +324,17 @@ pub fn translate(
             if (options.pointer) |p| p.* = item.position;
             try list.append_wheel(gpa, item);
         },
+        c.SDL_EVENT_PINCH_UPDATE => {
+            const scale = sdl_event.pinch.scale;
+            if (!std.math.isFinite(scale) or scale <= 0) return .none;
+            const pos: ymui.metrics.Point = if (options.pointer) |p| p.* else .{ .x = 0, .y = 0 };
+            try list.append_pinch(gpa, .{
+                .position = pos,
+                .mods = options.pointer_mods,
+                .scale = scale,
+            });
+        },
+        c.SDL_EVENT_PINCH_BEGIN, c.SDL_EVENT_PINCH_END => {},
         else => {},
     }
     return .none;

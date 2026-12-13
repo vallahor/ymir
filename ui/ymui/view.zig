@@ -234,6 +234,7 @@ fn events_touch(ctx: *const Context, box: Rect) bool {
             .mouse => |m| if (box.contains(m.position)) return true,
             .motion => |m| if (box.contains(m.position)) return true,
             .wheel => |w| if (box.contains(w.position)) return true,
+            .pinch => |p| if (box.contains(p.position)) return true,
             .drop => |d| if (d.source != .pointer or box.contains(d.position)) return true,
             .wake => {},
             .key => |k| if (k.code == .tab or k.code == .escape) return true,
