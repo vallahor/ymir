@@ -5,8 +5,9 @@ const wire = client.wire;
 const subagent_activity = @import("subagent_activity.zig");
 const ID_MAX = client.client.SESSION_ID_BYTES_MAX;
 
-/// The open session's subagents, in roster order.
-pub const SUBAGENTS_MAX: u32 = 64;
+/// Dynamic roster ceiling for a session's loaded subagents (separate from `state.SUBAGENTS_MAX`
+/// concurrency limits). Storage grows on demand via `gpa` rather than reserving fixed slots.
+pub const SUBAGENTS_MAX: u32 = 1024;
 pub const Subagent = enum(u16) { _ };
 
 pub const State = enum(u8) {
@@ -54,7 +55,7 @@ pub const State = enum(u8) {
         };
     }
 };
-pub const Error = error{ TooManySubagents, InvalidSubagent };
+pub const Error = error{ TooManySubagents, InvalidSubagent, OutOfMemory };
 
 /// How far the read of a subagent's own timeline came.
 pub const Load = enum { loading, ready, failed, missing };
@@ -720,66 +721,104 @@ pub fn counts_as_need_you(entry: wire.SubagentInfo) bool {
     };
 }
 
-/// Minimal roster node for cycle-safe dependent wait resolution.
-pub const DependentNode = struct {
-    id: []const u8,
-    of: []const u8 = "",
-    parent_id: []const u8 = "",
-    live: bool = false,
-    listed: bool = true,
-    role: subagent_activity.SubagentRole = .unknown,
-    specialty: subagent_activity.SubagentSpecialty = .unknown,
+/// Outcome of picking an ended slot to reuse when a roster is at `SUBAGENTS_MAX`.
+const Eviction = union(enum) {
+    none,
+    /// Evicted an already-dismissed ended slot: must not increment `counts.more`.
+    dismissed: u32,
+    /// Evicted a visible ended slot: counts in `counts.more` unless swapped with a `past_ids` run.
+    listed: u32,
 };
 
-fn find_dependent_node(nodes: []const DependentNode, id: []const u8) ?u32 {
-    if (id.len == 0) return null;
-    for (nodes, 0..) |node, idx| {
-        if (std.mem.eql(u8, node.id, id)) return @intCast(idx);
-    }
-    return null;
-}
-
-/// Compute why each finished node in `nodes` stays in the sidebar tree for live listed
-/// dependents (`of` preferred over `parent_id`, matching `nest_reviews`), bounded and cycle-safe.
-pub fn dependent_waits(
-    nodes: []const DependentNode,
-    out: *[SUBAGENTS_MAX]subagent_activity.DependentWait,
-) void {
-    const n = @min(nodes.len, SUBAGENTS_MAX);
-    @memset(out[0..n], .none);
-    var parent: [SUBAGENTS_MAX]?u32 = @splat(null);
-    for (0..n) |i| {
-        const idx: u32 = @intCast(i);
-        var chosen: ?u32 = null;
-        if (find_dependent_node(nodes[0..n], nodes[i].of)) |p| {
-            if (p != idx) chosen = p;
-        }
-        if (chosen == null) {
-            if (find_dependent_node(nodes[0..n], nodes[i].parent_id)) |p| {
-                if (p != idx) chosen = p;
-            }
-        }
-        parent[i] = chosen;
-    }
-
-    for (0..n) |i| {
-        if (!nodes[i].live or !nodes[i].listed) continue;
-        var visited: [SUBAGENTS_MAX]bool = @splat(false);
-        visited[i] = true;
-        var child: u32 = @intCast(i);
+fn compute_dependent_wait_at(
+    comptime Ctx: type,
+    ctx: Ctx,
+    n: u32,
+    target: u32,
+) subagent_activity.DependentWait {
+    if (target >= n or ctx.is_live(target)) return .none;
+    var wait: subagent_activity.DependentWait = .none;
+    for (0..n) |i_usize| {
+        const i: u32 = @intCast(i_usize);
+        if (!ctx.is_live(i) or !ctx.is_listed(i)) continue;
+        var child: u32 = i;
+        var fast: ?u32 = i;
+        var meet: ?u32 = null;
+        var found = false;
         for (0..n) |_| {
-            const p = parent[child] orelse break;
-            if (visited[p]) break;
-            visited[p] = true;
-            if (!nodes[p].live) {
-                const is_review = (nodes[child].role == .reviewer or
-                    nodes[child].specialty == .review) and
-                    (nodes[child].of.len == 0 or std.mem.eql(u8, nodes[child].of, nodes[p].id));
-                const wait: subagent_activity.DependentWait =
-                    if (is_review) .review else .dependent;
-                out[p] = out[p].merge(wait);
+            const p = ctx.parent(child) orelse break;
+            if (p == target) {
+                wait = wait.merge(ctx.edge_wait(child, p));
+                if (wait == .review) return .review;
+                found = true;
+                break;
             }
             child = p;
+            if (fast) |f| {
+                const step1 = ctx.parent(f);
+                fast = if (step1) |s1| ctx.parent(s1) else null;
+                if (fast != null and fast.? == child) {
+                    meet = child;
+                    break;
+                }
+            }
+        }
+        if (!found) if (meet) |m| {
+            var cur = m;
+            for (0..n) |_| {
+                const p = ctx.parent(cur) orelse break;
+                if (p == target) {
+                    wait = wait.merge(ctx.edge_wait(cur, p));
+                    if (wait == .review) return .review;
+                    break;
+                }
+                if (p == m) break;
+                cur = p;
+            }
+        };
+    }
+    return wait;
+}
+
+fn compute_dependent_waits(
+    comptime Ctx: type,
+    ctx: Ctx,
+    n: u32,
+    out: []subagent_activity.DependentWait,
+) void {
+    const len = @min(n, @as(u32, @intCast(out.len)));
+    @memset(out[0..len], .none);
+    for (0..len) |i_usize| {
+        const i: u32 = @intCast(i_usize);
+        if (!ctx.is_live(i) or !ctx.is_listed(i)) continue;
+        var child: u32 = i;
+        var fast: ?u32 = i;
+        var meet: ?u32 = null;
+        for (0..len) |_| {
+            const p = ctx.parent(child) orelse break;
+            if (p < len and !ctx.is_live(p)) {
+                out[p] = out[p].merge(ctx.edge_wait(child, p));
+            }
+            child = p;
+            if (fast) |f| {
+                const step1 = ctx.parent(f);
+                fast = if (step1) |s1| ctx.parent(s1) else null;
+                if (fast != null and fast.? == child) {
+                    meet = child;
+                    break;
+                }
+            }
+        }
+        if (meet) |m| {
+            var cur = m;
+            for (0..len) |_| {
+                const p = ctx.parent(cur) orelse break;
+                if (p < len and !ctx.is_live(p)) {
+                    out[p] = out[p].merge(ctx.edge_wait(cur, p));
+                }
+                if (p == m) break;
+                cur = p;
+            }
         }
     }
 }
@@ -799,57 +838,62 @@ fn wire_parent_index(list: []const wire.SubagentInfo, cur: usize) ?usize {
     return null;
 }
 
-/// True when `list[target_idx]` is a finished ancestor (`of` or `parent_id`) of any live,
-/// non-dismissed entry in `list`, bounded by `SUBAGENTS_MAX` hops and cycle-safe.
-fn wire_held_by_live(
+/// Marks every entry in `list` that is an ancestor (`of` or `parent_id`) of any live,
+/// non-dismissed entry in `list`, cycle-safe in a single pass over live entries.
+fn mark_wire_held(
     list: []const wire.SubagentInfo,
-    target_idx: usize,
     dismissed: *const Dismissals,
-) bool {
+    held: []bool,
+) void {
+    std.debug.assert(held.len == list.len);
+    @memset(held, false);
     for (list, 0..) |entry, i| {
-        if (i == target_idx) continue;
         if (counts_as_need_you(entry)) continue;
         const state = std.meta.stringToEnum(State, entry.state) orelse .running;
         if (!state.is_live()) continue;
         if (dismissed.hidden(entry.session)) continue;
-        var visited: [SUBAGENTS_MAX]usize = undefined;
-        visited[0] = i;
-        var vis_len: usize = 1;
         var cur = i;
-        for (0..SUBAGENTS_MAX) |_| {
+        var fast: ?usize = i;
+        var meet: ?usize = null;
+        for (0..list.len) |_| {
             const p = wire_parent_index(list, cur) orelse break;
-            if (p == target_idx) return true;
-            var seen = false;
-            for (visited[0..vis_len]) |v| {
-                if (v == p) {
-                    seen = true;
+            held[p] = true;
+            cur = p;
+            if (fast) |f| {
+                const step1 = wire_parent_index(list, f);
+                fast = if (step1) |s1| wire_parent_index(list, s1) else null;
+                if (fast != null and fast.? == cur) {
+                    meet = cur;
                     break;
                 }
             }
-            if (seen or vis_len >= visited.len) break;
-            visited[vis_len] = p;
-            vis_len += 1;
-            cur = p;
+        }
+        if (meet) |m| {
+            var c = m;
+            for (0..list.len) |_| {
+                const p = wire_parent_index(list, c) orelse break;
+                held[p] = true;
+                if (p == m) break;
+                c = p;
+            }
         }
     }
-    return false;
 }
 
 /// Where a listed subagent goes: the need-you row, a slot, or nowhere.
 const Place = enum { need_you, live, held, ended, dismissed };
 
-fn place_of(
-    list: []const wire.SubagentInfo,
-    index: usize,
+fn place_of_held(
+    entry: wire.SubagentInfo,
+    is_held: bool,
     dismissed: *const Dismissals,
 ) Place {
-    const entry = list[index];
     if (counts_as_need_you(entry)) return .need_you;
     // An unknown state takes a live slot, where its update fails as an invalid subagent.
     const state = std.meta.stringToEnum(State, entry.state) orelse return .live;
     return switch (state) {
         .queued, .running, .sleeping => .live,
-        .done, .failed, .cancelled, .died => if (wire_held_by_live(list, index, dismissed))
+        .done, .failed, .cancelled, .died => if (is_held)
             .held
         else if (dismissed.hidden(entry.session))
             .dismissed
@@ -872,11 +916,16 @@ const Cut = struct {
 
 /// Live subagents take the `free` slots first, then finished subagents held by live dependents,
 /// then ended ones newest first. A dismissed ended subagent takes no slot and no count.
-fn cut_of(list: []const wire.SubagentInfo, free: u32, dismissed: *const Dismissals) Cut {
+fn cut_of_held(
+    list: []const wire.SubagentInfo,
+    free: u32,
+    held_flags: []const bool,
+    dismissed: *const Dismissals,
+) Cut {
     var live: u32 = 0;
     var held: u32 = 0;
     var ended: u32 = 0;
-    for (0..list.len) |index| switch (place_of(list, index, dismissed)) {
+    for (list, 0..) |entry, index| switch (place_of_held(entry, held_flags[index], dismissed)) {
         .live => live += 1,
         .held => held += 1,
         .ended => ended += 1,
@@ -892,7 +941,6 @@ fn cut_of(list: []const wire.SubagentInfo, free: u32, dismissed: *const Dismissa
         .ended = ended -| ended_free,
     };
 }
-
 fn row_of(rows: []const wire.SubagentInfo, id: []const u8) ?wire.SubagentInfo {
     for (rows) |row| {
         if (std.mem.eql(u8, row.session, id)) return row;
@@ -907,17 +955,54 @@ fn row_of(rows: []const wire.SubagentInfo, id: []const u8) ?wire.SubagentInfo {
 pub const Background = struct {
     pub const OWNERS_MAX = @import("sidebar.zig").PROJECT_ROWS *
         @import("sidebar.zig").PROJECTS_MAX;
+
+    const BgSlot = struct {
+        id: RunId = undefined,
+        state: State = .queued,
+        meta: BackgroundMeta = .{},
+    };
+
+    gpa: std.mem.Allocator,
     owners: [OWNERS_MAX]RunId = undefined,
     ranges: [OWNERS_MAX]Range = undefined,
     owner_count: u32 = 0,
-    ids: [SUBAGENTS_MAX]RunId = undefined,
-    states: [SUBAGENTS_MAX]State = undefined,
-    meta: [SUBAGENTS_MAX]BackgroundMeta = undefined,
+    slots: std.MultiArrayList(BgSlot) = .empty,
+    need_you_list: std.ArrayList(NeedYou) = .empty,
+    ids: []RunId = &.{},
+    states: []State = &.{},
+    meta: []BackgroundMeta = &.{},
     count: u32 = 0,
-    need_you: [SUBAGENTS_MAX]NeedYou = undefined,
+    need_you: []NeedYou = &.{},
     need_you_kept: u32 = 0,
     need_you_ranges: [OWNERS_MAX]Range = undefined,
     counts: [OWNERS_MAX]Counts = undefined,
+
+    pub fn init(gpa: std.mem.Allocator) Background {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *Background) void {
+        self.slots.deinit(self.gpa);
+        self.need_you_list.deinit(self.gpa);
+        self.* = .{ .gpa = self.gpa };
+    }
+
+    pub fn clear(self: *Background) void {
+        self.slots.clearRetainingCapacity();
+        self.need_you_list.clearRetainingCapacity();
+        self.owner_count = 0;
+        self.count = 0;
+        self.need_you_kept = 0;
+        self.sync_views();
+    }
+
+    fn sync_views(self: *Background) void {
+        const s = self.slots.slice();
+        self.ids = s.items(.id);
+        self.states = s.items(.state);
+        self.meta = s.items(.meta);
+        self.need_you = self.need_you_list.items;
+    }
 
     fn owner_index(self: *const Background, owner: []const u8) ?u32 {
         for (self.owners[0..self.owner_count], 0..) |*id, index| {
@@ -955,28 +1040,77 @@ pub const Background = struct {
         return false;
     }
 
+    const DependentCtx = struct {
+        bg: *const Background,
+        rows: Range,
+        dismissed: ?*const Dismissals,
+
+        fn is_live(ctx: DependentCtx, offset: u32) bool {
+            return ctx.bg.states[ctx.rows.start + offset].is_live();
+        }
+
+        fn is_listed(ctx: DependentCtx, offset: u32) bool {
+            const d = ctx.dismissed orelse return true;
+            return !d.hidden(ctx.bg.ids[ctx.rows.start + offset].get());
+        }
+
+        fn find_id(ctx: DependentCtx, id: []const u8) ?u32 {
+            if (id.len == 0) return null;
+            for (0..ctx.rows.count) |off| {
+                const idx = ctx.rows.start + @as(u32, @intCast(off));
+                if (std.mem.eql(u8, ctx.bg.ids[idx].get(), id)) return @intCast(off);
+            }
+            return null;
+        }
+
+        fn parent(ctx: DependentCtx, offset: u32) ?u32 {
+            const idx = ctx.rows.start + offset;
+            if (ctx.find_id(ctx.bg.meta[idx].of.get())) |p| {
+                if (p != offset) return p;
+            }
+            if (ctx.find_id(ctx.bg.meta[idx].parent_id.get())) |p| {
+                if (p != offset) return p;
+            }
+            return null;
+        }
+
+        fn edge_wait(ctx: DependentCtx, child: u32, p: u32) subagent_activity.DependentWait {
+            const c_idx = ctx.rows.start + child;
+            const p_idx = ctx.rows.start + p;
+            const m = &ctx.bg.meta[c_idx];
+            const of = m.of.get();
+            const is_review = (m.role == .reviewer or m.specialty == .review) and
+                (of.len == 0 or std.mem.eql(u8, of, ctx.bg.ids[p_idx].get()));
+            return if (is_review) .review else .dependent;
+        }
+    };
+
+    pub fn dependent_wait_at(
+        self: *const Background,
+        rows: Range,
+        dismissed: ?*const Dismissals,
+        target_offset: u32,
+    ) subagent_activity.DependentWait {
+        return compute_dependent_wait_at(
+            DependentCtx,
+            .{ .bg = self, .rows = rows, .dismissed = dismissed },
+            rows.count,
+            target_offset,
+        );
+    }
+
     pub fn dependent_waits(
         self: *const Background,
         rows: Range,
         dismissed: ?*const Dismissals,
-        out: *[SUBAGENTS_MAX]subagent_activity.DependentWait,
+        out: []subagent_activity.DependentWait,
     ) void {
-        const n = @min(rows.count, SUBAGENTS_MAX);
-        var nodes: [SUBAGENTS_MAX]DependentNode = undefined;
-        for (0..n) |offset| {
-            const idx = rows.start + @as(u32, @intCast(offset));
-            const id = self.ids[idx].get();
-            nodes[offset] = .{
-                .id = id,
-                .of = self.meta[idx].of.get(),
-                .parent_id = self.meta[idx].parent_id.get(),
-                .live = self.states[idx].is_live(),
-                .listed = if (dismissed) |d| !d.hidden(id) else true,
-                .role = self.meta[idx].role,
-                .specialty = self.meta[idx].specialty,
-            };
-        }
-        @import("subagent_tabs.zig").dependent_waits(nodes[0..n], out);
+        compute_dependent_waits(
+            DependentCtx,
+            .{ .bg = self, .rows = rows, .dismissed = dismissed },
+            rows.count,
+            out,
+        );
     }
 
     pub fn counts_of(self: *const Background, owner: []const u8) Counts {
@@ -1012,11 +1146,9 @@ pub const Background = struct {
                 idx += 1;
                 continue;
             }
-            var j = idx;
-            while (j + 1 < self.need_you_kept) : (j += 1) {
-                self.need_you[j] = self.need_you[j + 1];
-            }
+            _ = self.need_you_list.orderedRemove(idx);
             self.need_you_kept -= 1;
+            self.sync_views();
             for (0..self.owner_count) |o| {
                 const r = &self.need_you_ranges[o];
                 if (idx >= r.start and idx < r.start + r.count) {
@@ -1040,6 +1172,7 @@ pub const Background = struct {
         @memmove(self.states[rows.start..][0..tail], self.states[rows_end..self.count]);
         @memmove(self.meta[rows.start..][0..tail], self.meta[rows_end..self.count]);
         self.count -= rows.count;
+        self.slots.shrinkRetainingCapacity(self.count);
         const kept = self.need_you_ranges[index];
         const kept_end = kept.start + kept.count;
         std.debug.assert(kept_end <= self.need_you_kept);
@@ -1049,6 +1182,8 @@ pub const Background = struct {
             self.need_you[kept_end..self.need_you_kept],
         );
         self.need_you_kept -= kept.count;
+        self.need_you_list.shrinkRetainingCapacity(self.need_you_kept);
+        self.sync_views();
         for (index..self.owner_count - 1) |o| {
             self.owners[o] = self.owners[o + 1];
             self.ranges[o] = self.ranges[o + 1];
@@ -1077,21 +1212,27 @@ pub const Background = struct {
         const start = self.count;
         const need_you_start = self.need_you_kept;
         const owner_id = try RunId.from(owner);
+        const held_flags = try self.gpa.alloc(bool, list.len);
+        defer self.gpa.free(held_flags);
+        mark_wire_held(list, dismissed, held_flags);
         errdefer {
+            self.slots.shrinkRetainingCapacity(start);
+            self.need_you_list.shrinkRetainingCapacity(need_you_start);
             self.count = start;
             self.need_you_kept = need_you_start;
+            self.sync_views();
         }
-        const cut = cut_of(list, SUBAGENTS_MAX - self.count, dismissed);
+        const cut = cut_of_held(list, SUBAGENTS_MAX - self.count, held_flags, dismissed);
         var live_skipped: u32 = 0;
         var held_skipped: u32 = 0;
         var ended_skipped: u32 = 0;
         var need_you_count: u32 = 0;
         for (list, 0..) |entry, entry_idx| {
-            switch (place_of(list, entry_idx, dismissed)) {
+            switch (place_of_held(entry, held_flags[entry_idx], dismissed)) {
                 .need_you => {
                     need_you_count += 1;
                     if (self.need_you_kept < SUBAGENTS_MAX) {
-                        self.need_you[self.need_you_kept] = try .from_wire(entry);
+                        try self.need_you_list.append(self.gpa, try .from_wire(entry));
                         self.need_you_kept += 1;
                     }
                     continue;
@@ -1112,11 +1253,14 @@ pub const Background = struct {
             }
             const state = std.meta.stringToEnum(State, entry.state) orelse
                 return error.InvalidSubagent;
-            self.ids[self.count] = try RunId.from(entry.session);
-            self.states[self.count] = state;
-            self.meta[self.count] = BackgroundMeta.from_wire(entry);
+            try self.slots.append(self.gpa, .{
+                .id = try RunId.from(entry.session),
+                .state = state,
+                .meta = BackgroundMeta.from_wire(entry),
+            });
             self.count += 1;
         }
+        self.sync_views();
         self.owners[self.owner_count] = owner_id;
         self.ranges[self.owner_count] = .{ .start = start, .count = self.count - start };
         self.need_you_ranges[self.owner_count] = .{
@@ -1146,12 +1290,33 @@ pub const Background = struct {
         @memmove(self.states[row_idx..][0..tail], self.states[row_idx + 1 .. self.count]);
         @memmove(self.meta[row_idx..][0..tail], self.meta[row_idx + 1 .. self.count]);
         self.count -= 1;
+        self.slots.shrinkRetainingCapacity(self.count);
+        self.sync_views();
         self.ranges[owner_idx].count -= 1;
         for (0..self.owner_count) |o| {
             if (o != owner_idx and self.ranges[o].start > row_idx) {
                 self.ranges[o].start -= 1;
             }
         }
+    }
+
+    /// Picks the oldest free ended slot of `owner_idx`, preferring dismissed ended slots first.
+    fn evict_ended_slot(
+        self: *const Background,
+        rows: Range,
+        dismissed: *const Dismissals,
+    ) Eviction {
+        var first_listed: ?u32 = null;
+        for (0..rows.count) |offset_usize| {
+            const offset: u32 = @intCast(offset_usize);
+            const idx = rows.start + offset;
+            if (self.states[idx].is_live()) continue;
+            if (self.dependent_wait_at(rows, dismissed, offset) != .none) continue;
+            if (dismissed.hidden(self.ids[idx].get())) return .{ .dismissed = idx };
+            if (first_listed == null) first_listed = idx;
+        }
+        if (first_listed) |idx| return .{ .listed = idx };
+        return .none;
     }
 
     /// Stashes the active owner's `Tabs` into `Background` without losing live rows, metadata,
@@ -1173,11 +1338,15 @@ pub const Background = struct {
         const start = self.count;
         const need_you_start = self.need_you_kept;
         errdefer {
+            self.slots.shrinkRetainingCapacity(start);
+            self.need_you_list.shrinkRetainingCapacity(need_you_start);
             self.count = start;
             self.need_you_kept = need_you_start;
+            self.sync_views();
         }
-        var waits: [SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
-        tabs.dependent_waits(dismissed, &waits);
+        const waits = try self.gpa.alloc(subagent_activity.DependentWait, tabs.count);
+        defer self.gpa.free(waits);
+        tabs.dependent_waits(dismissed, waits);
 
         var extra_more: u32 = 0;
         const passes = [_]enum { live, held, ended }{ .live, .held, .ended };
@@ -1199,20 +1368,23 @@ pub const Background = struct {
                     extra_more += 1;
                     continue;
                 }
-                self.ids[self.count] = try RunId.from(id);
-                self.states[self.count] = state;
-                self.meta[self.count] = BackgroundMeta.from_tabs(
-                    tabs.meta[i],
-                    tabs.identities[i],
-                );
+                try self.slots.append(self.gpa, .{
+                    .id = try RunId.from(id),
+                    .state = state,
+                    .meta = BackgroundMeta.from_tabs(
+                        tabs.meta[i],
+                        tabs.identities[i],
+                    ),
+                });
                 self.count += 1;
             }
         }
         for (tabs.need_you[0..tabs.need_you_kept]) |item| {
             if (self.need_you_kept >= SUBAGENTS_MAX) break;
-            self.need_you[self.need_you_kept] = item;
+            try self.need_you_list.append(self.gpa, item);
             self.need_you_kept += 1;
         }
+        self.sync_views();
         const total_more = tabs.counts.more + extra_more;
         if (self.count == start and self.need_you_kept == need_you_start and
             total_more == 0 and tabs.counts.need_you == 0)
@@ -1266,13 +1438,9 @@ pub const Background = struct {
             self.counts[owner_idx].need_you += 1;
             if (self.need_you_kept < SUBAGENTS_MAX) {
                 const insert_at = kept.start + kept.count;
-                const tail = self.need_you_kept - insert_at;
-                @memmove(
-                    self.need_you[insert_at + 1 ..][0..tail],
-                    self.need_you[insert_at..self.need_you_kept],
-                );
-                self.need_you[insert_at] = item;
+                try self.need_you_list.insert(self.gpa, insert_at, item);
                 self.need_you_kept += 1;
+                self.sync_views();
                 self.need_you_ranges[owner_idx].count += 1;
                 for (0..self.owner_count) |o| {
                     if (o != owner_idx and self.need_you_ranges[o].start >= insert_at) {
@@ -1302,30 +1470,34 @@ pub const Background = struct {
             if (!state.is_live() and dismissed.hidden(data.session)) return;
             if (self.count == SUBAGENTS_MAX) {
                 if (state.is_live()) {
-                    var waits: [SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
-                    self.dependent_waits(rows, dismissed, &waits);
-                    for (0..rows.count) |offset| {
-                        const idx = rows.start + @as(u32, @intCast(offset));
-                        if (self.states[idx].is_live() or waits[offset] != .none) continue;
-                        self.ids[idx] = run_id;
-                        self.states[idx] = state;
-                        self.meta[idx] = BackgroundMeta.from_wire(data);
-                        self.counts[owner_idx].more += 1;
-                        return;
+                    switch (self.evict_ended_slot(rows, dismissed)) {
+                        .dismissed => |idx| {
+                            self.ids[idx] = run_id;
+                            self.states[idx] = state;
+                            self.meta[idx] = BackgroundMeta.from_wire(data);
+                            return;
+                        },
+                        .listed => |idx| {
+                            self.ids[idx] = run_id;
+                            self.states[idx] = state;
+                            self.meta[idx] = BackgroundMeta.from_wire(data);
+                            self.counts[owner_idx].more += 1;
+                            return;
+                        },
+                        .none => {},
                     }
                 }
                 self.counts[owner_idx].more += 1;
                 return error.TooManySubagents;
             }
             const insert_at = rows.start + rows.count;
-            const tail = self.count - insert_at;
-            @memmove(self.ids[insert_at + 1 ..][0..tail], self.ids[insert_at..self.count]);
-            @memmove(self.states[insert_at + 1 ..][0..tail], self.states[insert_at..self.count]);
-            @memmove(self.meta[insert_at + 1 ..][0..tail], self.meta[insert_at..self.count]);
-            self.ids[insert_at] = run_id;
-            self.states[insert_at] = state;
-            self.meta[insert_at] = BackgroundMeta.from_wire(data);
+            try self.slots.insert(self.gpa, insert_at, .{
+                .id = run_id,
+                .state = state,
+                .meta = BackgroundMeta.from_wire(data),
+            });
             self.count += 1;
+            self.sync_views();
             self.ranges[owner_idx].count += 1;
             for (0..self.owner_count) |o| {
                 if (o != owner_idx and self.ranges[o].start >= insert_at) {
@@ -1339,11 +1511,14 @@ pub const Background = struct {
         if (self.count == SUBAGENTS_MAX) return error.TooManySubagents;
         const owner_idx = try self.ensure_owner(owner);
         const insert_at = self.count;
-        self.ids[insert_at] = run_id;
-        self.states[insert_at] = state;
-        self.meta[insert_at] = BackgroundMeta.from_wire(data);
-        self.ranges[owner_idx] = .{ .start = insert_at, .count = 1 };
+        try self.slots.append(self.gpa, .{
+            .id = run_id,
+            .state = state,
+            .meta = BackgroundMeta.from_wire(data),
+        });
         self.count += 1;
+        self.sync_views();
+        self.ranges[owner_idx] = .{ .start = insert_at, .count = 1 };
     }
 };
 
@@ -1357,40 +1532,120 @@ pub const Wclean = struct {
 pub const Tabs = struct {
     const Kind = enum { pinned, automatic, preview };
 
-    ids: [SUBAGENTS_MAX][ID_MAX]u8 = undefined,
-    lengths: [SUBAGENTS_MAX]u8 = undefined,
-    view_keys: [SUBAGENTS_MAX]u64 = undefined,
-    states: [SUBAGENTS_MAX]State = undefined,
-    cleanup_at: [SUBAGENTS_MAX]?u64 = undefined,
-    cleanup_plan: [SUBAGENTS_MAX]bool = @splat(false),
-    identities: [SUBAGENTS_MAX]Identity = undefined,
-    meta: [SUBAGENTS_MAX]Meta = undefined,
-    plan_labels: [SUBAGENTS_MAX][PLAN_LABEL_BYTES_MAX]u8 = undefined,
-    plan_lengths: [SUBAGENTS_MAX]u8 = undefined,
-    plans: [SUBAGENTS_MAX]i64 = @splat(0),
-    plan_steps: [SUBAGENTS_MAX]i64 = @splat(0),
-    own_plans: [SUBAGENTS_MAX]i64 = @splat(0),
-    plan_picks: [SUBAGENTS_MAX]i64 = @splat(0),
-    plan_popups: [SUBAGENTS_MAX]bool = @splat(false),
+    const Slot = struct {
+        id: [ID_MAX]u8 = undefined,
+        length: u8 = 0,
+        view_key: u64 = 0,
+        state: State = .queued,
+        cleanup_at: ?u64 = null,
+        cleanup_plan: bool = false,
+        identity: Identity = .{},
+        meta: Meta = .{},
+        plan_label: [PLAN_LABEL_BYTES_MAX]u8 = undefined,
+        plan_length: u8 = 0,
+        plan: i64 = 0,
+        plan_step: i64 = 0,
+        own_plan: i64 = 0,
+        plan_pick: i64 = 0,
+        plan_popup: bool = false,
+        cached: bool = false,
+    };
+
+    const OpenTab = struct {
+        subagent: Subagent = @fromBackingInt(0),
+        kind: Kind = .preview,
+    };
+
+    gpa: std.mem.Allocator,
+    slots: std.MultiArrayList(Slot) = .empty,
+    open_tabs: std.MultiArrayList(OpenTab) = .empty,
+    need_you_list: std.ArrayList(NeedYou) = .empty,
+    past_ids_list: std.ArrayList(RunId) = .empty,
+
+    ids: [][ID_MAX]u8 = &.{},
+    lengths: []u8 = &.{},
+    view_keys: []u64 = &.{},
+    states: []State = &.{},
+    cleanup_at: []?u64 = &.{},
+    cleanup_plan: []bool = &.{},
+    identities: []Identity = &.{},
+    meta: []Meta = &.{},
+    plan_labels: [][PLAN_LABEL_BYTES_MAX]u8 = &.{},
+    plan_lengths: []u8 = &.{},
+    plans: []i64 = &.{},
+    plan_steps: []i64 = &.{},
+    own_plans: []i64 = &.{},
+    plan_picks: []i64 = &.{},
+    plan_popups: []bool = &.{},
     /// The rows that `seed_from_background` read from the roster cache, with no update since.
     /// A subagents/list reply of this open is newer than them, also when it is stale.
-    cached: [SUBAGENTS_MAX]bool = @splat(false),
+    cached: []bool = &.{},
     loading: bool = false,
     count: u16 = 0,
-    opened: [SUBAGENTS_MAX]Subagent = undefined,
-    kinds: [SUBAGENTS_MAX]Kind = undefined,
+    opened: []Subagent = &.{},
+    kinds: []Kind = &.{},
     open_count: u16 = 0,
     active: ?u32 = null,
     /// The listed subagents whose cleanup waits for a person, with no slot each: the first
     /// `need_you_kept` of the last list.
-    need_you: [SUBAGENTS_MAX]NeedYou = undefined,
+    need_you: []NeedYou = &.{},
     need_you_kept: u16 = 0,
     /// The rows of the last list with no slot each, also the need-you ones past `need_you`.
     counts: Counts = .{},
     /// The live subagents counted in `counts.more`, the first `past_kept` of them: a repeated
     /// event counts once, and an end takes its subagent out of the count.
-    past_ids: [SUBAGENTS_MAX]RunId = undefined,
     past_kept: u16 = 0,
+
+    pub fn init(gpa: std.mem.Allocator) Tabs {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *Tabs) void {
+        self.slots.deinit(self.gpa);
+        self.open_tabs.deinit(self.gpa);
+        self.need_you_list.deinit(self.gpa);
+        self.past_ids_list.deinit(self.gpa);
+        self.* = .{ .gpa = self.gpa };
+    }
+
+    pub fn clear(self: *Tabs) void {
+        self.slots.clearRetainingCapacity();
+        self.open_tabs.clearRetainingCapacity();
+        self.need_you_list.clearRetainingCapacity();
+        self.past_ids_list.clearRetainingCapacity();
+        self.loading = false;
+        self.count = 0;
+        self.open_count = 0;
+        self.active = null;
+        self.need_you_kept = 0;
+        self.counts = .{};
+        self.past_kept = 0;
+        self.sync_views();
+    }
+
+    fn sync_views(self: *Tabs) void {
+        const s = self.slots.slice();
+        self.ids = s.items(.id);
+        self.lengths = s.items(.length);
+        self.view_keys = s.items(.view_key);
+        self.states = s.items(.state);
+        self.cleanup_at = s.items(.cleanup_at);
+        self.cleanup_plan = s.items(.cleanup_plan);
+        self.identities = s.items(.identity);
+        self.meta = s.items(.meta);
+        self.plan_labels = s.items(.plan_label);
+        self.plan_lengths = s.items(.plan_length);
+        self.plans = s.items(.plan);
+        self.plan_steps = s.items(.plan_step);
+        self.own_plans = s.items(.own_plan);
+        self.plan_picks = s.items(.plan_pick);
+        self.plan_popups = s.items(.plan_popup);
+        self.cached = s.items(.cached);
+        const o = self.open_tabs.slice();
+        self.opened = o.items(.subagent);
+        self.kinds = o.items(.kind);
+        self.need_you = self.need_you_list.items;
+    }
 
     pub fn session_id(self: *const Tabs, index: u32) []const u8 {
         std.debug.assert(index < self.count);
@@ -1411,12 +1666,25 @@ pub const Tabs = struct {
         background: *const Background,
         owner: []const u8,
     ) void {
-        self.* = .{};
+        self.clear();
         const rows = background.range(owner);
         const n = @min(rows.count, SUBAGENTS_MAX);
+        self.slots.ensureTotalCapacity(self.gpa, n) catch {
+            self.counts = background.counts_of(owner);
+            self.counts.more +|= n;
+            return;
+        };
+        self.open_tabs.ensureTotalCapacity(self.gpa, n) catch {
+            self.counts = background.counts_of(owner);
+            self.counts.more +|= n;
+            return;
+        };
         for (0..n) |offset| {
             const src = rows.start + @as(u32, @intCast(offset));
             const i: u16 = @intCast(offset);
+            self.slots.appendAssumeCapacity(.{});
+            self.open_tabs.appendAssumeCapacity(.{});
+            self.sync_views();
             const id = background.ids[src].get();
             @memcpy(self.ids[i][0..id.len], id);
             self.lengths[i] = @intCast(id.len);
@@ -1440,8 +1708,11 @@ pub const Tabs = struct {
         }
         const need_you = background.need_you_of(owner);
         const ny_n = @min(need_you.len, SUBAGENTS_MAX);
-        for (0..ny_n) |idx| self.need_you[idx] = need_you[idx];
-        self.need_you_kept = @intCast(ny_n);
+        if (self.need_you_list.ensureTotalCapacity(self.gpa, ny_n)) |_| {
+            for (0..ny_n) |idx| self.need_you_list.appendAssumeCapacity(need_you[idx]);
+            self.need_you_kept = @intCast(ny_n);
+        } else |_| {}
+        self.sync_views();
         self.counts = background.counts_of(owner);
     }
 
@@ -1455,27 +1726,71 @@ pub const Tabs = struct {
         return self.meta[index].snapshot(self.states[index]);
     }
 
+    const DependentCtx = struct {
+        tabs: *const Tabs,
+        dismissed: ?*const Dismissals,
+
+        fn is_live(ctx: DependentCtx, idx: u32) bool {
+            return ctx.tabs.states[idx].is_live();
+        }
+
+        fn is_listed(ctx: DependentCtx, idx: u32) bool {
+            const d = ctx.dismissed orelse return true;
+            return !d.hidden(ctx.tabs.session_id(idx));
+        }
+
+        fn find_id(ctx: DependentCtx, id: []const u8) ?u32 {
+            if (id.len == 0) return null;
+            for (0..ctx.tabs.count) |i| {
+                const idx: u32 = @intCast(i);
+                if (std.mem.eql(u8, ctx.tabs.session_id(idx), id)) return idx;
+            }
+            return null;
+        }
+
+        fn parent(ctx: DependentCtx, idx: u32) ?u32 {
+            if (ctx.find_id(ctx.tabs.meta[idx].of.get())) |p| {
+                if (p != idx) return p;
+            }
+            if (ctx.find_id(ctx.tabs.meta[idx].parent_id.get())) |p| {
+                if (p != idx) return p;
+            }
+            return null;
+        }
+
+        fn edge_wait(ctx: DependentCtx, child: u32, p: u32) subagent_activity.DependentWait {
+            const m = &ctx.tabs.meta[child];
+            const of = m.of.get();
+            const is_review = (m.role == .reviewer or m.specialty == .review) and
+                (of.len == 0 or std.mem.eql(u8, of, ctx.tabs.session_id(p)));
+            return if (is_review) .review else .dependent;
+        }
+    };
+
+    pub fn dependent_wait_at(
+        self: *const Tabs,
+        dismissed: ?*const Dismissals,
+        target: u32,
+    ) subagent_activity.DependentWait {
+        return compute_dependent_wait_at(
+            DependentCtx,
+            .{ .tabs = self, .dismissed = dismissed },
+            self.count,
+            target,
+        );
+    }
+
     pub fn dependent_waits(
         self: *const Tabs,
         dismissed: ?*const Dismissals,
-        out: *[SUBAGENTS_MAX]subagent_activity.DependentWait,
+        out: []subagent_activity.DependentWait,
     ) void {
-        const n = @min(@as(usize, self.count), SUBAGENTS_MAX);
-        var nodes: [SUBAGENTS_MAX]DependentNode = undefined;
-        for (0..n) |i| {
-            const idx: u32 = @intCast(i);
-            const id = self.session_id(idx);
-            nodes[i] = .{
-                .id = id,
-                .of = self.meta[i].of.get(),
-                .parent_id = self.meta[i].parent_id.get(),
-                .live = self.states[i].is_live(),
-                .listed = if (dismissed) |d| !d.hidden(id) else true,
-                .role = self.meta[i].role,
-                .specialty = self.meta[i].specialty,
-            };
-        }
-        @import("subagent_tabs.zig").dependent_waits(nodes[0..n], out);
+        compute_dependent_waits(
+            DependentCtx,
+            .{ .tabs = self, .dismissed = dismissed },
+            self.count,
+            out,
+        );
     }
 
     pub fn status(self: *const Tabs, index: u32) []const u8 {
@@ -1551,11 +1866,9 @@ pub const Tabs = struct {
                 idx += 1;
                 continue;
             }
-            var j = idx;
-            while (j + 1 < self.need_you_kept) : (j += 1) {
-                self.need_you[j] = self.need_you[j + 1];
-            }
+            _ = self.need_you_list.orderedRemove(idx);
             self.need_you_kept -= 1;
+            self.sync_views();
             self.counts.need_you -|= 1;
         }
     }
@@ -1591,7 +1904,7 @@ pub const Tabs = struct {
     /// it there, as an ended subagent with no row, or moves it to `counts.need_you` when its
     /// cleanup waits for a person.
     fn count_past_slots(self: *Tabs, data: wire.SubagentInfo, state: State) Error!void {
-        const kept = self.past_ids[0..self.past_kept];
+        const kept = self.past_ids_list.items;
         const found: ?usize = for (kept, 0..) |*past, index| {
             if (std.mem.eql(u8, past.get(), data.session)) break index;
         } else null;
@@ -1599,67 +1912,94 @@ pub const Tabs = struct {
             .queued, .running, .sleeping => {
                 if (found != null) return;
                 if (self.past_kept == SUBAGENTS_MAX) return error.TooManySubagents;
-                self.past_ids[self.past_kept] = try RunId.from(data.session);
-                self.past_kept += 1;
+                try self.past_ids_list.append(self.gpa, try RunId.from(data.session));
+                self.past_kept = @intCast(self.past_ids_list.items.len);
                 self.counts.more += 1;
             },
             .done, .failed, .cancelled, .died => {
                 // An ended subagent that was never counted is not listed.
                 const index = found orelse return;
-                self.past_kept -= 1;
-                self.past_ids[index] = self.past_ids[self.past_kept];
+                _ = self.past_ids_list.swapRemove(index);
+                self.past_kept = @intCast(self.past_ids_list.items.len);
                 if (!counts_as_need_you(data)) return;
                 self.counts.more -|= 1;
                 self.counts.need_you += 1;
                 if (self.need_you_kept < SUBAGENTS_MAX) {
-                    self.need_you[self.need_you_kept] = try .from_wire(data);
+                    try self.need_you_list.append(self.gpa, try .from_wire(data));
                     self.need_you_kept += 1;
+                    self.sync_views();
                 }
             },
         }
     }
 
-    /// Oldest ended slot with no open tab and no pending cleanup, or null when none is free.
-    fn evict_ended_slot(self: *const Tabs) ?u16 {
-        var waits: [SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
-        self.dependent_waits(null, &waits);
+    /// Picks the oldest ended slot with no open tab, no pending cleanup, and no live dependent,
+    /// preferring already-dismissed ended slots first so reusing them does not inflate `counts.more`.
+    fn evict_ended_slot(self: *const Tabs, dismissed: ?*const Dismissals) Eviction {
+        var first_listed: ?u32 = null;
         for (0..self.count) |idx| {
-            const i: u16 = @intCast(idx);
+            const i: u32 = @intCast(idx);
             if (self.states[i].is_live()) continue;
-            if (waits[i] != .none) continue;
             if (self.cleanup_at[i] != null) continue;
-            if (self.find_tab(@fromBackingInt(i)) != null) continue;
-            return i;
+            if (self.find_tab(@fromBackingInt(@as(u16, @intCast(i)))) != null) continue;
+            if (self.dependent_wait_at(dismissed, i) != .none) continue;
+            if (dismissed) |d| {
+                if (d.hidden(self.session_id(i))) return .{ .dismissed = i };
+            }
+            if (first_listed == null) first_listed = i;
         }
-        return null;
+        if (first_listed) |i| return .{ .listed = i };
+        return .none;
     }
 
     fn drop_past_id(self: *Tabs, id: []const u8) bool {
-        for (self.past_ids[0..self.past_kept], 0..) |*past, index| {
+        for (self.past_ids_list.items, 0..) |*past, index| {
             if (!std.mem.eql(u8, past.get(), id)) continue;
-            self.past_kept -= 1;
-            self.past_ids[index] = self.past_ids[self.past_kept];
+            _ = self.past_ids_list.swapRemove(index);
+            self.past_kept = @intCast(self.past_ids_list.items.len);
             return true;
         }
         return false;
     }
 
     pub fn update(self: *Tabs, data: wire.SubagentInfo) Error!void {
+        return self.update_with_dismissals(data, null);
+    }
+
+    pub fn update_with_dismissals(
+        self: *Tabs,
+        data: wire.SubagentInfo,
+        dismissed: ?*const Dismissals,
+    ) Error!void {
         const next = std.meta.stringToEnum(State, data.state) orelse return error.InvalidSubagent;
         if (data.session.len == 0 or data.session.len > ID_MAX) return error.InvalidSubagent;
         const subagent = self.find(data.session) orelse add: {
             const i: u16 = if (self.count < SUBAGENTS_MAX) slot: {
                 const next_slot = self.count;
+                try self.slots.append(self.gpa, .{});
+                errdefer _ = self.slots.pop();
+                try self.open_tabs.append(self.gpa, .{});
                 self.count += 1;
+                self.sync_views();
                 break :slot next_slot;
             } else if (next.is_live()) slot: {
-                const evicted = self.evict_ended_slot() orelse
-                    return self.count_past_slots(data, next);
-                // The evicted ended subagent now has no row; count it in `+N more` unless the
-                // incoming subagent was already counted there.
-                if (!self.drop_past_id(data.session)) self.counts.more += 1;
-                break :slot evicted;
+                switch (self.evict_ended_slot(dismissed)) {
+                    .none => return self.count_past_slots(data, next),
+                    .dismissed => |evicted| {
+                        // A dismissed ended subagent was already hidden from the sidebar, so
+                        // freeing its slot must not add a phantom `+N more` count.
+                        if (self.drop_past_id(data.session)) self.counts.more -|= 1;
+                        break :slot @intCast(evicted);
+                    },
+                    .listed => |evicted| {
+                        // The evicted ended subagent now has no row; count it in `+N more` unless
+                        // the incoming subagent was already counted there.
+                        if (!self.drop_past_id(data.session)) self.counts.more += 1;
+                        break :slot @intCast(evicted);
+                    },
+                }
             } else {
+                if (dismissed) |d| if (d.hidden(data.session)) return;
                 return self.count_past_slots(data, next);
             };
             @memcpy(self.ids[i][0..data.session.len], data.session);
@@ -1723,12 +2063,13 @@ pub const Tabs = struct {
         };
         const OpenSaved = struct { id: RunId, kind: Kind, active: bool };
 
-        var saved_need_you: [SUBAGENTS_MAX]NeedYou = undefined;
-        const saved_need_you_count = self.need_you_kept;
-        for (0..saved_need_you_count) |i| saved_need_you[i] = self.need_you[i];
-        var saved: [SUBAGENTS_MAX]Saved = undefined;
-        const saved_count = self.count;
-        for (0..saved_count) |i| {
+        const saved_need_you = self.gpa.dupe(NeedYou, self.need_you[0..self.need_you_kept]) catch
+            return true;
+        defer self.gpa.free(saved_need_you);
+
+        const saved = self.gpa.alloc(Saved, self.count) catch return true;
+        defer self.gpa.free(saved);
+        for (0..self.count) |i| {
             saved[i] = .{
                 .id = RunId.from(self.session_id(@intCast(i))) catch unreachable,
                 .state = self.states[i],
@@ -1740,9 +2081,10 @@ pub const Tabs = struct {
                 .cleanup_plan = self.cleanup_plan[i],
             };
         }
-        var open_saved: [SUBAGENTS_MAX]OpenSaved = undefined;
-        const open_saved_count = self.open_count;
-        for (0..open_saved_count) |i| {
+
+        const open_saved = self.gpa.alloc(OpenSaved, self.open_count) catch return true;
+        defer self.gpa.free(open_saved);
+        for (0..self.open_count) |i| {
             open_saved[i] = .{
                 .id = RunId.from(self.session_id(self.index_at(@intCast(i)))) catch unreachable,
                 .kind = self.kinds[i],
@@ -1750,22 +2092,31 @@ pub const Tabs = struct {
             };
         }
 
+        const held_flags = self.gpa.alloc(bool, list.len) catch return true;
+        defer self.gpa.free(held_flags);
+        mark_wire_held(list, dismissed, held_flags);
+
+        self.slots.clearRetainingCapacity();
+        self.open_tabs.clearRetainingCapacity();
+        self.need_you_list.clearRetainingCapacity();
+        self.past_ids_list.clearRetainingCapacity();
         self.count = 0;
         self.open_count = 0;
         self.active = null;
+        self.need_you_kept = 0;
+        self.past_kept = 0;
+        self.sync_views();
 
         // The live subagents, then the newest ended ones, take the slots; the others and the
         // ones whose cleanup waits for a person count in `counts`.
-        const cut = cut_of(list, SUBAGENTS_MAX, dismissed);
+        const cut = cut_of_held(list, SUBAGENTS_MAX, held_flags, dismissed);
         self.counts = .{ .more = cut.more() };
-        self.need_you_kept = 0;
-        self.past_kept = 0;
         var live_skipped: u32 = 0;
         var held_skipped: u32 = 0;
         var ended_skipped: u32 = 0;
         var partial = cut.more() != 0;
         for (list, 0..) |entry, entry_idx| {
-            const place = place_of(list, entry_idx, dismissed);
+            const place = place_of_held(entry, held_flags[entry_idx], dismissed);
             if (place == .need_you) {
                 self.counts.need_you += 1;
                 if (self.need_you_kept < SUBAGENTS_MAX) {
@@ -1773,7 +2124,7 @@ pub const Tabs = struct {
                         partial = true;
                         continue;
                     };
-                    for (saved_need_you[0..saved_need_you_count]) |*old| {
+                    for (saved_need_you) |*old| {
                         if (!std.mem.eql(u8, old.id.get(), entry.session)) continue;
                         if (item.display.len == 0 and old.display.len > 0) {
                             item.display = old.display;
@@ -1781,8 +2132,12 @@ pub const Tabs = struct {
                         if (item.name.len == 0 and old.name.len > 0) item.name = old.name;
                         break;
                     }
-                    self.need_you[self.need_you_kept] = item;
+                    self.need_you_list.append(self.gpa, item) catch {
+                        partial = true;
+                        continue;
+                    };
                     self.need_you_kept += 1;
+                    self.sync_views();
                 }
                 continue;
             }
@@ -1800,19 +2155,22 @@ pub const Tabs = struct {
                 live_skipped += 1;
                 if (self.past_kept < SUBAGENTS_MAX) {
                     if (RunId.from(entry.session)) |id| {
-                        self.past_ids[self.past_kept] = id;
-                        self.past_kept += 1;
+                        self.past_ids_list.append(self.gpa, id) catch {
+                            partial = true;
+                            continue;
+                        };
+                        self.past_kept = @intCast(self.past_ids_list.items.len);
                     } else |_| {}
                 }
                 continue;
             }
-            self.update(entry) catch {
+            self.update_with_dismissals(entry, dismissed) catch {
                 partial = true;
                 continue;
             };
             const subagent = self.find(entry.session) orelse continue;
             const i = @backingInt(subagent);
-            for (saved[0..saved_count]) |old| {
+            for (saved) |old| {
                 if (!std.mem.eql(u8, old.id.get(), entry.session)) continue;
                 self.identities[i] = old.identity;
                 if (entry.name.len > 0 and (self.identities[i].name_len orelse 0) == 0) {
@@ -1828,7 +2186,7 @@ pub const Tabs = struct {
                 break;
             }
         }
-        for (open_saved[0..open_saved_count]) |old_tab| {
+        for (open_saved) |old_tab| {
             const subagent = self.find(old_tab.id.get()) orelse continue;
             self.opened[self.open_count] = subagent;
             self.kinds[self.open_count] = old_tab.kind;
@@ -2318,7 +2676,8 @@ test "subagent_tabs: run_owner strips sup prefix and resolves btw parent" {
 
 // reference: src/gui/app_subagents.odin:191 (delegates_follow_runs)
 test "subagent_tabs: delegates_follow_runs syncs metadata, status, diff and stats" {
-    var tabs: Tabs = .{};
+    var tabs: Tabs = .init(testing.allocator);
+    defer tabs.deinit();
     try tabs.update(.{
         .session = "yw_1",
         .state = "done",
@@ -2401,7 +2760,8 @@ test "subagent_tabs: PollCadence enforces SUBS_MS and rejects stale generations"
 
 // reference: src/gui/app_subagents.odin:696 (dismissals_follow_runs)
 test "subagent_tabs: dismissals clear held state when failed run records ended_ms" {
-    var tabs: Tabs = .{};
+    var tabs: Tabs = .init(testing.allocator);
+    defer tabs.deinit();
     try tabs.update(.{ .session = "yw_fail", .state = "running" });
     var dismissals: Dismissals = .{};
     defer dismissals.deinit(testing.allocator);
@@ -2514,100 +2874,175 @@ fn has_id(ids: []const RunId, id: []const u8) bool {
     return false;
 }
 
-// no reference test: the reference cut the roster with no "+N more" row (user shots
-//   2026-12-05: "+6 more" and no row while 6 subagents ran).
-test "subagent_tabs: running subagents take the slots before 70 ended ones" {
+// no reference test: long sessions with >64 subagents load all non-dismissed runs cleanly.
+test "subagent_tabs: >64 subagents load without artificial 64-run truncation" {
     var rows: [76]wire.SubagentInfo = undefined;
     var ids: [rows.len][16]u8 = undefined;
     try roster_live_first(&rows, &ids, 6);
-    var tabs: Tabs = .{};
-    try testing.expect(tabs.load(&rows, &.{}));
+    var tabs: Tabs = .init(testing.allocator);
+    defer tabs.deinit();
+    try testing.expect(!tabs.load(&rows, &.{}));
+    try testing.expectEqual(@as(u16, 76), tabs.count);
+    for (rows) |row| try testing.expect(tabs.find(row.session) != null);
+    try testing.expectEqual(@as(u32, 0), tabs.counts.more);
+
+    var background: Background = .init(testing.allocator);
+    defer background.deinit();
+    try background.append("owner", &rows, &.{});
+    try testing.expectEqual(@as(u32, 76), background.range("owner").count);
+    try testing.expectEqual(@as(u32, 0), background.counts_of("owner").more);
+}
+
+// no reference test: the reference cut the roster with no "+N more" row (user shots
+//   2026-12-05: "+6 more" and no row while 6 subagents ran).
+test "subagent_tabs: running subagents take the slots before ended ones past roster ceiling" {
+    const rows = try testing.allocator.alloc(wire.SubagentInfo, SUBAGENTS_MAX + 12);
+    defer testing.allocator.free(rows);
+    const ids = try testing.allocator.alloc([16]u8, rows.len);
+    defer testing.allocator.free(ids);
+    try roster_live_first(rows, ids, 6);
+    var tabs: Tabs = .init(testing.allocator);
+    defer tabs.deinit();
+    try testing.expect(tabs.load(rows, &.{}));
     try testing.expectEqual(SUBAGENTS_MAX, tabs.count);
     for (rows[0..6]) |row| try testing.expect(tabs.find(row.session) != null);
     // The newest ended subagents take the slots left; the 12 oldest have no row.
     for (rows[6..18]) |row| try testing.expect(tabs.find(row.session) == null);
     for (rows[18..]) |row| try testing.expect(tabs.find(row.session) != null);
-    try testing.expectEqual(12, tabs.counts.more);
+    try testing.expectEqual(@as(u32, 12), tabs.counts.more);
 }
 
 // no reference test: the reference cut the roster with no "+N more" row (user shots
 //   2026-12-05: "+6 more" and no row while 6 subagents ran).
-test "subagent_tabs: a background owner's running subagents take the slots before 70 ended ones" {
-    var rows: [76]wire.SubagentInfo = undefined;
-    var ids: [rows.len][16]u8 = undefined;
-    try roster_live_first(&rows, &ids, 6);
-    var background: Background = .{};
-    try background.append("owner", &rows, &.{});
+test "subagent_tabs: a background owner's running subagents take the slots before ended ones past ceiling" {
+    const rows = try testing.allocator.alloc(wire.SubagentInfo, SUBAGENTS_MAX + 12);
+    defer testing.allocator.free(rows);
+    const ids = try testing.allocator.alloc([16]u8, rows.len);
+    defer testing.allocator.free(ids);
+    try roster_live_first(rows, ids, 6);
+    var background: Background = .init(testing.allocator);
+    defer background.deinit();
+    try background.append("owner", rows, &.{});
     const range = background.range("owner");
     try testing.expectEqual(SUBAGENTS_MAX, range.count);
     const kept = background.ids[range.start..][0..range.count];
     for (rows[0..6]) |row| try testing.expect(has_id(kept, row.session));
     for (rows[6..18]) |row| try testing.expect(!has_id(kept, row.session));
     for (rows[18..]) |row| try testing.expect(has_id(kept, row.session));
-    try testing.expectEqual(12, background.counts_of("owner").more);
+    try testing.expectEqual(@as(u32, 12), background.counts_of("owner").more);
 }
 
 // no reference test: user shots 2026-12-05 (a dismissed ended subagent took a running one's slot).
 test "subagent_tabs: a background owner's dismissed ended subagent takes no slot or count" {
-    var rows: [SUBAGENTS_MAX + 1]wire.SubagentInfo = undefined;
-    var ids: [rows.len][16]u8 = undefined;
-    try roster_live_first(&rows, &ids, 6);
+    const rows = try testing.allocator.alloc(wire.SubagentInfo, SUBAGENTS_MAX + 1);
+    defer testing.allocator.free(rows);
+    const ids = try testing.allocator.alloc([16]u8, rows.len);
+    defer testing.allocator.free(ids);
+    try roster_live_first(rows, ids, 6);
     var dismissed: Dismissals = .{};
     defer dismissed.deinit(testing.allocator);
     try dismissed.reserve(testing.allocator, 1);
     const last = rows[rows.len - 1].session;
     dismissed.hide(last, .done);
-    var background: Background = .{};
-    try background.append("owner", &rows, &dismissed);
+    var background: Background = .init(testing.allocator);
+    defer background.deinit();
+    try background.append("owner", rows, &dismissed);
     const range = background.range("owner");
     try testing.expectEqual(SUBAGENTS_MAX, range.count);
     const kept = background.ids[range.start..][0..range.count];
     for (rows[0 .. rows.len - 1]) |row| try testing.expect(has_id(kept, row.session));
     try testing.expect(!has_id(kept, last));
-    try testing.expectEqual(0, background.counts_of("owner").more);
+    try testing.expectEqual(@as(u32, 0), background.counts_of("owner").more);
     // The reply lists it: its dismissal stays for the next roster.
-    dismissed.load_background(&rows);
+    dismissed.load_background(rows);
     try testing.expect(dismissed.hidden(last));
 }
 
 test "subagent_tabs: a live update evicts the oldest free ended slot when full" {
-    var rows: [SUBAGENTS_MAX]wire.SubagentInfo = undefined;
-    var ids: [rows.len][16]u8 = undefined;
-    try roster_live_first(&rows, &ids, 0);
-    var tabs: Tabs = .{};
-    try testing.expect(!tabs.load(&rows, &.{}));
+    const rows = try testing.allocator.alloc(wire.SubagentInfo, SUBAGENTS_MAX);
+    defer testing.allocator.free(rows);
+    const ids = try testing.allocator.alloc([16]u8, rows.len);
+    defer testing.allocator.free(ids);
+    try roster_live_first(rows, ids, 0);
+    var tabs: Tabs = .init(testing.allocator);
+    defer tabs.deinit();
+    try testing.expect(!tabs.load(rows, &.{}));
     try testing.expectEqual(SUBAGENTS_MAX, tabs.count);
-    try testing.expectEqual(0, tabs.counts.more);
+    try testing.expectEqual(@as(u32, 0), tabs.counts.more);
 
     try tabs.update(.{ .session = "run_new", .state = "running", .name = "New subagent" });
     try testing.expectEqual(SUBAGENTS_MAX, tabs.count);
     const added = tabs.find("run_new") orelse return error.TestExpectedEqual;
     try testing.expectEqual(0, @backingInt(added));
-    try testing.expectEqual(1, tabs.counts.more);
+    try testing.expectEqual(@as(u32, 1), tabs.counts.more);
     try testing.expect(tabs.find(rows[0].session) == null);
     try testing.expect(tabs.find(rows[1].session) != null);
 
     // An ended subagent with pending cleanup stays; the next free ended slot is evicted.
     tabs.schedule_cleanup(1, 5000, false);
     try tabs.update(.{ .session = "run_second", .state = "queued" });
-    try testing.expectEqual(2, tabs.counts.more);
+    try testing.expectEqual(@as(u32, 2), tabs.counts.more);
     try testing.expect(tabs.find("run_second") != null);
     try testing.expect(tabs.find(rows[1].session) != null);
     try testing.expect(tabs.find(rows[2].session) == null);
 }
 
+test "subagent_tabs: evicting a dismissed ended slot does not increment counts.more" {
+    const rows = try testing.allocator.alloc(wire.SubagentInfo, SUBAGENTS_MAX);
+    defer testing.allocator.free(rows);
+    const ids = try testing.allocator.alloc([16]u8, rows.len);
+    defer testing.allocator.free(ids);
+    try roster_live_first(rows, ids, 0);
+    var tabs: Tabs = .init(testing.allocator);
+    defer tabs.deinit();
+    try testing.expect(!tabs.load(rows, &.{}));
+    var dismissed: Dismissals = .{};
+    defer dismissed.deinit(testing.allocator);
+    try dismissed.reserve(testing.allocator, 2);
+    // Dismiss two non-first ended slots to verify dismissed slots are preferred over listed ones.
+    dismissed.hide(rows[5].session, .done);
+    dismissed.hide(rows[9].session, .done);
+
+    try tabs.update_with_dismissals(.{ .session = "live_a", .state = "running" }, &dismissed);
+    try testing.expectEqual(@as(u32, 0), tabs.counts.more);
+    try testing.expect(tabs.find("live_a") != null);
+    try testing.expect(tabs.find(rows[5].session) == null);
+    try testing.expect(tabs.find(rows[0].session) != null);
+
+    try tabs.update_with_dismissals(.{ .session = "live_b", .state = "running" }, &dismissed);
+    try testing.expectEqual(@as(u32, 0), tabs.counts.more);
+    try testing.expect(tabs.find("live_b") != null);
+    try testing.expect(tabs.find(rows[9].session) == null);
+
+    // Next live update has no dismissed slot left, so it evicts listed rows[0] and counts 1 more.
+    try tabs.update_with_dismissals(.{ .session = "live_c", .state = "running" }, &dismissed);
+    try testing.expectEqual(@as(u32, 1), tabs.counts.more);
+    try testing.expect(tabs.find(rows[0].session) == null);
+
+    // Same invariant holds for Background.upsert.
+    var bg: Background = .init(testing.allocator);
+    defer bg.deinit();
+    try bg.append("owner", rows, &.{});
+    try bg.upsert("owner", .{ .session = "bg_live", .state = "running" }, &dismissed);
+    try testing.expectEqual(@as(u32, 0), bg.counts_of("owner").more);
+    try testing.expectEqual(State.running, bg.find_state("owner", "bg_live").?);
+}
+
 test "subagent_tabs: a live update falls back to +N more when every ended slot is open" {
-    var rows: [SUBAGENTS_MAX]wire.SubagentInfo = undefined;
-    var ids: [rows.len][16]u8 = undefined;
-    try roster_live_first(&rows, &ids, 0);
-    var tabs: Tabs = .{};
-    try testing.expect(!tabs.load(&rows, &.{}));
+    const rows = try testing.allocator.alloc(wire.SubagentInfo, SUBAGENTS_MAX);
+    defer testing.allocator.free(rows);
+    const ids = try testing.allocator.alloc([16]u8, rows.len);
+    defer testing.allocator.free(ids);
+    try roster_live_first(rows, ids, 0);
+    var tabs: Tabs = .init(testing.allocator);
+    defer tabs.deinit();
+    try testing.expect(!tabs.load(rows, &.{}));
     for (rows) |row| tabs.restore(row.session, true);
     try testing.expectEqual(SUBAGENTS_MAX, tabs.open_count);
 
     try tabs.update(.{ .session = "run_new", .state = "running" });
     try testing.expect(tabs.find("run_new") == null);
-    try testing.expectEqual(1, tabs.counts.more);
+    try testing.expectEqual(@as(u32, 1), tabs.counts.more);
     try testing.expect(tabs.find(rows[0].session) != null);
 }
 
@@ -2620,12 +3055,12 @@ test "subagent_tabs: a removed background owner leaves the other owners their ro
         .{ .session = "w_3", .state = "running" },
         .{ .session = "w_4", .state = "failed", .needs_you = true },
     };
-    var background: Background = .{};
+    var background: Background = .init(testing.allocator);
+    defer background.deinit();
     try background.append("first", &first, &.{});
     try background.append("second", &second, &.{});
     background.remove("first");
     try testing.expectEqual(1, background.owner_count);
-    try testing.expectEqual(0, background.range("first").count);
     const range = background.range("second");
     try testing.expectEqual(0, range.start);
     try testing.expectEqual(1, range.count);

@@ -909,12 +909,14 @@ test "subagent tabs: snapshot, preview, pin, resync and close follow session ids
     try testing.expectEqual(0, app.subagent_tab_count());
     try testing.expectEqual(0, app.subagent_count());
     const capacity = @import("subagent_tabs.zig").SUBAGENTS_MAX;
-    var subagents: [capacity + 1]ymir_client.wire.SubagentInfo = undefined;
-    var ids: [subagents.len][16]u8 = undefined;
-    for (&subagents, &ids, 0..) |*subagent, *bytes, i| {
+    const subagents = try testing.allocator.alloc(ymir_client.wire.SubagentInfo, capacity + 1);
+    defer testing.allocator.free(subagents);
+    const ids = try testing.allocator.alloc([16]u8, subagents.len);
+    defer testing.allocator.free(ids);
+    for (subagents, ids, 0..) |*subagent, *bytes, i| {
         subagent.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "done" };
     }
-    try testing.expect(app.subagents.load(&subagents, &.{}));
+    try testing.expect(app.subagents.load(subagents, &.{}));
     try testing.expectEqual(capacity, app.subagent_count());
     try testing.expectEqualStrings("w_1", app.subagents.session_id(0));
     try testing.expectEqualStrings("s_2", app.current().?);

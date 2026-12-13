@@ -531,7 +531,7 @@ pub const App = struct {
     crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
     title_drag: title_strip.Drag = .{},
-    subagents: subagent_tabs.Tabs = .{},
+    subagents: subagent_tabs.Tabs,
     subagent_profiles: @import("SubagentProfiles.zig"),
     terminals: @import("TerminalTabs.zig") = .{},
     storage_page: @import("StoragePage.zig") = .{},
@@ -620,7 +620,7 @@ pub const App = struct {
     images: ImagePipeline = .empty,
     queues: queue_file.Sessions = .{},
     pending: queue_file.Queue = .{},
-    side: sidebar.Side = .{},
+    side: sidebar.Side,
     popup_style: PopupStyle = .modal,
     card: card_file.Card = .{},
     ask_open: bool = false,
@@ -827,7 +827,9 @@ pub const App = struct {
             .subagent_timeline = .init(gpa),
             .diff = .{ .gpa = gpa },
             .git = .init(gpa),
+            .subagents = .init(gpa),
             .subagent_profiles = .init(gpa),
+            .side = .init(gpa),
         };
     }
 
@@ -840,7 +842,9 @@ pub const App = struct {
             .subagent_timeline = .init(gpa),
             .diff = .{ .gpa = gpa },
             .git = .init(gpa),
+            .subagents = .init(gpa),
             .subagent_profiles = .init(gpa),
+            .side = .init(gpa),
         };
         return app;
     }
@@ -896,7 +900,9 @@ pub const App = struct {
             state_file.free_list(app.gpa, entry.value_ptr);
         }
         app.auto_skills_project.deinit(app.gpa);
+        app.subagents.deinit();
         app.subagent_profiles.deinit();
+        app.side.deinit(app.gpa);
         app.fonts.deinit(app.gpa);
         app.code_checks.deinit();
         app.terminals.deinit(app.gpa);
@@ -1206,7 +1212,7 @@ pub const App = struct {
     /// (reload_projects, src/gui/app_subagents.odin:927).
     pub fn reload_projects(app: *App) void {
         app.side.forest_cache.invalidate();
-        app.side.item_count = 0;
+        app.side.clear_items();
     }
 
     pub fn subagent_rows(app: *const App, owner: u32) subagent_tabs.Range {
@@ -1236,16 +1242,13 @@ pub const App = struct {
             &app.views.items[view].dismissed
         else
             null;
-        var waits: [subagent_tabs.SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
         if (app.is_current(owner)) {
             if (index >= app.subagent_count()) return .none;
-            app.subagents.dependent_waits(dismissed, &waits);
-            return waits[index];
+            return app.subagents.dependent_wait_at(dismissed, index);
         }
         const range = app.side.background.range(app.session_id(owner));
         if (index < range.start or index >= range.start + range.count) return .none;
-        app.side.background.dependent_waits(range, dismissed, &waits);
-        return waits[index - range.start];
+        return app.side.background.dependent_wait_at(range, dismissed, index - range.start);
     }
 
     pub fn subagent_listed(app: *const App, owner: u32, index: u32) bool {
@@ -1267,7 +1270,8 @@ pub const App = struct {
     pub fn dismiss_subagents(app: *App, owner: u32) subagent_tabs.Dismissals.ReserveError!void {
         const count = app.listed_subagent_count(owner);
         if (count == 0) return;
-        const index = try app.owner_view(app.session_id(owner));
+        const owner_id = app.session_id(owner);
+        const index = try app.owner_view(owner_id);
         const range = app.subagent_rows(owner);
         const current_owner = app.is_current(owner);
         const view = &app.views.items[index];
@@ -1279,9 +1283,15 @@ pub const App = struct {
                 app.subagents.states[i]
             else
                 app.side.background.states[i];
-            view.dismissed.hide(subagent, state);
+            const ended_ms = if (current_owner)
+                app.subagents.meta[i].ended_ms
+            else
+                app.side.background.meta[i].ended_ms;
+            view.dismissed.hide_at(subagent, state, ended_ms);
         }
         view.order.clearRetainingCapacity();
+        app.side.set_subagent_shown(owner_id, 0);
+        app.side.forest_cache.invalidate();
         if (current_owner) {
             // Main comes back when the shown subagent tab closes (app_subagents.odin:835-847).
             const left = app.diff_view_id();
@@ -1321,11 +1331,11 @@ pub const App = struct {
 
     pub fn update_subagent(app: *App, row: wire.SubagentUpdatedData) subagent_tabs.Error!void {
         app.subagent_event_epoch += 1;
-        try app.subagents.update(row);
+        const dismissed = app.current_subagent_dismissed();
+        try app.subagents.update_with_dismissals(row, dismissed);
         app.side.forest_cache.invalidate();
         // A subagent past the slots only changes the counts.
         const subagent = app.subagents.find(row.session) orelse return;
-        const dismissed = app.current_subagent_dismissed();
         dismissed.update(&app.subagents, subagent);
     }
 
@@ -1380,7 +1390,7 @@ pub const App = struct {
         }
         const dismissed = app.current_subagent_dismissed();
         if (dismissed.hidden(row.session)) return;
-        try app.subagents.update(row);
+        try app.subagents.update_with_dismissals(row, dismissed);
         app.side.forest_cache.invalidate();
     }
 
@@ -1419,8 +1429,9 @@ pub const App = struct {
             app.subagents.index_at(t)
         else
             null;
-        var waits: [subagent_tabs.SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
-        app.subagents.dependent_waits(list, &waits);
+        const waits = try app.gpa.alloc(subagent_activity.DependentWait, app.subagent_count());
+        defer app.gpa.free(waits);
+        app.subagents.dependent_waits(list, waits);
         for (0..app.subagent_count()) |w_usize| {
             const subagent: u32 = @intCast(w_usize);
             const state = app.subagents.states[subagent];
@@ -1480,8 +1491,9 @@ pub const App = struct {
                 &app.views.items[v].dismissed
             else
                 null;
-            var waits: [subagent_tabs.SUBAGENTS_MAX]subagent_activity.DependentWait = undefined;
-            background.dependent_waits(range, dismissed, &waits);
+            const waits = try app.gpa.alloc(subagent_activity.DependentWait, range.count);
+            defer app.gpa.free(waits);
+            background.dependent_waits(range, dismissed, waits);
             for (range.start..range.start + range.count) |i| {
                 const state = background.states[i];
                 const ended_ms = background.meta[i].ended_ms;
@@ -2596,7 +2608,7 @@ pub const App = struct {
                 std.mem.eql(u8, app.btw.parent_of(old), app.btw.parent_of(id))
             else
                 false;
-            const kept_subagents = if (same_root) app.subagents else null;
+            // Keep `app.subagents` in place across `/btw` tab switches of the same root.
             if (app.current()) |old| {
                 if (!same_root) {
                     if (!app.order_pending) {
@@ -2632,8 +2644,7 @@ pub const App = struct {
                 std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
                 app.composer.restore(app.gpa, &slot.queue.recovered, &slot.queue.continuation);
             }
-            app.clear_session_view();
-            if (kept_subagents) |subagents| app.subagents = subagents;
+            app.clear_session_view(same_root);
             app.load_session_panel_keep(id);
         }
         @memcpy(app.current_bytes[0..id.len], id);
@@ -2903,7 +2914,7 @@ pub const App = struct {
         app.current_len = 0;
         app.composer.clear_failure_notice();
         app.release_timeline();
-        app.clear_session_view();
+        app.clear_session_view(false);
         app.diff.surface = .diff;
         const empty_keep: git_panel.Keep = .{};
         app.git.load_keep(&empty_keep);
@@ -2933,7 +2944,7 @@ pub const App = struct {
     }
 
     /// The views of the left session go: its diff, files, title and subagents.
-    fn clear_session_view(app: *App) void {
+    fn clear_session_view(app: *App, keep_subagents: bool) void {
         app.images.close_all(app.gpa);
         app.diff.clear();
         app.diff_pending = false;
@@ -2944,7 +2955,7 @@ pub const App = struct {
         app.files.result = .loading;
         app.files.open_len = 0;
         app.crumb_title_len = 0;
-        app.subagents = .{};
+        if (!keep_subagents) app.subagents.clear();
         app.subagents_refresh_due = false;
         app.crumb_menu = .{};
         app.continuation.clear();
@@ -5925,12 +5936,12 @@ pub const App = struct {
         if (finding and (popup == .card or popup == .palette or popup == .skills or
             (popup == .grammars and !above))) try timeline_view.Find.close(&app.view, ctx);
         if (timeline_lines > 0) {
-            var subagent_refs_buf: [subagent_tabs.SUBAGENTS_MAX]timeline_view.SubagentRef =
-                undefined;
-            const subagent_n = @min(app.subagent_count(), subagent_tabs.SUBAGENTS_MAX);
+            const subagent_n = app.subagent_count();
+            const subagent_refs = try app.gpa.alloc(timeline_view.SubagentRef, subagent_n);
+            defer app.gpa.free(subagent_refs);
             for (0..subagent_n) |wi| {
                 const idx: u32 = @intCast(wi);
-                subagent_refs_buf[wi] = .{
+                subagent_refs[wi] = .{
                     .index = idx,
                     .run_id = app.subagents.session_id(idx),
                     .task = app.subagent_label(idx),
@@ -6022,7 +6033,7 @@ pub const App = struct {
                 .session = app.current(),
                 .now_unix_ms = app.wall_ms,
                 .has_dialog = center.card_row != null,
-                .subagents = subagent_refs_buf[0..subagent_n],
+                .subagents = subagent_refs,
                 .rail_hidden = app.client_settings.rail_hidden,
                 .tz_offset_s = app.tz_offset_s,
                 .images = &app.images,

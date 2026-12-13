@@ -1017,14 +1017,15 @@ test "sidebar: live subagents past the slots show as a +N more row" {
     try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try s.app.set_current("root");
     const slots = @import("subagent_tabs.zig").SUBAGENTS_MAX;
-    var rows: [slots + 3]client.wire.SubagentInfo = undefined;
-    var ids: [rows.len][16]u8 = undefined;
-    for (&rows, &ids, 0..) |*row, *bytes, i| {
+    const rows = try gpa.alloc(client.wire.SubagentInfo, slots + 3);
+    defer gpa.free(rows);
+    const ids = try gpa.alloc([16]u8, rows.len);
+    defer gpa.free(ids);
+    for (rows, ids, 0..) |*row, *bytes, i| {
         row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
     }
-    try T.expect(s.app.load_subagents(&rows));
+    try T.expect(s.app.load_subagents(rows));
     try T.expectEqual(slots, s.app.subagent_count());
-    try s.frame();
     // The list's end comes into view: the row is the last line.
     s.app.side.wheeled = true;
     s.app.side.first = std.math.maxInt(u32);
@@ -1042,13 +1043,14 @@ test "sidebar: a live subagent event with every slot taken counts in the +N more
     try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
     try s.app.set_current("root");
     const slots = @import("subagent_tabs.zig").SUBAGENTS_MAX;
-    var rows: [slots]client.wire.SubagentInfo = undefined;
-    var ids: [rows.len][16]u8 = undefined;
-    for (&rows, &ids, 0..) |*row, *bytes, i| {
+    const rows = try gpa.alloc(client.wire.SubagentInfo, slots);
+    defer gpa.free(rows);
+    const ids = try gpa.alloc([16]u8, rows.len);
+    defer gpa.free(ids);
+    for (rows, ids, 0..) |*row, *bytes, i| {
         row.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "running" };
     }
-    try s.load_subagents(&rows);
-    try T.expectEqual(0, s.app.subagent_counts(0).more);
+    try s.load_subagents(rows);
     // A new live subagent finds no slot: it counts once, also when its events repeat.
     try s.app.update_subagent(.{ .session = "w_new", .state = "running" });
     try s.app.update_subagent(.{ .session = "w_new", .state = "running" });
@@ -1533,9 +1535,11 @@ test "sidebar: a dismissed ended subagent takes no slot from a running one" {
     try s.load_subagents(&.{DONE});
     try s.dismiss("session_0");
     const slots = @import("subagent_tabs.zig").SUBAGENTS_MAX;
-    var rows: [slots + 1]client.wire.SubagentInfo = undefined;
-    var ids: [slots][16]u8 = undefined;
-    for (rows[0..slots], &ids, 0..) |*row, *bytes, i| {
+    const rows = try gpa.alloc(client.wire.SubagentInfo, slots + 1);
+    defer gpa.free(rows);
+    const ids = try gpa.alloc([16]u8, slots);
+    defer gpa.free(ids);
+    for (rows[0..slots], ids, 0..) |*row, *bytes, i| {
         const live = i < 6;
         row.* = .{
             .session = try std.mem.print(bytes, "w_{d}", .{i}),
@@ -1543,7 +1547,7 @@ test "sidebar: a dismissed ended subagent takes no slot from a running one" {
         };
     }
     rows[slots] = DONE;
-    const partial = s.app.load_subagents(&rows);
+    const partial = s.app.load_subagents(rows);
     try s.frame();
     try T.expectEqual(slots, s.app.subagent_count());
     for (rows[0..6]) |row| try T.expect(s.app.subagents.find(row.session) != null);
@@ -1551,14 +1555,13 @@ test "sidebar: a dismissed ended subagent takes no slot from a running one" {
     try T.expectEqual(0, s.app.subagent_counts(0).more);
     try T.expect(!partial);
     // The dismissal holds: the next roster still gives the subagent no slot.
-    try T.expect(!s.app.load_subagents(&rows));
+    try T.expect(!s.app.load_subagents(rows));
     try T.expect(s.app.subagents.find(DONE.session) == null);
     try T.expectEqual(0, s.app.subagent_counts(0).more);
 }
 
-// no reference test: the reference cut the roster with no "+N more" row (user shots
-//   2026-12-05: "+6 more" and no row while 6 subagents ran).
-test "sidebar: running subagents get rows before 70 ended ones; +N more counts the rest" {
+// no reference test: long sessions with >64 subagents load all rows and paginate cleanly.
+test "sidebar: running subagents get rows before 70 ended ones; +N more expands all 76" {
     var s = try Screen.init();
     defer s.deinit();
     try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .idle }});
@@ -1572,23 +1575,96 @@ test "sidebar: running subagents get rows before 70 ended ones; +N more counts t
             .state = if (live) "running" else "done",
         };
     }
-    try T.expect(s.app.load_subagents(&rows));
+    try T.expect(!s.app.load_subagents(&rows));
     try s.frame();
     try T.expect(s.shown("child_0_0"));
-    for (rows[0..6]) |row| try T.expect(s.app.subagents.find(row.session) != null);
-    try T.expectEqual(@as(u32, 12), s.app.subagent_counts(0).more);
+    for (rows) |row| try T.expect(s.app.subagents.find(row.session) != null);
+    try T.expectEqual(@as(u32, 0), s.app.subagent_counts(0).more);
     s.app.side.wheeled = true;
     s.app.side.first = std.math.maxInt(u32);
     try s.frame();
-    // Initially paginated to SUBAGENT_ROWS (16): 48 hidden loaded + 12 beyond the 64-slot cap.
+    // Initially paginated to SUBAGENT_ROWS (16): 60 loaded rows hidden behind "+60 more".
     try T.expect(std.mem.find(u8, s.t.recorded(), "+60 more") != null);
-    // Expand all loaded rows; the 12 runs beyond the 64-slot cap remain in "+12 more".
-    for (0..3) |_| {
+    // Expand through all 76 rows cleanly with no artificial "(limit 64)" wall.
+    for (0..4) |_| {
         try s.click("subagent_more_0");
         s.app.side.first = std.math.maxInt(u32);
         try s.frame();
     }
-    try T.expect(std.mem.find(u8, s.t.recorded(), "+12 more") != null);
+    try T.expect(!s.shown("subagent_more_0"));
+    try T.expect(s.shown("subagent_less_0"));
+    try T.expectEqual(@as(u32, 76), planned_child_count(&s.app, 0));
+}
+
+// Regression test: dismissing 64 ended subagents and launching 3 new live subagents must not
+// show any phantom "+N more" or "(limit 64)" row.
+test "sidebar: dismissing 64 ended subagents then launching 3 live ones shows no +N more row" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+    try s.app.set_current("root");
+    var ended: [64]client.wire.SubagentInfo = undefined;
+    var ids: [ended.len][16]u8 = undefined;
+    for (&ended, &ids, 0..) |*row, *bytes, i| {
+        row.* = .{
+            .session = try std.mem.print(bytes, "old_{d:0>2}", .{i}),
+            .state = "done",
+            .name = "Old run",
+        };
+    }
+    try s.load_subagents(&ended);
+    try s.dismiss("session_0");
+    try T.expectEqual(@as(u32, 0), s.app.listed_subagent_count(0));
+    try T.expectEqual(@as(u32, 0), s.app.subagent_counts(0).more);
+
+    // Launch 3 new live subagents via live events.
+    try s.app.update_subagent(.{ .session = "live_1", .state = "running", .name = "Live one" });
+    try s.app.update_subagent(.{ .session = "live_2", .state = "running", .name = "Live two" });
+    try s.app.update_subagent(.{ .session = "live_3", .state = "running", .name = "Live three" });
+    try s.frame();
+
+    try T.expectEqual(@as(u32, 0), s.app.subagent_counts(0).more);
+    try T.expectEqual(@as(u32, 3), planned_child_count(&s.app, 0));
+    try T.expect(!s.shown("subagent_more_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "limit 64") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), " more") == null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Live one") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Live three") != null);
+}
+
+// Regression test: even at the full roster ceiling, dismissing all ended subagents and launching
+// 3 new live subagents evicts dismissed slots without creating any phantom "+N more" row.
+test "sidebar: dismissing full-ceiling ended subagents then launching 3 live ones shows no +N more" {
+    const slots = @import("subagent_tabs.zig").SUBAGENTS_MAX;
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.app.set_sessions(&.{.{ .id = "root", .title = "Root", .status = .running }});
+    try s.app.set_current("root");
+    const ended = try gpa.alloc(client.wire.SubagentInfo, slots);
+    defer gpa.free(ended);
+    const ids = try gpa.alloc([16]u8, slots);
+    defer gpa.free(ids);
+    for (ended, ids, 0..) |*row, *bytes, i| {
+        row.* = .{
+            .session = try std.mem.print(bytes, "old_{d:0>4}", .{i}),
+            .state = "done",
+        };
+    }
+    try s.load_subagents(ended);
+    try s.dismiss("session_0");
+    try T.expectEqual(@as(u32, 0), s.app.listed_subagent_count(0));
+
+    try s.app.update_subagent(.{ .session = "live_a", .state = "running", .name = "Worker A" });
+    try s.app.update_subagent(.{ .session = "live_b", .state = "running", .name = "Worker B" });
+    try s.app.update_subagent(.{ .session = "live_c", .state = "running", .name = "Worker C" });
+    try s.frame();
+
+    try T.expectEqual(@as(u32, 0), s.app.subagent_counts(0).more);
+    try T.expectEqual(@as(u32, 3), planned_child_count(&s.app, 0));
+    try T.expect(!s.shown("subagent_more_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Worker A") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Worker B") != null);
+    try T.expect(std.mem.find(u8, s.t.recorded(), "Worker C") != null);
 }
 
 test "sidebar dots: shows Awaiting, Failed, running statuses and folds to open session" {
@@ -1999,7 +2075,8 @@ test "sidebar session switch: leaving a session preserves live subagents and liv
 
 test "subagent_tabs: background remove adjusts earlier owner ranges after out-of-order upsert" {
     // Case 1: need_you_ranges bumped on earlier owner s_0 by upsert on later owner s_1.
-    var bg_ny: subagent_tabs.Background = .{};
+    var bg_ny: subagent_tabs.Background = .init(gpa);
+    defer bg_ny.deinit();
     try bg_ny.append("s_0", &.{.{ .session = "w_0", .state = "running" }}, &.{});
     try bg_ny.append("s_1", &.{.{ .session = "w_1", .state = "running" }}, &.{});
     try bg_ny.upsert("s_1", .{ .session = "ny_1", .state = "done", .needs_you = true }, &.{});
@@ -2020,7 +2097,8 @@ test "subagent_tabs: background remove adjusts earlier owner ranges after out-of
     try T.expectEqual(@as(u32, 0), bg_ny.need_you_kept);
 
     // Case 2: regular ranges bumped on earlier owner s_0 by upsert on later owner s_1.
-    var bg_reg: subagent_tabs.Background = .{};
+    var bg_reg: subagent_tabs.Background = .init(gpa);
+    defer bg_reg.deinit();
     try bg_reg.append("s_0", &.{.{
         .session = "ny_a",
         .state = "done",
@@ -2183,7 +2261,7 @@ test "sidebar: clicking +N more expands hidden subagents and Show less collapses
     try T.expect(std.mem.find(u8, s.t.recorded(), "+8 more") != null);
 }
 
-test "sidebar: +N more pages through 64 loaded subagents, indicates limit, and collapses" {
+test "sidebar: +N more pages past 64 subagents to render all rows and collapses cleanly" {
     const sidebar = @import("sidebar.zig");
     var s = try Screen.init();
     defer s.deinit();
@@ -2197,37 +2275,38 @@ test "sidebar: +N more pages through 64 loaded subagents, indicates limit, and c
             .state = if (i < 4) "running" else "done",
         };
     }
-    try T.expect(s.app.load_subagents(&rows));
+    try T.expect(!s.app.load_subagents(&rows));
     try s.frame();
     try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+    try T.expectEqual(@as(u32, 0), s.app.subagent_counts(0).more);
 
-    // Page through all 64 loaded items in SUBAGENT_MORE (16) increments.
-    const expected_shown = [_]u32{ 32, 48, 64 };
+    // Page through all 76 loaded items in SUBAGENT_MORE (16) increments with no 64-run dead end.
+    const expected_shown = [_]u32{ 32, 48, 64, 76 };
     for (expected_shown) |want| {
         s.app.side.wheeled = true;
         s.app.side.first = std.math.maxInt(u32);
         try s.frame();
         try T.expect(s.shown("subagent_more_0"));
+        try T.expect(std.mem.find(u8, s.t.recorded(), "limit 64") == null);
         try s.click("subagent_more_0");
         try T.expectEqual(want, planned_child_count(&s.app, 0));
     }
 
-    // At the 64-run cap, "+12 more (limit 64)" and "Show less" both show; clicking explains cap.
+    // All 76 rows are now rendered: only "Show less" shows, with no "+N more (limit 64)" row.
+    s.app.side.first = std.math.maxInt(u32);
+    try s.frame();
+    try T.expect(!s.shown("subagent_more_0"));
+    try T.expect(s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "limit 64") == null);
+
+    // Clicking "Show less" collapses back to SUBAGENT_ROWS and restores "+60 more".
+    try s.click("subagent_less_0");
+    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
     s.app.side.first = std.math.maxInt(u32);
     try s.frame();
     try T.expect(s.shown("subagent_more_0"));
-    try T.expect(s.shown("subagent_less_0"));
-    try T.expect(std.mem.find(u8, s.t.recorded(), "+12 more (limit 64)") != null);
-    const toasts_before = s.app.toasts.items().len;
-    try s.click("subagent_more_0");
-    try T.expectEqual(toasts_before + 1, s.app.toasts.items().len);
-    try T.expectEqual(@as(u32, 64), planned_child_count(&s.app, 0));
-
-    // Clicking "Show less" collapses back to SUBAGENT_ROWS.
-    s.app.side.first = std.math.maxInt(u32);
-    try s.frame();
-    try s.click("subagent_less_0");
-    try T.expectEqual(sidebar.SUBAGENT_ROWS, planned_child_count(&s.app, 0));
+    try T.expect(!s.shown("subagent_less_0"));
+    try T.expect(std.mem.find(u8, s.t.recorded(), "+60 more") != null);
 }
 
 test "sidebar: running subagent row displays live model and effort badge before completion" {

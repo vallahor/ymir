@@ -13,8 +13,8 @@ pub const OUTLIER_MIN = 3;
 pub const OUTLIER_TEXT = "{s} has cost {s}, over 3× the median of the current subagents ({s})";
 /// reference: src/gui/app_spend_watch.odin:13 (SPEND_TOAST_MS)
 pub const TOAST_MS = 30_000;
-const COSTS_MAX = subagent_tabs.SUBAGENTS_MAX;
-const FIRED_MAX = 2 * subagent_tabs.SUBAGENTS_MAX;
+const COSTS_MAX = @as(u32, @intCast(@import("state.zig").SUBAGENTS_MAX));
+const FIRED_MAX = 2 * COSTS_MAX;
 const TEXT_BYTES_MAX = 256;
 
 pub const Outliers = struct {
@@ -81,6 +81,7 @@ pub const SpendWatch = struct {
             const meta = &tabs.meta[i];
             // A partial total cannot establish a comparable outlier.
             if (meta.cost_kind == .unknown or meta.cost <= 0) continue;
+            if (count >= COSTS_MAX) break;
             costs[count] = meta.cost;
             who[count] = @intCast(i);
             count += 1;
@@ -132,7 +133,8 @@ test "spend watch: outliers" {
 // reference: src/gui/app_spend_watch.odin:64-71 (a running subagent over 3× the median: one
 // toast per run with its name, its cost and the median, src/agent/subagent_stats.odin:257)
 test "spend watch: a costly running subagent alerts once" {
-    var tabs: subagent_tabs.Tabs = .{};
+    var tabs: subagent_tabs.Tabs = .init(std.testing.allocator);
+    defer tabs.deinit();
     const costs = [_]f64{ 1, 2, 1.5, 9 };
     const ids = [_][]const u8{ "w_a", "w_b", "w_c", "w_d" };
     for (ids, costs) |id, cost| {

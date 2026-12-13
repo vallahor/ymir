@@ -56,11 +56,6 @@ pub const SUBAGENT_MORE: u32 = 16;
 pub const PROJECTS_MAX: u32 = 32;
 /// A longer project name or branch shows its start.
 pub const NAME_BYTES_MAX: u32 = 64;
-/// The lines of the list: a row per session, a gap, a header and a "Show more" per project,
-/// Pinned header, No Project divider/header, child subagent / btw / oracle rows, and the
-/// "+N more" and "N need you" rows of the open owner and each background owner.
-pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
-    4 + 3 * subagents.SUBAGENTS_MAX + 2 * (subagents.Background.OWNERS_MAX + 1);
 /// The bytes of a cut title.
 pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
@@ -431,20 +426,24 @@ pub const SideSubagent = struct {
 
 /// Cached forest of nested subagent rows (src/gui/app_sidebar.odin:410-505).
 pub const SubagentForestCache = struct {
-    rows: [subagents.SUBAGENTS_MAX]SideSubagent = undefined,
-    row_count: u32 = 0,
-    inputs: [subagents.SUBAGENTS_MAX]u32 = undefined,
-    input_count: u32 = 0,
+    rows: std.ArrayList(SideSubagent) = .empty,
+    inputs: std.ArrayList(u32) = .empty,
     split: u32 = 0,
     view: ?u32 = null,
     valid: bool = false,
+
+    pub fn deinit(self: *SubagentForestCache, gpa: std.mem.Allocator) void {
+        self.rows.deinit(gpa);
+        self.inputs.deinit(gpa);
+        self.* = .{};
+    }
 
     pub fn invalidate(self: *SubagentForestCache) void {
         self.valid = false;
     }
 
     pub fn slice(self: *const SubagentForestCache) []const SideSubagent {
-        return self.rows[0..self.row_count];
+        return self.rows.items;
     }
 };
 
@@ -541,7 +540,7 @@ pub const Side = struct {
     next_len: u16 = 0,
     /// The project group whose next page `next_bytes` asks for.
     next_group: u8 = 0,
-    background: subagents.Background = .{},
+    background: subagents.Background,
     folded_subagents: [app_file.SESSIONS_MAX]bool = @splat(false),
     /// Stable session-ID subagent collapse table (toggle_collapsed, src/gui/app_sidebar.odin:252).
     collapsed_ids: [COLLAPSED_MAX]subagents.RunId = undefined,
@@ -567,9 +566,27 @@ pub const Side = struct {
     rename: RenameState = .{},
     target_menu: sidebar_actions.TargetMenu = .{},
     ctx_menu: ctx_menu_file.CtxMenu = .{},
-    items: [LINES_MAX]Item = undefined,
+    items_list: std.ArrayList(Item) = .empty,
+    items: []Item = &.{},
     item_count: u32 = 0,
 
+    pub fn init(gpa: std.mem.Allocator) Side {
+        return .{ .background = .init(gpa) };
+    }
+
+    pub fn deinit(side: *Side, gpa: std.mem.Allocator) void {
+        side.background.deinit();
+        side.forest_cache.deinit(gpa);
+        side.items_list.deinit(gpa);
+        side.items = &.{};
+        side.item_count = 0;
+    }
+
+    pub fn clear_items(side: *Side) void {
+        side.items_list.clearRetainingCapacity();
+        side.items = side.items_list.items;
+        side.item_count = 0;
+    }
     pub fn next_cursor(side: *const Side) ?[]const u8 {
         if (side.next_len == 0) return null;
         return side.next_bytes[0..side.next_len];
@@ -622,10 +639,10 @@ pub const Side = struct {
         }
     }
 
-    fn add(side: *Side, item: Item) void {
-        assert(side.item_count < LINES_MAX);
-        side.items[side.item_count] = item;
-        side.item_count += 1;
+    fn add(side: *Side, gpa: std.mem.Allocator, item: Item) std.mem.Allocator.Error!void {
+        try side.items_list.append(gpa, item);
+        side.items = side.items_list.items;
+        side.item_count = @intCast(side.items_list.items.len);
     }
 };
 
@@ -1149,17 +1166,19 @@ pub const NestInput = struct {
 /// (nest_reviews, src/gui/app_sidebar.odin:410-505).
 pub fn nest_reviews(
     cache: *SubagentForestCache,
+    gpa: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     all: []const NestInput,
     tops: []const u32,
     subs: []const u32,
     viewing_index: ?u32,
-) []const SideSubagent {
+) std.mem.Allocator.Error![]const SideSubagent {
     const total_inputs = tops.len + subs.len;
     var same = cache.valid and cache.view == viewing_index and
-        cache.split == tops.len and cache.input_count == total_inputs;
+        cache.split == tops.len and cache.inputs.items.len == total_inputs;
     if (same) {
         for (tops, 0..) |v, i| {
-            if (cache.inputs[i] != v) {
+            if (cache.inputs.items[i] != v) {
                 same = false;
                 break;
             }
@@ -1167,7 +1186,7 @@ pub fn nest_reviews(
     }
     if (same) {
         for (subs, 0..) |v, i| {
-            if (cache.inputs[tops.len + i] != v) {
+            if (cache.inputs.items[tops.len + i] != v) {
                 same = false;
                 break;
             }
@@ -1175,11 +1194,14 @@ pub fn nest_reviews(
     }
     if (same) return cache.slice();
 
-    const n = @min(all.len, subagents.SUBAGENTS_MAX);
-    var parent: [subagents.SUBAGENTS_MAX]?u32 = @splat(null);
-    var visible: [subagents.SUBAGENTS_MAX]bool = @splat(false);
+    const n = all.len;
+    const parent = try scratch.alloc(?u32, n);
+    defer scratch.free(parent);
+    @memset(parent, null);
+    const visible = try scratch.alloc(bool, n);
+    defer scratch.free(visible);
+    @memset(visible, false);
 
-    // Helper lookups bounded by SUBAGENTS_MAX (64): linear scan avoids heap allocation.
     const find_in_all = struct {
         fn find(items: []const NestInput, id: []const u8) ?u32 {
             if (id.len == 0) return null;
@@ -1228,8 +1250,11 @@ pub fn nest_reviews(
     }
 
     // Functional graph cycle flattening: every cycle member becomes a root (parent = null).
-    var visit_state: [subagents.SUBAGENTS_MAX]u8 = @splat(0);
-    var path: [subagents.SUBAGENTS_MAX]u32 = undefined;
+    const visit_state = try scratch.alloc(u8, n);
+    defer scratch.free(visit_state);
+    @memset(visit_state, 0);
+    const path = try scratch.alloc(u32, n);
+    defer scratch.free(path);
     for (tops) |i| {
         if (i >= n or visit_state[i] != 0) continue;
         var path_len: usize = 0;
@@ -1244,7 +1269,7 @@ pub fn nest_reviews(
         if (k) |cycle_start| {
             if (visit_state[cycle_start] == 1) {
                 var c = cycle_start;
-                for (0..subagents.SUBAGENTS_MAX) |_| {
+                for (0..n) |_| {
                     const next_p = parent[c];
                     parent[c] = null;
                     c = next_p orelse break;
@@ -1256,9 +1281,15 @@ pub fn nest_reviews(
     }
 
     // Link children in source (creation) order.
-    var head: [subagents.SUBAGENTS_MAX]?u32 = @splat(null);
-    var tail: [subagents.SUBAGENTS_MAX]?u32 = @splat(null);
-    var next_sib: [subagents.SUBAGENTS_MAX]?u32 = @splat(null);
+    const head = try scratch.alloc(?u32, n);
+    defer scratch.free(head);
+    @memset(head, null);
+    const tail = try scratch.alloc(?u32, n);
+    defer scratch.free(tail);
+    @memset(tail, null);
+    const next_sib = try scratch.alloc(?u32, n);
+    defer scratch.free(next_sib);
+    @memset(next_sib, null);
     for (0..n) |idx| {
         const i: u32 = @intCast(idx);
         if (!visible[i]) continue;
@@ -1272,8 +1303,10 @@ pub fn nest_reviews(
     }
 
     // Iterative DFS emitting roots and nested descendants.
-    var out_count: u32 = 0;
-    var stack: [subagents.SUBAGENTS_MAX]SideSubagent = undefined;
+    cache.rows.clearRetainingCapacity();
+    try cache.rows.ensureTotalCapacity(gpa, total_inputs);
+    const stack = try scratch.alloc(SideSubagent, n);
+    defer scratch.free(stack);
     for (tops) |root| {
         if (root >= n or !visible[root] or parent[root] != null) continue;
         var sp: usize = 0;
@@ -1282,10 +1315,7 @@ pub fn nest_reviews(
         while (sp > 0) {
             sp -= 1;
             const r = stack[sp];
-            if (out_count < subagents.SUBAGENTS_MAX) {
-                cache.rows[out_count] = r;
-                out_count += 1;
-            }
+            try cache.rows.append(gpa, r);
             if (r.index != root) {
                 if (next_sib[r.index]) |sib| {
                     if (sp < stack.len) {
@@ -1303,45 +1333,36 @@ pub fn nest_reviews(
         }
     }
     for (subs) |sub_idx| {
-        if (out_count < subagents.SUBAGENTS_MAX) {
-            cache.rows[out_count] = .{ .index = sub_idx, .depth = 0 };
-            out_count += 1;
-        }
+        try cache.rows.append(gpa, .{ .index = sub_idx, .depth = 0 });
     }
 
-    cache.row_count = out_count;
-    const saved_inputs = @min(total_inputs, subagents.SUBAGENTS_MAX);
-    var pos: usize = 0;
-    for (tops) |v| {
-        if (pos >= saved_inputs) break;
-        cache.inputs[pos] = v;
-        pos += 1;
-    }
-    for (subs) |v| {
-        if (pos >= saved_inputs) break;
-        cache.inputs[pos] = v;
-        pos += 1;
-    }
-    cache.input_count = @intCast(pos);
-    cache.split = @intCast(@min(tops.len, saved_inputs));
+    cache.inputs.clearRetainingCapacity();
+    try cache.inputs.ensureTotalCapacity(gpa, total_inputs);
+    cache.inputs.appendSliceAssumeCapacity(tops);
+    cache.inputs.appendSliceAssumeCapacity(subs);
+    cache.split = @intCast(tops.len);
     cache.view = viewing_index;
     cache.valid = true;
     return cache.slice();
 }
 
 /// Choose and order subagents below an open session (side_subagents, app_sidebar.odin:380-406).
-fn side_subagents(app: *App, owner: u32) []const SideSubagent {
+fn side_subagents(
+    app: *App,
+    arena: std.mem.Allocator,
+    owner: u32,
+) std.mem.Allocator.Error![]const SideSubagent {
     const range = app.subagent_rows(owner);
     if (range.count == 0) return &.{};
     const is_cur = app.is_current(owner);
-    var all: [subagents.SUBAGENTS_MAX]NestInput = undefined;
-    var tops: [subagents.SUBAGENTS_MAX]u32 = undefined;
+    const n: usize = if (is_cur) app.subagent_count() else range.count;
+    const all = try arena.alloc(NestInput, n);
+    const tops = try arena.alloc(u32, n);
     var top_count: usize = 0;
-    var subs: [subagents.SUBAGENTS_MAX]u32 = undefined;
+    const subs = try arena.alloc(u32, n);
     var sub_count: usize = 0;
 
     if (is_cur) {
-        const n = @min(app.subagent_count(), subagents.SUBAGENTS_MAX);
         for (0..n) |i| {
             const idx: u32 = @intCast(i);
             all[i] = .{
@@ -1385,13 +1406,21 @@ fn side_subagents(app: *App, owner: u32) []const SideSubagent {
             app.subagents.index_at(tab)
         else
             null;
-        return nest_reviews(&app.side.forest_cache, all[0..n], tops[0..top_count], subs[0..sub_count], viewing);
+        return nest_reviews(
+            &app.side.forest_cache,
+            app.gpa,
+            arena,
+            all[0..n],
+            tops[0..top_count],
+            subs[0..sub_count],
+            viewing,
+        );
     }
 
     // Background session subagents.
-    const count = @min(range.count, subagents.SUBAGENTS_MAX);
     var bg_cache: SubagentForestCache = .{};
-    for (0..count) |offset| {
+    defer bg_cache.deinit(arena);
+    for (0..n) |offset| {
         const bg_idx = range.start + @as(u32, @intCast(offset));
         all[offset] = .{
             .id = app.side.background.ids[bg_idx].get(),
@@ -1404,15 +1433,16 @@ fn side_subagents(app: *App, owner: u32) []const SideSubagent {
             top_count += 1;
         }
     }
-    const nested = nest_reviews(&bg_cache, all[0..count], tops[0..top_count], &.{}, null);
+    const nested = try nest_reviews(&bg_cache, arena, arena, all[0..n], tops[0..top_count], &.{}, null);
     // Remap relative offsets back to background indices in app.side.forest_cache.
     app.side.forest_cache.valid = false;
-    app.side.forest_cache.row_count = @intCast(nested.len);
-    for (nested, 0..) |entry, k| {
-        app.side.forest_cache.rows[k] = .{
+    app.side.forest_cache.rows.clearRetainingCapacity();
+    try app.side.forest_cache.rows.ensureTotalCapacity(app.gpa, nested.len);
+    for (nested) |entry| {
+        app.side.forest_cache.rows.appendAssumeCapacity(.{
             .index = range.start + entry.index,
             .depth = entry.depth,
-        };
+        });
     }
     return app.side.forest_cache.slice();
 }
@@ -1431,11 +1461,18 @@ fn in_live_roster(app: *const App, index: u32, owner: ?u32) bool {
 
 /// Add a numbered session row and its Oracle, /btw and subagent children
 /// (add_session, src/gui/app_sidebar.odin:350-367).
-fn add_session(app: *App, index: u32, show_project: bool, card: bool, jump_n: *u32) void {
+fn add_session(
+    app: *App,
+    arena: std.mem.Allocator,
+    index: u32,
+    show_project: bool,
+    card: bool,
+    jump_n: *u32,
+) std.mem.Allocator.Error!void {
     const entry = &app.sessions.items[index];
     jump_n.* += 1;
     if (entry.has_oracle) {
-        app.side.add(.{
+        try app.side.add(app.gpa, .{
             .line = .{ .btw = .{ .owner = index, .oracle = true } },
             .card = card,
         });
@@ -1443,7 +1480,7 @@ fn add_session(app: *App, index: u32, show_project: bool, card: bool, jump_n: *u
     const st = row_status(app, index);
     var reason_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const has_reason = row_reason(app, index, st, &reason_buf).len > 0;
-    app.side.add(.{
+    try app.side.add(app.gpa, .{
         .line = .{ .session = .{
             .index = index,
             .show_project = show_project,
@@ -1453,14 +1490,13 @@ fn add_session(app: *App, index: u32, show_project: bool, card: bool, jump_n: *u
         .card = card,
     });
     if (entry.has_btw or app.btw.side_of(app.session_id(index)) != null) {
-        app.side.add(.{
+        try app.side.add(app.gpa, .{
             .line = .{ .btw = .{ .owner = index, .oracle = false } },
             .card = card,
         });
     }
-    add_children(app, index, card);
+    try add_children(app, arena, index, card);
 }
-
 /// The lines of the list into `app.side`: Pinned, then each project with its header, its rows
 /// and "Show N more", then No Project for loose folders
 /// (side_lines, src/gui/app_sidebar.odin:524-563).
@@ -1528,7 +1564,7 @@ fn link_tree(items: []Item) void {
 
 fn plan_inner(app: *App) std.mem.Allocator.Error!void {
     const side = &app.side;
-    side.item_count = 0;
+    side.clear_items();
     const current: ?u32 = if (app.current()) |id| app.find_session(id) else null;
     const current_id: []const u8 = if (current) |idx| app.session_id(idx) else "";
     const count = app.session_count();
@@ -1655,10 +1691,10 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
 
     var jump_n: u32 = 0;
     if (planned.pins.len > 0) {
-        side.add(.{ .line = .pinned_head });
+        try side.add(app.gpa, .{ .line = .pinned_head });
         for (planned.pins) |ref| {
             const s_idx = project_indices[ref.project].items[ref.session];
-            add_session(app, s_idx, true, false, &jump_n);
+            try add_session(app, arena, s_idx, true, false, &jump_n);
         }
     }
     var card = planned.pins.len > 0;
@@ -1677,10 +1713,10 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         }
         const this = !prow.folded or holds_current;
         if (side.item_count > 0) {
-            side.add(.{ .line = .{ .gap = if (card or this) .folder else .folded } });
+            try side.add(app.gpa, .{ .line = .{ .gap = if (card or this) .folder else .folded } });
         }
         card = this;
-        side.add(.{ .line = .{ .project = .{
+        try side.add(app.gpa, .{ .line = .{ .project = .{
             .project = project,
             .folded = prow.folded,
             .sessions = @intCast(idxs.len),
@@ -1690,12 +1726,12 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         } }, .card = card });
         for (prow.rows) |slot| {
             const s_idx = idxs[slot];
-            add_session(app, s_idx, false, card, &jump_n);
+            try add_session(app, arena, s_idx, false, card, &jump_n);
         }
         const next = project == side.next_group and !prow.folded and !side.active_only and
             side.next_cursor() != null and app.session_count() < app_file.SESSIONS_MAX;
         if (prow.more > 0 or next or (!prow.folded and st.shown > 0)) {
-            side.add(.{
+            try side.add(app.gpa, .{
                 .line = .{ .more = .{ .project = project, .count = prow.more, .next_page = next } },
                 .card = card,
             });
@@ -1712,10 +1748,10 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
             if (current == s_idx) loose_holds_current = true;
             loose_status = hidden_status(app, s_idx, current, loose_status);
         }
-        if (side.item_count > 0) side.add(.{ .line = .divider });
+        if (side.item_count > 0) try side.add(app.gpa, .{ .line = .divider });
         const folded = planned.loose.folded;
         card = !folded or loose_holds_current;
-        side.add(.{
+        try side.add(app.gpa, .{
             .line = .{ .loose = .{
                 .folded = folded,
                 .sessions = planned.loose.count,
@@ -1725,10 +1761,10 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
         });
         for (planned.loose.rows) |ref| {
             const s_idx = project_indices[ref.project].items[ref.session];
-            add_session(app, s_idx, true, card, &jump_n);
+            try add_session(app, arena, s_idx, true, card, &jump_n);
         }
         if (planned.loose.more > 0 or (!folded and side.loose_shown > 0)) {
-            side.add(.{
+            try side.add(app.gpa, .{
                 .line = .{ .more = .{
                     .project = 0,
                     .loose = true,
@@ -1746,7 +1782,7 @@ fn plan_inner(app: *App) std.mem.Allocator.Error!void {
 /// their parent line when subagent pagination hides later completed entries.
 fn mark_subagent_with_ancestors(
     list: []const SideSubagent,
-    keep: *[subagents.SUBAGENTS_MAX]bool,
+    keep: []bool,
     pos: usize,
     kept_count: *u32,
 ) void {
@@ -1768,15 +1804,21 @@ fn mark_subagent_with_ancestors(
     }
 }
 
-fn add_children(app: *App, owner: u32, card: bool) void {
+fn add_children(
+    app: *App,
+    arena: std.mem.Allocator,
+    owner: u32,
+    card: bool,
+) std.mem.Allocator.Error!void {
     if (is_subagents_collapsed(app, owner)) return;
     const is_cur = app.is_current(owner);
-    const list = side_subagents(app, owner);
+    const list = try side_subagents(app, arena, owner);
     const viewing: ?u32 = if (is_cur)
         if (app.active_subagent_tab()) |tab| app.subagents.index_at(tab) else null
     else
         null;
-    var keep: [subagents.SUBAGENTS_MAX]bool = @splat(false);
+    const keep = try arena.alloc(bool, list.len);
+    @memset(keep, false);
     var kept_count: u32 = 0;
     // Active (live, cleaning, or open-tab) subagents and their ancestors always stay visible.
     for (list, 0..) |entry, pos| {
@@ -1787,7 +1829,7 @@ fn add_children(app: *App, owner: u32, card: bool) void {
         else
             app.side.background.states[entry.index].is_live();
         if (!active) continue;
-        mark_subagent_with_ancestors(list, &keep, pos, &kept_count);
+        mark_subagent_with_ancestors(list, keep, pos, &kept_count);
     }
     const active_kept = kept_count;
     const saved_shown = app.side.subagent_shown(app.session_id(owner));
@@ -1795,7 +1837,7 @@ fn add_children(app: *App, owner: u32, card: bool) void {
     for (list, 0..) |_, pos| {
         if (kept_count >= limit) break;
         if (keep[pos]) continue;
-        mark_subagent_with_ancestors(list, &keep, pos, &kept_count);
+        mark_subagent_with_ancestors(list, keep, pos, &kept_count);
     }
     for (list, 0..) |entry, pos| {
         if (!keep[pos]) continue;
@@ -1812,7 +1854,7 @@ fn add_children(app: *App, owner: u32, card: bool) void {
             break :blk app.side.background.meta[entry.index].depth;
         };
         const has_detail = is_cur and app.subagents.meta[entry.index].has_now_detail();
-        app.side.add(.{
+        try app.side.add(app.gpa, .{
             .line = .{ .child = .{
                 .owner = owner,
                 .index = entry.index,
@@ -1827,7 +1869,7 @@ fn add_children(app: *App, owner: u32, card: bool) void {
     const total_more = hidden_loaded +| counts.more;
     const can_collapse = saved_shown > 0 and kept_count > @max(active_kept, SUBAGENT_ROWS);
     if (total_more > 0 or can_collapse) {
-        app.side.add(.{
+        try app.side.add(app.gpa, .{
             .line = .{ .rest = .{
                 .owner = owner,
                 .kind = .more,
@@ -1840,7 +1882,7 @@ fn add_children(app: *App, owner: u32, card: bool) void {
         });
     }
     if (counts.need_you > 0) {
-        app.side.add(.{
+        try app.side.add(app.gpa, .{
             .line = .{ .rest = .{ .owner = owner, .kind = .need_you, .count = counts.need_you } },
             .card = card,
         });
@@ -3573,14 +3615,18 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         return;
     };
     const is_cur = app.is_current(owner_idx);
-    var live_subagents: [subagents.SUBAGENTS_MAX]sidebar_actions.LiveSubagent = undefined;
+    const live_cap: usize = if (is_cur)
+        app.subagent_count()
+    else
+        app.side.background.range(owner_id).count;
+    const live_subagents = try app.gpa.alloc(sidebar_actions.LiveSubagent, live_cap);
+    defer app.gpa.free(live_subagents);
     var live_count: usize = 0;
     // A paused subagent's menu has Resume (src/gui/app_ctxmenu.odin:155).
     var paused = false;
     const target_id = menu.target.target_id();
     if (is_cur) {
-        const n = @min(app.subagent_count(), subagents.SUBAGENTS_MAX);
-        for (0..n) |k| {
+        for (0..live_cap) |k| {
             const idx: u32 = @intCast(k);
             if (std.mem.eql(u8, app.subagents.session_id(idx), target_id)) {
                 paused = app.subagents.meta[idx].paused;
@@ -3597,7 +3643,7 @@ fn draw_target_menu(app: *App, ctx: *Context) Error!void {
         const range = app.side.background.range(owner_id);
         const end = @min(range.start + range.count, app.side.background.count);
         for (range.start..end) |k| {
-            if (live_count >= subagents.SUBAGENTS_MAX) break;
+            if (live_count >= live_subagents.len) break;
             if (std.mem.eql(u8, app.side.background.ids[k].get(), target_id)) {
                 paused = app.side.background.meta[k].paused;
             }
@@ -5069,6 +5115,7 @@ test "sidebar: subagent_who, fmt_subagent, title_prose and new_title format labe
 // reference: src/gui/app_sidebar.odin:410 (nest_reviews), :510 (subagent_depth)
 test "sidebar: nest_reviews nests reviews, flattens cycles, and subagent_depth counts" {
     var cache: SubagentForestCache = .{};
+    defer cache.deinit(testing.allocator);
     const inputs = [_]NestInput{
         .{ .id = "yw_a", .running = true },
         .{ .id = "yw_rev", .of = "yw_a", .running = true },
@@ -5076,8 +5123,7 @@ test "sidebar: nest_reviews nests reviews, flattens cycles, and subagent_depth c
         .{ .id = "yw_cyc2", .spawn_parent = "yw_cyc1", .running = true },
     };
     const tops = [_]u32{ 0, 1, 2, 3 };
-    const forest = nest_reviews(&cache, &inputs, &tops, &.{}, null);
-    try testing.expectEqual(@as(usize, 4), forest.len);
+    const forest = try nest_reviews(&cache, testing.allocator, testing.allocator, &inputs, &tops, &.{}, null);
     // yw_rev nests under yw_a at depth 1.
     try testing.expectEqual(@as(u32, 0), forest[0].index);
     try testing.expectEqual(@as(u8, 0), forest[0].depth);

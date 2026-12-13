@@ -1863,11 +1863,34 @@ pub fn poll_subagent_diffs(app: *App, client: *Client, arena: Allocator) LinkErr
     }
     const now_ms = app.wall_ms;
     var candidates: [SubagentDiff.ENTRIES_MAX]SubagentDiff.Candidate = undefined;
-    const roster = app.subagents.count;
-    for (candidates[0..roster], 0..) |*candidate, index| {
-        const i: u32 = @intCast(index);
-        const id = app.subagents.session_id(i);
-        candidate.* = .of(id, app.subagents.states[i], &app.subagents.meta[i], now_ms);
+    const total = app.subagents.count;
+    var roster: usize = 0;
+    if (total <= SubagentDiff.ENTRIES_MAX) {
+        for (0..total) |index| {
+            const i: u32 = @intCast(index);
+            const id = app.subagents.session_id(i);
+            candidates[roster] = .of(id, app.subagents.states[i], &app.subagents.meta[i], now_ms);
+            roster += 1;
+        }
+    } else {
+        // Prioritize live subagents first, then newest ended subagents, up to `ENTRIES_MAX`.
+        for (0..total) |index| {
+            if (roster >= SubagentDiff.ENTRIES_MAX) break;
+            const i: u32 = @intCast(index);
+            if (!app.subagents.states[i].is_live()) continue;
+            const id = app.subagents.session_id(i);
+            candidates[roster] = .of(id, app.subagents.states[i], &app.subagents.meta[i], now_ms);
+            roster += 1;
+        }
+        var rev = total;
+        while (rev > 0 and roster < SubagentDiff.ENTRIES_MAX) {
+            rev -= 1;
+            const i: u32 = @intCast(rev);
+            if (app.subagents.states[i].is_live()) continue;
+            const id = app.subagents.session_id(i);
+            candidates[roster] = .of(id, app.subagents.states[i], &app.subagents.meta[i], now_ms);
+            roster += 1;
+        }
     }
     var picks: [SubagentDiff.READS_MAX]u32 = undefined;
     for (app.subagent_diff.begin(candidates[0..roster], now_ms, &picks)) |index| {

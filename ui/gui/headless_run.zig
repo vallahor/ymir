@@ -1190,7 +1190,8 @@ const Runner = struct {
     ) !void {
         const state = if (runner.host_state) |*parsed| &parsed.value else return;
         if (state.subagents_list.len == 0) return;
-        var rosters: ymir_app.subagent_tabs.Background = .{};
+        const rosters = &runner.app.side.background;
+        rosters.clear();
         for (summaries) |summary| {
             for (state.subagents_list) |entry| {
                 if (!std.mem.eql(u8, entry.session, summary.id)) continue;
@@ -1200,6 +1201,7 @@ const Runner = struct {
                 }
                 rosters.append(summary.id, copy, &.{}) catch |err| switch (err) {
                     error.InvalidSubagent, error.TooManySubagents => break,
+                    error.OutOfMemory => return error.OutOfMemory,
                 };
                 for (copy) |w| {
                     const ws = runner.find_subagent_session(w.session) orelse continue;
@@ -1214,7 +1216,6 @@ const Runner = struct {
                 break;
             }
         }
-        runner.app.side.background = rosters;
     }
 
     fn load_session_subagents(runner: *Runner, arena: Allocator, session_id: []const u8) !void {

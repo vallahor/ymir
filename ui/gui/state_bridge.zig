@@ -262,7 +262,7 @@ pub fn restore_with_images(
         };
         const order = &app.views.items[index].order;
         for (entry.value) |tab| {
-            if (order.items.len == app.subagents.opened.len) break;
+            if (order.items.len == screens.subagent_tabs.SUBAGENTS_MAX) break;
             const id = switch (tab.id) {
                 .subagent => |subagent| subagent.bytes,
                 .panel => continue,
