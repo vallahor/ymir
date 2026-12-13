@@ -102,13 +102,64 @@ pub fn folder_error_text(buffer: []u8, path: []const u8, err: FolderError) []con
     return text catch buffer[0..0];
 }
 
-/// The ymir-server binary next to this program's binary.
-pub fn server_next_to_self(io: Io, buffer: []u8) (std.process.ExecutablePathError || error{NoSpaceLeft})![]const u8 {
-    const length = try std.process.executableDirPath(io, buffer);
+const GUI_CURRENT_DIR = "gui-current";
+const GUI_RELEASE_PREFIX = "gui-release-";
+
+fn path_accessible(io: Io, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+/// Resolves the ymir-server binary from `exe_dir`. Checks `exe_dir` first, then falls back to
+/// sibling `current/` and `release-<sha>/` folders when launched from a split GUI release folder
+/// (`gui-current` or `gui-release-<sha>`). Returns `<exe_dir>/<SERVER_NAME>` when none exist.
+pub fn resolve_server_from_dir(
+    io: Io,
+    exe_dir: []const u8,
+    buffer: []u8,
+) error{NoSpaceLeft}![]const u8 {
     const separator: u8 = if (builtin.os.tag == .windows) '\\' else '/';
-    const rest = buffer[length..];
-    const tail = try std.mem.print(rest, "{c}{s}", .{ separator, SERVER_NAME });
-    return buffer[0 .. length + tail.len];
+    const direct = try std.mem.print(buffer, "{s}{c}{s}", .{ exe_dir, separator, SERVER_NAME });
+    if (path_accessible(io, direct)) return direct;
+
+    const base = std.fs.path.basename(exe_dir);
+    const is_gui_current = std.mem.eql(u8, base, GUI_CURRENT_DIR);
+    const is_gui_release = std.mem.startsWith(u8, base, GUI_RELEASE_PREFIX);
+    if (is_gui_current or is_gui_release) {
+        if (std.fs.path.dirname(exe_dir)) |parent| {
+            const current = try std.mem.print(
+                buffer,
+                "{s}{c}current{c}{s}",
+                .{ parent, separator, separator, SERVER_NAME },
+            );
+            if (path_accessible(io, current)) return current;
+
+            if (is_gui_release) {
+                const sha = base[GUI_RELEASE_PREFIX.len..];
+                if (sha.len > 0) {
+                    const release = try std.mem.print(
+                        buffer,
+                        "{s}{c}release-{s}{c}{s}",
+                        .{ parent, separator, sha, separator, SERVER_NAME },
+                    );
+                    if (path_accessible(io, release)) return release;
+                }
+            }
+            return std.mem.print(buffer, "{s}{c}{s}", .{ exe_dir, separator, SERVER_NAME });
+        }
+    }
+    return direct;
+}
+
+/// The ymir-server binary next to this program's binary, or in the sibling server release folder
+/// for a split GUI release.
+pub fn server_next_to_self(
+    io: Io,
+    buffer: []u8,
+) (std.process.ExecutablePathError || error{NoSpaceLeft})![]const u8 {
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try std.process.executableDirPath(io, &dir_buffer);
+    return resolve_server_from_dir(io, dir_buffer[0..length], buffer);
 }
 
 /// The project of `folder` (a real path): the one whose root holds it, the deepest when roots
@@ -558,4 +609,137 @@ test "discover: spawned binary with YMIR_PROC_HARNESS refuses real user state" {
     defer gpa.free(res.stderr);
     try std.testing.expect(!res.term.success());
     try std.testing.expect(std.mem.find(u8, res.stderr, "real user state") != null);
+}
+
+test "discover: resolve_server_from_dir finds server directly in exe_dir" {
+    const io = std.testing.io;
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "bin");
+    var sub_buf: [64]u8 = undefined;
+    const sub = try std.mem.print(&sub_buf, "bin/{s}", .{SERVER_NAME});
+    try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "" });
+
+    var root_buf: [ROOT_BYTES_MAX]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var exe_buf: [ROOT_BYTES_MAX + 32]u8 = undefined;
+    const exe_dir = try std.mem.print(&exe_buf, "{s}{c}bin", .{ root, sep });
+    var out_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const resolved = try resolve_server_from_dir(io, exe_dir, &out_buf);
+
+    var expected_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "{s}{c}{s}", .{ exe_dir, sep, SERVER_NAME });
+    try std.testing.expectEqualStrings(expected, resolved);
+}
+
+test "discover: resolve_server_from_dir prefers current for gui-release-<sha>" {
+    const io = std.testing.io;
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "gui-release-abcd1234");
+    try tmp.dir.createDirPath(io, "current");
+    try tmp.dir.createDirPath(io, "release-abcd1234");
+    var sub_buf: [64]u8 = undefined;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = try std.mem.print(&sub_buf, "current/{s}", .{SERVER_NAME}),
+        .data = "",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = try std.mem.print(&sub_buf, "release-abcd1234/{s}", .{SERVER_NAME}),
+        .data = "",
+    });
+
+    var root_buf: [ROOT_BYTES_MAX]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var exe_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const exe_dir = try std.mem.print(&exe_buf, "{s}{c}gui-release-abcd1234", .{ root, sep });
+    var out_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const resolved = try resolve_server_from_dir(io, exe_dir, &out_buf);
+
+    var expected_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const expected = try std.mem.print(
+        &expected_buf,
+        "{s}{c}current{c}{s}",
+        .{ root, sep, sep, SERVER_NAME },
+    );
+    try std.testing.expectEqualStrings(expected, resolved);
+}
+
+test "discover: resolve_server_from_dir falls back to release-<sha> without current" {
+    const io = std.testing.io;
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "gui-release-abcd1234");
+    try tmp.dir.createDirPath(io, "release-abcd1234");
+    var sub_buf: [64]u8 = undefined;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = try std.mem.print(&sub_buf, "release-abcd1234/{s}", .{SERVER_NAME}),
+        .data = "",
+    });
+
+    var root_buf: [ROOT_BYTES_MAX]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var exe_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const exe_dir = try std.mem.print(&exe_buf, "{s}{c}gui-release-abcd1234", .{ root, sep });
+    var out_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const resolved = try resolve_server_from_dir(io, exe_dir, &out_buf);
+
+    var expected_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const expected = try std.mem.print(
+        &expected_buf,
+        "{s}{c}release-abcd1234{c}{s}",
+        .{ root, sep, sep, SERVER_NAME },
+    );
+    try std.testing.expectEqualStrings(expected, resolved);
+}
+
+test "discover: resolve_server_from_dir resolves gui-current to sibling current" {
+    const io = std.testing.io;
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "gui-current");
+    try tmp.dir.createDirPath(io, "current");
+    var sub_buf: [64]u8 = undefined;
+    try tmp.dir.writeFile(io, .{
+        .sub_path = try std.mem.print(&sub_buf, "current/{s}", .{SERVER_NAME}),
+        .data = "",
+    });
+
+    var root_buf: [ROOT_BYTES_MAX]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var exe_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const exe_dir = try std.mem.print(&exe_buf, "{s}{c}gui-current", .{ root, sep });
+    var out_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const resolved = try resolve_server_from_dir(io, exe_dir, &out_buf);
+
+    var expected_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const expected = try std.mem.print(
+        &expected_buf,
+        "{s}{c}current{c}{s}",
+        .{ root, sep, sep, SERVER_NAME },
+    );
+    try std.testing.expectEqualStrings(expected, resolved);
+}
+
+test "discover: resolve_server_from_dir returns exe_dir path when no server exists" {
+    const io = std.testing.io;
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "gui-release-abcd1234");
+
+    var root_buf: [ROOT_BYTES_MAX]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var exe_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const exe_dir = try std.mem.print(&exe_buf, "{s}{c}gui-release-abcd1234", .{ root, sep });
+    var out_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const resolved = try resolve_server_from_dir(io, exe_dir, &out_buf);
+
+    var expected_buf: [ROOT_BYTES_MAX + 64]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "{s}{c}{s}", .{ exe_dir, sep, SERVER_NAME });
+    try std.testing.expectEqualStrings(expected, resolved);
 }
