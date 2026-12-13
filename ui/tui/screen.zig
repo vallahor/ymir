@@ -3,6 +3,7 @@ const std = @import("std");
 const client_file = @import("ymir_client");
 const markdown = client_file.markdown;
 const timeline = client_file.timeline;
+const status_file = client_file.status;
 const wire = client_file.wire;
 const usage_format = client_file.usage_format;
 const ProviderUsage = client_file.ProviderUsage;
@@ -374,16 +375,8 @@ const Lines = struct {
     }
 
     fn measure(lines: *const Lines, text: []const u8) u16 {
-        var segmenter: cells.Segmenter = .{ .text = text, .method = lines.method };
-        var width: u16 = 0;
-        for (0..text.len) |_| {
-            const grapheme = segmenter.next() orelse break;
-            width += grapheme.width;
-            if (width > lines.width) break;
-        }
-        return width;
+        return @intCast(cells.display_width_capped(text, lines.method, lines.width));
     }
-
     fn put_words(lines: *Lines, text: StyledText, indent: u16) !void {
         try lines.put_words_styled(text, indent, "", .{}, .default);
     }
@@ -540,11 +533,298 @@ fn first_span_at(spans: []const timeline.CodeSpan, offset: u32) usize {
     return lo;
 }
 
+/// Layout parameters that invalidate cached immutable chat rows when changed.
+pub const CacheContext = struct {
+    session_serial: u32 = 0,
+    width: u16 = 0,
+    method: cells.WidthMethod = .wcwidth,
+    depth: diff.Depth = .truecolor,
+    theme_preset: theme.Preset = .targino,
+    tools_expanded: bool = false,
+    thinking_shown: bool = false,
+    subagent_transcript: bool = false,
+
+    pub fn eql(a: CacheContext, b: CacheContext) bool {
+        return std.meta.eql(a, b);
+    }
+};
+
+const CachedCell = struct {
+    x: u16,
+    text_start: u32,
+    text_len: u8,
+    style: Style,
+    link_start: u32,
+    link_len: u16,
+};
+
+const CachedLine = struct {
+    end: u32,
+    cells_end: u32,
+};
+
+const CachedRow = struct {
+    valid: bool = false,
+    item: u32 = 0,
+    fingerprint: u64 = 0,
+    output_start: u32 = 0,
+    output_len: u32 = 0,
+    lines_start: u32 = 0,
+    lines_len: u32 = 0,
+    cells_start: u32 = 0,
+    cells_len: u32 = 0,
+    cell_text_start: u32 = 0,
+    cell_text_len: u32 = 0,
+};
+
+/// Bounded cache of rendered immutable timeline rows so redrawing unchanged viewport lines skips
+/// re-measuring and re-formatting markdown, syntax highlights, diffs, and graphemes.
+pub const RowCache = struct {
+    pub const SLOTS = 64;
+    const BYTES_MAX: usize = 512 << 10;
+
+    context: CacheContext = .{},
+    initialized: bool = false,
+    slots: [SLOTS]CachedRow = @splat(.{}),
+    output: std.ArrayList(u8) = .empty,
+    lines: std.ArrayList(CachedLine) = .empty,
+    cells: std.ArrayList(CachedCell) = .empty,
+    cell_text: std.ArrayList(u8) = .empty,
+    link_bytes: std.ArrayList(u8) = .empty,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    invalidations: u64 = 0,
+
+    pub fn deinit(cache: *RowCache, gpa: Allocator) void {
+        cache.output.deinit(gpa);
+        cache.lines.deinit(gpa);
+        cache.cells.deinit(gpa);
+        cache.cell_text.deinit(gpa);
+        cache.link_bytes.deinit(gpa);
+        cache.* = .{};
+    }
+
+    pub fn clear(cache: *RowCache) void {
+        cache.slots = @splat(.{});
+        cache.output.clearRetainingCapacity();
+        cache.lines.clearRetainingCapacity();
+        cache.cells.clearRetainingCapacity();
+        cache.cell_text.clearRetainingCapacity();
+        cache.link_bytes.clearRetainingCapacity();
+    }
+
+    pub fn sync_context(cache: *RowCache, ctx: CacheContext) void {
+        if (!cache.initialized) {
+            cache.context = ctx;
+            cache.initialized = true;
+            return;
+        }
+        if (!cache.context.eql(ctx)) {
+            cache.clear();
+            cache.context = ctx;
+            cache.invalidations += 1;
+        }
+    }
+
+    fn lookup(cache: *const RowCache, item: u32, fingerprint: u64) ?*const CachedRow {
+        const slot = &cache.slots[item % SLOTS];
+        if (slot.valid and slot.item == item and slot.fingerprint == fingerprint) return slot;
+        return null;
+    }
+
+    fn store(
+        cache: *RowCache,
+        gpa: Allocator,
+        item: u32,
+        fingerprint: u64,
+        src: *const Lines,
+    ) Allocator.Error!void {
+        const out_bytes = src.output.writer.buffered();
+        const used = cache.output.items.len + cache.cell_text.items.len +
+            cache.link_bytes.items.len;
+        if (used + out_bytes.len + src.cell_text.items.len > BYTES_MAX) {
+            cache.clear();
+            cache.invalidations += 1;
+        }
+        if (out_bytes.len + src.cell_text.items.len > BYTES_MAX) return;
+        const output_start: u32 = @intCast(cache.output.items.len);
+        const lines_start: u32 = @intCast(cache.lines.items.len);
+        const cells_start: u32 = @intCast(cache.cells.items.len);
+        const cell_text_start: u32 = @intCast(cache.cell_text.items.len);
+        try cache.output.appendSlice(gpa, out_bytes);
+        try cache.cell_text.appendSlice(gpa, src.cell_text.items);
+        for (src.lines.items) |line| {
+            try cache.lines.append(gpa, .{ .end = line.end, .cells_end = line.cells_end });
+        }
+        for (src.cells.items) |cell| {
+            var link_start: u32 = 0;
+            var link_len: u16 = 0;
+            if (cell.link.len > 0 and cell.link.len <= std.math.maxInt(u16)) {
+                link_start = @intCast(cache.link_bytes.items.len);
+                link_len = @intCast(cell.link.len);
+                try cache.link_bytes.appendSlice(gpa, cell.link);
+            }
+            try cache.cells.append(gpa, .{
+                .x = cell.x,
+                .text_start = cell.text_start,
+                .text_len = cell.text_len,
+                .style = cell.style,
+                .link_start = link_start,
+                .link_len = link_len,
+            });
+        }
+        cache.slots[item % SLOTS] = .{
+            .valid = true,
+            .item = item,
+            .fingerprint = fingerprint,
+            .output_start = output_start,
+            .output_len = @intCast(out_bytes.len),
+            .lines_start = lines_start,
+            .lines_len = @intCast(src.lines.items.len),
+            .cells_start = cells_start,
+            .cells_len = @intCast(src.cells.items.len),
+            .cell_text_start = cell_text_start,
+            .cell_text_len = @intCast(src.cell_text.items.len),
+        };
+    }
+
+    fn emit(cache: *const RowCache, entry: *const CachedRow, dst: *Lines, item: u32) !void {
+        const arena = dst.output.allocator;
+        const base_out: u32 = @intCast(dst.output.writer.end);
+        const base_cells: u32 = @intCast(dst.cells.items.len);
+        const base_text: u32 = @intCast(dst.cell_text.items.len);
+        const out_slice = cache.output.items[entry.output_start..][0..entry.output_len];
+        try dst.output.writer.writeAll(out_slice);
+        const text_slice = cache.cell_text.items[entry.cell_text_start..][0..entry.cell_text_len];
+        try dst.cell_text.appendSlice(arena, text_slice);
+        const cached_cells = cache.cells.items[entry.cells_start..][0..entry.cells_len];
+        try dst.cells.ensureUnusedCapacity(arena, cached_cells.len);
+        for (cached_cells) |cell| {
+            const link = if (cell.link_len > 0)
+                cache.link_bytes.items[cell.link_start..][0..cell.link_len]
+            else
+                "";
+            dst.cells.appendAssumeCapacity(.{
+                .x = cell.x,
+                .text_start = base_text + cell.text_start,
+                .text_len = cell.text_len,
+                .style = cell.style,
+                .link = link,
+            });
+        }
+        const cached_lines = cache.lines.items[entry.lines_start..][0..entry.lines_len];
+        try dst.lines.ensureUnusedCapacity(arena, cached_lines.len);
+        for (cached_lines, 0..) |line, part| {
+            dst.lines.appendAssumeCapacity(.{
+                .end = base_out + line.end,
+                .cells_end = base_cells + line.cells_end,
+                .key = .{ .item = item, .part = @intCast(part) },
+            });
+        }
+        dst.key = .{ .item = item, .part = entry.lines_len };
+        dst.column = 0;
+        dst.style = .{};
+        dst.active_link = "";
+    }
+};
+
 exported: ?Key = null,
 session_serial: u32 = 0,
+row_cache: RowCache = .{},
+
+pub fn deinit(screen: *Screen, gpa: Allocator) void {
+    screen.row_cache.deinit(gpa);
+}
 
 fn row_bytes(row: timeline.RowView) usize {
     return @min(row.body.len, BODY_BYTES_MAX) + @min(row.extra.len, BODY_BYTES_MAX) + 512;
+}
+
+fn hash_str(h: *std.hash.Wyhash, s: []const u8) void {
+    const len: u64 = s.len;
+    h.update(std.mem.asBytes(&len));
+    h.update(s);
+}
+
+fn hash_row_fields(h: *std.hash.Wyhash, row: timeline.RowView) void {
+    h.update(std.mem.asBytes(&row.index));
+    const kind = @backingInt(row.kind);
+    const state = @backingInt(row.state);
+    h.update(std.mem.asBytes(&kind));
+    h.update(std.mem.asBytes(&state));
+    hash_str(h, row.id);
+    hash_str(h, row.title);
+    hash_str(h, row.body);
+    hash_str(h, row.extra);
+    hash_str(h, row.block);
+    hash_str(h, row.subject);
+    hash_str(h, row.patch);
+    hash_str(h, row.tool_verb);
+    hash_str(h, row.executed);
+    h.update(std.mem.sliceAsBytes(row.body_code));
+    h.update(std.mem.sliceAsBytes(row.block_code));
+    h.update(std.mem.sliceAsBytes(row.patch_code));
+    switch (row.detail) {
+        .tool => |t| {
+            h.update(&.{1});
+            const verb = @backingInt(t.verb);
+            const block_kind = @backingInt(t.block_kind);
+            h.update(std.mem.asBytes(&verb));
+            h.update(std.mem.asBytes(&block_kind));
+            h.update(std.mem.asBytes(&t.retained));
+            h.update(std.mem.asBytes(&t.duration_ms));
+            h.update(std.mem.asBytes(&t.parent));
+            h.update(std.mem.asBytes(&t.depth));
+            h.update(std.mem.asBytes(&t.is_message));
+        },
+        .command => |cmd| {
+            h.update(&.{2});
+            h.update(std.mem.asBytes(&cmd.exit));
+            h.update(std.mem.asBytes(&cmd.exclude));
+            h.update(std.mem.asBytes(&cmd.bypass));
+        },
+        .compaction => |comp| {
+            h.update(&.{3});
+            h.update(std.mem.asBytes(&comp.tokens_before));
+            h.update(std.mem.asBytes(&comp.tokens_after));
+            const red = @backingInt(comp.reduction_kind);
+            h.update(std.mem.asBytes(&red));
+        },
+        .notice => |notice| {
+            h.update(&.{4});
+            const level = @backingInt(notice.level);
+            const code = @backingInt(notice.code);
+            h.update(std.mem.asBytes(&level));
+            h.update(std.mem.asBytes(&code));
+        },
+        else => h.update(&.{0}),
+    }
+}
+
+/// Computes a content fingerprint for `row` (and any nested tool children). Returns null when the
+/// row or any of its nested children is still live (`running` / `pending`) and must not be cached.
+fn row_cache_fingerprint(
+    source: *const timeline.Timeline,
+    row: timeline.RowView,
+    count: u32,
+) ?u64 {
+    if (row.state == .running or row.state == .pending) return null;
+    var h = std.hash.Wyhash.init(0);
+    hash_row_fields(&h, row);
+    if (row.kind == .tool_call) {
+        var nested: usize = 0;
+        for (row.index + 1..count) |idx| {
+            const child = source.row(@intCast(idx));
+            if (child.kind != .tool_call or child.detail != .tool) continue;
+            const parent = child.detail.tool.parent.get() orelse continue;
+            if (parent != row.index) continue;
+            if (child.state == .running or child.state == .pending) return null;
+            hash_row_fields(&h, child);
+            nested += 1;
+            if (nested >= NESTED_CHILDREN_MAX) break;
+        }
+    }
+    return h.final();
 }
 
 /// A tool call drawn inside its parent's card.
@@ -557,6 +837,7 @@ fn nested_child(row: timeline.RowView, first: u32) bool {
 /// Lays out the last rows: `lines_wanted` lines at least, and the lines `spool` may still
 /// send to the scrollback. Returns the first row that may still change.
 fn layout_chat(
+    screen: *Screen,
     lines: *Lines,
     app: *const App,
     now_s: i64,
@@ -579,10 +860,20 @@ fn layout_chat(
             stable_end = @min(stable_end, row.index);
         }
     }
+    screen.row_cache.sync_context(.{
+        .session_serial = app.session_serial,
+        .width = lines.width,
+        .method = lines.method,
+        .depth = lines.depth,
+        .theme_preset = app.theme_preset,
+        .tools_expanded = app.tools_expanded,
+        .thinking_shown = app.thinking_shown,
+        .subagent_transcript = app.subagents.open and app.subagents.view == .transcript,
+    });
     const now_ms = now_s * 1000;
     // Measure the rows from the end: the rows above the start would not show.
-    const gpa = lines.output.allocator;
-    var measure = Lines.init(gpa, lines.width, lines.method, lines.depth, lines.palette);
+    const arena = lines.output.allocator;
+    var measure = Lines.init(arena, lines.width, lines.method, lines.depth, lines.palette);
     const lines_max = lines_wanted + SCROLLBACK_LINES_MAX;
     var start = count;
     var measured: u32 = 0;
@@ -598,13 +889,33 @@ fn layout_chat(
         start -= 1;
         const row = source.row(start);
         if (nested_child(row, first)) continue;
+        const fp = if (start < stable_end) row_cache_fingerprint(source, row, count) else null;
+        if (fp) |fingerprint| {
+            if (screen.row_cache.lookup(row.index, fingerprint)) |cached| {
+                measured += cached.lines_len;
+                continue;
+            }
+        }
         measure.reset();
+        measure.key = .{ .item = row.index, .part = 0 };
         try draw_row(&measure, app, row, first, count, now_ms);
+        if (fp) |fingerprint| {
+            try screen.row_cache.store(app.gpa, row.index, fingerprint, &measure);
+        }
         measured += @intCast(measure.lines.items.len);
     }
     for (start..count) |index| {
         const row = source.row(@intCast(index));
         if (nested_child(row, first)) continue;
+        const fp = if (index < stable_end) row_cache_fingerprint(source, row, count) else null;
+        if (fp) |fingerprint| {
+            if (screen.row_cache.lookup(row.index, fingerprint)) |cached| {
+                try screen.row_cache.emit(cached, lines, row.index);
+                screen.row_cache.hits += 1;
+                continue;
+            }
+        }
+        screen.row_cache.misses += 1;
         lines.key = .{ .item = row.index, .part = 0 };
         try draw_row(lines, app, row, first, count, now_ms);
     }
@@ -620,7 +931,6 @@ fn layout_chat(
     }
     return stable_end;
 }
-
 fn draw_row(
     lines: *Lines,
     app: *const App,
@@ -2250,6 +2560,35 @@ fn clip_path_start(path: []const u8, max_cols: u16, buf: *[1024]u8) []const u8 {
     return std.mem.print(buf, "…{s}", .{path[start..]}) catch path;
 }
 
+/// Formats session token totals (input, output, cache read, cache write) for footer line 2.
+pub fn format_footer_tokens(stats: *const status_file.Status, buf: []u8) []const u8 {
+    if (stats.input <= 0 and stats.output <= 0 and
+        stats.cache_read <= 0 and stats.cache_write <= 0)
+    {
+        return "";
+    }
+    var in_buf: [usage_format.TEXT_MAX]u8 = undefined;
+    var out_buf: [usage_format.TEXT_MAX]u8 = undefined;
+    var tw: Writer = .fixed(buf);
+    buf_print(&tw, "↑{s} ↓{s}", .{
+        usage_format.tokens(&in_buf, @intCast(@max(0, stats.input))),
+        usage_format.tokens(&out_buf, @intCast(@max(0, stats.output))),
+    });
+    if (stats.cache_read > 0) {
+        var cache_buf: [usage_format.TEXT_MAX]u8 = undefined;
+        buf_print(&tw, " R{s}", .{
+            usage_format.tokens(&cache_buf, @intCast(@max(0, stats.cache_read))),
+        });
+    }
+    if (stats.cache_write > 0) {
+        var write_buf: [usage_format.TEXT_MAX]u8 = undefined;
+        buf_print(&tw, " W{s}", .{
+            usage_format.tokens(&write_buf, @intCast(@max(0, stats.cache_write))),
+        });
+    }
+    return tw.buffered();
+}
+
 fn footer_two_line(lines: *Lines, app: *const App) !void {
     const bg = lines.palette.surface;
     const stats = &app.status;
@@ -2327,26 +2666,12 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     // Footer Line 2: tokens, cost, context %, usage meter, and (provider) model · effort.
     const sep: []const u8 = if (full_width >= 48) "  " else " ";
     var need_sep = false;
-
-    if (stats.input > 0 or stats.output > 0 or stats.cache_read > 0) {
-        var in_buf: [usage_format.TEXT_MAX]u8 = undefined;
-        var out_buf: [usage_format.TEXT_MAX]u8 = undefined;
-        var tok_buf: [96]u8 = undefined;
-        var tw: Writer = .fixed(&tok_buf);
-        buf_print(&tw, "↑{s} ↓{s}", .{
-            usage_format.tokens(&in_buf, @intCast(@max(0, stats.input))),
-            usage_format.tokens(&out_buf, @intCast(@max(0, stats.output))),
-        });
-        if (stats.cache_read > 0) {
-            var cache_buf: [usage_format.TEXT_MAX]u8 = undefined;
-            buf_print(&tw, " R{s}", .{
-                usage_format.tokens(&cache_buf, @intCast(@max(0, stats.cache_read))),
-            });
-        }
-        try lines.put(tw.buffered(), .{ .fg = lines.palette.muted, .bg = bg }, false);
+    var tok_buf: [128]u8 = undefined;
+    const tok_text = format_footer_tokens(stats, &tok_buf);
+    if (tok_text.len > 0) {
+        try lines.put(tok_text, .{ .fg = lines.palette.muted, .bg = bg }, false);
         need_sep = true;
     }
-
     var cost_buf: [usage_format.TEXT_MAX]u8 = undefined;
     const cost_text = app.format_cost(&cost_buf);
     if (need_sep) try lines.put(sep, .{ .bg = bg }, false);
@@ -2537,7 +2862,7 @@ pub fn draw(
                 app.page_rows = @max(1, body_rows);
                 const drawer = &app.subagents;
                 const wanted: u32 = body_rows + @as(u32, drawer.scroll) + VIEW_MARGIN_LINES;
-                _ = try layout_chat(&chat, app, now_s, wanted, .off);
+                _ = try layout_chat(screen, &chat, app, now_s, wanted, .off);
                 const count = chat.lines.items.len;
                 drawer.scroll = @intCast(@min(drawer.scroll, count -| body_rows));
                 const end = count - drawer.scroll;
@@ -2563,7 +2888,7 @@ pub fn draw(
         else
             .all;
         const wanted: u32 = chat_rows + @as(u32, @intCast(app.page_offset)) + VIEW_MARGIN_LINES;
-        const stable_end = try layout_chat(&chat, app, now_s, wanted, spool_from);
+        const stable_end = try layout_chat(screen, &chat, app, now_s, wanted, spool_from);
         const count = chat.lines.items.len;
         if (popup_rows == 0) {
             const tail_start = count -| area_above_prompt;
@@ -2639,6 +2964,10 @@ fn paint_lines(back: *cells.Buffer, lines: *const Lines, first: usize, end: usiz
                 continue;
             }
             const bytes = lines.cell_text.items[cell.text_start..][0..cell.text_len];
+            if (bytes.len == 1 and bytes[0] >= 0x20 and bytes[0] < 0x7f) {
+                back.put(cell.x, y, .codepoint(bytes[0]), 1, style);
+                continue;
+            }
             var segmenter: cells.Segmenter = .{ .text = bytes, .method = lines.method };
             const grapheme = segmenter.next() orelse continue;
             back.put_grapheme(cell.x, y, &grapheme, style);
@@ -2650,4 +2979,93 @@ pub fn finish(terminal: *tty.Tty, height: u16) tty.Error!void {
     try at(terminal, height -| 1, 0);
     try terminal.write("\r\n");
     try terminal.flush();
+}
+
+test "tui screen: row render cache hits on unchanged lines and invalidates on context change" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    try app.timeline.load(arena, .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "s_cache", .title = "Cache", .status = .idle, .last_seq = 2 },
+        .items = &.{
+            .{
+                .id = "u1",
+                .kind = .user_message,
+                .status = .completed,
+                .data = .{ .object = blk: {
+                    var obj: std.json.ObjectMap = .empty;
+                    try obj.put(arena, "text", .{
+                        .string = "Summarize **changes** in `screen.zig`",
+                    });
+                    break :blk obj;
+                } },
+            },
+            .{
+                .id = "a1",
+                .kind = .agent_message,
+                .status = .completed,
+                .data = .{ .object = blk: {
+                    var obj: std.json.ObjectMap = .empty;
+                    try obj.put(arena, "text", .{
+                        .string = "Done with [link](https://example.com).",
+                    });
+                    break :blk obj;
+                } },
+            },
+        },
+    });
+
+    var screen: Screen = .{};
+    defer screen.deinit(gpa);
+    const pal = theme.palette(app.theme_preset);
+
+    // Frame 1: measure pass populates cache, emit pass hits it immediately.
+    var first_lines = Lines.init(arena, 79, .grapheme_cluster, .truecolor, pal);
+    _ = try layout_chat(&screen, &first_lines, &app, 100, 20, .off);
+    try testing.expect(screen.row_cache.hits >= 2);
+    try testing.expectEqual(@as(u64, 0), screen.row_cache.invalidations);
+    const first_bytes = try arena.dupe(u8, first_lines.output.writer.buffered());
+
+    // Frame 2 (unchanged viewport): hits cache again with identical rendered bytes.
+    const hits_after_first = screen.row_cache.hits;
+    var second_lines = Lines.init(arena, 79, .grapheme_cluster, .truecolor, pal);
+    _ = try layout_chat(&screen, &second_lines, &app, 101, 20, .off);
+    try testing.expect(screen.row_cache.hits > hits_after_first);
+    try testing.expectEqual(@as(u64, 0), screen.row_cache.invalidations);
+    try testing.expectEqualStrings(first_bytes, second_lines.output.writer.buffered());
+
+    // Width change invalidates cache cleanly.
+    var narrow_lines = Lines.init(arena, 40, .grapheme_cluster, .truecolor, pal);
+    _ = try layout_chat(&screen, &narrow_lines, &app, 102, 20, .off);
+    try testing.expectEqual(@as(u64, 1), screen.row_cache.invalidations);
+
+    // tools_expanded toggle invalidates cache cleanly.
+    app.tools_expanded = true;
+    var expanded_lines = Lines.init(arena, 40, .grapheme_cluster, .truecolor, pal);
+    _ = try layout_chat(&screen, &expanded_lines, &app, 103, 20, .off);
+    try testing.expectEqual(@as(u64, 2), screen.row_cache.invalidations);
+}
+
+test "tui screen: format_footer_tokens formats input, output, cache read and cache write" {
+    const testing = std.testing;
+    var buf: [128]u8 = undefined;
+    var st: status_file.Status = .{};
+    try testing.expectEqualStrings("", format_footer_tokens(&st, &buf));
+
+    st.input = 12_500;
+    st.output = 1_400;
+    st.cache_read = 8_000;
+    try testing.expectEqualStrings("↑12.5K ↓1.4K R8.0K", format_footer_tokens(&st, &buf));
+
+    st.cache_write = 3_200;
+    try testing.expectEqualStrings("↑12.5K ↓1.4K R8.0K W3.2K", format_footer_tokens(&st, &buf));
+
+    st = .{ .cache_write = 500 };
+    try testing.expectEqualStrings("↑0 ↓0 W500", format_footer_tokens(&st, &buf));
 }

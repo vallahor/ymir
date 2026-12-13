@@ -239,6 +239,26 @@ test "tui diff: color depth from the environment and the downsample" {
     try expectEqual(Depth.truecolor, diff.depth_from_environment("", null, "xterm", "ghostty"));
     try expectEqual(Depth.palette_256, diff.depth_from_environment(null, null, "xterm-256color", null));
     try expectEqual(Depth.palette_16, diff.depth_from_environment(null, null, "xterm", null));
+    // GNU screen falls back to 256 colors unless COLORTERM explicitly requests truecolor, even
+    // when an outer terminal's TERM_PROGRAM is inherited.
+    try expectEqual(Depth.palette_256, diff.depth_from_environment(null, null, "screen", null));
+    try expectEqual(
+        Depth.palette_256,
+        diff.depth_from_environment(null, null, "screen", "ghostty"),
+    );
+    try expectEqual(
+        Depth.palette_256,
+        diff.depth_from_environment(null, null, "screen.xterm-256color", "WezTerm"),
+    );
+    try expectEqual(
+        Depth.palette_256,
+        diff.depth_from_environment(null, null, "screen-256color", "iTerm.app"),
+    );
+    try expectEqual(
+        Depth.truecolor,
+        diff.depth_from_environment(null, "truecolor", "screen-256color", null),
+    );
+    try expectEqual(Depth.none, diff.depth_from_environment("1", "truecolor", "screen", null));
     // The setting forces a depth; an unknown value is null, and the caller refuses it.
     try expectEqual(@as(?Depth, .truecolor), diff.depth_from_setting("truecolor"));
     try expectEqual(@as(?Depth, .palette_256), diff.depth_from_setting("256"));
@@ -593,4 +613,38 @@ test "tui model: rule 4 at the clip edge and the last column" {
     try model.frame();
     _ = model.back.write_text(5, 0, "x", .{}, .grapheme_cluster);
     try model.frame();
+}
+
+test "tui cells: ASCII display-width fast-path matches segmenter and handles capped widths" {
+    try std.testing.expect(cells.is_printable_ascii(""));
+    try std.testing.expect(cells.is_printable_ascii("hello, world! ~09"));
+    try std.testing.expect(!cells.is_printable_ascii("hello\n"));
+    try std.testing.expect(!cells.is_printable_ascii("a\x1bb"));
+    try std.testing.expect(!cells.is_printable_ascii("café"));
+
+    const samples = [_][]const u8{
+        "",
+        "hello world",
+        "path/to/file_01.zig:42",
+        "a日e\u{301}b",
+        "hi\x1b[31mred\n",
+        "\u{1f469}\u{200d}\u{1f4bb} ok",
+    };
+    for ([_]WidthMethod{ .grapheme_cluster, .wcwidth, .explicit }) |method| {
+        for (samples) |sample| {
+            var seg: cells.Segmenter = .{ .text = sample, .method = method };
+            var expected: u32 = 0;
+            while (seg.next()) |g| expected += g.width;
+            try expectEqual(expected, cells.display_width(sample, method));
+            try expectEqual(expected, cells.display_width_capped(sample, method, 80));
+        }
+    }
+    // Capped width stops once width > cap on pure ASCII and mixed text alike.
+    try expectEqual(@as(u32, 6), cells.display_width_capped("abcdefghij", .grapheme_cluster, 5));
+    try expectEqual(@as(u32, 5), cells.display_width_capped("abcde", .grapheme_cluster, 5));
+    try expectEqual(
+        @as(u32, 6),
+        cells.display_width_capped("abcde\u{301}xyz", .grapheme_cluster, 5),
+    );
+    try expectEqual(@as(u32, 5), cells.display_width_capped("abcde\u{301}", .grapheme_cluster, 5));
 }

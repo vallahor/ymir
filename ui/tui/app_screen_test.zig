@@ -3742,7 +3742,7 @@ fn answer_find(
     return error.FindNotSeen;
 }
 
-test "tui mention_shell: 80x24 @ picker, @path:sym, !cmd, Esc interrupt, !! forbidden" {
+test "tui mention_shell: 80x24 @ picker, @path:sym, !cmd, Esc interrupt, !cmd forbidden" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     var rig: RequestRig = undefined;
@@ -3798,15 +3798,15 @@ test "tui mention_shell: 80x24 @ picker, @path:sym, !cmd, Esc interrupt, !! forb
         "\"output\":\"hi from the shell\",\"exit\":130}}"));
     try rig.wait_for("exit 130");
 
-    // `!!ls` keeps its output out of the context; a forbidden reply shows as a notice.
-    try write_all(master, "!!ls\r");
-    const hidden = try request(rig.peer, arena, .@"command/exec");
-    try testing.expectEqualStrings("ls", hidden.params.object.get("command").?.string);
-    try testing.expectEqual(true, hidden.params.object.get("exclude").?.bool);
-    try respond_error(rig.peer, hidden.id, "forbidden", MENTION_FORBIDDEN);
+    // A forbidden `!ls` reply shows as a notice and keeps the refused command in the prompt.
+    try write_all(master, "!ls\r");
+    const refused = try request(rig.peer, arena, .@"command/exec");
+    try testing.expectEqualStrings("ls", refused.params.object.get("command").?.string);
+    try testing.expectEqual(false, refused.params.object.get("exclude").?.bool);
+    try respond_error(rig.peer, refused.id, "forbidden", MENTION_FORBIDDEN);
     try rig.wait_for(MENTION_FORBIDDEN);
     // The refused command stays in the prompt.
-    try expect_prompt(&rig, "!!ls");
+    try expect_prompt(&rig, "!ls");
     try write_all(master, "\x15");
     try expect_prompt(&rig, "");
     try rig.quit();
@@ -3971,5 +3971,36 @@ test "tui cli: 80x24 --model and --thinking open TUI with applied settings in fo
     try testing.expect(std.mem.find(u8, grid, "claude-sonnet-4-6") != null or
         std.mem.find(u8, grid, "Sonnet 4.6") != null);
     try testing.expect(std.mem.find(u8, grid, "high") != null);
+    try rig.quit();
+}
+
+test "tui autocomplete: Alt+Enter applies @ mention completion before queueing" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{ .methods = MENTION_METHODS });
+    defer rig.deinit();
+    const master = rig.pty.master;
+
+    // Start a turn so the session is busy and Alt+Enter queues follow-ups.
+    try write_all(master, "working\r");
+    try rig.expect_turn("working", "steer");
+
+    // Type an @ mention while busy, wait for the completion popup, then press Alt+Enter:
+    // the highlighted completion applies first before queueing the prompt.
+    try write_all(master, "check @main");
+    _ = try answer_find(&rig, .@"x-ymir/files/find", "main", MENTION_FILES);
+    try rig.wait_for("ui/tui/main.zig");
+    try write_all(master, "\x1b\r");
+    try rig.expect_turn("check @ui/tui/main.zig ", "queue");
+    try expect_prompt(&rig, "");
+
+    // Shift+Backspace and Shift+Delete work in the prompt editor (Kitty CSI-u and modifyOtherKeys).
+    try write_all(master, "abcd\x1b[127;2u\x1b[D\x1b[3;2u");
+    try expect_prompt(&rig, "ab");
+    try write_all(master, "\x1b[27;2;127~");
+    try expect_prompt(&rig, "a");
+    try write_all(master, "\x15");
+    try expect_prompt(&rig, "");
     try rig.quit();
 }

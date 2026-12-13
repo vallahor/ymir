@@ -105,11 +105,16 @@ fn run_subcommand(init: std.process.Init, sub: tui.cli.SubcommandCall) !u8 {
             argv[0] = server_path;
             argv[1] = @tagName(sub.kind);
             @memcpy(argv[2..], sub.args);
+            var child_env = try tui.renderer.child_env_without_resume_token(
+                arena,
+                init.environ_map,
+            );
             var child = std.process.spawn(io, .{
                 .argv = argv,
                 .stdin = .inherit,
                 .stdout = .inherit,
                 .stderr = .inherit,
+                .environ_map = &child_env,
             }) catch |err| {
                 return fail(err_out, "ymir: cannot start {s}: {t}\n", .{ server_path, err });
             };
@@ -202,11 +207,14 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = try discover.server_next_to_self(io, &server_buffer);
 
+    var child_env = try tui.renderer.child_env_without_resume_token(gpa, init.environ_map);
+    defer child_env.deinit();
+
     var client: Client = try .init(gpa, io, .{ .name = "ymir" });
     defer client.deinit();
     var diagnostics: discover.StartDiagnostics = .{};
     _ = discover.connect_or_start(&client, io, socket_path, .{
-        .environ_map = init.environ_map,
+        .environ_map = &child_env,
         .server_path = server_path,
         .args = &.{ "--project", cwd },
         .diagnostics = &diagnostics,
@@ -269,9 +277,14 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
         tui.diff.depth_from_setting(setting) orelse env_depth
     else
         env_depth;
+    const osc_status = tui.renderer.osc_status_enabled(
+        init.environ_map.get("NO_COLOR"),
+        init.environ_map.get("TERM"),
+    );
     var renderer: Renderer = undefined;
-    try renderer.init(gpa, io, 1, 1, .{ .depth = depth });
+    try renderer.init(gpa, io, 1, 1, .{ .depth = depth, .osc_status = osc_status });
     defer renderer.deinit();
+    renderer.set_resume_token(init.environ_map.get(tui.renderer.OSC7577_ENV));
     try renderer.open_terminal(.{ .alternate_screen = false, .mouse = false });
     try open_log(io, socket_path);
     defer close_log();
@@ -279,6 +292,7 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
     const external: ExternalEditor = .{
         .command = init.environ_map.get("VISUAL") orelse init.environ_map.get("EDITOR"),
         .folder = std.fs.path.dirname(socket_path) orelse return error.NoLogFolder,
+        .environ_map = &child_env,
     };
     return switch (try app_loop(&renderer, &app, &client, &arena_state, external)) {
         .quit => 0,
@@ -348,9 +362,9 @@ fn signal_terminal(renderer: *Renderer, app: *App) void {
     var buffer: [tui.renderer.TITLE_BYTES_MAX]u8 = undefined;
     renderer.title_set(app.window_title(&buffer));
     if (app.take_alert()) |alert| renderer.notify(app.alert_text(alert, &buffer));
+    renderer.blocked_set(app.blocked_kind());
     renderer.progress_set(app.busy);
 }
-
 fn draw_frame(
     screen: *tui.Screen,
     arena: std.mem.Allocator,
@@ -358,7 +372,7 @@ fn draw_frame(
     app: *App,
     clock: ymir_client.ProviderUsage.Clock,
 ) !void {
-    try screen.draw(
+    screen.draw(
         arena,
         &renderer.terminal.?,
         app,
@@ -369,7 +383,10 @@ fn draw_frame(
         renderer.options.depth,
         @divFloor(clock.unix_ms, 1000),
         clock.elapsed_ms,
-    );
+    ) catch |err| switch (err) {
+        error.TerminalLost => renderer.input_ended = true,
+        else => return err,
+    };
 }
 
 /// The host is closing: one last frame shows the notice, then the loop ends.
@@ -381,7 +398,11 @@ fn leave(
     client: *Client,
 ) !void {
     try draw_frame(screen, arena, renderer, app, ymir_client.ProviderUsage.Clock.read(client.io));
-    try tui.Screen.finish(&renderer.terminal.?, renderer.front.rows);
+    if (renderer.input_ended) return;
+    tui.Screen.finish(&renderer.terminal.?, renderer.front.rows) catch |err| switch (err) {
+        error.TerminalLost => renderer.input_ended = true,
+        else => return err,
+    };
 }
 
 const LoopEnd = enum { quit, start_failed, host_lost };
@@ -392,8 +413,9 @@ const ExternalEditor = struct {
     command: ?[]const u8,
     /// The host's run folder, next to the log: only the owner reads it.
     folder: []const u8,
+    /// Child process environment with `OSC7577_TOKEN` stripped.
+    environ_map: *const std.process.Environ.Map,
 };
-
 const PROMPT_FILE_PREFIX = "ymir-tui-prompt-";
 
 /// Ctrl+G: the prompt goes to a file, the editor gets the terminal, and the file it wrote
@@ -424,12 +446,15 @@ fn edit_externally(
     // `sh` splits the command as a shell does: `$VISUAL` may hold arguments.
     const script = try std.mem.concat(arena, u8, &.{ command, " \"$1\"" });
     const term = run: {
+        renderer.emit_resume(.@"suspend");
         tui.tty.restore();
         // The editor may draw anywhere: the next frame draws the whole screen.
         defer renderer.clear_next = true;
+        defer renderer.emit_resume(.@"resume");
         defer if (!tui.tty.take_back()) std.log.warn("raw mode after the editor failed", .{});
         var child = std.process.spawn(io, .{
             .argv = &.{ "/bin/sh", "-c", script, "ymir-tui", path },
+            .environ_map = external.environ_map,
         }) catch |err| {
             std.log.warn("editor: {t}", .{err});
             break :run null;
@@ -534,12 +559,12 @@ fn app_loop(
     external: ExternalEditor,
 ) !LoopEnd {
     var screen: tui.Screen = .{};
+    defer screen.deinit(app.gpa);
     const terminal = &renderer.terminal.?;
     var link: Link = .up;
     // The activity frame drawn last: a new tick of the running turn draws again.
     var drawn_tick: ?u64 = null;
     while (!renderer.input_ended) {
-        defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
         var again = false;
         const relinked = try relink(app, client, arena, &link);
@@ -553,7 +578,7 @@ fn app_loop(
             return .quit;
         }
         if (app.start_state == .failed) {
-            try tui.Screen.finish(terminal, renderer.front.rows);
+            finish_ignoring_loss(terminal, renderer.front.rows) catch |err| return err;
             return .start_failed;
         }
         const events = &renderer.event_list;
@@ -572,11 +597,19 @@ fn app_loop(
             switch (outcome) {
                 .stay => {},
                 .quit => {
-                    try tui.Screen.finish(terminal, renderer.front.rows);
+                    try finish_ignoring_loss(terminal, renderer.front.rows);
                     return .quit;
                 },
                 .edit_externally => try edit_externally(renderer, app, client.io, arena, external),
-                .copy_reply => if (app.last_reply()) |reply| renderer.clipboard_set(reply),
+                .copy_reply => if (app.last_reply()) |reply| {
+                    renderer.clipboard_set(reply);
+                    tui.renderer.clipboard_copy_wayland(
+                        client.io,
+                        arena,
+                        external.environ_map,
+                        reply,
+                    );
+                },
             }
         }
         events.clear();
@@ -587,7 +620,7 @@ fn app_loop(
             return .quit;
         }
         if (app.start_state == .failed) {
-            try tui.Screen.finish(terminal, renderer.front.rows);
+            try finish_ignoring_loss(terminal, renderer.front.rows);
             return .start_failed;
         }
         signal_terminal(renderer, app);
@@ -601,6 +634,7 @@ fn app_loop(
         const ticked = turn_tick != drawn_tick;
         if (redraw or updated or usage_changed or ticked) {
             try draw_frame(&screen, arena, renderer, app, clock);
+            if (renderer.input_ended) return .quit;
             renderer.clear_next = false;
             drawn_tick = turn_tick;
         }
@@ -632,6 +666,12 @@ fn app_loop(
     }
     return .quit;
 }
+fn finish_ignoring_loss(terminal: *tui.tty.Tty, rows: u16) tui.tty.Error!void {
+    tui.Screen.finish(terminal, rows) catch |err| switch (err) {
+        error.TerminalLost => {},
+        else => return err,
+    };
+}
 
 /// Print the events until Ctrl+C or q.
 fn inspect_events(gpa: std.mem.Allocator, io: std.Io) !void {
@@ -652,31 +692,50 @@ fn inspect_events(gpa: std.mem.Allocator, io: std.Io) !void {
         const now_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
         var timeout_ms: ?u32 = null;
         if (parser.deadline_ms()) |deadline| timeout_ms = @intCast(std.math.clamp(deadline - now_ms, 0, 1000));
-        const ready = try terminal.wait(timeout_ms, &.{});
+        const ready = terminal.wait(timeout_ms, &.{}) catch |err| switch (err) {
+            error.TerminalLost => return,
+            else => return err,
+        };
+        if (ready.hangup) return;
         const woke_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
         if (ready.input) {
             // The terminal is gone: nothing more comes.
             const count = (try terminal.read(&read_buffer)) orelse return;
             try parser.feed(gpa, read_buffer[0..count], woke_ms, &events);
         }
-        if (ready.resize) try append_size(gpa, &terminal, &events);
+        if (ready.resize) append_size(gpa, &terminal, &events) catch |err| switch (err) {
+            error.TerminalLost => return,
+            else => return err,
+        };
         try parser.flush(gpa, woke_ms, &events);
         for (parser.take_replies()) |reply| {
             var w: std.Io.Writer = .fixed(&line_buffer);
             try write_reply(&w, reply);
             try w.writeAll("\r\n");
-            try terminal.write(w.buffered());
+            terminal.write(w.buffered()) catch |err| switch (err) {
+                error.TerminalLost => return,
+                else => return err,
+            };
         }
         var quit = false;
         for (events.events.items, 0..) |item, index| {
             var w: std.Io.Writer = .fixed(&line_buffer);
             events.describe(@intCast(index), &w) catch {};
-            try terminal.write(w.buffered());
-            try terminal.write("\r\n");
+            terminal.write(w.buffered()) catch |err| switch (err) {
+                error.TerminalLost => return,
+                else => return err,
+            };
+            terminal.write("\r\n") catch |err| switch (err) {
+                error.TerminalLost => return,
+                else => return err,
+            };
             if (is_quit(item.data)) quit = true;
         }
         events.clear();
-        try terminal.flush();
+        terminal.flush() catch |err| switch (err) {
+            error.TerminalLost => return,
+            else => return err,
+        };
         if (quit) return;
     }
 }

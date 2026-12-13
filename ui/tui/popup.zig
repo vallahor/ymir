@@ -60,6 +60,7 @@ pub const ResumePicker = struct {
     filter_len: u16 = 0,
     rename_bytes: [RENAME_BYTES_MAX]u8 = undefined,
     rename_len: u16 = 0,
+    rename_cursor: u16 = 0,
 
     pub fn init(gpa: Allocator) ResumePicker {
         return .{ .arena = .init(gpa) };
@@ -80,6 +81,7 @@ pub const ResumePicker = struct {
         picker.selected = 0;
         picker.filter_len = 0;
         picker.rename_len = 0;
+        picker.rename_cursor = 0;
     }
 
     pub fn close(picker: *ResumePicker) void {
@@ -87,8 +89,8 @@ pub const ResumePicker = struct {
         picker.mode = .browse;
         picker.filter_len = 0;
         picker.rename_len = 0;
+        picker.rename_cursor = 0;
     }
-
     pub fn filter(picker: *const ResumePicker) []const u8 {
         return picker.filter_bytes[0..picker.filter_len];
     }
@@ -314,6 +316,8 @@ pub const ResumePicker = struct {
         const len: u16 = @intCast(@min(current.len, picker.rename_bytes.len));
         @memcpy(picker.rename_bytes[0..len], current[0..len]);
         picker.rename_len = len;
+        // Prefilled rename input places the cursor at the end, not byte 0.
+        picker.rename_cursor = len;
         picker.mode = .rename;
     }
 
@@ -330,24 +334,75 @@ pub const ResumePicker = struct {
                 const title = std.mem.trim(u8, picker.rename_text(), " \t\r\n");
                 return .{ .rename = .{ .id = entry.id, .title = title } };
             },
+            .left => {
+                picker.rename_cursor = prev_utf8(&picker.rename_bytes, picker.rename_cursor);
+                return .none;
+            },
+            .right => {
+                picker.rename_cursor = next_utf8(
+                    &picker.rename_bytes,
+                    picker.rename_len,
+                    picker.rename_cursor,
+                );
+                return .none;
+            },
+            .home => {
+                picker.rename_cursor = 0;
+                return .none;
+            },
+            .end => {
+                picker.rename_cursor = picker.rename_len;
+                return .none;
+            },
             .backspace => {
-                picker.rename_len = pop_utf8(&picker.rename_bytes, picker.rename_len);
+                if (picker.rename_cursor > 0) {
+                    const prev = prev_utf8(&picker.rename_bytes, picker.rename_cursor);
+                    const removed = picker.rename_cursor - prev;
+                    const tail = picker.rename_len - picker.rename_cursor;
+                    @memmove(
+                        picker.rename_bytes[prev..][0..tail],
+                        picker.rename_bytes[picker.rename_cursor..][0..tail],
+                    );
+                    picker.rename_len -= removed;
+                    picker.rename_cursor = prev;
+                }
+                return .none;
+            },
+            .delete => {
+                if (picker.rename_cursor < picker.rename_len) {
+                    const next = next_utf8(
+                        &picker.rename_bytes,
+                        picker.rename_len,
+                        picker.rename_cursor,
+                    );
+                    const removed = next - picker.rename_cursor;
+                    const tail = picker.rename_len - next;
+                    @memmove(
+                        picker.rename_bytes[picker.rename_cursor..][0..tail],
+                        picker.rename_bytes[next..][0..tail],
+                    );
+                    picker.rename_len -= removed;
+                }
                 return .none;
             },
             .codepoint => {
-                if (plain and typed.len > 0) {
-                    picker.rename_len = append_bytes(
-                        &picker.rename_bytes,
-                        picker.rename_len,
-                        typed,
+                const fits = typed.len <= picker.rename_bytes.len - picker.rename_len;
+                if (plain and typed.len > 0 and fits) {
+                    const size: u16 = @intCast(typed.len);
+                    const tail = picker.rename_len - picker.rename_cursor;
+                    @memmove(
+                        picker.rename_bytes[picker.rename_cursor + size ..][0..tail],
+                        picker.rename_bytes[picker.rename_cursor..][0..tail],
                     );
+                    @memcpy(picker.rename_bytes[picker.rename_cursor..][0..size], typed);
+                    picker.rename_len += size;
+                    picker.rename_cursor += size;
                 }
                 return .none;
             },
             else => return .none,
         }
     }
-
     fn handle_confirm_trash(picker: *ResumePicker, key: event.Key) Action {
         const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
         switch (key.code) {
@@ -382,11 +437,25 @@ fn append_bytes(buffer: []u8, len: u16, bytes: []const u8) u16 {
 }
 
 fn pop_utf8(buffer: []const u8, len: u16) u16 {
-    if (len == 0) return 0;
-    var at = len - 1;
+    return prev_utf8(buffer, len);
+}
+
+fn prev_utf8(buffer: []const u8, cursor: u16) u16 {
+    if (cursor == 0) return 0;
+    var at = cursor - 1;
     for (0..3) |_| {
         if (at == 0 or buffer[at] & 0xc0 != 0x80) break;
         at -= 1;
+    }
+    return at;
+}
+
+fn next_utf8(buffer: []const u8, len: u16, cursor: u16) u16 {
+    if (cursor >= len) return len;
+    var at = cursor + 1;
+    for (0..3) |_| {
+        if (at >= len or buffer[at] & 0xc0 != 0x80) break;
+        at += 1;
     }
     return at;
 }
@@ -815,6 +884,18 @@ pub const CommandPopup = struct {
         return &popup.remote.items[index - popup.builtin_count];
     }
 
+    /// True when an `@` mention query does not start with `-` (guarding against CLI flags
+    /// like `@-foo` or `@path:-f` being misparsed by underlying search/filter paths).
+    pub fn is_safe_mention_query(query_text: []const u8) bool {
+        if (query_text.len == 0) return true;
+        if (query_text[0] == '-') return false;
+        if (std.mem.findScalar(u8, query_text, ':')) |colon| {
+            const sym = query_text[colon + 1 ..];
+            if (sym.len > 0 and sym[0] == '-') return false;
+        }
+        return true;
+    }
+
     /// The find call the mention in the editor needs: none when the last call asked for it.
     pub fn find_wanted(popup: *const CommandPopup) ?Find {
         if (!popup.open) return null;
@@ -823,6 +904,7 @@ pub const CommandPopup = struct {
             .files, .symbols => {},
         }
         const mention = popup.query();
+        if (!is_safe_mention_query(mention)) return null;
         const asked = popup.asked_bytes[0..popup.asked_len];
         if (popup.asked_listing == popup.listing and std.mem.eql(u8, asked, mention)) return null;
         if (popup.listing == .files) return .{ .listing = .files, .path = "", .query = mention };
@@ -830,7 +912,6 @@ pub const CommandPopup = struct {
         const colon = std.mem.findScalar(u8, mention, ':') orelse return null;
         return .{ .listing = .symbols, .path = mention[0..colon], .query = mention[colon + 1 ..] };
     }
-
     /// The find call for the mention in the editor went.
     pub fn mark_asked(popup: *CommandPopup) void {
         @memcpy(popup.asked_bytes[0..popup.query_len], popup.query());
@@ -955,11 +1036,13 @@ pub const CommandPopup = struct {
                 0;
             const word = editor_text[start..];
             if (word.len == 0 or word[0] != '@') return null;
+            const mention = word[1..];
+            if (!is_safe_mention_query(mention)) return null;
             const listing: Listing = if (std.mem.findScalar(u8, word, ':') != null)
                 .symbols
             else
                 .files;
-            return .{ listing, word[1..], start };
+            return .{ listing, mention, start };
         }
         const end = std.mem.findAny(u8, editor_text, " \t\r\n") orelse
             return .{ .commands, editor_text[1..], 0 };
@@ -1383,4 +1466,61 @@ test "tui u1: help overlay scrolls and closes on Esc or q" {
     help.show();
     try testing.expectEqual(HelpOverlay.Action.close, help.handle_key(.{ .code = .escape }, 10));
     try testing.expect(!help.open);
+}
+
+test "tui popup: ResumePicker prefill cursor at end and Shift+Backspace/Shift+Delete" {
+    var picker = ResumePicker.init(testing.allocator);
+    defer picker.deinit();
+    picker.reset_open();
+    _ = try picker.append_page(.{
+        .sessions = &.{.{
+            .id = "s1",
+            .title = "hello",
+            .last_active = "2026-12-13T00:00:00Z",
+            .status = .idle,
+            .events = 2,
+        }},
+    });
+    const shift: event.Modifiers = .{ .shift = true };
+    // Ctrl+R prefills rename buffer with cursor at end (byte 5, not 0).
+    const ctrl_r: event.Key = .{ .code = .codepoint, .codepoint = 'r', .mods = .{ .ctrl = true } };
+    _ = picker.handle_key(ctrl_r, "", true, 10);
+    try testing.expectEqual(ResumePicker.Mode.rename, picker.mode);
+    try testing.expectEqual(@as(u16, 5), picker.rename_cursor);
+
+    // Shift+Backspace deletes the last char; Left + Shift+Delete deletes forward.
+    _ = picker.handle_key(.{ .code = .backspace, .mods = shift }, "", true, 10);
+    try testing.expectEqualStrings("hell", picker.rename_text());
+    try testing.expectEqual(@as(u16, 4), picker.rename_cursor);
+
+    _ = picker.handle_key(.{ .code = .left }, "", true, 10);
+    _ = picker.handle_key(.{ .code = .delete, .mods = shift }, "", true, 10);
+    try testing.expectEqualStrings("hel", picker.rename_text());
+    try testing.expectEqual(@as(u16, 3), picker.rename_cursor);
+}
+
+test "tui popup: @ mention query guards hyphen-prefixed queries" {
+    var cmd = CommandPopup.init(testing.allocator);
+    defer cmd.deinit();
+
+    // Flag-like hyphen-prefixed queries do not open the mention picker or ask find.
+    for ([_][]const u8{ "@-foo", "@-f", "@--help", "run @-x", "@ui/tui/app.zig:-f" }) |bad| {
+        try cmd.sync_editor(bad);
+        try testing.expect(!cmd.open);
+        try testing.expectEqual(@as(?CommandPopup.Find, null), cmd.find_wanted());
+    }
+
+    // Empty @ and non-leading hyphens still open and produce find queries normally.
+    try cmd.sync_editor("check @ui/tui/my-file.zig");
+    try testing.expect(cmd.open);
+    const find = cmd.find_wanted().?;
+    try testing.expectEqual(CommandPopup.Listing.files, find.listing);
+    try testing.expectEqualStrings("ui/tui/my-file.zig", find.query);
+
+    try cmd.sync_editor("check @ui/tui/my-file.zig:my_fn");
+    try testing.expect(cmd.open);
+    const sym_find = cmd.find_wanted().?;
+    try testing.expectEqual(CommandPopup.Listing.symbols, sym_find.listing);
+    try testing.expectEqualStrings("ui/tui/my-file.zig", sym_find.path);
+    try testing.expectEqualStrings("my_fn", sym_find.query);
 }

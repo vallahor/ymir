@@ -373,6 +373,10 @@ pub const Parser = struct {
                     p.paste_body.clearRetainingCapacity();
                     return;
                 }
+                // xterm modifyOtherKeys format 2: `CSI 27 ; mods ; keycode ~`.
+                if (params[0] == 27 and params.len >= 3) {
+                    return p.modify_other_key(gpa, params[2], mods_from_param(params[1]), events);
+                }
                 break :code tilde_key(params[0]) orelse return;
             },
             'u' => {
@@ -390,7 +394,8 @@ pub const Parser = struct {
             27 => .escape,
             13, 57414 => .enter,
             9 => .tab,
-            127 => .backspace,
+            8, 127 => .backspace,
+            3, 57425 => .delete,
             else => null,
         };
         if (named) |key_code| return p.emit_key(gpa, .{ .code = key_code, .mods = mods }, "", events);
@@ -402,6 +407,46 @@ pub const Parser = struct {
         return p.emit_key(gpa, .{ .code = .codepoint, .codepoint = code, .mods = mods }, "", events);
     }
 
+    /// `CSI 27 ; mods ; keycode ~`: xterm modifyOtherKeys sequence.
+    fn modify_other_key(
+        p: *Parser,
+        gpa: std.mem.Allocator,
+        code: u16,
+        mods: ev.Modifiers,
+        events: *ev.EventList,
+    ) Error!void {
+        const named: ?ev.KeyCode = switch (code) {
+            27 => .escape,
+            13 => .enter,
+            9 => .tab,
+            8, 127 => .backspace,
+            3 => .delete,
+            else => null,
+        };
+        if (named) |key_code| {
+            return p.emit_key(gpa, .{ .code = key_code, .mods = mods }, "", events);
+        }
+        if (code < 0x20 or code == 0x7f) return;
+        if (code >= 0xd800 and code <= 0xdfff) return;
+        if (code >= 0xe000 and code <= 0xf8ff) return;
+        const normalized: u21 = if (code >= 'A' and code <= 'Z') code - 'A' + 'a' else code;
+        const plain = !mods.ctrl and !mods.alt and !mods.super;
+        if (plain and code < 0x80) {
+            const byte: u8 = @intCast(code);
+            return p.emit_key(
+                gpa,
+                .{ .code = .codepoint, .codepoint = normalized, .mods = mods },
+                (&byte)[0..1],
+                events,
+            );
+        }
+        return p.emit_key(
+            gpa,
+            .{ .code = .codepoint, .codepoint = normalized, .mods = mods },
+            "",
+            events,
+        );
+    }
     /// `CSI < b ; x ; y M` (press, motion, wheel) or `m` (release).
     fn sgr_mouse(p: *Parser, gpa: std.mem.Allocator, params: []const u16, press: bool, now_ms: i64, events: *ev.EventList) Error!void {
         if (params.len != 3) return;

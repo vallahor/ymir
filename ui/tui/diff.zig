@@ -45,21 +45,37 @@ pub const Stats = struct {
     sgr: u32 = 0,
 };
 
+/// True for GNU `screen` (`TERM=screen`, `screen.*`, or `screen-*`).
+pub fn is_gnu_screen(term: []const u8) bool {
+    return std.mem.eql(u8, term, "screen") or
+        std.mem.startsWith(u8, term, "screen.") or
+        std.mem.startsWith(u8, term, "screen-");
+}
+
+const TruecolorProgram = enum { ghostty, @"iTerm.app", WezTerm, vscode };
+const Colorterm = enum { truecolor, @"24bit" };
+
 /// The color depth from the environment: NO_COLOR gives none; COLORTERM truecolor or 24bit
-/// gives truecolor; a TERM with 256color, or a TERM_PROGRAM known for truecolor, gives 256 or
-/// truecolor; else 16.
-pub fn depth_from_environment(no_color: ?[]const u8, colorterm: ?[]const u8, term: ?[]const u8, term_program: ?[]const u8) Depth {
+/// gives truecolor; GNU `screen` without explicit COLORTERM falls back to 256 colors; a
+/// TERM_PROGRAM known for truecolor gives truecolor; a TERM with truecolor or 256color gives
+/// that depth; else 16.
+pub fn depth_from_environment(
+    no_color: ?[]const u8,
+    colorterm: ?[]const u8,
+    term: ?[]const u8,
+    term_program: ?[]const u8,
+) Depth {
     if (no_color) |value| {
         if (value.len > 0) return .none;
     }
     if (colorterm) |value| {
-        if (std.mem.eql(u8, value, "truecolor") or std.mem.eql(u8, value, "24bit")) return .truecolor;
+        if (std.meta.stringToEnum(Colorterm, value) != null) return .truecolor;
+    }
+    if (term) |value| {
+        if (is_gnu_screen(value)) return .palette_256;
     }
     if (term_program) |value| {
-        const truecolor_programs = [_][]const u8{ "ghostty", "iTerm.app", "WezTerm", "vscode" };
-        for (truecolor_programs) |name| {
-            if (std.mem.eql(u8, value, name)) return .truecolor;
-        }
+        if (std.meta.stringToEnum(TruecolorProgram, value) != null) return .truecolor;
     }
     if (term) |value| {
         if (std.mem.find(u8, value, "truecolor") != null) return .truecolor;

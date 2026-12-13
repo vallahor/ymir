@@ -223,6 +223,8 @@ request_count: u8 = 0,
 request_choice: u32 = 0,
 /// The text of an input or editor dialog.
 request_editor: Editor = .{},
+/// Waiting on an external browser/provider login flow initiated by `/login`.
+login_pending: bool = false,
 /// The host sent `x-ymir/host/closing`: the frame loop ends.
 host_closing: bool = false,
 /// The prompts the host holds for the running turn, oldest first; the arena owns the text.
@@ -300,10 +302,21 @@ pub fn take_alert(app: *App) ?Alert {
     return app.alert;
 }
 
+/// Why the TUI is currently blocked waiting on user input (OSC 7501), or null when unblocked.
+pub fn blocked_kind(app: *const App) ?renderer.BlockedKind {
+    if (app.open_request()) |head| {
+        return switch (head.form()) {
+            .approval => .permission,
+            .select, .confirm, .input, .editor => .question,
+        };
+    }
+    if (app.login_pending) return .login;
+    return null;
+}
+
 fn raise(app: *App, alert: Alert) void {
     if (!app.focused) app.alert = alert;
 }
-
 pub fn notice(app: *const App) []const u8 {
     return app.notice_bytes[0..app.notice_len];
 }
@@ -360,8 +373,7 @@ fn is_subscription_provider(provider: []const u8) bool {
 
 fn safe_money(buf: *[usage_format.TEXT_MAX]u8, amount: f64) []const u8 {
     if (!std.math.isFinite(amount) or amount <= 0) return "$0.00";
-    if (amount < 0.005) return "<$0.01";
-    return std.mem.print(buf, "${d:.2}", .{amount}) catch "$0.00";
+    return usage_format.money(buf, amount);
 }
 
 /// Format cost for the footer: $0.00 before first turn, $X.XX when priced, (sub) or $X.XX (sub)
@@ -391,13 +403,13 @@ pub fn format_cost(app: *const App, buf: *[usage_format.TEXT_MAX]u8) []const u8 
         return safe_money(buf, amount);
     }
     if (is_subscription_provider(app.provider_name()) and
-        (app.turns > 0 or app.status.input > 0 or app.status.output > 0))
+        (app.turns > 0 or app.status.input > 0 or app.status.output > 0 or
+            app.status.cache_read > 0 or app.status.cache_write > 0))
     {
         return "(sub)";
     }
     return "$0.00";
 }
-
 pub fn update_subagent(app: *App, info: wire.SubagentInfo) void {
     app.subagents.update(info);
     if (info.workflow) |wf| {
@@ -634,10 +646,11 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.cost_unknown = false;
         app.raw_cost = null;
         app.turns = 0;
+        app.login_pending = false;
         app.status.usage.select(.quota);
         app.status.clear();
+        app.status.usage.enabled = client.serves(client_file.provider_usage.METHOD);
     }
-    app.status.usage.enabled = client.serves(client_file.provider_usage.METHOD);
     app.status.usage.source_changed();
     if (client.serves(.@"session/read")) {
         const read = try client.begin_async(.session_read, .@"session/read", .{
@@ -791,6 +804,7 @@ fn take_snapshot(
     try app.timeline.load(arena, snapshot);
     app.clear_requests();
     for (snapshot.requests) |request| _ = try app.push_request(request);
+    if (snapshot.stats) |stats| app.apply_session_stats(stats);
     app.set_title(snapshot.session.title);
     app.busy = app.timeline.turn_status == .running;
     app.recall_index = null;
@@ -845,9 +859,9 @@ fn dequeue(app: *App, client: *Client, arena: Allocator) Error!void {
         else => |rest| return rest,
     };
     app.queue = app.queue[0 .. app.queue.len - 1];
+    app.editor.move_to(app.editor.len);
     app.insert(text, .block);
 }
-
 fn create(app: *App, client: *Client, arena: Allocator) Error!void {
     const created = try client.call(arena, .@"session/create", app.project);
     try app.open(client, created.session.id);
@@ -959,7 +973,10 @@ fn refresh_vcs(app: *App, client: *Client, arena: Allocator) Error!void {
 fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     switch (update.type) {
-        .@"turn.started" => app.busy = true,
+        .@"turn.started" => {
+            app.busy = true;
+            app.login_pending = false;
+        },
         .@"turn.completed" => {
             app.busy = false;
             const data = std.json.parseFromValueLeaky(
@@ -1003,6 +1020,12 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 options,
             ) catch return error.BadMessage;
             app.status.update_stats(data);
+            if (data.cost) |cost| app.raw_cost = cost;
+            if (data.tree_cost) |tree| {
+                app.cost_unknown = tree.unknown > 0;
+            } else if (data.cost != null) {
+                app.cost_unknown = false;
+            }
         },
         .@"settings.updated" => {
             const data = std.json.parseFromValueLeaky(
@@ -1016,6 +1039,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 .value = data.value,
                 .scope = data.scope.layer(),
             });
+            if (!app.status.no_key) app.login_pending = false;
         },
         .@"subagent.updated" => {
             const data = std.json.parseFromValueLeaky(
@@ -1133,11 +1157,10 @@ fn focus_request(app: *App) void {
                 break;
             }
         },
-        .input, .editor => _ = app.request_editor.replace(head.default_text),
+        .input, .editor => _ = app.request_editor.prefill(head.default_text),
         .approval, .confirm => {},
     }
 }
-
 /// Sends the answer of the oldest open request and closes its card.
 fn answer_request(app: *App, client: *Client, arena: Allocator, decision: wire.Value) Error!void {
     const head = app.open_request() orelse return;
@@ -1265,15 +1288,13 @@ fn typed_command(prompt: []const u8) ?Typed {
     return .{ .command = command, .argument = argument };
 }
 
-/// A `!cmd` (output in the context) or `!!cmd` (output out of it) prompt.
-const ShellCommand = struct { command: []const u8, exclude: bool };
-
-fn shell_command(prompt: []const u8) ?ShellCommand {
+/// A `!cmd` shell command prompt.
+fn shell_command(prompt: []const u8) ?[]const u8 {
     if (prompt.len == 0 or prompt[0] != '!') return null;
-    const exclude = prompt.len > 1 and prompt[1] == '!';
-    const command = std.mem.trim(u8, prompt[if (exclude) 2 else 1..], " \t\r\n");
+    if (prompt.len > 1 and prompt[1] == '!') return null;
+    const command = std.mem.trim(u8, prompt[1..], " \t\r\n");
     if (command.len == 0) return null;
-    return .{ .command = command, .exclude = exclude };
+    return command;
 }
 
 /// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
@@ -1285,12 +1306,12 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
     if (typed_command(trimmed)) |typed| {
         outcome = try app.run_command(client, arena, typed.command, typed.argument);
         if (outcome == .quit) return .quit;
-    } else if (if (client.serves(.@"command/exec")) shell_command(trimmed) else null) |shell| {
+    } else if (if (client.serves(.@"command/exec")) shell_command(trimmed) else null) |command| {
         if (app.session_len == 0) try app.create(client, arena);
         const started = try client.call(arena, .@"command/exec", .{
             .session = app.session(),
-            .command = shell.command,
-            .exclude = shell.exclude,
+            .command = command,
+            .exclude = false,
         });
         app.command_item_len = 0;
         if (started.item.len <= COMMAND_ITEM_BYTES_MAX) {
@@ -1460,14 +1481,27 @@ fn sign_in(app: *App, client: *Client, arena: Allocator, action: wire.SigninActi
         .action = action,
     });
     var note: [NOTICE_BYTES_MAX]u8 = undefined;
-    app.set_notice(switch (action) {
-        .sign_in => if (signed.url) |url|
-            std.mem.print(&note, "Open {s} to sign in to {s}", .{ url, provider }) catch url
-        else
-            std.mem.print(&note, "Signed in to {s}", .{provider}) catch "Signed in",
-        .sign_out, .cancel => std.mem.print(&note, "Signed out of {s}", .{provider}) catch
-            "Signed out",
-    });
+    switch (action) {
+        .sign_in => if (signed.url) |url| {
+            app.login_pending = true;
+            app.set_notice(std.mem.print(
+                &note,
+                "Open {s} to sign in to {s}",
+                .{ url, provider },
+            ) catch url);
+        } else {
+            app.login_pending = false;
+            app.set_notice(std.mem.print(&note, "Signed in to {s}", .{provider}) catch "Signed in");
+        },
+        .sign_out, .cancel => {
+            app.login_pending = false;
+            app.set_notice(std.mem.print(
+                &note,
+                "Signed out of {s}",
+                .{provider},
+            ) catch "Signed out");
+        },
+    }
 }
 
 /// The text of the newest reply of the agent; null when there is none.
@@ -1523,8 +1557,7 @@ fn recall(app: *App, direction: enum { older, newer }) void {
         const row = app.timeline.row(index);
         if (row.kind != .user_message or row.body.len > PROMPT_BYTES_MAX) continue;
         if (app.recall_index == null) app.draft = app.editor;
-        app.editor = .{};
-        if (!app.editor.insert(row.body, .block)) unreachable;
+        if (!app.editor.prefill(row.body)) unreachable;
         app.recall_index = index;
         return;
     }
@@ -1711,11 +1744,20 @@ pub fn input(
                 }
                 return .stay;
             },
-            .enter => if (!key.mods.shift and !key.mods.alt and batch == .last) {
+            .enter => if (!key.mods.shift and batch == .last) {
                 if (app.command_popup.selected_entry()) |entry| {
                     const source = entry.source;
                     const argument = entry_argument(entry);
                     try app.complete_command(arena, entry);
+                    if (key.mods.alt) {
+                        if (app.busy) {
+                            if (argument == .required) return .stay;
+                            return app.submit(client, arena, .queue);
+                        }
+                        app.insert("\n", .typed);
+                        try app.command_popup.sync_editor(app.editor.text());
+                        return .stay;
+                    }
                     // A mention stays in the prompt; a command that needs its argument waits
                     // for it in the editor.
                     if (source == .file or source == .symbol) return .stay;
@@ -2153,4 +2195,81 @@ test "tui: workflow line formats from subagent info and drops empty parts" {
         .state = "done",
     });
     try std.testing.expectEqualStrings("", app.workflow_text());
+}
+
+test "tui app: blocked_kind tracks permission, question, login, and clear transitions" {
+    const testing = std.testing;
+    var app = App.init(testing.allocator, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    @memcpy(app.session_bytes[0..2], "s1");
+    app.session_len = 2;
+
+    try testing.expectEqual(@as(?renderer.BlockedKind, null), app.blocked_kind());
+
+    // Login pending -> .login.
+    app.login_pending = true;
+    try testing.expectEqual(@as(?renderer.BlockedKind, .login), app.blocked_kind());
+    app.login_pending = false;
+    try testing.expectEqual(@as(?renderer.BlockedKind, null), app.blocked_kind());
+
+    // Approval request -> .permission.
+    _ = try app.push_request(.{
+        .session = "s1",
+        .request = "r_perm",
+        .kind = .command,
+        .title = "Run build",
+    });
+    try testing.expectEqual(@as(?renderer.BlockedKind, .permission), app.blocked_kind());
+    app.remove_request("r_perm");
+    try testing.expectEqual(@as(?renderer.BlockedKind, null), app.blocked_kind());
+
+    // Input request -> .question, and prefilled default_text places cursor at end.
+    _ = try app.push_request(.{
+        .session = "s1",
+        .request = "r_q",
+        .kind = .input,
+        .title = "Branch name",
+        .default = .{ .string = "feat/wave3" },
+    });
+    try testing.expectEqual(@as(?renderer.BlockedKind, .question), app.blocked_kind());
+    try testing.expectEqualStrings("feat/wave3", app.request_editor.text());
+    try testing.expectEqual(@as(u32, 10), app.request_editor.cursor);
+    app.remove_request("r_q");
+    try testing.expectEqual(@as(?renderer.BlockedKind, null), app.blocked_kind());
+}
+
+test "tui app: footer cost formatting matches session stats consistently" {
+    const testing = std.testing;
+    var app = App.init(testing.allocator, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    var buf: [usage_format.TEXT_MAX]u8 = undefined;
+
+    try testing.expectEqualStrings("$0.00", app.format_cost(&buf));
+
+    app.apply_session_stats(.{
+        .input = 5000,
+        .output = 500,
+        .cache_read = 2000,
+        .cache_write = 1000,
+        .cost = 0.002,
+        .cost_accounting = .{ .unknown = 0 },
+        .turns = 1,
+    });
+    try testing.expectEqualStrings("<$0.01", app.format_cost(&buf));
+
+    app.apply_session_stats(.{
+        .input = 10000,
+        .output = 1000,
+        .tree_cost = .{ .main = 0.25, .subagents = 0.15, .total = 0.40, .unknown = 0 },
+        .turns = 2,
+    });
+    try testing.expectEqualStrings("$0.40", app.format_cost(&buf));
+
+    app.apply_session_stats(.{
+        .input = 10000,
+        .output = 1000,
+        .tree_cost = .{ .main = 0.25, .subagents = 0.0, .total = 0.25, .unknown = 1 },
+        .turns = 2,
+    });
+    try testing.expectEqualStrings("$0.25 (sub)", app.format_cost(&buf));
 }

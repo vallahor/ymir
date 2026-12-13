@@ -22,12 +22,49 @@ pub const TITLE_BYTES_MAX = 256;
 /// The longest text one OSC 52 copy takes: 87 384 bytes in base64. A longer copy does not go
 /// out, because a cut copy would paste a part of the text with no sign.
 pub const CLIPBOARD_BYTES_MAX = 64 << 10;
+/// Environment variable carrying the OSC 7577 Program Resume Protocol token.
+pub const OSC7577_ENV = "OSC7577_TOKEN";
+/// Maximum valid byte length of an OSC 7577 resume token.
+pub const OSC7577_TOKEN_BYTES_MAX = 256;
+/// Wayland clipboard helper arguments: always request plain text.
+pub const WL_COPY_ARGV = [_][]const u8{ "wl-copy", "--type", "text/plain" };
+
+/// Why the TUI is blocked waiting on user input (OSC 7501).
+pub const BlockedKind = enum(u8) {
+    permission,
+    question,
+    login,
+
+    /// Wire value of the OSC 7501 `kind` key (`permission`, `question`, `auth`).
+    pub fn tag(kind: BlockedKind) []const u8 {
+        return switch (kind) {
+            .permission => "permission",
+            .question => "question",
+            .login => "auth",
+        };
+    }
+};
+/// Program Resume Protocol (OSC 7577) lifecycle action.
+pub const ResumeAction = enum(u8) {
+    @"suspend",
+    @"resume",
+    clear,
+
+    pub fn tag(action: ResumeAction) []const u8 {
+        return switch (action) {
+            .@"suspend" => "suspend",
+            .@"resume" => "resume",
+            .clear => "clear",
+        };
+    }
+};
 
 pub const Options = struct {
     depth: diff.Depth = .truecolor,
     method: cells.WidthMethod = .wcwidth,
+    /// Emit OSC 7501 blocked-state sequences when a TTY is open and color/status is enabled.
+    osc_status: bool = true,
 };
-
 pub const Wake = union(enum) {
     input,
     handle: u32,
@@ -85,6 +122,94 @@ pub fn clipboard_sequence(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Err
     try w.writeAll("\x1b\\");
 }
 
+const DumbTerm = enum { dumb };
+
+/// True when the terminal environment permits OSC 7501 status notifications.
+pub fn osc_status_enabled(no_color: ?[]const u8, term: ?[]const u8) bool {
+    if (no_color) |value| {
+        if (value.len > 0) return false;
+    }
+    if (term) |value| {
+        if (std.meta.stringToEnum(DumbTerm, value) != null) return false;
+    }
+    return true;
+}
+
+/// OSC 7501: notify terminal multiplexers/wrappers when waiting on user input, or clear state.
+pub fn blocked_sequence(w: *std.Io.Writer, kind: ?BlockedKind) std.Io.Writer.Error!void {
+    if (kind) |active| {
+        try w.print("\x1b]7501;state=blocked:kind={s}\x1b\\", .{active.tag()});
+    } else {
+        try w.writeAll("\x1b]7501;state=clear\x1b\\");
+    }
+}
+/// True when `token` is a non-empty safe printable ASCII OSC 7577 token without `;` or controls.
+pub fn valid_resume_token(token: []const u8) bool {
+    if (token.len == 0 or token.len > OSC7577_TOKEN_BYTES_MAX) return false;
+    for (token) |byte| {
+        if (byte <= 0x20 or byte >= 0x7f or byte == ';') return false;
+    }
+    return true;
+}
+
+/// OSC 7577: Program Resume Protocol suspend/resume handoff sequence.
+pub fn resume_sequence(
+    w: *std.Io.Writer,
+    token: []const u8,
+    action: ResumeAction,
+) std.Io.Writer.Error!void {
+    assert(valid_resume_token(token));
+    try w.print("\x1b]7577;{s};{s}\x1b\\", .{ token, action.tag() });
+}
+
+/// Clones `base` without `OSC7577_TOKEN` so child processes cannot spoof terminal resume handoffs.
+pub fn child_env_without_resume_token(
+    gpa: std.mem.Allocator,
+    base: *const std.process.Environ.Map,
+) error{OutOfMemory}!std.process.Environ.Map {
+    var env: std.process.Environ.Map = .init(gpa);
+    errdefer env.deinit();
+    var it = base.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, OSC7577_ENV)) continue;
+        try env.put(kv.key_ptr.*, kv.value_ptr.*);
+    }
+    return env;
+}
+
+/// Returns the `wl-copy --type text/plain` command when running under a Wayland session.
+pub fn wayland_clipboard_argv(wayland_display: ?[]const u8) ?[]const []const u8 {
+    const display = wayland_display orelse return null;
+    if (display.len == 0) return null;
+    return &WL_COPY_ARGV;
+}
+
+/// Best-effort Wayland clipboard copy via `wl-copy --type text/plain` with `OSC7577_TOKEN`
+/// stripped from the child environment. Silently ignored if not on Wayland or `wl-copy` is absent.
+pub fn clipboard_copy_wayland(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    base_env: *const std.process.Environ.Map,
+    text: []const u8,
+) void {
+    const argv = wayland_clipboard_argv(base_env.get("WAYLAND_DISPLAY")) orelse return;
+    var child_env = child_env_without_resume_token(gpa, base_env) catch return;
+    defer child_env.deinit();
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .environ_map = &child_env,
+    }) catch return;
+    if (child.stdin) |stdin| {
+        stdin.writeStreamingAll(io, text) catch |err| std.log.debug("wl-copy write: {t}", .{err});
+        stdin.close(io);
+        child.stdin = null;
+    }
+    _ = child.wait(io) catch |err| std.log.debug("wl-copy wait: {t}", .{err});
+}
+
 pub const Renderer = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -104,6 +229,11 @@ pub const Renderer = struct {
     title_len: u16 = 0,
     /// The terminal shows the OSC 9;4 busy progress.
     progress_shown: bool = false,
+    /// The OSC 7501 blocked kind currently reported to the terminal.
+    blocked_shown: ?BlockedKind = null,
+    /// Validated OSC 7577 resume token from the parent terminal, if any.
+    resume_token: [OSC7577_TOKEN_BYTES_MAX]u8 = undefined,
+    resume_token_len: u16 = 0,
 
     pub fn init(r: *Renderer, gpa: std.mem.Allocator, io: std.Io, cols: u16, rows: u16, options: Options) error{OutOfMemory}!void {
         var front: Buffer = try .init(gpa, cols, rows);
@@ -122,7 +252,9 @@ pub const Renderer = struct {
     }
 
     pub fn deinit(r: *Renderer) void {
-        // The progress outlives the program in the terminal tab: clear it first.
+        // Clear terminal-scoped status indicators before closing the device.
+        r.blocked_set(null);
+        r.emit_resume(.clear);
         r.progress_set(false);
         if (r.terminal) |*terminal| terminal.close();
         r.parser.deinit(r.gpa);
@@ -150,22 +282,59 @@ pub const Renderer = struct {
     pub fn probe(r: *Renderer) WaitError!void {
         const terminal = &(r.terminal orelse return);
         r.parser.expect_cursor_position();
-        try terminal.write("\x1b[H\x1b]66;w=1; \x1b\\\x1b[6n\x1b[?2027$p\x1b[c");
-        try terminal.flush();
+        const probe_seq = "\x1b[H\x1b]66;w=1; \x1b\\\x1b[6n\x1b[?2027$p\x1b[c";
+        terminal.write(probe_seq) catch |err| switch (err) {
+            error.TerminalLost => {
+                r.input_ended = true;
+                return;
+            },
+            else => return err,
+        };
+        terminal.flush() catch |err| switch (err) {
+            error.TerminalLost => {
+                r.input_ended = true;
+                return;
+            },
+            else => return err,
+        };
         var report: ProbeReport = .{};
         const deadline = r.clock_ms() + PROBE_WAIT_MS;
         for (0..PROBE_WAITS_MAX) |_| {
             const now = r.clock_ms();
             if (now >= deadline) break;
-            const ready = try terminal.wait(@intCast(deadline - now), &.{});
+            const ready = terminal.wait(@intCast(deadline - now), &.{}) catch |err| switch (err) {
+                error.TerminalLost => {
+                    r.input_ended = true;
+                    return;
+                },
+                else => return err,
+            };
+            if (ready.hangup) {
+                r.input_ended = true;
+                return;
+            }
             if (ready.input) try r.read_input();
             if (r.input_ended) break;
-            if (ready.resize) try r.take_size();
+            if (ready.resize) r.take_size() catch |err| switch (err) {
+                error.TerminalLost => {
+                    r.input_ended = true;
+                    return;
+                },
+                else => return err,
+            };
             for (r.parser.take_replies()) |reply| report.add(reply);
             if (report.done) break;
         }
         r.options.method = report.method();
-        if (report.method() == .grapheme_cluster and report.mode_2027 == 2) try terminal.grapheme_clusters_on();
+        if (report.method() == .grapheme_cluster and report.mode_2027 == 2) {
+            terminal.grapheme_clusters_on() catch |err| switch (err) {
+                error.TerminalLost => {
+                    r.input_ended = true;
+                    return;
+                },
+                else => return err,
+            };
+        }
         // The probe printed a space at the home cell.
         r.clear_next = true;
     }
@@ -218,7 +387,10 @@ pub const Renderer = struct {
     /// after each wake. Off screen, or after the terminal is gone, it returns at once.
     pub fn wait(r: *Renderer, timeout_ms: ?u32, handles: []const u32) WaitError!Wake {
         const terminal = &(r.terminal orelse return .timeout);
-        if (r.input_ended) return .timeout;
+        if (r.input_ended or tty.is_terminal_lost()) {
+            r.input_ended = true;
+            return .timeout;
+        }
         if (handles.len > tty.HANDLES_MAX) return error.TooManyHandles;
         var fds: [tty.HANDLES_MAX]std.posix.fd_t = undefined;
         for (handles, 0..) |handle, index| fds[index] = @intCast(handle);
@@ -227,10 +399,26 @@ pub const Renderer = struct {
             const until: u32 = @intCast(std.math.clamp(deadline - r.clock_ms(), 0, std.math.maxInt(u32)));
             timeout = if (timeout) |limit| @min(limit, until) else until;
         }
-        const ready = try terminal.wait(timeout, fds[0..handles.len]);
+        const ready = terminal.wait(timeout, fds[0..handles.len]) catch |err| switch (err) {
+            error.TerminalLost => {
+                r.input_ended = true;
+                return .timeout;
+            },
+            else => return err,
+        };
+        if (ready.hangup) {
+            r.input_ended = true;
+            return .timeout;
+        }
         if (ready.input) try r.read_input();
         if (r.input_ended) return .timeout;
-        if (ready.resize) try r.take_size();
+        if (ready.resize) r.take_size() catch |err| switch (err) {
+            error.TerminalLost => {
+                r.input_ended = true;
+                return .timeout;
+            },
+            else => return err,
+        };
         try r.parser.flush(r.gpa, r.clock_ms(), &r.event_list);
         // Replies outside the probe have no reader yet.
         _ = r.parser.take_replies();
@@ -243,10 +431,11 @@ pub const Renderer = struct {
     /// draws the whole screen.
     pub fn stop(r: *Renderer) void {
         if (r.terminal == null) return;
+        r.emit_resume(.@"suspend");
         tty.stop_process();
+        r.emit_resume(.@"resume");
         r.clear_next = true;
     }
-
     /// Remove the Ctrl+Z keys from the events; true when there was one.
     pub fn take_stop(r: *Renderer) bool {
         const list = &r.event_list.events;
@@ -294,6 +483,35 @@ pub const Renderer = struct {
         if (busy == r.progress_shown) return;
         r.progress_shown = busy;
         r.write_osc(&.{if (busy) "\x1b]9;4;3\x1b\\" else "\x1b]9;4;0\x1b\\"});
+    }
+
+    /// OSC 7501: notify terminal wrappers when entering or clearing a user-input blocked state.
+    pub fn blocked_set(r: *Renderer, kind: ?BlockedKind) void {
+        if (kind == r.blocked_shown) return;
+        r.blocked_shown = kind;
+        if (!r.options.osc_status or r.options.depth == .none) return;
+        var buffer: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        blocked_sequence(&w, kind) catch return;
+        r.write_osc(&.{w.buffered()});
+    }
+
+    /// Store a validated OSC 7577 resume token from the parent terminal environment.
+    pub fn set_resume_token(r: *Renderer, token: ?[]const u8) void {
+        r.resume_token_len = 0;
+        const value = token orelse return;
+        if (!valid_resume_token(value)) return;
+        @memcpy(r.resume_token[0..value.len], value);
+        r.resume_token_len = @intCast(value.len);
+    }
+
+    /// Emit an OSC 7577 suspend/resume/clear handoff sequence when a valid token is active.
+    pub fn emit_resume(r: *Renderer, action: ResumeAction) void {
+        if (r.resume_token_len == 0) return;
+        var buffer: [OSC7577_TOKEN_BYTES_MAX + 32]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buffer);
+        resume_sequence(&w, r.resume_token[0..r.resume_token_len], action) catch return;
+        r.write_osc(&.{w.buffered()});
     }
 
     /// Writes `parts` at once: the frame may write nothing. A failed write drops them, as a
@@ -388,4 +606,82 @@ test "tui stop: Ctrl+Z leaves the events, the other keys stay" {
     };
     try std.testing.expect(!is_stop(ctrl_alt_z));
     r.stop();
+}
+
+test "tui osc 7501: blocked sequence encoding and environment guards" {
+    var buffer: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try blocked_sequence(&w, .permission);
+    try std.testing.expectEqualStrings(
+        "\x1b]7501;state=blocked:kind=permission\x1b\\",
+        w.buffered(),
+    );
+    w = .fixed(&buffer);
+    try blocked_sequence(&w, .question);
+    try std.testing.expectEqualStrings("\x1b]7501;state=blocked:kind=question\x1b\\", w.buffered());
+
+    w = .fixed(&buffer);
+    try blocked_sequence(&w, .login);
+    try std.testing.expectEqualStrings("\x1b]7501;state=blocked:kind=auth\x1b\\", w.buffered());
+
+    w = .fixed(&buffer);
+    try blocked_sequence(&w, null);
+    try std.testing.expectEqualStrings("\x1b]7501;state=clear\x1b\\", w.buffered());
+    try std.testing.expect(!osc_status_enabled("1", "xterm-256color"));
+    try std.testing.expect(!osc_status_enabled(null, "dumb"));
+
+    // Non-TTY renderer tracks state cleanly without crashing.
+    var r: Renderer = undefined;
+    try r.init(std.testing.allocator, std.testing.io, 10, 2, .{ .osc_status = true });
+    defer r.deinit();
+    r.blocked_set(.permission);
+    try std.testing.expectEqual(@as(?BlockedKind, .permission), r.blocked_shown);
+    r.blocked_set(.question);
+    try std.testing.expectEqual(@as(?BlockedKind, .question), r.blocked_shown);
+    r.blocked_set(null);
+    try std.testing.expectEqual(@as(?BlockedKind, null), r.blocked_shown);
+}
+
+test "tui osc 7577: resume sequence validation and child env token stripping" {
+    try std.testing.expect(valid_resume_token("tok_abc-123"));
+    try std.testing.expect(!valid_resume_token(""));
+    try std.testing.expect(!valid_resume_token("bad;token"));
+    try std.testing.expect(!valid_resume_token("bad\x1btoken"));
+    try std.testing.expect(!valid_resume_token("bad token"));
+
+    var buffer: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try resume_sequence(&w, "tok-42", .@"suspend");
+    try std.testing.expectEqualStrings("\x1b]7577;tok-42;suspend\x1b\\", w.buffered());
+
+    w = .fixed(&buffer);
+    try resume_sequence(&w, "tok-42", .@"resume");
+    try std.testing.expectEqualStrings("\x1b]7577;tok-42;resume\x1b\\", w.buffered());
+
+    w = .fixed(&buffer);
+    try resume_sequence(&w, "tok-42", .clear);
+    try std.testing.expectEqualStrings("\x1b]7577;tok-42;clear\x1b\\", w.buffered());
+
+    const gpa = std.testing.allocator;
+    var base: std.process.Environ.Map = .init(gpa);
+    defer base.deinit();
+    try base.put("HOME", "/home/user");
+    try base.put(OSC7577_ENV, "secret-resume-token");
+    try base.put("WAYLAND_DISPLAY", "wayland-0");
+
+    var stripped = try child_env_without_resume_token(gpa, &base);
+    defer stripped.deinit();
+    try std.testing.expectEqual(@as(?[]const u8, null), stripped.get(OSC7577_ENV));
+    try std.testing.expectEqualStrings("/home/user", stripped.get("HOME").?);
+    try std.testing.expectEqualStrings("wayland-0", stripped.get("WAYLAND_DISPLAY").?);
+}
+
+test "tui clipboard: Wayland wl-copy passes --type text/plain" {
+    try std.testing.expectEqual(@as(?[]const []const u8, null), wayland_clipboard_argv(null));
+    try std.testing.expectEqual(@as(?[]const []const u8, null), wayland_clipboard_argv(""));
+    const argv = wayland_clipboard_argv("wayland-0").?;
+    try std.testing.expectEqual(@as(usize, 3), argv.len);
+    try std.testing.expectEqualStrings("wl-copy", argv[0]);
+    try std.testing.expectEqualStrings("--type", argv[1]);
+    try std.testing.expectEqualStrings("text/plain", argv[2]);
 }

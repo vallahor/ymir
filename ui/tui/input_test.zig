@@ -150,6 +150,20 @@ test "kitty keyboard keys" {
     try expect_events("\x1b[97;5:2ub", "key 'b' text=\"b\"");
 }
 
+test "Shift+Backspace and Shift+Delete under Kitty CSI-u and modifyOtherKeys" {
+    // Kitty CSI-u and CSI-tilde forms.
+    try expect_events("\x1b[127;2u", "key shift+backspace");
+    try expect_events("\x1b[3;2~", "key shift+delete");
+    try expect_events("\x1b[3;2u", "key shift+delete");
+    try expect_events("\x1b[57425;2u", "key shift+delete");
+    // xterm modifyOtherKeys format 2 (`CSI 27 ; mods ; keycode ~`).
+    try expect_events("\x1b[27;2;127~", "key shift+backspace");
+    try expect_events("\x1b[27;2;8~", "key shift+backspace");
+    try expect_events("\x1b[27;2;3~", "key shift+delete");
+    try expect_events("\x1b[27;2;13~", "key shift+enter");
+    try expect_events("\x1b[27;3;13~", "key alt+enter");
+}
+
 test "focus events" {
     try expect_events("\x1b[I\x1b[O", "focus_gained\nfocus_lost");
 }

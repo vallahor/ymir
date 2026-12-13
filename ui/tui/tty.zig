@@ -36,6 +36,7 @@ pub const Options = struct {
 pub const Error = error{
     AlreadyOpen,
     NotATerminal,
+    TerminalLost,
     SetupFailed,
     ReadFailed,
     WriteFailed,
@@ -48,11 +49,38 @@ pub const CellSize = struct { columns: u16, rows: u16 };
 /// What woke `wait`.
 pub const Ready = struct {
     input: bool = false,
+    /// The terminal closed or reported hang-up/error without SIGHUP.
+    hangup: bool = false,
     resize: bool = false,
     /// Bit i: handle i of the wait can be read.
     handles: u8 = 0,
 };
 
+/// Windows console control events delivered to `SetConsoleCtrlHandler`.
+pub const ConsoleCtrlEvent = enum(u32) {
+    ctrl_c = 0,
+    ctrl_break = 1,
+    ctrl_close = 2,
+    ctrl_logoff = 5,
+    ctrl_shutdown = 6,
+};
+
+/// True when a Windows console control event should restore the terminal and end the TUI loop.
+pub fn handle_console_ctrl_event(ctrl_type: u32) bool {
+    const kind = std.enums.fromInt(ConsoleCtrlEvent, ctrl_type) orelse return false;
+    return switch (kind) {
+        .ctrl_break, .ctrl_close, .ctrl_logoff, .ctrl_shutdown => true,
+        .ctrl_c => false,
+    };
+}
+
+/// True when a POSIX errno indicates the controlling terminal or output pipe was lost.
+pub fn is_terminal_loss_errno(err: posix.E) bool {
+    return switch (err) {
+        .PIPE, .IO, .NXIO => true,
+        else => false,
+    };
+}
 comptime {
     assert(HANDLES_MAX <= @bitSizeOf(@FieldType(Ready, "handles")));
 }
@@ -76,6 +104,8 @@ var entered: std.atomic.Value(bool) = .init(false);
 var resized: std.atomic.Value(bool) = .init(false);
 /// The continue handler ran since the last `stop_process`.
 var continued: std.atomic.Value(bool) = .init(false);
+/// Set when a console control event (such as Windows Ctrl+Break) requests clean shutdown.
+var terminal_lost: std.atomic.Value(bool) = .init(false);
 
 /// The signals that end the process: restore, then the action from before (the default one
 /// ends the process with the same signal, so the exit status stays true).
@@ -84,7 +114,16 @@ const END_SIGNALS = [_]posix.SIG{ .INT, .TERM, .HUP, .QUIT, .SEGV, .BUS, .FPE, .
 const SIGNALS = END_SIGNALS ++ [_]posix.SIG{ .TSTP, .CONT, .WINCH };
 var previous_actions: [SIGNALS.len]posix.Sigaction = undefined;
 var handled: [SIGNALS.len]bool = @splat(false);
+var previous_pipe_action: posix.Sigaction = undefined;
+var pipe_ignored: bool = false;
 
+pub fn is_terminal_lost() bool {
+    return terminal_lost.load(.acquire);
+}
+
+pub fn mark_terminal_lost() void {
+    terminal_lost.store(true, .release);
+}
 pub const Tty = struct {
     fd: posix.fd_t,
     wake_read: posix.fd_t,
@@ -110,6 +149,7 @@ pub const Tty = struct {
         modes(&saved.enter, &saved.enter_len, options, .enter);
         modes(&saved.leave, &saved.leave_len, options, .leave);
         errdefer saved = .{};
+        terminal_lost.store(false, .release);
         t.* = .{ .fd = fd, .wake_read = wake[0] };
         install_handlers();
         errdefer uninstall_handlers();
@@ -131,7 +171,11 @@ pub const Tty = struct {
     /// The size in cells.
     pub fn size(t: *const Tty) Error!CellSize {
         var window: posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
-        if (c.ioctl(t.fd, @bitCast(@as(u32, c.T.IOCGWINSZ)), &window) != 0) return error.NotATerminal;
+        const rc = c.ioctl(t.fd, @bitCast(@as(u32, c.T.IOCGWINSZ)), &window);
+        if (rc != 0) {
+            if (is_terminal_loss_errno(c.errno(rc))) return error.TerminalLost;
+            return error.NotATerminal;
+        }
         return .{ .columns = window.col, .rows = window.row };
     }
 
@@ -139,6 +183,7 @@ pub const Tty = struct {
     /// HANDLES_MAX), at most `timeout_ms` (null: no limit).
     pub fn wait(t: *Tty, timeout_ms: ?u32, handles: []const posix.fd_t) Error!Ready {
         if (handles.len > HANDLES_MAX) return error.TooManyHandles;
+        if (is_terminal_lost()) return .{ .hangup = true };
         var ready: Ready = .{};
         // A queued resize must not hide terminal EOF from the caller.
         const timeout: i32 = if (resized.load(.acquire)) 0 else if (timeout_ms) |ms|
@@ -149,28 +194,39 @@ pub const Tty = struct {
         fds[0] = t.fd;
         fds[1] = t.wake_read;
         @memcpy(fds[2..][0..handles.len], handles);
-        const readable = try wait_readable(fds[0 .. handles.len + 2], timeout);
-        ready.input = readable & 1 != 0;
-        if (readable & 2 != 0) drain(t.wake_read);
-        ready.handles = @truncate(readable >> 2);
+        const waited = try wait_readable(fds[0 .. handles.len + 2], timeout);
+        ready.hangup = waited.hangup or is_terminal_lost();
+        ready.input = waited.readable & 1 != 0;
+        if (waited.readable & 2 != 0) drain(t.wake_read);
+        ready.handles = @truncate(waited.readable >> 2);
         ready.resize = resized.swap(false, .acq_rel);
         // A resize may also have interrupted the wait before it reported readable fds.
-        if (ready.resize and !ready.input) ready.input = try wait_readable(fds[0..1], 0) != 0;
+        if (ready.resize and !ready.input and !ready.hangup) {
+            const probe_wait = try wait_readable(fds[0..1], 0);
+            ready.input = probe_wait.readable != 0;
+            ready.hangup = probe_wait.hangup;
+        }
         return ready;
     }
 
     /// Read what the terminal sent: 0 when nothing waits, null when the terminal is gone (the
-    /// end of the file, or the hang-up of a pseudo terminal whose other side closed). After
+    /// end of the file, or EIO/EPIPE/ENXIO after the other side closed without SIGHUP). After
     /// null the descriptor stays readable, so a loop that goes on would spin: it must end.
     pub fn read(t: *Tty, buffer: []u8) Error!?usize {
         assert(buffer.len > 0);
-        const count = posix.read(t.fd, buffer) catch |err| switch (err) {
-            error.WouldBlock => return 0,
-            error.InputOutput => return null,
-            else => return error.ReadFailed,
-        };
+        const count = c.read(t.fd, buffer.ptr, buffer.len);
         if (count == 0) return null;
-        return count;
+        if (count < 0) {
+            const err = c.errno(count);
+            switch (err) {
+                .AGAIN, .INTR => return 0,
+                else => {
+                    if (is_terminal_loss_errno(err)) return null;
+                    return error.ReadFailed;
+                },
+            }
+        }
+        return @intCast(count);
     }
 
     /// Queue bytes for the next flush.
@@ -348,15 +404,20 @@ fn set_descriptor_flags(fd: posix.fd_t) Error!void {
     if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.SetupFailed;
 }
 
-fn write_all(fd: posix.fd_t, bytes: []const u8) Error!void {
+/// Write every byte of `bytes` to `fd`; returns `error.TerminalLost` on EPIPE/EIO/ENXIO.
+pub fn write_all(fd: posix.fd_t, bytes: []const u8) Error!void {
     var done: usize = 0;
     for (0..WRITES_MAX) |_| {
         if (done == bytes.len) return;
         const written = c.write(fd, bytes[done..].ptr, bytes.len - done);
         if (written < 0) {
-            switch (c.errno(written)) {
+            const err = c.errno(written);
+            switch (err) {
                 .INTR, .AGAIN => continue,
-                else => return error.WriteFailed,
+                else => {
+                    if (is_terminal_loss_errno(err)) return error.TerminalLost;
+                    return error.WriteFailed;
+                },
             }
         }
         done += @intCast(written);
@@ -380,46 +441,72 @@ comptime {
     assert(WAIT_FDS_MAX <= @bitSizeOf(ReadableMask));
 }
 
-/// Wait until one of the descriptors can be read; bit i of the result is `fds[i]`. A hang-up
-/// or an error counts as readable: the read then tells it. macOS uses `select`: its `poll`
-/// does not work on terminal devices. An interrupt by a signal returns with nothing ready.
-fn wait_readable(fds: []const posix.fd_t, timeout_ms: i32) Error!ReadableMask {
+const WaitResult = struct {
+    readable: ReadableMask = 0,
+    hangup: bool = false,
+};
+
+/// Wait until one of the descriptors can be read; bit i of `readable` is `fds[i]`. A hang-up
+/// or error on the terminal descriptor (`fds[0]`) without pending input sets `hangup` so callers
+/// exit cleanly without spinning. macOS uses `select`: its `poll` does not work on terminal
+/// devices. An interrupt by a signal returns with nothing ready.
+fn wait_readable(fds: []const posix.fd_t, timeout_ms: i32) Error!WaitResult {
     assert(fds.len > 0 and fds.len <= WAIT_FDS_MAX);
-    var readable: ReadableMask = 0;
+    var result: WaitResult = .{};
     if (builtin.os.tag.isDarwin()) {
         var set: FdSet = .{};
+        var err_set: FdSet = .{};
         var fd_max: posix.fd_t = 0;
         for (fds) |fd| {
             if (fd < 0 or fd >= FdSet.FDS_MAX) return error.WaitFailed;
             set.add(fd);
             fd_max = @max(fd_max, fd);
         }
+        err_set.add(fds[0]);
         var timeout: c.timeval = .{
             .sec = @divTrunc(timeout_ms, 1000),
             .usec = @rem(timeout_ms, 1000) * 1000,
         };
-        const rc = select(fd_max + 1, &set, null, null, if (timeout_ms < 0) null else &timeout);
+        const rc = select(
+            fd_max + 1,
+            &set,
+            null,
+            &err_set,
+            if (timeout_ms < 0) null else &timeout,
+        );
         if (rc < 0) {
-            if (c.errno(rc) == .INTR) return 0;
+            const err = c.errno(rc);
+            if (err == .INTR) return .{};
+            if (err == .BADF or is_terminal_loss_errno(err)) return error.TerminalLost;
             return error.WaitFailed;
         }
         for (fds, 0..) |fd, index| {
-            if (set.has(fd)) readable |= @as(ReadableMask, 1) << @intCast(index);
+            if (set.has(fd)) result.readable |= @as(ReadableMask, 1) << @intCast(index);
         }
-        return readable;
+        if (err_set.has(fds[0]) and (result.readable & 1) == 0) result.hangup = true;
+        return result;
     }
     var poll_fds: [WAIT_FDS_MAX]posix.pollfd = undefined;
-    for (fds, 0..) |fd, index| poll_fds[index] = .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
+    for (fds, 0..) |fd, index| {
+        poll_fds[index] = .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
+    }
     const rc = c.poll(&poll_fds, @intCast(fds.len), timeout_ms);
     if (rc < 0) {
-        if (c.errno(rc) == .INTR) return 0;
+        if (c.errno(rc) == .INTR) return .{};
         return error.WaitFailed;
     }
-    const ready_mask = posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR;
-    for (poll_fds[0..fds.len], 0..) |poll_fd, index| {
-        if (poll_fd.revents & ready_mask != 0) readable |= @as(ReadableMask, 1) << @intCast(index);
+    const hup_mask = posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL;
+    const ready_mask = posix.POLL.IN | hup_mask;
+    if (poll_fds[0].revents & hup_mask != 0 and poll_fds[0].revents & posix.POLL.IN == 0) {
+        result.hangup = true;
     }
-    return readable;
+    for (poll_fds[0..fds.len], 0..) |poll_fd, index| {
+        if (index == 0 and result.hangup) continue;
+        if (poll_fd.revents & ready_mask != 0) {
+            result.readable |= @as(ReadableMask, 1) << @intCast(index);
+        }
+    }
+    return result;
 }
 
 /// The Darwin `fd_set`: 1024 bits in 32-bit words.
@@ -456,6 +543,33 @@ fn handler_for(sig: posix.SIG) posix.Sigaction.handler_fn {
     };
 }
 
+const windows_ctrl = if (builtin.os.tag == .windows) struct {
+    const windows = std.os.windows;
+    const HandlerRoutine = *const fn (ctrl_type: windows.DWORD) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn SetConsoleCtrlHandler(
+        handler: ?HandlerRoutine,
+        add: windows.BOOL,
+    ) callconv(.winapi) windows.BOOL;
+
+    fn on_ctrl(ctrl_type: windows.DWORD) callconv(.winapi) windows.BOOL {
+        if (!handle_console_ctrl_event(ctrl_type)) return windows.FALSE;
+        restore();
+        mark_terminal_lost();
+        return windows.TRUE;
+    }
+
+    fn install() void {
+        _ = SetConsoleCtrlHandler(on_ctrl, windows.TRUE);
+    }
+
+    fn uninstall() void {
+        _ = SetConsoleCtrlHandler(on_ctrl, windows.FALSE);
+    }
+} else struct {
+    fn install() void {}
+    fn uninstall() void {}
+};
+
 fn install_handlers() void {
     for (SIGNALS, 0..) |sig, index| {
         posix.sigaction(sig, null, &previous_actions[index]);
@@ -464,6 +578,19 @@ fn install_handlers() void {
         install(sig);
         handled[index] = true;
     }
+    // Ignore SIGPIPE while the terminal is open so writes to a lost terminal/pipe return
+    // EPIPE (`error.TerminalLost`) and restore cleanly instead of terminating abruptly.
+    posix.sigaction(.PIPE, null, &previous_pipe_action);
+    if (previous_pipe_action.handler.handler != posix.SIG.IGN) {
+        const ignore: posix.Sigaction = .{
+            .handler = .{ .handler = posix.SIG.IGN },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(.PIPE, &ignore, null);
+        pipe_ignored = true;
+    }
+    windows_ctrl.install();
 }
 
 fn install(sig: posix.SIG) void {
@@ -476,13 +603,17 @@ fn install(sig: posix.SIG) void {
 }
 
 fn uninstall_handlers() void {
+    windows_ctrl.uninstall();
+    if (pipe_ignored) {
+        posix.sigaction(.PIPE, &previous_pipe_action, null);
+        pipe_ignored = false;
+    }
     for (SIGNALS, 0..) |sig, index| {
         if (!handled[index]) continue;
         posix.sigaction(sig, &previous_actions[index], null);
         handled[index] = false;
     }
 }
-
 /// A signal handler must keep errno for the code it interrupts.
 fn errno_save() c_int {
     return c._errno().*;
