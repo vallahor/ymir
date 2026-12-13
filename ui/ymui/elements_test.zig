@@ -263,8 +263,8 @@ test "elements: cached div replays unchanged subtree and matches uncached output
         const Cx = elements.Cx(@This());
 
         pub fn render(s: *@This(), _: *Window, cx: *Cx) Element {
-            var panel = div().id("panel").flex_col().gap(.xs);
-            if (s.use_cache) panel = panel.cached(s.key);
+            var panel = div().flex_col().gap(.xs);
+            if (s.use_cache) panel = panel.cached("panel", s.key) else panel = panel.id("panel");
             for (0..4) |i| {
                 _ = panel.child(elements.Button.new(switch (i) {
                     0 => "c0",
@@ -339,8 +339,8 @@ test "elements: nested child views and view-local cx.notify dirty only the notif
         pub fn render(p: *@This(), _: *Window, _: *Cx) Element {
             return div().flex_col().gap(.sm)
                 .child(text("header"))
-                .child(elements.view(Child, &p.a, Child.render).id("va").cached(1))
-                .child(elements.view(Child, &p.b, Child.render).id("vb").cached(1));
+                .child(elements.view(Child, &p.a, Child.render).cached("va", 1))
+                .child(elements.view(Child, &p.b, Child.render).cached("vb", 1));
         }
     };
 
@@ -359,24 +359,332 @@ test "elements: nested child views and view-local cx.notify dirty only the notif
     try expect_equal(a0, parent.a.renders);
     try expect_equal(b0, parent.b.renders);
 
-    // Clicking child_a runs its listener, calls cx.notify() -> redo_frame updates child_a
-    // and leaves child_b unchanged in content.
+    // Clicking child_a runs its listener, calls cx.notify() -> immediate redo updates child_a
+    // while leaving sibling child_b clean (zero rebuilds on child_b).
     try t.click_tag(ctx, "child_a");
-    _ = try t.settle(ctx, root);
+    _ = try renderer.run_frame(ctx, &t, root);
     try expect_equal(@as(u32, 1), parent.a.count);
     try expect_equal(@as(u32, 0), parent.b.count);
+    try expect_equal(b0, parent.b.renders);
     try expect(has(&t, "\"child_a:1\""));
     try expect(has(&t, "\"child_b:0\""));
+    // Move pointer off child_a and settle before checking notify_view isolation.
+    try t.push(.{ .motion = .{ .position = .{ .x = 0, .y = 0 } } });
+    _ = try t.settle(ctx, root);
 
-    // Calling notify_view on child_a outside dispatch marks only child_a dirty without redo_frame.
+    // Calling notify_view on child_a outside dispatch marks only child_a dirty and requests
+    // a redraw without redo_frame.
     const a_before = parent.a.renders;
     const b_before = parent.b.renders;
     ctx.window.notify_view(&parent.a);
     try expect(!ctx.redo);
-    _ = try @import("renderer.zig").run_frame(ctx, &t, root);
+    try expect(ctx.refresh_source != null);
+    _ = try renderer.run_frame(ctx, &t, root);
     try expect(!ctx.redo);
     try expect_equal(a_before + 1, parent.a.renders);
     try expect_equal(b_before, parent.b.renders);
+
+    // Calling cx.notify() inside render (outside dispatch) requests a redraw without redo_frame
+    // and only invalidates the notified child view.
+    parent.a.notify_in_render = true;
+    ctx.window.notify_view(&parent.a);
+    const a_render_notify = parent.a.renders;
+    const b_render_notify = parent.b.renders;
+    const first_frame = try renderer.run_frame(ctx, &t, root);
+    try expect(!ctx.redo);
+    try expect(first_frame.refresh != null);
+    try expect_equal(a_render_notify + 1, parent.a.renders);
+    try expect_equal(b_render_notify, parent.b.renders);
+    const second_frame = try renderer.run_frame(ctx, &t, root);
+    try expect(!ctx.redo);
+    try expect(second_frame.refresh == null);
+    try expect_equal(a_render_notify + 2, parent.a.renders);
+    try expect_equal(b_render_notify, parent.b.renders);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: cached(id, gen) invalidates on gen, size, density, scale, theme, hover, focus" {
+    const CachedCard = struct {
+        label: []const u8 = "steady",
+        renders: u32 = 0,
+
+        const Cx = elements.Cx(@This());
+
+        fn render(c: *@This(), _: *Window, _: *Cx) Element {
+            c.renders += 1;
+            return div().flex_row().size_full().gap(.xs).items_center()
+                .child(text(c.label))
+                .child(elements.Button.new("act").tag("card_btn").label("go"));
+        }
+    };
+
+    const Scene = struct {
+        card: CachedCard = .{},
+        gen: u64 = 1,
+        width: f32 = 220,
+        height: f32 = 40,
+        use_grow: bool = false,
+        outer_width: f32 = 220,
+        tick: u32 = 0,
+
+        const Cx = elements.Cx(@This());
+
+        pub fn render(s: *@This(), _: *Window, cx: *Cx) Element {
+            var child_view = elements.view(CachedCard, &s.card, CachedCard.render)
+                .tag("card_box")
+                .bg(.surface)
+                .cached("card", s.gen);
+            if (s.use_grow) {
+                child_view = child_view.w(.grow).h(.{ .fixed = s.height });
+            } else {
+                child_view = child_view.w(.{ .fixed = s.width }).h(.{ .fixed = s.height });
+            }
+            const wrapper = div().flex_col().w(.{ .fixed = s.outer_width }).child(child_view);
+            return div().flex_col().gap(.sm).p(.sm)
+                .child(cx.fmt("Tick {d}", .{s.tick}))
+                .child(wrapper);
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const base_metrics = @import("metrics.zig").Metrics.pixels(.{ .width = 500, .height = 300 }, 1);
+    var t: Testing = .init(gpa, base_metrics);
+    defer t.deinit();
+    var scene: Scene = .{};
+    const root: elements.Root(Scene) = .{ .view = &scene };
+
+    // Frame 0 builds; Frame 1 replays identical commands without calling Card.render.
+    _ = try renderer.run_frame(ctx, &t, root);
+    const frame0 = try gpa.dupe(u8, t.recorded());
+    defer gpa.free(frame0);
+    try expect_equal(@as(u32, 1), scene.card.renders);
+
+    const replays0 = ctx.views.total.replays;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(@as(u32, 1), scene.card.renders);
+    try expect_equal(replays0 + 1, ctx.views.total.replays);
+    try std.testing.expectEqualStrings(frame0, t.recorded());
+
+    // 1. Generation bump invalidates cache.
+    scene.gen += 1;
+    scene.card.label = "bumped";
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(@as(u32, 2), scene.card.renders);
+    try expect(has(&t, "\"bumped\""));
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(@as(u32, 2), scene.card.renders);
+
+    // 2. Explicit width change invalidates cache on the same frame.
+    scene.width = 280;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(@as(u32, 3), scene.card.renders);
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(@as(u32, 3), scene.card.renders);
+
+    // 3. Explicit height change invalidates cache on the same frame.
+    scene.height = 56;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(@as(u32, 4), scene.card.renders);
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(@as(u32, 4), scene.card.renders);
+
+    // 4. Grow-constrained parent width change invalidates solved box immediately.
+    scene.use_grow = true;
+    scene.outer_width = 240;
+    _ = try renderer.run_frame(ctx, &t, root);
+    _ = try renderer.run_frame(ctx, &t, root);
+    const renders_grow = scene.card.renders;
+    scene.outer_width = 320;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_grow + 1, scene.card.renders);
+    try std.testing.expectApproxEqAbs(
+        @as(f32, 320),
+        ctx.box_of(ctx.find_tag("card_box").?).?.width,
+        0.5,
+    );
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_grow + 1, scene.card.renders);
+
+    // 5. Density change invalidates cache.
+    const renders_density = scene.card.renders;
+    t.frame_metrics.density = 2;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_density + 1, scene.card.renders);
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_density + 1, scene.card.renders);
+
+    // 6. UI scale change invalidates cache.
+    const renders_scale = scene.card.renders;
+    t.frame_metrics = @import("metrics.zig").Metrics.pixels(.{ .width = 500, .height = 300 }, 1.25);
+    t.frame_metrics.density = 2;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_scale + 1, scene.card.renders);
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_scale + 1, scene.card.renders);
+
+    // 7. Theme change invalidates cache.
+    const renders_theme = scene.card.renders;
+    ctx.options.theme.colors.set(.surface, .{ .r = 20, .g = 30, .b = 40, .a = 255 });
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_theme + 1, scene.card.renders);
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_theme + 1, scene.card.renders);
+
+    // 8. Pointer hover entering the subtree invalidates cache; leaving returns to replay.
+    const renders_hover = scene.card.renders;
+    try t.move_to(ctx, "card_btn");
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_hover + 1, scene.card.renders);
+    try t.push(.{ .motion = .{ .position = .{ .x = 0, .y = 0 } } });
+    _ = try renderer.run_frame(ctx, &t, root);
+    const renders_after_leave = scene.card.renders;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_after_leave, scene.card.renders);
+
+    // 9. Focus entering the subtree invalidates cache; clearing focus returns to replay.
+    const renders_focus = scene.card.renders;
+    ctx.focus = ctx.find_tag("card_btn").?;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_focus + 1, scene.card.renders);
+    ctx.focus = .none;
+    _ = try renderer.run_frame(ctx, &t, root);
+    const renders_unfocused = scene.card.renders;
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(renders_unfocused, scene.card.renders);
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: cached subtree repeated mount and evict cycles leak zero memory" {
+    const Tile = struct {
+        id: u64 = 0,
+        gen: u64 = 1,
+        renders: u32 = 0,
+
+        const Cx = elements.Cx(@This());
+
+        fn render(tile: *@This(), _: *Window, cx: *Cx) Element {
+            tile.renders += 1;
+            return div().flex_row().gap(.xs)
+                .child(cx.fmt("tile-{d}-g{d}", .{ tile.id, tile.gen }));
+        }
+    };
+
+    const Deck = struct {
+        tiles: [96]Tile = undefined,
+        start: usize = 0,
+        count: usize = 8,
+
+        const Cx = elements.Cx(@This());
+
+        pub fn render(d: *@This(), _: *Window, _: *Cx) Element {
+            var col = div().flex_col().gap(.xs);
+            for (d.start..d.start + d.count) |i| {
+                const tile = &d.tiles[i];
+                _ = col.child(
+                    elements.view(Tile, tile, Tile.render)
+                        .w(.{ .fixed = 120 })
+                        .h(.{ .fixed = 18 })
+                        .cached(tile.id, tile.gen),
+                );
+            }
+            return col;
+        }
+    };
+
+    for (0..3) |_| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, .pixels(.{ .width = 400, .height = 300 }, 1));
+        defer t.deinit();
+        var deck: Deck = .{};
+        for (&deck.tiles, 0..) |*tile, i| tile.* = .{ .id = i + 1, .gen = 1 };
+        const root: elements.Root(Deck) = .{ .view = &deck };
+
+        // Slide an 8-tile window across 96 distinct views (> VIEW_EPOCHS_MAX and > VIEWS_MAX).
+        var start: usize = 0;
+        while (start + deck.count <= deck.tiles.len) : (start += 4) {
+            deck.start = start;
+            _ = try t.settle(ctx, root);
+            const before = deck.tiles[start].renders;
+            _ = try renderer.run_frame(ctx, &t, root);
+            try expect_equal(before, deck.tiles[start].renders);
+            ctx.window.notify_view(&deck.tiles[start]);
+            _ = try renderer.run_frame(ctx, &t, root);
+            try expect_equal(before + 1, deck.tiles[start].renders);
+        }
+    }
+}
+
+// no reference test: the reference app has no element API
+// (git grep -n "fn div" a0301b53d -- src: 0 hits)
+test "elements: notify_view invalidates cached ancestor and child while keeping sibling clean" {
+    const Leaf = struct {
+        label: []const u8,
+        renders: u32 = 0,
+
+        const Cx = elements.Cx(@This());
+
+        fn render(l: *@This(), _: *Window, _: *Cx) Element {
+            l.renders += 1;
+            return div().flex_row().child(text(l.label));
+        }
+    };
+
+    const Outer = struct {
+        a: Leaf = .{ .label = "leaf_a" },
+        b: Leaf = .{ .label = "leaf_b" },
+        renders: u32 = 0,
+
+        const Cx = elements.Cx(@This());
+
+        fn render(o: *@This(), _: *Window, _: *Cx) Element {
+            o.renders += 1;
+            return div().flex_col().gap(.xs)
+                .child(elements.view(Leaf, &o.a, Leaf.render).cached("la", 1))
+                .child(elements.view(Leaf, &o.b, Leaf.render).cached("lb", 1));
+        }
+    };
+
+    const Host = struct {
+        outer: Outer = .{},
+
+        const Cx = elements.Cx(@This());
+
+        pub fn render(h: *@This(), _: *Window, _: *Cx) Element {
+            return div().flex_col().p(.sm)
+                .child(elements.view(Outer, &h.outer, Outer.render).cached("outer", 1));
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 400, .height = 200 }, 1));
+    defer t.deinit();
+    var host: Host = .{};
+    const root: elements.Root(Host) = .{ .view = &host };
+
+    _ = try t.settle(ctx, root);
+    const o0 = host.outer.renders;
+    const a0 = host.outer.a.renders;
+    const b0 = host.outer.b.renders;
+    // Steady frame replays outer without calling any child render.
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect_equal(o0, host.outer.renders);
+    try expect_equal(a0, host.outer.a.renders);
+    try expect_equal(b0, host.outer.b.renders);
+
+    // Notifying leaf_a invalidates outer + leaf_a without redo_frame, leaving leaf_b clean.
+    ctx.window.notify_view(&host.outer.a);
+    try expect(!ctx.redo);
+    try expect(ctx.refresh_source != null);
+    _ = try renderer.run_frame(ctx, &t, root);
+    try expect(!ctx.redo);
+    try expect_equal(o0 + 1, host.outer.renders);
+    try expect_equal(a0 + 1, host.outer.a.renders);
+    try expect_equal(b0, host.outer.b.renders);
 }
 
 // no reference test: the reference app has no element API
