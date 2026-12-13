@@ -181,12 +181,27 @@ pub fn account_of(arena: std.mem.Allocator, token: []const u8) std.mem.Allocator
     return stream.string(&doc, stream.get(&doc, auth, "chatgpt_account_id"));
 }
 
+/// Compares a returned provider model id against `requested` using canonical rules.
+pub fn check_response_model(requested: []const u8, returned: []const u8) types.ModelComparison {
+    return types.compare_model_id(requested, returned);
+}
+
+fn anthropic_response_model(doc: *const Document) ?[]const u8 {
+    if (doc.tag(.root) != .object) return null;
+    const nested = stream.string(doc, stream.get(doc, stream.get(doc, .root, "message"), "model"));
+    if (nested.len > 0) return nested;
+    const top = stream.string(doc, stream.get(doc, .root, "model"));
+    return if (top.len > 0) top else null;
+}
+
 /// The parser of one response stream: bytes in, normalized events out.
 pub const Parser = struct {
     wire: descriptor_mod.Wire,
     framer: Framer,
     state: stream.State,
     finished: bool = false,
+    response_model_buf: [types.MODEL_ID_BYTES_MAX]u8 = undefined,
+    response_model_len: u16 = 0,
 
     pub const Error = stream.Error || Framer.Error || error{CustomWire};
 
@@ -204,10 +219,10 @@ pub const Parser = struct {
         try parser.framer.push(parser.state.gpa, bytes);
     }
 
-    /// The events of the next frame that has any, valid until the next call; null when the
-    /// bytes so far hold no complete frame.
+    /// The events of the next frame that produces any; null when the buffered bytes have none
+    /// yet. The slice lives until the next `next` or `finish`.
     pub fn next(parser: *Parser) Error!?[]const Event {
-        // Each pass consumes one frame; the framer's input bounds the loop.
+        if (parser.state.terminal) return null;
         while (try parser.framer.next(parser.state.gpa)) |data| {
             if (parser.state.terminal) continue;
             try parser.parse_frame(data);
@@ -216,9 +231,43 @@ pub const Parser = struct {
         return null;
     }
 
+    fn capture_response_model(parser: *Parser, data: []const u8) std.mem.Allocator.Error!void {
+        if (parser.wire == .custom) return;
+        if (std.mem.find(u8, data, "\"model\"") == null) return;
+        const doc = Document.parse(parser.state.arena(), data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        const found: ?[]const u8 = switch (parser.wire) {
+            .chat => chat.response_model(&doc),
+            .responses => responses.response_model(&doc),
+            .anthropic => anthropic_response_model(&doc),
+            .custom => null,
+        };
+        const model = found orelse return;
+        if (model.len == 0 or model.len > parser.response_model_buf.len) return;
+        @memcpy(parser.response_model_buf[0..model.len], model);
+        parser.response_model_len = @intCast(model.len);
+    }
+
+    /// The model id reported by the provider stream, or null if none was seen.
+    pub fn response_model(parser: *const Parser) ?[]const u8 {
+        if (parser.response_model_len == 0) return null;
+        return parser.response_model_buf[0..parser.response_model_len];
+    }
+
+    /// Compares the stream's reported model id against `requested` using canonical rules.
+    pub fn check_response_model(
+        parser: *const Parser,
+        requested: []const u8,
+    ) types.ModelComparison {
+        return types.compare_model_id(requested, parser.response_model() orelse "");
+    }
+
     /// One complete frame's data.
     pub fn parse_frame(parser: *Parser, data: []const u8) Error!void {
         try parser.state.begin();
+        if (parser.response_model_len == 0) try parser.capture_response_model(data);
         switch (parser.wire) {
             .anthropic => try anthropic.parse(&parser.state, data),
             .responses => try responses.parse(&parser.state, data),
@@ -226,8 +275,6 @@ pub const Parser = struct {
             .custom => return error.CustomWire,
         }
     }
-
-    /// The end of the bytes: the events of the last frames are read with `next` first. A
     /// stream that ends without a stop or an error gets a fatal error.
     pub fn finish(parser: *Parser) Error![]const Event {
         assert(!parser.finished);
@@ -407,4 +454,36 @@ test "adapter: a Claude Code tool name maps back only to a tool that the request
     // The API identity renames nothing.
     const api = anthropic.tool_name_of(.api, &tools, "mcp__ymir__bash");
     try std.testing.expectEqualStrings("mcp__ymir__bash", api);
+}
+
+test "adapter: Parser captures response model and compares canonically across wires" {
+    // Anthropic: `message_start` carries `message.model`.
+    var anth: Parser = .init(std.testing.allocator, .anthropic);
+    defer anth.deinit();
+    try anth.parse_frame(
+        "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{}}}",
+    );
+    try std.testing.expectEqualStrings("claude-opus-5-5", anth.response_model().?);
+    try std.testing.expect(anth.check_response_model("claude-opus-5.5") == .canonical);
+    try std.testing.expect(!anth.check_response_model("claude-opus-5.5").is_mismatch());
+    try std.testing.expect(anth.check_response_model("claude-sonnet-5.5").is_mismatch());
+
+    // Chat: chunk carries top-level `model`.
+    var chat_parser: Parser = .init(std.testing.allocator, .chat);
+    defer chat_parser.deinit();
+    try chat_parser.parse_frame(
+        "{\"id\":\"c1\",\"model\":\"qwen-3-5-32b\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}",
+    );
+    try std.testing.expectEqualStrings("qwen-3-5-32b", chat_parser.response_model().?);
+    try std.testing.expect(chat_parser.check_response_model("qwen-3.5-32b") == .canonical);
+
+    // Responses: event carries `response.model`.
+    var resp: Parser = .init(std.testing.allocator, .responses);
+    defer resp.deinit();
+    try resp.parse_frame(
+        "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6-3-astra\"}}",
+    );
+    try std.testing.expectEqualStrings("gpt-6-3-astra", resp.response_model().?);
+    try std.testing.expect(resp.check_response_model("gpt-6.3-astra") == .canonical);
+    try std.testing.expect(resp.check_response_model("gpt-6.2-astra").is_mismatch());
 }

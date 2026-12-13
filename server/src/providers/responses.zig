@@ -18,11 +18,126 @@ pub const INSTRUCTIONS_DEFAULT = "You are a helpful assistant.";
 
 /// The models that go on this wire on an OpenAI route.
 pub fn model_on_wire(model: []const u8) bool {
+    const bare = if (std.mem.findLast(u8, model, "/")) |slash|
+        model[slash + 1 ..]
+    else
+        model;
     const prefixes = [_][]const u8{ "gpt-5", "gpt-6", "codex-", "o1", "o3", "o4" };
     for (prefixes) |prefix| {
-        if (std.mem.startsWith(u8, model, prefix)) return true;
+        if (types.canonical_model_starts_with(bare, prefix)) return true;
     }
     return false;
+}
+
+/// Supported reasoning effort range and `off` policy for a Responses model.
+pub const ReasoningCaps = struct {
+    efforts: types.EffortSet,
+    default_effort: types.Effort,
+    lowest_effort: types.Effort,
+    highest_effort: types.Effort,
+    allows_off: bool,
+};
+
+/// Closed input set of user or wire effort strings before model clamping.
+pub const EffortInput = enum { none, off, minimal, low, medium, high, xhigh, max };
+
+/// Resolved wire representation of the `reasoning` object on Responses.
+pub const ReasoningWire = union(enum) {
+    /// Omit `reasoning` completely (only valid when the model family allows thinking off).
+    omit,
+    /// Emit `{"summary":"auto"}` so the server applies its default reasoning effort.
+    summary_auto,
+    /// Emit `{"effort":"<level>","summary":"auto"}`.
+    effort: types.Effort,
+};
+
+fn lowest_effort_of(efforts: types.EffortSet) types.Effort {
+    for ([_]types.Effort{ .low, .medium, .high, .xhigh }) |level| {
+        if (efforts.contains(level)) return level;
+    }
+    return .low;
+}
+
+fn highest_effort_of(efforts: types.EffortSet) types.Effort {
+    for ([_]types.Effort{ .xhigh, .high, .medium, .low }) |level| {
+        if (efforts.contains(level)) return level;
+    }
+    return .xhigh;
+}
+
+/// Reasoning capabilities for `model` on the Responses wire.
+pub fn reasoning_caps(model: []const u8) ReasoningCaps {
+    const policy = types.ModelFamily.parse(model).reasoning_policy();
+    return .{
+        .efforts = policy.efforts,
+        .default_effort = policy.default_effort,
+        .lowest_effort = lowest_effort_of(policy.efforts),
+        .highest_effort = highest_effort_of(policy.efforts),
+        .allows_off = policy.allows_off(),
+    };
+}
+
+/// Clamps `effort` to the supported effort range of `model`.
+pub fn clamp_effort(model: []const u8, effort: types.Effort) types.Effort {
+    const caps = reasoning_caps(model);
+    if (@backingInt(effort) < @backingInt(caps.lowest_effort)) return caps.lowest_effort;
+    if (@backingInt(effort) > @backingInt(caps.highest_effort)) return caps.highest_effort;
+    return effort;
+}
+
+/// Clamps a requested effort input for `model`. Reasoning-required families such as
+/// `gpt-6.3-astra` reject `none`/`minimal` and clamp `off`/`none`/`minimal` to `lowest_effort`.
+pub fn clamp_effort_input(model: []const u8, input: EffortInput) ?types.Effort {
+    const caps = reasoning_caps(model);
+    return switch (input) {
+        .none, .off => if (caps.allows_off) null else caps.lowest_effort,
+        .minimal => caps.lowest_effort,
+        .low => clamp_effort(model, .low),
+        .medium => clamp_effort(model, .medium),
+        .high => clamp_effort(model, .high),
+        .xhigh => clamp_effort(model, .xhigh),
+        .max => caps.highest_effort,
+    };
+}
+
+/// Parses and clamps a raw effort label for `model`. Unknown labels fail with `InvalidEffort`.
+pub fn parse_effort_input(model: []const u8, raw: []const u8) error{InvalidEffort}!?types.Effort {
+    var lower_buf: [16]u8 = undefined;
+    if (raw.len == 0 or raw.len > lower_buf.len) return error.InvalidEffort;
+    const lower = std.ascii.lowerString(lower_buf[0..raw.len], raw);
+    const input = std.meta.stringToEnum(EffortInput, lower) orelse return error.InvalidEffort;
+    return clamp_effort_input(model, input);
+}
+
+/// Resolves what `build_body` writes for `reasoning`, clamping thinking `off` on
+/// reasoning-required families such as `gpt-6.3-astra` instead of dropping reasoning.
+pub fn resolve_reasoning(
+    model: []const u8,
+    thinking: types.ThinkingMode,
+    effort: ?types.Effort,
+) ReasoningWire {
+    const caps = reasoning_caps(model);
+    return switch (thinking) {
+        .off => if (caps.allows_off) .omit else .{ .effort = caps.lowest_effort },
+        .adaptive => if (effort) |level|
+            .{ .effort = clamp_effort(model, level) }
+        else
+            .summary_auto,
+    };
+}
+
+/// Extracts the returned model id from a Responses event or response object, if present.
+pub fn response_model(doc: *const Document) ?[]const u8 {
+    if (doc.tag(.root) != .object) return null;
+    const nested = stream.string(doc, stream.get(doc, stream.get(doc, .root, "response"), "model"));
+    if (nested.len > 0) return nested;
+    const top = stream.string(doc, stream.get(doc, .root, "model"));
+    return if (top.len > 0) top else null;
+}
+
+/// Compares the model id in a Responses payload against `requested` using canonical rules.
+pub fn check_response_model(requested: []const u8, doc: *const Document) types.ModelComparison {
+    return types.compare_model_id(requested, response_model(doc) orelse "");
 }
 
 pub const BuildError = Writer.Error || std.mem.Allocator.Error;
@@ -72,10 +187,13 @@ pub fn build_body(
         if (request.max_output) |max_output|
             try w.print(",\"max_output_tokens\":{d}", .{max_output});
     }
-    if (request.thinking == .adaptive) {
-        if (request.effort) |effort| {
-            try w.print(",\"reasoning\":{{\"effort\":\"{t}\",\"summary\":\"auto\"}}", .{effort});
-        } else try w.writeAll(",\"reasoning\":{\"summary\":\"auto\"}");
+    switch (resolve_reasoning(request.model, request.thinking, request.effort)) {
+        .omit => {},
+        .summary_auto => try w.writeAll(",\"reasoning\":{\"summary\":\"auto\"}"),
+        .effort => |level| try w.print(
+            ",\"reasoning\":{{\"effort\":\"{t}\",\"summary\":\"auto\"}}",
+            .{level},
+        ),
     }
     try w.writeByte('}');
 }
@@ -443,4 +561,91 @@ test "providers responses: failed and error events classify transient markers ac
     );
     try testing.expectEqual(@as(usize, 1), state2.events.items.len);
     try testing.expectEqual(types.FailClass.transient, state2.events.items[0].@"error".class);
+}
+
+test "providers responses: gpt-6.3-astra supports low-xhigh and clamps off, none, and minimal" {
+    try testing.expect(model_on_wire("gpt-6.3-astra"));
+    try testing.expect(model_on_wire("gpt-6-3-astra"));
+    try testing.expect(model_on_wire("openai/gpt-6.3-astra"));
+
+    const caps = reasoning_caps("gpt-6.3-astra");
+    try testing.expect(!caps.allows_off);
+    try testing.expectEqual(types.Effort.low, caps.lowest_effort);
+    try testing.expectEqual(types.Effort.medium, caps.default_effort);
+    try testing.expectEqual(types.Effort.xhigh, caps.highest_effort);
+    for ([_]types.Effort{ .low, .medium, .high, .xhigh }) |level| {
+        try testing.expect(caps.efforts.contains(level));
+        try testing.expectEqual(
+            ReasoningWire{ .effort = level },
+            resolve_reasoning("gpt-6.3-astra", .adaptive, level),
+        );
+    }
+
+    // Reasoning-required family: `off`, `none`, and `minimal` clamp to `low`.
+    try testing.expectEqual(
+        ReasoningWire{ .effort = .low },
+        resolve_reasoning("gpt-6.3-astra", .off, null),
+    );
+    try testing.expectEqual(
+        ReasoningWire{ .effort = .low },
+        resolve_reasoning("gpt-6.3-astra", .off, .high),
+    );
+    try testing.expectEqual(
+        ReasoningWire.summary_auto,
+        resolve_reasoning("gpt-6.3-astra", .adaptive, null),
+    );
+    try testing.expectEqual(
+        @as(?types.Effort, .low),
+        try parse_effort_input("gpt-6.3-astra", "none"),
+    );
+    try testing.expectEqual(
+        @as(?types.Effort, .low),
+        try parse_effort_input("gpt-6.3-astra", "minimal"),
+    );
+    try testing.expectEqual(
+        @as(?types.Effort, .low),
+        try parse_effort_input("gpt-6.3-astra", "off"),
+    );
+        @as(?types.Effort, .xhigh),
+        try parse_effort_input("gpt-6.3-astra", "xhigh"),
+    );
+    try testing.expectEqual(
+        @as(?types.Effort, .xhigh),
+        try parse_effort_input("gpt-6.3-astra", "max"),
+    );
+    try testing.expectError(error.InvalidEffort, parse_effort_input("gpt-6.3-astra", "turbo"));
+
+    // Optional-reasoning model keeps `.omit` on `.off` and `null` on `none`.
+    try testing.expectEqual(ReasoningWire.omit, resolve_reasoning("gpt-5.1-codex", .off, .high));
+    try testing.expectEqual(
+        @as(?types.Effort, null),
+        try parse_effort_input("gpt-5.1-codex", "none"),
+    );
+
+    // Body output for gpt-6.3-astra with `.off` emits `low`, never `none` or `minimal`.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const request: Request = .{ .model = "gpt-6.3-astra", .thinking = .off };
+    try build_body(&out.writer, scratch.allocator(), &request, &descriptor_mod.test_chatgpt_direct);
+    const low_reasoning = "\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}";
+    try testing.expect(std.mem.find(u8, out.written(), low_reasoning) != null);
+}
+
+test "providers responses: check_response_model normalizes dots and hyphens" {
+    var doc = try Document.parse(
+        testing.allocator,
+        "{\"type\":\"response.completed\"," ++
+            "\"response\":{\"id\":\"r1\",\"model\":\"gpt-6-3-astra\"}}",
+    );
+    defer doc.deinit(testing.allocator);
+    const cmp = check_response_model("gpt-6.3-astra", &doc);
+    try testing.expect(cmp == .canonical);
+    try testing.expect(cmp.matched());
+    try testing.expect(!cmp.is_mismatch());
+
+    const miss = check_response_model("gpt-6.2-astra", &doc);
+    try testing.expect(miss == .mismatch);
+    try testing.expect(miss.is_mismatch());
 }

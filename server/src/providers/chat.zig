@@ -24,6 +24,242 @@ pub const PENDING_MAX: u32 = 4096;
 
 pub const BuildError = Writer.Error || std.mem.Allocator.Error || error{TooManyImages};
 
+/// Classification of an OpenAI Chat Completions endpoint for wire quirks.
+pub const EndpointKind = enum {
+    /// Standard remote OpenAI-compatible API endpoint.
+    remote,
+    /// Z.ai GLM endpoint with `thinking` and `tool_stream` quirks.
+    glm,
+    /// Local llama.cpp-compatible endpoint (loopback/local host, `auth == .none`, or llama id).
+    llama_local,
+};
+
+/// Effort labels advertised by a server's `chat_template_caps.reasoning_effort_levels`.
+pub const TemplateEffort = enum {
+    none,
+    off,
+    minimal,
+    low,
+    medium,
+    high,
+    xhigh,
+    max,
+
+    pub fn to_effort(level: TemplateEffort) ?types.Effort {
+        return switch (level) {
+            .none, .off => null,
+            .minimal, .low => .low,
+            .medium => .medium,
+            .high => .high,
+            .xhigh, .max => .xhigh,
+        };
+    }
+
+    pub fn disables_thinking(level: TemplateEffort) bool {
+        return switch (level) {
+            .none, .off => true,
+            .minimal, .low, .medium, .high, .xhigh, .max => false,
+        };
+    }
+};
+
+pub const TemplateEffortSet = std.EnumSet(TemplateEffort);
+
+/// Parsed `chat_template_caps.reasoning_effort_levels` from server metadata or `/models`.
+pub const ReasoningEffortCaps = struct {
+    /// True when `chat_template_caps.reasoning_effort_levels` was present as a JSON array.
+    present: bool = false,
+    /// Recognized raw labels from `reasoning_effort_levels`.
+    raw_levels: TemplateEffortSet = .empty,
+    /// Normalized `types.Effort` levels supported (`low`, `medium`, `high`, `xhigh`).
+    efforts: types.EffortSet = .empty,
+    /// True when the template explicitly advertises `none` or `off`.
+    allows_off: bool = false,
+    /// Count of unrecognized strings skipped from `reasoning_effort_levels`.
+    unknown_count: u32 = 0,
+
+    pub fn supports_effort(caps: ReasoningEffortCaps, effort: types.Effort) bool {
+        return caps.efforts.contains(effort);
+    }
+
+    pub fn has_reasoning(caps: ReasoningEffortCaps) bool {
+        return caps.efforts.count() > 0;
+    }
+};
+
+/// Result of parsing server metadata or `/models` JSON for `reasoning_effort_levels`.
+pub const MetadataParseResult = union(enum) {
+    /// Valid JSON, but no matching `chat_template_caps.reasoning_effort_levels` was found.
+    absent,
+    /// Found and parsed `chat_template_caps.reasoning_effort_levels`.
+    found: ReasoningEffortCaps,
+    /// Body was not valid JSON or its root was not an object.
+    invalid_json,
+};
+
+fn is_loopback_ipv4(host: []const u8) bool {
+    if (!std.mem.startsWith(u8, host, "127.")) return false;
+    var parts = std.mem.splitScalar(u8, host, '.');
+    var count: u8 = 0;
+    while (parts.next()) |part| {
+        if (part.len == 0 or part.len > 3) return false;
+        _ = std.fmt.parseInt(u8, part, 10) catch return false;
+        count += 1;
+    }
+    return count == 4;
+}
+
+fn host_of_url(base_url: []const u8) ?[]const u8 {
+    const scheme = std.mem.find(u8, base_url, "://") orelse return null;
+    const after_scheme = base_url[scheme + 3 ..];
+    const authority_end = std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len;
+    var authority = after_scheme[0..authority_end];
+    if (std.mem.findLast(u8, authority, "@")) |at| authority = authority[at + 1 ..];
+    if (authority.len == 0) return null;
+    if (authority[0] == '[') {
+        const close = std.mem.findScalar(u8, authority[1..], ']') orelse return null;
+        return authority[1 .. 1 + close];
+    }
+    const colon = std.mem.findScalar(u8, authority, ':') orelse authority.len;
+    return if (colon > 0) authority[0..colon] else null;
+}
+
+fn is_local_url(base_url: []const u8) bool {
+    const host = host_of_url(base_url) orelse return false;
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.ascii.eqlIgnoreCase(host, "::1") or
+        std.mem.eql(u8, host, "0.0.0.0") or
+        is_loopback_ipv4(host))
+    {
+        return true;
+    }
+    return std.ascii.endsWithIgnoreCase(host, ".localhost") or
+        std.ascii.endsWithIgnoreCase(host, ".local");
+}
+
+fn has_llama_id(id: []const u8) bool {
+    var lower_buf: [64]u8 = undefined;
+    const take = @min(id.len, lower_buf.len);
+    const lower = std.ascii.lowerString(lower_buf[0..take], id[0..take]);
+    return std.mem.find(u8, lower, "llama") != null;
+}
+
+/// Classifies `descriptor` on the Chat Completions wire.
+pub fn endpoint_kind(descriptor: *const Descriptor) EndpointKind {
+    if (descriptor.quirks.glm) return .glm;
+    if (descriptor.auth == .none or has_llama_id(descriptor.id) or
+        is_local_url(descriptor.base_url))
+    {
+        return .llama_local;
+    }
+    return .remote;
+}
+
+fn parse_template_effort(raw: []const u8) ?TemplateEffort {
+    var lower_buf: [16]u8 = undefined;
+    if (raw.len == 0 or raw.len > lower_buf.len) return null;
+    const lower = std.ascii.lowerString(lower_buf[0..raw.len], raw);
+    return std.meta.stringToEnum(TemplateEffort, lower);
+}
+
+/// Parses `chat_template_caps.reasoning_effort_levels` from an object container (`/props` or a
+/// `/models` entry), checking both direct `chat_template_caps` and `meta.chat_template_caps`.
+pub fn parse_template_caps(doc: *const Document, container: Document.Index) ?ReasoningEffortCaps {
+    const caps_obj = stream.get(doc, container, "chat_template_caps") orelse
+        stream.get(doc, stream.get(doc, container, "meta"), "chat_template_caps") orelse
+        return null;
+    const levels = stream.get(doc, caps_obj, "reasoning_effort_levels") orelse return null;
+    if (doc.tag(levels) != .array) return null;
+    var out: ReasoningEffortCaps = .{ .present = true };
+    for (0..doc.len(levels)) |position| {
+        const element = doc.element(levels, @intCast(position));
+        if (doc.tag(element) != .string) {
+            out.unknown_count += 1;
+            continue;
+        }
+        const raw = doc.string(element);
+        if (parse_template_effort(raw)) |level| {
+            out.raw_levels.insert(level);
+            if (level.to_effort()) |effort| out.efforts.insert(effort);
+            if (level.disables_thinking()) out.allows_off = true;
+        } else {
+            out.unknown_count += 1;
+        }
+    }
+    return out;
+}
+
+fn entry_model_id(doc: *const Document, item: Document.Index) []const u8 {
+    for ([_][]const u8{ "id", "model", "name", "model_alias" }) |field_name| {
+        const value = stream.string(doc, stream.get(doc, item, field_name));
+        if (value.len > 0) return value;
+    }
+    return "";
+}
+
+fn find_caps_in_array(
+    doc: *const Document,
+    array: Document.Index,
+    model_id: ?[]const u8,
+) ?ReasoningEffortCaps {
+    if (doc.tag(array) != .array) return null;
+    for (0..doc.len(array)) |position| {
+        const item = doc.element(array, @intCast(position));
+        if (doc.tag(item) != .object) continue;
+        if (model_id) |wanted| {
+            const item_id = entry_model_id(doc, item);
+            if (item_id.len == 0 or !types.model_ids_match(wanted, item_id)) continue;
+        }
+        if (parse_template_caps(doc, item)) |caps| return caps;
+    }
+    return null;
+}
+
+/// Parses optional `chat_template_caps.reasoning_effort_levels` from an OpenAI-compatible or
+/// `llama.cpp` server metadata (`/props`) or `/models` JSON response. When `model_id` is given,
+/// `/models` entries are matched using canonical model-id comparison.
+pub fn parse_reasoning_effort_levels(
+    scratch: std.mem.Allocator,
+    body: []const u8,
+    model_id: ?[]const u8,
+) std.mem.Allocator.Error!MetadataParseResult {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    var doc = Document.parse(scratch, trimmed) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .invalid_json,
+    };
+    defer doc.deinit(scratch);
+    if (doc.tag(.root) != .object) return .invalid_json;
+    if (parse_template_caps(&doc, .root)) |caps| {
+        if (model_id) |wanted| {
+            const root_id = entry_model_id(&doc, .root);
+            if (root_id.len == 0 or types.model_ids_match(wanted, root_id)) {
+                return .{ .found = caps };
+            }
+        } else {
+            return .{ .found = caps };
+        }
+    }
+    for ([_][]const u8{ "data", "models" }) |list_field| {
+        if (stream.get(&doc, .root, list_field)) |list| {
+            if (find_caps_in_array(&doc, list, model_id)) |caps| return .{ .found = caps };
+        }
+    }
+    return .absent;
+}
+
+/// Extracts the returned model id from a Chat Completions response or chunk, if present.
+pub fn response_model(doc: *const Document) ?[]const u8 {
+    if (doc.tag(.root) != .object) return null;
+    const model = stream.string(doc, stream.get(doc, .root, "model"));
+    return if (model.len > 0) model else null;
+}
+
+/// Compares the model id in a Chat Completions payload against `requested` canonically.
+pub fn check_response_model(requested: []const u8, doc: *const Document) types.ModelComparison {
+    return types.compare_model_id(requested, response_model(doc) orelse "");
+}
+
 /// Whether the model takes images on this provider.
 pub fn takes_images(descriptor: *const Descriptor, model: []const u8) bool {
     switch (descriptor.quirks.images) {
@@ -48,7 +284,8 @@ pub fn build_body(
     request: *const Request,
     descriptor: *const Descriptor,
 ) BuildError!void {
-    const glm = descriptor.quirks.glm;
+    const endpoint = endpoint_kind(descriptor);
+    const glm = endpoint == .glm;
     try w.writeAll("{\"model\":");
     try codec.write_string(w, request.model);
     try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
@@ -61,13 +298,26 @@ pub fn build_body(
     else
         "max_tokens";
     try w.print(",\"{s}\":{d}", .{ field, request.max_output orelse default_output });
-    if (glm) {
-        const kind = if (request.thinking == .off) "disabled" else "enabled";
-        try w.print(",\"thinking\":{{\"type\":\"{s}\",\"clear_thinking\":false}}", .{kind});
-        // Without it GLM sends the tool arguments in one chunk at the end.
-        if (request.tools.len > 0) try w.writeAll(",\"tool_stream\":true");
-    } else if (descriptor.flags.effort_levels and request.thinking == .adaptive) {
-        if (request.effort) |effort| try w.print(",\"reasoning_effort\":\"{t}\"", .{effort});
+    switch (endpoint) {
+        .glm => {
+            const kind = if (request.thinking == .off) "disabled" else "enabled";
+            try w.print(",\"thinking\":{{\"type\":\"{s}\",\"clear_thinking\":false}}", .{kind});
+            // Without it GLM sends the tool arguments in one chunk at the end.
+            if (request.tools.len > 0) try w.writeAll(",\"tool_stream\":true");
+        },
+        .remote => if (descriptor.flags.effort_levels and request.thinking == .adaptive) {
+            if (request.effort) |effort| try w.print(",\"reasoning_effort\":\"{t}\"", .{effort});
+        },
+        .llama_local => if (descriptor.flags.effort_levels and request.thinking == .adaptive) {
+            if (request.effort) |effort| {
+                // Local llama.cpp servers started with `reasoning = off` require
+                // `enable_thinking: true` alongside `reasoning_effort` to activate thinking.
+                try w.print(
+                    ",\"reasoning_effort\":\"{t}\",\"enable_thinking\":true",
+                    .{effort},
+                );
+            }
+        },
     }
     if (request.tools.len > 0) {
         try w.writeAll(",\"tools\":[");
@@ -488,4 +738,131 @@ test "providers chat: mid-stream finish_reason error and transient SSE errors cl
     );
     try testing.expectEqual(@as(usize, 1), state3.events.items.len);
     try testing.expectEqual(types.FailClass.permanent, state3.events.items[0].@"error".class);
+}
+
+test "providers chat: parse_reasoning_effort_levels handles /props, /models, and canonical ids" {
+    const props_json =
+        \\{"model_alias":"qwen3-32b","chat_template_caps":{
+        \\  "supports_tools":true,
+        \\  "reasoning_effort_levels":["none","low","medium","high","turbo"]
+        \\}}
+    ;
+    const props = try parse_reasoning_effort_levels(testing.allocator, props_json, null);
+    try testing.expect(props == .found);
+    try testing.expect(props.found.present);
+    try testing.expect(props.found.allows_off);
+    try testing.expect(props.found.has_reasoning());
+    try testing.expect(props.found.supports_effort(.low));
+    try testing.expect(props.found.supports_effort(.medium));
+    try testing.expect(props.found.supports_effort(.high));
+    try testing.expect(!props.found.supports_effort(.xhigh));
+    try testing.expectEqual(@as(u32, 1), props.found.unknown_count);
+
+    const models_json =
+        \\{"object":"list","data":[
+        \\  {"id":"plain-model"},
+        \\  {"id":"qwen-3.5-32b","meta":{"chat_template_caps":{
+        \\    "reasoning_effort_levels":["low","high","xhigh"]
+        \\  }}}
+        \\]}
+    ;
+    const by_dash = try parse_reasoning_effort_levels(
+        testing.allocator,
+        models_json,
+        "qwen-3-5-32b",
+    );
+    try testing.expect(by_dash == .found);
+    try testing.expect(!by_dash.found.allows_off);
+    try testing.expect(by_dash.found.supports_effort(.low));
+    try testing.expect(!by_dash.found.supports_effort(.medium));
+    try testing.expect(by_dash.found.supports_effort(.high));
+    try testing.expect(by_dash.found.supports_effort(.xhigh));
+
+    const plain = try parse_reasoning_effort_levels(testing.allocator, models_json, "plain-model");
+    try testing.expectEqual(MetadataParseResult.absent, plain);
+
+    const bad = try parse_reasoning_effort_levels(testing.allocator, "not-json", null);
+    try testing.expectEqual(MetadataParseResult.invalid_json, bad);
+}
+
+test "providers chat: llama.cpp local endpoints emit enable_thinking with reasoning_effort" {
+    const local_desc: Descriptor = .{
+        .id = "llama-local",
+        .base_url = "http://127.0.0.1:8080/v1",
+        .auth = .none,
+        .wire = .chat,
+    };
+    const lan_llama: Descriptor = .{
+        .id = "llama-cpp",
+        .base_url = "http://192.168.1.50:8080/v1",
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    const spoofed_remote: Descriptor = .{
+        .id = "cloud",
+        .base_url = "https://localhost.example.com/v1",
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    const ipv6_local: Descriptor = .{
+        .id = "local-v6",
+        .base_url = "http://[::1]:8080/v1",
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    try testing.expectEqual(EndpointKind.llama_local, endpoint_kind(&local_desc));
+    try testing.expectEqual(EndpointKind.llama_local, endpoint_kind(&lan_llama));
+    try testing.expectEqual(EndpointKind.llama_local, endpoint_kind(&ipv6_local));
+    try testing.expectEqual(EndpointKind.remote, endpoint_kind(&spoofed_remote));
+    try testing.expectEqual(EndpointKind.remote, endpoint_kind(descriptor_mod.find("openai").?));
+    try testing.expectEqual(EndpointKind.glm, endpoint_kind(descriptor_mod.find("zai").?));
+
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+
+    // Thinking enabled with effort on local endpoint emits reasoning_effort and enable_thinking.
+    var local_on: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer local_on.deinit();
+    const req_on: Request = .{ .model = "qwen3-32b", .thinking = .adaptive, .effort = .high };
+    try build_body(&local_on.writer, scratch.allocator(), &req_on, &local_desc);
+    const local_expected = "\"reasoning_effort\":\"high\",\"enable_thinking\":true";
+    try testing.expect(std.mem.find(u8, local_on.written(), local_expected) != null);
+
+    // Thinking off on local endpoint emits neither reasoning_effort nor enable_thinking.
+    var local_off: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer local_off.deinit();
+    const req_off: Request = .{ .model = "qwen3-32b", .thinking = .off, .effort = .high };
+    try build_body(&local_off.writer, scratch.allocator(), &req_off, &local_desc);
+    try testing.expect(std.mem.find(u8, local_off.written(), "reasoning_effort") == null);
+    try testing.expect(std.mem.find(u8, local_off.written(), "enable_thinking") == null);
+
+    // Remote OpenAI endpoint emits reasoning_effort without enable_thinking.
+    var remote_on: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer remote_on.deinit();
+    try build_body(
+        &remote_on.writer,
+        scratch.allocator(),
+        &req_on,
+        descriptor_mod.find("openai").?,
+    );
+    try testing.expect(
+        std.mem.find(u8, remote_on.written(), "\"reasoning_effort\":\"high\"") != null,
+    );
+    try testing.expect(std.mem.find(u8, remote_on.written(), "enable_thinking") == null);
+}
+
+test "providers chat: check_response_model normalizes dots and hyphens" {
+    var doc = try Document.parse(
+        testing.allocator,
+        "{\"id\":\"chatcmpl-1\",\"model\":\"claude-opus-5-5\",\"choices\":[]}",
+    );
+    defer doc.deinit(testing.allocator);
+    const cmp = check_response_model("claude-opus-5.5", &doc);
+    try testing.expect(cmp == .canonical);
+    try testing.expect(cmp.matched());
+    try testing.expect(!cmp.is_mismatch());
+
+    const miss = check_response_model("claude-sonnet-5.5", &doc);
+    try testing.expect(miss == .mismatch);
+    try testing.expect(miss.is_mismatch());
 }

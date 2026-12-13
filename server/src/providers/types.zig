@@ -183,6 +183,8 @@ pub const ModelFamily = enum(u8) {
     claude_3_5_sonnet,
     claude_3_5_haiku,
     claude_3,
+    gpt_6_3_astra,
+    gpt_6_3,
     gpt_6_2_astra,
     gpt_6_2_sol,
     gpt_6_2,
@@ -245,6 +247,8 @@ pub const ModelFamily = enum(u8) {
         .{ .prefix = "claude-3-5-sonnet", .family = .claude_3_5_sonnet },
         .{ .prefix = "claude-3-5-haiku", .family = .claude_3_5_haiku },
         .{ .prefix = "claude-3-", .family = .claude_3 },
+        .{ .prefix = "gpt-6.3-astra", .family = .gpt_6_3_astra },
+        .{ .prefix = "gpt-6.3", .family = .gpt_6_3 },
         .{ .prefix = "gpt-6.2-astra", .family = .gpt_6_2_astra },
         .{ .prefix = "gpt-6.2-sol", .family = .gpt_6_2_sol },
         .{ .prefix = "gpt-6.2", .family = .gpt_6_2 },
@@ -289,11 +293,202 @@ pub const ModelFamily = enum(u8) {
             model_id;
         if (bare.len == 0) return .unrecorded;
         for (PREFIXES) |entry| {
-            if (std.ascii.startsWithIgnoreCase(bare, entry.prefix)) return entry.family;
+            if (canonical_model_starts_with(bare, entry.prefix)) return entry.family;
         }
         return .other;
     }
+
+    /// Reasoning capability policy for this model family.
+    pub fn reasoning_policy(family: ModelFamily) ReasoningPolicy {
+        return switch (family) {
+            .gpt_6_3_astra,
+            .gpt_6_3,
+            .gpt_6_2_astra,
+            .gpt_6_2_sol,
+            .gpt_6_2,
+            .gpt_6,
+            => .{
+                .requirement = .required,
+                .efforts = .initMany(&.{ .low, .medium, .high, .xhigh }),
+                .default_effort = .medium,
+            },
+            .o4_mini,
+            .o4,
+            .o3_pro,
+            .o3_mini,
+            .o3,
+            .o1_pro,
+            .o1_mini,
+            .o1,
+            => .{
+                .requirement = .required,
+                .efforts = .initMany(&.{ .low, .medium, .high }),
+                .default_effort = .medium,
+            },
+            .claude_opus_4_6, .claude_sonnet_4_6 => .{
+                .requirement = .optional,
+                .efforts = .initMany(&.{ .low, .medium, .high }),
+                .default_effort = .high,
+            },
+            .claude_opus_5_5,
+            .claude_opus_5,
+            .claude_opus_4_8,
+            .claude_opus_4_7,
+            .claude_sonnet_5_5,
+            .claude_sonnet_5,
+            .claude_haiku_5_5,
+            .claude_fable_5_2,
+            .claude_fable_5,
+            => .{
+                .requirement = .optional,
+                .efforts = .initMany(&.{ .low, .medium, .high, .xhigh }),
+                .default_effort = .high,
+            },
+            .unrecorded,
+            .other,
+            .claude_opus_4_5,
+            .claude_opus_4,
+            .claude_opus,
+            .claude_sonnet_4_5,
+            .claude_sonnet_4,
+            .claude_sonnet,
+            .claude_haiku_5,
+            .claude_haiku_4_5,
+            .claude_haiku,
+            .claude_fable,
+            .claude_3_7_sonnet,
+            .claude_3_5_sonnet,
+            .claude_3_5_haiku,
+            .claude_3,
+            .gpt_5_4,
+            .gpt_5_3,
+            .gpt_5_2_codex,
+            .gpt_5_2,
+            .gpt_5_1_codex,
+            .gpt_5_1,
+            .gpt_5_codex,
+            .gpt_5_mini,
+            .gpt_5_nano,
+            .gpt_5,
+            .gpt_4,
+            .codex,
+            .glm_5,
+            .glm_4,
+            .gemini_4,
+            .gemini_3,
+            .gemini_2,
+            .deepseek,
+            .kimi,
+            .grok,
+            .mistral,
+            => .{
+                .requirement = .optional,
+                .efforts = .initMany(&.{ .low, .medium, .high, .xhigh }),
+                .default_effort = .medium,
+            },
+        };
+    }
 };
+
+/// Maximum byte length tracked for a returned provider model id.
+pub const MODEL_ID_BYTES_MAX: u32 = 256;
+
+fn canonical_model_byte(c: u8) u8 {
+    return if (c == '.') '-' else std.ascii.toLower(c);
+}
+
+/// True when `a` and `b` are equal after normalizing ASCII case and `.` vs `-`.
+pub fn canonical_model_eql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (canonical_model_byte(ca) != canonical_model_byte(cb)) return false;
+    }
+    return true;
+}
+
+/// True when `model_id` starts with `prefix` after normalizing ASCII case and `.` vs `-`.
+pub fn canonical_model_starts_with(model_id: []const u8, prefix: []const u8) bool {
+    if (model_id.len < prefix.len) return false;
+    return canonical_model_eql(model_id[0..prefix.len], prefix);
+}
+
+fn hash_canonical_model(seed: u64, model_id: []const u8) u64 {
+    var hasher: std.hash.XxHash3 = .init(seed);
+    var chunk: [64]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < model_id.len) {
+        const take = @min(chunk.len, model_id.len - offset);
+        for (model_id[offset .. offset + take], 0..) |c, i| {
+            chunk[i] = canonical_model_byte(c);
+        }
+        hasher.update(chunk[0..take]);
+        offset += take;
+    }
+    return hasher.final();
+}
+
+/// How a provider's returned model id compares against the requested model id.
+pub const ModelComparison = union(enum) {
+    /// The response carried no model id.
+    absent,
+    /// Returned model id matched byte-for-byte.
+    exact: []const u8,
+    /// Returned model id matched after canonical normalization (case, `.` vs `-`, or bare id).
+    canonical: struct {
+        requested: []const u8,
+        returned: []const u8,
+    },
+    /// Returned model id differed even after canonical normalization.
+    mismatch: struct {
+        requested: []const u8,
+        returned: []const u8,
+    },
+
+    pub fn matched(comparison: ModelComparison) bool {
+        return switch (comparison) {
+            .exact, .canonical => true,
+            .absent, .mismatch => false,
+        };
+    }
+
+    pub fn is_mismatch(comparison: ModelComparison) bool {
+        return switch (comparison) {
+            .mismatch => true,
+            .absent, .exact, .canonical => false,
+        };
+    }
+};
+
+/// Compares a returned provider model id against `requested`, normalizing ASCII case, `.` vs `-`
+/// (for example `5.5` vs `5-5`), and a single-sided `vendor/` prefix.
+pub fn compare_model_id(requested: []const u8, returned: []const u8) ModelComparison {
+    if (returned.len == 0) return .absent;
+    if (requested.len == 0) return .{ .mismatch = .{
+        .requested = requested,
+        .returned = returned,
+    } };
+    if (std.mem.eql(u8, requested, returned)) return .{ .exact = returned };
+    if (canonical_model_eql(requested, returned)) return .{ .canonical = .{
+        .requested = requested,
+        .returned = returned,
+    } };
+    const req_slash = std.mem.findLast(u8, requested, "/");
+    const ret_slash = std.mem.findLast(u8, returned, "/");
+    if ((req_slash != null) != (ret_slash != null)) {
+        const req_bare = if (req_slash) |slash| requested[slash + 1 ..] else requested;
+        const ret_bare = if (ret_slash) |slash| returned[slash + 1 ..] else returned;
+        if (req_bare.len > 0 and ret_bare.len > 0 and canonical_model_eql(req_bare, ret_bare)) {
+            return .{ .canonical = .{ .requested = requested, .returned = returned } };
+        }
+    }
+    return .{ .mismatch = .{ .requested = requested, .returned = returned } };
+}
+
+/// True when two model ids refer to the same canonical model (`.`, `-`, case, or bare suffix).
+pub fn model_ids_match(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return a.len == b.len;
+    return compare_model_id(a, b).matched();
+}
 
 /// The provider and model family of an assistant message or request target.
 pub const Producer = struct {
@@ -312,7 +507,7 @@ pub const Producer = struct {
             const p_part = if (provider == .other) provider_id else "";
             const m_part = if (family == .other) model_id else "";
             const seed = std.hash.XxHash3.hash(p_part.len, p_part);
-            hash = std.hash.XxHash3.hash(seed ^ m_part.len, m_part);
+            hash = hash_canonical_model(seed ^ m_part.len, m_part);
         }
         return .{ .provider = provider, .family = family, .other_hash = hash };
     }
@@ -361,6 +556,32 @@ pub const ThinkingMode = enum { adaptive, off };
 /// Set only by the effort escalation; null sends no effort (the provider's default).
 pub const Effort = enum { low, medium, high, xhigh };
 
+/// Closed set of reasoning effort levels supported by a model or template.
+pub const EffortSet = std.EnumSet(Effort);
+
+/// Whether a model family allows turning reasoning off.
+pub const ReasoningRequirement = enum {
+    optional,
+    required,
+};
+
+/// Reasoning capability policy of a model family.
+pub const ReasoningPolicy = struct {
+    requirement: ReasoningRequirement = .optional,
+    efforts: EffortSet = .initMany(&.{ .low, .medium, .high, .xhigh }),
+    default_effort: Effort = .medium,
+
+    pub fn allows_off(policy: ReasoningPolicy) bool {
+        return switch (policy.requirement) {
+            .optional => true,
+            .required => false,
+        };
+    }
+
+    pub fn supports_effort(policy: ReasoningPolicy, effort: Effort) bool {
+        return policy.efforts.contains(effort);
+    }
+};
 /// Local guide classification from the registered tool. Never sent to the provider.
 pub const GuideRole = enum { ordinary, plugin, mcp_read, mcp_write, mcp_idempotent };
 
@@ -634,4 +855,68 @@ test "providers types: Producer distinguishes providers, model families and cust
     try testing.expectEqual(@as(?bool, false), custom_a.matches_target(custom_a_other));
     try testing.expectEqual(@as(?bool, null), Producer.unrecorded.matches_target(opus));
     try testing.expectEqual(Producer.unrecorded, Producer.from_model("no-slash"));
+}
+
+test "providers types: gpt-6.3-astra family parsing and reasoning policy" {
+    try testing.expectEqual(ModelFamily.gpt_6_3_astra, ModelFamily.parse("gpt-6.3-astra"));
+    try testing.expectEqual(ModelFamily.gpt_6_3_astra, ModelFamily.parse("gpt-6-3-astra"));
+    try testing.expectEqual(
+        ModelFamily.gpt_6_3_astra,
+        ModelFamily.parse("openai-chatgpt/gpt-6.3-astra-20261201"),
+    );
+    try testing.expectEqual(ModelFamily.gpt_6_3, ModelFamily.parse("gpt-6.3"));
+    try testing.expectEqual(ModelFamily.gpt_6_2_astra, ModelFamily.parse("gpt-6.2-astra"));
+
+    const astra_63 = Producer.from_model("openai-chatgpt/gpt-6.3-astra");
+    const astra_63_dash = Producer.from_model("openai-chatgpt/gpt-6-3-astra");
+    const astra_62 = Producer.from_model("openai-chatgpt/gpt-6.2-astra");
+    try testing.expectEqual(@as(?bool, true), astra_63.matches_target(astra_63_dash));
+    try testing.expectEqual(@as(?bool, false), astra_63.matches_target(astra_62));
+
+    const policy = ModelFamily.gpt_6_3_astra.reasoning_policy();
+    try testing.expectEqual(ReasoningRequirement.required, policy.requirement);
+    try testing.expect(!policy.allows_off());
+    try testing.expectEqual(Effort.medium, policy.default_effort);
+    try testing.expect(policy.supports_effort(.low));
+    try testing.expect(policy.supports_effort(.medium));
+    try testing.expect(policy.supports_effort(.high));
+    try testing.expect(policy.supports_effort(.xhigh));
+}
+
+test "providers types: canonical model id comparison normalizes dots, hyphens, case, and vendor" {
+    try testing.expectEqual(
+        ModelComparison{ .exact = "claude-opus-5-5" },
+        compare_model_id("claude-opus-5-5", "claude-opus-5-5"),
+    );
+    const dot_vs_dash = compare_model_id("claude-opus-5.5", "claude-opus-5-5");
+    try testing.expect(dot_vs_dash == .canonical);
+    try testing.expect(dot_vs_dash.matched());
+    try testing.expect(!dot_vs_dash.is_mismatch());
+
+    try testing.expect(model_ids_match("gpt-6.3-astra", "gpt-6-3-astra"));
+    try testing.expect(model_ids_match("anthropic/claude-opus-5.5", "claude-opus-5-5"));
+    try testing.expect(model_ids_match("Claude-Opus-5.5", "claude-opus-5-5"));
+    try testing.expect(!model_ids_match("anthropic/claude-opus-5.5", "openai/claude-opus-5-5"));
+    try testing.expect(!model_ids_match("claude-opus-5.5", "claude-sonnet-5-5"));
+    try testing.expect(!model_ids_match("gpt-6.3-astra", "gpt-6.2-astra"));
+
+    const absent = compare_model_id("claude-opus-5.5", "");
+    try testing.expectEqual(ModelComparison.absent, absent);
+    try testing.expect(!absent.matched());
+    try testing.expect(!absent.is_mismatch());
+
+    const mismatch = compare_model_id("claude-opus-5.5", "claude-sonnet-5-5");
+    try testing.expect(mismatch == .mismatch);
+    try testing.expect(!mismatch.matched());
+    try testing.expect(mismatch.is_mismatch());
+
+    // Custom `.other` models also match canonically across `.` vs `-`.
+    const custom_dot = Producer.from_parts("local", "qwen-3.5-coder");
+    const custom_dash = Producer.from_parts("local", "qwen-3-5-coder");
+    try testing.expectEqual(@as(?bool, true), custom_dot.matches_target(custom_dash));
+    try testing.expectEqual(ModelFamily.claude_opus_5_5, ModelFamily.parse("claude-opus-5.5"));
+    try testing.expectEqual(
+        ModelFamily.claude_sonnet_4_5,
+        ModelFamily.parse("anthropic/claude-sonnet-4.5"),
+    );
 }

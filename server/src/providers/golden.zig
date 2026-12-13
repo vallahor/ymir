@@ -15,6 +15,7 @@ const adapter = @import("adapter.zig");
 const recover = @import("recover.zig");
 const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
+const responses = @import("responses.zig");
 const transport = @import("transport.zig");
 const fake = @import("fake.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
@@ -1345,6 +1346,153 @@ test "providers golden 6: adaptive thinking, budget models and side calls off" {
     }
 }
 
+test "providers golden 6: gpt-6.3-astra efforts, off clamping, and cross-family isolation" {
+    const gpa = testing.allocator;
+    const chatgpt = &descriptor.test_chatgpt_direct;
+
+    try testing.expect(responses.model_on_wire("gpt-6.3-astra"));
+    try testing.expect(responses.model_on_wire("gpt-6-3-astra"));
+
+    for ([_]types.Effort{ .low, .medium, .high, .xhigh }) |effort| {
+        var req = request_of(chatgpt, FIXTURES[0]);
+        req.model = "gpt-6.3-astra";
+        req.thinking = .adaptive;
+        req.effort = effort;
+        const body = try body_of(gpa, req, chatgpt);
+        defer gpa.free(body);
+        var needle_buf: [64]u8 = undefined;
+        const needle = try std.fmt.bufPrint(
+            &needle_buf,
+            "\"reasoning\":{{\"effort\":\"{t}\",\"summary\":\"auto\"}}",
+            .{effort},
+        );
+        try testing.expect(contains(body, needle));
+    }
+
+    // Thinking off is unavailable on gpt-6.3-astra and clamps to `low` (never `none`/`minimal`).
+    var req_off = request_of(chatgpt, FIXTURES[0]);
+    req_off.model = "gpt-6.3-astra";
+    req_off.thinking = .off;
+    req_off.effort = .high;
+    const body_off = try body_of(gpa, req_off, chatgpt);
+    defer gpa.free(body_off);
+    const low_reasoning = "\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}";
+    try testing.expect(contains(body_off, low_reasoning));
+    try testing.expect(!contains(body_off, "\"effort\":\"minimal\""));
+
+    // Signed reasoning from gpt-6.2-astra does not carry into gpt-6.3-astra; gpt-6-3-astra keeps.
+    const astra_63_messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "Read c.txt." }} },
+        .{
+            .role = .assistant,
+            .producer = types.Producer.from_model("openai-chatgpt/gpt-6.3-astra"),
+            .blocks = &.{
+                .{ .thinking = .{ .text = "Astra thought.", .signature = REASONING_ITEM } },
+                tool_call("call_1", "read", "{\"path\":\"c.txt\"}"),
+            },
+        },
+        .{ .role = .user, .blocks = &.{text_result("call_1", "c")} },
+    };
+    const same_canonical = try body_of(
+        gpa,
+        .{ .model = "gpt-6-3-astra", .messages = &astra_63_messages },
+        chatgpt,
+    );
+    defer gpa.free(same_canonical);
+    try testing.expect(contains(same_canonical, REASONING_ITEM));
+
+    const to_62 = try body_of(
+        gpa,
+        .{ .model = "gpt-6.2-astra", .messages = &astra_63_messages },
+        chatgpt,
+    );
+    defer gpa.free(to_62);
+    try testing.expect(!contains(to_62, REASONING_ITEM));
+}
+
+test "providers golden 6: llama.cpp metadata caps and enable_thinking with reasoning_effort" {
+    const gpa = testing.allocator;
+    const local_llama: Descriptor = .{
+        .id = "llama-cpp",
+        .base_url = "http://127.0.0.1:8080/v1",
+        .auth = .none,
+        .wire = .chat,
+    };
+
+    const models_body =
+        \\{"object":"list","models":[{
+        \\  "name":"qwen-3.5-coder",
+        \\  "chat_template_caps":{"reasoning_effort_levels":["none","low","medium","high"]}
+        \\}]}
+    ;
+    const parsed = try chat.parse_reasoning_effort_levels(gpa, models_body, "qwen-3-5-coder");
+    try testing.expect(parsed == .found);
+    try testing.expect(parsed.found.allows_off);
+    try testing.expect(parsed.found.supports_effort(.low));
+    try testing.expect(parsed.found.supports_effort(.medium));
+    try testing.expect(parsed.found.supports_effort(.high));
+    try testing.expect(!parsed.found.supports_effort(.xhigh));
+
+    var req = request_of(&local_llama, FIXTURES[0]);
+    req.model = "qwen-3.5-coder";
+    req.thinking = .adaptive;
+    req.effort = .medium;
+    const body = try body_of(gpa, req, &local_llama);
+    defer gpa.free(body);
+    try testing.expect(
+        contains(body, "\"reasoning_effort\":\"medium\",\"enable_thinking\":true"),
+    );
+
+    // Valid JSON output.
+    var doc = try Document.parse(gpa, body);
+    doc.deinit(gpa);
+
+    // Thinking off omits both fields.
+    req.thinking = .off;
+    const off_body = try body_of(gpa, req, &local_llama);
+    defer gpa.free(off_body);
+    try testing.expect(!contains(off_body, "reasoning_effort"));
+    try testing.expect(!contains(off_body, "enable_thinking"));
+
+    // Built-in remote OpenAI chat route does not emit enable_thinking.
+    const openai = descriptor.find("openai").?;
+    var remote_req = request_of(openai, FIXTURES[0]);
+    remote_req.thinking = .adaptive;
+    remote_req.effort = .medium;
+    const remote_body = try body_of(gpa, remote_req, openai);
+    defer gpa.free(remote_body);
+    try testing.expect(contains(remote_body, "\"reasoning_effort\":\"medium\""));
+    try testing.expect(!contains(remote_body, "enable_thinking"));
+}
+
+test "providers golden 6: canonical response model comparison avoids false mismatches" {
+    const gpa = testing.allocator;
+
+    // Recorded Anthropic stream reports `claude-haiku-5-5`; requesting `claude-haiku-5.5` matches.
+    var anth: adapter.Parser = .init(gpa, .anthropic);
+    defer anth.deinit();
+    try anth.push(@embedFile("testdata/anthropic_text.sse"));
+    anth.end_input();
+    while (try anth.next()) |_| {}
+    _ = try anth.finish();
+    try testing.expectEqualStrings("claude-haiku-5-5", anth.response_model().?);
+    try testing.expect(anth.check_response_model("claude-haiku-5.5") == .canonical);
+    try testing.expect(!anth.check_response_model("claude-haiku-5.5").is_mismatch());
+    try testing.expect(anth.check_response_model("claude-haiku-5-5") == .exact);
+    try testing.expect(anth.check_response_model("claude-opus-5.5").is_mismatch());
+
+    // Recorded Chat stream reports `gpt-4.1-mini`; requesting `gpt-4-1-mini` matches canonically.
+    var chat_p: adapter.Parser = .init(gpa, .chat);
+    defer chat_p.deinit();
+    try chat_p.push(@embedFile("testdata/chat_text.sse"));
+    chat_p.end_input();
+    while (try chat_p.next()) |_| {}
+    _ = try chat_p.finish();
+    try testing.expectEqualStrings("gpt-4.1-mini", chat_p.response_model().?);
+    try testing.expect(chat_p.check_response_model("gpt-4-1-mini") == .canonical);
+    try testing.expect(!chat_p.check_response_model("gpt-4-1-mini").is_mismatch());
+    try testing.expect(chat_p.check_response_model("gpt-4.1").is_mismatch());
+}
 test "providers golden 6: keepwarm only where the descriptor sets it" {
     const request = request_of(descriptor.find("anthropic").?, FIXTURES[1]);
     const ping = try transport.request_for(&request, descriptor.find("anthropic").?, .ping);
