@@ -5189,8 +5189,13 @@ pub const App = struct {
                 if (app.active_subagent_tab() orelse
                     (if (app.subagents.open_count > 0) @as(?u32, 0) else null)) |tab|
                 {
+                    const tab_height: f32 = if (single_tab)
+                        diff_view.Sizes.of(&ctx.metrics).strip
+                    else
+                        0;
                     var pane = center;
                     pane.width = rect.width;
+                    pane.body_height = @max(@as(f32, 0), rect.height - tab_height);
                     try app.draw_subagent(ctx, tab, pane);
                 } else if (app.subagents.loading) {
                     const loading = try elements.open(ctx).begin_and_close(

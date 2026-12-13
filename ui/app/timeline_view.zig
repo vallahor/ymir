@@ -208,9 +208,48 @@ fn notice_indent(pixel_scale: f32) f32 {
 /// Logical px that one notch of the sideways wheel moves a block (src/gui/app_input.odin:10).
 const WHEEL_PX: f32 = 40;
 
-/// How far the user scrolled a tall output up from its end, in lines; `hidden`: the lines
-/// above the shown ones at the end.
-const OutputScroll = struct { back: u32 = 0, hidden: u32 = 0 };
+/// How far the user scrolled a tall output up from its end, in lines (`.cell`) and continuous
+/// pixels (`.pixel`); `hidden`: the lines above the shown ones at the end.
+const OutputScroll = struct {
+    back: u32 = 0,
+    hidden: u32 = 0,
+    back_px: f32 = 0,
+    pitch: f32 = 0,
+    peek: ?Line = null,
+
+    fn sync_pitch(scroll: *OutputScroll, pitch: f32) void {
+        if (pitch <= 0) return;
+        const max_px = @as(f32, @floatFromInt(scroll.hidden)) * pitch;
+        if (scroll.pitch <= 0) {
+            scroll.back_px = @as(f32, @floatFromInt(scroll.back)) * pitch;
+        } else if (scroll.pitch != pitch) {
+            scroll.back_px *= pitch / scroll.pitch;
+        }
+        scroll.pitch = pitch;
+        scroll.back_px = std.math.clamp(scroll.back_px, 0, max_px);
+    }
+
+    fn back_lines(scroll: OutputScroll, pitch: f32, density: f32) u32 {
+        if (scroll.hidden == 0 or pitch <= 0 or scroll.pitch <= 0) return scroll.back;
+        const max_px = @as(f32, @floatFromInt(scroll.hidden)) * pitch;
+        const snapped = ymui.scroll.snap_pixel(std.math.clamp(scroll.back_px, 0, max_px), density);
+        const from_top = @max(@as(f32, 0), max_px - snapped);
+        const raw_top: u32 = @intFromFloat(@floor(from_top / pitch));
+        const top_line: u32 = @min(scroll.hidden, raw_top);
+        return scroll.hidden - top_line;
+    }
+
+    fn sub_px(scroll: OutputScroll, pitch: f32, density: f32) f32 {
+        if (scroll.hidden == 0 or pitch <= 0 or scroll.pitch <= 0) return 0;
+        const max_px = @as(f32, @floatFromInt(scroll.hidden)) * pitch;
+        const snapped = ymui.scroll.snap_pixel(std.math.clamp(scroll.back_px, 0, max_px), density);
+        const from_top = @max(@as(f32, 0), max_px - snapped);
+        const top_line: f32 = @floatFromInt(scroll.hidden - scroll.back);
+        const residual = from_top - top_line * pitch;
+        if (residual <= 0 or residual >= pitch) return 0;
+        return ymui.scroll.snap_pixel(residual, density);
+    }
+};
 const OutputBox = struct {
     id: ymui.Id,
     thumb: ymui.Id,
@@ -535,6 +574,7 @@ pub const Choices = struct {
     cursor_id: u64 = 0,
     cursor_pointed: bool = false,
     shift: u32 = 0,
+    shift_px: f32 = 0,
     rows_seen: u32 = 0,
     working_since_ms: ?u64 = null,
     working_turn_hash: u64 = 0,
@@ -771,6 +811,9 @@ pub const View = struct {
     vbar_grab: f32 = 0,
     grids: std.AutoHashMapUnmanaged(BlockKey, Grid) = .empty,
     shift: u32 = 0,
+    /// Continuous horizontal scroll offset in logical pixels for `.pixel` mode.
+    shift_px: f32 = 0,
+    shift_column_px: f32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
     shift_remainder: f32 = 0,
     /// The x of the pointer in a held sideways bar thumb, from the thumb's left edge.
@@ -1400,6 +1443,8 @@ pub const View = struct {
         view.web_len = 0;
         view.source_len = 0;
         view.shift = 0;
+        view.shift_px = 0;
+        view.shift_remainder = 0;
         view.goto_pending = null;
         view.pulse = null;
         view.goto_target = null;
@@ -1903,37 +1948,65 @@ pub const View = struct {
         const entry = try view.output_scrolls.getOrPutValue(gpa, row, .{});
         entry.value_ptr.hidden = hidden;
         entry.value_ptr.back = @min(entry.value_ptr.back, hidden);
+        if (entry.value_ptr.pitch > 0) {
+            const max_px = @as(f32, @floatFromInt(hidden)) * entry.value_ptr.pitch;
+            entry.value_ptr.back_px = std.math.clamp(entry.value_ptr.back_px, 0, max_px);
+        }
         return entry.value_ptr.back;
     }
 
     /// Route input against the last frame, before building this frame's output window.
     fn scroll_outputs(view: *View, ctx: *Context) void {
         defer view.output_box_count = 0;
+        const unit = ctx.metrics.unit;
+        const pitch = rich.MONO_PITCH * rich_scale(ctx);
         for (view.output_boxes[0..view.output_box_count]) |box| {
             const card = ctx.target_of(box.id) orelse continue;
             const scroll = view.output_scrolls.getPtr(box.row) orelse continue;
             if (box.cache_row >= view.rows.items.len) continue;
+            if (unit == .pixel) scroll.sync_pitch(pitch);
+            const max_px = @as(f32, @floatFromInt(scroll.hidden)) * pitch;
+            const Move = struct { back: u32, px_changed: bool };
             for (ctx.frame_events()) |*event| {
-                const back: u32 = if (event.data == .wheel) wheel: {
+                const moved: Move = if (event.data == .wheel) wheel: {
                     const wheel = event.data.wheel;
                     if (!std.math.isFinite(wheel.delta.y) or wheel.delta.y == 0 or
                         !wheel.mods.is_none()) continue;
                     if (scroll.hidden == 0) continue;
                     if (ctx.match(event, card, @src()) != .yes) continue;
-                    if ((wheel.delta.y < 0 and scroll.back >= scroll.hidden) or
-                        (wheel.delta.y > 0 and scroll.back == 0))
-                    {
-                        view.output_wheel_remainder = 0;
-                        continue;
+                    switch (unit) {
+                        .cell => {
+                            if ((wheel.delta.y < 0 and scroll.back >= scroll.hidden) or
+                                (wheel.delta.y > 0 and scroll.back == 0))
+                            {
+                                view.output_wheel_remainder = 0;
+                                continue;
+                            }
+                            const rows = ymui.scroll.wheel_rows(
+                                &view.output_wheel_remainder,
+                                wheel.delta.y,
+                            );
+                            const next = @as(i64, scroll.back) - rows;
+                            const clamped: u32 = @intCast(std.math.clamp(next, 0, scroll.hidden));
+                            if (clamped != next) view.output_wheel_remainder = 0;
+                            break :wheel .{ .back = clamped, .px_changed = false };
+                        },
+                        .pixel => {
+                            if ((wheel.delta.y < 0 and scroll.back_px >= max_px) or
+                                (wheel.delta.y > 0 and scroll.back_px <= 0))
+                            {
+                                continue;
+                            }
+                            const changed = ymui.scroll.wheel_pixels(
+                                &scroll.back_px,
+                                -wheel.delta.y,
+                                pitch,
+                                max_px,
+                            );
+                            const next_back = scroll.back_lines(pitch, ctx.metrics.density);
+                            break :wheel .{ .back = next_back, .px_changed = changed };
+                        },
                     }
-                    const rows = ymui.scroll.wheel_rows(
-                        &view.output_wheel_remainder,
-                        wheel.delta.y,
-                    );
-                    const next = @as(i64, scroll.back) - rows;
-                    const clamped: u32 = @intCast(std.math.clamp(next, 0, scroll.hidden));
-                    if (clamped != next) view.output_wheel_remainder = 0;
-                    break :wheel clamped;
                 } else drag: {
                     const thumb = ctx.target_of(box.thumb) orelse continue;
                     if (ctx.match(event, thumb, @src()) != .yes) continue;
@@ -1962,14 +2035,33 @@ pub const View = struct {
                     const travel = @max(1, card.box.height - 2 * inset - thumb.box.height);
                     const top = y - view.output_thumb_grab - card.box.y - inset;
                     const fraction = std.math.clamp(top / travel, 0, 1);
-                    const hidden: f32 = @floatFromInt(scroll.hidden);
-                    break :drag scroll.hidden - @as(u32, @intFromFloat(@round(fraction * hidden)));
+                    switch (unit) {
+                        .cell => {
+                            const hidden: f32 = @floatFromInt(scroll.hidden);
+                            break :drag .{
+                                .back = scroll.hidden -
+                                    @as(u32, @intFromFloat(@round(fraction * hidden))),
+                                .px_changed = false,
+                            };
+                        },
+                        .pixel => {
+                            const next_px = (1 - fraction) * max_px;
+                            const changed = next_px != scroll.back_px;
+                            scroll.back_px = next_px;
+                            break :drag .{
+                                .back = scroll.back_lines(pitch, ctx.metrics.density),
+                                .px_changed = changed,
+                            };
+                        },
+                    }
                 };
                 ctx.handle(event, @src());
-                if (back == scroll.back) continue;
-                scroll.back = back;
-                view.check_from = @min(view.check_from, box.cache_row);
-                view.rows.items[box.cache_row].fence_changed = true;
+                if (moved.back == scroll.back and !moved.px_changed) continue;
+                if (moved.back != scroll.back) {
+                    scroll.back = moved.back;
+                    view.check_from = @min(view.check_from, box.cache_row);
+                    view.rows.items[box.cache_row].fence_changed = true;
+                }
                 ctx.refresh(@src());
             }
         }
@@ -2053,6 +2145,8 @@ pub const View = struct {
         if (count == 0) {
             view.cursor = null;
             view.shift = 0;
+            view.shift_px = 0;
+            view.shift_remainder = 0;
             return;
         }
         const before = view.cursor;
@@ -2096,8 +2190,21 @@ pub const View = struct {
                 view.follow_requested = true;
             },
             .copy => view.copy_pending = view.cursor != null,
-            .left => view.shift -|= SHIFT_STEP_COLUMNS,
-            .right => view.shift = @min(view.shift + SHIFT_STEP_COLUMNS, LINE_BYTES_MAX),
+            .left => {
+                view.shift -|= SHIFT_STEP_COLUMNS;
+                if (view.shift_column_px > 0) {
+                    const step = @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS)) * view.shift_column_px;
+                    view.shift_px = @max(@as(f32, 0), view.shift_px - step);
+                }
+            },
+            .right => {
+                view.shift = @min(view.shift + SHIFT_STEP_COLUMNS, LINE_BYTES_MAX);
+                if (view.shift_column_px > 0) {
+                    const step = @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS)) * view.shift_column_px;
+                    const limit = @as(f32, @floatFromInt(LINE_BYTES_MAX)) * view.shift_column_px;
+                    view.shift_px = @min(view.shift_px + step, limit);
+                }
+            },
             .toggle_sidebar, .toggle_right, .switch_pane, .new_session => {},
         }
         if (view.cursor) |row| {
@@ -2120,27 +2227,52 @@ pub const View = struct {
         }
         if (!std.meta.eql(view.cursor, before)) {
             view.shift = 0;
+            view.shift_px = 0;
+            view.shift_remainder = 0;
             view.cursor_pointed = false;
         }
     }
 
-    /// Moves `shift` by a sideways wheel of `delta` units, positive to the right; a unit is
-    /// `SHIFT_STEP_COLUMNS`, and a trackpad's fractions of a column add up.
-    fn wheel_sideways(view: *View, delta: f32) void {
-        const columns = ymui.scroll.wheel_rows(
-            &view.shift_remainder,
-            delta * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS)),
-        );
-        const moved = std.math.clamp(@as(i64, view.shift) + columns, 0, LINE_BYTES_MAX);
-        view.shift = @intCast(moved);
+    /// Moves horizontal scroll by a sideways wheel of `delta` units, positive to the right.
+    /// Uses continuous pixel offsets in `.pixel` mode and discrete column stepping in `.cell` mode.
+    fn wheel_sideways(view: *View, ctx: *Context, delta: f32) void {
+        switch (ctx.metrics.unit) {
+            .cell => {
+                const columns = ymui.scroll.wheel_rows(
+                    &view.shift_remainder,
+                    delta * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS)),
+                );
+                const moved = std.math.clamp(@as(i64, view.shift) + columns, 0, LINE_BYTES_MAX);
+                view.shift = @intCast(moved);
+            },
+            .pixel => {
+                const column = ctx.text_size(.mono, " ").width;
+                const step = if (column > 0)
+                    @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS)) * column
+                else
+                    WHEEL_PX * rich_scale(ctx);
+                const max_px = @as(f32, @floatFromInt(LINE_BYTES_MAX)) * @max(column, 1);
+                if (view.shift_px == 0 and view.shift > 0 and column > 0) {
+                    view.shift_px = @as(f32, @floatFromInt(view.shift)) * column;
+                }
+                view.shift_remainder = 0;
+                if (ymui.scroll.wheel_pixels(&view.shift_px, delta, step, max_px)) {
+                    if (column > 0) view.shift = @intFromFloat(@round(view.shift_px / column));
+                    ctx.refresh(@src());
+                }
+            },
+        }
     }
 
     /// Puts the cursor on `row` (a press); another row starts at the left again.
     fn point(view: *View, row: u32) void {
-        if (view.cursor != row) view.shift = 0;
+        if (view.cursor != row) {
+            view.shift = 0;
+            view.shift_px = 0;
+            view.shift_remainder = 0;
+        }
         view.cursor = row;
     }
-
     /// A line that moves sideways with `shift`: a code, output, diff or script line of the
     /// cursor's row.
     fn shifted(view: *const View, line: Line) bool {
@@ -2216,12 +2348,30 @@ pub const View = struct {
         }
         if (column <= 0) {
             view.shift = 0;
+            view.shift_px = 0;
             return;
         }
-        const columns_max: u32 = @intFromFloat(@min(@ceil(overflow / column), LINE_BYTES_MAX));
-        view.shift = @min(view.shift, columns_max);
+        switch (ctx.metrics.unit) {
+            .cell => {
+                view.shift_px = 0;
+                const cols = @min(@ceil(overflow / column), LINE_BYTES_MAX);
+                const columns_max: u32 = @intFromFloat(cols);
+                view.shift = @min(view.shift, columns_max);
+            },
+            .pixel => {
+                view.shift_column_px = column;
+                if (view.shift_px == 0 and view.shift > 0) {
+                    view.shift_px = @as(f32, @floatFromInt(view.shift)) * column;
+                }
+                const limit = @min(
+                    @max(overflow, 0),
+                    @as(f32, @floatFromInt(LINE_BYTES_MAX)) * column,
+                );
+                view.shift_px = std.math.clamp(view.shift_px, 0, limit);
+                view.shift = @intFromFloat(@round(view.shift_px / column));
+            },
+        }
     }
-
     /// Brings the cached lines up to `timeline`, the messages wrapped by `layout`. Only the
     /// rows the timeline changed since the last build (its change log), new rows and the rows
     /// from `check_from` lay out again; a change of the width or the user mark's width, a new
@@ -3261,7 +3411,14 @@ pub const View = struct {
             const lines = view.cached.items;
             const hidden: u32 = @intCast(count - OUTPUT_LINES_SHOWN);
             const back = try view.output_back(gpa, row.index, hidden);
-            const shown = lines[first + hidden - back ..][0..OUTPUT_LINES_SHOWN];
+            const start_idx = first + hidden - back;
+            if (view.output_scrolls.getPtr(row.index)) |scroll| {
+                scroll.peek = if (start_idx + OUTPUT_LINES_SHOWN < first + count)
+                    lines[start_idx + OUTPUT_LINES_SHOWN]
+                else
+                    null;
+            }
+            const shown = lines[start_idx..][0..OUTPUT_LINES_SHOWN];
             @memmove(lines[first..][0..OUTPUT_LINES_SHOWN], shown);
             view.cached.shrinkRetainingCapacity(first + OUTPUT_LINES_SHOWN);
         }
@@ -5810,13 +5967,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     // `window.first`, pin the last line flush to the bottom so scrolling back down or row height
     // changes never leave an empty band below the last row.
     var pin: f32 = 0;
-    const following = reveal != null and reveal.? + 1 == count and
-        (view.cursor == null or view.cursor_pointed or view.follow_requested);
     if (!cells and measured_rows) {
         var used: f32 = 0;
         var index = window.first;
         var pin_relayed = false;
-        while (index < count and used <= height) : (index += 1) {
+        while (index < count and (used <= height or window.first == last_first)) : (index += 1) {
             if (index < message_count) {
                 const vis_row = view.row_of_line(index);
                 if (view.rows.items[vis_row].width_gen != view.width_gen) {
@@ -5842,14 +5997,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 window.first = last_first;
                 used = 0;
                 index = window.first;
-                while (index < count and used <= height) : (index += 1)
+                while (index < count) : (index += 1)
                     used += band(view, ctx, index).height();
             }
             var bookmark: ymui.scroll.ScrollBookmark = try .save(ctx, window.id);
             bookmark.state.offset = @min(bookmark.state.offset, last_first);
             try bookmark.restore(ctx, window.id);
         }
-        if (index >= count and (used <= height or (following and window.first == last_first))) {
+        // Allow bottom-pinning at `last_first` even when `view.away` is true and `used > height`
+        // (e.g. expanded Work block or tall tail tool row) so the last item scrolls clear of
+        // the bottom status bar.
+        if (index >= count and (used <= height or window.first == last_first)) {
             var prev_relayed = false;
             var prev_delta: i64 = 0;
             while (window.first > 0 and used < height) {
@@ -5910,8 +6068,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     } else .{};
     const measured = view.content_offset(ctx, window.first);
     const view_top = measured - pin;
-    const drawn = if (snap) @round(view_top * density) / density else view_top;
-    ctx.scroll_viewport = .{ .id = window.id, .offset_y = drawn };
+    const drawn = if (snap) ymui.scroll.snap_pixel(view_top, density) else view_top;
+    ctx.add_scroll_viewport(window.id, drawn);
     view.drawn_origin = measured - drawn;
     var shifted_rows: ?elements.Tree = null;
     if (snap or pin != 0) {
@@ -6009,7 +6167,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     var reply_body: ?kit.Markdown.Scope = null;
     var sideways = window.sideways;
     view.clamp_shift(ctx, timeline, window.first, end, width);
-    const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
+    const shift_width: f32 = switch (ctx.metrics.unit) {
+        .cell => @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width,
+        .pixel => ymui.scroll.snap_pixel(view.shift_px, ctx.metrics.density),
+    };
     view.fold_target_count = 0;
     view.fold_targets_overflow = false;
     var index = window.first;
@@ -6348,7 +6509,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             ctx.refresh(@src());
         }
     }
-    if (sideways != 0) view.wheel_sideways(sideways);
+    if (sideways != 0) view.wheel_sideways(ctx, sideways);
     // A drag held past an edge scrolls on with no new motion, until the list ends.
     const edge = view.selection.edge;
     if ((edge < 0 and window.first > 0) or (edge > 0 and window.end < count)) {
@@ -7174,20 +7335,31 @@ fn draw_output_box(
     }
     const offset: f32 = if (sideways_scroll) |scroll| scroll.offset else 0;
     // Clip tall output text inside the right padding so unwrapped lines stay clear of output_vbar.
-    const text_clip_w = @max(0, width - pad_x);
-    const text_clip: ?elements.Tree = if (vertical != null)
-        try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
-            .w(.{ .fixed = text_clip_w }).overflow_x_hidden())
-    else
-        null;
-    var i = first;
-    while (i < end) : (i += 1) {
-        const line = view.line_at(i);
-        if (i != first and (line.row != row.index or
+    const pitch = rich.MONO_PITCH * scale;
+    const sub_px = if (vertical) |scroll| scroll.sub_px(pitch, ctx.metrics.density) else 0;
+    var run_end = first;
+    while (run_end < end) : (run_end += 1) {
+        const line = view.line_at(run_end);
+        if (run_end != first and (line.row != row.index or
             (line.kind != .output and line.kind != .no_output))) break;
+    }
+    const text_clip_w = @max(0, width - pad_x);
+    const text_clip: ?elements.Tree = if (vertical != null) blk: {
+        const clip_open = elements.open(ctx);
+        const clip_base = div().at(@src()).flex_col()
+            .w(.{ .fixed = text_clip_w }).overflow_x_hidden();
+        break :blk try clip_open.begin_and_close(ctx, if (sub_px > 0)
+            clip_base.h(.{ .fixed = @as(f32, @floatFromInt(run_end - first)) * pitch })
+                .overflow_y_hidden().child_offset(0, -sub_px)
+        else
+            clip_base);
+    } else null;
+    var i = first;
+    while (i < run_end) : (i += 1) {
+        const line = view.line_at(i);
         const lane = try ctx.make_id(@src(), .{ .number = i });
         const lane_open = elements.open(ctx);
-        const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = rich.MONO_PITCH * scale })
+        const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = pitch })
             .child(kit.Gap.w(pad_x));
         if (line.kind == .no_output) _ = lane_box.child(elements.text("(no output)")
             .text_role(.mono).text_color(.faint_text).whitespace_nowrap());
@@ -7206,6 +7378,34 @@ fn draw_output_box(
             );
         }
         lane_tree.end(ctx);
+    }
+    if (sub_px > 0) {
+        const at_box_end = run_end >= view.line_count() or blk: {
+            const next = view.line_at(run_end);
+            break :blk next.row != row.index or
+                (next.kind != .output and next.kind != .no_output);
+        };
+        if (at_box_end) {
+            if (vertical.?.peek) |peek_line| {
+                const lane = try ctx.make_id(@src(), .{ .number = OUTPUT_SCROLL_START });
+                const lane_open = elements.open(ctx);
+                const lane_box = div().with_id(lane).w(.grow).h(.{ .fixed = pitch })
+                    .child(kit.Gap.w(pad_x));
+                const lane_tree = try lane_open.begin_and_close(ctx, lane_box);
+                try draw_output_content(
+                    view,
+                    gpa,
+                    ctx,
+                    peek_line,
+                    row,
+                    draw_options,
+                    revision,
+                    offset + if (view.shifted(peek_line)) shift_width else 0,
+                    inner_w,
+                );
+                lane_tree.end(ctx);
+            }
+        }
     }
     if (text_clip) |tree| tree.end(ctx);
     const bottom_gap = fence_bottom(view, ctx, i - 1);
@@ -7282,8 +7482,13 @@ fn output_vertical_bar(
     const vbar_x_inset = 7 * scale;
     if (track <= 0 or box.width <= vbar_x_inset) return;
     const thumb = @min(track, @max(track * shown / total, 24 * scale));
-    const from_top: f32 = @floatFromInt(scroll.hidden - scroll.back);
-    const ratio = from_top / @as(f32, @floatFromInt(scroll.hidden));
+    const pitch = rich.MONO_PITCH * scale;
+    const max_px = @as(f32, @floatFromInt(scroll.hidden)) * pitch;
+    const ratio = if (scroll.pitch > 0 and max_px > 0) blk: {
+        const back_px = std.math.clamp(scroll.back_px, 0, max_px);
+        break :blk (max_px - back_px) / max_px;
+    } else @as(f32, @floatFromInt(scroll.hidden - scroll.back)) /
+        @as(f32, @floatFromInt(scroll.hidden));
     try output_bar_thumb(ctx, thumb_id, "output_vbar", .{
         .x = box.width - vbar_x_inset,
         .y = inset + (track - thumb) * ratio,

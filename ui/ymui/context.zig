@@ -471,9 +471,9 @@ pub const Context = struct {
     /// A failed copy of this build, set after it ends (`renderer.run_frame`): the next build
     /// reads it as `copy_failed`.
     copy_failed_next: ?CopyFailure = null,
-    scroll_viewport: ?struct { id: Id, offset_y: f32 } = null,
-    /// The element whose box the caret's box is relative to, until `end` places it in this
-    /// frame's layout.
+    scroll_viewport: ?ScrollViewport = null,
+    scroll_viewports: [command.ScrollHints.MAX_REGIONS]ScrollViewport = undefined,
+    scroll_viewport_count: u8 = 0,
     caret_owner: Id = .none,
     refresh_source: ?SourceLocation = null,
     wake_at_ms: ?u64 = null,
@@ -1047,6 +1047,26 @@ pub const Context = struct {
         stored.layer = ctx.layer;
         ctx.scroll_entries[ctx.scroll_entry_count] = stored;
         ctx.scroll_entry_count += 1;
+    }
+
+    pub const ScrollViewport = struct { id: Id, offset_y: f32 };
+
+    /// Registers a scrollable viewport and its drawn vertical offset so the frame exports a
+    /// bounded `ScrollHints` list (up to `command.ScrollHints.MAX_REGIONS` regions per frame).
+    pub fn add_scroll_viewport(ctx: *Context, id: Id, offset_y: f32) void {
+        assert(ctx.in_frame);
+        const entry: ScrollViewport = .{ .id = id, .offset_y = offset_y };
+        ctx.scroll_viewport = entry;
+        for (ctx.scroll_viewports[0..ctx.scroll_viewport_count]) |*existing| {
+            if (existing.id == id) {
+                existing.offset_y = offset_y;
+                return;
+            }
+        }
+        if (ctx.scroll_viewport_count < command.ScrollHints.MAX_REGIONS) {
+            ctx.scroll_viewports[ctx.scroll_viewport_count] = entry;
+            ctx.scroll_viewport_count += 1;
+        }
     }
 
     /// True when a deeper scroll container from the last frame contains `event`'s pointer
@@ -1634,6 +1654,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.drag_id_count = 0;
     ctx.scroll_entry_count = 0;
     ctx.scroll_viewport = null;
+    ctx.scroll_viewport_count = 0;
     ctx.caret_owner = .none;
     ctx.refresh_source = null;
     ctx.redo = false;
@@ -1785,8 +1806,22 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
 
     const length: usize = @intCast(clay_commands.length);
     if (length > ctx.options.commands_max) return error.CommandsFull;
-    const viewport = if (ctx.scroll_viewport) |v| ctx.box_of(v.id) else null;
-    var hint: ?command.ScrollHint = null;
+    var viewport_boxes: [command.ScrollHints.MAX_REGIONS]?Rect = @splat(null);
+    var viewport_offsets: [command.ScrollHints.MAX_REGIONS]f32 = @splat(0);
+    var viewport_added: [command.ScrollHints.MAX_REGIONS]bool = @splat(false);
+    var viewport_count: usize = 0;
+    if (ctx.scroll_viewport_count > 0) {
+        for (ctx.scroll_viewports[0..ctx.scroll_viewport_count]) |v| {
+            viewport_boxes[viewport_count] = ctx.box_of(v.id);
+            viewport_offsets[viewport_count] = v.offset_y;
+            viewport_count += 1;
+        }
+    } else if (ctx.scroll_viewport) |v| {
+        viewport_boxes[0] = ctx.box_of(v.id);
+        viewport_offsets[0] = v.offset_y;
+        viewport_count = 1;
+    }
+    var hints: command.ScrollHints = .{};
     for (0..length) |index| {
         const source = &clay_commands.internal_array.?[index];
         if (try view.draw_marker(ctx, source)) continue;
@@ -1813,9 +1848,16 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         }
         if (ctx.commands.items.len >= ctx.options.commands_max) return error.CommandsFull;
         ctx.commands.appendAssumeCapacity(item);
-        if (viewport) |box| {
-            if (item.kind == .scissor_start and std.meta.eql(box, item.box))
-                hint = .{ .box = box, .offset_y = ctx.scroll_viewport.?.offset_y };
+        if (item.kind == .scissor_start) {
+            for (0..viewport_count) |slot| {
+                if (viewport_added[slot]) continue;
+                if (viewport_boxes[slot]) |box| {
+                    if (std.meta.eql(box, item.box)) {
+                        hints.add(.{ .box = box, .offset_y = viewport_offsets[slot] });
+                        viewport_added[slot] = true;
+                    }
+                }
+            }
         }
         if (item.kind != .text or item.data == .none) continue;
         if (ctx.data.items[@backingInt(item.data)].shine) |sweep| {
@@ -1867,7 +1909,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .data = ctx.data.items,
         .text = ctx.text.items,
         .extras = ctx.extras,
-        .scroll_hint = hint,
+        .scroll_hints = hints,
         .source = ctx.options.theme.source,
         .caret_color = ctx.options.theme.rgba(.text),
         .refresh = ctx.refresh_source,

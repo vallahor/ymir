@@ -350,9 +350,10 @@ fn check_pixel_wheel(density: f32) !f32 {
     try screen.settle();
     const list = try screen.box("timeline");
     const before = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    try testing.expectEqual(list, before.scroll_hint.?.box);
+    const before_hint = before.scroll_hints.first() orelse return error.MissingScrollHint;
+    try testing.expectEqual(list, before_hint.box);
     const bubble = try screen.box("user_bubble");
-    const origin = before.scroll_hint.?.offset_y;
+    const origin = before_hint.offset_y;
     const previous = try label_box(&before, "I run them:");
     // Scroll to end floats over the bottom center of the list. Wheel on exposed content.
     try screen.t.push(.{ .wheel = .{
@@ -360,17 +361,18 @@ fn check_pixel_wheel(density: f32) !f32 {
         .delta = .{ .x = 0, .y = 1 },
     } });
     const after = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const after_hint = after.scroll_hints.first() orelse return error.MissingScrollHint;
     const current = try label_box(&after, "I run them:");
     try testing.expect(current.y < previous.y);
     try testing.expectEqual(previous.x, current.x);
     try testing.expectEqual(previous.width, current.width);
     try testing.expectEqual(previous.height, current.height);
     const movement = previous.y - current.y;
-    try testing.expectEqual(movement, after.scroll_hint.?.offset_y - origin);
+    try testing.expectEqual(movement, after_hint.offset_y - origin);
     try testing.expectEqual(bubble.width, (try screen.box("user_bubble")).width);
-    const pixels = after.scroll_hint.?.offset_y * density;
+    const pixels = after_hint.offset_y * density;
     try testing.expectEqual(@round(pixels), pixels);
-    try testing.expectEqual(list, after.scroll_hint.?.box);
+    try testing.expectEqual(list, after_hint.box);
     const edges = [_]f32{ list.x, list.y, list.x + list.width, list.y + list.height };
     if (density == 2) for (edges) |edge| {
         const physical = edge * metrics.density;

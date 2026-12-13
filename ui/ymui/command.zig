@@ -833,6 +833,35 @@ pub const ScrollHint = struct {
     offset_y: f32,
 };
 
+/// Bounded fixed-capacity list of concurrent scroll regions for one frame (up to 4 regions:
+/// e.g. timeline, sidebar, diff/files, docked subagent).
+pub const ScrollHints = struct {
+    pub const MAX_REGIONS: usize = 4;
+
+    items: [MAX_REGIONS]ScrollHint = undefined,
+    count: u8 = 0,
+
+    pub fn add(hints: *ScrollHints, hint: ScrollHint) void {
+        if (hints.count >= MAX_REGIONS) return;
+        hints.items[hints.count] = hint;
+        hints.count += 1;
+    }
+
+    pub fn slice(hints: *const ScrollHints) []const ScrollHint {
+        return hints.items[0..hints.count];
+    }
+
+    pub fn first(hints: *const ScrollHints) ?ScrollHint {
+        return if (hints.count > 0) hints.items[0] else null;
+    }
+
+    pub fn single(hint: ScrollHint) ScrollHints {
+        var list: ScrollHints = .{};
+        list.add(hint);
+        return list;
+    }
+};
+
 /// One frame: valid until the next `begin` of its context.
 pub const Frame = struct {
     metrics: metrics.Metrics,
@@ -843,7 +872,7 @@ pub const Frame = struct {
     /// The bytes that the spans index: the events' text, the labels, the title.
     text: []const u8,
     extras: Extras = .{},
-    scroll_hint: ?ScrollHint = null,
+    scroll_hints: ScrollHints = .{},
     /// Where the colors of the frame come from: the theme's source.
     source: ColorSource = .rgb,
     /// The color of the caret: the text color of the frame's theme, as the reference draws it.

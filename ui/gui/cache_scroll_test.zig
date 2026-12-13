@@ -78,10 +78,9 @@ fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
         .commands = scene.items,
         .data = &.{},
         .text = "",
-        .scroll_hint = .{ .box = hint_box, .offset_y = -offset },
+        .scroll_hints = .single(.{ .box = hint_box, .offset_y = -offset }),
     });
 }
-
 fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
     var renderer: Renderer = undefined;
     try renderer.init(gpa, testing.io, .{
@@ -120,8 +119,10 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
             switch (case) {
                 // Only four previously visible rows belong to a cell that now needs
                 // new content. Every other overlap pixel, even in the right column,
+                // Only four previously visible rows belong to a cell that now needs
+                // new content. Every other overlap pixel, even in the right column,
                 // must be copied. Full-frame byte equality above also checks both edges.
-                .upward, .downward, .fractional_clip => try testing.expectEqual(
+                .upward, .downward, .fractional_clip, .fractional_offset => try testing.expectEqual(
                     445 * (264 - 13 - 4),
                     work.scroll_pixels,
                 ),
@@ -130,7 +131,7 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
                     try testing.expectEqual(0, work.scroll_copies);
                     try testing.expectEqual(0, work.scroll_pixels);
                 },
-                .wrong_hint, .jump, .fractional_offset => {
+                .wrong_hint, .jump => {
                     try testing.expectEqual(0, work.scroll_copies);
                     try testing.expectEqual(0, work.scroll_pixels);
                 },
@@ -165,10 +166,9 @@ test "cached SDL scroll: reuse pixels when fractional clip bounds snap to the sa
     try run(.fractional_clip);
 }
 
-test "cached SDL scroll: reuse no pixels for a fractional scroll offset" {
+test "cached SDL scroll: snap fractional scroll offset cleanly and reuse overlap pixels" {
     try run(.fractional_offset);
 }
-
 test "cached SDL scroll: repaint a changed row and reuse unchanged rows" {
     try run(.changed_row);
 }
@@ -187,4 +187,89 @@ test "cached SDL scroll: reuse no pixels for a hint without a matching scissor" 
 
 test "cached SDL scroll: skip the snapshot when only a tile outside the viewport is dirty" {
     try run(.unrelated_damage);
+}
+
+test "cached SDL scroll: reuse pixels across two simultaneous non-overlapping scroll regions" {
+    const left_view: Rect = .{ .x = 16, .y = 40, .width = 200, .height = 264 };
+    const right_view: Rect = .{ .x = 248, .y = 40, .width = 240, .height = 264 };
+    var reference: [2]?Image = @splat(null);
+    defer for (&reference) |*slot| {
+        if (slot.*) |*image| image.deinit(gpa);
+    };
+    for ([_]Mode{ .full, .cached }) |mode| {
+        var renderer: Renderer = undefined;
+        try renderer.init(gpa, testing.io, .{
+            .width = 512,
+            .height = 384,
+            .target = .offscreen,
+            .paint_mode = mode,
+        });
+        defer renderer.deinit();
+        for (&reference, 0..) |*slot, step| {
+            const moved = step == 1;
+            const left_off: f32 = if (moved) -13 else 0;
+            const right_off: f32 = if (moved) 9 else 0;
+            var storage: [2 * (ROWS + 3)]Command = undefined;
+            var scene: std.ArrayList(Command) = .initBuffer(&storage);
+            for ([_]struct { view: Rect, off: f32, tint: u8 }{
+                .{ .view = left_view, .off = left_off, .tint = 40 },
+                .{ .view = right_view, .off = right_off, .tint = 160 },
+            }) |pane| {
+                scene.appendAssumeCapacity(.{ .box = pane.view, .kind = .{ .rectangle = .{
+                    .color = .{ .r = 48, .g = 48, .b = 56, .a = 255 },
+                } } });
+                scene.appendAssumeCapacity(.{ .box = pane.view, .kind = .{ .scissor_start = .{
+                    .horizontal = true,
+                    .vertical = true,
+                } } });
+                for (0..ROWS) |i| {
+                    const y = pane.view.y - 32 + @as(f32, @floatFromInt(i * 32)) + pane.off;
+                    const row_box: Rect = .{
+                        .x = pane.view.x,
+                        .y = y,
+                        .width = pane.view.width,
+                        .height = 32,
+                    };
+                    scene.appendAssumeCapacity(.{
+                        .box = row_box,
+                        .kind = .{ .rectangle = .{ .color = .{
+                            .g = pane.tint,
+                            .b = @intCast(255 - i * 6),
+                            .a = 255,
+                        } } },
+                    });
+                }
+                scene.appendAssumeCapacity(.{ .box = .{}, .kind = .scissor_end });
+            }
+            var hints: ymui.ScrollHints = .{};
+            hints.add(.{ .box = left_view, .offset_y = -left_off });
+            hints.add(.{ .box = right_view, .offset_y = -right_off });
+            try renderer.begin_frame();
+            try renderer.end_frame(&.{
+                .metrics = renderer.metrics(),
+                .commands = scene.items,
+                .data = &.{},
+                .text = "",
+                .scroll_hints = hints,
+            });
+            var image = try renderer.capture(gpa);
+            if (mode == .full) {
+                slot.* = image;
+                continue;
+            }
+            defer image.deinit(gpa);
+            const expected = slot.*.?;
+            try testing.expectEqual(expected.width, image.width);
+            try testing.expectEqual(expected.height, image.height);
+            try testing.expectEqualSlices(u8, expected.pixels, image.pixels);
+            if (moved) {
+                const work = renderer.last_paint;
+                try testing.expect(!work.fallback);
+                // Both regions reuse overlap pixels: total copied pixels exceed either pane alone.
+                const single_pane_max: u64 = 240 * 264;
+                try testing.expect(work.scroll_pixels > single_pane_max);
+                try testing.expect(work.repaint_pixels < 512 * 384);
+            }
+        }
+    }
 }
