@@ -8503,6 +8503,7 @@ test "continuous pixel scrolling: tool output and sideways scroll in pixels vs c
             .{ .ignore_unknown_fields = true },
         );
         try timeline.load(arena.allocator(), snap);
+        var view: timeline_view.View = .{};
         defer view.deinit(gpa);
         view.set_open(0, true);
         const ctx = try Context.create(gpa, .{});
