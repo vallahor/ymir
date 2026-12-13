@@ -34,7 +34,15 @@ pub const Scope = struct {
     provider: []const u8,
 };
 
-pub const ReadError = error{ Canceled, Unavailable };
+pub const ReadError = error{
+    Canceled,
+    Unavailable,
+    ExecutableNotFound,
+    NotSignedIn,
+    TimedOut,
+    CliFailed,
+    InvalidResponse,
+};
 pub const ReadResult = union(enum) {
     /// Number of JSON bytes in the caller's buffer.
     snapshot: u32,
@@ -66,9 +74,21 @@ pub const Reader = struct {
 
 pub const State = enum { unavailable, fresh, stale };
 /// Why the last read failed: the provider held the reads (a retry-after answer, as a 429 or a
-/// 5xx), refused them with another status, no answer came, or a plan login is missing or expired.
-/// `none` after a good read or for a provider with no usage source.
-pub const Failure = enum { none, limited, refused, no_answer, no_login, login_expired };
+/// 5xx), refused them with another status, no answer came, a plan or CLI login is missing or
+/// expired, the CLI executable was not found, the read timed out, the CLI failed, or the
+/// response could not be parsed. `none` after a good read or for a provider with no usage source.
+pub const Failure = enum {
+    none,
+    limited,
+    refused,
+    no_answer,
+    no_login,
+    login_expired,
+    executable_not_found,
+    timed_out,
+    cli_failed,
+    invalid_response,
+};
 pub const View = struct {
     authorized: bool = false,
     state: State = .unavailable,
@@ -81,7 +101,11 @@ pub const View = struct {
 };
 
 const Flight = struct { serial: u64, deadline_ns: u64 };
-const Failed = struct { retry_after_ms: u32 = 0, status: u16 = 0 };
+const Failed = struct {
+    retry_after_ms: u32 = 0,
+    status: u16 = 0,
+    failure: Failure = .no_answer,
+};
 const Outcome = union(enum) { ready: Snapshot, failed: Failed, canceled };
 const Entry = struct {
     key: Key,
@@ -131,7 +155,10 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
     if (active.serial != flight.serial) return;
     entry.flight = null;
     if (result == .canceled) return;
-    const outcome = if (now_ns >= active.deadline_ns) Outcome{ .failed = .{} } else result;
+    const outcome = if (now_ns >= active.deadline_ns)
+        Outcome{ .failed = .{ .failure = .timed_out } }
+    else
+        result;
     switch (outcome) {
         .ready => |snapshot| {
             entry.last_good = snapshot;
@@ -147,9 +174,19 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
             entry.failure = if (failed.retry_after_ms > 0 or failed.status == 429 or
                 failed.status >= 500)
                 .limited
-            else if (failed.status != 0) .refused else .no_answer;
+            else if (failed.status != 0)
+                .refused
+            else
+                failed.failure;
             switch (entry.failure) {
-                .limited, .no_answer => {
+                .limited,
+                .no_answer,
+                .no_login,
+                .executable_not_found,
+                .timed_out,
+                .cli_failed,
+                .invalid_response,
+                => {
                     const wait_ms = if (failed.retry_after_ms > 0)
                         failed.retry_after_ms
                     else
@@ -161,7 +198,7 @@ fn finish(cache: *UsageCache, flight: Flight, now_ns: u64, result: Outcome) void
                 },
                 // A refused read holds nothing; the next timed read comes as after a good one.
                 .refused => entry.due_at_ns = after_ms(now_ns, TTL_MS),
-                .none, .no_login, .login_expired => unreachable,
+                .none, .login_expired => unreachable,
             }
         },
         .canceled => unreachable,
@@ -228,17 +265,29 @@ fn read(
     const result = reader.vtable.read(reader.context, key, deadline_ns, &bytes) catch |err|
         return switch (err) {
             error.Canceled => .canceled,
-            error.Unavailable => .{ .failed = .{} },
+            error.Unavailable => .{ .failed = .{ .failure = .no_answer } },
+            error.ExecutableNotFound => .{ .failed = .{ .failure = .executable_not_found } },
+            error.NotSignedIn => .{ .failed = .{ .failure = .no_login } },
+            error.TimedOut => .{ .failed = .{ .failure = .timed_out } },
+            error.CliFailed => .{ .failed = .{ .failure = .cli_failed } },
+            error.InvalidResponse => .{ .failed = .{ .failure = .invalid_response } },
         };
     return switch (result) {
         .snapshot => |len| blk: {
-            if (len > bytes.len) break :blk .{ .failed = .{} };
+            if (len > bytes.len) break :blk .{ .failed = .{ .failure = .invalid_response } };
             const snapshot = Snapshot.decode(arena, bytes[0..len], clock.wall_ms()) catch
-                break :blk .{ .failed = .{} };
+                break :blk .{ .failed = .{ .failure = .invalid_response } };
             break :blk .{ .ready = snapshot };
         },
-        .retry_after_ms => |delay| .{ .failed = .{ .retry_after_ms = delay, .status = 429 } },
-        .refused => |status| .{ .failed = .{ .status = status } },
+        .retry_after_ms => |delay| .{ .failed = .{
+            .retry_after_ms = delay,
+            .status = 429,
+            .failure = .limited,
+        } },
+        .refused => |status| .{ .failed = .{
+            .status = status,
+            .failure = if (status == 429 or status >= 500) .limited else .refused,
+        } },
     };
 }
 
@@ -329,7 +378,9 @@ test "provider usage: TTL uses monotonic time; stale data survives bounded retry
 test "provider usage: transient failure grows backoff and timeout cannot publish" {
     var cache: UsageCache = .empty;
     var fake: FakeReader = .{ .delay_ms = READ_TIMEOUT_MS };
-    try testing.expectEqual(null, fake.pull_fake(&cache).snapshot);
+    const timed = fake.pull_fake(&cache);
+    try testing.expectEqual(null, timed.snapshot);
+    try testing.expectEqual(Failure.timed_out, timed.failure);
     try testing.expectEqual(1, fake.calls);
     fake.delay_ms = 0;
     fake.result = error.Unavailable;
@@ -495,4 +546,31 @@ test "provider usage: a read slower than 3 s still lands" {
     try testing.expectEqual(State.fresh, view_result.state);
     try testing.expect(view_result.snapshot != null);
     try testing.expectEqual(1, fake.calls);
+}
+
+test "provider usage: distinct ReadError and invalid snapshot map to Failure tags" {
+    const Case = struct { err: ReadError, expected: Failure };
+    const cases = [_]Case{
+        .{ .err = error.Unavailable, .expected = .no_answer },
+        .{ .err = error.ExecutableNotFound, .expected = .executable_not_found },
+        .{ .err = error.NotSignedIn, .expected = .no_login },
+        .{ .err = error.TimedOut, .expected = .timed_out },
+        .{ .err = error.CliFailed, .expected = .cli_failed },
+        .{ .err = error.InvalidResponse, .expected = .invalid_response },
+    };
+    for (cases) |case| {
+        var cache: UsageCache = .empty;
+        var fake: FakeReader = .{ .result = case.err };
+        const view_result = fake.pull_fake(&cache);
+        try testing.expectEqual(State.unavailable, view_result.state);
+        try testing.expectEqual(case.expected, view_result.failure);
+        try testing.expectEqual(@as(u32, BACKOFF_MS_MIN), view_result.retry_in_ms);
+    }
+
+    // Oversized or malformed snapshot payload maps to .invalid_response instead of .no_answer.
+    var cache: UsageCache = .empty;
+    var fake: FakeReader = .{ .result = .{ .snapshot = Snapshot.RESPONSE_BYTES_MAX + 1 } };
+    const oversized = fake.pull_fake(&cache);
+    try testing.expectEqual(State.unavailable, oversized.state);
+    try testing.expectEqual(Failure.invalid_response, oversized.failure);
 }

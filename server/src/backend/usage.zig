@@ -65,6 +65,17 @@ pub const FetchError = error{
     SettingsUnreadable,
     ExecutableNotFound,
     NotSignedIn,
+    TimedOut,
+    CliFailed,
+    InvalidResponse,
+};
+
+/// Closed error set returned by `limits` for `UsageCache` propagation.
+pub const LimitsError = error{
+    Unavailable,
+    ExecutableNotFound,
+    NotSignedIn,
+    TimedOut,
     CliFailed,
     InvalidResponse,
 };
@@ -72,6 +83,7 @@ pub const FetchError = error{
 const CliError = error{
     OutOfMemory,
     NotSignedIn,
+    TimedOut,
     CliFailed,
 };
 
@@ -159,20 +171,85 @@ fn valid_label_text(text: []const u8) bool {
     return true;
 }
 
+/// Environment variables forwarded to read-only `agy` invocations. Excludes API keys and
+/// agent secrets while preserving user identity, temp directories, TLS trust, proxy, locale,
+/// and platform settings required for CLI auth, sockets, and HTTPS.
+const CLI_ENV_ALLOWLIST = [_][]const u8{
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "__CF_USER_TEXT_ENCODING",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "ProgramData",
+    "SYSTEMROOT",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+};
+
+/// Builds the child environment for read-only `agy` commands (`usage`, `models`).
+pub fn build_cli_env(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+) Allocator.Error!std.process.Environ.Map {
+    var child_env: std.process.Environ.Map = .init(arena);
+    for (CLI_ENV_ALLOWLIST) |name| {
+        if (env.get(name)) |value| try child_env.put(name, value);
+    }
+    for (products.ANTIGRAVITY.env_set) |item| {
+        try child_env.put(item.key, item.value);
+    }
+    return child_env;
+}
+
 pub fn fetch_limits(
     arena: Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
     timeout_ms: u32,
 ) FetchError!Limits {
+    if (timeout_ms == 0) return error.TimedOut;
     const path = read_path_override(arena, io, env) catch return error.SettingsUnreadable;
-    const exe = (descriptor.find_executable(arena, io, &products.ANTIGRAVITY, env, path) catch
+    const exe = (find_agy_executable(arena, io, env, path) catch
         return error.OutOfMemory) orelse return error.ExecutableNotFound;
     const args = [_][]const u8{ "usage", "--output-format", "json" };
     const stdout = run_cli_checked(arena, io, exe, env, &args, timeout_ms) catch |err| {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.NotSignedIn => error.NotSignedIn,
+            error.TimedOut => error.TimedOut,
             error.CliFailed => error.CliFailed,
         };
     };
@@ -187,8 +264,15 @@ pub fn limits(
     io: std.Io,
     env: *const std.process.Environ.Map,
     timeout_ms: u32,
-) error{Unavailable}!Limits {
-    return fetch_limits(arena, io, env, timeout_ms) catch return error.Unavailable;
+) LimitsError!Limits {
+    return fetch_limits(arena, io, env, timeout_ms) catch |err| switch (err) {
+        error.ExecutableNotFound => error.ExecutableNotFound,
+        error.NotSignedIn => error.NotSignedIn,
+        error.TimedOut => error.TimedOut,
+        error.CliFailed, error.SettingsUnreadable => error.CliFailed,
+        error.InvalidResponse => error.InvalidResponse,
+        error.OutOfMemory => error.Unavailable,
+    };
 }
 
 /// `agy models`: one `<id>\t<name>` line per model and effort (agy 1.5.24); the caller parses.
@@ -203,8 +287,8 @@ pub fn list_models(
         return error.Unavailable;
 }
 
-/// Runs one read-only `agy` subcommand with a bounded time and output, and only the variables
-/// that locate the user's own agy install and sign-in.
+/// Runs one read-only `agy` subcommand with bounded time and output and a curated environment
+/// that preserves auth, socket, TLS, proxy, and locale settings without leaking API keys.
 fn run_cli_checked(
     arena: Allocator,
     io: std.Io,
@@ -213,13 +297,8 @@ fn run_cli_checked(
     args: []const []const u8,
     timeout_ms: u32,
 ) CliError![]const u8 {
-    var child_env: std.process.Environ.Map = .init(arena);
-    const names = [_][]const u8{
-        "HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-    };
-    for (names) |name| {
-        if (env.get(name)) |value| try child_env.put(name, value);
-    }
+    if (timeout_ms == 0) return error.TimedOut;
+    var child_env = try build_cli_env(arena, env);
     const argv = try arena.alloc([]const u8, args.len + 1);
     argv[0] = exe;
     @memcpy(argv[1..], args);
@@ -232,12 +311,25 @@ fn run_cli_checked(
         .stdout_limit = .limited(OUTPUT_BYTES_MAX),
         .stderr_limit = .limited(OUTPUT_BYTES_MAX),
         .timeout = timeout.toDeadline(io),
-    }) catch return error.CliFailed;
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Timeout => error.TimedOut,
+        else => error.CliFailed,
+    };
     if (!result.term.success()) {
-        if (contains_ignore_case(result.stderr, "sign in")) return error.NotSignedIn;
+        if (is_sign_in_message(result.stderr) or is_sign_in_message(result.stdout)) {
+            return error.NotSignedIn;
+        }
         return error.CliFailed;
     }
     return result.stdout;
+}
+
+fn is_sign_in_message(text: []const u8) bool {
+    return contains_ignore_case(text, "sign in") or
+        contains_ignore_case(text, "not logged in") or
+        contains_ignore_case(text, "not authenticated") or
+        contains_ignore_case(text, "login required");
 }
 
 fn contains_ignore_case(haystack: []const u8, needle: []const u8) bool {
@@ -249,6 +341,30 @@ fn contains_ignore_case(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+fn find_agy_executable(
+    arena: Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    override_path: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    if (env.get("HOME") == null) {
+        if (env.get("USERPROFILE")) |profile| {
+            if (profile.len > 0) {
+                var lookup_env = try env.clone(arena);
+                try lookup_env.put("HOME", profile);
+                return descriptor.find_executable(
+                    arena,
+                    io,
+                    &products.ANTIGRAVITY,
+                    &lookup_env,
+                    override_path,
+                );
+            }
+        }
+    }
+    return descriptor.find_executable(arena, io, &products.ANTIGRAVITY, env, override_path);
+}
+
 /// Reads an optional `backends.antigravity.path` override from the user's global settings file.
 fn read_path_override(
     arena: Allocator,
@@ -256,7 +372,7 @@ fn read_path_override(
     env: *const std.process.Environ.Map,
 ) Allocator.Error!?[]const u8 {
     const state_dir = env.get("YMIR_STATE_DIR") orelse blk: {
-        const home = env.get("HOME") orelse return null;
+        const home = env.get("HOME") orelse env.get("USERPROFILE") orelse return null;
         if (home.len == 0) return null;
         break :blk try std.fs.path.join(arena, &.{ home, ".ymir" });
     };
@@ -292,6 +408,8 @@ pub fn run(
                 "install agy or set backends.antigravity.path.\n",
             error.NotSignedIn => "Antigravity CLI is not signed in; " ++
                 "run `agy` and sign in with Google.\n",
+            error.TimedOut => "Antigravity usage timed out; " ++
+                "check agy installation and network access.\n",
             error.InvalidResponse => "Antigravity usage returned an unrecognized response.\n",
             error.SettingsUnreadable, error.CliFailed, error.OutOfMemory => "Antigravity " ++
                 "usage unavailable; check agy installation and sign-in.\n",
@@ -549,7 +667,7 @@ test "backend_usage: parse_limits rejects malformed and invalid payloads" {
     );
 }
 
-test "backend_usage: fetch_limits distinguishes missing binary, sign-in, CLI and response errors" {
+test "backend_usage: fetch_limits and limits preserve distinct failure errors" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -564,6 +682,9 @@ test "backend_usage: fetch_limits distinguishes missing binary, sign-in, CLI and
     try env.put("PATH", "/nonexistent");
 
     try testing.expectError(error.ExecutableNotFound, fetch_limits(arena, io, &env, TIMEOUT_MS));
+    try testing.expectError(error.ExecutableNotFound, limits(arena, io, &env, TIMEOUT_MS));
+    try testing.expectError(error.TimedOut, fetch_limits(arena, io, &env, 0));
+    try testing.expectError(error.TimedOut, limits(arena, io, &env, 0));
 
     try write_fake_agy(
         io,
@@ -571,12 +692,103 @@ test "backend_usage: fetch_limits distinguishes missing binary, sign-in, CLI and
         "#!/bin/sh\necho 'Error: Please sign in to view account usage.' >&2\nexit 1\n",
     );
     try testing.expectError(error.NotSignedIn, fetch_limits(arena, io, &env, TIMEOUT_MS));
+    try write_fake_agy(io, &tmp, "#!/bin/sh\necho 'Error: not authenticated'\nexit 1\n");
+    try testing.expectError(error.NotSignedIn, limits(arena, io, &env, TIMEOUT_MS));
 
-    try write_fake_agy(io, &tmp, "#!/bin/sh\necho 'network timeout' >&2\nexit 1\n");
-    try testing.expectError(error.CliFailed, fetch_limits(arena, io, &env, TIMEOUT_MS));
-
-    try write_fake_agy(io, &tmp, "#!/bin/sh\necho '{\"unexpected\":true}'\n");
+    try env.put("PATH", "/usr/bin:/bin");
+    try write_fake_agy(io, &tmp, "#!/bin/sh\nexec /bin/sleep 2\n");
+    try testing.expectError(error.TimedOut, fetch_limits(arena, io, &env, 50));
+    try testing.expectError(error.TimedOut, limits(arena, io, &env, 50));
     try testing.expectError(error.InvalidResponse, fetch_limits(arena, io, &env, TIMEOUT_MS));
+    try testing.expectError(error.InvalidResponse, limits(arena, io, &env, TIMEOUT_MS));
+}
+
+test "backend_usage: build_cli_env forwards auth, TLS, proxy and locale vars without API keys" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", "/tmp/fake-home");
+    try env.put("USER", "tester");
+    try env.put("TMPDIR", "/tmp/fake-tmp");
+    try env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try env.put("LANG", "en_US.UTF-8");
+    try env.put("SSL_CERT_FILE", "/etc/ssl/custom.pem");
+    try env.put("HTTPS_PROXY", "http://127.0.0.1:8080");
+    try env.put("no_proxy", "localhost,127.0.0.1");
+    try env.put("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus");
+    try env.put("LOCALAPPDATA", "C:\\Users\\tester\\AppData\\Local");
+    // Secrets that must not leak into agy.
+    try env.put("GEMINI_API_KEY", "secret-gemini");
+    try env.put("GOOGLE_API_KEY", "secret-google");
+    try env.put("ANTHROPIC_API_KEY", "secret-anthropic");
+    try env.put("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
+
+    const child_env = try build_cli_env(arena, &env);
+    try testing.expectEqualStrings("/tmp/fake-home", child_env.get("HOME").?);
+    try testing.expectEqualStrings("tester", child_env.get("USER").?);
+    try testing.expectEqualStrings("/tmp/fake-tmp", child_env.get("TMPDIR").?);
+    try testing.expectEqualStrings("en_US.UTF-8", child_env.get("LANG").?);
+    try testing.expectEqualStrings("/etc/ssl/custom.pem", child_env.get("SSL_CERT_FILE").?);
+    try testing.expectEqualStrings("http://127.0.0.1:8080", child_env.get("HTTPS_PROXY").?);
+    try testing.expectEqualStrings("localhost,127.0.0.1", child_env.get("no_proxy").?);
+    try testing.expectEqualStrings(
+        "unix:path=/run/user/1000/bus",
+        child_env.get("DBUS_SESSION_BUS_ADDRESS").?,
+    );
+    try testing.expectEqualStrings(
+        "C:\\Users\\tester\\AppData\\Local",
+        child_env.get("LOCALAPPDATA").?,
+    );
+    try testing.expectEqualStrings("true", child_env.get("AGY_CLI_DISABLE_AUTO_UPDATE").?);
+    try testing.expectEqual(@as(?[]const u8, null), child_env.get("GEMINI_API_KEY"));
+    try testing.expectEqual(@as(?[]const u8, null), child_env.get("GOOGLE_API_KEY"));
+    try testing.expectEqual(@as(?[]const u8, null), child_env.get("ANTHROPIC_API_KEY"));
+    try testing.expectEqual(@as(?[]const u8, null), child_env.get("SSH_AUTH_SOCK"));
+}
+
+test "backend_usage: child receives forwarded USER, TMPDIR, SSL_CERT_FILE and proxy vars" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try write_fake_agy(
+        io,
+        &tmp,
+        "#!/bin/sh\n" ++
+            "test \"$USER\" = \"tester\" || exit 2\n" ++
+            "test \"$TMPDIR\" = \"/tmp/agy-tmp\" || exit 3\n" ++
+            "test \"$SSL_CERT_FILE\" = \"/tmp/ca.pem\" || exit 4\n" ++
+            "test \"$HTTPS_PROXY\" = \"http://127.0.0.1:9999\" || exit 5\n" ++
+            "test \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = \"true\" || exit 6\n" ++
+            "test -z \"$GEMINI_API_KEY\" || exit 7\n" ++
+            "printf '%s\\n' '{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[" ++
+            "{\"name\":\"Gemini Models\",\"buckets\":[" ++
+            "{\"window\":\"weekly\",\"remaining_fraction\":0.86," ++
+            "\"reset_time\":\"2026-12-19T22:12:42Z\"}," ++
+            "{\"window\":\"5h\",\"remaining_fraction\":0.98," ++
+            "\"reset_time\":\"2026-12-14T02:38:01Z\"}]}]}}}'\n",
+    );
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("USER", "tester");
+    try env.put("TMPDIR", "/tmp/agy-tmp");
+    try env.put("SSL_CERT_FILE", "/tmp/ca.pem");
+    try env.put("HTTPS_PROXY", "http://127.0.0.1:9999");
+    try env.put("GEMINI_API_KEY", "must-not-leak");
+
+    const quota = try limits(arena, io, &env, TIMEOUT_MS);
+    try testing.expectEqual(@as(usize, 2), quota.rows.len);
+    try testing.expectEqualStrings("Gemini Models weekly", quota.rows[0].label);
+    try testing.expectApproxEqAbs(@as(f64, 0.14), quota.rows[0].used_fraction.?, 1e-9);
+    try testing.expectEqualStrings("Gemini Models 5h", quota.rows[1].label);
+    try testing.expectApproxEqAbs(@as(f64, 0.02), quota.rows[1].used_fraction.?, 1e-9);
 }
 
 // no reference test: grep for "agy_usage" in a0301b53d found Odin src/runner/agy_usage.odin

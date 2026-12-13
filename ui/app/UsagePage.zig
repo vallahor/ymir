@@ -2345,7 +2345,13 @@ fn draw_limits(page: *UsagePage, ctx: *ymui.Context, layout: Layout) Error!void 
     var key: u64 = 0;
     for (limits) |limit| {
         key += 1;
-        const problem = limit.@"error" orelse limit.failure;
+        const problem: ?[]const u8 = limit.@"error" orelse if (limit.failure) |raw| blk: {
+            const parsed = std.meta.stringToEnum(ymir_client.provider_usage.Failure, raw);
+            break :blk if (parsed) |failure|
+                ymir_client.ProviderUsage.failure_text(limit.provider, failure)
+            else
+                raw;
+        } else null;
         _ = try SettingsRow.new(if (limit.provider.len > 0) limit.provider else "Unknown")
             .key(.{ .number = key })
             .description(problem orelse limit.state)

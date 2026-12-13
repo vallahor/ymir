@@ -12,7 +12,18 @@ const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 const DecodeError = error{InvalidSnapshot};
 
 pub const State = enum { fresh, stale, unavailable };
-pub const Failure = enum { none, limited, refused, no_answer, no_login, login_expired };
+pub const Failure = enum {
+    none,
+    limited,
+    refused,
+    no_answer,
+    no_login,
+    login_expired,
+    executable_not_found,
+    timed_out,
+    cli_failed,
+    invalid_response,
+};
 pub const Kind = enum { quota, balance };
 pub const Label = enum { @"5h", wk, monthly, credits, other };
 pub const Outcome = union(enum) { snapshot: Snapshot, refused, failed };
@@ -249,6 +260,22 @@ test "provider_usage: failure and error decode on unavailable snapshots" {
         \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
         \\"provider":"claude-subscription","failure":"future_reason"}}}
     ;
+    const missing_cli =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"antigravity","failure":"executable_not_found"}}}
+    ;
+    const timed_out =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"antigravity","failure":"timed_out"}}}
+    ;
+    const cli_failed =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"antigravity","failure":"cli_failed"}}}
+    ;
+    const invalid_response =
+        \\{"jsonrpc":"2.0","id":1,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"antigravity","failure":"invalid_response"}}}
+    ;
     const a = decode(arena.allocator(), limited);
     try std.testing.expectEqual(Failure.limited, a.snapshot.failure);
     try std.testing.expectEqualStrings("HTTP 429", a.snapshot.err.slice());
@@ -257,4 +284,20 @@ test "provider_usage: failure and error decode on unavailable snapshots" {
     try std.testing.expectEqualStrings("", b.snapshot.err.slice());
     const c = decode(arena.allocator(), unknown);
     try std.testing.expectEqual(Failure.none, c.snapshot.failure);
+    try std.testing.expectEqual(
+        Failure.executable_not_found,
+        decode(arena.allocator(), missing_cli).snapshot.failure,
+    );
+    try std.testing.expectEqual(
+        Failure.timed_out,
+        decode(arena.allocator(), timed_out).snapshot.failure,
+    );
+    try std.testing.expectEqual(
+        Failure.cli_failed,
+        decode(arena.allocator(), cli_failed).snapshot.failure,
+    );
+    try std.testing.expectEqual(
+        Failure.invalid_response,
+        decode(arena.allocator(), invalid_response).snapshot.failure,
+    );
 }

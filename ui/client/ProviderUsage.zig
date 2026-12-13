@@ -222,7 +222,10 @@ fn publish(usage: *ProviderUsage, reply: wire.Outcome, now: i64) void {
 }
 
 fn keep_same_provider(usage: *const ProviderUsage, next: *const wire.Snapshot) bool {
-    if (next.failure == .no_login or next.failure == .login_expired) return false;
+    switch (next.failure) {
+        .no_login, .login_expired, .executable_not_found => return false,
+        .none, .limited, .refused, .no_answer, .timed_out, .cli_failed, .invalid_response => {},
+    }
     const previous = &(usage.snapshot orelse return false);
     if (previous.count == 0 or next.provider.len == 0) return false;
     return std.mem.eql(u8, previous.provider.slice(), next.provider.slice());
@@ -519,6 +522,22 @@ pub fn title(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) []const u8 {
     return std.mem.print(buf, "{s} usage", .{name}) catch unreachable;
 }
 
+const ProviderKind = enum {
+    claude,
+    antigravity,
+    other,
+
+    fn from_name(provider: []const u8) ProviderKind {
+        const map = std.StaticStringMap(ProviderKind).initComptime(.{
+            .{ "anthropic", .claude },
+            .{ "claude-code", .claude },
+            .{ "claude-subscription", .claude },
+            .{ "antigravity", .antigravity },
+        });
+        return map.get(provider) orelse .other;
+    }
+};
+
 pub fn failure_label(usage: *const ProviderUsage) ?[]const u8 {
     if (usage.source != .quota) return null;
     const snapshot = &(usage.snapshot orelse return null);
@@ -530,6 +549,39 @@ pub fn failure_label(usage: *const ProviderUsage) ?[]const u8 {
         .no_answer => "Usage offline",
         .no_login => "Usage: sign in",
         .login_expired => "Usage: login expired",
+        .executable_not_found => "Usage: CLI missing",
+        .timed_out => "Usage timed out",
+        .cli_failed => "Usage failed",
+        .invalid_response => "Usage unreadable",
+    };
+}
+
+pub fn failure_text(provider: []const u8, failure: wire.Failure) []const u8 {
+    return switch (failure) {
+        .none => "Usage unavailable",
+        .limited => "Usage rate limited",
+        .refused => "Usage request refused",
+        .no_answer => "Usage endpoint unreachable",
+        .no_login => switch (ProviderKind.from_name(provider)) {
+            .claude => "Sign in with Claude Code to show plan usage",
+            .antigravity => "Antigravity CLI is not signed in; run agy to sign in",
+            .other => "Sign in to show plan usage",
+        },
+        .login_expired => switch (ProviderKind.from_name(provider)) {
+            .claude => "Claude Code login expired; open Claude Code to renew",
+            .antigravity => "Antigravity sign-in expired; run agy to sign in",
+            .other => "Provider login expired; sign in to renew",
+        },
+        .executable_not_found => switch (ProviderKind.from_name(provider)) {
+            .antigravity => "Antigravity CLI (agy) not found",
+            .claude, .other => "Usage CLI executable not found",
+        },
+        .timed_out => "Usage request timed out",
+        .cli_failed => switch (ProviderKind.from_name(provider)) {
+            .antigravity => "Antigravity usage command failed",
+            .claude, .other => "Usage command failed",
+        },
+        .invalid_response => "Usage response could not be parsed",
     };
 }
 
@@ -538,7 +590,6 @@ pub fn notice(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) ?[]const u8
     const snapshot = &(usage.snapshot orelse return "Usage unavailable");
     return switch (snapshot.state) {
         .unavailable => switch (snapshot.failure) {
-            .none => "Usage unavailable",
             .limited => if (snapshot.err.len > 0)
                 std.mem.print(buf, "Usage rate limited ({s})", .{snapshot.err.slice()}) catch
                     "Usage rate limited"
@@ -549,9 +600,7 @@ pub fn notice(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) ?[]const u8
                     "Usage request refused"
             else
                 "Usage request refused",
-            .no_answer => "Usage endpoint unreachable",
-            .no_login => "Sign in with Claude Code to show plan usage",
-            .login_expired => "Claude Code login expired; open Claude Code to renew",
+            else => failure_text(snapshot.provider.slice(), snapshot.failure),
         },
         .stale => "Stale usage",
         .fresh => if (snapshot.count == 0) "No usage rows" else null,
@@ -829,4 +878,106 @@ test "ProviderUsage: a read slower than 3 s still lands" {
     try std.testing.expectEqual(@as(u8, 2), usage.snapshot.?.count);
     clock.elapsed_ms += RETRY_MS_MIN;
     try std.testing.expect(usage.advance(&request, clock, true).start);
+}
+
+test "ProviderUsage: distinct Antigravity and Claude failure labels and notices" {
+    const Case = struct {
+        provider: []const u8,
+        failure: wire.Failure,
+        label: []const u8,
+        note: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .provider = "antigravity",
+            .failure = .executable_not_found,
+            .label = "Usage: CLI missing",
+            .note = "Antigravity CLI (agy) not found",
+        },
+        .{
+            .provider = "antigravity",
+            .failure = .no_login,
+            .label = "Usage: sign in",
+            .note = "Antigravity CLI is not signed in; run agy to sign in",
+        },
+        .{
+            .provider = "antigravity",
+            .failure = .timed_out,
+            .label = "Usage timed out",
+            .note = "Usage request timed out",
+        },
+        .{
+            .provider = "antigravity",
+            .failure = .cli_failed,
+            .label = "Usage failed",
+            .note = "Antigravity usage command failed",
+        },
+        .{
+            .provider = "antigravity",
+            .failure = .invalid_response,
+            .label = "Usage unreadable",
+            .note = "Usage response could not be parsed",
+        },
+        .{
+            .provider = "antigravity",
+            .failure = .no_answer,
+            .label = "Usage offline",
+            .note = "Usage endpoint unreachable",
+        },
+        .{
+            .provider = "claude-subscription",
+            .failure = .no_login,
+            .label = "Usage: sign in",
+            .note = "Sign in with Claude Code to show plan usage",
+        },
+        .{
+            .provider = "claude-subscription",
+            .failure = .login_expired,
+            .label = "Usage: login expired",
+            .note = "Claude Code login expired; open Claude Code to renew",
+        },
+    };
+    for (cases) |case| {
+        var usage: ProviderUsage = .{};
+        var snap: wire.Snapshot = .{ .state = .unavailable, .failure = case.failure };
+        @memcpy(snap.provider.bytes[0..case.provider.len], case.provider);
+        snap.provider.len = @intCast(case.provider.len);
+        usage.snapshot = snap;
+        try std.testing.expectEqualStrings(case.label, usage.failure_label().?);
+        var buf: [TEXT_BYTES_MAX]u8 = undefined;
+        try std.testing.expectEqualStrings(case.note, usage.notice(&buf).?);
+    }
+
+    // Missing executable replaces stale Antigravity windows rather than masking the error.
+    const fresh_agy =
+        \\{"jsonrpc":"2.0","id":2,"result":{"value":{"version":1,"state":"fresh",
+        \\"provider":"antigravity","updated_at_ms":1797200000000,"windows":[
+        \\{"kind":"quota","label":"Gemini Models weekly","used_fraction":0.14,
+        \\"period_ms":604800000},
+        \\{"kind":"quota","label":"Gemini Models 5h","used_fraction":0.02,"period_ms":18000000}]}}}
+    ;
+    const missing_agy =
+        \\{"jsonrpc":"2.0","id":3,"result":{"value":{"version":1,"state":"unavailable",
+        \\"provider":"antigravity","failure":"executable_not_found","retry_in_ms":60000}}}
+    ;
+    var usage: ProviderUsage = .{};
+    var request: wire.Request = .{};
+    var clock: Clock = .{ .elapsed_ms = 0, .unix_ms = 1_797_200_000_000 };
+    usage.connected(true);
+    usage.set_model("antigravity/gemini-4-neon");
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(2);
+    usage.sent(clock);
+    _ = try deliver_reply(&usage, &request, 2, clock, fresh_agy);
+    try std.testing.expectEqual(wire.State.fresh, usage.snapshot.?.state);
+    try std.testing.expectEqual(@as(u8, 2), usage.compact_selection().count);
+
+    clock.elapsed_ms += FRESH_MS;
+    try std.testing.expect(usage.advance(&request, clock, true).start);
+    request.begin(3);
+    usage.sent(clock);
+    _ = try deliver_reply(&usage, &request, 3, clock, missing_agy);
+    try std.testing.expectEqual(wire.State.unavailable, usage.snapshot.?.state);
+    try std.testing.expectEqual(wire.Failure.executable_not_found, usage.snapshot.?.failure);
+    try std.testing.expectEqualStrings("Usage: CLI missing", usage.failure_label().?);
 }

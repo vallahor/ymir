@@ -100,14 +100,14 @@ fn read(
 ) Cache.ReadError!Cache.ReadResult {
     const usage: *AccountUsage = @ptrCast(@alignCast(context));
     if (@backingInt(key.credential) != usage.keys.generation) return error.Unavailable;
-    if (usage.clock.monotonic_ns() >= deadline_ns) return error.Unavailable;
+    if (usage.clock.monotonic_ns() >= deadline_ns) return error.TimedOut;
     var memory: std.heap.ArenaAllocator = .init(usage.gpa);
     defer memory.deinit();
     const arena = memory.allocator();
     if (key.provider == AGY) {
         const remaining = deadline_ns -| usage.clock.monotonic_ns();
         const ms = @min(Cache.READ_TIMEOUT_MS, remaining / std.time.ns_per_ms);
-        if (ms == 0) return error.Unavailable;
+        if (ms == 0) return error.TimedOut;
         const quota = try @import("../backend/usage.zig").limits(
             arena,
             usage.keys.io,
@@ -118,7 +118,7 @@ fn read(
         @import("../wire/codec.zig").encode(&writer, .{
             .version = Snapshot.VERSION,
             .windows = &quota.rows,
-        }) catch return error.Unavailable;
+        }) catch return error.InvalidResponse;
         return .{ .snapshot = @intCast(writer.buffered().len) };
     }
     const source = source_of(key);
@@ -146,7 +146,7 @@ fn read(
         return error.Unavailable;
     const remaining_ns = deadline_ns -| usage.clock.monotonic_ns();
     const timeout_ms = @divFloor(remaining_ns, std.time.ns_per_ms);
-    if (timeout_ms == 0) return error.Unavailable;
+    if (timeout_ms == 0) return error.TimedOut;
     const response = usage.transport.send(arena, .{
         .method = .GET,
         .origin = request.origin,
@@ -156,15 +156,19 @@ fn read(
         .authorization = authorization,
         .timeout_ms = @intCast(@min(timeout_ms, Cache.READ_TIMEOUT_MS)),
         .usage_body_bytes_max = Snapshot.RESPONSE_BYTES_MAX,
-    }) catch return error.Unavailable;
-    if (usage.clock.monotonic_ns() >= deadline_ns) return error.Unavailable;
+    }) catch |err| return switch (err) {
+        error.Timeout => error.TimedOut,
+        error.Limit => error.InvalidResponse,
+        error.OutOfMemory, error.Setup, error.Transport => error.Unavailable,
+    };
+    if (usage.clock.monotonic_ns() >= deadline_ns) return error.TimedOut;
     if (@backingInt(key.credential) != usage.keys.generation) return error.Unavailable;
     if (response.status == 429) return .{ .retry_after_ms = response.retry_after_ms orelse 0 };
     if (response.status != 200) return .{ .refused = response.status };
-    if (response.body.len > Snapshot.RESPONSE_BYTES_MAX) return error.Unavailable;
+    if (response.body.len > Snapshot.RESPONSE_BYTES_MAX) return error.InvalidResponse;
     const len = switch (source) {
         .public => |provider| public.map(arena, provider, response.body, buffer) catch
-            return error.Unavailable,
+            return error.InvalidResponse,
         .plugin => |owner| try usage.map_plugin(arena, owner, response.body, buffer),
     };
     return .{ .snapshot = len };
@@ -228,4 +232,211 @@ fn map_plugin(
     if (result.len > buffer.len) return error.Unavailable;
     @memcpy(buffer[0..result.len], result);
     return @intCast(result.len);
+}
+
+const testing = std.testing;
+const builtin = @import("builtin");
+const FakeClock = @import("../clock.zig").FakeClock;
+
+const StubTransport = struct {
+    result: service.Transport.Error!service.Response = error.Transport,
+
+    fn transport(self: *StubTransport) service.Transport {
+        return .{ .context = self, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    fn send(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        _: service.Send,
+    ) service.Transport.Error!service.Response {
+        const self: *StubTransport = @ptrCast(@alignCast(context));
+        return self.result;
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: service.WebSocket,
+    ) service.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
+    }
+};
+
+fn write_fake_agy(io: std.Io, tmp: *testing.TmpDir, script: []const u8) !void {
+    try tmp.dir.createDirPath(io, ".local/bin");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".local/bin/agy",
+        .data = script,
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+}
+
+test "account usage: antigravity propagates distinct CLI failures and succeeds with env" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var host: Host = try .init(gpa, io, .{
+        .root = root,
+        .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
+    });
+    defer host.deinit();
+
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    try shell.put("HOME", root);
+    try shell.put("PATH", "/usr/bin:/bin");
+    try shell.put("USER", "tester");
+    try shell.put("TMPDIR", "/tmp/agy-test");
+    try shell.put("SSL_CERT_FILE", "/tmp/ca-bundle.pem");
+
+    const env_path = try std.fs.path.join(arena, &.{ root, "env" });
+    var keys: Keys = try .init(gpa, io, &shell, env_path);
+    defer keys.deinit();
+
+    var clock: FakeClock = .{ .wall = 1_797_200_000_000 };
+    var stub: StubTransport = .{};
+    var usage: AccountUsage = .{
+        .gpa = gpa,
+        .clock = clock.clock(),
+        .root = root,
+        .session = "s_agy",
+        .plugins = &host,
+        .keys = &keys,
+        .transport = stub.transport(),
+    };
+    const scope: Cache.Scope = .{
+        .project_root = root,
+        .session = "s_agy",
+        .provider = "antigravity",
+    };
+
+    // Missing executable -> .executable_not_found (not .no_answer).
+    {
+        var cache: Cache = .empty;
+        const view = cache.pull(usage.reader(), scope, clock.clock(), arena);
+        try testing.expectEqual(Cache.State.unavailable, view.state);
+        try testing.expectEqual(Cache.Failure.executable_not_found, view.failure);
+    }
+
+    // Not signed in -> .no_login.
+    try write_fake_agy(
+        io,
+        &tmp,
+        "#!/bin/sh\necho 'Error: Please sign in first' >&2\nexit 1\n",
+    );
+    {
+        var cache: Cache = .empty;
+        const view = cache.pull(usage.reader(), scope, clock.clock(), arena);
+        try testing.expectEqual(Cache.State.unavailable, view.state);
+        try testing.expectEqual(Cache.Failure.no_login, view.failure);
+    }
+
+    // Non-zero CLI failure -> .cli_failed.
+    try write_fake_agy(io, &tmp, "#!/bin/sh\necho 'socket failure' >&2\nexit 1\n");
+    {
+        var cache: Cache = .empty;
+        const view = cache.pull(usage.reader(), scope, clock.clock(), arena);
+        try testing.expectEqual(Cache.State.unavailable, view.state);
+        try testing.expectEqual(Cache.Failure.cli_failed, view.failure);
+    }
+
+    // Malformed CLI JSON -> .invalid_response.
+    try write_fake_agy(io, &tmp, "#!/bin/sh\necho '{\"unexpected\":true}'\n");
+    {
+        var cache: Cache = .empty;
+        const view = cache.pull(usage.reader(), scope, clock.clock(), arena);
+        try testing.expectEqual(Cache.State.unavailable, view.state);
+        try testing.expectEqual(Cache.Failure.invalid_response, view.failure);
+    }
+
+    // Valid response with forwarded USER, TMPDIR, SSL_CERT_FILE -> .fresh.
+    try write_fake_agy(
+        io,
+        &tmp,
+        "#!/bin/sh\n" ++
+            "test \"$USER\" = \"tester\" || exit 2\n" ++
+            "test \"$TMPDIR\" = \"/tmp/agy-test\" || exit 3\n" ++
+            "test \"$SSL_CERT_FILE\" = \"/tmp/ca-bundle.pem\" || exit 4\n" ++
+            "printf '%s\\n' '{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[" ++
+            "{\"name\":\"Gemini Models\",\"buckets\":[" ++
+            "{\"window\":\"weekly\",\"remaining_fraction\":0.80," ++
+            "\"reset_time\":\"2026-12-19T22:12:42Z\"}," ++
+            "{\"window\":\"5h\",\"remaining_fraction\":0.90," ++
+            "\"reset_time\":\"2026-12-14T02:38:01Z\"}]}]}}}'\n",
+    );
+    {
+        var cache: Cache = .empty;
+        const view = cache.pull(usage.reader(), scope, clock.clock(), arena);
+        try testing.expectEqual(Cache.State.fresh, view.state);
+        try testing.expectEqual(Cache.Failure.none, view.failure);
+        try testing.expectEqual(@as(u8, 2), view.snapshot.?.row_count);
+    }
+}
+
+test "account usage: public provider transport timeout and invalid JSON map distinctly" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var host: Host = try .init(gpa, io, .{
+        .root = root,
+        .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
+    });
+    defer host.deinit();
+
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    try shell.put("OPENROUTER_API_KEY", "test-key");
+
+    const env_path = try std.fs.path.join(arena, &.{ root, "env" });
+    var keys: Keys = try .init(gpa, io, &shell, env_path);
+    defer keys.deinit();
+
+    var clock: FakeClock = .{ .wall = 1_797_200_000_000 };
+    var stub: StubTransport = .{ .result = error.Timeout };
+    var usage: AccountUsage = .{
+        .gpa = gpa,
+        .clock = clock.clock(),
+        .root = root,
+        .session = "s_pub",
+        .plugins = &host,
+        .keys = &keys,
+        .transport = stub.transport(),
+    };
+    const scope: Cache.Scope = .{
+        .project_root = root,
+        .session = "s_pub",
+        .provider = "openrouter",
+    };
+
+    {
+        var cache: Cache = .empty;
+        const view = cache.pull(usage.reader(), scope, clock.clock(), arena);
+        try testing.expectEqual(Cache.State.unavailable, view.state);
+        try testing.expectEqual(Cache.Failure.timed_out, view.failure);
+    }
+
+    stub.result = .{ .status = 200, .body = "not json" };
+    {
+        var cache: Cache = .empty;
+        const view = cache.pull(usage.reader(), scope, clock.clock(), arena);
+        try testing.expectEqual(Cache.State.unavailable, view.state);
+        try testing.expectEqual(Cache.Failure.invalid_response, view.failure);
+    }
 }
