@@ -5922,17 +5922,27 @@ fn instructions_of(
         current = parent;
     }
     var list: std.ArrayList(prompt.Instruction) = .empty;
+    var seen_real: [prompt.INSTRUCTIONS_MAX][]const u8 = undefined;
+    var seen_count: u32 = 0;
     if (home.len > 0) {
         const path = try std.fs.path.join(arena, &.{ home, ".ymir", "AGENTS.md" });
-        if (try instruction_of(arena, io, path)) |item| try list.append(arena, item);
+        if (try instruction_of(arena, io, path)) |loaded| {
+            try list.append(arena, loaded.item);
+            seen_real[seen_count] = loaded.real;
+            seen_count += 1;
+        }
     }
     for (0..count) |index| {
         const dir = dirs[count - index - 1];
         if (std.mem.eql(u8, dir, skip)) continue;
         for (INSTRUCTION_FILES) |name| {
             const path = try std.fs.path.join(arena, &.{ dir, name });
-            if (try instruction_of(arena, io, path)) |item| {
-                try list.append(arena, item);
+            if (try instruction_of(arena, io, path)) |loaded| {
+                if (!seen_instruction_path(seen_real[0..seen_count], loaded.real)) {
+                    try list.append(arena, loaded.item);
+                    seen_real[seen_count] = loaded.real;
+                    seen_count += 1;
+                }
                 break;
             }
         }
@@ -5940,11 +5950,27 @@ fn instructions_of(
     return list.items;
 }
 
+const LoadedInstruction = struct {
+    item: prompt.Instruction,
+    real: []const u8,
+};
+
+fn seen_instruction_path(seen: []const []const u8, candidate: []const u8) bool {
+    const is_windows = @import("builtin").os.tag == .windows;
+    for (seen) |existing| {
+        if (if (is_windows)
+            std.ascii.eqlIgnoreCase(existing, candidate)
+        else
+            std.mem.eql(u8, existing, candidate)) return true;
+    }
+    return false;
+}
+
 fn instruction_of(
     arena: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-) std.mem.Allocator.Error!?prompt.Instruction {
+) std.mem.Allocator.Error!?LoadedInstruction {
     const real = paths.real_path(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -5958,7 +5984,7 @@ fn instruction_of(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    return .{ .path = path, .text = text };
+    return .{ .item = .{ .path = path, .text = text }, .real = real };
 }
 
 /// An inner linked tree must not read the main checkout's instructions.
@@ -16108,4 +16134,45 @@ test "runner process: resume note appends handoff packet only when handoff_on_re
         .{base_note},
     );
     try std.testing.expectEqualStrings(expected_on, got_on);
+}
+
+test "instructions_of: deduplicates symlinked and overlapping AGENTS.md by canonical real path" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.ymir");
+    try tmp.dir.createDirPath(io, "home/repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.ymir/AGENTS.md", .data = "Shared rule.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/repo/sub/AGENTS.md", .data = "Sub rule.\n" });
+
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const ymir_dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const repo_sub = try std.fs.path.join(arena, &.{ home, "repo", "sub" });
+
+    // Launch directly inside ~/.ymir: ~/.ymir/AGENTS.md must appear once, not twice.
+    const in_ymir = try instructions_of(arena, io, ymir_dir, home);
+    try std.testing.expectEqual(@as(usize, 1), in_ymir.len);
+    try std.testing.expectEqualStrings("Shared rule.\n", in_ymir[0].text);
+
+    // Symlink repo/AGENTS.md -> home/.ymir/AGENTS.md (and a shadowed repo/CLAUDE.md):
+    // repo/AGENTS.md resolves to the same canonical file as ~/.ymir/AGENTS.md so it is skipped
+    // without falling through to repo/CLAUDE.md, while repo/sub/AGENTS.md still loads.
+    if (@import("builtin").os.tag != .windows) {
+        const user_agents = try std.fs.path.join(arena, &.{ ymir_dir, "AGENTS.md" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "home/repo/CLAUDE.md",
+            .data = "Shadowed rule.\n",
+        });
+        try tmp.dir.symLink(io, user_agents, "home/repo/AGENTS.md", .{});
+        const from_sub = try instructions_of(arena, io, repo_sub, home);
+        try std.testing.expectEqual(@as(usize, 2), from_sub.len);
+        try std.testing.expectEqualStrings("Shared rule.\n", from_sub[0].text);
+        try std.testing.expectEqualStrings("Sub rule.\n", from_sub[1].text);
+    }
 }
