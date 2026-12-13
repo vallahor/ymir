@@ -157,20 +157,7 @@ pub fn install(
         const why = "{s} has no sha256 for {s}; nothing changed";
         return failure(arena, why, .{ SUMS_NAME, archive });
     };
-    const data = switch (try source.fetch(arena, archive_url, ARCHIVE_BYTES_MAX, .asset)) {
-        .data => |data| data,
-        .failure => |why| {
-            return failure(arena, "cannot download {s}: {s}; nothing changed", .{ archive, why });
-        },
-    };
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
-    const actual = std.fmt.bytesToHex(digest, .lower);
-    if (!std.ascii.eqlIgnoreCase(&actual, expected)) {
-        const why = "the sha256 of {s} is not the one in {s}; nothing changed";
-        return failure(arena, why, .{ archive, SUMS_NAME });
-    }
-    return apply(arena, io, data, folder, tag, target, place);
+    return apply(arena, io, source, archive_url, archive, expected, folder, tag, target, place);
 }
 
 fn failure(arena: Allocator, comptime text: []const u8, args: anytype) Allocator.Error!Outcome {
@@ -246,11 +233,190 @@ pub fn sum_of(sums: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Unpacks the programs of the checked archive and swaps them in.
+/// Streams downloaded archive bytes to a file on disk while hashing with SHA-256 and
+/// enforcing a hard byte limit. Never allocates.
+const ArchiveSink = struct {
+    file_writer: Io.File.Writer,
+    hasher: std.crypto.hash.sha2.Sha256 = .init(.{}),
+    bytes_max: u64,
+    written: u64 = 0,
+    failure: Failure = .none,
+    writer: Writer,
+
+    const Failure = union(enum) {
+        none,
+        too_large,
+        write_failed: ?Io.File.Writer.Error,
+    };
+    const VTABLE: Writer.VTable = .{
+        .drain = drain_impl,
+    };
+
+    fn init(io: Io, file: Io.File, buffer: []u8, bytes_max: u64) ArchiveSink {
+        return .{
+            .file_writer = file.writer(io, buffer),
+            .bytes_max = bytes_max,
+            .writer = .{
+                .vtable = &VTABLE,
+                .buffer = &.{},
+                .end = 0,
+            },
+        };
+    }
+
+    fn feed(self: *ArchiveSink, bytes: []const u8) Writer.Error!void {
+        if (bytes.len == 0) return;
+        if (bytes.len > self.bytes_max - self.written) {
+            self.failure = .too_large;
+            return error.WriteFailed;
+        }
+        self.file_writer.interface.writeAll(bytes) catch {
+            self.failure = .{ .write_failed = self.file_writer.err };
+            return error.WriteFailed;
+        };
+        self.hasher.update(bytes);
+        self.written += bytes.len;
+    }
+    fn drain_impl(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *ArchiveSink = @alignCast(@fieldParentPtr("writer", w));
+        std.debug.assert(data.len > 0);
+        if (w.end > 0) {
+            try self.feed(w.buffer[0..w.end]);
+            w.end = 0;
+        }
+        var consumed: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            try self.feed(slice);
+            consumed += slice.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.feed(last);
+            consumed += last.len;
+        }
+        return consumed;
+    }
+
+    fn finish(self: *ArchiveSink) Writer.Error![std.crypto.hash.sha2.Sha256.digest_length]u8 {
+        self.file_writer.interface.flush() catch {
+            self.failure = .{ .write_failed = self.file_writer.err };
+            return error.WriteFailed;
+        };
+        return self.hasher.finalResult();
+    }
+};
+const DownloadOutcome = union(enum) {
+    digest: [std.crypto.hash.sha2.Sha256.digest_length]u8,
+    failure: []const u8,
+};
+
+const UnpackOutcome = union(enum) {
+    found: std.EnumSet(Program),
+    failure: []const u8,
+};
+
+/// Streams `archive_url` directly into `archive_file` while updating SHA-256 incrementally.
+fn stream_archive(
+    arena: Allocator,
+    io: Io,
+    source: Source,
+    archive_url: []const u8,
+    archive_name: []const u8,
+    archive_file: Io.File,
+    bytes_max: u32,
+) Allocator.Error!DownloadOutcome {
+    var write_buffer: [update.STREAM_CHUNK_BYTES]u8 = undefined;
+    var sink = ArchiveSink.init(io, archive_file, &write_buffer, bytes_max);
+    switch (try source.stream(arena, archive_url, bytes_max, .asset, &sink.writer)) {
+        .ok => {},
+        .failure => |why| {
+            const text = "cannot download {s}: {s}; nothing changed";
+            return .{ .failure = try arena.print(text, .{ archive_name, why }) };
+        },
+        .write_failed => return .{
+            .failure = switch (sink.failure) {
+                .too_large => try arena.print(
+                    "cannot download {s}: the release file is larger than its limit; " ++
+                        "nothing changed",
+                    .{archive_name},
+                ),
+                .write_failed => |err| try arena.print(
+                    "cannot write {s}: {s}; nothing changed",
+                    .{ ARCHIVE_FILE, if (err) |e| @errorName(e) else "WriteFailed" },
+                ),
+                .none => try arena.print(
+                    "cannot write {s}: WriteFailed; nothing changed",
+                    .{ARCHIVE_FILE},
+                ),
+            },
+        },
+    }
+    const digest = sink.finish() catch {
+        const why = switch (sink.failure) {
+            .too_large => "the release file is larger than its limit",
+            .write_failed => |err| if (err) |e| @errorName(e) else "WriteFailed",
+            .none => "WriteFailed",
+        };
+        return .{ .failure = try arena.print(
+            "cannot write {s}: {s}; nothing changed",
+            .{ ARCHIVE_FILE, why },
+        ) };
+    };
+    return .{ .digest = digest };
+}
+
+/// Downloads the archive into `work`/ARCHIVE_FILE, checks its SHA-256 against `expected`,
+/// and unpacks its programs directly from the on-disk file handle.
+fn download_and_unpack(
+    arena: Allocator,
+    io: Io,
+    work: Io.Dir,
+    source: Source,
+    archive_url: []const u8,
+    archive_name: []const u8,
+    expected: []const u8,
+    folder: []const u8,
+    os: std.Target.Os.Tag,
+) Allocator.Error!UnpackOutcome {
+    const unchanged = "{s} {s}: {s}; nothing changed";
+    const archive_file = work.createFile(io, ARCHIVE_FILE, .{ .read = true }) catch |err| {
+        const why = try arena.print(unchanged, .{ "cannot create", ARCHIVE_FILE, @errorName(err) });
+        return .{ .failure = why };
+    };
+    defer archive_file.close(io);
+    const digest = switch (try stream_archive(
+        arena,
+        io,
+        source,
+        archive_url,
+        archive_name,
+        archive_file,
+        ARCHIVE_BYTES_MAX,
+    )) {
+        .digest => |digest| digest,
+        .failure => |why| return .{ .failure = why },
+    };
+    const actual = std.fmt.bytesToHex(digest, .lower);
+    if (!std.ascii.eqlIgnoreCase(&actual, expected)) {
+        const text = "the sha256 of {s} is not the one in {s}; nothing changed";
+        return .{ .failure = try arena.print(text, .{ archive_name, SUMS_NAME }) };
+    }
+    const found = unpack(io, work, archive_file, folder, os) catch |err| {
+        const why =
+            try arena.print(unchanged, .{ "cannot unpack", "the archive", @errorName(err) });
+        return .{ .failure = why };
+    };
+    return .{ .found = found };
+}
+
+/// Streams the archive to `work`, verifies its SHA-256, unpacks its programs, and swaps them in.
 fn apply(
     arena: Allocator,
     io: Io,
-    data: []const u8,
+    source: Source,
+    archive_url: []const u8,
+    archive_name: []const u8,
+    expected: []const u8,
     folder: []const u8,
     tag: []const u8,
     target: Target,
@@ -264,8 +430,19 @@ fn apply(
         std.log.warn("update: cannot remove {s}: {t}", .{ WORK_FOLDER, err });
     };
     defer work.close(io);
-    const found = unpack(io, work, data, folder, target.os) catch |err| {
-        return failure(arena, unchanged, .{ "cannot unpack", "the archive", @errorName(err) });
+    const found = switch (try download_and_unpack(
+        arena,
+        io,
+        work,
+        source,
+        archive_url,
+        archive_name,
+        expected,
+        folder,
+        target.os,
+    )) {
+        .found => |found| found,
+        .failure => |why| return .{ .failure = why },
     };
     const server = Program.server.file_name(target.os);
     if (!found.contains(.server)) {
@@ -313,20 +490,17 @@ fn make_work(io: Io, bin: Io.Dir) WorkDirError!Io.Dir {
     return bin.openDir(io, WORK_FOLDER, .{});
 }
 
-/// Writes the archive into `work` and unpacks its programs to `work`/FOLDER/NAME. Returns the
-/// programs found.
+/// Unpacks the archive's programs from the on-disk `archive_file` handle into `work`/FOLDER/NAME.
+/// Returns the programs found.
 fn unpack(
     io: Io,
     work: Io.Dir,
-    data: []const u8,
+    archive_file: Io.File,
     folder: []const u8,
     os: std.Target.Os.Tag,
 ) !std.EnumSet(Program) {
-    try work.writeFile(io, .{ .sub_path = ARCHIVE_FILE, .data = data });
-    const file = try work.openFile(io, ARCHIVE_FILE, .{});
-    defer file.close(io);
     var buffer: [4096]u8 = undefined;
-    var reader = file.reader(io, &buffer);
+    var reader = archive_file.reader(io, &buffer);
     var iterator = try std.zip.Iterator.init(&reader);
     if (iterator.cd_record_count > zip_pack.ENTRIES_MAX) return error.TooManyEntries;
     var found: std.EnumSet(Program) = .empty;
@@ -515,9 +689,25 @@ const MapSource = struct {
     answers: []const Source.Fetched,
     asked: [8][]const u8 = undefined,
     calls: u32 = 0,
-
     fn source(map: *MapSource) Source {
-        return .{ .context = map, .fetch_fn = fetch };
+        return .{ .context = map, .fetch_fn = fetch, .stream_fn = stream };
+    }
+
+    fn lookup(
+        map: *MapSource,
+        arena: Allocator,
+        url: []const u8,
+        kind: update.FetchKind,
+    ) Allocator.Error!Source.Fetched {
+        std.debug.assert(map.calls < map.asked.len);
+        map.asked[map.calls] = try arena.dupe(u8, url);
+        map.calls += 1;
+        const expected_kind: update.FetchKind = if (std.mem.eql(u8, url, API)) .api else .asset;
+        std.debug.assert(kind == expected_kind);
+        for (map.urls, map.answers) |known, answer| {
+            if (std.mem.eql(u8, known, url)) return answer;
+        }
+        return .{ .failure = "the release file is not there (HTTP 404)" };
     }
 
     fn fetch(
@@ -528,17 +718,33 @@ const MapSource = struct {
         kind: update.FetchKind,
     ) Allocator.Error!Source.Fetched {
         const map: *MapSource = @ptrCast(@alignCast(context));
-        std.debug.assert(map.calls < map.asked.len);
-        map.asked[map.calls] = try arena.dupe(u8, url);
-        map.calls += 1;
-        const expected_kind: update.FetchKind = if (std.mem.eql(u8, url, API)) .api else .asset;
-        std.debug.assert(kind == expected_kind);
-        for (map.urls, map.answers) |known, answer| {
-            if (!std.mem.eql(u8, known, url)) continue;
-            if (answer == .data and answer.data.len > bytes_max) return .{ .failure = "too large" };
-            return answer;
-        }
-        return .{ .failure = "the release file is not there (HTTP 404)" };
+        const answer = try map.lookup(arena, url, kind);
+        if (answer == .data and answer.data.len > bytes_max) return .{ .failure = "too large" };
+        return answer;
+    }
+
+    fn stream(
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: update.FetchKind,
+        out: *Writer,
+    ) Allocator.Error!Source.Streamed {
+        const map: *MapSource = @ptrCast(@alignCast(context));
+        const answer = try map.lookup(arena, url, kind);
+        return switch (answer) {
+            .data => |data| blk: {
+                var reader: Io.Reader = .fixed(data);
+                break :blk switch (update.stream_limited(&reader, out, bytes_max)) {
+                    .ok => .ok,
+                    .too_large => .{ .failure = "the release file is larger than its limit" },
+                    .read_failed => .{ .failure = "cannot reach GitHub: ReadFailed" },
+                    .write_failed => .write_failed,
+                };
+            },
+            .failure => |why| .{ .failure = why },
+        };
     }
 };
 
@@ -1006,4 +1212,208 @@ test "update install: the sums lines, the program names and the report" {
     const failed = try report(.{ .failure = "no net" }, "1.2.0", "/opt/ymir", &out, &err);
     try testing.expectEqual(update.EXIT_FAILED, failed);
     try testing.expectEqualStrings("update: no net\n", err.buffered());
+}
+
+/// A test source that serves API/sums from memory and streams the archive from an on-disk
+/// fixture file in unaligned chunks without allocating archive bytes in the install arena.
+const StreamingFileSource = struct {
+    io: Io,
+    dir: Io.Dir,
+    archive_path: []const u8,
+    sums: []const u8,
+    fetch_calls: u32 = 0,
+    stream_calls: u32 = 0,
+    archive_fetches: u32 = 0,
+    ignore_limit: bool = false,
+
+    fn source(self: *StreamingFileSource) Source {
+        return .{ .context = self, .fetch_fn = fetch, .stream_fn = stream };
+    }
+
+    fn fetch(
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: update.FetchKind,
+    ) Allocator.Error!Source.Fetched {
+        const self: *StreamingFileSource = @ptrCast(@alignCast(context));
+        self.fetch_calls += 1;
+        if (std.mem.eql(u8, url, API)) {
+            std.debug.assert(kind == .api);
+            return .{ .data = RELEASE };
+        }
+        if (std.mem.eql(u8, url, SUMS_URL)) {
+            std.debug.assert(kind == .asset);
+            return .{ .data = self.sums };
+        }
+        if (std.mem.eql(u8, url, ARCHIVE_URL)) {
+            self.archive_fetches += 1;
+            const data = self.dir.readFileAlloc(
+                self.io,
+                self.archive_path,
+                arena,
+                .limited(bytes_max),
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.StreamTooLong => return .{
+                    .failure = "the release file is larger than its limit",
+                },
+                else => return .{ .failure = @errorName(err) },
+            };
+            return .{ .data = data };
+        }
+        return .{ .failure = "the release file is not there (HTTP 404)" };
+    }
+
+    fn stream(
+        context: *anyopaque,
+        _: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: update.FetchKind,
+        out: *Writer,
+    ) Allocator.Error!Source.Streamed {
+        const self: *StreamingFileSource = @ptrCast(@alignCast(context));
+        std.debug.assert(kind == .asset and std.mem.eql(u8, url, ARCHIVE_URL));
+        self.stream_calls += 1;
+        const file = self.dir.openFile(self.io, self.archive_path, .{}) catch |err| {
+            return .{ .failure = @errorName(err) };
+        };
+        defer file.close(self.io);
+        var read_buf: [19 * 1024]u8 = undefined;
+        var reader = file.reader(self.io, &read_buf);
+        const limit: u32 = if (self.ignore_limit) std.math.maxInt(u32) else bytes_max;
+        return switch (update.stream_limited(&reader.interface, out, limit)) {
+            .ok => .ok,
+            .too_large => .{ .failure = "the release file is larger than its limit" },
+            .read_failed => .{ .failure = "cannot reach GitHub: ReadFailed" },
+            .write_failed => .write_failed,
+        };
+    }
+};
+
+test "update install: streaming download hashes incrementally and unpacks within bounded RAM" {
+    const io = testing.io;
+    var fixture_arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer fixture_arena_state.deinit();
+    const fixture_arena = fixture_arena_state.allocator();
+
+    // Build an archive larger than 4x the 64 KiB stream chunk size: stored + deflated entries.
+    const server_bytes = try fixture_arena.alloc(u8, 260 * 1024);
+    var state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for (server_bytes) |*byte| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        byte.* = @truncate(state);
+    }
+    const tui_bytes = try fixture_arena.alloc(u8, 96 * 1024);
+    for (tui_bytes, 0..) |*byte, index| byte.* = @truncate((index / 32) & 0x1f);
+
+    const archive = try archive_of(fixture_arena, &.{
+        .{ .name = "LICENSE", .data = "MIT" },
+        .{ .name = "ymir-server", .data = server_bytes },
+        .{ .name = "ymir-tui", .data = tui_bytes },
+    });
+    try testing.expect(archive.len > update.STREAM_CHUNK_BYTES * 4);
+    const sums = try sums_of(fixture_arena, archive);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixture.zip", .data = archive });
+    var bin = try old_bin(io, &tmp);
+    defer bin.close(io);
+
+    // 16 KiB total arena budget is < 1/16th of the archive: buffering in RAM would OOM.
+    var bounded_mem: [16 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&bounded_mem);
+    var streaming: StreamingFileSource = .{
+        .io = io,
+        .dir = tmp.dir,
+        .archive_path = "fixture.zip",
+        .sums = sums,
+    };
+    const place: Place = .{ .dir = bin, .path = "bin" };
+    const outcome =
+        try install(fba.allocator(), io, streaming.source(), TEST_REPO, OLDER, TEST_TARGET, place);
+    const installed = outcome.installed;
+    try testing.expectEqualStrings("v" ++ LATEST, installed.tag);
+    try testing.expectEqual(2, installed.changes.len);
+    try testing.expectEqual(2, streaming.fetch_calls);
+    try testing.expectEqual(1, streaming.stream_calls);
+    try testing.expectEqual(0, streaming.archive_fetches);
+    try testing.expect(fba.end_index < bounded_mem.len);
+
+    const installed_server =
+        try bin.readFileAlloc(io, "ymir-server", fixture_arena, .limited(512 * 1024));
+    try testing.expectEqualSlices(u8, server_bytes, installed_server);
+    const installed_tui =
+        try bin.readFileAlloc(io, "ymir-tui", fixture_arena, .limited(256 * 1024));
+    try testing.expectEqualSlices(u8, tui_bytes, installed_tui);
+    try expect_file(io, bin, "ymir-server.old", "old server");
+    try expect_file(io, bin, "ymir-tui.old", "old tui");
+    try testing.expect(!exists(io, bin, WORK_FOLDER));
+}
+
+test "update install: oversize stream or sink overflow aborts with nothing changed" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bin = try old_bin(io, &tmp);
+    defer bin.close(io);
+
+    // 1. Source reports an oversize download during install: nothing is swapped or left behind.
+    const archive = try archive_of(arena, &NEW_FILES);
+    var over_map: MapSource = .{
+        .urls = &.{ API, SUMS_URL, ARCHIVE_URL },
+        .answers = &.{
+            .{ .data = RELEASE },
+            .{ .data = try sums_of(arena, archive) },
+            .{ .failure = "the release file is larger than its limit" },
+        },
+    };
+    const place: Place = .{ .dir = bin, .path = "bin" };
+    const over_outcome =
+        try install(arena, io, over_map.source(), TEST_REPO, OLDER, TEST_TARGET, place);
+    try testing.expectEqualStrings(
+        "cannot download " ++ TEST_ARCHIVE ++
+            ": the release file is larger than its limit; nothing changed",
+        over_outcome.failure,
+    );
+    try expect_unchanged(io, bin);
+
+    // 2. ArchiveSink enforces bytes_max even if a source attempts to write past the limit.
+    const payload = try arena.alloc(u8, 4096);
+    @memset(payload, 0x5a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.zip", .data = payload });
+    var streaming: StreamingFileSource = .{
+        .io = io,
+        .dir = tmp.dir,
+        .archive_path = "over.zip",
+        .sums = "",
+        .ignore_limit = true,
+    };
+    const out_file = try tmp.dir.createFile(io, "capped.zip", .{ .read = true });
+    defer out_file.close(io);
+    const capped = try stream_archive(
+        arena,
+        io,
+        streaming.source(),
+        ARCHIVE_URL,
+        TEST_ARCHIVE,
+        out_file,
+        1024,
+    );
+    try testing.expectEqualStrings(
+        "cannot download " ++ TEST_ARCHIVE ++
+            ": the release file is larger than its limit; nothing changed",
+        capped.failure,
+    );
+    const stat = try out_file.stat(io);
+    try testing.expect(stat.size <= 1024);
 }

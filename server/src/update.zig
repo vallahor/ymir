@@ -30,6 +30,8 @@ pub const ASSET_HOSTS = [_][]const u8{
 };
 /// The largest answer read: one release object.
 pub const RESPONSE_BYTES_MAX: u32 = 1 << 20;
+/// Chunk size for streaming release downloads without buffering the whole file in memory.
+pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// The longest OWNER/REPO.
 pub const REPO_BYTES_MAX: u32 = 200;
 /// The longest release tag.
@@ -49,6 +51,33 @@ pub const FetchKind = enum {
     asset,
 };
 
+/// Result of streaming an `Io.Reader` into a `Writer` up to a byte limit.
+pub const StreamLimitResult = enum {
+    ok,
+    too_large,
+    read_failed,
+    write_failed,
+};
+
+/// Streams at most `bytes_max` bytes from `reader` into `out` in `STREAM_CHUNK_BYTES` chunks.
+/// Stops without writing any byte past `bytes_max`.
+pub fn stream_limited(reader: *std.Io.Reader, out: *Writer, bytes_max: u32) StreamLimitResult {
+    var chunk: [STREAM_CHUNK_BYTES]u8 = undefined;
+    var total: u64 = 0;
+    const limit: u64 = bytes_max;
+    // Each non-EOF read consumes at least 1 byte until `total > limit`.
+    for (0..limit + 1) |_| {
+        const remaining = limit - total;
+        const want: usize = @intCast(@min(@as(u64, chunk.len), remaining + 1));
+        const count = reader.readSliceShort(chunk[0..want]) catch return .read_failed;
+        if (count == 0) return .ok;
+        if (total + count > limit) return .too_large;
+        out.writeAll(chunk[0..count]) catch return .write_failed;
+        total += count;
+    }
+    unreachable;
+}
+
 /// The network side of an update: one URL to its bytes, at most `bytes_max`.
 pub const Source = struct {
     context: *anyopaque,
@@ -59,8 +88,17 @@ pub const Source = struct {
         bytes_max: u32,
         kind: FetchKind,
     ) Allocator.Error!Fetched,
+    stream_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: FetchKind,
+        out: *Writer,
+    ) Allocator.Error!Streamed = null,
 
     pub const Fetched = union(enum) { data: []const u8, failure: []const u8 };
+    pub const Streamed = union(enum) { ok, failure: []const u8, write_failed };
 
     pub fn fetch(
         source: Source,
@@ -70,6 +108,28 @@ pub const Source = struct {
         kind: FetchKind,
     ) Allocator.Error!Fetched {
         return source.fetch_fn(source.context, arena, url, bytes_max, kind);
+    }
+
+    /// Streams the response body of `url` directly into `out`, enforcing `bytes_max`.
+    /// Falls back to `fetch` when the source implements only `fetch_fn`.
+    pub fn stream(
+        source: Source,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: FetchKind,
+        out: *Writer,
+    ) Allocator.Error!Streamed {
+        if (source.stream_fn) |stream_fn| {
+            return stream_fn(source.context, arena, url, bytes_max, kind, out);
+        }
+        return switch (try source.fetch(arena, url, bytes_max, kind)) {
+            .data => |data| blk: {
+                out.writeAll(data) catch break :blk .write_failed;
+                break :blk .ok;
+            },
+            .failure => |why| .{ .failure = why },
+        };
     }
 };
 
@@ -86,8 +146,20 @@ pub const HttpSource = struct {
     user_agent: []const u8,
 
     pub fn source(http: *HttpSource) Source {
-        return .{ .context = http, .fetch_fn = fetch };
+        return .{ .context = http, .fetch_fn = fetch, .stream_fn = stream };
     }
+
+    const Destination = union(enum) {
+        memory,
+        writer: *Writer,
+    };
+
+    const ExchangeResult = union(enum) {
+        data: []const u8,
+        streamed,
+        failure: []const u8,
+        write_failed,
+    };
 
     fn fetch(
         context: *anyopaque,
@@ -97,6 +169,38 @@ pub const HttpSource = struct {
         kind: FetchKind,
     ) Allocator.Error!Source.Fetched {
         const http: *HttpSource = @ptrCast(@alignCast(context));
+        return switch (try http.run_hops(arena, url, bytes_max, kind, .memory)) {
+            .data => |data| .{ .data = data },
+            .failure => |why| .{ .failure = why },
+            .streamed, .write_failed => unreachable,
+        };
+    }
+
+    fn stream(
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: FetchKind,
+        out: *Writer,
+    ) Allocator.Error!Source.Streamed {
+        const http: *HttpSource = @ptrCast(@alignCast(context));
+        return switch (try http.run_hops(arena, url, bytes_max, kind, .{ .writer = out })) {
+            .streamed => .ok,
+            .failure => |why| .{ .failure = why },
+            .write_failed => .write_failed,
+            .data => unreachable,
+        };
+    }
+
+    fn run_hops(
+        http: *HttpSource,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: FetchKind,
+        destination: Destination,
+    ) Allocator.Error!ExchangeResult {
         const io = http.client.io;
         var abort: transport.Abort = .{};
         // The deadline of the whole fetch: the watch shuts the socket down. With no
@@ -112,8 +216,8 @@ pub const HttpSource = struct {
         defer if (watch_future) |*future| future.cancel(io);
         var current = url;
         for (0..REDIRECTS_MAX + 1) |_| {
-            switch (try http.exchange(arena, current, bytes_max, kind, &abort)) {
-                .done => |fetched| return fetched,
+            switch (try http.exchange(arena, current, bytes_max, kind, destination, &abort)) {
+                .done => |result| return result,
                 .redirect => |location| current = location,
             }
         }
@@ -121,7 +225,7 @@ pub const HttpSource = struct {
     }
 
     /// One request: its answer, or the location of a redirect to follow.
-    const Hop = union(enum) { done: Source.Fetched, redirect: []const u8 };
+    const Hop = union(enum) { done: ExchangeResult, redirect: []const u8 };
 
     fn exchange(
         http: *HttpSource,
@@ -129,6 +233,7 @@ pub const HttpSource = struct {
         url: []const u8,
         bytes_max: u32,
         kind: FetchKind,
+        destination: Destination,
         abort: *transport.Abort,
     ) Allocator.Error!Hop {
         const client = http.client;
@@ -197,11 +302,15 @@ pub const HttpSource = struct {
         }
         switch (status) {
             .ok => {},
-            .not_found => return .{ .done = .{ .failure = switch (kind) {
-                .api => "the repository has no published release",
-                .asset => "the release file is not there (HTTP 404)",
-            } } },
+            .not_found => {
+                connection.closing = true;
+                return .{ .done = .{ .failure = switch (kind) {
+                    .api => "the repository has no published release",
+                    .asset => "the release file is not there (HTTP 404)",
+                } } };
+            },
             else => {
+                connection.closing = true;
                 const text = "GitHub answered HTTP {d}";
                 const why = try arena.print(text, .{@backingInt(status)});
                 return .{ .done = .{ .failure = why } };
@@ -210,18 +319,58 @@ pub const HttpSource = struct {
         var transfer_buffer: [transport.CHUNK_BYTES]u8 = undefined;
         // GET only; only HEAD gets std's const Reader.ending, which a read would write.
         const reader = response.reader(&transfer_buffer);
-        const body = reader.allocRemaining(arena, .limited(bytes_max)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return .{ .done = .{ .failure = switch (kind) {
-                .api => "the release answer is too large",
-                .asset => "the release file is larger than its limit",
-            } } },
-            error.ReadFailed => return .{ .done = try lost(arena, abort, kind, @errorName(err)) },
-        };
-        return .{ .done = .{ .data = body } };
+        switch (destination) {
+            .memory => {
+                const body = reader.allocRemaining(arena, .limited(bytes_max)) catch |err|
+                    switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.StreamTooLong => {
+                            connection.closing = true;
+                            return .{ .done = .{ .failure = too_large(kind) } };
+                        },
+                        error.ReadFailed => {
+                            connection.closing = true;
+                            return .{ .done = try lost(arena, abort, kind, @errorName(err)) };
+                        },
+                    };
+                return .{ .done = .{ .data = body } };
+            },
+            .writer => |out| {
+                if (response.head.content_length) |len| {
+                    if (len > bytes_max) {
+                        connection.closing = true;
+                        return .{ .done = .{ .failure = too_large(kind) } };
+                    }
+                }
+                switch (stream_limited(reader, out, bytes_max)) {
+                    .ok => return .{ .done = .streamed },
+                    .too_large => {
+                        connection.closing = true;
+                        return .{ .done = .{ .failure = too_large(kind) } };
+                    },
+                    .read_failed => {
+                        connection.closing = true;
+                        return .{
+                            .done = try lost(arena, abort, kind, @errorName(error.ReadFailed)),
+                        };
+                    },
+                    .write_failed => {
+                        connection.closing = true;
+                        return .{ .done = .write_failed };
+                    },
+                }
+            },
+        }
     }
 
-    fn timed_out(kind: FetchKind) Source.Fetched {
+    fn too_large(kind: FetchKind) []const u8 {
+        return switch (kind) {
+            .api => "the release answer is too large",
+            .asset => "the release file is larger than its limit",
+        };
+    }
+
+    fn timed_out(kind: FetchKind) ExchangeResult {
         return .{ .failure = switch (kind) {
             .api => "GitHub did not answer in 30 s",
             .asset => "the download did not end in 600 s",
@@ -229,7 +378,7 @@ pub const HttpSource = struct {
     }
 
     /// `why`: the name of the error.
-    fn reach_failure(arena: Allocator, why: []const u8) Allocator.Error!Source.Fetched {
+    fn reach_failure(arena: Allocator, why: []const u8) Allocator.Error!ExchangeResult {
         return .{ .failure = try arena.print("cannot reach GitHub: {s}", .{why}) };
     }
 
@@ -239,10 +388,9 @@ pub const HttpSource = struct {
         abort: *const transport.Abort,
         kind: FetchKind,
         why: []const u8,
-    ) Allocator.Error!Source.Fetched {
+    ) Allocator.Error!ExchangeResult {
         return if (abort.is_set()) timed_out(kind) else reach_failure(arena, why);
     }
-
     fn watch(io: std.Io, abort: *transport.Abort, timeout_ms: u32) void {
         io.sleep(.fromMilliseconds(timeout_ms), .awake) catch return;
         abort.set(io);
@@ -586,4 +734,28 @@ test "update: a release file redirect goes only to GitHub's file hosts over HTTP
         "not a url",
     };
     for (refused) |location| try testing.expect(!redirect_allowed(location));
+}
+
+test "update: stream_limited copies across chunk boundaries and rejects oversize" {
+    const total: usize = STREAM_CHUNK_BYTES * 2 + 123;
+    const payload = try testing.allocator.alloc(u8, total);
+    defer testing.allocator.free(payload);
+    for (payload, 0..) |*byte, index| byte.* = @truncate(index *% 31 +% 7);
+
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var reader: std.Io.Reader = .fixed(payload);
+    try testing.expectEqual(.ok, stream_limited(&reader, &out.writer, total));
+    try testing.expectEqualSlices(u8, payload, out.written());
+
+    var capped: Writer.Allocating = .init(testing.allocator);
+    defer capped.deinit();
+    var over_reader: std.Io.Reader = .fixed(payload);
+    try testing.expectEqual(.too_large, stream_limited(&over_reader, &capped.writer, total - 1));
+    try testing.expect(capped.written().len <= total - 1);
+
+    var tiny_buf: [8]u8 = undefined;
+    var tiny_out: Writer = .fixed(&tiny_buf);
+    var small_reader: std.Io.Reader = .fixed(payload[0..16]);
+    try testing.expectEqual(.write_failed, stream_limited(&small_reader, &tiny_out, 16));
 }
