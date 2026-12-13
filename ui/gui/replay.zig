@@ -7,13 +7,25 @@ const Rect = paint.PixelRect;
 const Area = @import("font.zig").Area;
 const ScrollCache = @import("scroll.zig").Cache;
 const Shadow = @import("toast_shadow.zig").Shape;
+const gpu_shapes = @import("gpu_shapes.zig");
 
 pub const OPS_MAX = 32 * 1024;
 const EMPTY: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
 
-const Primitive = union(enum) { fill, image: Area, shadow: Shadow, source: Source };
+pub const GpuOp = struct {
+    slot: u32,
+    source: ?ymui.command.ImageId = null,
+};
 
-/// A decoded image of the image store, drawn whole into `target` under the clip of the hit.
+const Primitive = union(enum) {
+    fill,
+    image: Area,
+    shadow: Shadow,
+    source: Source,
+    gpu_shape: GpuOp,
+    fade_start: u8,
+    fade_end,
+};
 /// The store never replaces the pixels of an id, so the id is the content revision in the
 /// tile hash; a decode that fails later paints the fallback, which records other primitives.
 pub const Source = struct { id: ymui.command.ImageId, crop: ymui.metrics.Rect, target: Rect };
@@ -38,11 +50,17 @@ pub const List = struct {
     gpa: std.mem.Allocator,
     storage: *Storage,
     previous: *Storage,
+    gpu_cmds: std.ArrayList(gpu_shapes.Cmd) = .empty,
+    previous_gpu_cmds: std.ArrayList(gpu_shapes.Cmd) = .empty,
     previous_count: u32 = 0,
     view: Rect = EMPTY,
     clip: Rect = EMPTY,
     op_count: u32 = 0,
     overflow: bool = false,
+    fade_depth: u32 = 0,
+    fade_start_op: ?u32 = null,
+    fade_alpha: u8 = 255,
+    fade_bounds: Rect = EMPTY,
 
     pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!List {
         const storage = try gpa.create(Storage);
@@ -51,6 +69,8 @@ pub const List = struct {
     }
 
     pub fn deinit(list: *List) void {
+        list.previous_gpu_cmds.deinit(list.gpa);
+        list.gpu_cmds.deinit(list.gpa);
         list.gpa.destroy(list.previous);
         list.gpa.destroy(list.storage);
         list.* = undefined;
@@ -58,11 +78,17 @@ pub const List = struct {
 
     pub fn reset(list: *List, view: Rect) void {
         std.mem.swap(*Storage, &list.previous, &list.storage);
+        std.mem.swap(std.ArrayList(gpu_shapes.Cmd), &list.previous_gpu_cmds, &list.gpu_cmds);
+        list.gpu_cmds.clearRetainingCapacity();
         list.previous_count = list.op_count;
         list.view = view;
         list.clip = view;
         list.op_count = 0;
         list.overflow = false;
+        list.fade_depth = 0;
+        list.fade_start_op = null;
+        list.fade_alpha = 255;
+        list.fade_bounds = EMPTY;
     }
 
     /// Painter resolves the nested clip stack; null restores the viewport.
@@ -88,6 +114,85 @@ pub const List = struct {
         list.append(source.target, SOURCE_RGBA, .{ .source = source });
     }
 
+    pub fn add_gpu_shape(
+        list: *List,
+        cmd: gpu_shapes.Cmd,
+        target: Rect,
+        source: ?ymui.command.ImageId,
+    ) void {
+        if (list.overflow) return;
+        const ink = target.intersect(list.clip);
+        if (ink.is_empty()) return;
+        const i = list.op_count;
+        if (i == OPS_MAX) {
+            list.overflow = true;
+            return;
+        }
+        list.gpu_cmds.append(list.gpa, cmd) catch {
+            list.overflow = true;
+            return;
+        };
+        const slot: u32 = @intCast(list.gpu_cmds.items.len - 1);
+        list.storage.ink[i] = ink;
+        list.storage.rgba[i] = SOURCE_RGBA;
+        list.storage.clip[i] = list.clip;
+        list.storage.primitive[i] = .{ .gpu_shape = .{ .slot = slot, .source = source } };
+        list.op_count += 1;
+        list.note_fade_ink(ink);
+    }
+
+    pub fn begin_fade(list: *List, region: Rect, alpha: u8) void {
+        list.fade_depth += 1;
+        if (list.fade_depth > 1 or alpha == 255 or list.overflow) return;
+        const i = list.op_count;
+        if (i == OPS_MAX) {
+            list.overflow = true;
+            return;
+        }
+        list.storage.ink[i] = region.intersect(list.clip);
+        list.storage.rgba[i] = .{ .r = 255, .g = 255, .b = 255, .a = alpha };
+        list.storage.clip[i] = list.clip;
+        list.storage.primitive[i] = .{ .fade_start = alpha };
+        list.fade_start_op = i;
+        list.fade_alpha = alpha;
+        list.fade_bounds = EMPTY;
+        list.op_count += 1;
+    }
+
+    pub fn end_fade(list: *List) void {
+        if (list.fade_depth == 0) return;
+        list.fade_depth -= 1;
+        if (list.fade_depth > 0) return;
+        const start = list.fade_start_op orelse return;
+        list.fade_start_op = null;
+        if (list.fade_bounds.is_empty()) {
+            if (list.op_count == start + 1) list.op_count = start;
+            return;
+        }
+        list.storage.ink[start] = list.fade_bounds;
+        const i = list.op_count;
+        if (i == OPS_MAX) {
+            list.overflow = true;
+            return;
+        }
+        list.storage.ink[i] = list.fade_bounds;
+        list.storage.rgba[i] = .{ .r = 255, .g = 255, .b = 255, .a = list.fade_alpha };
+        list.storage.clip[i] = list.clip;
+        list.storage.primitive[i] = .fade_end;
+        list.op_count += 1;
+    }
+
+    pub fn reset_fade(list: *List) void {
+        if (list.fade_depth == 0) return;
+        list.fade_depth = 1;
+        list.end_fade();
+    }
+
+    fn note_fade_ink(list: *List, ink: Rect) void {
+        if (list.fade_start_op == null or ink.is_empty()) return;
+        list.fade_bounds = if (list.fade_bounds.is_empty()) ink else join(list.fade_bounds, ink);
+    }
+
     fn append(list: *List, target: Rect, rgba: Rgba, primitive: Primitive) void {
         if (list.overflow or rgba.a == 0) return;
         const ink = target.intersect(list.clip);
@@ -101,18 +206,30 @@ pub const List = struct {
         list.storage.rgba[i] = rgba;
         list.storage.clip[i] = list.clip;
         list.storage.primitive[i] = switch (primitive) {
-            .fill, .shadow, .source => primitive,
+            .fill, .shadow, .source, .gpu_shape, .fade_start, .fade_end => primitive,
             .image => |source| .{ .image = crop(source, target, ink) },
         };
         list.op_count += 1;
+        list.note_fade_ink(ink);
     }
 
     pub fn same(list: *const List, new: u32, old: u32) bool {
         const a = list.storage;
         const b = list.previous;
-        return std.meta.eql(a.ink[new], b.ink[old]) and std.meta.eql(a.clip[new], b.clip[old]) and
-            std.meta.eql(a.rgba[new], b.rgba[old]) and
-            std.meta.eql(a.primitive[new], b.primitive[old]);
+        if (!std.meta.eql(a.ink[new], b.ink[old]) or
+            !std.meta.eql(a.clip[new], b.clip[old]) or
+            !std.meta.eql(a.rgba[new], b.rgba[old])) return false;
+        return switch (a.primitive[new]) {
+            .gpu_shape => |new_op| switch (b.primitive[old]) {
+                .gpu_shape => |old_op| new_op.source == old_op.source and
+                    gpu_shapes.Cmd.eql_bytes(
+                        list.gpu_cmds.items[new_op.slot .. new_op.slot + 1],
+                        list.previous_gpu_cmds.items[old_op.slot .. old_op.slot + 1],
+                    ),
+                else => false,
+            },
+            else => std.meta.eql(a.primitive[new], b.primitive[old]),
+        };
     }
 
     /// [first, end) contains only primitives painted inside the hint's balanced clip.
@@ -121,16 +238,22 @@ pub const List = struct {
         std.debug.assert(!list.overflow);
         const s = list.storage;
         for (s.ink[0..list.op_count], 0..) |ink, i| {
-            if (s.primitive[i] == .shadow or s.primitive[i] == .source) {
-                // An analytic shadow or a source image is not an opaque base or a
-                // scrollable atlas mask.
-                cells.add_static(ink, s.rgba[i], false);
-            } else if (i < first or i >= end) {
-                cells.add_static(ink, s.rgba[i], i < first and s.primitive[i] == .fill);
-            } else switch (s.primitive[i]) {
-                .fill => cells.add_fill(ink, s.rgba[i]),
-                .image => |source| cells.add_image(ink, source, s.rgba[i]),
-                .shadow, .source => unreachable,
+            switch (s.primitive[i]) {
+                .shadow, .source, .gpu_shape, .fade_start, .fade_end => {
+                    // Analytic shadows, source images, GPU shapes, and fade boundaries are not
+                    // opaque bases or scrollable atlas masks.
+                    cells.add_static(ink, s.rgba[i], false);
+                },
+                .fill => {
+                    if (i < first or i >= end) {
+                        cells.add_static(ink, s.rgba[i], i < first);
+                    } else cells.add_fill(ink, s.rgba[i]);
+                },
+                .image => |source| {
+                    if (i < first or i >= end) {
+                        cells.add_static(ink, s.rgba[i], false);
+                    } else cells.add_image(ink, source, s.rgba[i]);
+                },
             }
         }
     }
@@ -162,10 +285,15 @@ pub const List = struct {
             const primitive = s.primitive[i];
             std.hash.autoHash(&hash, std.meta.activeTag(primitive));
             switch (primitive) {
-                .fill => {},
+                .fill, .fade_end => {},
                 .image => |source| std.hash.autoHash(&hash, source),
                 .shadow => |shape| hash.update(std.mem.asBytes(&shape)),
                 .source => |source| hash.update(std.mem.asBytes(&source)),
+                .gpu_shape => |op| {
+                    std.hash.autoHash(&hash, op.source);
+                    hash.update(std.mem.asBytes(&list.gpu_cmds.items[op.slot]));
+                },
+                .fade_start => |alpha| std.hash.autoHash(&hash, alpha),
             }
             grid.add(ink, hash.final());
         }
@@ -420,6 +548,22 @@ pub fn replay(
                 if (@hasDecl(@TypeOf(backend.*), "replay_source")) {
                     try backend.replay_source(source, hit);
                     stats.replay_images += 1;
+                } else unreachable;
+            },
+            .gpu_shape => |op| {
+                if (@hasDecl(@TypeOf(backend.*), "replay_gpu_shape")) {
+                    try backend.replay_gpu_shape(op, hit);
+                    stats.replay_fills += 1;
+                } else unreachable;
+            },
+            .fade_start => |alpha| {
+                if (@hasDecl(@TypeOf(backend.*), "replay_fade_start")) {
+                    try backend.replay_fade_start(hit, alpha);
+                } else unreachable;
+            },
+            .fade_end => {
+                if (@hasDecl(@TypeOf(backend.*), "replay_fade_end")) {
+                    try backend.replay_fade_end();
                 } else unreachable;
             },
         }

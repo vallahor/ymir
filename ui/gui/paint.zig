@@ -8,13 +8,13 @@
 //! its straight parts from fills.
 
 const std = @import("std");
+const gpu_shapes = @import("gpu_shapes.zig");
 const popup_shadow = @import("popup_shadow.zig");
 const toast_shadow = @import("toast_shadow.zig");
 const ymui = @import("ymui");
 const font = @import("font.zig");
 const raster = @import("raster.zig");
 pub const ImageStore = @import("image_store.zig");
-
 const assert = std.debug.assert;
 const Frame = ymui.Frame;
 const Command = ymui.Command;
@@ -571,10 +571,10 @@ pub fn paint(
         .scale = scale,
     };
     try ymui.dispatch(frame, &painter);
+    if (@hasDecl(@TypeOf(backend.*), "fade_reset")) try backend.fade_reset();
     if (painter.depth != 0) try backend.clip(null);
     if (frame.extras.caret) |caret| try painter.paint_caret(caret, caret_color);
 }
-
 /// The corner radius of `rect` in physical pixels: at most half of each side and at most
 /// RADIUS_PIXELS_MAX.
 pub fn corner_pixels(radius: f32, rect: PixelRect, density: f32) u16 {
@@ -650,6 +650,79 @@ pub fn Painter(comptime Backend: type) type {
             if (!rect.is_empty()) try p.backend.fill(rect, color);
         }
 
+        const has_gpu_shapes = @hasDecl(Backend, "gpu_active") and @hasDecl(Backend, "gpu_shape");
+
+        fn gpu_active(p: *const P) bool {
+            if (comptime !has_gpu_shapes) return false;
+            return p.backend.gpu_active();
+        }
+
+        fn emit_gpu_shape(p: *P, cmd: gpu_shapes.Cmd, bounds: PixelRect) Error!void {
+            if (comptime has_gpu_shapes) return p.backend.gpu_shape(cmd, bounds);
+            unreachable;
+        }
+        pub fn fill_linear(
+            p: *P,
+            box: Rect,
+            radius: f32,
+            c0: Rgba,
+            c1: Rgba,
+            from: ymui.metrics.Point,
+            to: ymui.metrics.Point,
+        ) Error!void {
+            const d = p.scale.density;
+            const rect = pixel_rect(box, d);
+            if (rect.is_empty()) return;
+            if (p.gpu_active()) {
+                const fit = @min(box.width, box.height) / 2;
+                const r_px = @min(radius, fit) * d;
+                const cmd = gpu_shapes.rect_cmd(.from_pixels(rect), .{ r_px, r_px, r_px, r_px })
+                    .with_linear_gradient(
+                    c0,
+                    c1,
+                    .{ from.x * d, from.y * d },
+                    .{ to.x * d, to.y * d },
+                );
+                return p.emit_gpu_shape(cmd, cmd.bounds());
+            }
+            return p.fill_shape(box, rect, .{
+                .color = midpoint_rgba(c0, c1),
+                .radius = radius,
+            });
+        }
+
+        /// Radial gradient fill inside a rounded rectangle; falls back to the midpoint color
+        /// when the GPU SDF pipeline is unavailable.
+        pub fn fill_radial(
+            p: *P,
+            box: Rect,
+            radius: f32,
+            c0: Rgba,
+            c1: Rgba,
+            center: ymui.metrics.Point,
+            grad_radius: f32,
+        ) Error!void {
+            const d = p.scale.density;
+            const rect = pixel_rect(box, d);
+            if (rect.is_empty()) return;
+            if (p.gpu_active()) {
+                const fit = @min(box.width, box.height) / 2;
+                const r_px = @min(radius, fit) * d;
+                const cmd = gpu_shapes.rect_cmd(.from_pixels(rect), .{ r_px, r_px, r_px, r_px })
+                    .with_radial_gradient(
+                    c0,
+                    c1,
+                    .{ center.x * d, center.y * d },
+                    grad_radius * d,
+                );
+                return p.emit_gpu_shape(cmd, cmd.bounds());
+            }
+            return p.fill_shape(box, rect, .{
+                .color = midpoint_rgba(c0, c1),
+                .radius = radius,
+            });
+        }
+
         /// A fill, with round corners when the command has a radius: the selection and
         /// focus fills take the same path.
         pub fn rectangle(
@@ -665,10 +738,36 @@ pub fn Painter(comptime Backend: type) type {
             const offset = @intFromPtr(command) - @intFromPtr(frame.commands.ptr);
             const index = @divExact(offset, @sizeOf(Command));
             const stroke = frame.commands[index + command.surface_distance].kind.border;
+            const w = stroke.width;
+            const uniform = w.left == w.right and w.left == w.top and w.left == w.bottom;
+            const b = band(w.left, d, is_hairline(frame, command));
+            if (p.gpu_active() and !rect.is_empty() and uniform and b > 0 and stroke.color.a > 0) {
+                const fit = @min(box.width, box.height) / 2;
+                const r_px = @min(payload.radius, fit) * d;
+                const radii: [4]f32 = if (payload.square_bottom)
+                    .{ r_px, r_px, 0, 0 }
+                else
+                    .{ r_px, r_px, r_px, r_px };
+                const dash_on: f32 = if (stroke.dash) |ds| ds.on * d else 0;
+                const dash_off: f32 = if (stroke.dash) |ds| ds.off * d else 0;
+                const cmd = gpu_shapes.rect_cmd(.from_pixels(rect), radii).with_fill(
+                    payload.color,
+                    @floatFromInt(b),
+                    stroke.color,
+                    .inside,
+                    dash_on,
+                    dash_off,
+                );
+                try p.emit_gpu_shape(cmd, cmd.bounds());
+                const join = corner_pixels(@min(payload.join_radius, fit), rect, d);
+                if (join != 0) {
+                    try p.bottom_join(rect, join, payload.flush_left, stroke.color);
+                }
+                return;
+            }
             var outer = payload;
             outer.color = stroke.color;
             try p.fill_shape(box, rect, outer);
-            const b = band(stroke.width.left, d, is_hairline(frame, command));
             const inset = @as(f32, @floatFromInt(b)) / d;
             var inner = payload;
             inner.radius = @max(0, payload.radius - inset);
@@ -696,6 +795,19 @@ pub fn Painter(comptime Backend: type) type {
             const fit = @min(box.width, box.height) / 2;
             const radius = corner_pixels(@min(payload.radius, fit), rect, p.scale.density);
             if (radius == 0) return p.backend.fill(rect, payload.color);
+            if (p.gpu_active()) {
+                const r_px = @min(payload.radius, fit) * p.scale.density;
+                const radii: [4]f32 = if (payload.square_bottom)
+                    .{ r_px, r_px, 0, 0 }
+                else
+                    .{ r_px, r_px, r_px, r_px };
+                const cmd = gpu_shapes.rect_cmd(.from_pixels(rect), radii)
+                    .with_fill(payload.color, 0, .{}, .inside, 0, 0);
+                try p.emit_gpu_shape(cmd, cmd.bounds());
+                const join = corner_pixels(@min(payload.join_radius, fit), rect, p.scale.density);
+                if (join != 0) try p.bottom_join(rect, join, payload.flush_left, payload.color);
+                return;
+            }
             const mask = p.resources.atlas.disc(radius);
             try p.upload();
             try p.corners(rect, mask.area, radius, payload.color, payload.square_bottom);
@@ -721,7 +833,6 @@ pub fn Painter(comptime Backend: type) type {
                 if (!part.is_empty()) try p.backend.fill(part, payload.color);
             }
         }
-
         /// Paint only the outside of each circle. A joined corner must not erase its neighbour.
         fn bottom_join(p: *P, box: PixelRect, r: u16, flush_left: f32, color: Rgba) Error!void {
             const mask = p.resources.atlas.outside_disc(r).area;
@@ -768,12 +879,22 @@ pub fn Painter(comptime Backend: type) type {
             const bottom = @min(box.height - top, band(w.bottom, d, physical));
             const left = @min(box.width, band(w.left, d, physical));
             const right = @min(box.width - left, band(w.right, d, physical));
+            const uniform = top > 0 and top == bottom and top == left and top == right;
+            if (p.gpu_active() and uniform and (payload.dash != null or payload.radius > 0)) {
+                const fit = @min(command.box.width, command.box.height) / 2;
+                const r_px = @min(payload.radius, fit) * d;
+                const dash_on: f32 = if (payload.dash) |ds| ds.on * d else 0;
+                const dash_off: f32 = if (payload.dash) |ds| ds.off * d else 0;
+                const cmd = gpu_shapes.rect_cmd(.from_pixels(box), .{ r_px, r_px, r_px, r_px })
+                    .with_fill(.{}, @floatFromInt(top), payload.color, .inside, dash_on, dash_off);
+                return p.emit_gpu_shape(cmd, cmd.bounds());
+            }
             if (payload.dash) |dash| {
                 const line = @as(f32, @floatFromInt(top)) / d;
                 return p.dashed_border(command.box, payload.radius, line, dash, payload.color);
             }
             const radius = corner_pixels(payload.radius, box, d);
-            if (radius > 0 and top > 0 and top == bottom and top == left and top == right) {
+            if (radius > 0 and uniform) {
                 const line: u16 = @intCast(@min(top, radius));
                 const mask = p.resources.atlas.ring(radius, line);
                 try p.upload();
@@ -1249,6 +1370,11 @@ pub fn Painter(comptime Backend: type) type {
             if (visible.is_empty()) return;
             const path = frame.shape(index);
             const points = frame.points(path.points);
+            if (p.gpu_active()) {
+                if (try_gpu_shape(origin, path, points, density)) |cmd| {
+                    return p.emit_gpu_shape(cmd, cmd.bounds());
+                }
+            }
             if (path.fill.a > 0) try p.shape_pass(visible, origin, path, points, .fill);
             if (path.stroke.a > 0 and path.paint.width > 0)
                 try p.shape_pass(visible, origin, path, points, .stroke);
@@ -1326,13 +1452,23 @@ pub fn Painter(comptime Backend: type) type {
             if (@hasDecl(Backend, "draw_source")) {
                 if (!visible.is_empty()) if (p.resources.images) |images| {
                     if (payload.source) |source| {
+                        if (p.gpu_active() and payload.mask == .circle and
+                            @hasDecl(Backend, "draw_source_rounded"))
+                        {
+                            if (try p.backend.draw_source_rounded(
+                                images,
+                                source,
+                                payload.uv,
+                                rect,
+                                gpu_shapes.PILL_RADIUS,
+                            )) return;
+                        }
                         if (try p.backend.draw_source(images, source, payload.uv, rect)) return;
                     }
                 };
             }
             if (ymui.renderer.image_fallback(command, payload, .pixel)) |fallback| {
                 const axes = fallback.clip.kind.scissor_start;
-                try p.rectangle(frame, &fallback.fill, fallback.fill.kind.rectangle);
                 try p.scissor_start(frame, &fallback.clip, axes);
                 try p.text(frame, &fallback.caption, fallback.caption.kind.text);
                 try p.scissor_end(frame, &fallback.clip, {});
@@ -1418,10 +1554,30 @@ pub fn Painter(comptime Backend: type) type {
             try p.backend.clip(if (p.depth > 0) p.clips[p.depth - 1] else null);
         }
 
-        /// The renderer has no overlay color (no `support_overlay_color`): the commands inside
-        /// draw as they are, as in the TUI.
-        pub fn overlay_start(_: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {}
-        pub fn overlay_end(_: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {}
+        /// Group opacity layer: draws commands inside onto a lazily allocated premultiplied
+        /// target texture and composites once with `payload.color.a` at `overlay_end`.
+        pub fn overlay_start(
+            p: *P,
+            _: *const Frame,
+            command: *const Command,
+            payload: anytype,
+        ) Error!void {
+            if (!@hasDecl(Backend, "fade_start")) return;
+            const window = pixel_rect(
+                .{ .width = p.scale.logical.width, .height = p.scale.logical.height },
+                p.scale.density,
+            );
+            var region = pixel_rect(command.box, p.scale.density);
+            region = if (region.is_empty()) window else region.intersect(window);
+            if (p.depth > 0) region = region.intersect(p.clips[p.depth - 1]);
+            try p.backend.fade_start(region, payload.color.a);
+        }
+
+        pub fn overlay_end(p: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {
+            if (!@hasDecl(Backend, "fade_end")) return;
+            try p.backend.fade_end();
+        }
+
         pub fn custom(
             p: *P,
             frame: *const Frame,
@@ -1434,6 +1590,27 @@ pub fn Painter(comptime Backend: type) type {
                 .composer_hill => |hill| return p.composer_hill(item.box, hill),
                 .shimmer => |shine| shine.bands(item.box, &storage),
                 .popup_shadow => |shadow| blk: {
+                    if (p.gpu_active()) {
+                        const density = p.scale.density;
+                        const box = pixel_rect(item.box, density);
+                        if (!box.is_empty() and shadow.color.a > 0) {
+                            const half_min = @as(f32, @floatFromInt(@min(box.width, box.height))) *
+                                0.5;
+                            const r_px = std.math.clamp(shadow.radius * density, 0, half_min);
+                            const cmd = gpu_shapes.rect_cmd(
+                                .from_pixels(box),
+                                .{ r_px, r_px, r_px, r_px },
+                            ).with_shadow(
+                                shadow.color,
+                                shadow.blur * density,
+                                .{ 0, shadow.offset_y * density },
+                                0,
+                                false,
+                            );
+                            try p.emit_gpu_shape(cmd, cmd.bounds());
+                        }
+                        return;
+                    }
                     if (item.z == ymui.layer.Layer.toast.z()) {
                         if (@hasDecl(Backend, "shadow")) {
                             const density = p.scale.density;
@@ -1492,4 +1669,171 @@ fn band(width: u16, density: f32, physical: bool) i32 {
     if (width == 0) return 0;
     if (physical) return 1;
     return @max(1, to_pixel(@floatFromInt(width), density));
+}
+
+fn midpoint_rgba(a: Rgba, b: Rgba) Rgba {
+    return .{
+        .r = @intCast((@as(u16, a.r) + b.r) / 2),
+        .g = @intCast((@as(u16, a.g) + b.g) / 2),
+        .b = @intCast((@as(u16, a.b) + b.b) / 2),
+        .a = @intCast((@as(u16, a.a) + b.a) / 2),
+    };
+}
+
+fn point_px(origin: ymui.metrics.Point, pt: ymui.metrics.Point, density: f32) [2]f32 {
+    return .{ origin.x + pt.x * density, origin.y + pt.y * density };
+}
+
+fn wrap_pi(angle: f32) f32 {
+    var a = angle;
+    while (a > std.math.pi) a -= std.math.tau;
+    while (a < -std.math.pi) a += std.math.tau;
+    return a;
+}
+
+const CircleFit = struct { center: [2]f32, radius: f32 };
+
+fn fit_closed_circle(
+    origin: ymui.metrics.Point,
+    points: []const ymui.metrics.Point,
+    density: f32,
+) ?CircleFit {
+    if (points.len < 8) return null;
+    var sx: f32 = 0;
+    var sy: f32 = 0;
+    for (points) |pt| {
+        const p = point_px(origin, pt, density);
+        sx += p[0];
+        sy += p[1];
+    }
+    const inv = 1.0 / @as(f32, @floatFromInt(points.len));
+    const cx = sx * inv;
+    const cy = sy * inv;
+    var sr: f32 = 0;
+    for (points) |pt| {
+        const p = point_px(origin, pt, density);
+        sr += @sqrt((p[0] - cx) * (p[0] - cx) + (p[1] - cy) * (p[1] - cy));
+    }
+    const radius = sr * inv;
+    if (!(radius > 0)) return null;
+    const tol = 0.75 * density;
+    for (points) |pt| {
+        const p = point_px(origin, pt, density);
+        const dist = @sqrt((p[0] - cx) * (p[0] - cx) + (p[1] - cy) * (p[1] - cy));
+        if (@abs(dist - radius) > tol) return null;
+    }
+    return .{ .center = .{ cx, cy }, .radius = radius };
+}
+
+fn fit_arc_circle(
+    origin: ymui.metrics.Point,
+    points: []const ymui.metrics.Point,
+    density: f32,
+) ?CircleFit {
+    if (points.len < 3) return null;
+    const a = point_px(origin, points[0], density);
+    const b = point_px(origin, points[points.len / 2], density);
+    const c_pt = point_px(origin, points[points.len - 1], density);
+    const d = 2.0 * (a[0] * (b[1] - c_pt[1]) + b[0] * (c_pt[1] - a[1]) + c_pt[0] * (a[1] - b[1]));
+    if (@abs(d) < 1e-4) return null;
+    const a2 = a[0] * a[0] + a[1] * a[1];
+    const b2 = b[0] * b[0] + b[1] * b[1];
+    const c2 = c_pt[0] * c_pt[0] + c_pt[1] * c_pt[1];
+    const cx = (a2 * (b[1] - c_pt[1]) + b2 * (c_pt[1] - a[1]) + c2 * (a[1] - b[1])) / d;
+    const cy = (a2 * (c_pt[0] - b[0]) + b2 * (a[0] - c_pt[0]) + c2 * (b[0] - a[0])) / d;
+    const radius = @sqrt((a[0] - cx) * (a[0] - cx) + (a[1] - cy) * (a[1] - cy));
+    if (!std.math.isFinite(radius) or !(radius > 0)) return null;
+    const tol = 0.75 * density;
+    for (points) |pt| {
+        const p = point_px(origin, pt, density);
+        const dist = @sqrt((p[0] - cx) * (p[0] - cx) + (p[1] - cy) * (p[1] - cy));
+        if (@abs(dist - radius) > tol) return null;
+    }
+    return .{ .center = .{ cx, cy }, .radius = radius };
+}
+
+/// Converts a ymui canvas shape to a single GPU SDF command when it matches an exact
+/// primitive (capsule, triangle, axis-aligned rect, circle, ring, or arc). Returns null for
+/// arbitrary polylines, ellipses, or dashed curves so they use the CPU rasterizer.
+pub fn try_gpu_shape(
+    origin: ymui.metrics.Point,
+    path: ymui.command.Shape,
+    points: []const ymui.metrics.Point,
+    density: f32,
+) ?gpu_shapes.Cmd {
+    if (path.paint.dash != null) return null;
+    const stroke_w: f32 = if (path.stroke.a > 0 and path.paint.width > 0)
+        path.paint.width * density
+    else
+        0;
+    if (path.fill.a == 0 and stroke_w <= 0) return null;
+    return switch (path.kind) {
+        .line => blk: {
+            if (points.len != 2 or stroke_w <= 0) break :blk null;
+            const a = point_px(origin, points[0], density);
+            const b = point_px(origin, points[1], density);
+            break :blk gpu_shapes.capsule_cmd(a, b, stroke_w * 0.5)
+                .with_fill(path.stroke, 0, .{}, .inside, 0, 0);
+        },
+        .polygon => blk: {
+            if (points.len != 3) break :blk null;
+            const p0 = point_px(origin, points[0], density);
+            const p1 = point_px(origin, points[1], density);
+            const p2 = point_px(origin, points[2], density);
+            break :blk gpu_shapes.triangle_cmd(p0, p1, p2)
+                .with_fill(path.fill, stroke_w, path.stroke, .center, 0, 0);
+        },
+        .rect => blk: {
+            if (points.len != 4) break :blk null;
+            const p0 = point_px(origin, points[0], density);
+            const p1 = point_px(origin, points[1], density);
+            const p2 = point_px(origin, points[2], density);
+            const p3 = point_px(origin, points[3], density);
+            const aligned = @abs(p0[1] - p1[1]) <= 0.05 and @abs(p1[0] - p2[0]) <= 0.05 and
+                @abs(p2[1] - p3[1]) <= 0.05 and @abs(p3[0] - p0[0]) <= 0.05;
+            if (!aligned) break :blk null;
+            const x0 = @min(p0[0], p2[0]);
+            const y0 = @min(p0[1], p2[1]);
+            const r: gpu_shapes.RectF = .{
+                .x = x0,
+                .y = y0,
+                .width = @max(p0[0], p2[0]) - x0,
+                .height = @max(p0[1], p2[1]) - y0,
+            };
+            break :blk gpu_shapes.rect_cmd(r, .{ 0, 0, 0, 0 })
+                .with_fill(path.fill, stroke_w, path.stroke, .center, 0, 0);
+        },
+        .circle => blk: {
+            if (!path.paint.closed) break :blk null;
+            const fit = fit_closed_circle(origin, points, density) orelse break :blk null;
+            if (path.fill.a == 0) {
+                break :blk gpu_shapes.ring_cmd(fit.center, fit.radius, stroke_w)
+                    .with_fill(path.stroke, 0, .{}, .inside, 0, 0);
+            }
+            break :blk gpu_shapes.circle_cmd(fit.center, fit.radius)
+                .with_fill(path.fill, stroke_w, path.stroke, .center, 0, 0);
+        },
+        .arc => blk: {
+            if (path.fill.a > 0 or stroke_w <= 0) break :blk null;
+            if (path.paint.closed) {
+                const fit = fit_closed_circle(origin, points, density) orelse break :blk null;
+                break :blk gpu_shapes.ring_cmd(fit.center, fit.radius, stroke_w)
+                    .with_fill(path.stroke, 0, .{}, .inside, 0, 0);
+            }
+            const fit = fit_arc_circle(origin, points, density) orelse break :blk null;
+            const first = point_px(origin, points[0], density);
+            const start = std.math.atan2(first[1] - fit.center[1], first[0] - fit.center[0]);
+            var prev = start;
+            var sweep: f32 = 0;
+            for (points[1..]) |pt| {
+                const p = point_px(origin, pt, density);
+                const angle = std.math.atan2(p[1] - fit.center[1], p[0] - fit.center[0]);
+                sweep += wrap_pi(angle - prev);
+                prev = angle;
+            }
+            break :blk gpu_shapes.arc_cmd(fit.center, fit.radius, stroke_w, start, sweep)
+                .with_fill(path.stroke, 0, .{}, .inside, 0, 0);
+        },
+        .polyline => null,
+    };
 }

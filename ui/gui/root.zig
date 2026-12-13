@@ -6,6 +6,7 @@
 const std = @import("std");
 
 pub const font = @import("font.zig");
+pub const gpu_shapes = @import("gpu_shapes.zig");
 pub const paint = @import("paint.zig");
 pub const measure_cache = @import("measure_cache.zig");
 pub const ImageStore = @import("image_store.zig");
@@ -30,12 +31,12 @@ pub const apple_speech = @import("apple_speech.zig");
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
     _ = font;
+    _ = gpu_shapes;
     _ = paint;
     _ = ImageStore;
     _ = @import("paste_image.zig");
     _ = input;
     _ = png;
-    _ = frame_diff;
     _ = frame_stats;
     _ = exit_report;
     _ = @import("exit_report_test.zig");

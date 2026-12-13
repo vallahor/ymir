@@ -26,6 +26,9 @@ const damage = @import("damage.zig");
 const scroll = @import("scroll.zig");
 const scroll_hint = @import("scroll_hint.zig");
 const replay = @import("replay.zig");
+const gpu_shapes = @import("gpu_shapes.zig");
+const GpuShapes = gpu_shapes.GpuShapes;
+const FadeState = gpu_shapes.FadeState;
 const ToastShape = @import("toast_shadow.zig").Shape;
 const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
@@ -33,7 +36,6 @@ const pacing = @import("pacing.zig");
 const memory_pressure = @import("memory_pressure.zig");
 const LinkWake = @import("ymir_client").Wake;
 const titlebar = @import("titlebar.zig");
-
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
 const Frame = ymui.Frame;
@@ -125,6 +127,7 @@ pub const Renderer = struct {
     /// coverage as alpha.
     atlas: font.Atlas,
     atlas_texture: *c.SDL_Texture,
+    gpu_shapes: GpuShapes = .{},
     shadow_painter: ShadowPainter = .{},
     images: ImageStore = .init(.{}),
     /// The RGBA rows of an upload to the atlas texture.
@@ -191,10 +194,9 @@ pub const Renderer = struct {
 
     pub const support_mouse = true;
     pub const support_hover = true;
+    pub const support_overlay_color = true;
     pub const support_images = true;
     pub const support_ime_rect = true;
-
-    /// Opens the window. `deinit` closes it.
     pub fn init(r: *Renderer, gpa: std.mem.Allocator, io: std.Io, options: Options) InitError!void {
         var fonts = try font.Fonts.init_system();
         errdefer fonts.deinit();
@@ -251,7 +253,7 @@ pub const Renderer = struct {
         const created = if (surface) |item|
             c.SDL_CreateSoftwareRenderer(item)
         else
-            c.SDL_CreateRenderer(window, null);
+            GpuShapes.create_renderer(window) orelse c.SDL_CreateRenderer(window, null);
         const sdl_renderer = created orelse return sdl_error("SDL_CreateRenderer");
         errdefer c.SDL_DestroyRenderer(sdl_renderer);
         // Present waits for the display; without vsync (a driver that has none) it does not.
@@ -259,6 +261,8 @@ pub const Renderer = struct {
             log.info("no vsync: {s}", .{std.mem.span(c.SDL_GetError())});
         if (!c.SDL_SetRenderDrawBlendMode(sdl_renderer, c.SDL_BLENDMODE_BLEND))
             return sdl_error("SDL_SetRenderDrawBlendMode");
+        var shapes = GpuShapes.init(gpa, sdl_renderer);
+        errdefer shapes.deinit();
         const wake_type = c.SDL_RegisterEvents(3);
         if (wake_type == 0) return sdl_error("SDL_RegisterEvents");
         const atlas_texture = try create_atlas_texture(sdl_renderer);
@@ -298,6 +302,7 @@ pub const Renderer = struct {
             .fonts = fonts,
             .atlas = atlas,
             .atlas_texture = atlas_texture,
+            .gpu_shapes = shapes,
             .upload_buffer = upload_buffer,
             .scale = options.display.scaled(.{
                 .logical = .{
@@ -384,9 +389,8 @@ pub const Renderer = struct {
         r.fonts.deinit();
         r.gpa.free(r.upload_buffer);
         r.shadow_painter.deinit();
+        r.gpu_shapes.deinit();
         c.SDL_DestroyRenderer(r.sdl_renderer);
-        if (r.surface) |surface| c.SDL_DestroySurface(surface);
-        c.SDL_DestroyWindow(r.window);
         if (r.owns_sdl) c.SDL_Quit();
         r.* = undefined;
     }
@@ -613,6 +617,7 @@ pub const Renderer = struct {
         r.para_cache.clear();
         r.placed_runs.clear();
         r.shadow_painter.clear();
+        r.gpu_shapes.invalidate_fade_layer();
         const freed = r.images.trim_textures(r.gpa, level == .critical);
         r.cached_generation = 0;
         return .{ .texture_bytes_freed = freed };
@@ -651,6 +656,7 @@ pub const Renderer = struct {
             .calls = if (r.observing) &r.sample.calls else null,
             .renderer = r.sdl_renderer,
             .atlas = r.atlas_texture,
+            .gpu_shapes = &r.gpu_shapes,
             .shadow_painter = &r.shadow_painter,
             .upload_buffer = r.upload_buffer,
             .images = .{ .store = &r.images, .gpa = r.gpa },
@@ -671,6 +677,8 @@ pub const Renderer = struct {
             // Do not commit a partially painted target. Restore the output and blend mode
             // before another frame; a failed replacement clear may have disabled blending.
             r.grid.invalidate();
+            _ = backend.fade.reset();
+            backend.base_target = null;
             try backend.restore_output();
             r.invalidate_target();
             if (!c.SDL_SetRenderDrawBlendMode(r.sdl_renderer, c.SDL_BLENDMODE_BLEND))
@@ -679,13 +687,15 @@ pub const Renderer = struct {
             return err;
         };
         if (!cached) {
+            backend.base_target = null;
+            if (r.gpu_shapes.is_ready()) r.gpu_shapes.begin_direct();
+            defer if (r.gpu_shapes.is_ready()) r.gpu_shapes.finish_direct();
             try backend.clear(r.theme.rgba(.background));
             try paint.paint(frame, &backend, resources, r.scale, frame.caret_color);
         }
         r.placed_runs.finish_frame();
         r.zone_end(.paint, paint_start);
         if (cached and r.last_paint.dirty_tiles == 0 and !r.expose_pending) {
-            // The output already shows the retained target. The background floor of the
             // pacing counts this frame like a presented one.
             r.last_present_ms = r.now_ms();
         } else if (r.surface == null) {
@@ -719,6 +729,7 @@ pub const Renderer = struct {
 
     /// The device cannot retain pixels across a lost render target.
     pub fn invalidate_target(r: *Renderer) void {
+        r.gpu_shapes.invalidate_fade_layer();
         if (r.paint_mode == .full) return;
         if (r.target_texture) |texture| c.SDL_DestroyTexture(texture);
         r.target_texture = null;
@@ -727,7 +738,6 @@ pub const Renderer = struct {
         r.grid.invalidate();
         r.cells.invalidate();
     }
-
     /// SDL may accept a window but reject a texture of that size (limit or memory pressure).
     fn ensure_target(r: *Renderer, width: i32, height: i32) bool {
         if (r.target_texture != null and width == r.target_width and height == r.target_height)
@@ -817,8 +827,14 @@ pub const Renderer = struct {
                 if (!r.has_dirty_scroll_pixels(h.box)) move = null;
             }
             const copied = if (move) |h| try r.snapshot_overlap(b, h) else null;
+            if (r.gpu_shapes.is_ready() and r.primitives.gpu_cmds.items.len > 0) {
+                if (!r.gpu_shapes.upload_frame(r.sdl_renderer, r.primitives.gpu_cmds.items))
+                    return r.give_up(b);
+            }
             if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
                 return sdl_error("set cached target");
+            b.base_target = r.target_texture;
+            defer b.base_target = null;
             try b.clip(null);
             const whole = result.dirty_count == result.total_count and copied == null;
             if (!r.bins.reset(@intCast(height), damage.TILE_SIZE)) return r.give_up(b);
@@ -829,6 +845,7 @@ pub const Renderer = struct {
                 if (!whole) try b.clear_part(region, background);
                 const ops = r.bins.ops(@intCast(index));
                 try replay.replay(&r.primitives, b, region, ops, &r.last_paint);
+                try b.fade_reset();
                 r.last_paint.repaint_pixels += pixel_count(region);
             }
         }
@@ -1269,6 +1286,8 @@ pub const Renderer = struct {
             },
             c.SDL_EVENT_RENDER_DEVICE_RESET => {
                 r.invalidate_target();
+                r.gpu_shapes.deinit();
+                r.gpu_shapes = GpuShapes.init(r.gpa, r.sdl_renderer);
                 try r.renew_atlas_texture();
                 try r.append_size();
                 return false;
@@ -1535,6 +1554,9 @@ const Recorder = struct {
     first: u32 = 0,
     end: u32 = 0,
     pub const Error = Backend.Error;
+    pub fn gpu_active(r: *const Recorder) bool {
+        return r.backend.gpu_active();
+    }
     pub fn clip(r: *Recorder, rect: ?PixelRect) Recorder.Error!void {
         r.list.set_clip(rect);
     }
@@ -1547,6 +1569,18 @@ const Recorder = struct {
     }
     pub fn fill(r: *Recorder, rect: PixelRect, color: Rgba) Recorder.Error!void {
         r.list.add_fill(rect, color);
+    }
+    pub fn gpu_shape(r: *Recorder, cmd: gpu_shapes.Cmd, target: PixelRect) Recorder.Error!void {
+        r.list.add_gpu_shape(cmd, target, null);
+    }
+    pub fn fade_start(r: *Recorder, region: PixelRect, alpha: u8) Recorder.Error!void {
+        r.list.begin_fade(region, alpha);
+    }
+    pub fn fade_end(r: *Recorder) Recorder.Error!void {
+        r.list.end_fade();
+    }
+    pub fn fade_reset(r: *Recorder) Recorder.Error!void {
+        r.list.reset_fade();
     }
     pub fn image(
         r: *Recorder,
@@ -1567,6 +1601,27 @@ const Recorder = struct {
         // Upload now: the replay only draws, and a failed decode paints the fallback here.
         _ = r.backend.source_texture(images, id) orelse return false;
         r.list.add_source(.{ .id = id, .crop = crop, .target = target });
+        return true;
+    }
+    pub fn draw_source_rounded(
+        r: *Recorder,
+        images: paint.Images,
+        id: ImageStore.ImageId,
+        uv: ymui.metrics.Rect,
+        target: PixelRect,
+        radius: u8,
+    ) Recorder.Error!bool {
+        const norm = normalized_uv(uv) orelse return false;
+        _ = r.backend.source_texture(images, id) orelse return false;
+        const rad: f32 = @floatFromInt(radius);
+        const cmd = gpu_shapes.image_cmd(
+            .from_pixels(target),
+            .{ rad, rad, rad, rad },
+            .{ norm[0], norm[1] },
+            .{ norm[2], norm[3] },
+            .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        );
+        r.list.add_gpu_shape(cmd, cmd.bounds(), id);
         return true;
     }
     pub fn shadow(
@@ -1592,6 +1647,10 @@ const Backend = struct {
     upload_buffer: []u8,
     /// The color and alpha mod of the atlas texture now.
     tint: ?Rgba = null,
+    gpu_shapes: ?*GpuShapes = null,
+    fade: FadeState = .{},
+    base_target: ?*c.SDL_Texture = null,
+    current_clip: ?PixelRect = null,
     shadow_painter: ?*ShadowPainter = null,
     local_shadow: ShadowPainter = .{},
     calls: ?*frame_stats.Calls,
@@ -1599,6 +1658,11 @@ const Backend = struct {
     images: ?paint.Images = null,
 
     pub const Error = error{SdlFailed};
+
+    pub fn gpu_active(b: *const Backend) bool {
+        const shapes = b.gpu_shapes orelse return false;
+        return shapes.is_ready();
+    }
 
     fn clear(b: *Backend, rgba: Rgba) Backend.Error!void {
         try b.color(rgba);
@@ -1627,12 +1691,107 @@ const Backend = struct {
         if (b.calls) |calls| calls.fill += 1;
     }
 
+    pub fn gpu_shape(b: *Backend, cmd: gpu_shapes.Cmd, rect: PixelRect) Backend.Error!void {
+        const shapes = b.gpu_shapes orelse return sdl_error("gpu shape without pipeline");
+        if (rect.is_empty()) return;
+        if (!shapes.draw_direct(b.renderer, cmd, rect, null, 1.0))
+            return sdl_error("gpu shape draw");
+        if (b.calls) |calls| calls.geometry += 1;
+    }
+
+    pub fn replay_gpu_shape(
+        b: *Backend,
+        op: replay.GpuOp,
+        hit: PixelRect,
+    ) Backend.Error!void {
+        const shapes = b.gpu_shapes orelse return sdl_error("replay gpu shape without pipeline");
+        const texture: ?*c.SDL_Texture = if (op.source) |id| blk: {
+            const images = b.images orelse return sdl_error("replay gpu image without store");
+            break :blk b.source_texture(images, id) orelse return sdl_error("replay gpu image");
+        } else null;
+        if (!shapes.draw_slot(b.renderer, op.slot, hit, texture, 1.0))
+            return sdl_error("replay gpu shape draw");
+        if (b.calls) |calls| calls.geometry += 1;
+    }
+
+    pub fn fade_start(b: *Backend, region: PixelRect, alpha: u8) Backend.Error!void {
+        const shapes = b.gpu_shapes orelse return;
+        switch (b.fade.begin(region, alpha, b.current_clip)) {
+            .nested, .skip => return,
+            .activate => {},
+        }
+        var width: c_int = 0;
+        var height: c_int = 0;
+        if (!c.SDL_GetCurrentRenderOutputSize(b.renderer, &width, &height)) {
+            b.fade.cancel_activation();
+            return;
+        }
+        const layer = shapes.ensure_fade_layer(b.renderer, width, height) orelse {
+            b.fade.cancel_activation();
+            return;
+        };
+        if (!c.SDL_SetRenderTarget(b.renderer, layer)) return sdl_error("set fade target");
+        try b.clip(region);
+        if (!c.SDL_SetRenderDrawBlendMode(b.renderer, c.SDL_BLENDMODE_NONE))
+            return sdl_error("clear fade layer blend");
+        if (!c.SDL_SetRenderDrawColor(b.renderer, 0, 0, 0, 0))
+            return sdl_error("clear fade layer color");
+        if (!c.SDL_RenderFillRect(b.renderer, &frect(region)))
+            return sdl_error("clear fade layer");
+        if (!c.SDL_SetRenderDrawBlendMode(b.renderer, c.SDL_BLENDMODE_BLEND))
+            return sdl_error("restore fade layer blend");
+        if (b.calls) |calls| calls.fill += 1;
+    }
+
+    pub fn fade_end(b: *Backend) Backend.Error!void {
+        switch (b.fade.end()) {
+            .none => return,
+            .composite => |item| try b.composite_fade(item),
+        }
+    }
+
+    pub fn fade_reset(b: *Backend) Backend.Error!void {
+        switch (b.fade.reset()) {
+            .none => return,
+            .composite => |item| try b.composite_fade(item),
+        }
+    }
+
+    pub fn replay_fade_start(b: *Backend, hit: PixelRect, alpha: u8) Backend.Error!void {
+        try b.fade_start(hit, alpha);
+    }
+
+    pub fn replay_fade_end(b: *Backend) Backend.Error!void {
+        try b.fade_end();
+    }
+
+    fn composite_fade(b: *Backend, item: FadeState.Composite) Backend.Error!void {
+        const shapes = b.gpu_shapes orelse return;
+        const layer = shapes.fade_layer orelse return;
+        if (!c.SDL_SetRenderTarget(b.renderer, b.base_target))
+            return sdl_error("restore target after fade");
+        try b.clip(item.region);
+        if (!c.SDL_SetTextureColorMod(layer, item.alpha, item.alpha, item.alpha))
+            return sdl_error("fade layer color mod");
+        if (!c.SDL_SetTextureAlphaMod(layer, item.alpha))
+            return sdl_error("fade layer alpha mod");
+        const rect = frect(item.region);
+        if (!c.SDL_RenderTexture(b.renderer, layer, &rect, &rect))
+            return sdl_error("composite fade layer");
+        if (b.calls) |calls| calls.texture += 1;
+        try b.clip(item.restore_clip);
+    }
+
     pub fn shadow(
         b: *Backend,
         shape: ToastShape,
         rect: PixelRect,
         rgba: Rgba,
     ) Backend.Error!void {
+        if (b.gpu_active()) {
+            const cmd = ShadowPainter.gpu_cmd(shape, rgba);
+            return b.gpu_shape(cmd, rect);
+        }
         const painter = b.shadow_painter orelse &b.local_shadow;
         const result = painter.draw(b.renderer, shape, rect, rgba) orelse
             return sdl_error("draw toast shadow");
@@ -1659,6 +1818,7 @@ const Backend = struct {
     }
 
     pub fn clip(b: *Backend, rect: ?PixelRect) Backend.Error!void {
+        b.current_clip = rect;
         const ok = if (rect) |item|
             c.SDL_SetRenderClipRect(
                 b.renderer,
@@ -1669,7 +1829,6 @@ const Backend = struct {
         if (!ok) return sdl_error("SDL_SetRenderClipRect");
         if (b.calls) |calls| calls.clip += 1;
     }
-
     /// The coverage of `area` as white RGBA with the coverage as alpha, UPLOAD_ROWS rows per
     /// texture update. SDL draws the queued draws before it changes the texture.
     pub fn upload(b: *Backend, atlas: *const font.Atlas, area: font.Area) Backend.Error!void {
@@ -1715,6 +1874,31 @@ const Backend = struct {
         return true;
     }
 
+    pub fn draw_source_rounded(
+        b: *Backend,
+        images: paint.Images,
+        id: ImageStore.ImageId,
+        uv: ymui.metrics.Rect,
+        target: PixelRect,
+        radius: u8,
+    ) Backend.Error!bool {
+        const shapes = b.gpu_shapes orelse return false;
+        if (!shapes.is_ready()) return false;
+        const norm = normalized_uv(uv) orelse return false;
+        const texture = b.source_texture(images, id) orelse return false;
+        const rad: f32 = @floatFromInt(radius);
+        const cmd = gpu_shapes.image_cmd(
+            .from_pixels(target),
+            .{ rad, rad, rad, rad },
+            .{ norm[0], norm[1] },
+            .{ norm[2], norm[3] },
+            .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        );
+        if (!shapes.draw_direct(b.renderer, cmd, cmd.bounds(), texture, 1.0))
+            return sdl_error("gpu rounded image draw");
+        if (b.calls) |calls| calls.geometry += 1;
+        return true;
+    }
     /// Replay a recorded source image in `hit`: the whole image under the clip of the hit,
     /// as the direct paint draws it under its scissor.
     pub fn replay_source(b: *Backend, item: replay.Source, hit: PixelRect) Backend.Error!void {
@@ -1882,6 +2066,17 @@ fn source_crop(
         .failed => null,
         .ready => |dimensions| paint.source_rect(dimensions, uv),
     };
+}
+
+fn normalized_uv(uv: ymui.metrics.Rect) ?[4]f32 {
+    if (!std.math.isFinite(uv.x) or !std.math.isFinite(uv.y)) return null;
+    if (!std.math.isFinite(uv.width) or !std.math.isFinite(uv.height)) return null;
+    const left = std.math.clamp(uv.x, 0, 1);
+    const top = std.math.clamp(uv.y, 0, 1);
+    const right = std.math.clamp(uv.x + uv.width, 0, 1);
+    const bottom = std.math.clamp(uv.y + uv.height, 0, 1);
+    if (right <= left or bottom <= top) return null;
+    return .{ left, top, right, bottom };
 }
 
 const Copy = struct { source: PixelRect };
