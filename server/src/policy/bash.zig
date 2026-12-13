@@ -144,6 +144,9 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
     if (context.io) |io| {
         real.cwd = try real_path(arena, io, context.cwd);
         real.home = try real_path(arena, io, context.home);
+        if (context.account_home.len > 0) {
+            real.account_home = try real_path(arena, io, context.account_home);
+        }
     }
     var parser: Parser = .{ .arena = arena, .context = real, .lexical_context = context };
     if (command.len > COMMAND_BYTES_MAX) {
@@ -1338,39 +1341,145 @@ fn own_worktree_root(cwd_low: []const u8) ?[]const u8 {
 
 fn in_own_worktree(cwd_low: []const u8, path_low: []const u8) bool {
     const root = own_worktree_root(cwd_low) orelse return false;
-    return path_low.len > root.len and
-        std.mem.startsWith(u8, path_low, root) and
-        path_low[root.len] == '/';
+    if (path_low.len <= root.len or
+        !std.mem.startsWith(u8, path_low, root) or
+        path_low[root.len] != '/')
+    {
+        return false;
+    }
+    const rel = path_low[root.len..];
+    return std.mem.find(u8, rel, "/.ymir/") == null and
+        !std.mem.endsWith(u8, rel, "/.ymir");
+}
+
+const SqliteArg = struct {
+    path: []const u8,
+    is_file_uri: bool = false,
+    uri_ambiguous: bool = false,
+};
+
+fn normalize_sqlite_arg(arg: []const u8) SqliteArg {
+    if (!std.ascii.startsWithIgnoreCase(arg, "file:")) {
+        return .{ .path = arg };
+    }
+    const after_scheme = arg["file:".len..];
+    const path_end = std.mem.findAny(u8, after_scheme, "?#") orelse after_scheme.len;
+    var path = after_scheme[0..path_end];
+    var ambiguous = std.mem.findScalar(u8, path, '%') != null;
+    if (std.mem.startsWith(u8, path, "//")) {
+        const after_slashes = path[2..];
+        if (std.mem.startsWith(u8, after_slashes, "/")) {
+            path = after_slashes;
+        } else if (std.ascii.startsWithIgnoreCase(after_slashes, "localhost/")) {
+            path = after_slashes["localhost".len..];
+        } else if (after_slashes.len == 0 or std.ascii.eqlIgnoreCase(after_slashes, "localhost")) {
+            path = "";
+        } else {
+            ambiguous = true;
+        }
+    }
+    return .{
+        .path = path,
+        .is_file_uri = true,
+        .uri_ambiguous = ambiguous,
+    };
+}
+
+fn uses_home_prefix(word: []const u8) bool {
+    for ([_][]const u8{ "~", "$HOME", "${HOME}" }) |prefix| {
+        if (std.mem.eql(u8, word, prefix) or (std.mem.startsWith(u8, word, prefix) and
+            word.len > prefix.len and word[prefix.len] == '/'))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn resolve_in(arena: std.mem.Allocator, context: Context, word: []const u8) Error![]const u8 {
+    const lexical = try resolve_path(arena, context, word);
+    const io = context.io orelse return lexical;
+    return real_path(arena, io, lexical);
 }
 
 /// `sqlite3` on one of ymir's databases, or on a database in a `.ymir` folder.
 fn sqlite_lock(parser: *Parser, args: []const []const u8) Error!void {
     const cwd_low = try lock_path(parser.arena, parser.context.cwd);
     for (args) |arg| {
-        const raw_low = try lock_path(parser.arena, arg);
+        const norm = normalize_sqlite_arg(arg);
+        const raw_low = try lock_path(parser.arena, norm.path);
         const raw_name = basename(raw_low);
-        const resolved = try resolve(parser, arg);
-        const res_low = try lock_path(parser.arena, resolved);
-        const res_name = basename(res_low);
-        const db_match = StateDatabase.of(raw_name) orelse StateDatabase.of(res_name);
+
+        var resolved_buf: [2][]const u8 = undefined;
+        var resolved_len: usize = 0;
+        resolved_buf[resolved_len] = try lock_path(parser.arena, try resolve(parser, norm.path));
+        resolved_len += 1;
+
+        if (uses_home_prefix(norm.path) and
+            parser.context.account_home.len > 0 and
+            !std.mem.eql(u8, parser.context.account_home, parser.context.home))
+        {
+            var acct_ctx = parser.context;
+            acct_ctx.home = parser.context.account_home;
+            const acct_res = try resolve_in(parser.arena, acct_ctx, norm.path);
+            resolved_buf[resolved_len] = try lock_path(parser.arena, acct_res);
+            resolved_len += 1;
+        }
+        const resolved_paths = resolved_buf[0..resolved_len];
+
+        var db_match = StateDatabase.of(raw_name);
+        if (db_match == null) {
+            for (resolved_paths) |res_low| {
+                if (StateDatabase.of(basename(res_low))) |database| {
+                    db_match = database;
+                    break;
+                }
+            }
+        }
         if (db_match) |database| {
             const parts = [_][]const u8{
                 "touches ymir's own state (", database.file_name(), ")", database.hint(),
             };
             return parser.lock(try std.mem.concat(parser.arena, u8, &parts));
         }
-        const clean_raw = raw_name[0 .. std.mem.findScalar(u8, raw_name, '?') orelse raw_name.len];
-        const clean_res = res_name[0 .. std.mem.findScalar(u8, res_name, '?') orelse res_name.len];
-        if (!is_database_name(clean_raw) and !is_database_name(clean_res)) continue;
-        const in_ymir = std.mem.find(u8, raw_low, ".ymir/") != null or
-            std.mem.find(u8, res_low, ".ymir/") != null;
-        if (!in_ymir) continue;
-        if (in_own_worktree(cwd_low, res_low)) continue;
-        if (std.mem.find(u8, raw_low, ".ymir/backends/") != null or
-            std.mem.find(u8, res_low, ".ymir/backends/") != null)
-        {
-            return parser.lock(BACKENDS_STATE_LOCK);
+
+        var looks_like_db = is_database_name(raw_name) or
+            (norm.is_file_uri and norm.uri_ambiguous);
+        if (!looks_like_db) {
+            for (resolved_paths) |res_low| {
+                if (is_database_name(basename(res_low))) {
+                    looks_like_db = true;
+                    break;
+                }
+            }
         }
+        if (!looks_like_db) continue;
+
+        var in_ymir = std.mem.find(u8, raw_low, ".ymir/") != null;
+        var in_backends = std.mem.find(u8, raw_low, ".ymir/backends/") != null;
+        for (resolved_paths) |res_low| {
+            if (std.mem.find(u8, res_low, ".ymir/") != null) in_ymir = true;
+            if (std.mem.find(u8, res_low, ".ymir/backends/") != null) in_backends = true;
+        }
+        if (!in_ymir) continue;
+
+        const can_exempt = !norm.uri_ambiguous and
+            !std.mem.startsWith(u8, norm.path, "~") and
+            !std.mem.startsWith(u8, norm.path, "$") and
+            !std.mem.startsWith(u8, arg, "~") and
+            !std.mem.startsWith(u8, arg, "$");
+        if (can_exempt) {
+            var all_own = true;
+            for (resolved_paths) |res_low| {
+                if (!in_own_worktree(cwd_low, res_low)) {
+                    all_own = false;
+                    break;
+                }
+            }
+            if (all_own) continue;
+        }
+
+        if (in_backends) return parser.lock(BACKENDS_STATE_LOCK);
         return parser.lock("touches ymir's own state" ++ STATE_HINT);
     }
 }
@@ -1975,5 +2084,135 @@ test "bash parse: sqlite3 allows own worktree db, locks cross-worktree and inter
         const lock = parsed.hard_lock orelse return error.TestUnexpectedResult;
         try testing.expect(std.mem.find(u8, lock, "internal .ymir/backends") != null);
         try testing.expect(std.mem.find(u8, lock, "not readable via sqlite3 or db{}") != null);
+    }
+}
+
+test "bash parse: sqlite3 locks file URIs, percent-encoding, nested .ymir, ~user, and symlinks" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worktree: Context = .{
+        .cwd = "/w/proj/.ymir/local/worktrees/yw_x",
+        .home = "/h",
+    };
+
+    // Plain file: URI inside own worktree is allowed.
+    for ([_][]const u8{
+        "sqlite3 'file:build/test.db?mode=ro' 'select 1'",
+        "sqlite3 'file:///w/proj/.ymir/local/worktrees/yw_x/test.db?mode=ro' 'select 1'",
+        "sqlite3 'file://localhost/w/proj/.ymir/local/worktrees/yw_x/test.db' 'select 1'",
+    }) |command| {
+        const parsed = try parse(a, command, worktree);
+        try testing.expectEqual(@as(?[]const u8, null), parsed.hard_lock);
+    }
+
+    // file: URI targeting StateDatabase (case-insensitive scheme, query, fragment) is locked.
+    for ([_][]const u8{
+        "sqlite3 'file:project.db?mode=ro'",
+        "sqlite3 'FILE:project.db?mode=ro#frag'",
+    }) |command| {
+        const parsed = try parse(a, command, worktree);
+        try testing.expectEqualStrings(
+            "touches ymir's own state (project.db); " ++
+                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
+            parsed.hard_lock orelse "(none)",
+        );
+    }
+
+    // Percent-encoded file: URIs, nested .ymir/, and ~user/.ymir/ are never exempted.
+    for ([_][]const u8{
+        "sqlite3 'file:/w/proj/.ymir/local/worktrees/yw_x/%2e%2e/yw_y/x.db'",
+        "sqlite3 'file:sub/%2e%2e/x%2edb'",
+        "sqlite3 .ymir/nested.db",
+        "sqlite3 sub/.ymir/nested.db",
+        "sqlite3 /w/proj/.ymir/local/worktrees/yw_x/.ymir/nested.db",
+        "sqlite3 ~alice/.ymir/foo.db",
+        "sqlite3 'file:~alice/.ymir/foo.db?mode=ro'",
+    }) |command| {
+        const parsed = try parse(a, command, worktree);
+        try testing.expect(parsed.hard_lock != null);
+    }
+
+    // Symlink in own worktree opened via file: URI resolves target and hard-locks.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_x");
+    try tmp.dir.createDirPath(io, "home/.ymir/backends/ag");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const wt_dir = try std.fs.path.join(
+        a,
+        &.{ root, "proj", ".ymir", "local", "worktrees", "yw_x" },
+    );
+    const home_dir = try std.fs.path.join(a, &.{ root, "home" });
+    const ymir_db = try std.fs.path.join(a, &.{ home_dir, ".ymir", "ymir.db" });
+    const back_db = try std.fs.path.join(a, &.{ home_dir, ".ymir", "backends", "ag", "abc.db" });
+    const proj_db = try std.fs.path.join(a, &.{ root, "proj", ".ymir", "local", "project.db" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.ymir/ymir.db", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.ymir/backends/ag/abc.db", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.ymir/local/project.db", .data = "" });
+    try tmp.dir.symLink(io, ymir_db, "proj/.ymir/local/worktrees/yw_x/link_ymir.db", .{});
+    try tmp.dir.symLink(io, back_db, "proj/.ymir/local/worktrees/yw_x/link_back.db", .{});
+    try tmp.dir.symLink(io, proj_db, "proj/.ymir/local/worktrees/yw_x/link_proj.db", .{});
+
+    const real_ctx: Context = .{
+        .cwd = wt_dir,
+        .home = home_dir,
+        .account_home = home_dir,
+        .io = io,
+    };
+    {
+        const p = try parse(a, "sqlite3 'file:link_ymir.db?mode=ro'", real_ctx);
+        try testing.expect(std.mem.find(u8, p.hard_lock orelse "", "ymir.db") != null);
+    }
+    {
+        const p = try parse(a, "sqlite3 'file:link_back.db?mode=ro'", real_ctx);
+        try testing.expect(
+            std.mem.find(u8, p.hard_lock orelse "", "internal .ymir/backends") != null,
+        );
+    }
+    {
+        const p = try parse(a, "sqlite3 'file:link_proj.db?mode=ro'", real_ctx);
+        try testing.expect(std.mem.find(u8, p.hard_lock orelse "", "project.db") != null);
+    }
+}
+
+test "bash parse: sqlite3 respects account_home when HOME is unset or spoofed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    try tmp.dir.createDirPath(io, "proj/.ymir/local/worktrees/yw_x/fake");
+    try tmp.dir.createDirPath(io, "acct/.ymir/backends/ag");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const wt_dir = try std.fs.path.join(
+        a,
+        &.{ root, "proj", ".ymir", "local", "worktrees", "yw_x" },
+    );
+    const fake_home = try std.fs.path.join(a, &.{ wt_dir, "fake" });
+    const acct_home = try std.fs.path.join(a, &.{ root, "acct" });
+    const ymir_db = try std.fs.path.join(a, &.{ acct_home, ".ymir", "ymir.db" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "acct/.ymir/ymir.db", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "acct/.ymir/backends/ag/abc.db", .data = "" });
+    try tmp.dir.symLink(io, ymir_db, "acct/alias.db", .{});
+
+    const contexts = [_]Context{
+        .{ .cwd = wt_dir, .home = "", .account_home = acct_home, .io = io },
+        .{ .cwd = wt_dir, .home = fake_home, .account_home = acct_home, .io = io },
+    };
+    for (contexts) |ctx| {
+        const p_back = try parse(a, "sqlite3 ~/.ymir/backends/ag/abc.db", ctx);
+        try testing.expect(
+            std.mem.find(u8, p_back.hard_lock orelse "", "internal .ymir/backends") != null,
+        );
+        const p_alias = try parse(a, "sqlite3 ~/alias.db", ctx);
+        try testing.expect(std.mem.find(u8, p_alias.hard_lock orelse "", "ymir.db") != null);
+        const p_home = try parse(a, "sqlite3 \"$HOME/.ymir/backends/ag/abc.db\"", ctx);
+        try testing.expect(
+            std.mem.find(u8, p_home.hard_lock orelse "", "internal .ymir/backends") != null,
+        );
     }
 }

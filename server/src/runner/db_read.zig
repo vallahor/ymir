@@ -1532,7 +1532,7 @@ pub fn open_admitted_db(
     const args: DbArgs = .{
         .name = db_name,
         .sql = "",
-        .schema = true,
+        .schema = false,
         .project = project_hint,
     };
     if (project_hint.len == 0 and place.peer_resolver == null) {
@@ -4536,7 +4536,10 @@ test "db read: registered paths via tilde/worktree, schema_only avoids TooBig, s
         const res = try db(place, io, arena, req, &stop, null, .{});
         try testing.expect(!res.failed);
         try testing.expect(std.mem.find(u8, res.text, "ok") != null);
-    } else |_| {}
+    } else |err| switch (err) {
+        error.NoHome => {},
+        else => |other| return other,
+    }
     // 2. From a worktree cwd, passing registered project.db, planner.db, and own session.db works.
     {
         const req = try std.json.Stringify.valueAlloc(arena, .{
@@ -4566,14 +4569,62 @@ test "db read: registered paths via tilde/worktree, schema_only avoids TooBig, s
         try testing.expect(std.mem.find(u8, res.text, "hello-own-session") != null);
     }
 
-    // 3. Unregistered copy of project.db is still refused.
+    // 3. Unregistered copies of project/planner/session/ymir.db and symlinks to them stay refused.
     {
-        const req = try std.json.Stringify.valueAlloc(arena, .{
-            .name = copy_path,
-            .sql = "SELECT id FROM run",
-        }, .{});
-        const res = try db(place, io, arena, req, &stop, null, .{});
-        try testing.expect(res.failed);
+        const copy_planner = try arena.dupeSentinel(
+            u8,
+            try std.fs.path.join(arena, &.{ wt_cwd, "copy_planner.db" }),
+            0,
+        );
+        {
+            var cdb = try sqlite.Db.open(copy_planner, .read_write_create);
+            defer cdb.close();
+            for (schema.of(.planner).objects) |object| try cdb.exec(object.sql);
+        }
+        const copy_session = try arena.dupeSentinel(
+            u8,
+            try std.fs.path.join(arena, &.{ wt_cwd, "copy_session.db" }),
+            0,
+        );
+        {
+            var cdb = try sqlite.Db.open(copy_session, .read_write_create);
+            defer cdb.close();
+            try cdb.exec(
+                "CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);" ++
+                    "CREATE TABLE item(id INTEGER PRIMARY KEY, data TEXT);",
+            );
+        }
+        const copy_ymir = try arena.dupeSentinel(
+            u8,
+            try std.fs.path.join(arena, &.{ wt_cwd, "copy_ymir.db" }),
+            0,
+        );
+        {
+            var cdb = try sqlite.Db.open(copy_ymir, .read_write_create);
+            defer cdb.close();
+            for (schema.of(.ymir).objects) |object| try cdb.exec(object.sql);
+        }
+        try tmp.dir.symLink(
+            io,
+            copy_path,
+            ".ymir/local/worktrees/yw_sub/link_copy_project.db",
+            .{},
+        );
+        const link_copy = try std.fs.path.join(arena, &.{ wt_cwd, "link_copy_project.db" });
+        for ([_][]const u8{
+            copy_path,
+            copy_planner,
+            copy_session,
+            copy_ymir,
+            link_copy,
+        }) |unreg| {
+            const req = try std.json.Stringify.valueAlloc(arena, .{
+                .name = unreg,
+                .sql = "SELECT name FROM sqlite_master",
+            }, .{});
+            const res = try db(place, io, arena, req, &stop, null, .{});
+            try testing.expect(res.failed);
+        }
     }
 
     // Insert a >VALUE_BYTES_MAX blob into ymir.db kv before testing schema=true and sqlite_master.

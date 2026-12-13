@@ -2634,8 +2634,30 @@ const RefusalTarget = enum {
     external_db,
 };
 
+fn named_db_stem(db_name: []const u8) ?NamedDb {
+    const stem = std.fs.path.stem(db_name);
+    if (stem.len > 16) return null;
+    var buf: [16]u8 = undefined;
+    const low = std.ascii.lowerString(&buf, stem);
+    return std.meta.stringToEnum(NamedDb, low);
+}
+
+fn quote_sh_single(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '\'');
+    for (text) |c| {
+        if (c == '\'') {
+            try out.appendSlice(arena, "'\\''");
+        } else {
+            try out.append(arena, c);
+        }
+    }
+    try out.append(arena, '\'');
+    return out.items;
+}
+
 fn classify_refusal_target(db_name: []const u8) RefusalTarget {
-    if (std.meta.stringToEnum(NamedDb, std.fs.path.stem(db_name))) |named| {
+    if (named_db_stem(db_name)) |named| {
         return switch (named) {
             .project, .planner, .ymir => .named_db,
             .session => .session_db,
@@ -2662,7 +2684,7 @@ fn admission_refusal(
     if (!std.ascii.endsWithIgnoreCase(db_name, ".db")) return refused;
     return switch (classify_refusal_target(db_name)) {
         .named_db => blk: {
-            const named = std.meta.stringToEnum(NamedDb, std.fs.path.stem(db_name)).?;
+            const named = named_db_stem(db_name).?;
             const next = try arena.print("query{{db=\"{t}\", from={s}, limit=20}}", .{
                 named, try file_query.quote_lua_string(arena, from_name),
             });
@@ -2699,7 +2721,8 @@ fn admission_refusal(
                 "{s} (query{{db=}} only reads named Ymir DBs and .db files inside this checkout)",
                 .{refused.text},
             );
-            const cmd = try arena.print("sqlite3 -readonly {s} '.tables'", .{db_name});
+            const quoted_db = try quote_sh_single(arena, db_name);
+            const cmd = try arena.print("sqlite3 -readonly {s} '.tables'", .{quoted_db});
             const next = try arena.print("run{{cmd={s}}}", .{
                 try file_query.quote_lua_string(arena, cmd),
             });

@@ -1582,4 +1582,48 @@ test "query_sql: admission_refusal gives accurate non-repeating Next step" {
         try testing.expect(std.mem.find(u8, next_tail, bad) == null);
         try testing.expect(std.mem.find(u8, next_tail, "transcript{}") != null);
     }
+
+    // 4. Uppercase/mixed-case PROJECT.db and Session.db do not fall through to external_db.
+    {
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .db = "/tmp/PROJECT.db",
+            .from = "run",
+        }, .{});
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "query{db=\"project\"") != null);
+        try testing.expect(std.mem.find(u8, res.text, "sqlite3 -readonly") == null);
+    }
+    {
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .db = "/tmp/Session.db",
+            .from = "agent_message",
+        }, .{});
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "transcript{}") != null);
+        try testing.expect(std.mem.find(u8, res.text, "sqlite3 -readonly") == null);
+    }
+
+    // 5. External path with spaces and single quote is shell single-quoted in sqlite3 hint.
+    {
+        const req = try std.json.Stringify.valueAlloc(arena, .{
+            .db = "/tmp/my 'db' file.db",
+            .from = "items",
+        }, .{});
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        try testing.expect(
+            std.mem.find(
+                u8,
+                res.text,
+                "sqlite3 -readonly '/tmp/my '\\''db'\\'' file.db' '.tables'",
+            ) != null or
+                std.mem.find(
+                    u8,
+                    res.text,
+                    "sqlite3 -readonly '/tmp/my '\\\\''db'\\\\'' file.db' '.tables'",
+                ) != null,
+        );
+    }
 }
