@@ -4195,8 +4195,8 @@ pub fn render_formatted(
             .{ count, if (count == 1) "" else "s" },
         );
     } else if (more) {
-        try text.writer.print("… more rows (limit={d}, or LIMIT/OFFSET in the sql)", .{
-            @min(limit * 2, 2_000),
+        try text.writer.print("… more rows (limit={d}, or offset=...)", .{
+            @min(limit * 2, ROWS_MAX),
         });
     } else {
         try text.writer.print("({d} row{s})", .{ count, if (count == 1) "" else "s" });

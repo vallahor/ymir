@@ -255,6 +255,11 @@ pub fn hint_for(
     if (has(msg, "<eof>") and has(msg, "expected") and has(code, "return")) {
         return prompts.STATIC.get(.return_last_statement);
     }
+    // Outcome gate stops ("run failed (expected ok)" / "... passed (expected fail)") are not
+    // Lua syntax errors and must never trigger the quoted-string long-brackets hint.
+    if (has(msg, "failed (expected ok)") or has(msg, "passed (expected fail)")) {
+        return prompts.STATIC.get(.outcome_stop);
+    }
     // code pasted into a quoted string: its quotes and escapes end the string early
     if (has(msg, "expected") or has(msg, "unexpected symbol") or has(
         msg,
@@ -2609,4 +2614,20 @@ test "codemode hint: has_query_prefix ignores query: in body and extra close bra
         "[string \"codemode\"]:1: unexpected symbol near ','",
     );
     try testing.expect(std.mem.find(u8, balanced_hint, "more than '{'") == null);
+}
+
+test "codemode hint: outcome stop does not trigger long-brackets hint" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const h = try hint(
+        arena,
+        "local r = run{cmd=\"zig build check\"}\n" ++
+            "text(\"exit=\" .. r.exit .. \"\\n\")\n" ++
+            "local r2 = run{cmd=\"zig build test\"}",
+        "line 1: run failed (expected ok); local r2 = run{cmd=\"zig build test\"} not run",
+    );
+    try testing.expect(std.mem.find(u8, h, "long brackets") == null);
+    try testing.expect(std.mem.find(u8, h, "expect=\"any\"") != null);
 }

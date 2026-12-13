@@ -70,8 +70,10 @@ pub fn verify(arena: Allocator, io: Io, runtime: ?Runtime, input: Input) Allocat
     const range = try arena.print("{s}..{s}", .{ fork, head });
     var changed = std.mem.splitScalar(u8, listing, 0);
     var applied: u32 = 0;
+    var inferred_pkgs: std.EnumSet(ZigPackage) = .empty;
     while (changed.next()) |path| {
         if (!test_path(path)) continue;
+        if (zig_package_for_path(path)) |pkg| inferred_pkgs.insert(pkg);
         if (applied == CHANGED_TEST_PATHS_MAX or seconds_left(io, input) < 5)
             return .{ .detail = "git diff of base and HEAD failed" };
         const data = (try git(arena, io, input.cwd, &.{
@@ -84,7 +86,16 @@ pub fn verify(arena: Allocator, io: Io, runtime: ?Runtime, input: Input) Allocat
             return .{ .detail = try arena.print("cannot write {s} in the base worktree", .{path}) };
         applied += 1;
     }
-    return compare(arena, io, run, input, base_tree, fork, head, applied);
+    var run_input = input;
+    if (!run_input.test_name.explicit_package and
+        red_green.recorded_package(run_input.records, run_input.test_name) == null)
+    {
+        if (infer_package_for_name(run_input.test_name.@"test", inferred_pkgs)) |pkg| {
+            run_input.test_name.package = @tagName(pkg);
+            run_input.test_name.explicit_package = true;
+        }
+    }
+    return compare(arena, io, run, run_input, base_tree, fork, head, applied);
 }
 
 fn private_parent(arena: Allocator, io: Io, cwd: []const u8, spill: []const u8) Allocator.Error!?[]const u8 {
@@ -236,6 +247,60 @@ pub fn effective_test_name(
         .package = pkg,
         .explicit_package = true,
     };
+}
+
+pub const ZigPackage = enum {
+    test_ymui,
+    test_app,
+    test_gui,
+    test_tui,
+    test_client,
+    test_tools,
+    test_server,
+};
+
+/// Maps a changed Zig test file path to its `zig build <step>` package target.
+pub fn zig_package_for_path(path: []const u8) ?ZigPackage {
+    if (!std.mem.endsWith(u8, path, ".zig")) return null;
+    if (std.mem.startsWith(u8, path, "ui/ymui/")) return .test_ymui;
+    if (std.mem.startsWith(u8, path, "ui/app/")) return .test_app;
+    if (std.mem.startsWith(u8, path, "ui/gui/")) return .test_gui;
+    if (std.mem.startsWith(u8, path, "ui/tui/")) return .test_tui;
+    if (std.mem.startsWith(u8, path, "ui/client/")) return .test_client;
+    if (std.mem.startsWith(u8, path, "tools/")) return .test_tools;
+    if (std.mem.startsWith(u8, path, "server/")) return .test_server;
+    return null;
+}
+
+/// Picks an inferred Zig package step when changed test files all belong to one package,
+/// or when the test name prefix matches one of the changed packages.
+pub fn infer_package_for_name(name: []const u8, inferred: std.EnumSet(ZigPackage)) ?ZigPackage {
+    const count = inferred.count();
+    if (count == 0) return null;
+    if (count == 1) {
+        var it = inferred.iterator();
+        const only = it.next().?;
+        return switch (only) {
+            .test_server => null,
+            else => only,
+        };
+    }
+    const Hints = struct { needle: []const u8, pkg: ZigPackage };
+    const hints = [_]Hints{
+        .{ .needle = "ymui", .pkg = .test_ymui },
+        .{ .needle = "scroll_hint", .pkg = .test_gui },
+        .{ .needle = "cached SDL", .pkg = .test_gui },
+        .{ .needle = "window:", .pkg = .test_gui },
+        .{ .needle = "tui", .pkg = .test_tui },
+        .{ .needle = "client", .pkg = .test_client },
+        .{ .needle = "tools", .pkg = .test_tools },
+    };
+    for (hints) |h| {
+        if (std.ascii.findIgnoreCase(name, h.needle) != null and inferred.contains(h.pkg)) {
+            return h.pkg;
+        }
+    }
+    return null;
 }
 fn parenthesized(arena: Allocator, why: []const u8) Allocator.Error![]const u8 {
     return if (why.len == 0) "" else arena.print(" ({s})", .{why});
@@ -672,4 +737,30 @@ test "red_green_run: classifies new-test-only-at-head, base pass, and compile-re
     const eff = effective_test_name(new_test, &recs);
     try testing.expect(eff.explicit_package);
     try testing.expectEqualStrings("test_app", eff.package);
+}
+test "red_green_run: infers UI test package from changed test paths" {
+    const testing = std.testing;
+    try testing.expectEqual(ZigPackage.test_ymui, zig_package_for_path("ui/ymui/scroll.zig").?);
+    try testing.expectEqual(ZigPackage.test_app, zig_package_for_path("ui/app/sidebar_test.zig").?);
+    try testing.expectEqual(ZigPackage.test_gui, zig_package_for_path("ui/gui/window_test.zig").?);
+    var app_only: std.EnumSet(ZigPackage) = .empty;
+    app_only.insert(.test_app);
+    try testing.expectEqual(
+        ZigPackage.test_app,
+        infer_package_for_name("sidebar: dismissing", app_only).?,
+    );
+    var srv_only: std.EnumSet(ZigPackage) = .empty;
+    srv_only.insert(.test_server);
+    try testing.expectEqual(
+        @as(?ZigPackage, null),
+        infer_package_for_name("server: test", srv_only),
+    );
+    var multi: std.EnumSet(ZigPackage) = .empty;
+    multi.insert(.test_ymui);
+    multi.insert(.test_gui);
+    multi.insert(.test_app);
+    try testing.expectEqual(
+        ZigPackage.test_ymui,
+        infer_package_for_name("ymui scroll: continuous pixel axis", multi).?,
+    );
 }

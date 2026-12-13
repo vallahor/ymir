@@ -1085,14 +1085,30 @@ fn claim(
     for (args.paths, 0..) |path, index| {
         if (index > 0) text.writer.writeByte('\n') catch return error.OutOfMemory;
         const pattern = try db_module.claim_pattern(arena, caller.cwd, path);
-        const result = db_module.claim_take(
-            coordination.db,
-            arena,
-            caller.id,
-            pattern,
-            args.priority,
-            now,
-        ) catch |err| return claim_failed(arena, err);
+        const result = blk: {
+            const delays_ms = [_]u32{ 15, 30, 60, 120, 200, 250, 300 };
+            var attempt: usize = 0;
+            while (true) {
+                break :blk db_module.claim_take(
+                    coordination.db,
+                    arena,
+                    caller.id,
+                    pattern,
+                    args.priority,
+                    now,
+                ) catch |err| {
+                    if (err == error.Busy and attempt < delays_ms.len) {
+                        const delay: std.Io.Duration = .fromMilliseconds(delays_ms[attempt]);
+                        coordination.io.sleep(delay, .awake) catch |sleep_err| switch (sleep_err) {
+                            error.Canceled => return claim_failed(arena, err),
+                        };
+                        attempt += 1;
+                        continue;
+                    }
+                    return claim_failed(arena, err);
+                };
+            }
+        };
         if (result.granted) {
             text.writer.print("{s}: granted", .{path}) catch return error.OutOfMemory;
         } else {
@@ -6524,22 +6540,18 @@ fn validate_and_build_report(
     if (args.checks == null and recorded.ran.len > 0 and
         task_kind != .eval and task_kind != .summarize)
     {
-        var has_green_test_now = false;
+        var has_green_now = false;
         if (now_state.len > 0) {
             for (recorded.ran) |item| {
-                if ((item.kind == .tests or item.kind == .headless) and item.ok and
-                    std.mem.eql(u8, item.state, now_state))
-                {
-                    has_green_test_now = true;
+                if (item.ok and std.mem.eql(u8, item.state, now_state)) {
+                    has_green_now = true;
                     break;
                 }
             }
         }
         for (recorded.ran) |item| {
-            if (checks.items.len >= RESULT_LIST_MAX) break;
-            if (!item.ok and (item.kind == .tests or item.kind == .headless) and
-                now_state.len > 0 and item.state.len > 0 and
-                !std.mem.eql(u8, item.state, now_state) and has_green_test_now)
+            if (!item.ok and
+                should_skip_autofill_failure(item, recorded.ran, now_state, has_green_now))
             {
                 continue;
             }
@@ -28853,6 +28865,62 @@ test "runner coordination: review done{verdict} records verdict without branch r
     try testing.expect(std.mem.find(u8, none_wait.details_json, "\"verdict\":\"none\"") != null);
 }
 
+/// Decides whether a failed recorded check should be skipped during `done{}` autofill:
+/// 1. Any failure from an earlier tree state is stale once `now_state` has a passing check.
+/// 2. A failed `-Dfilter` command is superseded when its unfiltered base target passed at
+///    `now_state` (for example `zig build test_gui -Dfilter=foo` after `zig build test_gui`).
+fn should_skip_autofill_failure(
+    item: red_green.RecordedCheck,
+    all: []const red_green.RecordedCheck,
+    now_state: []const u8,
+    has_green_now: bool,
+) bool {
+    if (item.ok) return false;
+    if (now_state.len > 0 and item.state.len > 0 and
+        !std.mem.eql(u8, item.state, now_state) and has_green_now)
+    {
+        return true;
+    }
+    if (now_state.len > 0 and std.mem.eql(u8, item.state, now_state)) {
+        if (std.mem.find(u8, item.cmd, " -Dfilter")) |idx| {
+            const base = std.mem.trimEnd(u8, item.cmd[0..idx], " \t");
+            if (base.len > 0) {
+                for (all) |other| {
+                    if (!other.ok) continue;
+                    if (!std.mem.eql(u8, other.state, now_state)) continue;
+                    if (std.mem.eql(u8, std.mem.trim(u8, other.cmd, " \t"), base)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+test "runner coordination: done autofill skips stale pre-edit failures and superseded filters" {
+    const all = [_]red_green.RecordedCheck{
+        .{ .kind = .check, .cmd = "zig build check", .exit = 1, .ok = false, .state = "old111" },
+        .{
+            .kind = .tests,
+            .cmd = "zig build test_gui -Dfilter=foo",
+            .exit = 1,
+            .ok = false,
+            .state = "now222",
+        },
+        .{ .kind = .tests, .cmd = "zig build test_gui", .exit = 0, .ok = true, .state = "now222" },
+        .{
+            .kind = .check,
+            .cmd = "zig build diff_lint",
+            .exit = 1,
+            .ok = false,
+            .state = "now222",
+        },
+    };
+    try testing.expect(should_skip_autofill_failure(all[0], &all, "now222", true));
+    try testing.expect(should_skip_autofill_failure(all[1], &all, "now222", true));
+    try testing.expect(!should_skip_autofill_failure(all[2], &all, "now222", true));
+    // Unsuperseded failure on the current tree state must still block pass.
+    try testing.expect(!should_skip_autofill_failure(all[3], &all, "now222", true));
+}
 test {
     _ = @import("query_dispatch_test.zig");
 }

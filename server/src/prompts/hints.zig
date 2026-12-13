@@ -32,6 +32,7 @@ pub const codemode = struct {
         shell_unquoted_format,
         read_exit_facts_line,
         run_nonzero_exit,
+        outcome_stop,
         no_io_os_require,
         read_structured_default,
         for_in_table,
@@ -107,6 +108,9 @@ pub const codemode = struct {
         .run_nonzero_exit = "a non-zero exit is an " ++
             "error: use run({cmd=...}, {structured=true}) to inspect r.ok and r.exit, or " ++
             "run{cmd=..., expect=\"any\"}.",
+        .outcome_stop = "an unchecked call failed under expect=\"ok\" (default): inspect " ++
+            "r.ok/r.exit/r.state/r.tail or pass expect=\"any\" when a non-zero exit is " ++
+            "handled by the script.",
         .no_io_os_require = "io, os and require do not exist: use read{}, write{} or run{}.",
         .read_structured_default = "read{} returns text by default; pass {structured=true} as " ++
             "the second argument. Plain read has lines of strings, not {line,text} objects; " ++

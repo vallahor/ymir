@@ -10126,7 +10126,26 @@ fn execute_unified_read(
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    const target = req.path orelse req.qid orelse "";
+                    const target = req.path orelse req.qid orelse blk: {
+                        if (req.paths.len == 0) break :blk "";
+                        if (req.paths.len == 1) break :blk req.paths[0];
+                        if (err == error.MissingFile) {
+                            if (ctx.root_path.len > 0) {
+                                var root_dir = std.Io.Dir.cwd().openDir(
+                                    ctx.io,
+                                    ctx.root_path,
+                                    .{},
+                                ) catch break :blk req.paths[0];
+                                defer root_dir.close(ctx.io);
+                                for (req.paths) |p| {
+                                    if (root_dir.statFile(ctx.io, p, .{})) |_| {} else |_| {
+                                        break :blk p;
+                                    }
+                                }
+                            }
+                        }
+                        break :blk req.paths[0];
+                    };
                     return eval.throw_at_caller(
                         ev,
                         try unified_read.format_request_error(ev.arena, err, req, target),

@@ -10485,3 +10485,21 @@ test "codemode prefetch: structured flag matches read symbols and grep body" {
     try expect_has(body_greps.text, "fn alpha() i32");
     try expect_has(body_greps.text, "fn gamma() i32");
 }
+
+test "codemode read: paths missing file names the missing path" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    const single = try tree.run(
+        \\text(read{paths={"docs/missing.md"}})
+    );
+    try testing.expect(single.is_error);
+    try expect_has(single.text, "Error: file not found: docs/missing.md");
+
+    const multi = try tree.run(
+        \\text(read{paths={"a.txt", "docs/missing_second.md"}})
+    );
+    try testing.expect(multi.is_error);
+    try expect_has(multi.text, "Error: file not found: docs/missing_second.md");
+}
