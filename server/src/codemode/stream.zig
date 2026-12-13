@@ -1032,7 +1032,12 @@ fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
         const args = try arena.dupe(u8, call.args);
         try stream.prefetched.ensureUnusedCapacity(arena, 1);
         const started_ms = std.Io.Timestamp.now(stream.io, .awake).toMilliseconds();
-        const id = stream.catalog.start(name, args, call.structured, &stream.stop) catch |e| switch (e) {
+        const id = stream.catalog.start(
+            name,
+            args,
+            call.structured,
+            &stream.stop,
+        ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnknownTool => continue,
         };

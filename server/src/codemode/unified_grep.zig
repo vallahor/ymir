@@ -1098,7 +1098,8 @@ fn run_content_mode(
     var truncated = false;
     var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
     defer file_arena_state.deinit();
-
+    var match_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer match_arena_state.deinit();
     for (candidates) |cand| {
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
@@ -1199,8 +1200,10 @@ fn run_content_mode(
         const lines = try line_finder.split_lines(file_arena, bytes);
 
         for (lines, 0..) |line_text, idx| {
+            if ((idx & 255) == 0) try check_limits(ctx);
+            defer _ = match_arena_state.reset(.retain_capacity);
             const col_opt = try match_line(
-                scratch_gpa,
+                match_arena_state.allocator(),
                 line_text,
                 matcher,
                 ignore_case,
@@ -1303,7 +1306,8 @@ fn run_count_mode(
     var truncated = false;
     var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
     defer file_arena_state.deinit();
-
+    var match_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer match_arena_state.deinit();
     for (candidates) |cand| {
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
@@ -1323,9 +1327,11 @@ fn run_count_mode(
             if (!matcher.may_match(bytes, ignore_case)) continue;
 
             const lines = try line_finder.split_lines(file_arena, bytes);
-            for (lines) |line_text| {
+            for (lines, 0..) |line_text, idx| {
+                if ((idx & 255) == 0) try check_limits(ctx);
+                defer _ = match_arena_state.reset(.retain_capacity);
                 const col_opt = try match_line(
-                    scratch_gpa,
+                    match_arena_state.allocator(),
                     line_text,
                     matcher,
                     ignore_case,
@@ -1393,17 +1399,23 @@ fn read_text(
 /// The most alternatives a regex may have to match as literals.
 const LITERALS_MAX: u32 = 16;
 
-/// How a content search matches a line: one literal, literal alternatives, or a regex.
+const RegexMatcher = struct {
+    pattern: []const u8,
+    prefilter: []const u8 = "",
+};
+
+/// How a content search matches a line: literal, word-bounded literal, alternatives, or regex.
 const Matcher = union(enum) {
     literal: []const u8,
+    word: []const u8,
     literals: []const []const u8,
-    regex: []const u8,
+    regex: RegexMatcher,
 
     /// True when the whole file can be scanned directly with `find_literal` and line-split only
     /// around hits (non-empty literals with no `\r` or `\n` that could cross a line boundary).
     fn can_scan_file(matcher: Matcher) bool {
         switch (matcher) {
-            .literal => |literal| return single_line_literal(literal),
+            .literal, .word => |literal| return single_line_literal(literal),
             .literals => |literals| {
                 if (literals.len == 0 or literals.len > LITERALS_MAX) return false;
                 for (literals) |literal| {
@@ -1415,17 +1427,18 @@ const Matcher = union(enum) {
         }
     }
 
-    /// False only when no line of `bytes` can match: none of the literals is in the bytes.
+    /// False only when no line of `bytes` can match: none of the required literals is in `bytes`.
     fn may_match(matcher: Matcher, bytes: []const u8, ignore_case: bool) bool {
         switch (matcher) {
-            .literal => |literal| return find_literal(bytes, literal, ignore_case) != null,
+            .literal, .word => |literal| return find_literal(bytes, literal, ignore_case) != null,
             .literals => |literals| {
                 for (literals) |literal| {
                     if (find_literal(bytes, literal, ignore_case) != null) return true;
                 }
                 return false;
             },
-            .regex => return true,
+            .regex => |r| return r.prefilter.len == 0 or
+                find_literal(bytes, r.prefilter, ignore_case) != null,
         }
     }
 };
@@ -1465,6 +1478,8 @@ const FileLiteralScanner = struct {
                     return null;
                 break :blk self.pos + rel;
             },
+            .word => |lit| find_word(self.bytes, self.pos, lit, self.ignore_case) orelse
+                return null,
             .literals => |lits| blk: {
                 if (!self.initialized) {
                     self.initialized = true;
@@ -1512,23 +1527,149 @@ const FileLiteralScanner = struct {
 
 /// The matcher of `pattern`. A regex of literal alternatives (printable ASCII; `\` before
 /// punctuation or `t`) matches as those literals: the same first column without Pike VM per line.
+fn is_word_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+/// First occurrence of ASCII word `lit` at or after `start` bounded by non-word bytes.
+fn find_word(haystack: []const u8, start: usize, lit: []const u8, ignore_case: bool) ?usize {
+    var pos = start;
+    while (pos <= haystack.len) {
+        const rel = find_literal(haystack[pos..], lit, ignore_case) orelse return null;
+        const at = pos + rel;
+        const before_ok = at == 0 or !is_word_byte(haystack[at - 1]);
+        const after_idx = at + lit.len;
+        const after_ok = after_idx >= haystack.len or !is_word_byte(haystack[after_idx]);
+        if (before_ok and after_ok) return at;
+        pos = at + 1;
+    }
+    return null;
+}
+
+/// Longest contiguous required ASCII literal substring of a top-level regex pattern, or "".
+/// Soundness invariant: every line matching `pattern` MUST contain the returned slice.
+fn required_literal_of(pattern: []const u8) []const u8 {
+    if (std.mem.find(u8, pattern, "(?") != null) return "";
+    var best: []const u8 = "";
+    var run_start: usize = 0;
+    var run_len: usize = 0;
+    var paren_depth: u32 = 0;
+    var in_class = false;
+    var i: usize = 0;
+    while (i < pattern.len) {
+        const b = pattern[i];
+        if (in_class) {
+            if (b == '\\' and i + 1 < pattern.len) {
+                i += 2;
+            } else {
+                if (b == ']') in_class = false;
+                i += 1;
+            }
+            continue;
+        }
+        if (b == '\\') {
+            if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+            run_len = 0;
+            i += if (i + 1 < pattern.len) @as(usize, 2) else 1;
+            continue;
+        }
+        if (b == '[') {
+            if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+            run_len = 0;
+            in_class = true;
+            i += 1;
+            if (i < pattern.len and pattern[i] == '^') i += 1;
+            if (i < pattern.len and pattern[i] == ']') i += 1;
+            continue;
+        }
+        if (b == '(') {
+            if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+            run_len = 0;
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if (b == ')') {
+            if (paren_depth > 0) paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (paren_depth > 0) {
+            i += 1;
+            continue;
+        }
+        if (b == '|') return "";
+        if (b == '?' or b == '*') {
+            if (run_len > 0) run_len -= 1;
+            if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+            run_len = 0;
+            i += 1;
+            continue;
+        }
+        if (b == '{') {
+            const close = std.mem.findScalarPos(u8, pattern, i + 1, '}') orelse {
+                if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+                return best;
+            };
+            if (i + 1 < close and pattern[i + 1] == '0' and run_len > 0) run_len -= 1;
+            if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+            run_len = 0;
+            i = close + 1;
+            continue;
+        }
+        if (b == '.' or b == '+' or b == '^' or b == '$') {
+            if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+            run_len = 0;
+            i += 1;
+            continue;
+        }
+        if (std.ascii.isPrint(b)) {
+            if (run_len == 0) run_start = i;
+            run_len += 1;
+        } else {
+            if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+            run_len = 0;
+        }
+        i += 1;
+    }
+    if (run_len > best.len) best = pattern[run_start .. run_start + run_len];
+    return best;
+}
+
+fn regex_matcher(pattern: []const u8) Matcher {
+    return .{ .regex = .{ .pattern = pattern, .prefilter = required_literal_of(pattern) } };
+}
+
 fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.Error!Matcher {
     if (!use_regex) return .{ .literal = pattern };
+    if (pattern.len > 4 and std.mem.startsWith(u8, pattern, "\\b") and
+        std.mem.endsWith(u8, pattern, "\\b"))
+    {
+        const inner = pattern[2 .. pattern.len - 2];
+        var all_word = true;
+        for (inner) |b| {
+            if (!is_word_byte(b)) {
+                all_word = false;
+                break;
+            }
+        }
+        if (all_word) return .{ .word = inner };
+    }
     var alternatives: std.ArrayList([]const u8) = .empty;
     var current: std.ArrayList(u8) = .empty;
     var index: usize = 0;
     while (index < pattern.len) : (index += 1) {
         const byte = pattern[index];
-        if (!std.ascii.isPrint(byte)) return .{ .regex = pattern };
+        if (!std.ascii.isPrint(byte)) return regex_matcher(pattern);
         switch (byte) {
             '|' => {
-                if (current.items.len == 0) return .{ .regex = pattern };
-                if (alternatives.items.len + 1 >= LITERALS_MAX) return .{ .regex = pattern };
+                if (current.items.len == 0) return regex_matcher(pattern);
+                if (alternatives.items.len + 1 >= LITERALS_MAX) return regex_matcher(pattern);
                 try alternatives.append(arena, current.items);
                 current = .empty;
             },
             '\\' => {
-                if (index + 1 == pattern.len) return .{ .regex = pattern };
+                if (index + 1 == pattern.len) return regex_matcher(pattern);
                 const next = pattern[index + 1];
                 if (next == 't') {
                     try current.append(arena, '\t');
@@ -1537,17 +1678,17 @@ fn matcher_of(arena: Allocator, pattern: []const u8, use_regex: bool) Allocator.
                 }
                 const punctuation = std.ascii.isPrint(next) and next != ' ' and
                     !std.ascii.isAlphanumeric(next);
-                if (!punctuation) return .{ .regex = pattern };
+                if (!punctuation) return regex_matcher(pattern);
                 try current.append(arena, next);
                 index += 1;
             },
-            '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$' => return .{
-                .regex = pattern,
-            },
+            '.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '^', '$' => return regex_matcher(
+                pattern,
+            ),
             else => try current.append(arena, byte),
         }
     }
-    if (current.items.len == 0) return .{ .regex = pattern };
+    if (current.items.len == 0) return regex_matcher(pattern);
     try alternatives.append(arena, current.items);
     if (alternatives.items.len == 1) return .{ .literal = alternatives.items[0] };
     return .{ .literals = alternatives.items };
@@ -1589,6 +1730,10 @@ fn match_line(
             const pos = find_literal(line_text, literal, ignore_case) orelse return null;
             return @intCast(pos + 1);
         },
+        .word => |literal| {
+            const pos = find_word(line_text, 0, literal, ignore_case) orelse return null;
+            return @intCast(pos + 1);
+        },
         // The leftmost start of any alternative, as the regex gives.
         .literals => |literals| {
             var first: ?usize = null;
@@ -1598,7 +1743,12 @@ fn match_line(
             }
             return if (first) |pos| @intCast(pos + 1) else null;
         },
-        .regex => |pattern| pattern,
+        .regex => |r| blk: {
+            if (r.prefilter.len > 0 and find_literal(line_text, r.prefilter, ignore_case) == null) {
+                return null;
+            }
+            break :blk r.pattern;
+        },
     };
     var offsets: std.ArrayList(i64) = .empty;
     defer offsets.deinit(arena);
@@ -2329,7 +2479,7 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
         "fn\\s+\\w+", "^tool_started|args", "a||b", "a|", "(?i)ab", "a\\",
     };
     for (regexes) |pattern| {
-        try testing.expectEqualStrings(pattern, (try matcher_of(arena, pattern, true)).regex);
+        try testing.expectEqualStrings(pattern, (try matcher_of(arena, pattern, true)).regex.pattern);
     }
 
     // The same lines and first columns as the regex machine, on seeded random lines.
@@ -2350,7 +2500,7 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
             const fast = try matcher_of(arena, pattern, true);
             try testing.expect(fast != .regex);
             for ([_]bool{ false, true }) |ignore_case| {
-                const slow: Matcher = .{ .regex = pattern };
+                const slow: Matcher = .{ .regex = .{ .pattern = pattern } };
                 try testing.expectEqual(
                     try match_line(testing.allocator, line, slow, ignore_case, &cache),
                     try match_line(testing.allocator, line, fast, ignore_case, &cache),
@@ -2483,4 +2633,42 @@ test "unified_grep: paths array searches multiple files and folders with dedup" 
         error.InvalidRequest,
         parse_request_json(arena, "{\"pattern\":\"target\",\"paths\":[]}"),
     );
+}
+
+test "unified_grep: word-boundary fast path and regex prefilter" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "term.odin", .data =
+        \\append_span :: proc() {}
+        \\end_span :: proc() {}
+        \\end_span_extra :: proc() {}
+        \\Tool_Call_Data :: struct {}
+        \\
+    });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root_abs };
+
+    // \bend_span\b compiles to Matcher.word and matches only whole-word occurrences.
+    const word_m = try matcher_of(arena, "\\bend_span\\b", true);
+    try testing.expect(word_m == .word);
+    try testing.expectEqualStrings("end_span", word_m.word);
+    const word_res = try execute(arena, &ctx, .{ .pattern = "\\bend_span\\b", .regex = true });
+    try testing.expectEqual(@as(u32, 1), word_res.total);
+    try testing.expectEqual(@as(u32, 2), word_res.rows.content[0].line);
+
+    // General regex extracts required literal prefilter cleanly and respects optional/flag syntax.
+    try testing.expectEqualStrings("Tool_Call_Data", required_literal_of("^\\s*Tool_Call_Data\\s*::"));
+    try testing.expectEqualStrings("a", required_literal_of("ab?c"));
+    try testing.expectEqualStrings("", required_literal_of("foo|bar"));
+    try testing.expectEqualStrings("", required_literal_of("(?i)\\bend_span\\b"));
+    const re_res = try execute(arena, &ctx, .{
+        .pattern = "^\\s*Tool_Call_Data\\s*::",
+        .regex = true,
+    });
+    try testing.expectEqual(@as(u32, 1), re_res.total);
+    try testing.expectEqual(@as(u32, 4), re_res.rows.content[0].line);
 }
