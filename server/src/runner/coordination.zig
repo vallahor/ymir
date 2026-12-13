@@ -78,6 +78,12 @@ const link_module = @import("../subagent/link.zig");
 const resume_note = @import("../subagent/resume_note.zig");
 const handoff_module = @import("../subagent/handoff.zig");
 const focus_age_text = @import("../agent/focus.zig").age_text;
+const lifeline = @import("../platform/lifeline.zig");
+const project_module = @import("../platform/project.zig");
+const protocol = @import("../wire/protocol.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
+const session_module = @import("../session/session.zig");
+const wire_ids = @import("../wire/ids.zig");
 
 gpa: Allocator,
 io: std.Io,
@@ -87,7 +93,7 @@ planner_db: db_module.Db,
 /// Null: ymir.db did not open; decisions{} has no records.
 ymir_db: ?db_module.Db,
 bell: Bell,
-/// True when this process registered a row in `bell` (hosted runner); false in standalone `--run`.
+/// True when this process registered a row in `bell` (both hosted and standalone runners).
 bell_registered: bool = false,
 reply_timeout_ms: i64,
 root: []const u8,
@@ -160,8 +166,7 @@ pub const Options = struct {
     global_settings: ?[]const u8 = null,
     /// Append the deterministic handoff packet after a resume note when true.
     handoff_on_resume: bool = false,
-    /// Register a bell row in project.db so the host scheduler can wake this runner.
-    /// False in standalone `--run`, where there is no host and `bell` must stay empty for claims.
+    /// Register a bell row in project.db so the host scheduler or peer sessions can wake it.
     register_bell: bool = true,
     /// Optional live settings stack for strategy resolution and subagent routes.
     settings_stack: ?*const settings_layers.Stack = null,
@@ -1285,7 +1290,8 @@ fn msg(
     return result;
 }
 
-/// Resolve a run by ID first, then by the name of a live run. Session addresses pass through.
+/// Resolve a run by ID first, then by the name of a live run, then a known local session ID.
+/// Explicit `sup:<session>` addresses pass through directly.
 fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) !?[]const u8 {
     if (std.meta.stringToEnum(Coordinator.RecipientAlias, to)) |alias| {
         return Coordinator.resolve_alias(
@@ -1304,8 +1310,13 @@ fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) 
     );
     defer statement.finalize();
     try statement.bind_text(1, to);
-    if (!try statement.step()) return null;
-    return try arena.dupe(u8, statement.column_text(0));
+    if (try statement.step()) return try arena.dupe(u8, statement.column_text(0));
+    if (subagent_query.valid_id(to) and
+        try local_session_exists(coordination, arena, to))
+    {
+        return try arena.print("sup:{s}", .{to});
+    }
+    return null;
 }
 
 /// The details of a started run.
@@ -14457,7 +14468,9 @@ fn peer_resolve_cb(
     project: []const u8,
 ) Allocator.Error!peer.ResolveResult {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
-    if (!has_host_bell(coordination)) return .{ .status = .not_found };
+    if (!has_host_bell(coordination)) {
+        return local_peer_resolve(coordination, arena, id, project);
+    }
     const reply = request(coordination, arena, .{
         .kind = .peer_resolve,
         .id = id,
@@ -14474,7 +14487,9 @@ fn peer_projects_cb(
     arena: Allocator,
 ) Allocator.Error![]const peer.ProjectRow {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
-    if (!has_host_bell(coordination)) return &.{};
+    if (!has_host_bell(coordination)) {
+        return local_peer_projects(coordination, arena);
+    }
     const reply = request(coordination, arena, .{
         .kind = .peer_projects,
     }) catch |err| switch (err) {
@@ -14490,7 +14505,9 @@ fn peer_sessions_cb(
     project: []const u8,
 ) Allocator.Error!peer.SessionsResult {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
-    if (!has_host_bell(coordination)) return .{ .status = .ok, .rows = &.{} };
+    if (!has_host_bell(coordination)) {
+        return local_peer_sessions(coordination, arena, project);
+    }
     const reply = request(coordination, arena, .{
         .kind = .peer_sessions,
         .project = project,
@@ -14499,6 +14516,491 @@ fn peer_sessions_cb(
         else => return .{ .status = .not_found },
     };
     return reply.peer_sessions orelse .{ .status = .not_found };
+}
+
+const LOCAL_SESSIONS_LIMIT: usize = 200;
+const LOCAL_SESSION_FOLDERS_MAX: usize = 4096;
+const LOCAL_SESSION_ID_BYTES_MAX: usize = 64;
+const LOCAL_TITLE_BYTES_MAX: usize = 80;
+
+const LocalProjectMatch = enum { found, unregistered, state_root };
+
+const LocalSessionEntry = struct {
+    id: []const u8,
+    title: []const u8,
+    last_active: i64,
+};
+
+const LocalSessionHead = struct {
+    title: []const u8,
+    last_active: i64,
+};
+
+fn local_process_alive(io: std.Io, pid: i64) bool {
+    const number = std.math.cast(i32, pid) orelse return false;
+    if (number <= 0) return true;
+    return lifeline.alive(io, .{ .pid = number });
+}
+
+fn local_session_has_live_bell(coordination: *Coordination, session_id: []const u8) bool {
+    var who_buf: [LOCAL_SESSION_ID_BYTES_MAX + 8]u8 = undefined;
+    const who = std.mem.print(&who_buf, "sup:{s}", .{session_id}) catch return false;
+    var stmt = coordination.db.prepare("SELECT pid FROM bell WHERE who = ?1 LIMIT 16") catch
+        return false;
+    defer stmt.finalize();
+    stmt.bind_text(1, who) catch return false;
+    while (stmt.step() catch return false) {
+        if (local_process_alive(coordination.io, stmt.column_int(0))) return true;
+    }
+    return false;
+}
+
+fn local_project_id(coordination: *Coordination, arena: Allocator) Allocator.Error![]const u8 {
+    if (coordination.backlog_project.len > 0) return coordination.backlog_project;
+    if (coordination.coordinator.project_id.len > 0) return coordination.coordinator.project_id;
+    if (coordination.root.len > 0) {
+        const path = try std.fs.path.join(
+            arena,
+            &.{ coordination.root, ".ymir", "local", project_module.FILE },
+        );
+        const data = std.Io.Dir.cwd().readFileAlloc(
+            coordination.io,
+            path,
+            arena,
+            .limited(4096),
+        ) catch null;
+        if (data) |bytes| {
+            const File = struct { id: []const u8, version: i64 };
+            const parsed = std.json.parseFromSliceLeaky(
+                File,
+                arena,
+                bytes,
+                .{ .ignore_unknown_fields = true },
+            ) catch null;
+            if (parsed) |file| {
+                if (file.version == project_module.FILE_VERSION and
+                    project_module.valid_id(file.id))
+                {
+                    return try arena.dupe(u8, file.id);
+                }
+            }
+        }
+    }
+    return peer.project_name(coordination.root);
+}
+
+fn local_is_subpath(parent: []const u8, child: []const u8) bool {
+    const p = std.mem.trimEnd(u8, parent, "/\\");
+    const c = std.mem.trimEnd(u8, child, "/\\");
+    if (p.len == 0 or c.len <= p.len) return false;
+    if (!std.mem.startsWith(u8, c, p)) return false;
+    return std.fs.path.isSep(c[p.len]);
+}
+
+fn local_project_matches(
+    coordination: *Coordination,
+    arena: Allocator,
+    hint: []const u8,
+) Allocator.Error!LocalProjectMatch {
+    if (hint.len == 0) return .unregistered;
+    const proj_id = try local_project_id(coordination, arena);
+    if (std.mem.eql(u8, hint, proj_id)) return .found;
+    if (!paths.is_absolute(.native, hint)) return .unregistered;
+    const candidate = paths.real_path(arena, coordination.io, hint) catch
+        (std.fs.path.resolveAlloc(arena, &.{hint}) catch hint);
+    const state_root = if (coordination.coordinator.global_settings) |gs|
+        std.fs.path.dirname(gs) orelse ""
+    else
+        "";
+    project_module.check_root(candidate, coordination.home, state_root) catch |err| switch (err) {
+        error.StateFolder => return .state_root,
+        error.HomeFolder => return .unregistered,
+    };
+    if (state_root.len > 0) {
+        const state_real = paths.real_path(arena, coordination.io, state_root) catch state_root;
+        if (peer.roots_equal(candidate, state_real) or local_is_subpath(state_real, candidate)) {
+            return .state_root;
+        }
+    }
+    if (coordination.root.len > 0) {
+        if (peer.roots_equal(coordination.root, candidate)) return .found;
+        if (paths.real_path(arena, coordination.io, coordination.root)) |real_root| {
+            if (peer.roots_equal(real_root, candidate)) return .found;
+        } else |_| {}
+    }
+    return .unregistered;
+}
+
+fn local_session_exists(
+    coordination: *Coordination,
+    arena: Allocator,
+    session_id: []const u8,
+) Allocator.Error!bool {
+    if (coordination.root.len > 0) {
+        const sess_path = try std.fs.path.join(
+            arena,
+            &.{ coordination.root, ".ymir", "local", "sessions", session_id, "session.db" },
+        );
+        if (std.Io.Dir.cwd().access(coordination.io, sess_path, .{})) |_| {
+            return true;
+        } else |_| {}
+    }
+    {
+        var stmt = coordination.db.prepare("SELECT 1 FROM session WHERE id = ?1 LIMIT 1") catch
+            null;
+        if (stmt) |*s| {
+            defer s.finalize();
+            bind_ok: {
+                s.bind_text(1, session_id) catch break :bind_ok;
+                if (s.step() catch false) return true;
+            }
+        }
+    }
+    return local_session_has_live_bell(coordination, session_id);
+}
+
+fn local_peer_resolve(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    project_hint: []const u8,
+) Allocator.Error!peer.ResolveResult {
+    const proj_id = try local_project_id(coordination, arena);
+    if (project_hint.len > 0) {
+        switch (try local_project_matches(coordination, arena, project_hint)) {
+            .found => {},
+            .unregistered => return .{ .status = .unregistered_project },
+            .state_root => return .{ .status = .state_root },
+        }
+        if (id.len == 0) {
+            return .{
+                .status = .ok,
+                .project = proj_id,
+                .root = coordination.root,
+                .session = "",
+            };
+        }
+    }
+    if (id.len == 0) return .{ .status = .not_found };
+    if (std.mem.startsWith(u8, id, "sup:")) {
+        const bare = id["sup:".len..];
+        if (!subagent_query.valid_id(bare)) return .{ .status = .not_found };
+        if (try local_session_exists(coordination, arena, bare)) {
+            return .{
+                .status = .ok,
+                .project = proj_id,
+                .root = coordination.root,
+                .session = try arena.dupe(u8, bare),
+            };
+        }
+        return .{ .status = .not_found };
+    }
+    if (!subagent_query.valid_id(id)) return .{ .status = .not_found };
+    if (try local_session_exists(coordination, arena, id)) {
+        return .{
+            .status = .ok,
+            .project = proj_id,
+            .root = coordination.root,
+            .session = try arena.dupe(u8, id),
+        };
+    }
+    {
+        var stmt = coordination.db.prepare("SELECT session FROM run WHERE id = ?1 LIMIT 1") catch
+            null;
+        if (stmt) |*s| {
+            defer s.finalize();
+            if (s.bind_text(1, id)) |_| {
+                if (s.step() catch false) {
+                    const sup = s.column_text(0);
+                    const owner = if (sup.len == 0)
+                        ""
+                    else if (std.mem.startsWith(u8, sup, "sup:"))
+                        sup["sup:".len..]
+                    else
+                        sup;
+                    return .{
+                        .status = .ok,
+                        .project = proj_id,
+                        .root = coordination.root,
+                        .session = try arena.dupe(u8, owner),
+                    };
+                }
+            } else |_| {}
+        }
+    }
+    if (coordination.root.len > 0) {
+        const run_path = try std.fs.path.join(
+            arena,
+            &.{ coordination.root, ".ymir", "local", "runs", id, "session.db" },
+        );
+        if (std.Io.Dir.cwd().access(coordination.io, run_path, .{})) |_| {
+            return .{
+                .status = .ok,
+                .project = proj_id,
+                .root = coordination.root,
+                .session = "",
+            };
+        } else |_| {}
+    }
+    return .{ .status = .not_found };
+}
+
+fn local_title_line(text: []const u8) []const u8 {
+    const line = std.mem.sliceTo(text, '\n');
+    const trimmed = std.mem.trim(u8, line, " \t\r");
+    var len = @min(trimmed.len, LOCAL_TITLE_BYTES_MAX);
+    if (len < trimmed.len) {
+        for (0..3) |_| {
+            if (trimmed[len] & 0xc0 != 0x80) break;
+            len -= 1;
+        }
+    }
+    return trimmed[0..len];
+}
+
+fn local_read_session_head(
+    arena: Allocator,
+    root: []const u8,
+    id: []const u8,
+) Allocator.Error!?LocalSessionHead {
+    const file = session_module.db_path(arena, root, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var refusal: store.Refusal = .{};
+    var sdb = store.open(.session, file, .read_only, &refusal) catch |err| switch (err) {
+        error.NoMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer sdb.close();
+    var meta = sdb.prepare(
+        \\SELECT title, MAX(created, COALESCE((SELECT at FROM event ORDER BY seq DESC LIMIT 1), 0))
+        \\ FROM meta WHERE k = 0
+    ) catch return null;
+    defer meta.finalize();
+    if (!(meta.step() catch return null)) return null;
+    const raw_title = local_title_line(meta.column_text(0));
+    const title = if (raw_title.len > 0)
+        try arena.dupe(u8, raw_title)
+    else
+        "";
+    return .{
+        .title = title,
+        .last_active = @max(0, meta.column_int(1)),
+    };
+}
+
+fn local_session_newer(_: void, left: LocalSessionEntry, right: LocalSessionEntry) bool {
+    if (left.last_active != right.last_active) return left.last_active > right.last_active;
+    return std.mem.lessThan(u8, right.id, left.id);
+}
+
+fn local_peer_sessions(
+    coordination: *Coordination,
+    arena: Allocator,
+    project_hint: []const u8,
+) Allocator.Error!peer.SessionsResult {
+    if (project_hint.len > 0) {
+        switch (try local_project_matches(coordination, arena, project_hint)) {
+            .found => {},
+            .unregistered => return .{ .status = .unregistered_project },
+            .state_root => return .{ .status = .state_root },
+        }
+    }
+
+    var entries: std.ArrayList(LocalSessionEntry) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+
+    // 1. User sessions from project.db `session` table.
+    {
+        var stmt = coordination.db.prepare(std.fmt.comptimePrint(
+            \\SELECT id, title, last_active FROM session
+            \\ WHERE kind = 'user' AND substr(id, 1, 2) NOT IN ('b_', 'o_')
+            \\ AND length(id) <= {d} AND last_active >= 0
+            \\ ORDER BY last_active DESC, id DESC LIMIT {d}
+        , .{ LOCAL_SESSION_ID_BYTES_MAX, LOCAL_SESSIONS_LIMIT })) catch null;
+        if (stmt) |*s| {
+            defer s.finalize();
+            while (s.step() catch false) {
+                const raw_id = s.column_text(0);
+                if (seen.contains(raw_id)) continue;
+                const sid = try arena.dupe(u8, raw_id);
+                var title: []const u8 = try arena.dupe(u8, s.column_text(1));
+                const last_active = @max(0, s.column_int(2));
+                if (title.len == 0 and coordination.root.len > 0) {
+                    if (try local_read_session_head(arena, coordination.root, sid)) |head| {
+                        if (head.title.len > 0) title = head.title;
+                    }
+                }
+                try entries.append(arena, .{
+                    .id = sid,
+                    .title = title,
+                    .last_active = last_active,
+                });
+            }
+        }
+    }
+
+    // 2. Live standalone/hosted sessions registered in project.db `bell` table.
+    {
+        var stmt = coordination.db.prepare(
+            "SELECT who, pid FROM bell WHERE substr(who, 1, 4) = 'sup:' LIMIT ?1",
+        ) catch null;
+        if (stmt) |*s| {
+            defer s.finalize();
+            bell_scan: {
+                s.bind_int(1, db_module.ROWS_MAX) catch break :bell_scan;
+                while (s.step() catch false) {
+                    if (!local_process_alive(coordination.io, s.column_int(1))) continue;
+                    const who = s.column_text(0);
+                    if (who.len <= "sup:".len) continue;
+                    const raw_id = who["sup:".len..];
+                    if (!wire_ids.valid_session_id(raw_id)) continue;
+                    if (std.mem.startsWith(u8, raw_id, "b_") or
+                        std.mem.startsWith(u8, raw_id, "o_")) continue;
+                    if (seen.contains(raw_id)) continue;
+                    const sid = try arena.dupe(u8, raw_id);
+                    var title: []const u8 = "";
+                    var last_active: i64 = 0;
+                    if (coordination.root.len > 0) {
+                        if (try local_read_session_head(arena, coordination.root, sid)) |head| {
+                            title = head.title;
+                            last_active = head.last_active;
+                        }
+                    }
+                    try seen.put(arena, sid, {});
+                    try entries.append(arena, .{
+                        .id = sid,
+                        .title = title,
+                        .last_active = last_active,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Unindexed session folders on disk under `<root>/.ymir/local/sessions/`.
+    if (coordination.root.len > 0) {
+        const folder_path = try std.fs.path.join(
+            arena,
+            &.{ coordination.root, ".ymir", "local", "sessions" },
+        );
+        if (std.Io.Dir.cwd().openDir(coordination.io, folder_path, .{ .iterate = true })) |dir| {
+            var folder = dir;
+            defer folder.close(coordination.io);
+            var it = folder.iterate();
+            var scanned: usize = 0;
+            while (scanned < LOCAL_SESSION_FOLDERS_MAX) : (scanned += 1) {
+                const entry = (it.next(coordination.io) catch break) orelse break;
+                if (entry.kind != .directory or !wire_ids.valid_session_id(entry.name)) continue;
+                if (std.mem.startsWith(u8, entry.name, "b_") or
+                    std.mem.startsWith(u8, entry.name, "o_")) continue;
+                if (seen.contains(entry.name)) continue;
+                const head = (try local_read_session_head(
+                    arena,
+                    coordination.root,
+                    entry.name,
+                )) orelse continue;
+                const sid = try arena.dupe(u8, entry.name);
+                try seen.put(arena, sid, {});
+                try entries.append(arena, .{
+                    .id = sid,
+                    .title = head.title,
+                    .last_active = head.last_active,
+                });
+            }
+        } else |_| {}
+    }
+
+    std.mem.sort(LocalSessionEntry, entries.items, {}, local_session_newer);
+    const slice = entries.items[0..@min(LOCAL_SESSIONS_LIMIT, entries.items.len)];
+
+    const proj_id = try local_project_id(coordination, arena);
+    var known = if (coordination.root.len > 0 or coordination.coordinator.global_settings != null)
+        peer.load_target_secrets(coordination.io, arena, .{
+            .root = coordination.root,
+            .global = coordination.coordinator.global_settings,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => secret_mask.Known{},
+        }
+    else
+        secret_mask.Known{};
+    const masked_project = try peer.mask_text(arena, proj_id, &known);
+
+    const caller: peer.Caller = .{
+        .id = coordination.coordinator.caller.id,
+        .session = coordination.coordinator.caller.session,
+        .root = coordination.root,
+        .same_tree = false,
+    };
+
+    var rows: std.ArrayList(peer.SessionRow) = try .initCapacity(arena, slice.len);
+    for (slice) |entry| {
+        const decision = peer.peer_access(
+            coordination.io,
+            arena,
+            caller,
+            .{
+                .root = coordination.root,
+                .session = entry.id,
+                .global = coordination.coordinator.global_settings,
+            },
+            .read,
+        ) catch peer.Decision{ .locked = .session };
+        const masked_id = try peer.mask_text(arena, entry.id, &known);
+        if (decision == .locked) {
+            rows.appendAssumeCapacity(.{
+                .id = masked_id,
+                .title = null,
+                .project = masked_project,
+                .status = null,
+                .updated = null,
+                .locked = true,
+            });
+        } else {
+            const status: protocol.SessionStatus = if (local_session_has_live_bell(
+                coordination,
+                entry.id,
+            )) .running else .idle;
+            rows.appendAssumeCapacity(.{
+                .id = masked_id,
+                .title = try peer.mask_text(arena, entry.title, &known),
+                .project = masked_project,
+                .status = status,
+                .updated = entry.last_active,
+                .locked = false,
+            });
+        }
+    }
+    return .{ .status = .ok, .rows = rows.items };
+}
+
+fn local_peer_projects(
+    coordination: *Coordination,
+    arena: Allocator,
+) Allocator.Error![]const peer.ProjectRow {
+    const proj_id = try local_project_id(coordination, arena);
+    const sessions_res = try local_peer_sessions(coordination, arena, "");
+    var known = if (coordination.root.len > 0 or coordination.coordinator.global_settings != null)
+        peer.load_target_secrets(coordination.io, arena, .{
+            .root = coordination.root,
+            .global = coordination.coordinator.global_settings,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => secret_mask.Known{},
+        }
+    else
+        secret_mask.Known{};
+    const one = try arena.alloc(peer.ProjectRow, 1);
+    one[0] = .{
+        .id = try peer.mask_text(arena, proj_id, &known),
+        .root = try peer.mask_text(arena, coordination.root, &known),
+        .name = try peer.mask_text(arena, peer.project_name(coordination.root), &known),
+        .sessions = @intCast(sessions_res.rows.len),
+        .locked = false,
+    };
+    return one;
 }
 
 fn own_pid() i64 {

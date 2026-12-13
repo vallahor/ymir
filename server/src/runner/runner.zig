@@ -1558,11 +1558,19 @@ fn oracle_answer(runner: *Runner) !void {
 /// while an oracle cycle is open (an ask or a handler row), the calls wait for its end:
 /// the oracle check ends it first. A failed read changes nothing.
 pub fn mail_watch(runner: *Runner) !void {
+    return runner.mail_watch_inner(false);
+}
+
+/// Immediate mail watch triggered by a UDP bell ring, bypassing the `ORACLE_CHECK_MS` throttle.
+pub fn wake_mail_watch(runner: *Runner) MailTurnError!void {
+    return runner.mail_watch_inner(true);
+}
+fn mail_watch_inner(runner: *Runner, force: bool) !void {
     if (runner.oracle_source.len > 0) return;
     if (runner.mail_hold) {
         const held_ms = runner.clock.wall_ms();
         const recent = held_ms - runner.mail_checked_ms < ORACLE_CHECK_MS;
-        if (runner.mail_checked_ms != 0 and recent) return;
+        if (!force and runner.mail_checked_ms != 0 and recent) return;
         runner.mail_checked_ms = held_ms;
         return runner.held_tell();
     }
@@ -1572,7 +1580,9 @@ pub fn mail_watch(runner: *Runner) !void {
     if (runner.user_command != null) return;
     if (runner.oracle_cycle.asked_ms != 0) return;
     const now = runner.clock.wall_ms();
-    if (runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) return;
+    if (!force and runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) {
+        return;
+    }
     runner.mail_checked_ms = now;
     var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
     const recipient = recipient_of(&recipient_buffer, runner.session_id);
@@ -1584,7 +1594,8 @@ pub fn mail_watch(runner: *Runner) !void {
         recipient,
     ) catch return;
     if (handler != null and handler.?.len > 0) return;
-    const mails = subagent_db.mail_take(
+    if (runner.holds_mail_wait) return;
+    const mails = subagent_db.mail_take_idle(
         runner.project_db,
         runner.gpa,
         recipient,
