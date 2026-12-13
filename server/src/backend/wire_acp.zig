@@ -2019,10 +2019,14 @@ test "wire_acp: prompt completing before steer_prompt keeps turn open until last
     _ = try adapter.decode(
         arena,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
-            "\"agentCapabilities\":{\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":true}}}}," ++
+            "\"agentCapabilities\":{\"_meta\":{\"antigravity\":" ++
+            "{\"systemPrompt\":{\"append\":true}}}}," ++
             "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.30\"}}}",
     );
-    _ = try adapter.decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}");
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}",
+    );
 
     // Start main prompt, open a tool, then send two mid-turn steers.
     _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "initial" }} } });
