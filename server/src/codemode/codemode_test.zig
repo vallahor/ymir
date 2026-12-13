@@ -9782,7 +9782,7 @@ test "codemode edit: allows positional edit when changes occur after requested l
     try testing.expect(ed_below.is_error);
     try expect_has(ed_below.text, "changed since last read");
 }
-test "codemode edit: seen flag/info applies current lines across unread, changed, touched, and edits items" {
+test "codemode edit: seen applies current lines across unread, changed, touched, and edits" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -9793,13 +9793,16 @@ test "codemode edit: seen flag/info applies current lines across unread, changed
         .sub_path = "seen.zig",
         .data = "l1\nl2\nl3\nl4\nl5\nl6\n",
     });
-    const r_lint = try tree.run("text(edit{path='seen.zig', lines={2, 2}, replace='L2', seen='lint'})");
+    const r_lint = try tree.run(
+        "text(edit{path='seen.zig', lines={2, 2}, replace='L2', seen='lint'})",
+    );
     try testing.expect(!r_lint.is_error);
     try testing.expect(std.mem.find(u8, r_lint.text, "not previously read") == null);
     const after1 = try tree.run("text(read{path='seen.zig', whole=true})");
     try testing.expectEqualStrings("l1\nL2\nl3\nl4\nl5\nl6\n", after1.text);
 
-    // 2. External change (e.g. zig fmt) refuses without seen (hinting seen=), applies with seen="check".
+    // 2. External change (e.g. zig fmt) refuses without seen (hinting seen=);
+    // applies with seen="check".
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "seen.zig",
         .data = "FMT1\nL2\nl3\nl4\nl5\nl6\n",
@@ -9809,36 +9812,44 @@ test "codemode edit: seen flag/info applies current lines across unread, changed
     try expect_has(r_refused.text, "changed since last read");
     try expect_has(r_refused.text, "seen=\"lint\"|true");
 
-    // Re-trigger external change (format_pos_refusal recorded the shown window on the previous bytes).
+    // Re-trigger external change (format_pos_refusal recorded the shown window on prior bytes).
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "seen.zig",
         .data = "FMT2\nL2\nl3\nl4\nl5\nl6\n",
     });
-    const r_seen = try tree.run("text(edit{path='seen.zig', lines={3, 4}, replace='X3\\nX4', seen='check'})");
+    const r_seen = try tree.run(
+        "text(edit{path='seen.zig', lines={3, 4}, replace='X3\\nX4', seen='check'})",
+    );
     try testing.expect(!r_seen.is_error);
     try testing.expect(std.mem.find(u8, r_seen.text, "changed since last read") == null);
     try testing.expect(std.mem.find(u8, r_seen.text, "not previously read") == null);
 
-    // 3. After a line-shifting edit, seen=true uses current on-disk lines (no remap) and bypasses touched.
+    // 3. After a line-shifting edit, seen uses current on-disk lines (no remap) and allows touched.
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "shift.zig",
         .data = "a1\na2\na3\na4\na5\na6\n",
     });
     _ = try tree.run("text(read{path='shift.zig', lines={1, 6}})");
-    const r_sh1 = try tree.run("text(edit{path='shift.zig', lines={2, 2}, replace='b1\\nb2\\nb3'})");
+    const r_sh1 = try tree.run(
+        "text(edit{path='shift.zig', lines={2, 2}, replace='b1\\nb2\\nb3'})",
+    );
     try testing.expect(!r_sh1.is_error);
     // File is now: 1:a1 2:b1 3:b2 4:b3 5:a3 6:a4 7:a5 8:a6.
-    // Current lines 6-7 are a4..a5; seen="check" must edit 6-7 directly without remapping to 8-9.
-    const r_sh2 = try tree.run("text(edit{path='shift.zig', lines={6, 7}, replace='C67', seen='check'})");
+    // Current lines 6-7 are a4..a5; seen="check" edits 6-7 directly without remapping to 8-9.
+    const r_sh2 = try tree.run(
+        "text(edit{path='shift.zig', lines={6, 7}, replace='C67', seen='check'})",
+    );
     try testing.expect(!r_sh2.is_error);
     try testing.expect(std.mem.find(u8, r_sh2.text, "are now") == null);
     // Straddling touched range 2..5 (b1..a3) with seen=true succeeds directly.
-    const r_sh3 = try tree.run("text(edit{path='shift.zig', lines={2, 5}, replace='FIX', seen=true})");
+    const r_sh3 = try tree.run(
+        "text(edit{path='shift.zig', lines={2, 5}, replace='FIX', seen=true})",
+    );
     try testing.expect(!r_sh3.is_error);
     const after_sh = try tree.run("text(read{path='shift.zig', whole=true})");
     try testing.expectEqualStrings("a1\nFIX\nC67\na6\n", after_sh.text);
 
-    // 4. Multi-item edits={} supports top-level and per-item seen, and still refuses invalid/oob/overlap.
+    // 4. Multi-item edits={} supports top-level and per-item seen, and refuses invalid/oob.
     try tree.tmp.dir.writeFile(io, .{
         .sub_path = "batch.zig",
         .data = "k1\nk2\nk3\nk4\nk5\n",

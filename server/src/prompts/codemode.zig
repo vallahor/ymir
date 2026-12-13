@@ -290,7 +290,8 @@ const LUA_BLOCK =
     "\nLua:\n" ++
     "  Output: text(a, b, ...) and print(a, b, ...) take any types, joined by a space; a " ++
     "list of like tables prints as a TOON table. .. joins numbers and booleans directly: " ++
-    "write \"ok=\" .. ok, never tostring(x). Outside pcall a nil in .. gives [err#N] and a note.\n" ++
+    "write \"ok=\" .. ok, never tostring(x). Outside pcall a nil in .. gives [err#N] and a " ++
+    "note.\n" ++
     "  Strings: long brackets [=[a\\.b]=] (or [==[...]==]); fmt(\"%s %d %v\", ...); " ++
     "s:trim(); string.replace(s, old, new) -> text, count; re.* takes regex (RE2-like, " ++
     "no lookaround/backrefs); string.* takes Lua patterns; text_result works with ..\n" ++
