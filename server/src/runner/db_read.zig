@@ -1962,7 +1962,7 @@ fn references_readable_table(
 /// Builds an in-memory workspace containing empty schemas for ONLY the tables and columns that
 /// `policy` allows reading, so `SELECT ... FROM sqlite_master` never discloses denied tables,
 /// denied columns, or copies row data.
-fn build_catalog_workspace(
+pub fn build_catalog_workspace(
     source: sqlite.Db,
     arena: Allocator,
     policy: Policy,

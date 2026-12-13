@@ -1627,3 +1627,84 @@ test "query_sql: admission_refusal gives accurate non-repeating Next step" {
         );
     }
 }
+test "query_sql: sqlite_master catalog and error prompts preserve db and list schema" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    // Add an extra session table + denied table to verify catalog policy filtering.
+    {
+        var db = try sqlite.Db.open(
+            try arena.dupeSentinel(u8, f.session_path, 0),
+            .read_write_create,
+        );
+        defer db.close();
+        try db.exec(
+            \\CREATE TABLE IF NOT EXISTS item (id TEXT PRIMARY KEY, seq INTEGER, kind TEXT, data TEXT);
+            \\CREATE TABLE IF NOT EXISTS event (seq INTEGER PRIMARY KEY, type TEXT, turn TEXT, item TEXT, data TEXT);
+            \\CREATE TABLE IF NOT EXISTS credentials (id INTEGER PRIMARY KEY, secret TEXT);
+        );
+    }
+
+    // 1. query{db="session", from="sqlite_master"} returns only policy-allowed tables.
+    {
+        const req =
+            \\{"db":"session","from":"sqlite_master","select":["type","name"],"order":["name"]}
+        ;
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "event") != null);
+        try testing.expect(std.mem.find(u8, res.text, "item") != null);
+        try testing.expect(std.mem.find(u8, res.text, "credentials") == null);
+    }
+
+    // 2. query{db="app.db", from="sqlite_schema"} hides denied tables (credentials).
+    {
+        const req =
+            \\{"db":"app.db","from":"sqlite_schema","where":{"type":"table"},"select":["name"]}
+        ;
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "orders") != null);
+        try testing.expect(std.mem.find(u8, res.text, "credentials") == null);
+    }
+
+    // 3. Combining sqlite_master with a data table via CTE on a direct session DB returns a refusal.
+    {
+        const req =
+            \\{"db":"session","with":{"e":{"from":"event","select":["seq"]}},
+            \\"from":"sqlite_master","select":["name"]}
+        ;
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "schema=true") != null);
+    }
+
+    // 4. Unknown table preserves db="session" in Next step and lists available tables.
+    {
+        const req =
+            \\{"db":"session","from":"events","limit":10}
+        ;
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "did you mean 'event'?") != null);
+        try testing.expect(std.mem.find(u8, res.text, "tables:") != null);
+        try testing.expect(
+            std.mem.find(u8, res.text, "query{db=\"session\", from=\"event\", limit=20}") != null,
+        );
+    }
+
+    // 5. Unknown column lists available columns of the table.
+    {
+        const req =
+            \\{"db":"session","from":"item","select":["turn"],"limit":10}
+        ;
+        const res = try query_sql.run_sql_query(f.place(), testing.io, arena, req, .{});
+        try testing.expect(res.failed);
+        try testing.expect(std.mem.find(u8, res.text, "columns: id, seq, kind, data") != null);
+    }
+}

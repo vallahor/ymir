@@ -147,7 +147,7 @@ l, or any other non-Lua interpreter in run{}, blocked):\n  cat/sed/head -> read{
 ,lines={10,40}}; wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total\n  rg/grep/fi
 nd/ls/jq/git -> grep{...}, query{from=\"refs\"|\"files\"|\"json\"|\"commits\"|\"diff\"|\"blame\"
 ,...}, git{}; stat/df -> stat{path=\"src/a.c\"} ({exists,kind,size,is_dir,is_file}), disk{dir?, 
-floor?} (raises below floor), disk_free{path?}; sqlite3 -> query{db=\"F\",from=\"...\"}; transcr
+floor?} (raises below floor), disk_free{path?}; sqlite3 -> db{name=\"session\"|\"project\"|\"ymir\",schema=true|sql=...} or query{db=\"F\",from=\"sqlite_master\"|\"...\"}; transcr
 ipt{id=\"ID\", last?, grep?, role?, tool?}.\n  Logs/procs: read{path=\"run.log\",tail=30,match=\
 "ERROR\"}; wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\",regex?}.\n  
 Bg: local j=run({cmd=\"sleep 9; make\",background=true},{structured=true}).job; ...; local r=run

@@ -1014,12 +1014,57 @@ const VirtualTable = struct {
     }
 };
 
+const CATALOG_COLUMNS = [_]query_session.ColumnInfo{
+    .{ .name = "type", .decl_type = "TEXT", .pk = false, .notnull = false },
+    .{ .name = "name", .decl_type = "TEXT", .pk = false, .notnull = false },
+    .{ .name = "tbl_name", .decl_type = "TEXT", .pk = false, .notnull = false },
+    .{ .name = "rootpage", .decl_type = "INTEGER", .pk = false, .notnull = false },
+    .{ .name = "sql", .decl_type = "TEXT", .pk = false, .notnull = false },
+};
+const SQLITE_MASTER_TABLE: query_session.TableInfo = .{
+    .name = "sqlite_master",
+    .columns = &CATALOG_COLUMNS,
+    .fks = &.{},
+};
+const SQLITE_SCHEMA_TABLE: query_session.TableInfo = .{
+    .name = "sqlite_schema",
+    .columns = &CATALOG_COLUMNS,
+    .fks = &.{},
+};
+
+fn find_catalog_table(name: []const u8) ?*const query_session.TableInfo {
+    if (std.ascii.eqlIgnoreCase(name, "sqlite_master")) return &SQLITE_MASTER_TABLE;
+    if (std.ascii.eqlIgnoreCase(name, "sqlite_schema")) return &SQLITE_SCHEMA_TABLE;
+    return null;
+}
+
+fn join_names(
+    arena: Allocator,
+    names: []const []const u8,
+    max_items: usize,
+) Allocator.Error![]const u8 {
+    if (names.len == 0) return "";
+    var out: Writer.Allocating = .init(arena);
+    const shown = @min(names.len, max_items);
+    for (names[0..shown], 0..) |name, i| {
+        if (i != 0) out.writer.writeAll(", ") catch return error.OutOfMemory;
+        out.writer.writeAll(name) catch return error.OutOfMemory;
+    }
+    if (names.len > shown) {
+        out.writer.print(", +{d} more", .{names.len - shown}) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
 const SqlBuilder = struct {
     arena: Allocator,
     schema: *const query_session.DbSchema,
+    db_name: []const u8 = "",
     ctes: []const VirtualTable = &.{},
     base_table: ?*const query_session.TableInfo = null,
     base_cte: ?*const VirtualTable = null,
+    used_catalog: bool = false,
+    used_data_table: bool = false,
     joins: std.ArrayList(JoinSpec) = .empty,
     bindings: std.ArrayList(Value) = .empty,
     aggs: std.ArrayList(SqlAggSpec) = .empty,
@@ -1027,7 +1072,6 @@ const SqlBuilder = struct {
     partial_mode: bool = false,
     problem: []const u8 = "",
     projected_names: std.ArrayList([]const u8) = .empty,
-
     fn invalid(b: *SqlBuilder, msg: []const u8) BuildError {
         b.problem = msg;
         return error.InvalidQuery;
@@ -1104,10 +1148,16 @@ const SqlBuilder = struct {
                 return try b.arena.print("t.{s}", .{q});
             }
             const dym = try Query.suggest_closest(b.arena, path, cte.columns);
+            const cols_list = try join_names(b.arena, cte.columns, 24);
             return b.invalid(if (dym.len > 0)
                 try b.arena.print(
-                    "query: unknown column '{s}' on '{s}'; did you mean '{s}'?",
-                    .{ path, cte.name, dym },
+                    "query: unknown column '{s}' on '{s}'; did you mean '{s}'? (columns: {s})",
+                    .{ path, cte.name, dym, cols_list },
+                )
+            else if (cols_list.len > 0)
+                try b.arena.print(
+                    "query: unknown column '{s}' on '{s}' (columns: {s})",
+                    .{ path, cte.name, cols_list },
                 )
             else
                 try b.arena.print("query: unknown column '{s}' on '{s}'", .{ path, cte.name }));
@@ -1125,10 +1175,16 @@ const SqlBuilder = struct {
             }
             const cands = try b.base_column_names();
             const dym = try Query.suggest_closest(b.arena, path, cands);
+            const cols_list = try join_names(b.arena, cands, 24);
             return b.invalid(if (dym.len > 0)
                 try b.arena.print(
-                    "query: unknown column '{s}' on '{s}'; did you mean '{s}'?",
-                    .{ path, table.name, dym },
+                    "query: unknown column '{s}' on '{s}'; did you mean '{s}'? (columns: {s})",
+                    .{ path, table.name, dym, cols_list },
+                )
+            else if (cols_list.len > 0)
+                try b.arena.print(
+                    "query: unknown column '{s}' on '{s}' (columns: {s})",
+                    .{ path, table.name, cols_list },
                 )
             else
                 try b.arena.print("query: unknown column '{s}' on '{s}'", .{ path, table.name }));
@@ -1178,10 +1234,16 @@ const SqlBuilder = struct {
         const names = try b.arena.alloc([]const u8, cur_table.columns.len);
         for (cur_table.columns, 0..) |c, i| names[i] = c.name;
         const dym = try Query.suggest_closest(b.arena, leaf, names);
+        const cols_list = try join_names(b.arena, names, 24);
         return b.invalid(if (dym.len > 0)
             try b.arena.print(
-                "query: unknown column '{s}' on related table '{s}'; did you mean '{s}'?",
-                .{ leaf, cur_table.name, dym },
+                "query: unknown column '{s}' on related table '{s}'; did you mean '{s}'? (columns: {s})",
+                .{ leaf, cur_table.name, dym, cols_list },
+            )
+        else if (cols_list.len > 0)
+            try b.arena.print(
+                "query: unknown column '{s}' on related table '{s}' (columns: {s})",
+                .{ leaf, cur_table.name, cols_list },
             )
         else
             try b.arena.print(
@@ -1632,21 +1694,45 @@ const SqlBuilder = struct {
             b.base_cte = cte;
         } else if (b.schema.find_table(from_name)) |tbl| {
             b.base_table = tbl;
+            b.used_data_table = true;
+        } else if (find_catalog_table(from_name)) |cat| {
+            b.base_table = cat;
+            b.used_catalog = true;
         } else {
             const cands = try b.all_table_names();
             const dym = try Query.suggest_closest(b.arena, from_name, cands);
-            const what = if (dym.len > 0)
+            const listed_tables = try join_names(b.arena, cands, 24);
+            const what = if (dym.len > 0 and listed_tables.len > 0)
+                try b.arena.print(
+                    "query: unknown table '{s}'; did you mean '{s}'? (tables: {s})",
+                    .{ from_name, dym, listed_tables },
+                )
+            else if (dym.len > 0)
                 try b.arena.print(
                     "query: unknown table '{s}'; did you mean '{s}'?",
                     .{ from_name, dym },
                 )
+            else if (listed_tables.len > 0)
+                try b.arena.print(
+                    "query: unknown table '{s}' (tables: {s})",
+                    .{ from_name, listed_tables },
+                )
             else
                 try b.arena.print("query: unknown table '{s}'", .{from_name});
             const sug = if (dym.len > 0) dym else if (cands.len > 0) cands[0] else "runs";
-            const next = try b.arena.print(
-                "query{{from={s}, limit=20}}",
-                .{try file_query.quote_lua_string(b.arena, sug)},
-            );
+            const next = if (b.db_name.len > 0)
+                try b.arena.print(
+                    "query{{db={s}, from={s}, limit=20}}",
+                    .{
+                        try file_query.quote_lua_string(b.arena, b.db_name),
+                        try file_query.quote_lua_string(b.arena, sug),
+                    },
+                )
+            else
+                try b.arena.print(
+                    "query{{from={s}, limit=20}}",
+                    .{try file_query.quote_lua_string(b.arena, sug)},
+                );
             return b.invalid(try format_error_prompt(b.arena, what, next));
         }
 
@@ -1753,14 +1839,31 @@ const SqlBuilder = struct {
                     try sample.writer.writeAll(try file_query.quote_lua_string(b.arena, c));
                 }
                 const tbl_name = if (b.base_cte) |cte| cte.name else b.base_table.?.name;
-                const what = try b.arena.print(
-                    "query: all selected fields are unknown on '{s}'",
-                    .{tbl_name},
-                );
-                const next = try b.arena.print(
-                    "query{{from={s}, select={{{s}}}}}",
-                    .{ try file_query.quote_lua_string(b.arena, tbl_name), sample.written() },
-                );
+                const cols_list = try join_names(b.arena, cands, 24);
+                const what = if (cols_list.len > 0)
+                    try b.arena.print(
+                        "query: all selected fields are unknown on '{s}' (columns: {s})",
+                        .{ tbl_name, cols_list },
+                    )
+                else
+                    try b.arena.print(
+                        "query: all selected fields are unknown on '{s}'",
+                        .{tbl_name},
+                    );
+                const next = if (b.db_name.len > 0)
+                    try b.arena.print(
+                        "query{{db={s}, from={s}, select={{{s}}}}}",
+                        .{
+                            try file_query.quote_lua_string(b.arena, b.db_name),
+                            try file_query.quote_lua_string(b.arena, tbl_name),
+                            sample.written(),
+                        },
+                    )
+                else
+                    try b.arena.print(
+                        "query{{from={s}, select={{{s}}}}}",
+                        .{ try file_query.quote_lua_string(b.arena, tbl_name), sample.written() },
+                    );
                 return b.invalid(try format_error_prompt(b.arena, what, next));
             }
             // Fallback to all base columns if partial mode skipped every select column.
@@ -2002,6 +2105,8 @@ fn run_generic_db(
     for (initial_issues) |iss| try all_issues.append(arena, iss);
 
     var full_sql: Writer.Allocating = .init(arena);
+    var any_catalog = false;
+    var any_data_table = false;
     if (obj.get("with")) |with_val| {
         if (with_val != .object or with_val.object.count() == 0) {
             return .{
@@ -2048,6 +2153,7 @@ fn run_generic_db(
             var cte_builder: SqlBuilder = .{
                 .arena = arena,
                 .schema = schema,
+                .db_name = db_name,
                 .ctes = cte_list.items,
                 .partial_mode = partial_mode,
             };
@@ -2066,6 +2172,8 @@ fn run_generic_db(
                 error.InvalidQuery => return .{ .failed = true, .text = cte_builder.problem },
                 error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             };
+            if (cte_builder.used_catalog) any_catalog = true;
+            if (cte_builder.used_data_table) any_data_table = true;
             for (cte_builder.bindings.items) |bv| try all_bindings.append(arena, bv);
             for (cte_builder.issues.items) |iss| try all_issues.append(arena, iss);
             if (ci != 0) full_sql.writer.writeAll(", ") catch return error.OutOfMemory;
@@ -2084,6 +2192,7 @@ fn run_generic_db(
     var main_builder: SqlBuilder = .{
         .arena = arena,
         .schema = schema,
+        .db_name = db_name,
         .ctes = cte_list.items,
         .partial_mode = partial_mode,
     };
@@ -2096,21 +2205,51 @@ fn run_generic_db(
         error.InvalidQuery => return .{ .failed = true, .text = main_builder.problem },
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
+    if (main_builder.used_catalog) any_catalog = true;
+    if (main_builder.used_data_table) any_data_table = true;
     for (main_builder.bindings.items) |bv| try all_bindings.append(arena, bv);
     for (main_builder.issues.items) |iss| try all_issues.append(arena, iss);
     full_sql.writer.writeAll(main_sql) catch return error.OutOfMemory;
 
+    var catalog_db: ?sqlite.Db = null;
+    defer if (catalog_db) |*db| db.close();
+    var exec_conn = connection;
+    var exec_policy = admitted.policy;
+    if (any_catalog and admitted.policy != .snapshot) {
+        if (any_data_table) {
+            const qdb = try file_query.quote_lua_string(arena, db_name);
+            return .{
+                .failed = true,
+                .text = try arena.print(
+                    "Error: query: sqlite_master cannot be combined with data tables on this " ++
+                        "database; inspect schema separately.\n" ++
+                        "Next step: db{{name={s}, schema=true}} or " ++
+                        "query{{db={s}, from=\"sqlite_master\", limit=20}}",
+                    .{ qdb, qdb },
+                ),
+            };
+        }
+        catalog_db = db_read.build_catalog_workspace(
+            connection,
+            arena,
+            admitted.policy,
+            &budget,
+        ) catch |err| return db_read.refusal(arena, "query", err);
+        exec_conn = catalog_db.?;
+        exec_policy = .snapshot;
+    }
+
     // Install SQLite read-only + anti-secrets authorizer as defense-in-depth before prepare.
     const allowed_ctes = try arena.alloc([]const u8, cte_list.items.len);
     for (cte_list.items, 0..) |cte, i| allowed_ctes[i] = cte.name;
-    var auth: db_read.AuthState = .{ .policy = admitted.policy, .allowed_ctes = allowed_ctes };
-    connection.set_authorizer(db_read.authorize, &auth) catch |err|
+    var auth: db_read.AuthState = .{ .policy = exec_policy, .allowed_ctes = allowed_ctes };
+    exec_conn.set_authorizer(db_read.authorize, &auth) catch |err|
         return db_read.refusal(arena, "query", err);
-    defer connection.set_authorizer(null, null) catch |err|
+    defer exec_conn.set_authorizer(null, null) catch |err|
         std.log.warn("query_sql: failed to clear authorizer: {t}", .{err});
 
     const sql_z = try arena.dupeSentinel(u8, full_sql.written(), 0);
-    var statement = connection.prepare_read_options(sql_z, false) catch |err| {
+    var statement = exec_conn.prepare_read_options(sql_z, false) catch |err| {
         if (err == error.Authorization and !auth.other_denied) {
             if (auth.cross_denied) |denied| return .{
                 .text = try arena.print(

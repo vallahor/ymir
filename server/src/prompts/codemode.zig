@@ -182,7 +182,8 @@ const QUERY_LEAN =
     "prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|null|[\"not\"]=...}}. " ++
     "Tables: files (kind=\"dir\", depth=1), symbols, refs, callers, commits, blame; " ++
     "Ymir: sessions, runs, events, messages, mail, plans, steps, backlog, decisions (of=); " ++
-    "SQLite: db=. Pipe/page: from|paths|continue=r.qid; help(\"query\") / contract(\"query\")";
+    "SQLite: db=\"session\"|\"project\"|\"ymir\"|\"<file.db>\" (from=\"sqlite_master\" lists tables). " ++
+    "Pipe/page: from|paths|continue=r.qid; help(\"query\") / contract(\"query\")";
 pub const HEAD_FAILURES_LEAN =
     HEAD_FAILURES_LEAN_TOP ++ WHEN_LEAN_RW ++ FILES_LEAN_READ ++ FILES_LEAN_WRITE ++ QUERY_LEAN;
 pub const HEAD_FAILURES_RO_LEAN =
@@ -274,7 +275,8 @@ const SHELL_AND_LUA_PRE =
     "\"commits\"|\"diff\"|\"blame\",...}, git{}; stat/df -> stat{path=\"src/a.c\"} " ++
     "({exists,kind,size,is_dir,is_file}), disk{dir?, floor?} (raises below floor), " ++
     "disk_free{path?}; " ++
-    "sqlite3 -> query{db=\"F\",from=\"...\"}; " ++
+    "sqlite3 -> db{name=\"session\"|\"project\"|\"ymir\",schema=true|sql=...} or " ++
+    "query{db=\"F\",from=\"sqlite_master\"|\"...\"}; " ++
     "transcript{id=\"ID\", last?, grep?, role?, tool?}.\n" ++
     "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
     "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\",regex?}.\n" ++
@@ -329,7 +331,8 @@ const SEARCH_LEAN_POST =
     "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / git.<verb>{} " ++
     "(status, diff, log, show, branch, commit; git.log{limit=N}), pr.<verb>{}, issue.<verb>{} " ++
     "(signature(\"git\"|\"pr\"|\"issue\")); db{name=\"session\"|\"project\"|\"ymir\", " ++
-    "schema=true|sql=...} (raw SQLite; prefer query{} for Ymir state); " ++
+    "schema=true|sql=...} (raw SQLite; call schema=true before writing SQL, never guess " ++
+    "table/column names; prefer query{} for Ymir state); " ++
     "lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
     "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
     "{ok,exit,state,text,tail,ms,job} stays for builds and project scripts; MUST: use Lua " ++
