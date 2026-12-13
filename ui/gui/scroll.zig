@@ -38,7 +38,8 @@ const Crop = packed struct(u64) {
     source_x: u17,
     source_y: u17,
     image: bool,
-    reserved: u5 = 0,
+    command: bool = false,
+    reserved: u4 = 0,
 };
 
 const Bank = struct {
@@ -47,9 +48,8 @@ const Bank = struct {
     heads: [CELLS_MAX]u16,
     links: [RECORDS_MAX]u16,
     crops: [RECORDS_MAX]u64,
-    colors: [RECORDS_MAX]u32,
+    hashes: [RECORDS_MAX]u64,
     count: u16,
-
     // Consume the next operation that paints [lo, hi) within this column. A prior
     // operation entirely outside the retained rows has no effect there. OVERFLOW is
     // never an empty stream, even when every available record projects to nothing.
@@ -78,7 +78,7 @@ const Bank = struct {
             const x = a.next(&i, lo, hi);
             const y = b.next(&j, lo, hi);
             if (x == null or y == null) return i == END and j == END;
-            if (a.colors[i] != b.colors[j]) return false;
+            if (a.hashes[i] != b.hashes[j]) return false;
             if (@as(u64, @bitCast(x.?)) != @as(u64, @bitCast(y.?))) return false;
             i = a.links[i];
             j = b.links[j];
@@ -159,8 +159,12 @@ pub const Cache = struct {
         return true;
     }
 
+    fn pack_rgba(rgba: Rgba) u32 {
+        return @bitCast([4]u8{ rgba.r, rgba.g, rgba.b, rgba.a });
+    }
+
     pub fn add_fill(c: *Cache, ink: Rect, rgba: Rgba) void {
-        c.add(ink, null, rgba, .content);
+        c.add(ink, null, rgba, pack_rgba(rgba), false, .content);
     }
 
     /// Source starts at the atlas pixel for the top-left pixel of the already clipped ink.
@@ -169,11 +173,16 @@ pub const Cache = struct {
             c.invalidate();
             return;
         }
-        c.add(ink, source, rgba, .content);
+        c.add(ink, source, rgba, pack_rgba(rgba), false, .content);
+    }
+
+    /// Record a high-level command's content-space hash in the cells its clipped `ink` covers.
+    pub fn add_command(c: *Cache, ink: Rect, content_hash: u64) void {
+        c.add(ink, null, .{}, content_hash, true, .content);
     }
 
     pub fn add_static(c: *Cache, ink: Rect, rgba: Rgba, opaque_underlay: bool) void {
-        c.add(ink, null, rgba, if (opaque_underlay) .underlay else .mask);
+        c.add(ink, null, rgba, pack_rgba(rgba), false, if (opaque_underlay) .underlay else .mask);
     }
 
     fn add(
@@ -181,6 +190,8 @@ pub const Cache = struct {
         ink: Rect,
         source: ?Area,
         rgba: Rgba,
+        content_hash: u64,
+        is_command: bool,
         layer: enum { content, underlay, mask },
     ) void {
         if (c.phase != .recording or ink.is_empty()) return;
@@ -190,7 +201,6 @@ pub const Cache = struct {
         const top = @max(ink.y, c.viewport.y);
         const bottom = @min(ink.y +| ink.height, c.viewport.y + c.viewport.height);
         if (left >= right or top >= bottom) return;
-
         const bank = &c.storage.banks[c.slot];
         const color: u32 = @bitCast([4]u8{ rgba.r, rgba.g, rgba.b, rgba.a });
         var row = @divFloor(top + g.offset, CELL);
@@ -228,17 +238,17 @@ pub const Cache = struct {
                     .source_x = if (source) |s| @intCast((x0 - ink.x) + s.x) else 0,
                     .source_y = if (source) |s| @intCast((y0 - ink.y) + s.y) else 0,
                     .image = source != null,
+                    .command = is_command,
                 };
                 const i = bank.count;
                 bank.crops[i] = @bitCast(crop);
-                bank.colors[i] = color;
+                bank.hashes[i] = content_hash;
                 bank.links[i] = head.*;
                 head.* = i;
                 bank.count += 1;
             }
         }
     }
-
     pub fn finish(c: *Cache) bool {
         if (c.phase != .recording) return false;
         c.phase = .ready;

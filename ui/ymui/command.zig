@@ -833,6 +833,16 @@ pub const ScrollHint = struct {
     offset_y: f32,
 };
 
+/// Pointer filter snapshot from a frame's hover probes. Window event loops use it to drop
+/// static-background mouse motion without waking or redrawing.
+pub const MotionFilter = struct {
+    hover_rects: []const metrics.Rect = &.{},
+    track_rects: []const metrics.Rect = &.{},
+    motion_all: bool = true,
+    mods: event.Modifiers = .none,
+    pointer: metrics.Point = .{ .x = -1, .y = -1 },
+};
+
 /// One frame: valid until the next `begin` of its context.
 pub const Frame = struct {
     metrics: metrics.Metrics,
@@ -844,6 +854,8 @@ pub const Frame = struct {
     text: []const u8,
     extras: Extras = .{},
     scroll_hint: ?ScrollHint = null,
+    /// Hover and tracking regions exported from the frame for mouse motion filtering.
+    motion_filter: MotionFilter = .{},
     /// Where the colors of the frame come from: the theme's source.
     source: ColorSource = .rgb,
     /// The color of the caret: the text color of the frame's theme, as the reference draws it.
@@ -862,7 +874,6 @@ pub const Frame = struct {
     pub fn shape(frame: *const Frame, index: ShapeIndex) Shape {
         return frame.shapes[@backingInt(index)];
     }
-
     pub fn points(frame: *const Frame, span: Span) []const metrics.Point {
         return frame.shape_points[span.start..][0..span.len];
     }

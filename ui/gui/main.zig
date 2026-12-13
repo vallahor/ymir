@@ -1123,7 +1123,7 @@ fn app_loop(
                     .path = &path,
                 });
             }
-            schedule = .after_frame(&frame, renderer.now_ms());
+            schedule = .after_frame_interval(&frame, renderer.now_ms(), renderer.refresh_ms);
             if (app.client_settings.ui_scale != applied_ui_scale) {
                 applied_ui_scale = app.client_settings.ui_scale;
                 renderer.set_ui_scale(applied_ui_scale);

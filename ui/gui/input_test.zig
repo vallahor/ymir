@@ -261,6 +261,10 @@ test "gui input: the window events tell the window what to do and append nothing
         try feed(&list, blank(c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED), .{}),
     );
     try std.testing.expectEqual(
+        .resize,
+        try feed(&list, blank(c.SDL_EVENT_WINDOW_DISPLAY_CHANGED), .{}),
+    );
+    try std.testing.expectEqual(
         .wake,
         try feed(&list, blank(c.SDL_EVENT_USER + 3), .{ .wake_type = c.SDL_EVENT_USER + 3 }),
     );
@@ -271,6 +275,103 @@ test "gui input: the window events tell the window what to do and append nothing
     try std.testing.expectEqual(.focus_lost, list.events.items[0].data);
 }
 
+test "gui input: consecutive wheel events coalesce with matching modifiers and split otherwise" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    var first = blank(c.SDL_EVENT_MOUSE_WHEEL);
+    first.wheel.x = 0.5;
+    first.wheel.y = -1.25;
+    first.wheel.mouse_x = 10;
+    first.wheel.mouse_y = 20;
+    _ = try feed(&list, first, .{});
+
+    var second = blank(c.SDL_EVENT_MOUSE_WHEEL);
+    second.wheel.x = -0.25;
+    second.wheel.y = -2.75;
+    second.wheel.mouse_x = 14;
+    second.wheel.mouse_y = 24;
+    _ = try feed(&list, second, .{});
+
+    var shifted = blank(c.SDL_EVENT_MOUSE_WHEEL);
+    shifted.wheel.x = 1.0;
+    shifted.wheel.y = 3.0;
+    shifted.wheel.mouse_x = 18;
+    shifted.wheel.mouse_y = 28;
+    _ = try feed(&list, shifted, .{ .pointer_mods = .{ .shift = true } });
+
+    try std.testing.expectEqual(2, list.events.items.len);
+    const merged = list.events.items[0].data.wheel;
+    try std.testing.expectEqual(@as(f32, 0.25), merged.delta.x);
+    try std.testing.expectEqual(@as(f32, 4.0), merged.delta.y);
+    try std.testing.expectEqual(@as(f32, 14), merged.position.x);
+    try std.testing.expectEqual(@as(f32, 24), merged.position.y);
+
+    const other = list.events.items[1].data.wheel;
+    try std.testing.expectEqual(@as(f32, 1.0), other.delta.x);
+    try std.testing.expectEqual(@as(f32, -3.0), other.delta.y);
+    try std.testing.expect(other.mods.eql(.{ .shift = true }));
+}
+
+test "gui input: hover-rect motion filter drops static background moves and passes crossings" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    const rects = [_]ymui.metrics.Rect{.{ .x = 100, .y = 100, .width = 50, .height = 30 }};
+    var pointer: ymui.metrics.Point = .{ .x = 10, .y = 10 };
+    const filter: input.MotionFilter = .{
+        .hover_rects = &rects,
+        .motion_all = false,
+    };
+
+    // Moving inside static background updates pointer coords but enqueues nothing.
+    var bg = blank(c.SDL_EVENT_MOUSE_MOTION);
+    bg.motion.x = 40;
+    bg.motion.y = 50;
+    _ = try feed(&list, bg, .{ .motion_filter = filter, .pointer = &pointer });
+    try std.testing.expectEqual(0, list.events.items.len);
+    try std.testing.expectEqual(ymui.metrics.Point{ .x = 40, .y = 50 }, pointer);
+
+    // Crossing into a hover rect enqueues `.motion`.
+    var enter = blank(c.SDL_EVENT_MOUSE_MOTION);
+    enter.motion.x = 120;
+    enter.motion.y = 115;
+    _ = try feed(&list, enter, .{ .motion_filter = filter, .pointer = &pointer });
+    try std.testing.expectEqual(1, list.events.items.len);
+    try std.testing.expectEqual(ymui.metrics.Point{ .x = 120, .y = 115 }, pointer);
+
+    // Moving inside the same hover rect does not enqueue again.
+    list.clear();
+    var inside = blank(c.SDL_EVENT_MOUSE_MOTION);
+    inside.motion.x = 130;
+    inside.motion.y = 120;
+    _ = try feed(&list, inside, .{ .motion_filter = filter, .pointer = &pointer });
+    try std.testing.expectEqual(0, list.events.items.len);
+    try std.testing.expectEqual(ymui.metrics.Point{ .x = 130, .y = 120 }, pointer);
+
+    // Crossing out of the hover rect enqueues `.motion`.
+    var leave = blank(c.SDL_EVENT_MOUSE_MOTION);
+    leave.motion.x = 200;
+    leave.motion.y = 200;
+    _ = try feed(&list, leave, .{ .motion_filter = filter, .pointer = &pointer });
+    try std.testing.expectEqual(1, list.events.items.len);
+
+    // Holding a mouse button or having `motion_all` (drag/menu) always enqueues even in background.
+    list.clear();
+    var drag = blank(c.SDL_EVENT_MOUSE_MOTION);
+    drag.motion.x = 210;
+    drag.motion.y = 210;
+    drag.motion.state = c.SDL_BUTTON_LMASK;
+    _ = try feed(&list, drag, .{ .motion_filter = filter, .pointer = &pointer });
+    try std.testing.expectEqual(1, list.events.items.len);
+
+    list.clear();
+    var menu_move = blank(c.SDL_EVENT_MOUSE_MOTION);
+    menu_move.motion.x = 220;
+    menu_move.motion.y = 220;
+    var menu_filter = filter;
+    menu_filter.motion_all = true;
+    _ = try feed(&list, menu_move, .{ .motion_filter = menu_filter, .pointer = &pointer });
+    try std.testing.expectEqual(1, list.events.items.len);
+}
 // no reference test: git grep -n -i "SDL_CreateWindow" a0301b53d -- src/gui in
 // /Users/vallahor/projects/odin/ymir shows one window only (no floating windows).
 test "gui input: each event goes to the window of its window id" {

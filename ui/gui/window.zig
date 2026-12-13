@@ -141,15 +141,15 @@ pub const Renderer = struct {
     scroll_scratch: ?*c.SDL_Texture = null,
     scratch_width: i32 = 0,
     scratch_height: i32 = 0,
-    primitives: replay.List,
-    /// The dirty rectangles of a cached frame and the primitives that touch each one.
+    /// Effective clipped pixel bounds per command, computed during command-level tile hashing.
+    cmd_bounds: std.ArrayList(PixelRect) = .empty,
+    /// The dirty rectangles of a cached frame and the command indices that touch each one.
     bins: replay.Bins,
     cached_generation: u32 = 0,
     cached_coverage_generation: u64 = 0,
     last_paint: PaintStats = .{},
     scale: paint.Scale,
     /// The fonts and scales of the last measure: its generation keys the caches of measured
-    /// text.
     measure_state: paint.MeasureState,
     measure_cache: measure_cache.Cache = .{},
     para_cache: measure_cache.ParaCache,
@@ -184,6 +184,16 @@ pub const Renderer = struct {
     sample: frame_stats.Sample = .{},
     presents: u64 = 0,
     last_present_ms: ?u64 = null,
+    /// Display refresh interval in milliseconds (clamped 4..16 ms), synced on init and display change.
+    refresh_ms: u64 = ymui.renderer.FRAME_INTERVAL_MS,
+    /// Latest pointer coordinates in logical window units (always updated even on filtered motion).
+    pointer_position: ymui.metrics.Point = .{ .x = -1, .y = -1 },
+    has_pointer: bool = false,
+    /// Exported hover and tracking rectangles from the previous frame for OS mouse-motion filtering.
+    hover_rects: std.ArrayList(ymui.metrics.Rect) = .empty,
+    track_rects: std.ArrayList(ymui.metrics.Rect) = .empty,
+    motion_all: bool = true,
+    motion_mods: ymui.event.Modifiers = .none,
     expose_pending: bool = false,
     wait_events: u32 = 0,
     /// The content is under a transparent title bar (`titlebar.zig`). SDL's hit test then
@@ -273,7 +283,6 @@ pub const Renderer = struct {
         var para_cache: measure_cache.ParaCache = try .init(gpa);
         errdefer para_cache.deinit(gpa);
         var grid: damage.Grid = undefined;
-        var primitives: replay.List = undefined;
         var bins: replay.Bins = undefined;
         var cells: scroll.Cache = undefined;
         if (options.paint_mode == .cached) {
@@ -282,14 +291,11 @@ pub const Renderer = struct {
             cells = try .init(gpa);
             errdefer cells.deinit(gpa);
             bins = try .init(gpa);
-            errdefer bins.deinit(gpa);
-            primitives = try .init(gpa);
         }
         r.* = .{
             .paint_mode = options.paint_mode,
             .grid = grid,
             .cells = cells,
-            .primitives = primitives,
             .bins = bins,
             .para_cache = para_cache,
             .placed_runs = placed_runs,
@@ -374,9 +380,11 @@ pub const Renderer = struct {
             if (r.cursors.get(shape)) |cursor| c.SDL_DestroyCursor(cursor);
         }
         r.event_list.deinit(r.gpa);
+        r.hover_rects.deinit(r.gpa);
+        r.track_rects.deinit(r.gpa);
+        r.cmd_bounds.deinit(r.gpa);
         if (r.paint_mode == .cached) {
             r.invalidate_target();
-            r.primitives.deinit();
             r.bins.deinit(r.gpa);
             r.grid.deinit(r.gpa);
             r.cells.deinit(r.gpa);
@@ -421,9 +429,10 @@ pub const Renderer = struct {
     }
 
     /// The window's size in logical and physical pixels and its display scale.
-    fn take_scale(r: *Renderer) void {
+    pub fn take_scale(r: *Renderer) void {
         // An offscreen target keeps the size and the density it was made with.
         if (r.surface != null) return;
+        r.sync_display_refresh();
         var width: c_int = 0;
         var height: c_int = 0;
         var pixel_width: c_int = 0;
@@ -439,6 +448,56 @@ pub const Renderer = struct {
         r.scale = r.display.scaled(.of(logical, @floatFromInt(pixel_width), display_scale));
     }
 
+    /// Queries the window's current display mode and updates `refresh_ms` (clamped 4..16 ms,
+    /// falling back to 16 ms when unavailable).
+    pub fn sync_display_refresh(r: *Renderer) void {
+        if (r.surface != null) {
+            r.refresh_ms = ymui.renderer.FRAME_INTERVAL_MS;
+            return;
+        }
+        const display_id = c.SDL_GetDisplayForWindow(r.window);
+        if (display_id == 0) {
+            r.refresh_ms = ymui.renderer.FRAME_INTERVAL_MS;
+            return;
+        }
+        const mode = c.SDL_GetCurrentDisplayMode(display_id);
+        if (mode == null) {
+            r.refresh_ms = ymui.renderer.FRAME_INTERVAL_MS;
+            return;
+        }
+        r.refresh_ms = pacing.refresh_ms_for_hz(mode.*.refresh_rate);
+    }
+
+    /// Returns the latest pointer position when mouse events have been observed.
+    pub fn latest_pointer(r: *const Renderer) ?ymui.metrics.Point {
+        return if (r.has_pointer) r.pointer_position else null;
+    }
+
+    /// Installs a hover-rect motion filter snapshot for subsequent mouse motion filtering.
+    pub fn set_motion_filter(r: *Renderer, filter: ymui.command.MotionFilter) void {
+        r.motion_mods = filter.mods;
+        if (!r.has_pointer and filter.pointer.x >= 0 and filter.pointer.y >= 0) {
+            r.pointer_position = filter.pointer;
+            r.has_pointer = true;
+        }
+        if (filter.motion_all) {
+            r.hover_rects.clearRetainingCapacity();
+            r.track_rects.clearRetainingCapacity();
+            r.motion_all = true;
+            return;
+        }
+        r.hover_rects.clearRetainingCapacity();
+        r.track_rects.clearRetainingCapacity();
+        r.hover_rects.appendSlice(r.gpa, filter.hover_rects) catch {
+            r.motion_all = true;
+            return;
+        };
+        r.track_rects.appendSlice(r.gpa, filter.track_rects) catch {
+            r.motion_all = true;
+            return;
+        };
+        r.motion_all = false;
+    }
     pub fn zone_start(r: *const Renderer) frame_stats.Clock {
         return if (r.observing) std.Io.Timestamp.now(r.io, .awake) else null;
     }
@@ -715,11 +774,11 @@ pub const Renderer = struct {
             r.last_present_ms = r.now_ms();
             r.last_paint.output = .flush;
         }
+        r.set_motion_filter(frame.motion_filter);
         r.text_input_at(frame.extras.caret);
         r.pointer_set(frame.extras.pointer);
         r.event_list.clear();
     }
-
     fn composite_target(r: *Renderer) Error!void {
         const start = r.zone_start();
         // The backbuffer does not survive present. Copy the complete retained target.
@@ -767,9 +826,9 @@ pub const Renderer = struct {
         return texture;
     }
 
-    /// Capture resolved primitives once. Their bounds include the actual ink of fallback fonts,
-    /// which need not stay in the Clay text box. Changes to unrelated atlas entries do not affect
-    /// a recorded image. A reset, however, makes its source coordinates unsafe for replay.
+    /// Hash high-level `ymui.Command` records directly into 64x64 tiles before painting.
+    /// Zero dirty tiles skips painting and presentation completely; partial damage bins and
+    /// paints only the commands intersecting dirty tiles without a fixed primitive buffer limit.
     fn repaint(
         r: *Renderer,
         frame: *const Frame,
@@ -799,26 +858,31 @@ pub const Renderer = struct {
             return false;
         }
         const view: PixelRect = .{ .x = 0, .y = 0, .width = width, .height = height };
-        const missing_before = r.notdef_drawn;
-        r.primitives.reset(view);
         const hint = scroll_hint.resolve(frame, r.scale.density, view);
-        var recorder: Recorder = .{ .list = &r.primitives, .backend = b, .hint = hint };
-        try paint.paint(frame, &recorder, resources, r.scale, frame.caret_color);
-        if (r.atlas.coverage_generation != coverage_generation or r.primitives.overflow) {
-            r.grid.invalidate();
-            r.last_paint.fallback = true;
-            r.notdef_drawn = missing_before;
-            return false;
-        }
         if (r.grid.all_dirty) r.cells.invalidate();
+        const scroll_active = if (hint) |h|
+            r.cells.begin(h.box, h.offset_y, background)
+        else blk: {
+            r.cells.invalidate();
+            break :blk false;
+        };
+        damage.hash_frame(
+            &r.grid,
+            frame,
+            r.scale,
+            frame.caret_color,
+            &r.cmd_bounds,
+            r.gpa,
+            if (scroll_active) &r.cells else null,
+            hint,
+            b.gpu_active(),
+        ) catch {
+            r.cells.invalidate();
+            r.last_paint.fallback = true;
+            return false;
+        };
         var move: ?scroll_hint.Pixels = null;
-        if (hint) |h| {
-            if (r.cells.begin(h.box, h.offset_y, background)) {
-                r.primitives.scroll_cells(&r.cells, recorder.first, recorder.end);
-                if (r.cells.finish()) move = h;
-            }
-        } else r.cells.invalidate();
-        r.primitives.fingerprint(&r.grid);
+        if (scroll_active and r.cells.finish()) move = hint;
         const result = r.grid.finish();
         r.last_paint.total_tiles = result.total_count;
         r.last_paint.dirty_tiles = result.dirty_count;
@@ -827,31 +891,71 @@ pub const Renderer = struct {
                 if (!r.has_dirty_scroll_pixels(h.box)) move = null;
             }
             const copied = if (move) |h| try r.snapshot_overlap(b, h) else null;
-            if (r.gpu_shapes.is_ready() and r.primitives.gpu_cmds.items.len > 0) {
-                if (!r.gpu_shapes.upload_frame(r.sdl_renderer, r.primitives.gpu_cmds.items))
-                    return r.give_up(b);
-            }
             if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
                 return sdl_error("set cached target");
             b.base_target = r.target_texture;
             defer b.base_target = null;
+            if (r.gpu_shapes.is_ready()) r.gpu_shapes.begin_direct();
+            defer if (r.gpu_shapes.is_ready()) r.gpu_shapes.finish_direct();
             try b.clip(null);
             const whole = result.dirty_count == result.total_count and copied == null;
-            if (!r.bins.reset(@intCast(height), damage.TILE_SIZE)) return r.give_up(b);
-            const binned = if (whole) r.bins.add(view) else try r.copy_dirty(copied);
-            if (!binned or !r.bins.fill(&r.primitives)) return r.give_up(b);
-            if (whole) try b.clear(background);
-            for (r.bins.regions(), 0..) |region, index| {
-                if (!whole) try b.clear_part(region, background);
-                const ops = r.bins.ops(@intCast(index));
-                try replay.replay(&r.primitives, b, region, ops, &r.last_paint);
-                try b.fade_reset();
-                r.last_paint.repaint_pixels += pixel_count(region);
+            if (whole) {
+                try b.clear(background);
+                b.stats = &r.last_paint;
+                b.stats_clip = view;
+                defer {
+                    b.stats = null;
+                    b.stats_clip = null;
+                }
+                try paint.paint(frame, b, resources, r.scale, frame.caret_color);
+                r.last_paint.replay_regions = 1;
+                r.last_paint.replay_visits = frame.commands.len;
+                r.last_paint.repaint_pixels = pixel_count(view);
+            } else {
+                if (!r.bins.reset(@intCast(height), damage.TILE_SIZE)) return r.give_up(b);
+                if (!try r.copy_dirty(copied)) return r.give_up(b);
+                const binned = r.bins.fill_bounds(r.cmd_bounds.items);
+                for (r.bins.regions(), 0..) |region, index| {
+                    try b.clip(region);
+                    try b.clear_part(region, background);
+                    b.stats = &r.last_paint;
+                    b.stats_clip = region;
+                    defer {
+                        b.stats = null;
+                        b.stats_clip = null;
+                    }
+                    if (binned) {
+                        const ops = r.bins.ops(@intCast(index));
+                        try paint.paint_binned(
+                            frame,
+                            b,
+                            resources,
+                            r.scale,
+                            frame.caret_color,
+                            region,
+                            ops,
+                        );
+                        r.last_paint.replay_visits += ops.len;
+                    } else {
+                        r.last_paint.replay_visits += try paint.paint_region_filtered(
+                            frame,
+                            b,
+                            resources,
+                            r.scale,
+                            frame.caret_color,
+                            region,
+                            r.cmd_bounds.items,
+                        );
+                    }
+                    try b.fade_reset();
+                    r.last_paint.replay_regions += 1;
+                    r.last_paint.repaint_pixels += pixel_count(region);
+                }
             }
         }
         try r.grid.submit(result, b);
         r.cached_generation = r.measure_state.generation;
-        r.cached_coverage_generation = coverage_generation;
+        r.cached_coverage_generation = r.atlas.coverage_generation;
         return true;
     }
 
@@ -1130,12 +1234,14 @@ pub const Renderer = struct {
         schedule: ymui.renderer.Schedule,
         pending: pacing.Pending,
     ) ?u32 {
-        return pacing.delay(
+        return pacing.delay_for_refresh(
             r.window_visibility(),
+            .active,
             r.last_present_ms,
             r.now_ms(),
             schedule,
             pending,
+            r.refresh_ms,
         );
     }
 
@@ -1145,13 +1251,14 @@ pub const Renderer = struct {
         pending: pacing.Pending,
         activity: pacing.Activity,
     ) ?u32 {
-        return pacing.delay_with_activity(
+        return pacing.delay_for_refresh(
             r.window_visibility(),
             activity,
             r.last_present_ms,
             r.now_ms(),
             schedule,
             pending,
+            r.refresh_ms,
         );
     }
     /// Waits for SDL events, one of `handles` (at most one: the host socket) or the timeout
@@ -1180,28 +1287,38 @@ pub const Renderer = struct {
             if (r.frame_delay(.{}, .now)) |delay| timeout = @min(timeout orelse delay, delay);
         }
         if (handles.len == 1) try r.watch_handle(handles[0]);
+        const deadline_ms: ?u64 = if (timeout) |limit| r.now_ms() +| limit else null;
         var woke = false;
         var exposed = false;
-        var sdl_event: c.SDL_Event = undefined;
-        const got = if (timeout) |limit|
-            c.SDL_WaitEventTimeout(&sdl_event, @intCast(@min(limit, std.math.maxInt(i32))))
-        else
-            c.SDL_WaitEvent(&sdl_event);
-        r.wait_events = @intFromBool(got);
-        if (got) {
-            if (try r.take_routed(others, ids[0..others.len], &sdl_event, &exposed)) woke = true;
-            for (0..EVENTS_PER_WAIT_MAX) |_| {
-                if (!c.SDL_PollEvent(&sdl_event)) break;
+        r.wait_events = 0;
+        while (true) {
+            var sdl_event: c.SDL_Event = undefined;
+            const got = if (deadline_ms) |deadline| blk: {
+                const now = r.now_ms();
+                const rem: i32 = @intCast(@min(deadline -| now, std.math.maxInt(i32)));
+                break :blk c.SDL_WaitEventTimeout(&sdl_event, rem);
+            } else c.SDL_WaitEvent(&sdl_event);
+            if (got) {
                 r.wait_events += 1;
                 if (try r.take_routed(others, ids[0..others.len], &sdl_event, &exposed))
                     woke = true;
+                for (0..EVENTS_PER_WAIT_MAX) |_| {
+                    if (!c.SDL_PollEvent(&sdl_event)) break;
+                    r.wait_events += 1;
+                    if (try r.take_routed(others, ids[0..others.len], &sdl_event, &exposed))
+                        woke = true;
+                }
             }
-        }
-        if (r.event_list.events.items.len > 0 or r.quit_request != null) return .input;
-        for (others) |other| {
-            const item = other orelse continue;
-            if (item.event_list.events.items.len > 0 or item.quit_request != null) return .input;
-            if (item.expose_pending) return .input;
+            if (r.event_list.events.items.len > 0 or r.quit_request != null) return .input;
+            for (others) |other| {
+                const item = other orelse continue;
+                if (item.event_list.events.items.len > 0 or item.quit_request != null) return .input;
+                if (item.expose_pending) return .input;
+            }
+            if (!got or woke or exposed or r.expose_pending) break;
+            if (deadline_ms) |deadline| {
+                if (r.now_ms() >= deadline) break;
+            }
         }
         // Preserve an expose across the background floor. A regular frame satisfies it too.
         r.expose_pending = r.expose_pending or (exposed and r.surface == null);
@@ -1225,7 +1342,6 @@ pub const Renderer = struct {
         if (woke) return .{ .handle = 0 };
         return .timeout;
     }
-
     /// One SDL event into the list of its window's renderer: this one or one of `others`
     /// (with their window ids `ids`). An SDL event of a window that closed goes nowhere. True
     /// when it is the host watch's wake.
@@ -1294,9 +1410,26 @@ pub const Renderer = struct {
             },
             else => {},
         }
+        if (sdl_event.type == c.SDL_EVENT_MOUSE_MOTION or
+            sdl_event.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN or
+            sdl_event.type == c.SDL_EVENT_MOUSE_BUTTON_UP or
+            sdl_event.type == c.SDL_EVENT_MOUSE_WHEEL)
+        {
+            r.has_pointer = true;
+        }
+        const drag_active = sdl_event.type == c.SDL_EVENT_MOUSE_MOTION and
+            sdl_event.motion.state != 0;
         const outcome = try input.translate(&r.event_list, r.gpa, sdl_event, .{
             .pointer_mods = input.modifiers(c.SDL_GetModState()),
             .wake_type = r.wake_type,
+            .motion_filter = .{
+                .hover_rects = r.hover_rects.items,
+                .track_rects = r.track_rects.items,
+                .motion_all = r.motion_all,
+                .mods = r.motion_mods,
+                .drag_active = drag_active,
+            },
+            .pointer = &r.pointer_position,
         });
         switch (outcome) {
             .none => {},
@@ -1544,102 +1677,6 @@ fn system_cursor(shape: PointerShape) c.SDL_SystemCursor {
     };
 }
 
-/// This pass sends atlas uploads, but no screen draws. It keeps the normal painter's font,
-/// clipping, shape and draw-order rules in one place.
-const Recorder = struct {
-    list: *replay.List,
-    backend: *Backend,
-    hint: ?scroll_hint.Pixels,
-    ordinal: usize = 0,
-    first: u32 = 0,
-    end: u32 = 0,
-    pub const Error = Backend.Error;
-    pub fn gpu_active(r: *const Recorder) bool {
-        return r.backend.gpu_active();
-    }
-    pub fn clip(r: *Recorder, rect: ?PixelRect) Recorder.Error!void {
-        r.list.set_clip(rect);
-    }
-    pub fn frame_scissor(r: *Recorder) void {
-        if (r.hint) |h| {
-            r.ordinal += 1;
-            if (r.ordinal == h.push) r.first = r.list.op_count;
-            if (r.ordinal == h.pop) r.end = r.list.op_count;
-        }
-    }
-    pub fn fill(r: *Recorder, rect: PixelRect, color: Rgba) Recorder.Error!void {
-        r.list.add_fill(rect, color);
-    }
-    pub fn gpu_shape(r: *Recorder, cmd: gpu_shapes.Cmd, target: PixelRect) Recorder.Error!void {
-        r.list.add_gpu_shape(cmd, target, null);
-    }
-    pub fn fade_start(r: *Recorder, region: PixelRect, alpha: u8) Recorder.Error!void {
-        r.list.begin_fade(region, alpha);
-    }
-    pub fn fade_end(r: *Recorder) Recorder.Error!void {
-        r.list.end_fade();
-    }
-    pub fn fade_reset(r: *Recorder) Recorder.Error!void {
-        r.list.reset_fade();
-    }
-    pub fn image(
-        r: *Recorder,
-        source: font.Area,
-        target: PixelRect,
-        color: Rgba,
-    ) Recorder.Error!void {
-        r.list.add_image(source, target, color);
-    }
-    pub fn draw_source(
-        r: *Recorder,
-        images: paint.Images,
-        id: ImageStore.ImageId,
-        uv: ymui.metrics.Rect,
-        target: PixelRect,
-    ) Recorder.Error!bool {
-        const crop = source_crop(images, id, uv) orelse return false;
-        // Upload now: the replay only draws, and a failed decode paints the fallback here.
-        _ = r.backend.source_texture(images, id) orelse return false;
-        r.list.add_source(.{ .id = id, .crop = crop, .target = target });
-        return true;
-    }
-    pub fn draw_source_rounded(
-        r: *Recorder,
-        images: paint.Images,
-        id: ImageStore.ImageId,
-        uv: ymui.metrics.Rect,
-        target: PixelRect,
-        radius: u8,
-    ) Recorder.Error!bool {
-        const norm = normalized_uv(uv) orelse return false;
-        _ = r.backend.source_texture(images, id) orelse return false;
-        const rad: f32 = @floatFromInt(radius);
-        const cmd = gpu_shapes.image_cmd(
-            .from_pixels(target),
-            .{ rad, rad, rad, rad },
-            .{ norm[0], norm[1] },
-            .{ norm[2], norm[3] },
-            .{ .r = 255, .g = 255, .b = 255, .a = 255 },
-        );
-        r.list.add_gpu_shape(cmd, cmd.bounds(), id);
-        return true;
-    }
-    pub fn shadow(
-        r: *Recorder,
-        shape: ToastShape,
-        rect: PixelRect,
-        rgba: Rgba,
-    ) Recorder.Error!void {
-        r.list.add_shadow(shape, rect, rgba);
-    }
-    pub fn upload(r: *Recorder, atlas: *const font.Atlas, area: font.Area) Recorder.Error!void {
-        try r.backend.upload(atlas, area);
-    }
-    pub fn flush(r: *Recorder) Recorder.Error!void {
-        try r.backend.flush();
-    }
-};
-
 /// The painter's backend on the SDL renderer, in physical pixels (render scale 1).
 const Backend = struct {
     renderer: *c.SDL_Renderer,
@@ -1654,10 +1691,45 @@ const Backend = struct {
     shadow_painter: ?*ShadowPainter = null,
     local_shadow: ShadowPainter = .{},
     calls: ?*frame_stats.Calls,
-    /// The store that a replayed source image draws from.
+    /// Optional cached-repaint stats populated during dirty-region painting.
+    stats: ?*PaintStats = null,
+    stats_clip: ?PixelRect = null,
+    /// The store that a source image draws from.
     images: ?paint.Images = null,
 
     pub const Error = error{SdlFailed};
+
+    fn clipped_bounds(b: *const Backend, rect: PixelRect) PixelRect {
+        var hit = rect;
+        if (b.stats_clip) |limit| hit = hit.intersect(limit);
+        if (b.current_clip) |limit| hit = hit.intersect(limit);
+        return hit;
+    }
+
+    fn note_fill(b: *Backend, rect: PixelRect) void {
+        const stats = b.stats orelse return;
+        const hit = b.clipped_bounds(rect);
+        if (hit.is_empty()) return;
+        stats.replay_fills += 1;
+        stats.replay_bounds = join_bounds(stats.replay_bounds, hit);
+    }
+
+    fn note_image(b: *Backend, rect: PixelRect) void {
+        const stats = b.stats orelse return;
+        const hit = b.clipped_bounds(rect);
+        if (hit.is_empty()) return;
+        stats.replay_images += 1;
+        stats.replay_bounds = join_bounds(stats.replay_bounds, hit);
+    }
+
+    fn join_bounds(existing: ?PixelRect, part: PixelRect) PixelRect {
+        const a = existing orelse return part;
+        const x = @min(a.x, part.x);
+        const y = @min(a.y, part.y);
+        const right = @max(a.x + a.width, part.x + part.width);
+        const bottom = @max(a.y + a.height, part.y + part.height);
+        return .{ .x = x, .y = y, .width = right - x, .height = bottom - y };
+    }
 
     pub fn gpu_active(b: *const Backend) bool {
         const shapes = b.gpu_shapes orelse return false;
@@ -1689,6 +1761,7 @@ const Backend = struct {
         try b.color(rgba);
         if (!c.SDL_RenderFillRect(b.renderer, &frect(rect))) return sdl_error("SDL_RenderFillRect");
         if (b.calls) |calls| calls.fill += 1;
+        b.note_fill(rect);
     }
 
     pub fn gpu_shape(b: *Backend, cmd: gpu_shapes.Cmd, rect: PixelRect) Backend.Error!void {
@@ -1697,23 +1770,8 @@ const Backend = struct {
         if (!shapes.draw_direct(b.renderer, cmd, rect, null, 1.0))
             return sdl_error("gpu shape draw");
         if (b.calls) |calls| calls.geometry += 1;
+        b.note_fill(rect);
     }
-
-    pub fn replay_gpu_shape(
-        b: *Backend,
-        op: replay.GpuOp,
-        hit: PixelRect,
-    ) Backend.Error!void {
-        const shapes = b.gpu_shapes orelse return sdl_error("replay gpu shape without pipeline");
-        const texture: ?*c.SDL_Texture = if (op.source) |id| blk: {
-            const images = b.images orelse return sdl_error("replay gpu image without store");
-            break :blk b.source_texture(images, id) orelse return sdl_error("replay gpu image");
-        } else null;
-        if (!shapes.draw_slot(b.renderer, op.slot, hit, texture, 1.0))
-            return sdl_error("replay gpu shape draw");
-        if (b.calls) |calls| calls.geometry += 1;
-    }
-
     pub fn fade_start(b: *Backend, region: PixelRect, alpha: u8) Backend.Error!void {
         const shapes = b.gpu_shapes orelse return;
         switch (b.fade.begin(region, alpha, b.current_clip)) {
@@ -1756,15 +1814,6 @@ const Backend = struct {
             .composite => |item| try b.composite_fade(item),
         }
     }
-
-    pub fn replay_fade_start(b: *Backend, hit: PixelRect, alpha: u8) Backend.Error!void {
-        try b.fade_start(hit, alpha);
-    }
-
-    pub fn replay_fade_end(b: *Backend) Backend.Error!void {
-        try b.fade_end();
-    }
-
     fn composite_fade(b: *Backend, item: FadeState.Composite) Backend.Error!void {
         const shapes = b.gpu_shapes orelse return;
         const layer = shapes.fade_layer orelse return;
@@ -1795,6 +1844,7 @@ const Backend = struct {
         const painter = b.shadow_painter orelse &b.local_shadow;
         const result = painter.draw(b.renderer, shape, rect, rgba) orelse
             return sdl_error("draw toast shadow");
+        b.note_fill(rect);
         const calls = b.calls orelse return;
         switch (result.drawn) {
             .hidden => {},
@@ -1806,7 +1856,6 @@ const Backend = struct {
             },
         }
     }
-
     pub fn restore_output(b: *Backend) Backend.Error!void {
         if (!c.SDL_SetRenderTarget(b.renderer, null)) return sdl_error("restore output");
     }
@@ -1897,21 +1946,9 @@ const Backend = struct {
         if (!shapes.draw_direct(b.renderer, cmd, cmd.bounds(), texture, 1.0))
             return sdl_error("gpu rounded image draw");
         if (b.calls) |calls| calls.geometry += 1;
+        b.note_image(cmd.bounds());
         return true;
     }
-    /// Replay a recorded source image in `hit`: the whole image under the clip of the hit,
-    /// as the direct paint draws it under its scissor.
-    pub fn replay_source(b: *Backend, item: replay.Source, hit: PixelRect) Backend.Error!void {
-        const images = b.images.?;
-        const texture = b.source_texture(images, item.id) orelse {
-            log.warn("image {d} has no texture at replay", .{@backingInt(item.id)});
-            return error.SdlFailed;
-        };
-        try b.clip(hit);
-        try b.render_source(texture, item.crop, item.target);
-        try b.clip(null);
-    }
-
     /// The device texture of a decoded image. The first use uploads its pixels.
     fn source_texture(b: *Backend, images: paint.Images, id: ImageStore.ImageId) ?*c.SDL_Texture {
         const view = images.store.resolve(id) orelse return null;
@@ -1938,8 +1975,8 @@ const Backend = struct {
         if (!c.SDL_RenderTexture(b.renderer, texture, &from, &frect(target)))
             return sdl_error("SDL_RenderTexture image");
         if (b.calls) |calls| calls.texture += 1;
+        b.note_image(target);
     }
-
     fn upload_source(b: *Backend, size: ImageStore.Dimensions, pixels: []const u8) ?*c.SDL_Texture {
         const width = std.math.cast(c_int, size.width) orelse return null;
         const height = std.math.cast(c_int, size.height) orelse return null;
@@ -2032,6 +2069,9 @@ const Backend = struct {
             return error.SdlFailed;
         }
         if (b.calls) |calls| calls.geometry += 1;
+        if (b.stats != null) {
+            for (items) |item| b.note_image(item.target);
+        }
     }
 
     /// One textured quad from the atlas, one atlas pixel per physical pixel, in the color.
@@ -2049,9 +2089,9 @@ const Backend = struct {
             return error.SdlFailed;
         }
         if (b.calls) |calls| calls.texture += 1;
+        b.note_image(target);
     }
 };
-
 fn vertex(x: f32, y: f32, u: f32, v: f32, tint: c.SDL_FColor) c.SDL_Vertex {
     return .{ .position = .{ .x = x, .y = y }, .color = tint, .tex_coord = .{ .x = u, .y = v } };
 }
@@ -2254,13 +2294,12 @@ pub fn run(
                 },
                 else => |other| return other,
             };
-            schedule = .after_frame(&frame, r.now_ms());
+            schedule = .after_frame_interval(&frame, r.now_ms(), r.refresh_ms);
             frames += 1;
             if (frames_max) |limit| {
                 if (frames >= limit) return .frames_max;
             }
         }
-        // A smoke run draws its frames one after the other.
         const timeout_ms = r.frame_delay(schedule, pending);
         if (report) |item| try item.wait(timeout_ms);
         const wake = try r.wait(timeout_ms, &.{});

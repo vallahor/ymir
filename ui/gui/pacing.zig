@@ -11,11 +11,21 @@ const BACKGROUND_INTERVAL_MS = 33;
 pub const BACKGROUND_IDLE_INTERVAL_MS = 250;
 /// Milliseconds without input before an unfocused window transitions to idle throttling.
 pub const IDLE_THRESHOLD_MS: u64 = 5_000;
-/// The least time between two frames that only host messages cause, while focused: one refresh
-/// of a 60 Hz display. A model streams faster than that; the frames between two refreshes are
-/// never seen, so one burst of deltas lands in one frame.
-const HOST_INTERVAL_MS = ymui.renderer.FRAME_INTERVAL_MS;
+/// Shortest supported display refresh interval (250 Hz).
+pub const REFRESH_MIN_MS: u64 = ymui.renderer.REFRESH_INTERVAL_MIN_MS;
+/// Longest interactive display refresh interval (60 Hz default).
+pub const REFRESH_MAX_MS: u64 = ymui.renderer.FRAME_INTERVAL_MS;
+/// The least time between two frames that only host messages cause, while focused, at 60 Hz.
+const HOST_INTERVAL_MS = REFRESH_MAX_MS;
 
+/// Converts a display refresh rate in Hz into a whole-millisecond frame interval clamped to
+/// `[REFRESH_MIN_MS, REFRESH_MAX_MS]`. Falls back to 16 ms when the rate is unavailable.
+pub fn refresh_ms_for_hz(hz: f32) u64 {
+    if (!(hz > 0.0) or !std.math.isFinite(hz)) return REFRESH_MAX_MS;
+    const raw = @round(1000.0 / @as(f64, hz));
+    const clamped = std.math.clamp(raw, @as(f64, REFRESH_MIN_MS), @as(f64, REFRESH_MAX_MS));
+    return @intFromFloat(clamped);
+}
 /// Computes idle activity state. Focused windows are always active; unfocused windows enter
 /// `.idle` after `IDLE_THRESHOLD_MS` without input and return to `.active` immediately on input.
 pub fn activity_of(visibility: Visibility, last_input_ms: u64, now_ms: u64) Activity {
@@ -73,8 +83,7 @@ pub fn delay(
     return delay_with_activity(visibility, .active, last_present_ms, now_ms, schedule, pending);
 }
 
-/// Activity-aware frame pacing: throttles unfocused idle redraws and resumes immediately on focus
-/// or input.
+/// Activity-aware frame pacing at the default 60 Hz refresh interval.
 pub fn delay_with_activity(
     visibility: Visibility,
     activity: Activity,
@@ -83,14 +92,38 @@ pub fn delay_with_activity(
     schedule: Schedule,
     pending: Pending,
 ) ?u32 {
+    return delay_for_refresh(
+        visibility,
+        activity,
+        last_present_ms,
+        now_ms,
+        schedule,
+        pending,
+        HOST_INTERVAL_MS,
+    );
+}
+
+/// Activity- and display-refresh-aware frame pacing. Focused host bursts pace at `refresh_ms`
+/// (clamped to `4..16 ms`), decorative timers keep their own scheduled wake deadlines, and
+/// unfocused windows keep the 33 ms / 250 ms throttling floor.
+pub fn delay_for_refresh(
+    visibility: Visibility,
+    activity: Activity,
+    last_present_ms: ?u64,
+    now_ms: u64,
+    schedule: Schedule,
+    pending: Pending,
+    refresh_ms: u64,
+) ?u32 {
     if (visibility == .hidden) return null;
+    const host_interval = std.math.clamp(refresh_ms, REFRESH_MIN_MS, REFRESH_MAX_MS);
     const timer = schedule.timeout_ms(now_ms);
     const work: u32 = if (schedule.input) 0 else switch (pending) {
         .now => 0,
         // A stream of deltas draws once per display refresh, or earlier when a timer is due.
         .host => @min(
-            timer orelse HOST_INTERVAL_MS,
-            since_present(last_present_ms, now_ms, HOST_INTERVAL_MS),
+            timer orelse @as(u32, @intCast(host_interval)),
+            since_present(last_present_ms, now_ms, host_interval),
         ),
         .none => timer orelse return null,
     };
@@ -101,7 +134,6 @@ pub fn delay_with_activity(
     };
     return @max(work, since_present(last_present_ms, now_ms, interval));
 }
-/// The milliseconds until `interval_ms` has passed since the last present; 0 before the first.
 fn since_present(last_present_ms: ?u64, now_ms: u64, interval_ms: u64) u32 {
     const last = last_present_ms orelse return 0;
     const remaining = (last +| interval_ms) -| now_ms;
@@ -169,4 +201,43 @@ test "window pacing: idle background throttles and resumes on focus or input" {
         @as(?u32, 0),
         delay_with_activity(.focused, .idle, 100, 110, .{ .input = true }, .now),
     );
+}
+
+test "window pacing: dynamic display refresh clamps to 4..16 ms and keeps 33 ms decorative pacing" {
+    const expect = std.testing.expectEqual;
+    try expect(@as(u64, 8), refresh_ms_for_hz(120.0));
+    try expect(@as(u64, 16), refresh_ms_for_hz(60.0));
+    try expect(@as(u64, 7), refresh_ms_for_hz(144.0));
+    try expect(@as(u64, 4), refresh_ms_for_hz(240.0));
+    try expect(@as(u64, 4), refresh_ms_for_hz(500.0));
+    try expect(@as(u64, 16), refresh_ms_for_hz(30.0));
+    try expect(@as(u64, 16), refresh_ms_for_hz(0.0));
+    try expect(@as(u64, 16), refresh_ms_for_hz(-120.0));
+    try expect(@as(u64, 16), refresh_ms_for_hz(std.math.nan(f32)));
+
+    // 120 Hz display (8 ms): focused host burst wakes at 8 ms after last present.
+    const hz120 = refresh_ms_for_hz(120.0);
+    try expect(@as(?u32, 8), delay_for_refresh(.focused, .active, 100, 100, .{}, .host, hz120));
+    try expect(@as(?u32, 3), delay_for_refresh(.focused, .active, 100, 105, .{}, .host, hz120));
+    try expect(@as(?u32, 0), delay_for_refresh(.focused, .active, 100, 108, .{}, .host, hz120));
+
+    // Decorative animations keep their 33 ms scheduled deadline even on a 120 Hz display.
+    const decor: Schedule = .{ .wake_at_ms = 133 };
+    try expect(@as(?u32, 33), delay_for_refresh(.focused, .active, 100, 100, decor, .none, hz120));
+
+    // Unfocused windows keep the 33 ms floor even on a 120 Hz display.
+    try expect(@as(?u32, 33), delay_for_refresh(.background, .active, 100, 100, .{}, .host, hz120));
+
+    // Interactive refresh requests pace at 8 ms at 120 Hz and 16 ms at 60 Hz.
+    const frame_refresh: ymui.command.Frame = .{
+        .metrics = .pixels(.{ .width = 800, .height = 600 }, 1),
+        .commands = &.{},
+        .data = &.{},
+        .text = "",
+        .refresh = @src(),
+    };
+    const fast = Schedule.after_frame_interval(&frame_refresh, 100, hz120);
+    try expect(@as(?u64, 108), fast.wake_at_ms);
+    const slow = Schedule.after_frame_interval(&frame_refresh, 100, refresh_ms_for_hz(60.0));
+    try expect(@as(?u64, 116), slow.wake_at_ms);
 }

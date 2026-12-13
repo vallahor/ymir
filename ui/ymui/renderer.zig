@@ -34,8 +34,10 @@ pub const Wake = union(enum) {
     timeout,
 };
 
-/// A frame that asks for the next one gets it after this interval: at most 60 frames a second.
+/// A frame that asks for the next one gets it after this interval by default (60 Hz).
 pub const FRAME_INTERVAL_MS: u64 = 16;
+/// Shortest display refresh interval supported for high-refresh displays (250 Hz).
+pub const REFRESH_INTERVAL_MIN_MS: u64 = 4;
 
 /// When a frame loop draws: after an event, when the frame's timer is due, or after the frame
 /// interval when the frame asked for the next one. Else it waits with no limit.
@@ -44,14 +46,26 @@ pub const Schedule = struct {
     input: bool = false,
 
     pub fn after_frame(frame: *const command.Frame, now_ms: u64) Schedule {
+        return after_frame_interval(frame, now_ms, FRAME_INTERVAL_MS);
+    }
+
+    pub fn after_frame_interval(
+        frame: *const command.Frame,
+        now_ms: u64,
+        refresh_ms: u64,
+    ) Schedule {
         var wake_at_ms = frame.wake_at_ms;
         if (frame.refresh != null) {
-            const next = now_ms + FRAME_INTERVAL_MS;
+            const interval = std.math.clamp(
+                refresh_ms,
+                REFRESH_INTERVAL_MIN_MS,
+                FRAME_INTERVAL_MS,
+            );
+            const next = now_ms + interval;
             wake_at_ms = if (wake_at_ms) |at| @min(at, next) else next;
         }
         return .{ .wake_at_ms = wake_at_ms };
     }
-
     pub fn due(schedule: Schedule, now_ms: u64) bool {
         if (schedule.input) return true;
         const at = schedule.wake_at_ms orelse return false;
@@ -118,6 +132,10 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
                 renderer.title_inset()
             else
                 0,
+            .pointer_position = if (@hasDecl(@TypeOf(renderer.*), "latest_pointer"))
+                renderer.latest_pointer()
+            else
+                null,
         });
         const observed = @hasDecl(@TypeOf(renderer.*), "zone_start");
         const start = if (observed) renderer.zone_start() else {};
@@ -127,7 +145,6 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
                 context.cancel(ctx);
                 return err;
             }
-            // A full element budget must not end the program: the frame draws what fits.
             context.close_overflowed(ctx);
             log_overflow(ctx);
         };

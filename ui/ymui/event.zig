@@ -213,6 +213,20 @@ pub const EventList = struct {
         try list.append(gpa, .{ .motion = motion });
     }
 
+    /// Consecutive wheel events with the same modifiers coalesce into one summed delta,
+    /// keeping the latest pointer position.
+    pub fn append_wheel(list: *EventList, gpa: std.mem.Allocator, wheel: Wheel) Error!void {
+        if (list.events.items.len > 0) {
+            const last = &list.events.items[list.events.items.len - 1].data;
+            if (last.* == .wheel and last.wheel.mods.eql(wheel.mods)) {
+                last.wheel.delta.x += wheel.delta.x;
+                last.wheel.delta.y += wheel.delta.y;
+                last.wheel.position = wheel.position;
+                return;
+            }
+        }
+        try list.append(gpa, .{ .wheel = wheel });
+    }
     /// Copy text into the list; the span names it in later events.
     pub fn append_text(
         list: *EventList,
@@ -369,6 +383,34 @@ test "the event list keeps the last of the motions in a row with one button and 
     try testing.expectEqual(MouseButton.left, items[1].data.motion.button.?);
     try testing.expectEqual(Point{ .x = 5, .y = 5 }, items[2].data.motion.position);
     try testing.expectEqual(Point{ .x = 6, .y = 6 }, items[4].data.motion.position);
+}
+
+test "the event list coalesces consecutive wheel events with matching modifiers" {
+    const gpa = testing.allocator;
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    try list.append_wheel(gpa, .{ .position = .{ .x = 1, .y = 2 }, .delta = .{ .x = 0.5, .y = 1.5 } });
+    try list.append_wheel(gpa, .{ .position = .{ .x = 3, .y = 4 }, .delta = .{ .x = -0.25, .y = 2.0 } });
+    try list.append_wheel(gpa, .{
+        .position = .{ .x = 5, .y = 6 },
+        .mods = .{ .shift = true },
+        .delta = .{ .x = 1.0, .y = -3.0 },
+    });
+    try list.append_wheel(gpa, .{
+        .position = .{ .x = 7, .y = 8 },
+        .mods = .{ .shift = true },
+        .delta = .{ .x = 2.0, .y = -1.0 },
+    });
+    try list.append(gpa, .focus_lost);
+    try list.append_wheel(gpa, .{ .position = .{ .x = 9, .y = 10 }, .delta = .{ .x = 0, .y = 4 } });
+    const items = list.events.items;
+    try testing.expectEqual(4, items.len);
+    try testing.expectEqual(Point{ .x = 0.25, .y = 3.5 }, items[0].data.wheel.delta);
+    try testing.expectEqual(Point{ .x = 3, .y = 4 }, items[0].data.wheel.position);
+    try testing.expectEqual(Point{ .x = 3.0, .y = -4.0 }, items[1].data.wheel.delta);
+    try testing.expectEqual(Point{ .x = 7, .y = 8 }, items[1].data.wheel.position);
+    try testing.expect(items[1].data.wheel.mods.eql(.{ .shift = true }));
+    try testing.expectEqual(Point{ .x = 0, .y = 4 }, items[3].data.wheel.delta);
 }
 
 test "the event list refuses events past its limit" {

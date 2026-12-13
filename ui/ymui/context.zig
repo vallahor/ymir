@@ -246,8 +246,9 @@ pub const Input = struct {
     now_ms: u64 = 0,
     /// The width at the left of the top strip that the window's own buttons take (macOS).
     title_inset: f32 = 0,
+    /// Latest pointer coordinates when motion events were filtered out before the frame.
+    pointer_position: ?Point = null,
 };
-
 pub const Error = error{
     EventListFull,
     TextFull,
@@ -432,10 +433,14 @@ pub const Context = struct {
     pointer_position: Point = .{ .x = -1, .y = -1 },
     /// The pointer reads of this frame (`Probe`); `options.elements_max` of them.
     probes: std.ArrayList(Probe),
+    /// Clipped interactive hover bounds exported at `end` for OS mouse-motion filtering.
+    hover_rects_buf: std.ArrayList(Rect),
+    /// Continuous-tracking bounds exported at `end` (sliders, charts, hover cursors).
+    track_rects_buf: std.ArrayList(Rect),
+    /// True when the next frame requires every mouse motion (drag, capture, open menu, overflow).
+    motion_all_flag: bool = true,
     motion_scope: MotionScope = .probes,
     pointer_down: bool = false,
-    /// This frame is wrong (a size chosen before its input changed it): `run_frame` builds it
-    /// again at once and does not paint it.
     redo: bool = false,
     /// The modifier keys of the last key or pointer event: those held now.
     mods: event_file.Modifiers = .none,
@@ -568,6 +573,11 @@ pub const Context = struct {
         errdefer occluders.deinit(gpa);
         var probes: std.ArrayList(Probe) = try .initCapacity(gpa, options.elements_max);
         errdefer probes.deinit(gpa);
+        const hover_cap = options.elements_max + options.layers_max + 1;
+        var hover_rects_buf: std.ArrayList(Rect) = try .initCapacity(gpa, hover_cap);
+        errdefer hover_rects_buf.deinit(gpa);
+        var track_rects_buf: std.ArrayList(Rect) = try .initCapacity(gpa, options.elements_max);
+        errdefer track_rects_buf.deinit(gpa);
 
         var views = try view.Store.init(gpa);
         errdefer views.deinit(gpa);
@@ -621,6 +631,8 @@ pub const Context = struct {
             .layer_ids = layer_ids,
             .occluders = occluders,
             .probes = probes,
+            .hover_rects_buf = hover_rects_buf,
+            .track_rects_buf = track_rects_buf,
             .reduce_motion = options.reduce_motion,
             .window = window,
         };
@@ -632,6 +644,8 @@ pub const Context = struct {
         if (clay.Clay_GetCurrentContext() == ctx.clay_context) clay.Clay_SetCurrentContext(null);
         ctx.window.deinit(gpa);
         ctx.views.deinit(gpa);
+        ctx.track_rects_buf.deinit(gpa);
+        ctx.hover_rects_buf.deinit(gpa);
         ctx.probes.deinit(gpa);
         ctx.occluders.deinit(gpa);
         ctx.layer_ids.deinit(gpa);
@@ -1117,12 +1131,37 @@ pub const Context = struct {
         ctx.probes.appendAssumeCapacity(item);
     }
 
+    /// Hoverable element bounds from the last completed frame.
+    pub fn hover_rects(ctx: *const Context) []const Rect {
+        assert(!ctx.in_frame);
+        return ctx.hover_rects_buf.items;
+    }
+
+    /// True when the last completed frame requires continuous pointer tracking.
+    pub fn motion_all(ctx: *const Context) bool {
+        assert(!ctx.in_frame);
+        return ctx.motion_all_flag;
+    }
+
+    /// Motion filter snapshot exported from the last completed frame.
+    pub fn motion_filter(ctx: *const Context) command.MotionFilter {
+        assert(!ctx.in_frame);
+        return .{
+            .hover_rects = ctx.hover_rects_buf.items,
+            .track_rects = ctx.track_rects_buf.items,
+            .motion_all = ctx.motion_all_flag,
+            .mods = ctx.mods,
+            .pointer = ctx.pointer_position,
+        };
+    }
+
     /// Whether the last frame changes with `motion`: a drag, a held capture, other modifier
     /// keys, or a move that changes the answer of one of its probes.
     pub fn motion_matters(ctx: *const Context, motion: event_file.Motion) bool {
         assert(!ctx.in_frame);
         if (motion.button != null) return true;
-        if (ctx.capture != .none) return true;
+        if (ctx.capture != .none or ctx.pointer_down or ctx.drag.owner != .none) return true;
+        if (ctx.menu_open_now) return true;
         if (!motion.mods.eql(ctx.mods)) return true;
         switch (ctx.motion_scope) {
             .all => return true,
@@ -1140,7 +1179,6 @@ pub const Context = struct {
         };
         return false;
     }
-
     /// Moves the pointer with no frame, for a motion that `motion_matters` refused.
     pub fn pointer_move(ctx: *Context, motion: event_file.Motion) void {
         assert(!ctx.in_frame);
@@ -1660,6 +1698,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.text.appendSliceBounded(input.events.bytes.items) catch return error.TextFull;
     ctx.composing_at_begin = ctx.composition_len > 0;
     ctx.focus_at_begin = ctx.focus;
+    if (input.pointer_position) |pos| ctx.pointer_position = pos;
     for (events) |event| {
         switch (event.data) {
             .mouse => |mouse| {
@@ -1746,6 +1785,78 @@ fn settle_probes(ctx: *Context) void {
     }
 }
 
+fn export_motion_filter(ctx: *Context) void {
+    assert(!ctx.in_frame);
+    ctx.hover_rects_buf.clearRetainingCapacity();
+    ctx.track_rects_buf.clearRetainingCapacity();
+    var all = ctx.motion_scope == .all or ctx.capture != .none or ctx.pointer_down or
+        ctx.drag.owner != .none or ctx.menu_open_now;
+    if (!all) {
+        for (ctx.probes.items) |item| switch (item) {
+            .target => |target| {
+                const box = if (target.clip) |clip| rect_intersect(target.box, clip) else target.box;
+                if (box.width > 0 and box.height > 0) {
+                    if (ctx.hover_rects_buf.items.len == ctx.hover_rects_buf.capacity) {
+                        all = true;
+                        break;
+                    }
+                    ctx.hover_rects_buf.appendAssumeCapacity(box);
+                }
+            },
+            .box => |box| {
+                if (box.width > 0 and box.height > 0) {
+                    if (ctx.hover_rects_buf.items.len == ctx.hover_rects_buf.capacity) {
+                        all = true;
+                        break;
+                    }
+                    ctx.hover_rects_buf.appendAssumeCapacity(box);
+                }
+            },
+            .track => |box| {
+                if (box.width > 0 and box.height > 0) {
+                    if (ctx.track_rects_buf.items.len == ctx.track_rects_buf.capacity) {
+                        all = true;
+                        break;
+                    }
+                    ctx.track_rects_buf.appendAssumeCapacity(box);
+                }
+            },
+        };
+    }
+    if (!all) {
+        for (ctx.occluders.items) |occ| {
+            if (occ.box.width > 0 and occ.box.height > 0) {
+                if (ctx.hover_rects_buf.items.len == ctx.hover_rects_buf.capacity) {
+                    all = true;
+                    break;
+                }
+                ctx.hover_rects_buf.appendAssumeCapacity(occ.box);
+            }
+        }
+    }
+    if (!all and (ctx.tooltip_state.phase == .visible or ctx.tooltip_state.phase == .closing)) {
+        const tip = ctx.tooltip_state.tip_box;
+        if (tip.width > 0 and tip.height > 0) {
+            if (ctx.hover_rects_buf.items.len == ctx.hover_rects_buf.capacity) {
+                all = true;
+            } else {
+                ctx.hover_rects_buf.appendAssumeCapacity(tip);
+            }
+        }
+    }
+    ctx.motion_all_flag = all;
+}
+
+fn rect_intersect(a: Rect, b: Rect) Rect {
+    const x = @max(a.x, b.x);
+    const y = @max(a.y, b.y);
+    return .{
+        .x = x,
+        .y = y,
+        .width = @max(0, @min(a.x + a.width, b.x + b.width) - x),
+        .height = @max(0, @min(a.y + a.height, b.y + b.height) - y),
+    };
+}
 pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
     return end_observed(ctx, {});
 }
@@ -1834,6 +1945,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     }
     try view.finish_frame(ctx);
     settle_probes(ctx);
+    export_motion_filter(ctx);
     ctx.scroll_claim_count = 0;
     for (ctx.scroll_entries[0..ctx.scroll_entry_count]) |entry| {
         const target = ctx.target_of(entry.wheel_id) orelse continue;
@@ -1868,6 +1980,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .text = ctx.text.items,
         .extras = ctx.extras,
         .scroll_hint = hint,
+        .motion_filter = ctx.motion_filter(),
         .source = ctx.options.theme.source,
         .caret_color = ctx.options.theme.rgba(.text),
         .refresh = ctx.refresh_source,
