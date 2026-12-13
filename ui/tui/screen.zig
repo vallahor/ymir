@@ -781,7 +781,6 @@ fn hash_row_fields(h: *std.hash.Wyhash, row: timeline.RowView) void {
             h.update(&.{2});
             h.update(std.mem.asBytes(&cmd.exit));
             h.update(std.mem.asBytes(&cmd.exclude));
-            h.update(std.mem.asBytes(&cmd.bypass));
         },
         .compaction => |comp| {
             h.update(&.{3});

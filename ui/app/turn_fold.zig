@@ -246,8 +246,7 @@ fn turn_duration_ms(timeline: *const Timeline, start: u32, end: u32) i64 {
 
 fn is_work_item(row: RowView) bool {
     return switch (row.kind) {
-        .tool_call, .file_change, .reasoning => true,
-        .command => row.detail != .command or !row.detail.command.bypass,
+        .tool_call, .command, .file_change, .reasoning => true,
         else => false,
     };
 }
@@ -389,11 +388,8 @@ fn fold_segment(
         const row_failed = row.state == .failed;
         switch (row.kind) {
             .tool_call => summary.add_with_patch(row.title, row.subject, row_failed, row.patch),
-            .command => if (row.detail != .command or !row.detail.command.bypass) {
-                summary.add("bash", row.title, row_failed);
-            },
+            .command => summary.add("bash", row.title, row_failed),
             .file_change => summary.add_with_patch("edit", row.title, row_failed, row.patch),
-            else => {},
         }
         if (is_work_item(row) or (row.kind == .agent_message and
             (row.body.len > 0 or row.extra.len > 0)))

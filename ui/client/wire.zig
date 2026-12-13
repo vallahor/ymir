@@ -549,7 +549,7 @@ pub const PolicyLogParams = struct {
 pub const PolicyLogResult = struct {
     events: []const Row = &.{},
 
-    pub const Decision = enum { deny, ask, sandbox_deny, user_bypass };
+    pub const Decision = enum { deny, ask, sandbox_deny };
     pub const Row = struct {
         call_id: []const u8,
         action: []const u8,
@@ -648,12 +648,11 @@ pub const QueueClearResult = struct {
     seq: i64,
 };
 
-/// `!cmd` runs under the policies and the sandbox; `!!cmd` (`x-ymir/bypass`) with neither.
+/// `!cmd` runs a local shell command under the session policies and sandbox.
 pub const CommandExecParams = struct {
     session: []const u8,
     command: []const u8,
     exclude: bool = false,
-    @"x-ymir/bypass": bool = false,
     client_request_id: ?[]const u8 = null,
 };
 
@@ -2157,7 +2156,6 @@ pub const CommandData = struct {
     exclude: bool = false,
     output: []const u8 = "",
     exit: ?i64 = null,
-    @"x-ymir/bypass": bool = false,
 };
 
 /// What said a notice (`NoticeData.code`): the codes a client words or places itself.

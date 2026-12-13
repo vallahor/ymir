@@ -180,10 +180,8 @@ pub const Compaction = struct {
 
 pub const Command = struct {
     exit: ?i64 = null,
-    /// `!!cmd`: kept out of the context.
+    /// Kept out of the model context.
     exclude: bool = false,
-    /// It ran with no policy check and no sandbox.
-    bypass: bool = false,
 };
 
 pub const RequestRow = struct {
@@ -874,7 +872,6 @@ pub const Timeline = struct {
                 data.detail = .{ .command = .{
                     .exit = fields.exit,
                     .exclude = fields.exclude,
-                    .bypass = fields.@"x-ymir/bypass",
                 } };
             },
             .file_change => {
@@ -1774,7 +1771,7 @@ test "timeline: a full snapshot loads items, a request item and the open request
         \\ "items":[
         \\  {"id":"i_1","kind":"user_message","status":"completed","at":"1970-01-01T01:02:00Z","data":{"text":"hi","mode":"steer","client":"c"}},
         \\  {"id":"t_a","kind":"tool_call","status":"running","data":{"tool":"bash","args":{"command":"ls"},"x-ymir/pending":true}},
-        \\  {"id":"i_2","kind":"command","status":"completed","data":{"command":"ls","output":"a","exit":0,"x-ymir/bypass":true}},
+        \\  {"id":"i_2","kind":"command","status":"completed","data":{"command":"ls","output":"a","exit":0}},
         \\  {"id":"i_3","kind":"request","status":"completed","data":{"request":{"request":"r_0","session":"s","kind":"confirm","title":"Go?"},"answer":{"request":"r_0","decision":{"value":true}}}},
         \\  {"id":"i_4","kind":"notice","status":"completed","data":{"level":"warning","text":"slow","code":"notify"}},
         \\  {"id":"i_5","kind":"file_change","status":"completed","data":{"path":"a.zig","kind":"add","diff":"+x"}}
@@ -1793,7 +1790,7 @@ test "timeline: a full snapshot loads items, a request item and the open request
     try testing.expectEqual(null, timeline.row(1).at_s);
     try testing.expectEqual(State.pending, timeline.row(1).state);
     try testing.expectEqualStrings("ls", timeline.row(2).title);
-    try testing.expectEqual(Command{ .exit = 0, .bypass = true }, timeline.row(2).detail.command);
+    try testing.expectEqual(Command{ .exit = 0 }, timeline.row(2).detail.command);
     try testing.expectEqualStrings("r_0", timeline.row(3).id);
     try testing.expectEqual(Answer.value, timeline.row(3).detail.request.answer);
     try testing.expectEqualStrings("true", timeline.text(timeline.row(3).detail.request.answer_text));
