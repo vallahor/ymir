@@ -104,8 +104,14 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "order=\"col\"|\"-col\"|{\"-col\"}; files supports kind=\"dir\" and paths=d.qid.",
         .signature = "query{from, path?, paths?, glob?, where?, select?, order?, limit?, of?, db?}",
         .example = "local r = query{from=\"sessions\", limit=10}",
-        .tags = &.{ "sql", "ast", "symbols", "files", "dirs", "json", "git", "search", "pipeline", "sessions", "ymir", "backlog" },
-        .args = &.{ "from", "path", "paths", "glob", "where", "select", "order", "limit", "of", "db" },
+        .tags = &.{
+            "sql", "ast",    "symbols",  "files",    "dirs", "json",
+            "git", "search", "pipeline", "sessions", "ymir", "backlog",
+        },
+        .args = &.{
+            "from",   "path",  "paths", "glob", "where",
+            "select", "order", "limit", "of",   "db",
+        },
     },
     .{
         .name = "read",

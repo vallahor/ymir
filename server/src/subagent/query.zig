@@ -1201,8 +1201,9 @@ const Builder = struct {
             "; relations: {s}",
             .{try builder.relations(from)},
         );
+        const MessagesScopeField = enum { run, session };
         const of_hint = if (from == .messages and
-            (std.mem.eql(u8, name, "run") or std.mem.eql(u8, name, "session")))
+            std.meta.stringToEnum(MessagesScopeField, name) != null)
             "; use of=\"<session_or_run_id>\" to read another session or run"
         else
             "";
