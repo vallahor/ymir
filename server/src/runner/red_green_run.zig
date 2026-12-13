@@ -370,7 +370,17 @@ fn one(
     if (exit != 0 and report.failures.len == 0) {
         report = try test_report.without_result(arena, report, .tests, exit, "", command, output);
     }
-    return classify_outcome(arena, format, built, test_name, report, exit, output, is_base, applied);
+    return classify_outcome(
+        arena,
+        format,
+        built,
+        test_name,
+        report,
+        exit,
+        output,
+        is_base,
+        applied,
+    );
 }
 
 pub fn classify_outcome(
@@ -604,7 +614,7 @@ test "red_green_run: classifies new-test-only-at-head, base pass, and compile-re
     );
     try testing.expect(out_pass == .green);
 
-    // 4. Zig compile error at base when head's test file was applied -> build_error; at head -> no_run.
+    // 4. Zig compile error at base with head's test file -> build_error; at head -> no_run.
     const compile_out = "server/src/x_test.zig:10:5: error: no field named 'foo'\n";
     const compile_rep = try test_report.parse(arena, .zig, compile_out);
     const out_compile_base = try classify_outcome(

@@ -1258,15 +1258,26 @@ test "checks config: discovers build.zig test steps, resolves short aliases, and
     try std.testing.expectEqualStrings("test_app", try resolve_zig_package(arena, steps, "app"));
     try std.testing.expectEqualStrings("test_gui", try resolve_zig_package(arena, steps, "gui"));
     try std.testing.expectEqualStrings("test_tui", try resolve_zig_package(arena, steps, "tui"));
-    try std.testing.expectEqualStrings("test_client", try resolve_zig_package(arena, steps, "client"));
-    try std.testing.expectEqualStrings("test_server", try resolve_zig_package(arena, steps, "server"));
+    try std.testing.expectEqualStrings(
+        "test_client",
+        try resolve_zig_package(arena, steps, "client"),
+    );
+    try std.testing.expectEqualStrings(
+        "test_server",
+        try resolve_zig_package(arena, steps, "server"),
+    );
     try std.testing.expectEqualStrings("test_ymui", try resolve_zig_package(arena, steps, "ymui"));
     // Exact step names and unknown aliases stay unchanged.
     try std.testing.expectEqualStrings("ui_test", try resolve_zig_package(arena, steps, "ui_test"));
-    try std.testing.expectEqualStrings("test_app", try resolve_zig_package(arena, steps, "test_app"));
+    try std.testing.expectEqualStrings(
+        "test_app",
+        try resolve_zig_package(arena, steps, "test_app"),
+    );
     try std.testing.expectEqualStrings("bogus", try resolve_zig_package(arena, steps, "bogus"));
-    try std.testing.expectEqualStrings("-Dui=none", try resolve_zig_package(arena, steps, "-Dui=none"));
-
+    try std.testing.expectEqualStrings(
+        "-Dui=none",
+        try resolve_zig_package(arena, steps, "-Dui=none"),
+    );
     try std.testing.expectEqualStrings("ui", missing_zig_step("error: no step named 'ui'\n").?);
     const hint_ui = try missing_step_hint(arena, io, root, &runner, "ui");
     try std.testing.expect(std.mem.find(u8, hint_ui, "Valid test steps:") != null);
@@ -1287,9 +1298,18 @@ test "checks config: discovers repo build.zig steps and notes ui-only changes fo
     const io = std.testing.io;
 
     const repo_steps = try discover_zig_steps(arena, io, ".");
-    try std.testing.expectEqualStrings("test_app", try resolve_zig_package(arena, repo_steps, "app"));
-    try std.testing.expectEqualStrings("test_gui", try resolve_zig_package(arena, repo_steps, "gui"));
-    try std.testing.expectEqualStrings("test_tui", try resolve_zig_package(arena, repo_steps, "tui"));
+    try std.testing.expectEqualStrings(
+        "test_app",
+        try resolve_zig_package(arena, repo_steps, "app"),
+    );
+    try std.testing.expectEqualStrings(
+        "test_gui",
+        try resolve_zig_package(arena, repo_steps, "gui"),
+    );
+    try std.testing.expectEqualStrings(
+        "test_tui",
+        try resolve_zig_package(arena, repo_steps, "tui"),
+    );
     try std.testing.expectEqualStrings(
         "test_client",
         try resolve_zig_package(arena, repo_steps, "client"),

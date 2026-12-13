@@ -700,7 +700,7 @@ test "red green: inferred_tests and derive_not_checked cover red->green and acce
     try testing.expectEqualStrings("zig build gui_test", nc[0]);
 }
 
-test "red green: has_explicit_green_at requires filtered passing run at HEAD and recorded_package resolves step" {
+test "red green: has_explicit_green_at and recorded_package require filtered passing runs" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

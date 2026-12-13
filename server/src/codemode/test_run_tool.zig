@@ -1320,7 +1320,12 @@ test "test run tool: zig short alias resolution, missing step hint, and inline f
         "{\"action\":\"command\",\"kind\":\"tests\",\"args\":[\"app\"]}",
     );
     try testing.expect(!cmd_app.failed);
-    const app_obj = (try std.json.parseFromSliceLeaky(std.json.Value, arena, cmd_app.text, .{})).object;
+    const app_obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        cmd_app.text,
+        .{},
+    )).object;
     try testing.expectEqualStrings("zig build test_app", text_of(app_obj, "key"));
 
     const cmd_ui = try call(
@@ -1329,7 +1334,12 @@ test "test run tool: zig short alias resolution, missing step hint, and inline f
         "{\"action\":\"command\",\"kind\":\"tests\",\"args\":[\"ui_test\"]}",
     );
     try testing.expect(!cmd_ui.failed);
-    const ui_obj = (try std.json.parseFromSliceLeaky(std.json.Value, arena, cmd_ui.text, .{})).object;
+    const ui_obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        cmd_ui.text,
+        .{},
+    )).object;
     try testing.expectEqualStrings("zig build ui_test", text_of(ui_obj, "key"));
 
     // Missing step log appends valid test steps and copy-paste Next step hint.

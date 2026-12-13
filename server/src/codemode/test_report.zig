@@ -1730,7 +1730,10 @@ test "test_report: attach_snippets covers ±10 lines for compile errors and raw 
     var content: std.ArrayList(u8) = .empty;
     for (1..31) |i| try content.print(arena, "const n_{d} = {d};\n", .{ i, i });
     try tmp.dir.createDirPath(testing.io, "src");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/compile_err.zig", .data = content.items });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "src/compile_err.zig", .data = content.items },
+    );
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
 
     const compile_failures = [_]Failure{.{
