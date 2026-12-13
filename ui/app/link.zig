@@ -588,6 +588,14 @@ pub fn load_project_draft(
     if (app.status.model().len == 0 and last.len > 0) {
         app.take_setting(.{ .key = "model", .value = .{ .string = last } });
     }
+    if (app.status.model().len == 0 and !app.palette.providers.loaded and
+        !app.palette.providers.asked and client.serves(.@"x-ymir/providers/list"))
+    {
+        provider_call(app, client, arena, project, .list) catch |err| switch (err) {
+            error.Closed, error.NotConnected => |fatal| return fatal,
+            else => {},
+        };
+    }
     if (app.status.model().len == 0 or !client.serves(.@"model/list")) return;
     client.begin_catalog_params(project_catalog_params(project)) catch |err|
         return report_with(app, client, .background, .project, .{ .method = .@"model/list" }, err);

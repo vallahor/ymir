@@ -610,3 +610,28 @@ test "home hub: day grouping, inline session search filter, and Esc start-phase 
     try testing.expectEqual(Intent.none, app.take_intent());
     try testing.expectEqual(null, app.current());
 }
+
+test "first run empty timeline: shows project, no-provider notice, and opens Providers" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const app = &screen.app;
+    const ctx = screen.ctx;
+
+    app.set_project("launch");
+    try app.switch_session("s_empty", .created);
+    app.palette.providers.loaded = true;
+    app.palette.providers.claude.known = true;
+    try screen.settle();
+
+    try testing.expect(screen.has("launch"));
+    try testing.expect(screen.has("Send a prompt to start"));
+    try testing.expect(screen.has("No model provider is set up yet"));
+    try testing.expect(ctx.find_tag("first_setup") != null);
+
+    try screen.t.click_tag(ctx, "first_setup");
+    try screen.settle();
+    try testing.expect(app.settings_window.shown);
+    try testing.expectEqual(.providers, app.settings_window.schema_page);
+    try testing.expectEqual(.composer, app.focus);
+}

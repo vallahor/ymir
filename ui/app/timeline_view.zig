@@ -319,6 +319,8 @@ pub const LineKind = enum(u8) {
     no_output,
     /// The last output line of a folded running tool.
     last_line,
+    /// Transient live progress status line of a running tool (`tool_execution_status`).
+    tool_status,
     /// A question line of an expanded `ask_user` row (`ask_pairs_block`).
     ask_question,
     /// An answer line of an expanded `ask_user` row (`ask_pairs_block`).
@@ -865,8 +867,9 @@ pub const View = struct {
     rail_go: ?u32 = null,
     /// User prompt row index requested by clicking Retry on a failed turn.
     retry_row: ?u32 = null,
+    /// Set when the user clicks "Set up a provider" inside the empty first-run timeline.
+    setup_provider_clicked: bool = false,
     /// Per-session last-seen row counts persisted across `reset()` so background updates show
-    /// the "New since" divider upon returning to a session.
     session_seen: std.ArrayList(SessionSeen) = .empty,
 
     pub const SessionSeen = struct {
@@ -1203,6 +1206,12 @@ pub const View = struct {
         return row;
     }
 
+    /// Consumes a click on the empty first-run timeline's "Set up a provider" button.
+    pub fn take_setup_provider(view: *View) bool {
+        if (!view.setup_provider_clicked) return false;
+        view.setup_provider_clicked = false;
+        return true;
+    }
     /// Whether tool `row` shows its full output ("Show all").
     /// reference: src/gui/app_tools.odin:878-881 (tool_out_full)
     pub fn tool_out_full(view: *const View, row: u32) bool {
@@ -2293,6 +2302,7 @@ pub const View = struct {
             .output_bar,
             .no_output,
             .last_line,
+            .tool_status,
             .ask_question,
             .ask_answer,
             .input_toggle,
@@ -3270,6 +3280,9 @@ pub const View = struct {
         kind: LineKind,
     ) Allocator.Error!bool {
         if (!try view.add(gpa, .{ .row = row.index, .kind = kind, .first = true })) return false;
+        if (row.state == .running and row.status_text.len > 0) {
+            if (!try view.add(gpa, .{ .row = row.index, .kind = .tool_status })) return false;
+        }
         // reference: src/gui/app_layout.odin:699-704 (folded and running: its last output line)
         if (!entry.open and row.state == .running) {
             const last = tool_row.last_line(row.body);
@@ -5082,6 +5095,10 @@ pub const DrawOptions = struct {
     /// The session runs. A subagent run read from its run folder has no runner, so its
     /// timeline names no running turn: its last turn runs while this is set.
     live: bool = false,
+    /// Show the first-run no-provider notice and "Set up a provider" button inside `draw_empty`.
+    first_run: bool = false,
+    /// Project name heading shown on the empty first-run screen when `first_run` is set.
+    first_run_project: []const u8 = "",
 };
 
 /// What `user_images` needs of the draw options.
@@ -5437,12 +5454,33 @@ fn draw_empty(
         .w(.grow).h(.{ .fixed = height }).flex_col());
     // A session whose rows draw no line (an open request: its card shows it) has started.
     const hint = if (timeline.row_count() > 0) "" else options.empty;
-    try empty_hint(ctx, options.open, height, hint);
+    if (options.first_run and ctx.metrics.unit == .pixel and timeline.row_count() == 0) {
+        var tree = elements.open(ctx);
+        defer tree.close();
+        const gap = @min(2 * ctx.metrics.line, @max(0, height - 4 * ctx.metrics.line));
+        if (gap > 0) try tree.lower(ctx, div().h(.{ .fixed = gap }));
+        if (options.first_run_project.len > 0) {
+            try tree.lower(ctx, div().w(.grow).h(.{ .fixed = ctx.metrics.line }).items_center()
+                .child(div().w(.grow).h(.grow))
+                .child(elements.text(options.first_run_project).text_role(.bold)
+                    .text_color(.strong).whitespace_nowrap())
+                .child(div().w(.grow).h(.grow)));
+        }
+        try tree.lower(ctx, div().w(.grow).h(.{ .fixed = ctx.metrics.line }).items_center()
+            .child(div().w(.grow).h(.grow))
+            .child(muted_text(hint orelse "Send a prompt to start"))
+            .child(div().w(.grow).h(.grow)));
+        try tree.lower(ctx, div().h(.{ .fixed = ctx.metrics.line * 0.6 }));
+        if (try timeline_layout.draw_first_run(ctx)) view.setup_provider_clicked = true;
+    } else {
+        try empty_hint(ctx, options.open, height, hint);
+    }
     empty_tree.end(ctx);
 }
 
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     assert(options.lines > 0);
+    view.setup_provider_clicked = false;
     view.selection.begin(ctx);
     const cells = ctx.metrics.unit == .cell;
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
@@ -9858,6 +9896,15 @@ fn draw_line(
             var plain_line: [LINE_BYTES_MAX]u8 = undefined;
             const stripped = tool_row.strip_ansi_line(visible, &plain_line);
             try tree.lower(ctx, mono_text(stripped, .faint_text));
+        },
+        .tool_status => {
+            var plain_line: [LINE_BYTES_MAX]u8 = undefined;
+            const stripped = tool_row.strip_ansi_line(row.status_text, &plain_line);
+            try tree.lower(
+                ctx,
+                elements.text(clip(stripped)).text_role(.small).text_color(.muted)
+                    .whitespace_nowrap(),
+            );
         },
         // reference: src/gui/app_tools.odin:648-660 (tool_input_block executed toggle)
         .input_toggle => {

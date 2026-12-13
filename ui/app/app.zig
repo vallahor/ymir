@@ -3829,8 +3829,10 @@ pub const App = struct {
             }
             app.show_theme(ctx);
             try app.draw_settings(ctx);
+            if (!app.settings_window.shown) ctx.focus = .none;
         } else if (settings.closed == .outside_press) {
             app.palette.close();
+            ctx.focus = .none;
         }
         const usage_modal = ymui.components.Dialog.new().inset(margin)
             .max_size(@TypeOf(app.usage_page).modal_max_size(frame_metrics))
@@ -5920,7 +5922,7 @@ pub const App = struct {
             const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
             const underlined = before == null and !app.btw_active() and empty and
                 center.timeline_lines > center.flow_lines;
-            if (try diff_view.main_strip(&app.diff, ctx, sizes, app, underlined)) {
+            if (try diff_view.main_strip(&app.diff, ctx, sizes, app, underlined, center.width)) {
                 if (!app.panels.shown(.right)) app.toggle_side(.right);
             }
             try frame_layout.pane_body_begin(ctx, @src(), !underlined);
@@ -5928,7 +5930,7 @@ pub const App = struct {
                 .size_full());
         } else if (center.cell_tab) {
             if (app.subagent_tab_count() > 0 or app.btw_tab()) {
-                if (try diff_view.main_strip(&app.diff, ctx, sizes, app, false)) {
+                if (try diff_view.main_strip(&app.diff, ctx, sizes, app, false, center.width)) {
                     if (!app.panels.shown(.right)) app.toggle_side(.right);
                 }
             } else try tabs.draw(ctx, sizes);
@@ -6054,8 +6056,16 @@ pub const App = struct {
                             .tool, .command, .file_change => false,
                             .select, .confirm, .input, .editor => app.popup_style == .modal,
                         },
-                        .notice => details[row_idx].notice.level == .@"error" and
-                            app.toasts.is_dismissed_error(body_slice),
+                        .notice => details[row_idx].notice.level == .@"error" and blk: {
+                            if (app.toasts.is_dismissed_error(body_slice)) break :blk true;
+                            var err_buf: [512]u8 = undefined;
+                            const condensed = timeline_layout.condense_error_notice(
+                                body_slice,
+                                &err_buf,
+                            );
+                            break :blk condensed.has_details and
+                                app.toasts.is_dismissed_error(condensed.summary);
+                        },
                         else => false,
                     };
                     if (should_mask) {
@@ -6100,6 +6110,10 @@ pub const App = struct {
                 f32,
                 @floatFromInt(center.timeline_lines - timeline_lines - queue_lines),
             ) * ctx.metrics.line + steer_room;
+            const show_first_run = pixels and app.current() != null and
+                app.timeline.rows.len == 0 and app.active_subagent_tab() == null and
+                !app.timeline.busy() and app.status.model().len == 0 and
+                app.palette.providers.providers_none();
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height - pixel_queue_h - pixel_other_h) else null,
@@ -6125,6 +6139,8 @@ pub const App = struct {
                     app.composer.voice
                 else
                     .off,
+                .first_run = show_first_run,
+                .first_run_project = app.project_name(),
             });
             if (app.view.older_wanted) {
                 if (app.intent == .none) {
@@ -6167,15 +6183,10 @@ pub const App = struct {
                     ctx.refresh(@src());
                 }
             }
-            if (pixels and app.current() != null and app.timeline.rows.len == 0 and
-                app.active_subagent_tab() == null and !app.ymir_starting() and
-                app.status.model().len == 0 and
-                app.palette.providers.providers_none())
-            {
-                if (try timeline_layout.draw_first_run(ctx)) {
-                    app.show_settings_window(ctx, .providers);
-                    ctx.refresh(@src());
-                }
+            if (app.view.take_setup_provider()) {
+                app.focus = .composer;
+                app.show_settings_window(ctx, .providers);
+                ctx.refresh(@src());
             }
         }
         const session = app.current() orelse "";

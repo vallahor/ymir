@@ -8763,3 +8763,62 @@ test "WORKER-SCROLL-BOTTOM: docked subagent uses panel body_height and clears bo
     try testing.expect(tail_bar.y + tail_bar.height <= status.y + 0.5);
     try testing.expect(!app.subagent_view.away);
 }
+test "timeline_view: running bash tool renders status_text and clears it on completion" {
+    const App = @import("app.zig").App;
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s1", .status = .running }});
+    try app.set_current("s1");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        alloc,
+        "{\"snapshot_seq\":1," ++
+            "\"session\":{\"id\":\"s1\",\"status\":\"running\",\"last_seq\":1}," ++
+            "\"items\":[" ++
+            "{\"id\":\"u1\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+            "\"data\":{\"text\":\"Run checks\"}}," ++
+            "{\"id\":\"b1\",\"kind\":\"tool_call\",\"status\":\"running\"," ++
+            "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"zig build test\"}}}" ++
+            "]}",
+        .{ .ignore_unknown_fields = true },
+    );
+    try app.timeline.load(alloc, snap);
+    const ev_updated = try std.json.parseFromSliceLeaky(
+        wire.Event,
+        alloc,
+        "{\"seq\":2,\"session\":\"s1\",\"type\":\"item.updated\"," ++
+            "\"data\":{\"item\":\"b1\",\"status_text\":\"Checks 1/3 · agent\"}}",
+        .{ .ignore_unknown_fields = true },
+    );
+    _ = try app.timeline.apply(alloc, ev_updated);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const collapsed_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    try testing.expectError(error.LabelNotShown, prefix_box(&collapsed_frame, "Checks 1/3"));
+
+    app.view.toggle_group(1);
+    _ = try t.settle(ctx, &app);
+    const running_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    _ = try prefix_box(&running_frame, "Checks 1/3");
+
+    const ev_done = try std.json.parseFromSliceLeaky(
+        wire.Event,
+        alloc,
+        "{\"seq\":3,\"session\":\"s1\",\"type\":\"item.completed\"," ++
+            "\"data\":{\"id\":\"b1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"data\":{\"tool\":\"bash\",\"args\":{\"command\":\"zig build test\"}," ++
+            "\"output\":\"ok\"}}}",
+        .{ .ignore_unknown_fields = true },
+    );
+    _ = try app.timeline.apply(alloc, ev_done);
+    _ = try t.settle(ctx, &app);
+    const done_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    try testing.expectError(error.LabelNotShown, prefix_box(&done_frame, "Checks 1/3"));
+}

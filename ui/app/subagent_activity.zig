@@ -1249,12 +1249,24 @@ pub fn subagent_model_label(snapshot: Snapshot, buffer: *[MODEL_LABEL_BYTES_MAX]
     return std.mem.print(buffer, "{s} · {s}", .{ model, thinking }) catch model;
 }
 
-/// Strip the provider prefix from "provider/model-id" for compact display.
-pub fn short_model_name(model: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, model, '/')) |slash| {
-        if (slash + 1 < model.len) return model[slash + 1 ..];
+/// Strip a trailing `:effort` qualifier when it matches a known `wire.SubagentEffort`.
+pub fn strip_effort_suffix(id: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, id, ':')) |colon| {
+        const suffix = id[colon + 1 ..];
+        if (std.meta.stringToEnum(wire.SubagentEffort, suffix) != null) {
+            return id[0..colon];
+        }
     }
-    return model;
+    return id;
+}
+
+/// Strip the provider prefix and trailing `:effort` qualifier from `"provider/model-id[:effort]"`.
+pub fn short_model_name(model: []const u8) []const u8 {
+    const rest = if (std.mem.indexOfScalar(u8, model, '/')) |slash|
+        if (slash + 1 < model.len) model[slash + 1 ..] else model
+    else
+        model;
+    return strip_effort_suffix(rest);
 }
 
 /// Build the sidebar hover card stats line: "model · cost · ctx 38% · 12k in / 1.1k out".
@@ -1350,11 +1362,23 @@ const BUILTIN_WINDOWS = [_]ModelEntry{
     .{ .provider = "anthropic", .id = "claude-sonnet-5-5", .ctx_window = 200_000 },
     .{ .provider = "anthropic", .id = "claude-haiku-5-5", .ctx_window = 200_000 },
     .{ .provider = "anthropic", .id = "claude-fable-5-1", .ctx_window = 200_000 },
+    .{ .provider = "anthropic", .id = "claude-opus-4-6", .ctx_window = 1_000_000 },
+    .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .ctx_window = 1_000_000 },
+    .{ .provider = "anthropic", .id = "claude-opus-4-5", .ctx_window = 200_000 },
+    .{ .provider = "anthropic", .id = "claude-sonnet-4-5", .ctx_window = 200_000 },
+    .{ .provider = "anthropic", .id = "claude-haiku-4-5", .ctx_window = 200_000 },
     .{ .provider = "openai-codex", .id = "gpt-6-luna", .ctx_window = 272_000 },
     .{ .provider = "openai-codex", .id = "gpt-6.1-sol", .ctx_window = 272_000 },
     .{ .provider = "openai-codex", .id = "gpt-6.1-terra", .ctx_window = 272_000 },
     .{ .provider = "openai-codex", .id = "gpt-6-astra", .ctx_window = 272_000 },
     .{ .provider = "openai-chatgpt", .id = "gpt-6.2-astra", .ctx_window = 272_000 },
+};
+
+const BuiltinProvider = enum {
+    anthropic,
+    claude,
+    @"claude-code",
+    @"claude-subscription",
 };
 
 /// Find a model's positive context window by exact provider and model ID inside one catalog.
@@ -1368,20 +1392,30 @@ pub fn find_model_window(models: []const ModelEntry, provider: []const u8, id: [
     return 0;
 }
 
-/// Look up the context window of `"provider/id"` across caller catalogs, then built-in fallbacks.
+/// Look up the context window of `"provider/id[:effort]"` across caller catalogs, then built-ins.
 pub fn model_window(catalogs: []const []const ModelEntry, model: []const u8) i64 {
     const slash = std.mem.indexOfScalar(u8, model, '/') orelse return 0;
     const provider = model[0..slash];
-    const id = model[slash + 1 ..];
+    const id = strip_effort_suffix(model[slash + 1 ..]);
     if (provider.len == 0 or id.len == 0) return 0;
     for (catalogs) |catalog| {
         const n = find_model_window(catalog, provider, id);
         if (n > 0) return n;
     }
-    if (std.mem.eql(u8, provider, "claude")) return 200_000;
+    if (std.meta.stringToEnum(BuiltinProvider, provider)) |builtin_provider| {
+        switch (builtin_provider) {
+            .anthropic => return find_model_window(&BUILTIN_WINDOWS, "anthropic", id),
+            .claude => {
+                const n = find_model_window(&BUILTIN_WINDOWS, "anthropic", id);
+                return if (n > 0) n else 200_000;
+            },
+            .@"claude-code", .@"claude-subscription" => {
+                return find_model_window(&BUILTIN_WINDOWS, "anthropic", id);
+            },
+        }
+    }
     return find_model_window(&BUILTIN_WINDOWS, provider, id);
 }
-
 const testing = std.testing;
 
 // reference: src/gui/app_subagent_activity.odin:26
@@ -1858,4 +1892,41 @@ test "subagent status tip: context, tokens, then the cost's total and its split"
     // No split saved (older answers): the total only.
     snapshot.output_usd = 0;
     try testing.expect(std.mem.find(u8, subagent_status_tip(snapshot, &buf), "input $") == null);
+}
+
+test "subagent_stats: short_model_name strips effort suffix, model_window resolves Claude 4.5/4.6" {
+    try testing.expectEqualStrings(
+        "claude-sonnet-4-6",
+        short_model_name("claude-subscription/claude-sonnet-4-6:high"),
+    );
+    try testing.expectEqualStrings(
+        "claude-haiku-4-5",
+        short_model_name("claude-subscription/claude-haiku-4-5"),
+    );
+    // Non-effort colon tags (e.g. Ollama quantization) are preserved.
+    try testing.expectEqualStrings(
+        "qwen2.5-coder:7b",
+        short_model_name("ollama/qwen2.5-coder:7b"),
+    );
+    try testing.expectEqual(
+        @as(i64, 1_000_000),
+        model_window(&.{}, "claude-subscription/claude-sonnet-4-6:high"),
+    );
+    try testing.expectEqual(
+        @as(i64, 200_000),
+        model_window(&.{}, "claude-subscription/claude-haiku-4-5"),
+    );
+    var buf: [STATS_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings(
+        "claude-sonnet-4-6 · reported $0.42 · ctx 8% · 12k in / 1.1k out",
+        subagent_stats_line(.{
+            .model = "claude-subscription/claude-sonnet-4-6:high",
+            .cost = 0.42,
+            .cost_kind = .reported,
+            .ctx_tokens = 76_000,
+            .ctx_window = model_window(&.{}, "claude-subscription/claude-sonnet-4-6:high"),
+            .input = 12_345,
+            .output = 1_100,
+        }, &buf),
+    );
 }
