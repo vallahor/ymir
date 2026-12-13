@@ -417,12 +417,10 @@ pub fn decode(
                 try self.emit_ready(arena, &events);
             }
         },
-        .prompt => {
-            try self.decode_prompt_result(arena, res, &events);
-        },
-        .steer_prompt => {
+        .prompt, .steer_prompt => {
+            try self.decode_prompt_usage(arena, res, &events);
             if (!self.has_pending_prompt()) {
-                try self.decode_prompt_result(arena, res, &events);
+                try self.decode_prompt_stop(arena, res, &events);
             }
         },
     }
@@ -763,38 +761,45 @@ fn emit_ready(
     });
 }
 
-fn decode_prompt_result(
+fn decode_prompt_usage(
+    self: *AcpAdapter,
+    arena: Allocator,
+    res: std.json.Value,
+    events: *std.ArrayList(wire.Event),
+) Allocator.Error!void {
+    _ = self;
+    const u = wire.json_field(res, "usage") orelse return;
+    const inp = wire.json_optional_u64(u, "inputTokens");
+    const out = wire.json_optional_u64(u, "outputTokens");
+    const cr = wire.json_optional_u64(u, "cachedReadTokens");
+    const cw = wire.json_optional_u64(u, "cachedWriteTokens");
+    const th = wire.json_optional_u64(u, "thoughtTokens");
+    try events.append(arena, .{
+        .usage = .{
+            .input = inp orelse 0,
+            .output = out orelse 0,
+            .cache_read = cr orelse 0,
+            .cache_write = cw orelse 0,
+            .thought = th orelse 0,
+            .cost = 0,
+            .reported = .{
+                .input = inp != null,
+                .output = out != null,
+                .cache_read = cr != null,
+                .cache_write = cw != null,
+                .thought = th != null,
+            },
+        },
+    });
+}
+
+fn decode_prompt_stop(
     self: *AcpAdapter,
     arena: Allocator,
     res: std.json.Value,
     events: *std.ArrayList(wire.Event),
 ) Allocator.Error!void {
     self.clear_tools();
-    if (wire.json_field(res, "usage")) |u| {
-        const inp = wire.json_optional_u64(u, "inputTokens");
-        const out = wire.json_optional_u64(u, "outputTokens");
-        const cr = wire.json_optional_u64(u, "cachedReadTokens");
-        const cw = wire.json_optional_u64(u, "cachedWriteTokens");
-        const th = wire.json_optional_u64(u, "thoughtTokens");
-        try events.append(arena, .{
-            .usage = .{
-                .input = inp orelse 0,
-                .output = out orelse 0,
-                .cache_read = cr orelse 0,
-                .cache_write = cw orelse 0,
-                .thought = th orelse 0,
-                .cost = 0,
-                .reported = .{
-                    .input = inp != null,
-                    .output = out != null,
-                    .cache_read = cr != null,
-                    .cache_write = cw != null,
-                    .thought = th != null,
-                },
-            },
-        });
-    }
-
     const sr_str = wire.json_str(res, "stopReason");
     const sr = std.meta.stringToEnum(StopReasonWire, sr_str) orelse .end_turn;
     switch (sr) {
@@ -889,7 +894,7 @@ fn decode_error_response(
                 self.ready_deferred = false;
                 try self.append_session_new(arena, replies);
             }
-            if (kind == .prompt) {
+            if ((kind == .prompt or kind == .steer_prompt) and !self.has_pending_prompt()) {
                 try events.append(arena, .{
                     .turn_end = .{ .stop = .@"error", .message = CONVERSATION_LOST_ERROR },
                 });
@@ -912,19 +917,20 @@ fn decode_error_response(
                 .err = .{ .class = .fatal, .message = display },
             });
         },
-        .prompt => {
-            self.clear_tools();
-            try events.append(arena, .{
-                .turn_end = .{ .stop = .@"error", .message = display },
-            });
-        },
-        .steer_prompt => {
-            if (code == METHOD_NOT_FOUND_CODE) {
+        .prompt, .steer_prompt => {
+            if (kind == .steer_prompt and code == METHOD_NOT_FOUND_CODE) {
                 self.supports_mid_turn_steer = false;
             }
-            try events.append(arena, .{
-                .err = .{ .class = .turn, .message = display },
-            });
+            if (!self.has_pending_prompt()) {
+                self.clear_tools();
+                try events.append(arena, .{
+                    .turn_end = .{ .stop = .@"error", .message = display },
+                });
+            } else {
+                try events.append(arena, .{
+                    .err = .{ .class = .turn, .message = display },
+                });
+            }
         },
         .set_model, .set_level => {
             try events.append(arena, .{
@@ -1049,7 +1055,7 @@ fn apply_initialize_capabilities(self: *AcpAdapter, res: std.json.Value) void {
 fn has_pending_prompt(self: *const AcpAdapter) bool {
     var it = self.pending_calls.valueIterator();
     while (it.next()) |kind| {
-        if (kind.* == .prompt) return true;
+        if (kind.* == .prompt or kind.* == .steer_prompt) return true;
     }
     return false;
 }
@@ -1999,6 +2005,102 @@ test "wire_acp: native mid-turn steer tracks steer_prompt without ending main tu
     );
     try testing.expectEqual(@as(usize, 1), main_res.events.len);
     try testing.expectEqual(wire.TurnStop.end_turn, main_res.events[0].turn_end.stop);
+}
+
+test "wire_acp: prompt completing before steer_prompt keeps turn open until last prompt ends" {
+    var adapter = try AcpAdapter.init(testing.allocator, DEFAULT_TOOL_NAME, DEFAULT_LOGIN_HINT);
+    defer adapter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = try adapter.encode(arena, .{ .start = .{ .cwd = "/repo" } });
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1," ++
+            "\"agentCapabilities\":{\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":true}}}}," ++
+            "\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.5.30\"}}}",
+    );
+    _ = try adapter.decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}");
+
+    // Start main prompt, open a tool, then send two mid-turn steers.
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "initial" }} } });
+    const prompt_id = adapter.next_id;
+    _ = try adapter.decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\"," ++
+            "\"name\":\"mcp_ymir_codemode\",\"status\":\"in_progress\"}}}",
+    );
+    _ = try adapter.encode(arena, .{ .steer = .{ .blocks = &.{.{ .text = "steer 1" }} } });
+    const steer1_id = adapter.next_id;
+    _ = try adapter.encode(arena, .{ .steer = .{ .blocks = &.{.{ .text = "steer 2" }} } });
+    const steer2_id = adapter.next_id;
+
+    // Antigravity resolves the original prompt first (with partial usage) while steers run.
+    const p1_out = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"," ++
+                "\"usage\":{{\"inputTokens\":100,\"outputTokens\":20}}}}}}",
+            .{prompt_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), p1_out.events.len);
+    try testing.expectEqual(@as(u64, 100), p1_out.events[0].usage.input);
+    try testing.expect(adapter.open_tools.contains("c1"));
+
+    // First steer resolves while second steer is still pending: still no turn_end.
+    const s1_out = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+            .{steer1_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 0), s1_out.events.len);
+
+    // Final steer completes: now turn_end fires and open tools clear.
+    const s2_out = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+            .{steer2_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), s2_out.events.len);
+    try testing.expectEqual(wire.TurnStop.end_turn, s2_out.events[0].turn_end.stop);
+    try testing.expectEqual(@as(usize, 0), adapter.open_tools.count());
+
+    // If main prompt finishes first and the sole remaining steer errors, emit turn_end error.
+    _ = try adapter.encode(arena, .{ .prompt = .{ .blocks = &.{.{ .text = "second" }} } });
+    const p2_id = adapter.next_id;
+    _ = try adapter.encode(arena, .{ .steer = .{ .blocks = &.{.{ .text = "failing steer" }} } });
+    const s3_id = adapter.next_id;
+    const p2_out = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+            .{p2_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 0), p2_out.events.len);
+    const s3_err = try adapter.decode(
+        arena,
+        try std.fmt.allocPrint(
+            arena,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"boom\"}}}}",
+            .{s3_id},
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), s3_err.events.len);
+    try testing.expectEqual(wire.TurnStop.@"error", s3_err.events[0].turn_end.stop);
+    try testing.expectEqualStrings("boom", s3_err.events[0].turn_end.message);
 }
 
 test "wire_acp: toolSummary is stripped from rawInput while preserving other fields" {

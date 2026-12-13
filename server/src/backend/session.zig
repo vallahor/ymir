@@ -888,7 +888,6 @@ pub fn steer_with_options(
                 !self.mcp_tool_in_flight and
                 self.state == .in_turn)
             {
-                defer owned.deinit(self.gpa);
                 var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                 defer arena_state.deinit();
                 const arena = arena_state.allocator();
@@ -897,9 +896,17 @@ pub fn steer_with_options(
                 const out = try self.adapter.encode(arena, .{
                     .steer = .{ .id = owned.id, .blocks = wire_blocks },
                 });
-                try self.send_lines(out.lines);
-                try self.handle_adapter_events(out.events);
-                return;
+                if (out.lines.len > 0) {
+                    const user_plain = try owned.plain_text(arena);
+                    if (user_plain.len > 0) {
+                        try self.append_record_parts(&.{ "User (mid-turn steer): ", user_plain });
+                    }
+                    owned.deinit(self.gpa);
+                    try self.send_lines(out.lines);
+                    try self.handle_adapter_events(out.events);
+                    return;
+                }
+                self.acp_native_steer = false;
             }
             // Rule 2 (ACP / Codex app-server):
             // Non-urgent notices and queued follow-ups stay queued for MCP piggyback or
@@ -3617,4 +3624,70 @@ test "backend_session: acp native mid-turn steer sends directly unless mcp tool 
     // Child exit resets acp_native_steer.
     try sess.on_exit(1, null, "crash");
     try testing.expect(!sess.acp_native_steer);
+}
+
+test "backend_session: acp native steer survives prompt resolving before steer_prompt" {
+    const golden = @embedFile("testdata/antigravity/session.jsonl");
+    const desc = test_descriptor(.acp);
+
+    var child = FakeChild.init(testing.allocator);
+    defer child.deinit();
+    var acp = try AcpAdapter.init(
+        testing.allocator,
+        AcpAdapter.DEFAULT_TOOL_NAME,
+        AcpAdapter.DEFAULT_LOGIN_HINT,
+    );
+    defer acp.deinit();
+    var sess = try Session.init(
+        testing.allocator,
+        &desc,
+        WireAdapter.from_acp(&acp),
+        child.ops(),
+        .{ .rules_block = "[ymir-rules]" },
+    );
+    defer sess.deinit();
+
+    try sess.open();
+    var lines = std.mem.splitScalar(u8, golden, '\n');
+    try sess.on_line(lines.next().?);
+    try sess.on_line(lines.next().?);
+    try testing.expect(sess.acp_native_steer);
+
+    try sess.prompt("p1", &.{.{ .text = "main task" }});
+    const prompt_id = acp.next_id;
+    try sess.steer("s1", &.{.{ .text = "also close host when empty" }});
+    const steer_id = acp.next_id;
+
+    // Antigravity resolves the initial prompt RPC immediately when steer arrives.
+    var buf: [160]u8 = undefined;
+    const p1_done = std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+        .{prompt_id},
+    ) catch unreachable;
+    try sess.on_line(p1_done);
+    try testing.expectEqual(State.in_turn, sess.state);
+
+    // Subsequent streaming text still belongs to the active turn until steer_prompt resolves.
+    try sess.on_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"," ++
+            "\"update\":{\"sessionUpdate\":\"agent_message_chunk\"," ++
+            "\"content\":{\"type\":\"text\",\"text\":\"continuing\"}}}}",
+    );
+    try testing.expectEqual(State.in_turn, sess.state);
+
+    const steer_done = std.fmt.bufPrint(
+        &buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"stopReason\":\"end_turn\"}}}}",
+        .{steer_id},
+    ) catch unreachable;
+    try sess.on_line(steer_done);
+    try testing.expectEqual(State.ready, sess.state);
+
+    // If adapter disables native steer (e.g. -32601), session queues instead of dropping.
+    acp.supports_mid_turn_steer = false;
+    try sess.prompt("p2", &.{.{ .text = "next task" }});
+    try sess.steer("s2", &.{.{ .text = "fallback queued" }});
+    try testing.expect(!sess.acp_native_steer);
+    try testing.expectEqual(@as(usize, 1), sess.steer_queue_len());
 }
