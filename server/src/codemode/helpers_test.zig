@@ -4738,7 +4738,7 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
         // A value without a name is refused before the field check.
         .{
             .source = "return select(2, pcall(probe, {'b'}))",
-            .text = "probe: every argument needs a name, as in {path=\"a\", offset=10}; a " ++
+            .text = "probe: every argument needs a name, as in {path=\"a\", lines={1, 10}}; a " ++
                 "value without name= was given",
             .calls = "",
         },

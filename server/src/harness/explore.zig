@@ -963,8 +963,8 @@ fn block_targets(
         }
         if (n <= d.last) try b.print(
             arena,
-            "[{d} more lines: read{{path={f},offset={d},limit={d}}}]\n",
-            .{ d.last - n + 1, quoted(d.path), n, d.last - n + 1 },
+            "[{d} more lines: read{{path={f},lines={{{d},{d}}}}}]\n",
+            .{ d.last - n + 1, quoted(d.path), n, d.last },
         );
     }
     if (handoff) try uses(arena, &b, context, &cache, resolved.items, used.items, stop);
@@ -1146,8 +1146,8 @@ fn uses(
             try one.print(arena, "{d}: {s}\n", .{ n, try cut(arena, lines[n - 1]) });
         if (last < d.last) try one.print(
             arena,
-            "[{d} more lines: read{{path={f},offset={d},limit={d}}}]\n",
-            .{ d.last - last, quoted(d.path), last + 1, d.last - last },
+            "[{d} more lines: read{{path={f},lines={{{d},{d}}}}}]\n",
+            .{ d.last - last, quoted(d.path), last + 1, d.last },
         );
         if (group.items.len + one.items.len > USES_BYTES) continue;
         try group.appendSlice(arena, one.items);

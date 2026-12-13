@@ -485,7 +485,7 @@ test "lsp tool: definition includes docs, body and a bounded read hint" {
     , try std.mem.concat(arena, u8, &.{
         "long.zig:2:4: fn alpha() void {\n    /// Explain alpha.\n",
         try std.mem.concat(arena, u8, &visible),
-        "    … 2 more lines to 44 (read path=long.zig offset=43)",
+        "    … 2 more lines to 44 (read{path=\"long.zig\", lines={43, 44}})",
     }));
 }
 

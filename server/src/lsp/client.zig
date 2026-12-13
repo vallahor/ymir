@@ -3296,9 +3296,11 @@ fn write_body(
         for (lines[line..shown]) |text|
             try out.print(arena, "    {s}\n", .{std.mem.trimEnd(u8, text, &std.ascii.whitespace)});
     }
-    if (last > shown) try out.print(arena, "    … {d} more lines to {d} (read path={s} offset={d})\n", .{
-        last - shown, last, path, shown + 1,
-    });
+    if (last > shown) try out.print(
+        arena,
+        "    … {d} more lines to {d} (read{{path=\"{s}\", lines={{{d}, {d}}}}})\n",
+        .{ last - shown, last, path, shown + 1, last },
+    );
 }
 
 fn write_reference_summary(

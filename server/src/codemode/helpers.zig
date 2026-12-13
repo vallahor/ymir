@@ -2976,8 +2976,8 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     ).kind == .nil) {
         t = try paths_table(ev, t);
     } else if (is_table(ev, t) and at(ev, t.u.t, 1).kind != .nil) {
-        const why = "check: every argument needs a name, as in {path=\"a\", offset=10}; a value " ++
-            "without name= was given";
+        const why = "check: every argument needs a name, as in {path=\"a\", lines={1, 10}}; " ++
+            "a value without name= was given";
         return lib.ret3(
             ev,
             value.FALSE,

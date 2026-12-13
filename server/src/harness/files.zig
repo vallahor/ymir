@@ -311,7 +311,7 @@ fn oversized_read(
 ) error{OutOfMemory}!Result {
     return fail(arena, "{s} is {d} bytes, over the {d} of read{{whole=true}}, nothing read: " ++
         "stream it with for l, n in lines(path) do ... end (any size), or page it with " ++
-        "read{{path=..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
+        "read{{path=..., lines={{a, b}}}}", .{ shown_path, size, RAW_BYTES_MAX });
 }
 
 /// A page starts at a line, or at the byte given by the page before it.
@@ -1179,8 +1179,8 @@ fn write_page(
     );
     const last = first + @as(u32, @intCast(lines.len)) -| 1;
     if (cut) try w.print(
-        "[output cut at {d} bytes; read on with offset={d}]\n",
-        .{ READ_TEXT_MAX, last + 1 },
+        "[output cut at {d} bytes; read on with lines={{{d}, {d}}}]\n",
+        .{ READ_TEXT_MAX, last + 1, total },
     );
 }
 

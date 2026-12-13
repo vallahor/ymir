@@ -1496,7 +1496,7 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     );
     try r.go("read{'a'}", r.opts());
     try testing.expectEqualStrings(
-        "[script error]\nread: every argument needs a name, as in {path=\"a\", offset=10}; " ++
+        "[script error]\nread: every argument needs a name, as in {path=\"a\", lines={1, 10}}; " ++
             "a value without name= was given",
         r.result.text,
     );

@@ -349,7 +349,7 @@ fn narrow(
         try label(w, part);
         try w.writeAll("; read known line ranges with read{path=");
         try lua_string(w, part);
-        return w.writeAll(",offset=N,limit=M}");
+        return w.writeAll(",lines={a,b}}");
     }
     var call: std.json.ObjectMap = .empty;
     try call.put(arena, "path", .{ .string = part });

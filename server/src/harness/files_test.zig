@@ -521,7 +521,7 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     try testing.expect(over.failed);
     try testing.expectEqualStrings("big.txt is 8388609 bytes, over the 8388608 of " ++
         "read{whole=true}, nothing read: stream it with for l, n in lines(path) do ... end " ++
-        "(any size), or page it with read{path=..., offset=N, limit=M}", over.text);
+        "(any size), or page it with read{path=..., lines={a, b}}", over.text);
     const gone = try fixture.call(read, "{\"path\":\"qqqq.txt\"}", false);
     try testing.expect(gone.failed);
     try testing.expectEqualStrings("cannot read qqqq.txt: Not_Exist\nNearest folder that " ++
@@ -2105,8 +2105,7 @@ test "harness files: internal byte reads return bounded pieces and the file size
     try testing.expect(refused.failed);
     try testing.expectEqualStrings("large.bin is 8388609 bytes, over the 8388608 of read{whole=true}, " ++
         "nothing read: stream it with for l, n in lines(path) do ... end (any size), " ++
-        "or page it with read{path=..., offset=N, limit=M}", refused.text);
-    try fixture.put(".env", "refused bytes");
+        "or page it with read{path=..., lines={a, b}}", refused.text);
     fixture.context.library_root = fixture.context.root;
     fixture.context.library_name = "lib";
     fixture.context.library_scope = .{ .context = &fixture, .check = struct {
@@ -4057,7 +4056,7 @@ test "harness files: grep with few hits returns definition bodies under a line c
     try testing.expect(!cut.failed);
     try testing.expect(std.mem.find(u8, cut.text, "big · src/long.zig:1-83 · 83 lines") != null);
     const want_cut = "[cut at 60 lines: lines 1-60 shown, 23 of 83 left out; " ++
-        "read on with offset=61]";
+        "read on with lines={61, 83}]";
     try testing.expect(std.mem.find(u8, cut.text, want_cut) != null);
 }
 

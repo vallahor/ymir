@@ -3752,7 +3752,7 @@ fn call_fields(
     }
     if (fields.kind == .table) {
         if (!named_only(ev, fields.u.t)) return eval.throw(ev, try ev.arena.print(
-            "{s}: every argument needs a name, as in {{path=\"a\", offset=10}}; a value " ++
+            "{s}: every argument needs a name, as in {{path=\"a\", lines={{1, 10}}}}; a value " ++
                 "without name= was given",
             .{name},
         ));

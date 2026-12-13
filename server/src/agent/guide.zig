@@ -1725,8 +1725,8 @@ fn format_combined_reads(
                 w.print(", lines={{{d}, {d}}}}})", .{ s.first, s.last }) catch
                     return error.OutOfMemory;
             } else if (s.first > 0) {
-                w.print(", offset={d}}})", .{s.first}) catch return error.OutOfMemory;
-            } else if (s.symbol.len > 0) {
+                w.print(", lines={{{d}, {d}}}}})", .{ s.first, s.first + 99 }) catch
+                    return error.OutOfMemory;
                 w.writeAll(", symbol=") catch return error.OutOfMemory;
                 quote(w, s.symbol) catch return error.OutOfMemory;
                 w.writeAll("})") catch return error.OutOfMemory;

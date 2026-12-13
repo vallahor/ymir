@@ -486,9 +486,10 @@ fn where_body(
     if (item.first <= last) for (item.first..last + 1) |line| {
         try out.print("{d:>6}\t{s}\n", .{ line, lines[line - 1] });
     };
-    if (last < item.last) try out.print("  [{d} more lines: read{{path={f}, offset={d}}}]\n", .{
-        item.last - last, std.json.fmt(item.path, .{}), last + 1,
-    });
+    if (last < item.last) try out.print(
+        "  [{d} more lines: read{{path={f}, lines={{{d}, {d}}}}}]\n",
+        .{ item.last - last, std.json.fmt(item.path, .{}), last + 1, item.last },
+    );
 }
 
 fn plural(count: usize) []const u8 {

@@ -106,14 +106,13 @@ pub fn fill(
             row.role.?,
         },
     );
+    const first_line = evidence.items[0].line;
     row.next_read = try arena.print(
-        "read{{path={f},offset={d},limit=160}}",
+        "read{{path={f},lines={{{d},{d}}}}}",
         .{
-            std.json.fmt(
-                shown,
-                .{},
-            ),
-            evidence.items[0].line,
+            std.json.fmt(shown, .{}),
+            first_line,
+            first_line + 159,
         },
     );
 }

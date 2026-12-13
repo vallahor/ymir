@@ -1782,7 +1782,7 @@ test "read defs: a byte cut names the total and the next offset, a long line its
     try testing.expect(!page.failed);
     try testing.expect(std.mem.find(u8, page.text, " of 1000\ntext[") != null);
     try testing.expect(
-        std.mem.find(u8, page.text, "[output cut at 51200 bytes; read on with offset=") != null,
+        std.mem.find(u8, page.text, "[output cut at 51200 bytes; read on with lines={") != null,
     );
     const long = try arena.alloc(u8, 3000);
     @memset(long, 'z');
@@ -2164,7 +2164,7 @@ test "read defs: a symbol read stops at the 50 KB cap after the line that crosse
     const result = try fixture.call(files.read, "{\"path\":\"big.py\",\"symbol\":\"huge\"}", false);
     try testing.expect(std.mem.endsWith(u8, result.text, "\n   901\t    x = 'padding padding " ++
         "padding padding padding'\n[cut at the 50 KB read cap: lines 3-901 shown, 1102 of 2001 " ++
-        "left out; read on with offset=902]\n"));
+        "left out; read on with lines={902, 2003}]\n"));
     data.clearRetainingCapacity();
     try data.appendSlice(testing.allocator, "package big\n\nhuge :: proc() {\n");
     for (0..2000) |_|
@@ -2176,7 +2176,7 @@ test "read defs: a symbol read stops at the 50 KB cap after the line that crosse
     try fixture.put("big.odin", data.items);
     const odin = try fixture.call(files.read, "{\"path\":\"big.odin\",\"symbol\":\"huge\"}", false);
     try testing.expect(std.mem.endsWith(u8, odin.text, "\n[cut at the 50 KB read cap: lines " ++
-        "3-933 shown, 1071 of 2002 left out; read on with offset=934]\n"));
+        "3-933 shown, 1071 of 2002 left out; read on with lines={934, 2004}]\n"));
 }
 
 test "read defs: a folder symbol found in a file without a grammar ends with the grammar hint" {

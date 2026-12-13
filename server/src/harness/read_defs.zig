@@ -2167,8 +2167,8 @@ fn write_body_cut_cap(
     end: u32,
 ) Writer.Error!void {
     try w.print("[cut at the {d} KB read cap: lines {d}-{d} shown, {d} of {d} left out; " ++
-        "read on with offset={d}]\n", .{
-        cap_bytes / 1024, first, last, end - last, end - first + 1, last + 1,
+        "read on with lines={{{d}, {d}}}]\n", .{
+        cap_bytes / 1024, first, last, end - last, end - first + 1, last + 1, end,
     });
 }
 
@@ -2180,8 +2180,8 @@ fn write_body_line_cut(
     end: u32,
 ) Writer.Error!void {
     try w.print("[cut at {d} lines: lines {d}-{d} shown, {d} of {d} left out; " ++
-        "read on with offset={d}]\n", .{
-        cap_lines, first, last, end - last, end - first + 1, last + 1,
+        "read on with lines={{{d}, {d}}}]\n", .{
+        cap_lines, first, last, end - last, end - first + 1, last + 1, end,
     });
 }
 

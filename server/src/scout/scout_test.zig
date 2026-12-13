@@ -512,7 +512,7 @@ test "scout query: quote narrow and continue on the public single-file route" {
     const expected = "Retention: unavailable\nh (occurrences): no_match; partial\n" ++
         "  Stopped: scan byte bound; 0 files searched; no match here does not establish " ++
         "absence. Not searched: big.odin (1 file). Next: no narrower scope than big.odin; " ++
-        "read known line ranges with read{path=\"big.odin\",offset=N,limit=M}\n";
+        "read known line ranges with read{path=\"big.odin\",lines={a,b}}\n";
     for ([_][]const u8{ name, absolute }) |path| {
         const request = try arena.print(
             "{{\"path\":{f},\"queries\":[" ++
@@ -2569,7 +2569,7 @@ test "scout inventory: declarations cite measured source and stop before the nex
     try testing.expect(std.mem.find(u8, got.text, server) != null);
     try expect_line(got.text, "  1-1 section target");
     try expect_line(got.text, "  1-1 [source; implementation role inferred] # target");
-    try expect_line(got.text, "  [next: read{path=\"src/readme.md\",offset=1,limit=160}]");
+    try expect_line(got.text, "  [next: read{path=\"src/readme.md\",lines={1,160}}]");
     const obj = (try std.json.parseFromSliceLeaky(Value, arena, got.details_json, .{})).object;
     try testing.expect(obj.get("more").?.bool);
     try testing.expectEqual(1, obj.get("next").?.object.get("offset").?.integer);

@@ -70,8 +70,8 @@ const MODEL_SCRIPT =
     \\local r = read{path="greet.py"}
     \\if tostring(r):find("GREETING", 1, true) then text("READ-" .. "OK") end
     \\
-++ "edit{path=\"greet.py\", old=[[GREETING = 'hello']], " ++
-    "new=[[GREETING = 'hello, smoke']]}\n" ++
+++ "edit{path=\"greet.py\", lines={1, 1}, " ++
+    "replace=[[GREETING = 'hello, smoke']]}\n" ++
     \\text(run{cmd="echo BASH-$((6*7))"})
     \\
 ;

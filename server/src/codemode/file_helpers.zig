@@ -28,7 +28,7 @@ pub const READ_WHOLE_MAX: usize = 1 << 20;
 pub fn over_whole(arena: Allocator, path: []const u8, size: usize) Allocator.Error![]const u8 {
     return arena.print(
         "{s} is {d} bytes: over the {d} limit of a whole read; page it with " ++
-            "read{{path=..., offset=N}}",
+            "read{{path=..., lines={{a, b}}}}",
         .{ path, size, READ_WHOLE_MAX },
     );
 }

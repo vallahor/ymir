@@ -1095,7 +1095,7 @@ fn format_combination_error(
         .zero_offset => std.fmt.allocPrint(
             arena,
             "Error: incompatible read option: offset must be >= 1 (1-based line number).\n" ++
-                "Next step: pass offset=1 or lines={{1, 100}}.",
+                "Next step: pass lines={{1, 100}}.",
             .{},
         ),
         .zero_limit => std.fmt.allocPrint(
@@ -1163,8 +1163,8 @@ fn format_combination_error(
         .match_with_mode => |mode_name| std.fmt.allocPrint(
             arena,
             "Error: incompatible read options: match=\"...\" cannot be combined with {s}.\n" ++
-                "Next step: use read{{path=\"...\", match=\"...\"}} (optionally with tail=N, " ++
-                "offset=N, limit=N, or match_regex=true).",
+                "Next step: pick one read mode (whole=true, json=true, jsonl=true, " ++
+                "lines={{a, b}}, tail=N, or match_regex=true).",
             .{mode_name},
         ),
     };
@@ -1894,8 +1894,8 @@ fn run_symbol(
         const note = try std.fmt.allocPrint(
             arena,
             "[truncated symbol output]\n" ++
-                "Next step: read{{path=\"{s}\", offset={d}, limit=200}} for full lines.\n",
-            .{ loaded.display_path, first_line },
+                "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} for full lines.\n",
+            .{ loaded.display_path, first_line, first_line + 199 },
         );
         try out.appendSlice(arena, note);
     }

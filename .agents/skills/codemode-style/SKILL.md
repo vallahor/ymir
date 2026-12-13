@@ -117,7 +117,7 @@ Count: read-after-read calls; grep ops.
 Wrong (a range that ends inside the function, then a second call for the rest):
 
 ```lua
-text(read{path="server/src/agent/guide.zig", offset=745, limit=40})
+text(read{path="server/src/agent/guide.zig", lines={745, 784}})
 ```
 
 Right:
@@ -211,7 +211,7 @@ if #g.rows > 5 then text("(" .. #g.rows - 5 .. " more)") end
 ```
 
 Keep failures, exit codes, completeness flags and log paths in the output. Never hide a failure
-to save bytes. A read stops at 51,200 bytes and says "read on with offset="; ask for the symbol
+to save bytes. A read stops at 51,200 bytes and says "read on with lines="; ask for the symbol
 or the range, do not print the file in parts.
 
 Why: Baseline: 77 calls returned more than 16 KB.
@@ -222,31 +222,29 @@ Count: calls over 16 KB.
 
 <a id="cm7"></a>
 
-### CM7. Edit with the exact text; put all edits of a file in one `edits` list
+### CM7. Edit by line position; put all edits of a file in one `edits` list
 
-Wrong (`= 1` is in two lines; nothing is written, and the call is spent):
+Wrong (guessing text or sending separate edit calls for the same file):
 
 ```lua
-edit{path=p, old="= 1", new="= 2"}
--- edit 1: old is found more than once in <path>. Expand old with exact surrounding
--- context until it is unique.
+edit{path=p, lines={10, 10}, replace="limit = 8"}
+edit{path=p, lines={24, 24}, replace="retry = 3"}
 ```
 
-Right (whole lines, copied from a read of this session; the list is checked before a write):
+Right (inclusive line numbers from a read of this session; the list is checked before a write):
 
 ```lua
 edit{path=p, edits={
-  {old="limit = 1", new="limit = 8"},
-  {old="retry = 1", new="retry = 3"},
+  {lines={10, 10}, replace="limit = 8"},
+  {lines={24, 24}, replace="retry = 3"},
 }}
 ```
 
 Exception: the same change in many files goes to multi-file `edit{glob|paths|qid, find, with,
 steps?, expect=N}`, where N comes from the scope, not from a first dry run.
 
-Why: a refused edit writes nothing and costs a call. Copy `old` from the newest read or from
-the "[current text]" block after a fold, never from memory. No baseline number separates this
-fault from the other errors.
+Why: a refused edit writes nothing and costs a call. Use inclusive line numbers from a read in
+this session (or `line=N, before|after=...` for inserts); never edit lines you did not read.
 
 Count: error %.
 
@@ -259,7 +257,7 @@ Wrong: call 1 edits, call 2 runs the tests for 30 s and finds a compile error.
 Right (edit, then the type check, and stop on a problem):
 
 ```lua
-edit{path=p, edits={{old="limit = 1", new="limit = 8"}}}
+edit{path=p, edits={{lines={10, 10}, replace="limit = 8"}}}
 local ok, report = check{paths={p}}
 text(report)
 if not ok then return end

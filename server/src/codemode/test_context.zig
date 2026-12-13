@@ -576,9 +576,10 @@ fn test_body(
             const kept = source.lines[def.first - 1 ..][0..@min(count, BODY_LINES_MAX)];
             const body = try std.mem.join(arena, "\n", kept);
             if (count <= BODY_LINES_MAX) return body;
-            return try arena.print("{s}\n[cut: {d} of {d} lines; read path={s} offset={d}]", .{
-                body, BODY_LINES_MAX, count, path, def.first + BODY_LINES_MAX,
-            });
+            return try arena.print(
+                "{s}\n[cut: {d} of {d} lines; read{{path=\"{s}\", lines={{{d}, {d}}}}}]",
+                .{ body, BODY_LINES_MAX, count, path, def.first + BODY_LINES_MAX, def.last },
+            );
         }
     }
     return "";
