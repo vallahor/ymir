@@ -629,7 +629,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
     }
     // The host's default mode until the project has its own, as the draft footer shows it.
     const mode = if (status.current[status_file.MODE_SETTING] == null)
-        "Auto · sandbox"
+        "Auto"
     else
         status.access_label();
     var access_buffer: [ACCESS_LABEL_BYTES_MAX]u8 = undefined;

@@ -49,8 +49,8 @@ scissor_end 0,0 0x0
 scissor_start 32,9 21x1
 text 33,9 19x1 role=small color=muted "claude-sonnet-4-5 ▾"
 scissor_end 0,0 0x0
-scissor_start 76,9 18x1
-text 77,9 16x1 role=small color=muted "Auto · sandbox ▾"
+scissor_start 86,9 8x1
+text 87,9 6x1 role=small color=muted "Auto ▾"
 scissor_end 0,0 0x0
 scissor_start 95,9 1x1
 text 95,9 1x1 role=ui color=muted "♪" icon=mic

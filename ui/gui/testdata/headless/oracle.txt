@@ -3,7 +3,7 @@
 # Shown, it is in Ask mode. The session free again ("oracle_end") and the oracle idle: it goes, its copy deleted.
 size 1400 900
 wait "Parser refactored." 5000
-wait "=Auto · sandbox ▾" 3000
+wait "=Auto ▾" 3000
 expect-not "=Oracle"
 agent {"type":"agent_start"}
 # An old uncorrelated event must not fall back to Main's raw transcript.
@@ -16,8 +16,8 @@ agent-expect get_messages 3000
 # Tab visibility precedes the correlated import identity ACK and parsed history.
 oracle-ready 5000
 # the screen stays on Main
-expect "=Auto · sandbox ▾"
-expect-not "=Ask · sandbox ▾"
+expect "=Auto ▾"
+expect-not "=Ask ▾"
 # the call it gets, in the background (its history is kept: shown, the call is there)
 agent-bg fork {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"[ymir oracle] You are the oracle of the main session.\n\n#7 from yw_9 (a call: answer with msg reply id 7):\nWhich API?"}],"timestamp":1761700000005,"ymirNotice":true}}
 agent-bg fork {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[ymir oracle] You are the oracle of the main session.\n\n#7 from yw_9 (a call: answer with msg reply id 7):\nWhich API?"}],"timestamp":1761700000005,"ymirNotice":true}}
@@ -26,12 +26,12 @@ agent-bg fork {"type":"agent_start"}
 agent-bg fork {"type":"extension_ui_request","id":"q1","method":"confirm","title":"Allow edit?","message":"src/a.odin"}
 wait "=Oracle: needs you" 3000
 click "=Oracle: needs you"
-wait "=Ask · sandbox ▾" 3000
+wait "=Ask ▾" 3000
 expect "Allow edit?"
 # the call it answers names its subagent
 expect "yw_9 · Message → me"
 click "=Main"
-wait "=Auto · sandbox ▾" 3000
+wait "=Auto ▾" 3000
 # a second oracle event while it runs: no second oracle
 agent-oracle main
 wait 300
@@ -53,5 +53,5 @@ wait 500
 expect "=Oracle"
 click "=Main"
 wait-gone "=Oracle" 3000
-wait "=Auto · sandbox ▾" 3000
+wait "=Auto ▾" 3000
 quit

@@ -174,7 +174,7 @@ test "start view: the access chip opens the security choice before the start" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    try testing.expect(screen.has("\"Auto · sandbox ▾\""));
+    try testing.expect(screen.has("\"Auto ▾\""));
     try testing.expect(try screen.in_start_view("access"));
     try screen.t.click_tag(screen.ctx, "access");
     try screen.settle();

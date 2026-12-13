@@ -120,7 +120,6 @@ const Section = enum(u8) {
     inference,
     model_tools,
     permissions,
-    isolation,
     libraries,
     grammars,
     host,
@@ -129,7 +128,7 @@ const Section = enum(u8) {
         return switch (section) {
             .defaults, .reasoning, .invocation, .files => .general,
             .inference, .model_tools => .models,
-            .permissions, .isolation => .security,
+            .permissions => .security,
             .libraries => .projects,
             .colors => .appearance,
             .grammars, .host => .advanced,
@@ -145,7 +144,6 @@ const Section = enum(u8) {
             .inference => "Model selection",
             .reasoning => "Reasoning",
             .permissions => "Permissions",
-            .isolation => "Shell isolation",
             .invocation => "Tool calls",
             .files => "Search",
             .colors => "Colors",
@@ -156,15 +154,19 @@ const Section = enum(u8) {
 
 /// A key of the schema that Settings knows by name; the order is the order of the rows in a
 /// section. `other` is a key the server added later: it shows under Host settings.
+const HiddenKey = enum { sandbox, sandbox_level, sandbox_net, sandbox_bash };
+
+/// Returns true for retired host setting keys that no longer appear in Settings or palette.
+pub fn is_hidden_key(key: []const u8) bool {
+    return std.meta.stringToEnum(HiddenKey, key) != null;
+}
+
 pub const Field = enum {
     model,
     fallback,
     thinking,
     effort_escalate,
     mode,
-    sandbox,
-    sandbox_net,
-    sandbox_bash,
     tools_mode,
     codemode_preferred,
     codemode_stream,
@@ -175,13 +177,13 @@ pub const Field = enum {
     auto_download,
     grammar_offer,
     other,
+    hidden,
 
     fn section(field: Field) Section {
         return switch (field) {
             .model, .fallback => .inference,
             .thinking, .effort_escalate => .reasoning,
             .mode => .permissions,
-            .sandbox, .sandbox_net, .sandbox_bash => .isolation,
             .session_start => .defaults,
             .roots_file => .libraries,
             .tools_mode => .model_tools,
@@ -189,10 +191,9 @@ pub const Field = enum {
             .search => .files,
             .auto_download, .grammar_offer => .grammars,
             .theme => .colors,
-            .other => .host,
+            .other, .hidden => .host,
         };
     }
-
     fn title(field: Field, key: []const u8) []const u8 {
         return switch (field) {
             .model => "Default model",
@@ -200,10 +201,6 @@ pub const Field = enum {
             .thinking => "Thinking", // src/i18n/i18n.odin:2064 (set_thinking)
             .effort_escalate => "Increase effort after a failure",
             .mode => "Approval mode",
-            // src/i18n/i18n.odin:1862, :1864 and :1876
-            .sandbox => "OS sandbox for bash",
-            .sandbox_net => "Sandbox network",
-            .sandbox_bash => "Bash without asking in the sandbox",
             .tools_mode => "Tools",
             .codemode_preferred => "Prefer codemode",
             .codemode_stream => "Streamed codemode", // src/gui/app_settings.odin:415
@@ -213,7 +210,7 @@ pub const Field = enum {
             .auto_download => "Download missing grammars",
             .grammar_offer => "Offer grammar installation",
             .theme => "Color theme",
-            .other => key,
+            .other, .hidden => key,
         };
     }
 
@@ -232,19 +229,6 @@ pub const Field = enum {
                 "effort level up: on where the prompt cache keeps, force always, off never.",
             .mode => "What asks: read-only denies writes, ask asks for every action that is " ++
                 "not a read inside the workspace, auto and full allow all.",
-            // src/i18n/i18n.odin:1863, :1865 and :1877
-            .sandbox => "The agent's shells and what they start write only to the project, " ++
-                "its worktrees, the temp folder and tool caches, and cannot read ~/.ssh or " ++
-                "ymir's credentials (macOS: sandbox-exec; Linux: bwrap when installed; " ++
-                "Windows: none yet). In Ask mode, bash then runs without asking as the next " ++
-                "setting says",
-            .sandbox_net => "What the sandboxed shells may reach (Linux: Localhost is the " ++
-                "sandbox's own loopback)",
-            .sandbox_bash => "Ask mode, when a command really runs inside the OS sandbox: All " ++
-                "runs every bash command without the approval card, Read-only only commands " ++
-                "that only read, Ask shows the card as before. The hard locks still block; " ++
-                "without a sandbox every command asks",
-            // src/i18n/i18n.odin:2082
             .tools_mode => "What the model gets: every tool and codemode, or codemode alone " ++
                 "(every tool stays callable in its scripts). A change applies from the next " ++
                 "request; the model's prompt cache is written again once",
@@ -266,7 +250,7 @@ pub const Field = enum {
             .grammar_offer => "Whether the client offers the missing tree-sitter grammars of " ++
                 "the project's languages when it opens the project.",
             .theme => "The color theme of the clients.",
-            .other => "",
+            .other, .hidden => "",
         };
     }
 };
@@ -284,6 +268,10 @@ pub const Catalog = struct {
         var catalog: Catalog = .{};
         var sections: std.EnumSet(Section) = .empty;
         for (schema.slice(), 0..) |*entry, index| {
+            if (is_hidden_key(entry.key())) {
+                catalog.fields[index] = .hidden;
+                continue;
+            }
             const field = std.meta.stringToEnum(Field, entry.key()) orelse .other;
             catalog.fields[index] = field;
             sections.insert(field.section());
@@ -305,7 +293,7 @@ pub const Catalog = struct {
     /// order of the schema.
     fn append_rows(catalog: *Catalog, count: u8, section: Section) void {
         for (std.enums.values(Field)) |wanted| {
-            if (wanted.section() != section) continue;
+            if (wanted == .hidden or wanted.section() != section) continue;
             for (catalog.fields[0..count], 0..) |field, index| {
                 if (field == wanted) catalog.append(.{ .row = @intCast(index) });
             }
@@ -448,10 +436,7 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .models, .title = "Tools", .key = "row:Tools" },
     .{ .page = .models, .title = "Model prices", .key = "row:Model prices" },
     .{ .page = .security, .title = "Approval mode", .key = "row:Approval mode" },
-    .{ .page = .security, .title = "OS sandbox for bash", .key = "row:OS sandbox for bash" },
-    .{ .page = .security, .title = "Sandbox network", .key = "row:Sandbox network" },
     .{ .page = .code_checks, .title = "Checks", .key = "row:Checks" },
-    .{ .page = .status_bar, .title = "Default status row", .key = "row:Default status row" },
     .{ .page = .github, .title = "GitHub token", .key = "row:GitHub token" },
     .{ .page = .storage, .title = "Worktrees", .key = "Worktrees" },
     .{ .page = null, .title = "ymir", .key = "row:ymir" },

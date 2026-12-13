@@ -57,7 +57,7 @@ expect-not "=Beta task" #3
 expect "=Beta task"
 expect-not "=Alpha task" #2
 click "=Main"
-wait "=Auto · sandbox ▾" 3000
+wait "=Auto ▾" 3000
 expect-order "/btw" "Beta task"
 expect-not "=Alpha task" #2
 # Oracle is fixed immediately after Main, before /btw and subagent tabs.
@@ -69,10 +69,10 @@ wait "=Oracle" 3000
 agent-expect get_messages 3000
 expect-order "Oracle" "/btw" "Beta task"
 click "=Oracle" #2  # the strip's (#1: the sidebar row, above)
-wait "=Ask · sandbox ▾" 3000
+wait "=Ask ▾" 3000
 expect-order "Oracle" "/btw" "Beta task"
 click "=/btw"
-wait "=Auto · sandbox ▾" 3000
+wait "=Auto ▾" 3000
 expect "=Oracle"
 # after all these visits of the /btw, still one row for the session (a /btw copy is no session)
 expect-not "refactor the p…" #2

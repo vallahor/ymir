@@ -21,8 +21,7 @@ pub const Error = client_file.timeline.Error || client_file.client.Error || erro
 
 pub const PROMPT_BYTES_MAX = Editor.BYTES_MAX;
 /// The settings the footer shows.
-const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "tools_mode", "theme", "sandbox" };
-
+const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "tools_mode", "theme" };
 /// The session that the launch opens: until it loads, its failure ends the program.
 pub const StartState = enum { opening, open, failed };
 
@@ -52,7 +51,6 @@ const COMMAND_ITEM_BYTES_MAX = 128;
 const MODE = status_file.MODE_SETTING;
 const EFFORT = status_file.THINKING_SETTING;
 const TOOLS_MODE = status_file.setting_index("tools_mode").?;
-const SANDBOX = status_file.SANDBOX_SETTING;
 const usage_format = client_file.usage_format;
 const BRANCH_BYTES_MAX = 128;
 const MODE_NAMES = status_file.SETTINGS[MODE].values;
@@ -329,13 +327,6 @@ pub fn tools_mode(app: *const App) ToolsMode {
     const name = app.status.value_name(TOOLS_MODE) orelse return .codemode;
     return std.meta.stringToEnum(ToolsMode, name) orelse .codemode;
 }
-
-pub fn sandbox_off(app: *const App) bool {
-    const SandboxVal = enum { on, off };
-    const name = app.status.value_name(SANDBOX) orelse return false;
-    return std.meta.stringToEnum(SandboxVal, name) == .off;
-}
-
 pub fn is_full_mode(app: *const App) bool {
     return app.status.current[MODE] == @backingInt(status_file.Mode.full);
 }

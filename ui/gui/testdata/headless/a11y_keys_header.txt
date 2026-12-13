@@ -16,5 +16,5 @@ type "mode: read"
 wait "Actions"
 key enter
 agent-expect prompt 2000 "/ymir-mode read-only"
-wait "Read-only · sandbox ▾"
+wait "Read-only ▾"
 quit

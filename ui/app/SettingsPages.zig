@@ -708,7 +708,7 @@ pub fn draw_security_local(ctx: *Context, cs: *ClientSettings) Error!void {
     try controls.note(
         ctx,
         @src(),
-        "These are pattern checks on what the agent asks for: best effort, not a sandbox. " ++
+        "These are pattern checks on what the agent asks for: best effort. " ++
             "A determined command can get around them.",
         .{ .tag = "set_locks_note", .color = .warning, .gap_bottom = 0 },
     );

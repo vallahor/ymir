@@ -3,9 +3,9 @@
 # tools/fake_provider with the ARGS of the "# real" line; YMIR_HEADLESS_APP picks the app folder).
 # Approval: in Ask mode the model's write call (real_approval.rules) waits for the user; Approve runs it and the turn ends.
 wait "Send a prompt to start"
-click "Auto · sandbox"
+click "Auto"
 click "=Ask"
-wait "Ask · sandbox"
+wait "Ask"
 type "make out.txt"
 key enter
 wait "Allow write?" 20000

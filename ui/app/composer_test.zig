@@ -1310,15 +1310,14 @@ test "prompt footer: only clipped model and access chips explain their full labe
     const name = "a-long-configured-model-name-for-the-chip";
     const app = &screen.app;
     app.take_setting(.{ .key = "model", .value = .{ .string = name } });
-    app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
-    app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
+    app.take_setting(.{ .key = "mode", .value = .{ .string = "full" } });
     try screen.settle();
     try hover(&screen, "access");
     try testing.expectEqual(null, screen.ctx.tooltip_request);
     screen.t.frame_metrics.size.width = 420;
     try screen.settle();
     try expect_tip(&screen, "model", name ++ " ▾");
-    try expect_tip(&screen, "access", "Auto · sandbox ▾");
+    try expect_tip(&screen, "access", "Full access ▾");
 }
 
 test "app composer: a cut notice has its full tooltip and can be dismissed" {
@@ -1771,7 +1770,7 @@ test "composer record: align the live footer controls at both densities" {
         try testing.expectEqual(11, send.x - (mic.x + mic.width));
         try testing.expectEqual(card.x + card.width - 22, send.center().x);
         const name = "claude-sonnet-4-5 · high ▾";
-        const mode = "Auto · sandbox ▾";
+        const mode = "Auto ▾";
         try expect_footer_ink(ctx, model, name, .none, .muted);
         try expect_footer_ink(ctx, access, mode, .none, .muted);
         try expect_footer_ink(ctx, attach, "", .paperclip, .muted);
@@ -1779,7 +1778,7 @@ test "composer record: align the live footer controls at both densities" {
         try expect_footer_ink(ctx, send, "", .arrow_up, .surface);
         // The testing font has a seven-point advance for the small role.
         try testing.expectEqual(16 + 7 * 26 + 2 / density, model.width);
-        try testing.expectEqual(16 + 7 * 16 + 2 / density, access.width);
+        try testing.expectEqual(16 + 7 * 6 + 2 / density, access.width);
         try expect_record(&screen, "color=off radius=pill tag=send");
         app.composer.voice = .off;
         try screen.settle();
@@ -1941,7 +1940,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try testing.expectEqualStrings("mode", mode.key);
     try testing.expectEqualStrings("ask", mode.value.string);
     app.take_setting(.{ .key = "mode", .value = mode.value });
-    try testing.expectEqualStrings("Ask · sandbox", app.status.access_label());
+    try testing.expectEqualStrings("Ask", app.status.access_label());
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
     try testing.expectEqual(app_file.Intent.none, app.take_intent());

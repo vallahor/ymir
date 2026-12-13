@@ -2,7 +2,7 @@
 # The host has no session until the first send. Save the launch choices to the project.
 size 1400 900
 wait "=Start chat"
-expect "Auto · sandbox ▾"
+expect "Auto ▾"
 expect "Select model ▾"
 expect-not "Open a main session to change its settings"
 key cmd+,
@@ -12,10 +12,10 @@ click "=Appearance"
 wait "=Display"
 expect-not "Open a main session to change its settings"
 key escape
-click "Auto · sandbox ▾"
+click "Auto ▾"
 wait "=Ask"
 click "=Ask"
-wait "Ask · sandbox ▾"
+wait "Ask ▾"
 expect "=Start chat"
 click "Select model ▾"
 wait "=m"
@@ -35,7 +35,7 @@ key enter
 wait "=PONG" 20000
 idle 30000
 expect "=First prompt with project settings"
-expect "Ask · sandbox ▾"
+expect "Ask ▾"
 # The session owns the Thinking choice; the project source is no longer shown.
 expect "=m · adaptive ▾"
 expect-not "Send a prompt to start"

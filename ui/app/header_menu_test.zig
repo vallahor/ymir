@@ -285,8 +285,7 @@ test "header menus: keyboard wraps model list and drives mode menu with draft ke
     try testing.expectEqualStrings("read-only", mw1.value.string);
     app.status.set_setting(.{ .key = "mode", .value = mw1.value });
     _ = try t.settle(ctx, &app);
-    try testing.expect(std.mem.find(u8, t.recorded(), "Read-only · sandbox ▾") != null);
-
+    try testing.expect(std.mem.find(u8, t.recorded(), "Read-only ▾") != null);
     // Mode menu by keys: End (Full access), Up (Auto), Enter.
     try t.click_tag(ctx, "access");
     _ = try t.settle(ctx, &app);
@@ -302,8 +301,7 @@ test "header menus: keyboard wraps model list and drives mode menu with draft ke
     app.status.set_setting(.{ .key = "mode", .value = mw2.value });
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Full access") == null);
-    try testing.expect(std.mem.find(u8, t.recorded(), "Auto · sandbox ▾") != null);
-
+    try testing.expect(std.mem.find(u8, t.recorded(), "Auto ▾") != null);
     // Enter with mode menu open and nothing lit picks nothing and preserves composer "draft".
     try t.write_text("draft");
     _ = try t.settle(ctx, &app);

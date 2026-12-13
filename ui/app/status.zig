@@ -405,13 +405,7 @@ pub const Status = struct {
     pub fn access_label(status: *const Status) []const u8 {
         const index = status.current[MODE_SETTING] orelse return "Access";
         const mode: Mode = @fromBackingInt(index);
-        return switch (mode) {
-            inline else => |each| switch (status.current[SANDBOX_SETTING] orelse 2) {
-                0 => MODE_NAMES[@backingInt(each)] ++ " · sandbox",
-                1 => MODE_NAMES[@backingInt(each)] ++ " · no sandbox",
-                else => MODE_NAMES[@backingInt(each)],
-            },
-        };
+        return MODE_NAMES[@backingInt(mode)];
     }
 
     /// Updates Full-access highlight timing; returns the wake deadline when quiet and active.
@@ -450,7 +444,7 @@ pub const Status = struct {
             .ok => {},
         }
         const label = if (project_draft and status.current[MODE_SETTING] == null)
-            "Auto · sandbox"
+            "Auto"
         else
             status.access_label();
         return .{

@@ -2,7 +2,7 @@
 # of another session's queued row (they were one list for all sessions, so rows picked up each other's images).
 size 1400 900
 wait "Parser refactored." 5000
-wait "=Auto · sandbox ▾" 3000
+wait "=Auto ▾" 3000
 type "start"
 key enter
 agent-expect prompt

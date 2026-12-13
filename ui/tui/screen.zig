@@ -2605,7 +2605,6 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     var chips_buf: [128]u8 = undefined;
     var cw: Writer = .fixed(&chips_buf);
     buf_write(&cw, mode_text);
-    if (app.sandbox_off()) buf_write(&cw, "  sandbox:off");
     if (app.tools_mode() == .all) buf_write(&cw, "  tools:all");
     if (app.busy) buf_write(&cw, "  running");
     const chips_width = lines.measure(cw.buffered());
@@ -2646,12 +2645,7 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
             .fg = if (is_full_mode) lines.palette.warning else lines.palette.muted,
             .bg = bg,
         }, false);
-        if (app.sandbox_off()) {
-            try lines.put("  ", .{ .bg = bg }, false);
-            try lines.put("sandbox:off", .{ .fg = lines.palette.warning, .bg = bg }, false);
-        }
         if (app.tools_mode() == .all) {
-            try lines.put("  ", .{ .bg = bg }, false);
             try lines.put("tools:all", .{ .fg = lines.palette.warning, .bg = bg }, false);
         }
         if (app.busy) {

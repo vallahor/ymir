@@ -1305,17 +1305,10 @@ pub const Window = struct {
             else
                 try window.schema_rows(ctx, palette, status, page),
             .security => blk: {
+                _ = sandbox_view;
                 const schema_action = try window.schema_rows(ctx, palette, status, page);
                 if (pixel) try SettingsPages.draw_security_local(ctx, client_settings);
-                const sandbox_action: ?Action = if (pixel)
-                    if (try sandbox_view.draw(
-                        ctx,
-                        subagent_opts.project_root.len > 0 or main_session,
-                        main_session,
-                    )) |edit| .{ .chosen = .{ .sandbox = edit } } else null
-                else
-                    null;
-                break :blk schema_action orelse sandbox_action;
+                break :blk schema_action;
             },
             .models => blk: {
                 // src/gui/app_settings_models.odin:27: no listed model, a warning note first.
@@ -1483,7 +1476,6 @@ pub const Window = struct {
                     .tag(if (anchored) "settings_anchor" else "settings_section")
                     .show(ctx, @src()),
                 .row => |row| {
-                    if (sandbox_row_hidden(palette, row)) continue;
                     const action = try window.schema_row_with_dir(
                         ctx,
                         palette,
@@ -2207,20 +2199,6 @@ fn page_dirty(palette: *const Palette, page: Page) bool {
         if (entry.dirty()) return true;
     }
     return false;
-}
-
-/// The network and bash rows show only with the sandbox on (src/gui/app_settings.odin:544, :549).
-fn sandbox_row_hidden(palette: *const Palette, row: u8) bool {
-    switch (palette.catalog.field_of(row)) {
-        .sandbox_net, .sandbox_bash => {},
-        else => return false,
-    }
-    const at = palette.schema.find("sandbox") orelse return false;
-    const entry = &palette.schema.entries[at];
-    const values = status_file.SETTINGS[entry.known].values;
-    const current = value_index(values, entry.value()) orelse
-        value_index(values, entry.default()) orelse return false;
-    return current == value_index(values, "off");
 }
 
 /// The description of the mode in force (src/gui/app_header.odin:73; texts:

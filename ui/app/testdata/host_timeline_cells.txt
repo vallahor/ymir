@@ -38,8 +38,8 @@ scissor_end 0,0 0x0
 scissor_start 4,13 5x1
 text 5,13 3x1 role=small color=muted "m ▾"
 scissor_end 0,0 0x0
-scissor_start 56,13 18x1
-text 57,13 16x1 role=small color=muted "Auto · sandbox ▾"
+scissor_start 66,13 8x1
+text 67,13 6x1 role=small color=muted "Auto ▾"
 scissor_end 0,0 0x0
 scissor_start 75,13 1x1
 text 75,13 1x1 role=ui color=muted "♪" icon=mic

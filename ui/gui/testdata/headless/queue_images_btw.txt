@@ -2,7 +2,7 @@
 # composer (the image used to be stashed with Main's draft and the question went without it).
 size 1400 900
 wait "Parser refactored." 5000
-wait "=Auto · sandbox ▾" 3000
+wait "=Auto ▾" 3000
 type "/btw what is "
 drop testdata/headless/dot.png
 key enter

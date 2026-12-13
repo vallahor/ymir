@@ -808,17 +808,20 @@ pub const Palette = struct {
         };
     }
 
-    /// A row per setting of the schema list.
+    /// A row per visible setting of the schema list.
     fn setting_rows(palette: *const Palette, status: *const Status, rows_out: []Row) usize {
         assert(rows_out.len >= palette.schema.len);
+        var count: usize = 0;
         for (palette.schema.slice(), 0..) |*entry, index| {
-            rows_out[index] = .{
+            if (settings_index.is_hidden_key(entry.key())) continue;
+            rows_out[count] = .{
                 .label = entry.key(),
                 .detail = palette.value_text(@intCast(index), status),
                 .action = .{ .open = @intCast(index) },
             };
+            count += 1;
         }
-        return palette.schema.len;
+        return count;
     }
 
     /// The rows of the level that shows, which the filter keeps, the better match first; rows
@@ -3012,11 +3015,18 @@ test "palette: the top rows are the commands, the skills as skill:NAME and the o
     palette.schema.take("search", .{ .string = "rg" });
     status.set_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
     const listed = palette.rows(&status, &buffer);
-    try testing.expectEqual(schema_file.KNOWN.len, listed.len);
+    var visible_count: usize = 0;
+    for (schema_file.KNOWN.slice()) |*known| {
+        if (!settings_index.is_hidden_key(known.key())) visible_count += 1;
+    }
+    try testing.expectEqual(visible_count, listed.len);
     try testing.expectEqualStrings("model", listed[0].label);
     try testing.expectEqualStrings("fake/one", listed[0].detail);
-    const search = palette.schema.find("search").?;
-    try testing.expectEqualStrings("rg", listed[search].detail);
+    var search_detail: ?[]const u8 = null;
+    for (listed) |row| {
+        if (std.mem.eql(u8, row.label, "search")) search_detail = row.detail;
+    }
+    try testing.expectEqualStrings("rg", search_detail.?);
 }
 
 test "palette: the better match first; a tie keeps the list order" {
@@ -3507,7 +3517,7 @@ test "palette: the mode chip marks the current mode and writes the selected mode
     var status: Status = .{};
     status.set_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
     status.set_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
-    try testing.expectEqualStrings("Auto · sandbox", status.access_label());
+    try testing.expectEqualStrings("Auto", status.access_label());
     palette.open_footer(.access);
     var buffer: [ROWS_MAX]Row = undefined;
     const rows = palette.rows(&status, &buffer);

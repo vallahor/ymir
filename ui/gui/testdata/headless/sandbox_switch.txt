@@ -2,7 +2,7 @@
 # /ymir-sandbox off goes to the agent (it writes the session layer) and shows its status; a bad value shows the usage.
 # Settings → Security: the sandbox switch beside the mode picker.
 size 1400 900
-wait "=Auto · sandbox ▾" 3000
+wait "=Auto ▾" 3000
 type "/ymir-sandbox off"
 key escape
 key enter

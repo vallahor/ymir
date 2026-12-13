@@ -477,7 +477,7 @@ test "settings window: the rail and the search hits are kit SettingsPage parts (
     try testing.expectApproxEqAbs(general.x, heading.x, 1);
     try testing.expect(appearance.y >= general.y + general.height);
     // The kit hit rows: the selected one, and the others by their place in the list.
-    try s.query("sandbox");
+    try s.query("model");
     const hit0 = try s.rect("settings_hit_selected");
     const hit1 = try s.rect("settings_hit_1");
     try testing.expect(!s.has("settings_hit_0"));
@@ -528,9 +528,6 @@ test "settings window: search lands on security fields in their actual pages" {
     defer s.deinit();
     const destinations = .{
         .{ "Approval mode", "Security", "mode" },
-        // src/i18n/i18n.odin:1862 and :1864 (set_sandbox, set_sandbox_net)
-        .{ "OS sandbox for bash", "Security", "sandbox" },
-        .{ "Sandbox network", "Security", "sandbox_net" },
     };
     inline for (destinations) |place| {
         try s.query(place[0]);
@@ -902,9 +899,9 @@ test "settings window: search matches page section and field titles without open
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    const queries = [_][]const u8{ "aPPEarance", "shell isolation", "thinking" };
-    // src/i18n/i18n.odin:1862 (set_sandbox) and :2064 (set_thinking)
-    const titles = [_][]const u8{ "Color theme", "OS sandbox for bash", "Thinking" };
+    const queries = [_][]const u8{ "aPPEarance", "permissions", "thinking" };
+    // src/i18n/i18n.odin:1862 and :2064 (set_thinking)
+    const titles = [_][]const u8{ "Color theme", "Approval mode", "Thinking" };
     for (queries, titles) |query, title| {
         try s.query(query);
         try testing.expect(s.has("settings_hit_selected") and s.shows(title));
@@ -1422,31 +1419,19 @@ test "settings security: reference titles, notes and labels; sandbox off hides n
     try s.settle();
     try s.nav("security");
     for ([_][]const u8{
-        "\"Read-only\"",   "\"Ask\"",                                "\"Auto\"",
-        "\"Full access\"", "\"OS sandbox for bash\"",                "\"Sandbox network\"",
-        "\"On\"",          "\"Off\"",                                "\"Localhost\"",
-        "\"All\"",         "\"Bash without asking in the sandbox\"",
+        "\"Read-only\"", "\"Ask\"", "\"Auto\"", "\"Full access\"",
     }) |text| try testing.expect(s.shows(text));
     try testing.expect(try s.shows_wrapped(
         "Edit the project freely; ask for risky commands and paths outside it",
     ));
-    try testing.expect(try s.shows_wrapped("The agent's shells and what they start write only " ++
-        "to the project, its worktrees, the temp folder and tool caches, and cannot read " ++
-        "~/.ssh or ymir's credentials (macOS: sandbox-exec; Linux: bwrap when installed; " ++
-        "Windows: none yet). In Ask mode, bash then runs without asking as the next setting " ++
-        "says"));
-    try testing.expect(try s.shows_wrapped("What the sandboxed shells may reach (Linux: " ++
-        "Localhost is the sandbox's own loopback)"));
-    try testing.expect(try s.shows_wrapped("Ask mode, when a command really runs inside the " ++
-        "OS sandbox: All runs every bash command without the approval card, Read-only only " ++
-        "commands that only read, Ask shows the card as before. The hard locks still block; " ++
-        "without a sandbox every command asks"));
-    try testing.expect(s.has("sandbox_net") and s.has("sandbox_bash"));
-    s.app.palette.schema.take_layer("sandbox", .{ .string = "off" }, .global);
+    // Retired sandbox settings stay hidden even when present in the host schema.
+    try testing.expect(!s.has("sandbox"));
+    try testing.expect(!s.has("sandbox_net"));
+    try testing.expect(!s.has("sandbox_bash"));
+    try testing.expect(!s.shows("OS sandbox for bash"));
+    try testing.expect(!s.shows("Sandbox network"));
     s.app.palette.schema.take_layer("mode", .{ .string = "full" }, .global);
     try s.settle();
-    try testing.expect(!s.has("sandbox_net") and !s.has("sandbox_bash"));
-    try testing.expect(s.has("sandbox"));
     try testing.expect(try s.shows_wrapped("No questions, except the hard locks"));
 }
 
@@ -2308,37 +2293,18 @@ test "settings sandbox: layers, shared narrowing, command parse, summary, and gr
     try testing.expectEqual(SandboxView.BashPolicy.read, eff2.bash);
     try testing.expectEqual(SandboxView.Layer.session, eff2.bash_from);
 
-    // Render Security page through Screen with grants and verify effective lines + Revoke button
+    // Security page no longer renders SandboxView controls.
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1800 }, 1);
     s.app.sandbox_view = view;
-    var grant_arr = std.json.Array.init(gpa);
-    defer grant_arr.deinit();
-    try grant_arr.append(.{ .string = "/Users/me/.ssh/config" });
-    s.app.sandbox_view.take_setting(.{
-        .key = "secret_grants",
-        .scope = .project,
-        .value = .{ .array = grant_arr },
-    });
     s.app.settings_window.open_page(.security);
     try s.settle();
-
-    try testing.expect(s.has("sandbox_0_0"));
-    try testing.expect(s.has("sandbox_1_0"));
-    try testing.expect(s.has("sandbox_effective"));
-    try testing.expect(s.has("sandbox_bash_effective"));
-    try s.scroll_to("sandbox_effective");
-    try testing.expect(try s.shows_wrapped(
-        "Now: sandbox On (from the project's shared file), " ++
-            "network localhost (from the project's shared file)",
-    ));
-    try s.scroll_to("sandbox_bash_effective");
-    try testing.expect(s.shows("Bash without asking: read (from the session)"));
-    try s.scroll_to("secret_grant_0_0");
-    try testing.expect(s.has("secret_grant_0_0"));
-    try testing.expect(s.shows("Allowed for this project: /Users/me/.ssh/config"));
+    try testing.expect(!s.has("sandbox_0_0"));
+    try testing.expect(!s.has("sandbox_1_0"));
+    try testing.expect(!s.has("sandbox_effective"));
+    try testing.expect(!s.has("sandbox_bash_effective"));
     _ = wire;
 }
 
