@@ -109,3 +109,89 @@ test "window: overlay_start and overlay_end composite group opacity identically 
     try testing.expect(captures[0].pixels[red_idx] >= 125 and captures[0].pixels[red_idx] <= 130);
     try testing.expectEqual(@as(u8, 0), captures[0].pixels[red_idx + 2]);
 }
+
+test "window: color emoji draws full RGB in full, cached, capture_png, and after trim_caches" {
+    // skip: OS system font fallback unavailable on this platform.
+    if (!gui.system_font.available) return error.SkipZigTest;
+    const ymui = @import("ymui");
+    const gpa = testing.allocator;
+    const Command = ymui.command.Command;
+    const sample_text = "Hi 😀!";
+    // Blue text color: monochrome glyphs tint blue, while color emoji keep their own yellow RGB.
+    const commands = [_]Command{
+        .{
+            .box = .{ .x = 0, .y = 0, .width = 160, .height = 48 },
+            .kind = .{ .rectangle = .{ .color = .{ .r = 0, .g = 0, .b = 0, .a = 255 } } },
+        },
+        .{
+            .box = .{ .x = 8, .y = 8, .width = 144, .height = 32 },
+            .kind = .{ .text = .{
+                .text = .{ .start = 0, .len = sample_text.len },
+                .color = .{ .r = 0, .g = 0, .b = 200, .a = 255 },
+            } },
+        },
+    };
+
+    var captures: [2]gui.png.Image = undefined;
+    for ([_]gui.window.PaintMode{ .full, .cached }, &captures) |mode, *out| {
+        var r: Renderer = undefined;
+        try r.init(gpa, testing.io, .{
+            .target = .offscreen,
+            .paint_mode = mode,
+            .width = 160,
+            .height = 48,
+        });
+        defer r.deinit();
+
+        const frame: ymui.Frame = .{
+            .metrics = r.metrics(),
+            .commands = &commands,
+            .data = &.{},
+            .text = sample_text,
+        };
+        try r.begin_frame();
+        try r.end_frame(&frame);
+        try testing.expect(r.color_atlas_texture != null);
+        out.* = try r.capture(gpa);
+
+        // Software capture_png path also draws color emoji without leaking its color texture.
+        var png_capture = try r.capture_png(
+            &frame,
+            .{ .width = 160, .height = 48 },
+            .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+        );
+        defer png_capture.deinit(gpa);
+        try testing.expectEqualSlices(u8, out.pixels, png_capture.pixels);
+
+        // Memory pressure trim frees the color atlas texture and backing buffer, then recovers.
+        const trimmed = r.trim_caches(.warn);
+        try testing.expect(trimmed.texture_bytes_freed >=
+            @as(u64, gui.font.COLOR_ATLAS_SIDE) * gui.font.COLOR_ATLAS_SIDE * 4);
+        try testing.expect(r.color_atlas_texture == null);
+        try testing.expect(r.atlas.color_pixels == null);
+
+        try r.begin_frame();
+        try r.end_frame(&frame);
+        try testing.expect(r.color_atlas_texture != null);
+        var after_trim = try r.capture(gpa);
+        defer after_trim.deinit(gpa);
+        try testing.expectEqualSlices(u8, out.pixels, after_trim.pixels);
+    }
+    defer for (&captures) |*img| img.deinit(gpa);
+
+    try testing.expectEqualSlices(u8, captures[0].pixels, captures[1].pixels);
+
+    // Verify both monochrome blue text pixels and warm yellow emoji pixels (R>150, G>120, B<100).
+    var blue_text_pixels: u32 = 0;
+    var yellow_emoji_pixels: u32 = 0;
+    var i: usize = 0;
+    while (i + 3 < captures[0].pixels.len) : (i += 4) {
+        const red = captures[0].pixels[i];
+        const green = captures[0].pixels[i + 1];
+        const blue = captures[0].pixels[i + 2];
+        if (blue > 120 and red < 20 and green < 20) blue_text_pixels += 1;
+        if (red > 150 and green > 120 and blue < 100) yellow_emoji_pixels += 1;
+    }
+    try testing.expect(blue_text_pixels > 10);
+    try testing.expect(yellow_emoji_pixels > 10);
+}

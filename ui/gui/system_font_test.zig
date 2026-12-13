@@ -100,10 +100,22 @@ test "gui font: native text uses the system face and its CJK fallback in the atl
         try std.testing.expect(item.font.index > 0xffff);
         try std.testing.expect(fonts.advance(item, 20) > 0);
         const area = atlas.glyph(&fonts, item, 20).area;
+        try std.testing.expect(!area.is_empty());
         var covered: u32 = 0;
-        for (0..area.height) |row| {
-            const start = (area.y + row) * font.ATLAS_SIDE + area.x;
-            for (atlas.pixels[start..][0..area.width]) |pixel| covered += pixel;
+        switch (area.kind) {
+            .alpha => {
+                for (0..area.height) |row| {
+                    const start = (area.y + row) * font.ATLAS_SIDE + area.x;
+                    for (atlas.pixels[start..][0..area.width]) |pixel| covered += pixel;
+                }
+            },
+            .color => {
+                const color_pixels = atlas.color_pixels.?;
+                for (0..area.height) |row| {
+                    const start = ((@as(usize, area.y) + row) * font.COLOR_ATLAS_SIDE + area.x) * 4;
+                    for (0..area.width) |col| covered += color_pixels[start + col * 4 + 3];
+                }
+            },
         }
         try std.testing.expect(covered > 0);
     }
@@ -111,7 +123,132 @@ test "gui font: native text uses the system face and its CJK fallback in the atl
     const joined = run.next().?.glyph;
     try std.testing.expect(joined == .font);
     try std.testing.expect(joined.font.index > 0xffff);
-    try std.testing.expect(!atlas.glyph(&fonts, joined, 20).area.is_empty());
+    const joined_area = atlas.glyph(&fonts, joined, 20).area;
+    try std.testing.expect(!joined_area.is_empty());
+    try std.testing.expectEqual(font.AtlasKind.color, joined_area.kind);
     try std.testing.expect(run.next() == null);
     try std.testing.expectEqual(font.Glyph{ .tofu = .one }, fonts.glyph(.sans, 0x10ffff));
+}
+
+test "gui font: CoreText advance cache hits and returns identical advances" {
+    // skip: OS system font fallback unavailable on this platform.
+    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    var fonts = try font.Fonts.init_system();
+    defer fonts.deinit();
+
+    const item_a = fonts.glyph(.sans, 'A');
+    const item_m = fonts.glyph(.sans, 'M');
+    const before = fonts.advance_stats();
+
+    const adv_a1 = fonts.advance(item_a, 14);
+    try std.testing.expect(adv_a1 > 0);
+    const after_miss = fonts.advance_stats();
+    try std.testing.expectEqual(before.misses + 1, after_miss.misses);
+    try std.testing.expectEqual(before.hits, after_miss.hits);
+
+    // Same glyph and size hits the direct-mapped cache and returns an identical advance.
+    const adv_a2 = fonts.advance(item_a, 14);
+    try std.testing.expectEqual(adv_a1, adv_a2);
+    const after_hit = fonts.advance_stats();
+    try std.testing.expectEqual(after_miss.misses, after_hit.misses);
+    try std.testing.expectEqual(after_miss.hits + 1, after_hit.hits);
+
+    // A different pixel size for the same glyph reuses the cached em advance and scales linearly.
+    const adv_a_2x = fonts.advance(item_a, 28);
+    try std.testing.expectApproxEqAbs(adv_a1 * 2, adv_a_2x, 0.0001);
+    const after_scale_hit = fonts.advance_stats();
+    try std.testing.expectEqual(after_hit.misses, after_scale_hit.misses);
+    try std.testing.expectEqual(after_hit.hits + 1, after_scale_hit.hits);
+
+    // Distinct glyph populates its own slot and hits on repeat.
+    const adv_m1 = fonts.advance(item_m, 14);
+    const adv_m2 = fonts.advance(item_m, 14);
+    try std.testing.expectEqual(adv_m1, adv_m2);
+    try std.testing.expect(adv_m1 > adv_a1);
+    const after_m = fonts.advance_stats();
+    try std.testing.expectEqual(after_scale_hit.misses + 1, after_m.misses);
+    try std.testing.expectEqual(after_scale_hit.hits + 1, after_m.hits);
+
+    // Changing the UI font family clears the advance cache.
+    const changed = fonts.set_family(false, "Helvetica");
+    if (changed.changed) {
+        const next_a = fonts.glyph(.sans, 'A');
+        const before_reload = fonts.advance_stats();
+        const adv_h1 = fonts.advance(next_a, 14);
+        const adv_h2 = fonts.advance(next_a, 14);
+        try std.testing.expect(adv_h1 > 0);
+        try std.testing.expectEqual(adv_h1, adv_h2);
+        const after_reload = fonts.advance_stats();
+        try std.testing.expectEqual(before_reload.misses + 1, after_reload.misses);
+        try std.testing.expectEqual(before_reload.hits + 1, after_reload.hits);
+    }
+}
+
+test "gui font: color emoji rasterizes RGBA32 into dedicated color atlas and releases cleanly" {
+    // skip: OS system font fallback unavailable on this platform.
+    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    var fonts = try font.Fonts.init_system();
+    defer fonts.deinit();
+    var atlas = try font.Atlas.init(std.testing.allocator);
+    defer atlas.deinit(std.testing.allocator);
+
+    // Monochrome text stays in the compact 1-byte/px alpha atlas; color atlas stays unallocated.
+    const letter = fonts.glyph(.sans, 'A');
+    const letter_entry = atlas.glyph(&fonts, letter, 20);
+    try std.testing.expectEqual(font.AtlasKind.alpha, letter_entry.area.kind);
+    try std.testing.expect(atlas.color_pixels == null);
+    try std.testing.expect(atlas.take_color_dirty() == null);
+    _ = atlas.take_dirty();
+
+    // Color emoji allocates the RGBA32 color atlas and writes non-monochrome pixels.
+    const emoji = fonts.glyph(.sans, '😀');
+    const emoji_entry = atlas.glyph(&fonts, emoji, 24);
+    try std.testing.expectEqual(font.AtlasKind.color, emoji_entry.area.kind);
+    try std.testing.expect(!emoji_entry.area.is_empty());
+    try std.testing.expect(atlas.color_pixels != null);
+    try std.testing.expect(atlas.take_dirty() == null);
+    const color_dirty = atlas.take_color_dirty().?;
+    try std.testing.expectEqual(font.AtlasKind.color, color_dirty.kind);
+
+    const buf = atlas.color_pixels.?;
+    var chromatic_pixels: u32 = 0;
+    for (0..emoji_entry.area.height) |row| {
+        const start = ((@as(usize, emoji_entry.area.y) + row) * font.COLOR_ATLAS_SIDE +
+            emoji_entry.area.x) * 4;
+        for (0..emoji_entry.area.width) |col| {
+            const px = buf[start + col * 4 ..][0..4];
+            if (px[3] > 200 and (px[0] != px[1] or px[1] != px[2])) {
+                chromatic_pixels += 1;
+            }
+        }
+    }
+    try std.testing.expect(chromatic_pixels > 16);
+
+    // DPR 2x size creates a distinct larger color entry.
+    const emoji_2x = atlas.glyph(&fonts, emoji, 48);
+    try std.testing.expectEqual(font.AtlasKind.color, emoji_2x.area.kind);
+    try std.testing.expect(emoji_2x.area.width > emoji_entry.area.width);
+
+    // Releasing the color atlas drops color entries, frees its backing buffer, keeps alpha entries.
+    const gen_before = atlas.coverage_generation;
+    try std.testing.expect(atlas.release_color());
+    try std.testing.expect(atlas.color_pixels == null);
+    try std.testing.expect(atlas.coverage_generation > gen_before);
+    try std.testing.expectEqual(letter_entry, atlas.glyph(&fonts, letter, 20));
+    try std.testing.expect(!atlas.release_color());
+
+    // Asking for the emoji again re-allocates and rasterizes cleanly.
+    const reloaded = atlas.glyph(&fonts, emoji, 24);
+    try std.testing.expectEqual(font.AtlasKind.color, reloaded.area.kind);
+    try std.testing.expect(!reloaded.area.is_empty());
+    try std.testing.expect(atlas.color_pixels != null);
+
+    // Reset clears both atlases and marks both for full upload.
+    atlas.reset();
+    const expected_dirty: font.Area = .{
+        .width = font.COLOR_ATLAS_SIDE,
+        .height = font.COLOR_ATLAS_SIDE,
+        .kind = .color,
+    };
+    try std.testing.expectEqual(expected_dirty, atlas.take_color_dirty().?);
 }

@@ -27,7 +27,14 @@ pub extern fn ym_fonts_metrics(
     cap: *f32,
     x_height: *f32,
 ) bool;
+pub const DrawFormat = enum(u8) {
+    alpha = 0,
+    outline = 1,
+    rgba = 2,
+};
+
 pub extern fn ym_fonts_advance(set: *Faces, key: u32, px: c_uint) f32;
+pub extern fn ym_fonts_advance_stats(set: *const Faces, hits: *u64, misses: *u64) void;
 pub extern fn ym_fonts_pair(set: *Faces, left: u32, right: u32, a: u32, b: u32, px: c_uint) f32;
 pub extern fn ym_fonts_draw(
     set: *Faces,
@@ -35,6 +42,6 @@ pub extern fn ym_fonts_draw(
     px: c_uint,
     limit: c_uint,
     phase: c_uint,
-    outlined: *bool,
+    format: *DrawFormat,
     box: *[4]i16,
 ) ?[*]const u8;

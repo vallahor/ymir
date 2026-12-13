@@ -38,7 +38,8 @@ const Crop = packed struct(u64) {
     source_x: u17,
     source_y: u17,
     image: bool,
-    reserved: u5 = 0,
+    color: bool = false,
+    reserved: u4 = 0,
 };
 
 const Bank = struct {
@@ -228,6 +229,7 @@ pub const Cache = struct {
                     .source_x = if (source) |s| @intCast((x0 - ink.x) + s.x) else 0,
                     .source_y = if (source) |s| @intCast((y0 - ink.y) + s.y) else 0,
                     .image = source != null,
+                    .color = if (source) |s| s.kind == .color else false,
                 };
                 const i = bank.count;
                 bank.crops[i] = @bitCast(crop);

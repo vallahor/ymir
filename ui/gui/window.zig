@@ -127,10 +127,11 @@ pub const Renderer = struct {
     /// coverage as alpha.
     atlas: font.Atlas,
     atlas_texture: *c.SDL_Texture,
+    /// Dedicated RGBA32 texture for color emoji, created lazily on first color glyph upload.
+    color_atlas_texture: ?*c.SDL_Texture = null,
     gpu_shapes: GpuShapes = .{},
     shadow_painter: ShadowPainter = .{},
     images: ImageStore = .init(.{}),
-    /// The RGBA rows of an upload to the atlas texture.
     upload_buffer: []u8,
     paint_mode: PaintMode,
     target_texture: ?*c.SDL_Texture = null,
@@ -391,6 +392,7 @@ pub const Renderer = struct {
         r.placed_runs.deinit(r.gpa);
         r.para_cache.deinit(r.gpa);
         r.images.deinit(r.gpa);
+        if (r.color_atlas_texture) |tex| c.SDL_DestroyTexture(tex);
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas.deinit(r.gpa);
         r.fonts.deinit();
@@ -407,6 +409,10 @@ pub const Renderer = struct {
         const texture = try create_atlas_texture(r.sdl_renderer);
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas_texture = texture;
+        if (r.color_atlas_texture) |tex| {
+            c.SDL_DestroyTexture(tex);
+            r.color_atlas_texture = null;
+        }
         r.atlas.request_full_upload();
         r.images.invalidate_native(r.gpa);
     }
@@ -617,6 +623,17 @@ pub const Renderer = struct {
         texture_bytes_freed: u64 = 0,
     };
 
+    fn release_color_atlas(r: *Renderer) u64 {
+        var freed: u64 = 0;
+        if (r.color_atlas_texture) |tex| {
+            c.SDL_DestroyTexture(tex);
+            r.color_atlas_texture = null;
+            freed = @as(u64, font.COLOR_ATLAS_SIDE) * font.COLOR_ATLAS_SIDE * 4;
+        }
+        _ = r.atlas.release_color();
+        return freed;
+    }
+
     /// Releases transient measurement, paint, shadow, and decoded image texture caches in
     /// response to OS memory pressure without altering semantic UI state.
     pub fn trim_caches(r: *Renderer, level: memory_pressure.Level) TrimStats {
@@ -625,11 +642,10 @@ pub const Renderer = struct {
         r.placed_runs.clear();
         r.shadow_painter.clear();
         r.gpu_shapes.invalidate_fade_layer();
-        const freed = r.images.trim_textures(r.gpa, level == .critical);
+        const freed = r.images.trim_textures(r.gpa, level == .critical) + r.release_color_atlas();
         r.cached_generation = 0;
         return .{ .texture_bytes_freed = freed };
     }
-
     pub fn begin_frame(r: *Renderer) error{}!void {
         r.images.begin_frame(r.gpa);
         const before = r.measure_state.generation;
@@ -663,6 +679,7 @@ pub const Renderer = struct {
             .calls = if (r.observing) &r.sample.calls else null,
             .renderer = r.sdl_renderer,
             .atlas = r.atlas_texture,
+            .color_atlas = &r.color_atlas_texture,
             .gpu_shapes = &r.gpu_shapes,
             .shadow_painter = &r.shadow_painter,
             .upload_buffer = r.upload_buffer,
@@ -1156,16 +1173,18 @@ pub const Renderer = struct {
             return sdl_error("SDL_SetRenderDrawBlendMode");
         const texture = try create_atlas_texture(software);
         defer c.SDL_DestroyTexture(texture);
+        var color_texture: ?*c.SDL_Texture = null;
+        defer if (color_texture) |tex| c.SDL_DestroyTexture(tex);
         var atlas: font.Atlas = try .init(r.gpa);
         defer atlas.deinit(r.gpa);
         atlas.request_full_upload();
         var backend: Backend = .{
             .renderer = software,
             .atlas = texture,
+            .color_atlas = &color_texture,
             .upload_buffer = r.upload_buffer,
             .calls = null,
         };
-        defer backend.local_shadow.deinit();
         try backend.clear(background);
         const resources: paint.Resources = .{ .fonts = &r.fonts, .atlas = &atlas };
         try paint.paint(frame, &backend, resources, scale, frame.caret_color);
@@ -1648,6 +1667,22 @@ fn create_atlas_texture(renderer: *c.SDL_Renderer) Error!*c.SDL_Texture {
     return texture;
 }
 
+/// The RGBA32 color-emoji atlas texture, drawn one to one with straight alpha.
+fn create_color_atlas_texture(renderer: *c.SDL_Renderer) Error!*c.SDL_Texture {
+    const texture = c.SDL_CreateTexture(
+        renderer,
+        c.SDL_PIXELFORMAT_RGBA32,
+        c.SDL_TEXTUREACCESS_STATIC,
+        font.COLOR_ATLAS_SIDE,
+        font.COLOR_ATLAS_SIDE,
+    ) orelse return sdl_error("SDL_CreateTexture");
+    errdefer c.SDL_DestroyTexture(texture);
+    if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_BLEND))
+        return sdl_error("SDL_SetTextureBlendMode");
+    if (!c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST))
+        return sdl_error("SDL_SetTextureScaleMode");
+    return texture;
+}
 /// Ends the frame loop's wait from any thread with the event `wake_type` (`Renderer.wake_type`):
 /// SDL_PushEvent is safe from any thread. A queue that refuses the event is full of events
 /// already, each of which ends the wait.
@@ -1775,9 +1810,12 @@ const Recorder = struct {
 const Backend = struct {
     renderer: *c.SDL_Renderer,
     atlas: *c.SDL_Texture,
+    color_atlas: *?*c.SDL_Texture,
     upload_buffer: []u8,
     /// The color and alpha mod of the atlas texture now.
     tint: ?Rgba = null,
+    /// The alpha mod of the color-emoji atlas texture now (RGB mod stays 255).
+    color_tint_alpha: ?u8 = null,
     gpu_shapes: ?*GpuShapes = null,
     fade: FadeState = .{},
     base_target: ?*c.SDL_Texture = null,
@@ -1960,35 +1998,82 @@ const Backend = struct {
         if (!ok) return sdl_error("SDL_SetRenderClipRect");
         if (b.calls) |calls| calls.clip += 1;
     }
-    /// The coverage of `area` as white RGBA with the coverage as alpha, UPLOAD_ROWS rows per
-    /// texture update. SDL draws the queued draws before it changes the texture.
+    /// Uploads `area` to either the monochrome coverage atlas or the RGBA32 color-emoji atlas.
+    /// SDL draws the queued draws before it changes the texture.
     pub fn upload(b: *Backend, atlas: *const font.Atlas, area: font.Area) Backend.Error!void {
-        assert(area.x + area.width <= font.ATLAS_SIDE and area.y + area.height <= font.ATLAS_SIDE);
-        const pitch = @as(usize, area.width) * 4;
-        var row: u16 = 0;
-        for (0..font.ATLAS_SIDE) |_| {
-            if (row >= area.height) break;
-            const rows: u16 = @min(UPLOAD_ROWS, area.height - row);
-            for (0..rows) |index| {
-                const start = (@as(usize, area.y) + row + index) * font.ATLAS_SIDE + area.x;
-                const out = b.upload_buffer[index * pitch ..][0..pitch];
-                for (atlas.pixels[start..][0..area.width], 0..) |coverage, column| {
-                    out[column * 4 ..][0..4].* = .{ 0xff, 0xff, 0xff, coverage };
+        switch (area.kind) {
+            .alpha => {
+                assert(area.x + area.width <= font.ATLAS_SIDE and
+                    area.y + area.height <= font.ATLAS_SIDE);
+                const pitch = @as(usize, area.width) * 4;
+                var row: u16 = 0;
+                for (0..font.ATLAS_SIDE) |_| {
+                    if (row >= area.height) break;
+                    const rows: u16 = @min(UPLOAD_ROWS, area.height - row);
+                    for (0..rows) |index| {
+                        const start =
+                            (@as(usize, area.y) + row + index) * font.ATLAS_SIDE + area.x;
+                        const out = b.upload_buffer[index * pitch ..][0..pitch];
+                        for (atlas.pixels[start..][0..area.width], 0..) |coverage, column| {
+                            out[column * 4 ..][0..4].* = .{ 0xff, 0xff, 0xff, coverage };
+                        }
+                    }
+                    const rect: c.SDL_Rect = .{
+                        .x = area.x,
+                        .y = area.y + row,
+                        .w = area.width,
+                        .h = rows,
+                    };
+                    if (!c.SDL_UpdateTexture(b.atlas, &rect, b.upload_buffer.ptr, @intCast(pitch)))
+                        return sdl_error("SDL_UpdateTexture");
+                    if (b.calls) |calls| {
+                        calls.upload += 1;
+                        calls.upload_rgba_bytes += rows * pitch;
+                    }
+                    row += rows;
                 }
-            }
-            const rect: c.SDL_Rect = .{
-                .x = area.x,
-                .y = area.y + row,
-                .w = area.width,
-                .h = rows,
-            };
-            if (!c.SDL_UpdateTexture(b.atlas, &rect, b.upload_buffer.ptr, @intCast(pitch)))
-                return sdl_error("SDL_UpdateTexture");
-            if (b.calls) |calls| {
-                calls.upload += 1;
-                calls.upload_rgba_bytes += rows * pitch;
-            }
-            row += rows;
+            },
+            .color => {
+                const color_pixels = atlas.color_pixels orelse return;
+                assert(area.x + area.width <= font.COLOR_ATLAS_SIDE and
+                    area.y + area.height <= font.COLOR_ATLAS_SIDE);
+                const created = b.color_atlas.* == null;
+                const texture = b.color_atlas.* orelse blk: {
+                    const tex = try create_color_atlas_texture(b.renderer);
+                    b.color_atlas.* = tex;
+                    b.color_tint_alpha = null;
+                    break :blk tex;
+                };
+                const stride = @as(usize, font.COLOR_ATLAS_SIDE) * 4;
+                const upload_area: font.Area = if (created)
+                    .{
+                        .width = font.COLOR_ATLAS_SIDE,
+                        .height = font.COLOR_ATLAS_SIDE,
+                        .kind = .color,
+                    }
+                else
+                    area;
+                const start =
+                    (@as(usize, upload_area.y) * font.COLOR_ATLAS_SIDE + upload_area.x) * 4;
+                const rect: c.SDL_Rect = .{
+                    .x = upload_area.x,
+                    .y = upload_area.y,
+                    .w = upload_area.width,
+                    .h = upload_area.height,
+                };
+                if (!c.SDL_UpdateTexture(
+                    texture,
+                    &rect,
+                    color_pixels[start..].ptr,
+                    @intCast(stride),
+                ))
+                    return sdl_error("SDL_UpdateTexture");
+                if (b.calls) |calls| {
+                    calls.upload += 1;
+                    calls.upload_rgba_bytes +=
+                        @as(u64, upload_area.height) * @as(u64, upload_area.width) * 4;
+                }
+            },
         }
     }
 
@@ -2110,26 +2195,71 @@ const Backend = struct {
         b.tint = rgba;
     }
 
-    /// The glyphs of a text run as one geometry draw from the atlas: a quad per glyph, one
-    /// atlas pixel per physical pixel. A geometry draw takes its color from the vertices, not
-    /// from the texture tint: each vertex has the tint that `image` gives the atlas.
+    fn color_atlas_tint(b: *Backend, texture: *c.SDL_Texture, alpha: u8) Backend.Error!void {
+        if (b.color_tint_alpha == alpha) return;
+        if (!c.SDL_SetTextureColorMod(texture, 255, 255, 255))
+            return sdl_error("SDL_SetTextureColorMod");
+        if (!c.SDL_SetTextureAlphaMod(texture, alpha))
+            return sdl_error("SDL_SetTextureAlphaMod");
+        if (b.calls) |calls| calls.tint += 2;
+        b.color_tint_alpha = alpha;
+    }
+
+    /// The glyphs of a text run as geometry draws from the atlas: a quad per glyph, one
+    /// atlas pixel per physical pixel. Monochrome glyphs take the text tint; color emoji
+    /// draw from the RGBA32 color atlas with white RGB tint and text alpha.
     pub fn glyphs(b: *Backend, items: []const paint.Glyph, rgba: Rgba) Backend.Error!void {
         assert(items.len <= paint.GLYPH_BATCH_MAX);
         if (items.len == 0) return;
+        var start: usize = 0;
+        while (start < items.len) {
+            const kind = items[start].area.kind;
+            var end = start + 1;
+            while (end < items.len and items[end].area.kind == kind) : (end += 1) {}
+            try b.draw_glyph_run(items[start..end], kind, rgba);
+            start = end;
+        }
+    }
+
+    fn draw_glyph_run(
+        b: *Backend,
+        items: []const paint.Glyph,
+        kind: font.AtlasKind,
+        rgba: Rgba,
+    ) Backend.Error!void {
+        const texture: *c.SDL_Texture = switch (kind) {
+            .alpha => b.atlas,
+            .color => b.color_atlas.* orelse return,
+        };
+        const side: f32 = switch (kind) {
+            .alpha => @floatFromInt(font.ATLAS_SIDE),
+            .color => @floatFromInt(font.COLOR_ATLAS_SIDE),
+        };
         // The software renderer draws each quad as a texture copy and sets the atlas tint to
         // the vertex color (SDL_SW_RenderGeometryRaw in SDL_render.c). Set the same tint first,
-        // so that `b.tint` stays the tint of the atlas on every renderer.
-        try b.atlas_tint(rgba);
-        // SDL_SetTextureColorMod and SDL_SetTextureAlphaMod store the same quotients.
-        const tint: c.SDL_FColor = .{
-            .r = @as(f32, @floatFromInt(rgba.r)) / 255.0,
-            .g = @as(f32, @floatFromInt(rgba.g)) / 255.0,
-            .b = @as(f32, @floatFromInt(rgba.b)) / 255.0,
-            .a = @as(f32, @floatFromInt(rgba.a)) / 255.0,
+        // so that the cached tint stays in sync on every renderer.
+        const tint: c.SDL_FColor = switch (kind) {
+            .alpha => blk: {
+                try b.atlas_tint(rgba);
+                break :blk .{
+                    .r = @as(f32, @floatFromInt(rgba.r)) / 255.0,
+                    .g = @as(f32, @floatFromInt(rgba.g)) / 255.0,
+                    .b = @as(f32, @floatFromInt(rgba.b)) / 255.0,
+                    .a = @as(f32, @floatFromInt(rgba.a)) / 255.0,
+                };
+            },
+            .color => blk: {
+                try b.color_atlas_tint(texture, rgba.a);
+                break :blk .{
+                    .r = 1.0,
+                    .g = 1.0,
+                    .b = 1.0,
+                    .a = @as(f32, @floatFromInt(rgba.a)) / 255.0,
+                };
+            },
         };
         var vertices: [paint.GLYPH_BATCH_MAX * 4]c.SDL_Vertex = undefined;
         var indices: [paint.GLYPH_BATCH_MAX * 6]c_int = undefined;
-        const side: f32 = @floatFromInt(font.ATLAS_SIDE);
         for (items, 0..) |item, index| {
             const left: f32 = @floatFromInt(item.target.x);
             const top: f32 = @floatFromInt(item.target.y);
@@ -2152,7 +2282,7 @@ const Backend = struct {
         const index_count: c_int = @intCast(items.len * 6);
         if (!c.SDL_RenderGeometry(
             b.renderer,
-            b.atlas,
+            texture,
             &vertices,
             vertex_count,
             &indices,
@@ -2167,14 +2297,24 @@ const Backend = struct {
 
     /// One textured quad from the atlas, one atlas pixel per physical pixel, in the color.
     pub fn image(b: *Backend, source: font.Area, target: PixelRect, rgba: Rgba) Backend.Error!void {
-        try b.atlas_tint(rgba);
+        const texture: *c.SDL_Texture = switch (source.kind) {
+            .alpha => blk: {
+                try b.atlas_tint(rgba);
+                break :blk b.atlas;
+            },
+            .color => blk: {
+                const tex = b.color_atlas.* orelse return;
+                try b.color_atlas_tint(tex, rgba.a);
+                break :blk tex;
+            },
+        };
         const from: c.SDL_FRect = .{
             .x = @floatFromInt(source.x),
             .y = @floatFromInt(source.y),
             .w = @floatFromInt(source.width),
             .h = @floatFromInt(source.height),
         };
-        if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target))) {
+        if (!c.SDL_RenderTexture(b.renderer, texture, &from, &frect(target))) {
             // The caller can discard the failed frame and retry on a valid device.
             log.warn("SDL_RenderTexture: {s}", .{std.mem.span(c.SDL_GetError())});
             return error.SdlFailed;
