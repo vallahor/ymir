@@ -2480,8 +2480,14 @@ test "guide: route_inline fires once on multi-file prod edit or active coordinat
     var small: Guide = .init(testing.allocator);
     defer small.deinit();
     const two_edits = [_]Call{
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+        },
     };
     const ctx: Context = .{
         .io = testing.io,
@@ -2522,7 +2528,7 @@ test "guide: route_inline fires once on multi-file prod edit or active coordinat
     try testing.expectEqualStrings(want, try coord.turn(arena, coord_ctx, &one_edit, false));
 }
 
-test "guide: route_inline stays silent when verified, failed, test/doc-only, open stage, live edit child, or C17" {
+test "guide: route_inline stays silent on verified, failed, test/doc, open stage, or C17" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -2530,9 +2536,18 @@ test "guide: route_inline stays silent when verified, failed, test/doc-only, ope
     defer guide.deinit();
 
     const three_prod = [_]Call{
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/c.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"/w/src/c.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+        },
     };
     try testing.expectEqualStrings("", try guide.hint(arena, .{
         .io = testing.io,
@@ -2554,8 +2569,14 @@ test "guide: route_inline stays silent when verified, failed, test/doc-only, ope
 
     // Doc-only and test-only edits never fire route_inline even across 3+ files.
     const docs_and_tests = [_]Call{
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/a_test.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/b_test.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"/w/src/a_test.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+        },
+        .{
+            .name = "edit",
+            .args = "{\"path\":\"/w/src/b_test.zig\",\"lines\":[1,1],\"replace\":\"b\"}",
+        },
         .{ .name = "write", .args = "{\"path\":\"/w/docs/notes.md\",\"content\":\"hi\"}" },
     };
     try testing.expectEqualStrings("", try guide.hint(arena, .{
@@ -2588,9 +2609,9 @@ test "guide: route_inline stays silent when verified, failed, test/doc-only, ope
     var verified: Guide = .init(testing.allocator);
     defer verified.deinit();
     const edit_and_pass = [_]Call{
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/c.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        three_prod[0],
+        three_prod[1],
+        three_prod[2],
         .{
             .name = "bash",
             .args = "{\"command\":\"zig build test\"}",
@@ -2610,9 +2631,9 @@ test "guide: route_inline stays silent when verified, failed, test/doc-only, ope
     var failing: Guide = .init(testing.allocator);
     defer failing.deinit();
     const edit_and_fail = [_]Call{
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/a.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/b.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
-        .{ .name = "edit", .args = "{\"path\":\"/w/src/c.zig\",\"lines\":[1,1],\"replace\":\"b\"}" },
+        three_prod[0],
+        three_prod[1],
+        three_prod[2],
         .{
             .name = "bash",
             .args = "{\"command\":\"zig build check\"}",
