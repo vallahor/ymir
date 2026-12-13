@@ -159,6 +159,7 @@ pub const Method = enum {
     @"x-ymir/payload",
     @"x-ymir/session/trash",
     @"x-ymir/session/untrash",
+    @"x-ymir/session/reload",
     @"x-ymir/sessions/open",
     @"x-ymir/host/summary",
     @"x-ymir/host/shutdown",
@@ -1218,6 +1219,18 @@ pub const XSessionUntrashParams = struct {
     root: ?[]const u8 = null,
 };
 
+pub const XSessionReloadParams = struct {
+    session: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    force: bool = false,
+};
+
+pub const XSessionReloadResult = struct {
+    session: []const u8,
+    reloaded: bool,
+    was_running: bool,
+};
 pub const XSessionUntrashResult = struct {
     restored: bool,
 };
@@ -1666,6 +1679,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/backlog/list" => XBacklogListParams,
         .@"x-ymir/session/trash" => XSessionTrashParams,
         .@"x-ymir/session/untrash" => XSessionUntrashParams,
+        .@"x-ymir/session/reload" => XSessionReloadParams,
         .@"x-ymir/sessions/open" => XOpenSessionsParams,
         .@"x-ymir/host/summary" => XHostSummaryParams,
         .@"x-ymir/host/shutdown" => XHostShutdownParams,
@@ -1737,6 +1751,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/continuation", .@"x-ymir/payload" => XResult,
         .@"x-ymir/session/trash" => XSessionTrashResult,
         .@"x-ymir/session/untrash" => XSessionUntrashResult,
+        .@"x-ymir/session/reload" => XSessionReloadResult,
         .@"x-ymir/sessions/open" => XOpenSessionsResult,
         .@"x-ymir/host/summary" => XHostSummaryResult,
         .@"x-ymir/host/shutdown" => XHostShutdownResult,

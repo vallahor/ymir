@@ -241,6 +241,7 @@ fn served_of(names: []const []const u8) std.EnumSet(wire.Method) {
         legacy.remove(usage.METHOD);
         legacy.remove(.@"x-ymir/session/trash");
         legacy.remove(.@"x-ymir/session/untrash");
+        legacy.remove(.@"x-ymir/session/reload");
         legacy.remove(.@"x-ymir/usage.summary");
         legacy.remove(.@"x-ymir/usage.price_override");
         legacy.remove(.@"x-ymir/usage.price_refresh");

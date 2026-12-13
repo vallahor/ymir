@@ -169,6 +169,7 @@ pub const Exit = struct { code: i64, signal: i64 };
 
 pub const StartRequest = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     root: []const u8,
     session: []const u8,
     /// A new session's working folder below the root; empty: the root.
@@ -230,6 +231,9 @@ pub const Config = struct {
     pool_threads: u32 = 2,
     /// The subagent runner binary (`<exe> --run --subagent`); empty: subagents do not start.
     subagent_exe: []const u8 = "",
+    /// Dynamic runner executable path (un-resolved symlink or path) resolved freshly on every
+    /// subagent spawn; empty: pin and run `subagent_exe`. Falls back to `subagent_exe` if missing.
+    runner_bin: []const u8 = "",
     /// The environment of a subagent runner; the host adds the run's own entries.
     subagent_env: []const []const u8 = &.{},
     /// The state root that `--state` names ("": none). A subagent runner gets it as
@@ -1317,6 +1321,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
     if (index) |host_index| switch (host_index) {
         .@"x-ymir/session/trash",
         .@"x-ymir/session/untrash",
+        .@"x-ymir/session/reload",
         .@"x-ymir/sessions/open",
         .@"x-ymir/host/summary",
         .@"x-ymir/host/shutdown",
@@ -1330,6 +1335,7 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 .@"x-ymir/providers/pool" => pool_settings.submit(h, ref, id, raw),
                 .@"x-ymir/session/trash" => gui_ops.serve_session_trash(h, ref, id, raw, known),
                 .@"x-ymir/session/untrash" => gui_ops.serve_session_untrash(h, ref, id, raw, known),
+                .@"x-ymir/session/reload" => serve_session_reload(h, ref, id, raw, params, known),
                 .@"x-ymir/sessions/open" => gui_ops.serve_open_sessions(h, ref, id, raw),
                 .@"x-ymir/host/summary" => gui_ops.serve_host_summary(h, ref, id, raw, known),
                 .@"x-ymir/host/shutdown" => serve_host_shutdown(h, ref, id, params),
@@ -2326,9 +2332,88 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
     reply_raw(h, ref, id, .result, "{\"closed\":true,\"ended\":true}");
 }
 
+const EndMode = enum {
+    /// Ends the runner and drops every client's subscription on the session.
+    close,
+    /// Ends the runner while keeping every client's subscription attached so the next request or
+    /// turn spawns a fresh runner from the newest binary reading the same session.db.
+    reload,
+};
+
+/// `x-ymir/session/reload`: ends a session's current runner process without dropping the host,
+/// client connections, sibling sessions, or existing subscriptions on that session.
+fn serve_session_reload(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    raw_params: []const u8,
+    params: []const Member,
+    known: ?u32,
+) void {
+    const arena = h.arena.allocator();
+    const decoded = codec.decode(protocol.XSessionReloadParams, arena, raw_params, null) catch {
+        return reply_error(h, ref, id, .invalid_params, "expected session");
+    };
+    if (!valid_session_id(decoded.session)) {
+        return reply_error(h, ref, id, .invalid_params, "session: expected a session id");
+    }
+    const hint = decoded.project orelse "";
+    if (runners.runner_of(h, decoded.session)) |slot| {
+        const proj_idx = h.runners[slot].project;
+        if (!project_matches_hint(h, proj_idx, known, hint)) {
+            return reply_error(h, ref, id, .not_found, "no such session");
+        }
+        if (runners.busy_with(h, ref, slot, .reload)) |why| {
+            if (!decoded.force) {
+                return reply_error(h, ref, id, .conflict, why.text());
+            }
+        }
+        end_session_with(h, slot, "the session runner was reloaded", .reload);
+        return reply_json(protocol.XSessionReloadResult, h, ref, id, .{
+            .session = decoded.session,
+            .reloaded = true,
+            .was_running = true,
+        });
+    }
+    if (runners.launching(h, decoded.session)) |slot| {
+        const proj_idx = h.runners[slot].project;
+        if (!project_matches_hint(h, proj_idx, known, hint)) {
+            return reply_error(h, ref, id, .not_found, "no such session");
+        }
+        return reply_error(h, ref, id, .conflict, runners.Busy.starting.text());
+    }
+    if (session_project(h, decoded.session, params, known) == null) {
+        return reply_error(h, ref, id, .not_found, "no such session");
+    }
+    reply_json(protocol.XSessionReloadResult, h, ref, id, .{
+        .session = decoded.session,
+        .reloaded = false,
+        .was_running = false,
+    });
+}
+
+fn project_matches_hint(h: *const Host, project_index: u32, known: ?u32, hint: []const u8) bool {
+    if (known) |k| return k == project_index;
+    if (hint.len > 0) return std.mem.eql(u8, h.projects.items[project_index].id, hint);
+    return true;
+}
+
+fn reply_json(comptime T: type, h: *Host, ref: Ref, id: []const u8, value: T) void {
+    const arena = h.arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    codec.encode(&out.writer, value) catch {
+        return reply_error(h, ref, id, .internal, "out of memory");
+    };
+    reply_raw(h, ref, id, .result, out.written());
+}
+
 /// Ends the runner of a session in order: the socket closes first, and `runners.gone` kills
 /// the process after the reap grace. Every client loses the session's subscription.
 pub fn end_session(h: *Host, slot: u32, why: []const u8) void {
+    end_session_with(h, slot, why, .close);
+}
+
+fn end_session_with(h: *Host, slot: u32, why: []const u8, mode: EndMode) void {
     const runner = &h.runners[slot];
     const session = runner.session;
     work.snapshot_invalidate(h, session, null);
@@ -2343,16 +2428,23 @@ pub fn end_session(h: *Host, slot: u32, why: []const u8) void {
         write_cancelled(h, w, session, ask_entry.id) catch continue;
         for (ask_entry.sent.items) |sent| push_line(h, sent, h.written());
     }
-    // The subscribers get the runner's last status first; `gone` can free the session text.
-    const copy = h.gpa.dupe(u8, session) catch |err| switch (err) {
-        error.OutOfMemory => {
-            unsubscribe_all(h, session);
-            return runners.gone(h, slot, why, false);
+    switch (mode) {
+        .close => {
+            // The subscribers get the runner's last status first; `gone` can free the session text.
+            const copy = h.gpa.dupe(u8, session) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    unsubscribe_all(h, session);
+                    return runners.gone(h, slot, why, false);
+                },
+            };
+            defer h.gpa.free(copy);
+            runners.gone(h, slot, why, false);
+            unsubscribe_all(h, copy);
         },
-    };
-    defer h.gpa.free(copy);
-    runners.gone(h, slot, why, false);
-    unsubscribe_all(h, copy);
+        .reload => {
+            runners.gone(h, slot, why, false);
+        },
+    }
 }
 
 fn unsubscribe_all(h: *Host, session: []const u8) void {

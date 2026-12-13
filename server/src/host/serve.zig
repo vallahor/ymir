@@ -16,7 +16,9 @@ const spill = @import("../harness/spill.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 
 pub const USAGE =
-    "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]\n";
+    "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR] " ++
+    "[--runner-bin PATH]\n";
+pub const RUNNER_BIN_ENV = "YMIR_RUNNER_BIN";
 const IDLE_ENV = "YMIR_HOST_RUNNER_IDLE_S";
 const OUT_LIMIT_ENV = "YMIR_HOST_OUT_LIMIT";
 const ENV_MAX = 4096;
@@ -85,11 +87,12 @@ fn on_console_signal(_: u32) callconv(host.transport.console_call) c_int {
 }
 
 /// The options of `--host`. `--exit-with-parent` takes no value; the rest take one.
-const Flag = enum { @"--listen", @"--project", @"--state", @"--exit-with-parent" };
+const Flag = enum { @"--listen", @"--project", @"--state", @"--runner-bin", @"--exit-with-parent" };
 
 const Options = struct {
     listen: ?[]const u8,
     state: ?[]const u8,
+    runner_bin: ?[]const u8 = null,
     roots: std.ArrayList([]const u8),
     exit_with_parent: bool = false,
 };
@@ -103,6 +106,7 @@ pub fn parse(
 ) ParseError!?Options {
     var listen: ?[]const u8 = null;
     var state: ?[]const u8 = null;
+    var runner_bin: ?[]const u8 = null;
     var roots: std.ArrayList([]const u8) = .empty;
     var exit_with_parent = false;
     var index: usize = 0;
@@ -139,15 +143,36 @@ pub fn parse(
                 try roots.append(arena, value);
             },
             .@"--state" => state = value,
+            .@"--runner-bin" => {
+                if (value.len == 0) {
+                    try err_out.writeAll(
+                        "ymir-server --host: --runner-bin takes a non-empty path\n",
+                    );
+                    return null;
+                }
+                runner_bin = value;
+            },
         }
     }
 
     return .{
         .listen = listen,
         .state = state,
+        .runner_bin = runner_bin,
         .roots = roots,
         .exit_with_parent = exit_with_parent,
     };
+}
+
+/// Configured dynamic runner binary path: `--runner-bin` takes precedence over `YMIR_RUNNER_BIN`.
+/// Empty or unset returns null (the host falls back to its own executable).
+fn configured_runner_bin(
+    flag: ?[]const u8,
+    env: *const std.process.Environ.Map,
+) ?[]const u8 {
+    if (flag) |value| if (value.len > 0) return value;
+    if (env.get(RUNNER_BIN_ENV)) |value| if (value.len > 0) return value;
+    return null;
 }
 
 /// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
@@ -253,8 +278,15 @@ pub fn run(
             .{ lifeline.OWNER_ENV, me.write(&ident_buffer) },
         ));
     }
+    // Keep any symlink un-resolved so each runner/subagent spawn resolves the latest target.
+    const raw_runner_bin = configured_runner_bin(options.runner_bin, init.environ_map);
+    const runner_bin: []const u8 = if (raw_runner_bin) |raw|
+        try paths.absolute(arena, os, current, raw)
+    else
+        "";
     var starter: runners.ProcessStarter = .{
         .exe = exe,
+        .runner_bin = runner_bin,
         .env = env.items,
         .log_dir = listen_dir,
         .state = if (paths.state_override(state, init.environ_map) != null) layout.root else "",
@@ -307,6 +339,7 @@ pub fn run(
         .ready = on_ready,
         .ready_context = &ready,
         .subagent_exe = exe,
+        .runner_bin = runner_bin,
         .subagent_env = env.items,
         .state_dir = starter.state,
     });
@@ -392,4 +425,46 @@ test "host flags: --exit-with-parent parses alongside value flags" {
         null,
         try parse(arena, &.{ "--exit-with-parent", "--project" }, &err_out.writer),
     );
+}
+test "host flags: --runner-bin parsing and YMIR_RUNNER_BIN precedence" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_out.deinit();
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+
+    // Neither flag nor env: unset (falls back to self.exe).
+    const plain = (try parse(arena, &.{ "--project", "/p" }, &err_out.writer)).?;
+    try testing.expectEqual(@as(?[]const u8, null), plain.runner_bin);
+    try testing.expectEqual(@as(?[]const u8, null), configured_runner_bin(plain.runner_bin, &env));
+
+    // Env alone sets the runner binary.
+    try env.put(RUNNER_BIN_ENV, "/cache/current/ymir-server");
+    try testing.expectEqualStrings(
+        "/cache/current/ymir-server",
+        configured_runner_bin(plain.runner_bin, &env).?,
+    );
+
+    // Explicit --runner-bin flag takes precedence over YMIR_RUNNER_BIN.
+    const with_flag = (try parse(
+        arena,
+        &.{ "--project", "/p", "--runner-bin", "/override/ymir-server" },
+        &err_out.writer,
+    )).?;
+    try testing.expectEqualStrings("/override/ymir-server", with_flag.runner_bin.?);
+    try testing.expectEqualStrings(
+        "/override/ymir-server",
+        configured_runner_bin(with_flag.runner_bin, &env).?,
+    );
+    try testing.expectEqualStrings("", err_out.written());
+
+    // Missing value or empty value fails cleanly.
+    try testing.expectEqual(null, try parse(arena, &.{"--runner-bin"}, &err_out.writer));
+    err_out.clearRetainingCapacity();
+    try testing.expectEqual(null, try parse(arena, &.{ "--runner-bin", "" }, &err_out.writer));
+    try testing.expect(std.mem.find(u8, err_out.written(), "non-empty") != null);
 }

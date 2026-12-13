@@ -16,6 +16,9 @@ const lifeline = @import("../platform/lifeline.zig");
 const codec = @import("../wire/codec.zig");
 const protocol = @import("../wire/protocol.zig");
 
+test {
+    _ = @import("runners.zig");
+}
 const WAIT_MS: c_int = 5000;
 const LINES_MAX = 32;
 const SESSION = "s_1";
@@ -5426,6 +5429,7 @@ test "host: session/create always starts on ymir and ignores driver and backend"
     };
     const started = starter_iface.vtable.start(starter_iface.context, .{
         .gpa = gpa,
+        .io = io,
         .root = root,
         .session = "s_probe",
         .cwd = "",
@@ -6936,4 +6940,368 @@ test "host subagents: stop pauses running runs and keeps manual pauses" {
     try testing.expectEqual(run_module.State.sleeping, rec_m.state);
     try testing.expectEqual(run_module.WaitKind.paused, rec_m.wait_kind);
     try testing.expectEqual(run_module.PauseCause.manual, rec_m.pause_cause);
+}
+
+test "host: ProcessStarter resolves retargeted runner_bin symlink per spawn" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const marker = try paths.join(arena, .native, &.{ base, "ran.txt" });
+    const bin_v1 = try paths.join(arena, .native, &.{ base, "bin_v1" });
+    const bin_v2 = try paths.join(arena, .native, &.{ base, "bin_v2" });
+    const current = try paths.join(arena, .native, &.{ base, "current" });
+    const current_next = try paths.join(arena, .native, &.{ base, "current.next" });
+
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(io, .{
+        .sub_path = bin_v1,
+        .data = try arena.print("#!/bin/sh\nprintf v1 > \"{s}\"\n", .{marker}),
+    });
+    try cwd.writeFile(io, .{
+        .sub_path = bin_v2,
+        .data = try arena.print("#!/bin/sh\nprintf v2 > \"{s}\"\n", .{marker}),
+    });
+    try testing.expectEqual(@as(c_int, 0), c.chmod(try arena.dupeSentinel(u8, bin_v1, 0), 0o755));
+    try testing.expectEqual(@as(c_int, 0), c.chmod(try arena.dupeSentinel(u8, bin_v2, 0), 0o755));
+    try tmp.dir.symLink(io, bin_v1, "current", .{});
+
+    var process_starter: @import("runners.zig").ProcessStarter = .{
+        .exe = bin_v1,
+        .runner_bin = current,
+        .env = &.{},
+        .log_dir = "",
+    };
+    const starter_iface = process_starter.starter();
+
+    const spawn_and_read = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            test_io: std.Io,
+            iface: host.Starter,
+            root_dir: []const u8,
+            marker_path: []const u8,
+        ) ![]u8 {
+            std.Io.Dir.cwd().deleteFile(test_io, marker_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+            const started = iface.vtable.start(iface.context, .{
+                .gpa = alloc,
+                .io = test_io,
+                .root = root_dir,
+                .session = "s_dyn",
+                .cwd = "",
+            }) orelse return error.ProcessStartFailed;
+            defer host.fd_module.close(started.fd);
+            if (started.pid) |pid| {
+                var status: c_int = 0;
+                _ = c.waitpid(pid, &status, 0);
+            }
+            return std.Io.Dir.cwd().readFileAlloc(test_io, marker_path, alloc, .limited(64));
+        }
+    }.call;
+
+    // 1. Initial spawn follows symlink -> bin_v1.
+    const out1 = try spawn_and_read(arena, io, starter_iface, base, marker);
+    try testing.expectEqualStrings("v1", out1);
+
+    // 2. Atomically retarget symlink -> bin_v2; next spawn picks up bin_v2 without restarting host.
+    try tmp.dir.symLink(io, bin_v2, "current.next", .{});
+    try std.Io.Dir.rename(cwd, current_next, cwd, current, io);
+    const out2 = try spawn_and_read(arena, io, starter_iface, base, marker);
+    try testing.expectEqualStrings("v2", out2);
+
+    // 3. Remove symlink mid-swap; spawn falls back cleanly to self.exe (bin_v1).
+    try cwd.deleteFile(io, current);
+    const out3 = try spawn_and_read(arena, io, starter_iface, base, marker);
+    try testing.expectEqualStrings("v1", out3);
+}
+
+test "host: x-ymir/session/reload reloads idle runner and guards busy runner" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root = try @import("safe_root").create_host_root(gpa, io);
+    defer gpa.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("cannot remove host test folder: {t}", .{err});
+    const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+
+    const s1_db = try session_module.db_path(arena, root, "s_1");
+    {
+        var w1 = try session_module.Writer.open(gpa, io, s1_db, "s_1", 1);
+        w1.close();
+    }
+    const s2_db = try session_module.db_path(arena, root, "s_2");
+    {
+        var w2 = try session_module.Writer.open(gpa, io, s2_db, "s_2", 2);
+        w2.close();
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    const MultiStarter = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        fds: [8]c.fd_t = @splat(host.FD_NONE),
+        count: u32 = 0,
+
+        const vtable: host.Starter.VTable = .{ .start = start_fn };
+
+        fn starter(self: *@This()) host.Starter {
+            return .{ .context = self, .vtable = &vtable };
+        }
+
+        fn start_fn(context: *anyopaque, request: host.StartRequest) ?host.Started {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const pair = host.runners.socket_pair() orelse return null;
+            var ready_buf: [192]u8 = undefined;
+            const ready = std.mem.print(
+                &ready_buf,
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":" ++
+                    "{{\"session\":\"{s}\",\"last_seq\":0}}}}\n",
+                .{request.session},
+            ) catch {
+                host.fd_module.close_pair(pair);
+                return null;
+            };
+            _ = c.write(pair[1], ready.ptr, ready.len);
+            self.mu.lockUncancelable(testing.io);
+            defer self.mu.unlock(testing.io);
+            if (self.count >= self.fds.len) {
+                host.fd_module.close_pair(pair);
+                return null;
+            }
+            self.fds[self.count] = pair[1];
+            self.count += 1;
+            self.cond.broadcast(testing.io);
+            return .{ .fd = pair[0], .pid = null };
+        }
+
+        fn wait_fd(self: *@This(), test_io: std.Io, index: u32) !c.fd_t {
+            self.mu.lockUncancelable(test_io);
+            defer self.mu.unlock(test_io);
+            for (0..64) |_| {
+                if (self.count > index) return self.fds[index];
+                self.cond.waitTimeout(test_io, &self.mu, seconds(5)) catch return error.Timeout;
+            }
+            return error.Timeout;
+        }
+
+        fn close_all(self: *@This()) void {
+            self.mu.lockUncancelable(testing.io);
+            defer self.mu.unlock(testing.io);
+            for (self.fds[0..self.count]) |fd| {
+                if (fd >= 0) host.fd_module.close(fd);
+            }
+        }
+    };
+
+    var multi: MultiStarter = .{};
+    defer multi.close_all();
+    var ready: Ready = .{};
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_000 };
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = multi.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1,\"level\":\"drive\"}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    var reloader: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(reloader.fd);
+    try reloader.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1,\"level\":\"drive\"}}\n");
+    _ = try reloader.expect("\"id\":1,");
+    try reloader.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // 1. Unknown session returns not_found.
+    try reloader.send("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"x-ymir/session/reload\"," ++
+        "\"params\":{\"session\":\"s_missing\"}}\n");
+    const missing_reply = try reloader.expect("\"id\":10,");
+    try testing.expect(std.mem.find(u8, missing_reply, "\"kind\":\"not_found\"") != null);
+
+    // 2. Existing session with no live runner returns reloaded=false, was_running=false.
+    try reloader.send("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"x-ymir/session/reload\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
+    const cold_reply = try reloader.expect("\"id\":11,");
+    const cold_res = try codec.decode(
+        protocol.XSessionReloadResult,
+        arena,
+        try result_of(cold_reply),
+        null,
+    );
+    try testing.expectEqualStrings("s_1", cold_res.session);
+    try testing.expect(!cold_res.reloaded);
+    try testing.expect(!cold_res.was_running);
+
+    // 3. Subscribe client to s_1 and s_2, and start live runners for both sessions.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
+    _ = try client.expect("\"id\":2,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/subscribe\"," ++
+        "\"params\":{\"session\":\"s_2\"}}\n");
+    _ = try client.expect("\"id\":3,");
+
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"commands/list\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
+    var runner_s1_v1: LineIn = .{ .fd = try multi.wait_fd(io, 0) };
+    const r1_req = try runner_s1_v1.expect("\"method\":\"commands/list\"");
+    const r1_fid = try forwarded_id(r1_req);
+    try runner_s1_v1.send(try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"commands\":[]}}}}\n",
+        .{r1_fid},
+    ));
+    _ = try client.expect("\"id\":4,");
+
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"commands/list\"," ++
+        "\"params\":{\"session\":\"s_2\"}}\n");
+    var runner_s2: LineIn = .{ .fd = try multi.wait_fd(io, 1) };
+    const r2_req = try runner_s2.expect("\"method\":\"commands/list\"");
+    const r2_fid = try forwarded_id(r2_req);
+    try runner_s2.send(try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"commands\":[]}}}}\n",
+        .{r2_fid},
+    ));
+    _ = try client.expect("\"id\":5,");
+
+    // 4. Reload idle s_1 from the second client while client remains subscribed.
+    try reloader.send("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"x-ymir/session/reload\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
+    const idle_reply = try reloader.expect("\"id\":12,");
+    const idle_res = try codec.decode(
+        protocol.XSessionReloadResult,
+        arena,
+        try result_of(idle_reply),
+        null,
+    );
+    try testing.expectEqualStrings("s_1", idle_res.session);
+    try testing.expect(idle_res.reloaded);
+    try testing.expect(idle_res.was_running);
+
+    // Client receives status.updated for s_1 and old s_1 runner gets EOF.
+    const status_ev = try client.expect("\"type\":\"status.updated\"");
+    try testing.expect(std.mem.find(u8, status_ev, "the session runner was reloaded") != null);
+    var eof_buf: [16]u8 = undefined;
+    var pfd = [1]c.pollfd{.{ .fd = runner_s1_v1.fd, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), c.poll(&pfd, 1, 2000));
+    try testing.expectEqual(@as(isize, 0), c.read(runner_s1_v1.fd, &eof_buf, eof_buf.len));
+
+    // Sibling session s_2 is still alive on its original runner without respawning.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"commands/list\"," ++
+        "\"params\":{\"session\":\"s_2\"}}\n");
+    const r2_again = try runner_s2.expect("\"method\":\"commands/list\"");
+    const r2_fid2 = try forwarded_id(r2_again);
+    try runner_s2.send(try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"commands\":[]}}}}\n",
+        .{r2_fid2},
+    ));
+    _ = try client.expect("\"id\":6,");
+
+    // Next request on s_1 spawns a fresh runner; existing subscription still gets events.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"commands/list\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
+    var runner_s1_v2: LineIn = .{ .fd = try multi.wait_fd(io, 2) };
+    const r1v2_req = try runner_s1_v2.expect("\"method\":\"commands/list\"");
+    const r1v2_fid = try forwarded_id(r1v2_req);
+    try runner_s1_v2.send(try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"commands\":[]}}}}\n",
+        .{r1v2_fid},
+    ));
+    _ = try client.expect("\"id\":7,");
+    const ev_after_reload = host.EVENT_PREFIX ++
+        "{\"seq\":1,\"type\":\"note\",\"session\":\"s_1\",\"data\":{}}}";
+    try runner_s1_v2.send(ev_after_reload ++ "\n");
+    try testing.expectEqualStrings(ev_after_reload, try client.expect("\"type\":\"note\""));
+
+    // 5. Busy runner (in-flight request) refuses reload when force=false, staying untouched.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"commands/list\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
+    const inflight = try runner_s1_v2.expect("\"method\":\"commands/list\"");
+    const inflight_fid = try forwarded_id(inflight);
+    try reloader.send("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"x-ymir/session/reload\"," ++
+        "\"params\":{\"session\":\"s_1\",\"force\":false}}\n");
+    const busy_req_reply = try reloader.expect("\"id\":13,");
+    try testing.expect(std.mem.find(u8, busy_req_reply, "\"kind\":\"conflict\"") != null);
+    try testing.expect(std.mem.find(u8, busy_req_reply, "answering a request") != null);
+    // Finish the in-flight request to prove the runner was untouched.
+    try runner_s1_v2.send(try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"commands\":[]}}}}\n",
+        .{inflight_fid},
+    ));
+    _ = try client.expect("\"id\":8,");
+
+    // 6. Active turn in session.db refuses reload when force=false, and succeeds with force=true.
+    {
+        var w1 = try session_module.Writer.open(gpa, io, s1_db, "s_1", 10);
+        defer w1.close();
+        _ = try w1.append(10, protocol.Event{
+            .seq = 0,
+            .session = "s_1",
+            .turn = "t_1",
+            .type = .@"turn.started",
+            .at = "1970-01-01T00:00:00.010Z",
+            .data = .{ .json = "{}" },
+        }, null);
+    }
+    try reloader.send("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"x-ymir/session/reload\"," ++
+        "\"params\":{\"session\":\"s_1\"}}\n");
+    const busy_turn_reply = try reloader.expect("\"id\":14,");
+    try testing.expect(std.mem.find(u8, busy_turn_reply, "\"kind\":\"conflict\"") != null);
+    try testing.expect(std.mem.find(u8, busy_turn_reply, "a turn runs in the session") != null);
+
+    try reloader.send("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"x-ymir/session/reload\"," ++
+        "\"params\":{\"session\":\"s_1\",\"force\":true}}\n");
+    const force_reply = try reloader.expect("\"id\":15,");
+    const force_res = try codec.decode(
+        protocol.XSessionReloadResult,
+        arena,
+        try result_of(force_reply),
+        null,
+    );
+    try testing.expectEqualStrings("s_1", force_res.session);
+    try testing.expect(force_res.reloaded);
+    try testing.expect(force_res.was_running);
+    _ = try client.expect("\"type\":\"status.updated\"");
+    pfd[0].fd = runner_s1_v2.fd;
+    try testing.expectEqual(@as(c_int, 1), c.poll(&pfd, 1, 2000));
+    try testing.expectEqual(@as(isize, 0), c.read(runner_s1_v2.fd, &eof_buf, eof_buf.len));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
 }
