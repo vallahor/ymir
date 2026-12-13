@@ -1312,7 +1312,8 @@ pub fn draw_field(
         .w(options.width)
         .h(options.height orelse .{ .fixed = fixed_height })
         .overflow_hidden();
-    if (lines == 1) box_el = box_el.justify_center();
+    const single_line = !options.multiline and lines == 1;
+    if (single_line) box_el = box_el.justify_center();
     if (options.embedded) {
         box_el = box_el.bg(options.fill orelse .none);
     } else {
@@ -1323,7 +1324,7 @@ pub fn draw_field(
     const row_offset: f32 = @floatFromInt(caret_line - edit.top_line);
     const leading = (line_height - label_height) / 2;
     const ink_anchor: command.InkAnchor = if (ctx.options.form_ink_alignment and
-        lines == 1 and options.code == null) .{ .input = id } else .none;
+        single_line and options.code == null) .{ .input = id } else .none;
     var caret_owner = id;
     var caret_inset: Point = .{ .x = inset_x, .y = inset_y + row_offset * line_height + leading };
     if (buffer.len == 0 and options.placeholder.len > 0 and
@@ -1336,7 +1337,7 @@ pub fn draw_field(
             .color = .faint_text,
             .wrap = .none,
         }));
-        if (lines == 1) {
+        if (single_line) {
             caret_owner = label_id;
             caret_inset = .{ .x = 0, .y = 0 };
         }
@@ -1351,7 +1352,7 @@ pub fn draw_field(
             .gutter = gutter,
             .ink_anchor = ink_anchor,
         }, view, line_height);
-        if (lines == 1 and caret_row != .none) {
+        if (single_line and caret_row != .none) {
             caret_owner = caret_row;
             caret_inset = .{ .x = 0, .y = leading };
         }

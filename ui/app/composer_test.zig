@@ -2484,6 +2484,42 @@ test "composer pixels: a cite chip keeps the prompt on its line and a line gap b
     }
 }
 
+test "composer pixels: fractional UI scales keep chip lines top-aligned without scrolling" {
+    for ([_]f32{ 0.95, 1.0, 1.05, 1.15, 1.4 }) |scale| {
+        var screen: Screen = .{};
+        try screen.init(.pixels(.{ .width = 800 * scale, .height = 500 * scale }, scale));
+        defer screen.deinit();
+        const ctx = screen.ctx;
+        _ = try screen.app.composer.append_cite(gpa, "> Quoted snippet", 0);
+        try screen.settle();
+        const card = ctx.box_of(ctx.find_tag("prompt_card") orelse return error.MissingCard) orelse
+            return error.MissingCard;
+        const chip_id = ctx.find_tag("chip") orelse return error.MissingChip;
+        const chip = ctx.box_of(chip_id) orelse return error.MissingChip;
+        const top_pad: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const inner_pad = ctx.metrics.gap(.toolbar_pad);
+        const expected_chip_y = card.y + top_pad + inner_pad + top_pad / 2;
+        try testing.expectApproxEqAbs(expected_chip_y, chip.y, 0.5);
+
+        // Adding a newline keeps line 0 (with the chip) visible alongside line 1.
+        try screen.t.press_key(.enter, .{ .shift = true });
+        try screen.t.write_text("second line");
+        try screen.settle();
+        const chip_after = ctx.box_of(chip_id) orelse return error.MissingChip;
+        try testing.expectApproxEqAbs(expected_chip_y, chip_after.y, 0.5);
+        const line_two = text_box(ctx, "second line") orelse return error.MissingText;
+        try testing.expect(line_two.y > chip_after.y + chip_after.height);
+
+        // Adding a third line also grows without dropping a visible line to float rounding.
+        try screen.t.press_key(.enter, .{ .shift = true });
+        try screen.t.write_text("third line");
+        try screen.settle();
+        try testing.expect(ctx.box_of(chip_id) != null);
+        try testing.expect(text_box(ctx, "second line") != null);
+        try testing.expect(text_box(ctx, "third line") != null);
+    }
+}
+
 /// The box of the first text command inside `area` that ends with `suffix`.
 fn text_in(ctx: *const Context, area: ymui.metrics.Rect, suffix: []const u8) ?ymui.metrics.Rect {
     for (ctx.commands.items) |cmd| {

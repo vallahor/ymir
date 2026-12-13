@@ -1664,10 +1664,16 @@ pub const Composer = struct {
         const wanted = pitch * @as(f32, @floatFromInt(lines)) + 2 * inner + top;
         const editor = std.math.clamp(wanted, minimum, cap);
         const footer_height = footer.height(metrics);
+        // `minimum` already reserves at least two lines; a small tolerance keeps `f32` rounding
+        // at fractional UI scales (such as 1.05 or 1.15) from truncating `N.0` down to `N - 1`.
+        const visible_lines: u16 = @intFromFloat(@max(
+            2,
+            @floor((editor - top - 2 * inner) / pitch + 1e-3),
+        ));
         return .{
             // The window draws the notice above the status row, not in the composer.
             .height = editor + footer_height + composer.shell_lines() * metrics.line,
-            .visible_lines = @intFromFloat(@max(1, @floor((editor - top - 2 * inner) / pitch))),
+            .visible_lines = visible_lines,
         };
     }
 
