@@ -2784,6 +2784,7 @@ const AcpServer = struct {
         if (!IS_WINDOWS) try self.drain_idle_runners(arena);
         try self.translator.begin_prompt(req.rpc_id_raw, req.session_id, req.runner_rpc_id);
         sess.send_line(req.runner_line) catch {
+            self.translator.clear_active_prompt();
             const reply = try format_error(
                 arena,
                 req.rpc_id_raw,
@@ -2793,7 +2794,6 @@ const AcpServer = struct {
             try self.write_acp_line(reply);
             return;
         };
-
         // Pump runner stdout and client stdin concurrently until `turn.completed` or EOF.
         try self.pump_active_prompt(sess);
     }
