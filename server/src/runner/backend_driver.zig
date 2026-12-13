@@ -1926,6 +1926,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
             .compaction_end => |c| {
                 if (!c.aborted and c.error_message.len == 0) {
                     self.stats_snapshot.context_tokens = null;
+                    if (self.config.codemode_tool) |tool| tool.on_fold();
                     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                     errdefer arena_state.deinit();
                     const a = arena_state.allocator();
@@ -4075,4 +4076,77 @@ test "backend_driver: antigravity end-of-turn agy_db verification" {
         }
         try testing.expectEqual(tc.expect_warning_note, saw_warning_note);
     }
+}
+
+test "backend_driver: compaction_end resets codemode discovery dedup via on_fold" {
+    const testing = std.testing;
+    const SystemClock = @import("../clock.zig").SystemClock;
+    const catalog_module = @import("../codemode/catalog.zig");
+    const NoopCatalog = struct {
+        fn list(_: *anyopaque) []const catalog_module.Tool {
+            return &.{};
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            return error.UnknownTool;
+        }
+        fn wait(
+            _: *anyopaque,
+            _: catalog_module.CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!catalog_module.Result {
+            return .{ .text = "" };
+        }
+        const vtable: catalog_module.Catalog.VTable = .{
+            .list = list,
+            .start = start,
+            .wait = wait,
+        };
+    };
+    var dummy: u8 = 0;
+    var clk: SystemClock = .{ .io = testing.io };
+
+    var cm_tool: codemode_tool_module = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = .{ .context = &dummy, .vtable = &NoopCatalog.vtable },
+    };
+    defer cm_tool.deinit();
+
+    // Seed discovery dedup as if an earlier codemode call already saw signature("db").
+    cm_tool.session_store.discovery.generation = 1;
+    try testing.expectEqual(
+        .full,
+        cm_tool.session_store.discovery.lookup(.signature, "db", "db{...}", 1),
+    );
+    try testing.expectEqual(
+        .seen,
+        cm_tool.session_store.discovery.lookup(.signature, "db", "db{...}", 2),
+    );
+
+    var drv = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .codemode_tool = &cm_tool,
+    });
+    defer drv.deinit();
+    try drv.prepare();
+    try drv.session.push_event(.{ .compaction_end = .{
+        .reason = .manual,
+        .summary = "compacted summary",
+        .tokens_before = 1000,
+        .tokens_after = 200,
+    } });
+    try testing.expect(try drv.drain_session_events_locked());
+
+    // After compaction_end, discovery dedup is reset so signature("db") returns full text again.
+    try testing.expectEqual(
+        .full,
+        cm_tool.session_store.discovery.lookup(.signature, "db", "db{...}", 3),
+    );
 }

@@ -279,6 +279,11 @@ fn set_request(tool: *AgentTool, text: []const u8) void {
 /// A fold dropped the calls of the history: the kept run goes with them.
 fn folded(context: *anyopaque) void {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
+    tool.on_fold();
+}
+
+/// Drops kept runs, resets discovery/read dedup, and invalidates cached test passes after a fold.
+pub fn on_fold(tool: *AgentTool) void {
     tool.kept.drop(.fold);
     tool.session_store.on_fold(tool.io);
     tool.invalidate_tests();

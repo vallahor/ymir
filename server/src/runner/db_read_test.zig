@@ -270,3 +270,232 @@ test "db read: WAL-mode database without -wal or -shm reads cleanly" {
     try testing.expect(std.mem.find(u8, res.text, "wal-alpha") != null);
     try testing.expect(std.mem.find(u8, res.text, "wal-beta") != null);
 }
+
+test "db read: sqlite_master on session and external DBs lists only readable tables and columns" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const io = testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    try project.exec(
+        \\CREATE TABLE run(id TEXT, session TEXT, plan TEXT, answer TEXT);
+        \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'ok');
+    );
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    try session.exec(
+        \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+        \\INSERT INTO meta VALUES (0, 's_1');
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+        \\INSERT INTO agent_message VALUES (1, 10, '{"text":"mentions sqlite_master literal"}');
+        \\CREATE TABLE item(id INTEGER PRIMARY KEY, data TEXT);
+        \\CREATE TABLE entry(id INTEGER, secret TEXT);
+        \\CREATE TABLE vault(id INTEGER, token TEXT);
+    );
+    var external = try fixture_db(tmp.dir, arena, "app.db");
+    defer external.close();
+    try external.exec(
+        \\CREATE TABLE widgets(id INTEGER PRIMARY KEY, title TEXT, api_key TEXT);
+        \\INSERT INTO widgets VALUES (1, 'alpha', 'super-secret');
+        \\CREATE TABLE credentials(id INTEGER, password TEXT);
+    );
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Own session DB: sqlite_master succeeds and hides disallowed/credential tables.
+    const sess_cat = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"session\",\"sql\":" ++
+            "\"SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!sess_cat.failed);
+    try testing.expect(std.mem.find(u8, sess_cat.text, "agent_message") != null);
+    try testing.expect(std.mem.find(u8, sess_cat.text, "item") != null);
+    try testing.expect(std.mem.find(u8, sess_cat.text, "entry") == null);
+    try testing.expect(std.mem.find(u8, sess_cat.text, "vault") == null);
+
+    // 2. Filtering for hidden tables returns 0 rows.
+    const sess_hidden = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"session\",\"sql\":" ++
+            "\"SELECT name FROM sqlite_master WHERE name IN ('entry','vault')\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!sess_hidden.failed);
+    try testing.expectEqualStrings("name\n(0 rows)", sess_hidden.text);
+
+    // 3. String literal mentioning sqlite_master queries the real data table, not catalog workspace.
+    const lit = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"session\",\"sql\":" ++
+            "\"SELECT n FROM agent_message WHERE data LIKE '%sqlite_master%'\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!lit.failed);
+    try testing.expect(std.mem.find(u8, lit.text, "1") != null);
+
+    // 4. Joining sqlite_master with a data table gives an actionable schema=true refusal.
+    const joined = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"session\",\"sql\":" ++
+            "\"SELECT m.name FROM sqlite_master m JOIN agent_message a ON a.n = 1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(joined.failed);
+    try testing.expect(std.mem.find(u8, joined.text, "schema=true") != null);
+
+    // 5. Writes referencing sqlite_master stay refused.
+    const del = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"session\",\"sql\":\"DELETE FROM sqlite_master\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(del.failed);
+
+    // 6. External DB: sqlite_master lists widgets without api_key column and hides credentials.
+    const ext_cat = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"app.db\",\"sql\":" ++
+            "\"SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!ext_cat.failed);
+    try testing.expect(std.mem.find(u8, ext_cat.text, "widgets") != null);
+    try testing.expect(std.mem.find(u8, ext_cat.text, "title") != null);
+    try testing.expect(std.mem.find(u8, ext_cat.text, "api_key") == null);
+    try testing.expect(std.mem.find(u8, ext_cat.text, "credentials") == null);
+}
+
+test "db read: transcript bounds JSON payload below 1 MiB for large escaped messages" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const io = testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    try project.exec(
+        \\CREATE TABLE run(id TEXT, session TEXT, plan TEXT, answer TEXT);
+        \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'ok');
+    );
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    try session.exec(
+        \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+        \\INSERT INTO meta VALUES (0, 's_1');
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+    );
+    // Build a 3800-byte payload heavy in quotes/newlines/backslashes so JSON escaping expands it.
+    var payload_buf: [3800]u8 = undefined;
+    for (&payload_buf, 0..) |*ch, idx| {
+        ch.* = switch (idx % 4) {
+            0 => '"',
+            1 => '\\',
+            2 => '\n',
+            else => 'a',
+        };
+    }
+    const row_json = try std.json.Stringify.valueAlloc(arena, .{
+        .role = "toolResult",
+        .content = &[_]struct { type: []const u8, text: []const u8 }{
+            .{ .type = "text", .text = &payload_buf },
+        },
+    }, .{});
+    try session.exec("BEGIN");
+    var ins = try session.prepare("INSERT INTO agent_message VALUES (?1, ?2, ?3)");
+    defer ins.finalize();
+    for (1..401) |i| {
+        ins.reset();
+        try ins.bind_int(1, @intCast(i));
+        try ins.bind_int(2, @intCast(i));
+        try ins.bind_text(3, row_json);
+        _ = try ins.step();
+    }
+    try session.exec("COMMIT");
+
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const last_res = try db_read.transcript(
+        place,
+        io,
+        arena,
+        "{\"id\":\"session\",\"role\":\"toolResult\",\"last\":400,\"limit\":200}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!last_res.failed);
+    try testing.expect(last_res.details_json.len <= db_read.TRANSCRIPT_DETAILS_BYTES_MAX);
+    try testing.expect(last_res.details_json.len < db_read.VALUE_BYTES_MAX);
+    const parsed_last = try std.json.parseFromSliceLeaky(struct {
+        items: []const struct { n: i64 },
+        more: bool,
+    }, arena, last_res.details_json, .{ .ignore_unknown_fields = true });
+    try testing.expect(parsed_last.more);
+    try testing.expect(parsed_last.items.len > 0);
+    try testing.expectEqual(@as(i64, 400), parsed_last.items[parsed_last.items.len - 1].n);
+
+    const fwd_res = try db_read.transcript(
+        place,
+        io,
+        arena,
+        "{\"id\":\"session\",\"role\":\"toolResult\",\"limit\":400}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!fwd_res.failed);
+    try testing.expect(fwd_res.details_json.len <= db_read.TRANSCRIPT_DETAILS_BYTES_MAX);
+    try testing.expect(fwd_res.details_json.len < db_read.VALUE_BYTES_MAX);
+    const parsed_fwd = try std.json.parseFromSliceLeaky(struct {
+        items: []const struct { n: i64 },
+        more: bool,
+    }, arena, fwd_res.details_json, .{ .ignore_unknown_fields = true });
+    try testing.expect(parsed_fwd.more);
+    try testing.expect(parsed_fwd.items.len > 0);
+    try testing.expectEqual(@as(i64, 1), parsed_fwd.items[0].n);
+}
