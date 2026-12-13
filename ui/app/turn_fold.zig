@@ -390,6 +390,7 @@ fn fold_segment(
             .tool_call => summary.add_with_patch(row.title, row.subject, row_failed, row.patch),
             .command => summary.add("bash", row.title, row_failed),
             .file_change => summary.add_with_patch("edit", row.title, row_failed, row.patch),
+            else => {},
         }
         if (is_work_item(row) or (row.kind == .agent_message and
             (row.body.len > 0 or row.extra.len > 0)))
