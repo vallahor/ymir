@@ -2457,3 +2457,62 @@ test "repo_query: files supports where={name=...}, select name, and top-level ki
     try std.testing.expectEqualStrings("root.txt", merged_rows[1].object.get("path").?.string);
     try std.testing.expectEqualStrings("root.txt", merged_rows[1].object.get("name").?.string);
 }
+
+test "repo_query: files depth=1 emits no unknown-field note and prunes recursion" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "top.txt", "top\n");
+    // Create a large deep subtree under `big/` that would exhaust a small entry budget if descended.
+    for (0..40) |i| {
+        const sub = try std.fmt.allocPrint(arena, "big/nested/f_{d}.txt", .{i});
+        try TestFixture.write_file(fx.tmp.dir, sub, "x\n");
+    }
+    fx.scout.bounds.entries_max = 15;
+    const res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"path\":\".\",\"depth\":1,\"order\":[\"path\"]}",
+        true,
+    );
+    try std.testing.expect(!res.failed);
+    try std.testing.expect(std.mem.find(u8, res.text, "unknown query field") == null);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, res.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expect(rows.len >= 2);
+    for (rows) |row| {
+        const p = row.object.get("path").?.string;
+        try std.testing.expect(std.mem.findScalar(u8, p, '/') == null);
+    }
+    // Budget was not exhausted because depth=1 did not descend into `big/nested/`.
+    try std.testing.expect(!parsed.object.get("partial").?.bool);
+}
+
+test "repo_query: files glob=*/log/* prunes deep sibling trees without exhausting budget" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    // Create a deep sibling tree `a/huge/...` with 50 files, plus `a/log/hit.txt`.
+    for (0..50) |i| {
+        const sub = try std.fmt.allocPrint(arena, "a/huge/deep/item_{d}.txt", .{i});
+        try TestFixture.write_file(fx.tmp.dir, sub, "noise\n");
+    }
+    try TestFixture.write_file(fx.tmp.dir, "a/log/hit.txt", "found\n");
+    fx.scout.bounds.entries_max = 25;
+    const res = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"path\":\".\",\"glob\":\"*/log/*\",\"order\":[\"path\"]}",
+        true,
+    );
+    try std.testing.expect(!res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena, res.details_json, .{});
+    const rows = parsed.object.get("rows").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("a/log/hit.txt", rows[0].object.get("path").?.string);
+    try std.testing.expect(!parsed.object.get("partial").?.bool);
+}

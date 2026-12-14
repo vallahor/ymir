@@ -340,7 +340,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "the details of the last call, null without details, nil before any call",
     },
     .wait = .{
-        .fields = &.{ "ids", "mail", "seconds", "call", "timeout", "for", "arg" },
+        .fields = &.{ "ids", "mail", "seconds", "call", "timeout", "for", "arg", "job" },
         .aliases = &.{ "id", "run" },
         .usage = "wait{mail=true, seconds?, call?}",
         .returns = "mail text, or nil and the text after the time",
@@ -387,6 +387,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .subagent_cleanup = .{
         .fields = &SUBAGENT_CLEANUP_FIELDS,
+        .aliases = &.{"run"},
         .usage = "subagent.cleanup{ids?|filters?, dry?, expect?, discard?}",
         .returns = "{runs, text} or text",
     },
@@ -1529,6 +1530,21 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         const run_alias = get(ev, copy, "run");
         if (run_alias.kind != .nil) {
             if (get(ev, copy, "id").kind == .nil) try put(ev, copy, "id", run_alias);
+            try put(ev, copy, "run", NIL);
+        }
+    }
+    if (helper == .subagent_cleanup) {
+        const run_alias = get(ev, copy, "run");
+        if (run_alias.kind != .nil) {
+            if (get(ev, copy, "ids").kind == .nil) {
+                if (run_alias.kind == .table) {
+                    try put(ev, copy, "ids", run_alias);
+                } else {
+                    const list = try value.new_table(&ev.o, ev.arena, 1, .none);
+                    try value.raw_set(&ev.o, ev.arena, list, value.int_value(1), run_alias);
+                    try put(ev, copy, "ids", value.table_value(list));
+                }
+            }
             try put(ev, copy, "run", NIL);
         }
     }

@@ -10968,3 +10968,181 @@ test "codemode edit: same-line steps preserves read history; line shift invalida
     try testing.expect(shifted_res.is_error);
     try expect_has(shifted_res.text, "changed since last read");
 }
+
+test "codemode read: batch read aliases items to entries" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "beta\n" });
+
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const res = try run_session_cm(arena, session.tools(), &stop,
+        \\local rs = read{paths={"a.txt", "b.txt"}}
+        \\assert(rs.items == rs.entries, "items must alias entries")
+        \\assert(#rs.items == 2, "expected 2 items")
+        \\return rs.items[1].path .. "," .. rs.items[2].path
+    );
+    try testing.expect(!res.is_error);
+    try expect_has(res.text, "a.txt,b.txt");
+}
+
+test "codemode run: failed expect=ok includes bounded output tail" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const prefix = try arena.alloc(u8, 1000);
+    @memset(prefix, 'X');
+    const err_out = try std.fmt.allocPrint(arena, "{s}\nFATAL_MARKER_AT_END: exit 1", .{prefix});
+    const details = try std.fmt.allocPrint(
+        arena,
+        "{{\"exit\":1,\"state\":\"exited\",\"tail\":\"{s}\\nFATAL_MARKER_AT_END: exit 1\"}}",
+        .{prefix},
+    );
+
+    const Custom = struct {
+        err_out: []const u8,
+        details: []const u8,
+        const TOOLS = [_]Tool{
+            .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+            .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+        };
+        fn list(_: *anyopaque) []const Tool {
+            return &TOOLS;
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            return @fromBackingInt(@intCast(1));
+        }
+        fn wait(
+            ctx: *anyopaque,
+            _: catalog_module.CallId,
+            _: std.mem.Allocator,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{ .text = self.err_out, .details_json = self.details, .failed = true };
+        }
+        const VTABLE: catalog_module.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+    };
+    var custom: Custom = .{ .err_out = err_out, .details = details };
+    const cat: catalog_module.Catalog = .{ .context = &custom, .vtable = &Custom.VTABLE };
+
+    const stop: std.atomic.Value(bool) = .init(false);
+    const out = try codemode.run(gpa, arena, cat,
+        \\run{cmd="false"}
+        \\write{path="skipped.txt", content="x"}
+    , .{ .stop = &stop });
+    try testing.expect(out.failed);
+    try expect_has(out.text, "line 1: run failed (expected ok); write{path=\"skipped.txt\", content=\"x\"} not run");
+    try expect_has(out.text, "FATAL_MARKER_AT_END: exit 1");
+    try expect_has(out.text, "...");
+}
+
+test "codemode run: wait{job=...} forwards to run{job=..., wait=...}" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Custom = struct {
+        arena: std.mem.Allocator,
+        last_name: []const u8 = "",
+        last_args: []const u8 = "",
+        const TOOLS = [_]Tool{
+            .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+        };
+        fn list(_: *anyopaque) []const Tool {
+            return &TOOLS;
+        }
+        fn start(
+            ctx: *anyopaque,
+            name: []const u8,
+            args: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last_name = try self.arena.dupe(u8, name);
+            self.last_args = try self.arena.dupe(u8, args);
+            return @fromBackingInt(@intCast(1));
+        }
+        fn wait(
+            _: *anyopaque,
+            _: catalog_module.CallId,
+            _: std.mem.Allocator,
+        ) std.mem.Allocator.Error!Result {
+            return .{
+                .text = "job done",
+                .details_json = "{\"exit\":0,\"state\":\"exited\",\"job\":\"b7\"}",
+                .failed = false,
+            };
+        }
+        const VTABLE: catalog_module.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+    };
+    var custom: Custom = .{ .arena = arena };
+    const cat: catalog_module.Catalog = .{ .context = &custom, .vtable = &Custom.VTABLE };
+
+    const stop: std.atomic.Value(bool) = .init(false);
+    const out = try codemode.run(gpa, arena, cat,
+        \\local r = wait{job="b7", seconds=2}
+        \\return r.exit .. ":" .. r.text
+    , .{ .stop = &stop });
+    try testing.expect(!out.failed);
+    try expect_has(out.text, "0:job done");
+    try testing.expectEqualStrings("bash", custom.last_name);
+    try expect_has(custom.last_args, "\"job\":\"b7\"");
+    try expect_has(custom.last_args, "\"wait\":2");
+}
+
+test "codemode prefetch: recognizes git.<verb>{} member calls and exposes ASYNC_PENDING_BYTES" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(@as(usize, 4 * 1024 * 1024), codemode.ASYNC_PENDING_BYTES);
+    try testing.expect(codemode.may_have_prefetch_reads("git.status{}\ngit.diff{}"));
+
+    const src =
+        \\local s = git.status{}
+        \\local d = git.diff{staged=true}
+        \\local l = git.log{limit=5}
+        \\local sh = git.show{rev="HEAD"}
+        \\git.commit{message="nope"}
+    ;
+    var parser: @import("../lua/parser.zig") = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    try testing.expect(try parser.parse(src, .{ .preserve_expressions = true }));
+
+    const sites = try @import("prefetch.zig").sites(arena, &parser.ast, null);
+    try testing.expectEqual(@as(usize, 4), sites.len);
+    for (sites) |site| {
+        try testing.expectEqualStrings("git_state", @tagName(site.tool));
+    }
+    try testing.expectEqualStrings("{}", sites[0].args);
+    try expect_has(sites[1].args, "\"staged\":true");
+    try expect_has(sites[2].args, "\"log\":5");
+    try expect_has(sites[3].args, "\"rev\":\"HEAD\"");
+}

@@ -119,6 +119,10 @@ const RequestField = enum {
     const ALL_NAMES: []const []const u8 = enum_names(RequestField);
 };
 
+/// Top-level filter keys accepted directly on `from="files"` and promoted into `where`
+/// by `normalize_files_top_filters`.
+const FilesTopField = enum { depth, kind };
+
 fn enum_names(comptime E: type) []const []const u8 {
     const raw = @typeInfo(E).@"enum".field_names;
     comptime var names: [raw.len][]const u8 = undefined;
@@ -851,11 +855,16 @@ fn execute_single(
     var issues: std.ArrayList(Issue) = .empty;
 
     // Validate top-level keys (record non-fatal issues with did_you_mean for mistyped keys).
+    const is_files_from = if (obj.get("from")) |fv|
+        fv == .string and std.mem.eql(u8, fv.string, "files")
+    else
+        false;
     {
         var it = obj.iterator();
         while (it.next()) |entry| {
             const k = entry.key_ptr.*;
             if (std.meta.stringToEnum(RequestField, k) == null) {
+                if (is_files_from and std.meta.stringToEnum(FilesTopField, k) != null) continue;
                 const sugg = try ast_query.did_you_mean(arena, k, RequestField.ALL_NAMES, 3);
                 try issues.append(arena, .{
                     .kind = .unknown_field,
@@ -865,7 +874,6 @@ fn execute_single(
             }
         }
     }
-
     const from_val = obj.get("from") orelse {
         return .{
             .request = request,
@@ -1132,7 +1140,22 @@ fn execute_single(
             // Native walk fallback: avoid reading file content eagerly for `from="files"`
             // unless content literals (`contains`/`literal`) are present.
             const need_content = entity != .files or literals.items.len > 0;
-            const collected = try cache.ensure(scout, arena, roots, need_content, path_prefix);
+            const max_depth: ?u32 = if (entity == .files)
+                if (obj.get("where")) |wv| extract_where_max_depth(wv) else null
+            else
+                null;
+            const prune_glob = entity == .files and has_prunable_glob(glob_pat);
+            const collected = if (entity == .files and !need_content and (max_depth != null or prune_glob))
+                try collect_pruned_files_sources(
+                    scout,
+                    arena,
+                    roots,
+                    path_prefix,
+                    max_depth,
+                    if (prune_glob) glob_pat else "",
+                )
+            else
+                try cache.ensure(scout, arena, roots, need_content, path_prefix);
             // A `files` row measures a file the load bound left out, so only a walk
             // fault leaves its rows incomplete.
             if (collected.non_source_partial) {
@@ -2807,7 +2830,226 @@ fn extract_where_path_prefix(where_val: JsonValue) []const u8 {
     return best;
 }
 
-// ---------------------------------------------------------------------------
+fn json_nonneg_u32(val: JsonValue) ?u32 {
+    return switch (val) {
+        .integer => |n| if (n >= 0) @intCast(@min(n, std.math.maxInt(u32))) else 0,
+        .float => |f| if (f >= 0 and @floor(f) == f)
+            @intCast(@min(@as(u64, @intFromFloat(f)), std.math.maxInt(u32)))
+        else
+            null,
+        else => null,
+    };
+}
+
+/// Extracts the tightest upper bound on `depth` from a `where` clause so `from="files"`
+/// directory walks never descend past the requested depth.
+fn extract_where_max_depth(where_val: JsonValue) ?u32 {
+    if (where_val != .object) return null;
+    const dv = where_val.object.get("depth") orelse return null;
+    if (json_nonneg_u32(dv)) |n| return n;
+    if (dv != .object) return null;
+    var best: ?u32 = null;
+    var it = dv.object.iterator();
+    while (it.next()) |entry| {
+        const op = std.meta.stringToEnum(WhereOp, entry.key_ptr.*) orelse continue;
+        const bound: ?u32 = switch (op) {
+            .eq, .le, .lte => json_nonneg_u32(entry.value_ptr.*),
+            .lt => if (json_nonneg_u32(entry.value_ptr.*)) |n| (if (n > 0) n - 1 else 0) else null,
+            .in, .one_of, .any_of => blk: {
+                if (entry.value_ptr.* != .array or entry.value_ptr.array.items.len == 0) break :blk null;
+                var m: u32 = 0;
+                for (entry.value_ptr.array.items) |item| {
+                    const n = json_nonneg_u32(item) orelse break :blk null;
+                    if (n > m) m = n;
+                }
+                break :blk m;
+            },
+            .between => blk: {
+                if (entry.value_ptr.* != .array or entry.value_ptr.array.items.len != 2) break :blk null;
+                break :blk json_nonneg_u32(entry.value_ptr.array.items[1]);
+            },
+            else => null,
+        };
+        if (bound) |b| {
+            best = if (best) |cur| @min(cur, b) else b;
+        }
+    }
+    return best;
+}
+
+/// True when `glob_pat` has slash-separated path segments and no `**` wildcard, so
+/// directory recursion can be pruned by slash depth and segment matching.
+fn has_prunable_glob(glob_pat: []const u8) bool {
+    if (glob_pat.len == 0) return false;
+    if (std.mem.find(u8, glob_pat, "**") != null) return false;
+    return std.mem.findScalar(u8, glob_pat, '/') != null;
+}
+
+fn trim_glob_path(raw: []const u8) []const u8 {
+    var s = raw;
+    while (std.mem.startsWith(u8, s, "./")) s = s[2..];
+    s = std.mem.trim(u8, s, "/");
+    return s;
+}
+
+/// True when entries *inside* `dir_path` can possibly match `glob_pat` (which has `/` and no `**`).
+/// Prunes once `dir_path`'s depth reaches or exceeds `glob_pat`'s slash depth, or when any
+/// directory segment at depth `i` fails to match segment `i` of `glob_pat`.
+fn glob_dir_can_match(glob_pat: []const u8, dir_path: []const u8) bool {
+    const clean_dir = trim_glob_path(dir_path);
+    if (clean_dir.len == 0 or std.mem.eql(u8, clean_dir, ".")) return true;
+    const clean_pat = trim_glob_path(glob_pat);
+    if (clean_pat.len == 0) return true;
+    var pat_it = std.mem.splitScalar(u8, clean_pat, '/');
+    var dir_it = std.mem.splitScalar(u8, clean_dir, '/');
+    while (dir_it.next()) |d_seg| {
+        const p_seg = pat_it.next() orelse return false;
+        if (!glob_match_raw(p_seg, d_seg)) return false;
+    }
+    // Need at least one more pattern segment for children inside `dir_path`.
+    return pat_it.next() != null;
+}
+
+const PRUNED_UNENTERED = [_][]const u8{
+    ".git",
+    "node_modules",
+    "zig-cache",
+    ".zig-cache",
+    "zig-out",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+    "venv",
+};
+
+fn is_pruned_unentered(name: []const u8) bool {
+    for (PRUNED_UNENTERED) |u| {
+        if (std.mem.eql(u8, name, u)) return true;
+    }
+    return false;
+}
+
+/// Bounded, pruned directory walk for `from="files"` when `max_depth` or a prunable `glob`
+/// is active. Avoids descending into subtrees that cannot match `depth` or `glob`, keeping
+/// walk entry budget available for matching branches.
+fn collect_pruned_files_sources(
+    scout: *Scout,
+    arena: Allocator,
+    roots: []const []const u8,
+    path_prefix: []const u8,
+    max_depth: ?u32,
+    glob_pat: []const u8,
+) Allocator.Error!scout_query.Collected {
+    const tree = scout.access_tree();
+    const bounds = scout.effective_bounds();
+    var entries_left: u32 = bounds.entries_max;
+    var partial = false;
+    var entries_out = false;
+    var blocked = false;
+    var sources: std.ArrayList(scout_query.Source) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+
+    const Pending = struct {
+        path: []const u8,
+        kind: @FieldType(scout_query.Source, "kind"),
+        depth: u32,
+    };
+    for (roots) |root| {
+        if ((try tree.denied(arena, root)).len > 0) {
+            blocked = true;
+            continue;
+        }
+        const kind = tree.kind(root) orelse {
+            partial = true;
+            continue;
+        };
+        if (kind == .file) {
+            if (!scout_query.path_can_match_prefix(root, false, path_prefix)) continue;
+            if (seen.contains(root)) continue;
+            try seen.put(arena, root, {});
+            try sources.append(arena, .{
+                .path = root,
+                .kind = .file,
+                .language = null,
+                .root = root,
+                .alone = true,
+            });
+            continue;
+        }
+        if (!scout_query.path_can_match_prefix(root, true, path_prefix)) continue;
+
+        var stack: std.ArrayList(Pending) = .empty;
+        try stack.append(arena, .{ .path = root, .kind = .directory, .depth = 0 });
+        while (stack.pop()) |pending| {
+            if (!seen.contains(pending.path)) {
+                try seen.put(arena, pending.path, {});
+                try sources.append(arena, .{
+                    .path = pending.path,
+                    .kind = pending.kind,
+                    .language = null,
+                    .root = root,
+                    .alone = false,
+                });
+            }
+            if (pending.kind != .directory) continue;
+            if (max_depth) |md| {
+                if (pending.depth >= md) continue;
+            }
+            if (glob_pat.len > 0 and !glob_dir_can_match(glob_pat, pending.path)) continue;
+            if (entries_left == 0) {
+                partial = true;
+                entries_out = true;
+                break;
+            }
+            const listing = try tree.list(arena, pending.path, entries_left);
+            assert(listing.examined <= entries_left);
+            entries_left -= listing.examined;
+            if (listing.cut) {
+                partial = true;
+                entries_out = true;
+            }
+            const Entry = @TypeOf(listing.entries[0]);
+            const sorted = try arena.dupe(Entry, listing.entries);
+            std.mem.sort(Entry, sorted, {}, struct {
+                fn less(_: void, a: Entry, b: Entry) bool {
+                    return std.mem.order(u8, a.name, b.name) == .lt;
+                }
+            }.less);
+            const start = stack.items.len;
+            const child_depth = pending.depth + 1;
+            for (sorted) |entry| {
+                const is_dir = entry.kind == .directory;
+                if (std.mem.startsWith(u8, entry.name, ".")) continue;
+                if (is_dir and is_pruned_unentered(entry.name)) continue;
+                const path = try child_path(arena, pending.path, entry.name);
+                if (!scout_query.path_can_match_prefix(path, is_dir, path_prefix)) continue;
+                if ((try tree.denied(arena, path)).len > 0) {
+                    blocked = true;
+                    continue;
+                }
+                if (max_depth) |md| {
+                    if (child_depth > md) continue;
+                }
+                try stack.append(arena, .{
+                    .path = path,
+                    .kind = entry.kind,
+                    .depth = child_depth,
+                });
+            }
+            std.mem.reverse(Pending, stack.items[start..]);
+        }
+    }
+
+    return .{
+        .sources = sources.items,
+        .partial = partial,
+        .non_source_partial = partial,
+        .entries_out = entries_out,
+        .blocked = blocked,
+    };
+}
 // Grouping & Aggregation (`group` + `agg`)
 // ---------------------------------------------------------------------------
 

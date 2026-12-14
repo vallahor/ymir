@@ -12,6 +12,8 @@ const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 
 pub const SOURCE_BYTES_MAX = 16 * 1024;
+/// Maximum total bytes of pending prefetched/async read results retained in memory.
+pub const ASYNC_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const NODES_MAX = 8192;
 const WALK_DEPTH_MAX = 64;
 const VALUE_DEPTH_MAX = 16;
@@ -21,10 +23,17 @@ const GREP_LIMIT = 5000;
 
 const Tool = enum { read, grep, git_state, code_outline, search_index };
 const Helper = enum { git };
+const GitVerb = enum { status, diff, log, show };
 const Global = enum { text, _ENV };
-const Target = union(enum) { native: Tool, helper: Helper, transparent, effectful, barrier };
+const Target = union(enum) {
+    native: Tool,
+    helper: Helper,
+    git_verb: GitVerb,
+    transparent,
+    effectful,
+    barrier,
+};
 const Schema = union(enum) { unread, invalid, parsed: Object };
-
 pub const Site = struct { tool: Tool, args: []const u8, structured: bool = false };
 
 /// The parser must keep expression syntax: folded operators are not literal keys or numbers.
@@ -213,6 +222,19 @@ const Scan = struct {
                 else => .barrier,
             };
         }
+        if (node.kind == .index) {
+            const recv = unwrapped(ast, node.a);
+            const key = unwrapped(ast, node.b);
+            if (recv.kind == .global and recv.a == 0 and key.kind == .string) {
+                const recv_name = ast.name_text(recv.name);
+                if (std.meta.stringToEnum(Helper, recv_name) == .git and !scan.shadowed.contains(.git)) {
+                    const verb_name = ast.str_text(@intCast(key.v));
+                    if (std.meta.stringToEnum(GitVerb, verb_name)) |verb| {
+                        return .{ .git_verb = verb };
+                    }
+                }
+            }
+        }
         return .barrier;
     }
 
@@ -236,7 +258,7 @@ const Scan = struct {
                 .code_outline, .search_index => false,
                 else => args.len <= 2,
             },
-            .helper => args.len <= 1,
+            .helper, .git_verb => args.len <= 1,
             else => false,
         };
         var literal = project;
@@ -262,17 +284,17 @@ const Scan = struct {
         const projected = switch (binding) {
             .native => |tool| Projection{ .tool = tool, .value = values[0] },
             .helper => |helper| try helper_args(arena, helper, values[0]) orelse return,
+            .git_verb => |verb| try git_verb_args(arena, verb, values[0]) orelse return,
             else => unreachable,
         };
         const tool = projected.tool;
         const entry = if (catalog) |host| switch (binding) {
             .native => direct orelse return,
-            .helper => host.find(@tagName(tool)) orelse return,
+            .helper, .git_verb => host.find(@tagName(tool)) orelse return,
             else => unreachable,
         } else null;
         if (entry) |info| {
             if (info.effect != .read) return;
-            if (info.nested_refusal != null) return;
         }
         const schema: ?Object = if (entry != null and entry.?.strict and !projected.whole) blk: {
             const cached = scan.schemas.getPtr(tool);
@@ -354,6 +376,72 @@ fn helper_args(arena: Allocator, helper: Helper, input: Value) Allocator.Error!?
     return .{ .tool = tool, .value = .{ .object = out } };
 }
 
+fn git_verb_args(arena: Allocator, verb: GitVerb, input: Value) Allocator.Error!?Projection {
+    var out: Object = .empty;
+    if (truth(input)) {
+        if (input != .object) return null;
+        out = input.object;
+        if (!out.contains("dir")) {
+            if (out.fetchSwapRemove("cwd")) |cwd| try out.put(arena, "dir", cwd.value);
+        }
+    }
+    switch (verb) {
+        .status => {
+            for (out.keys()) |key| {
+                const f = std.meta.stringToEnum(GitField, key) orelse return null;
+                switch (f) {
+                    .dir, .paths => {},
+                    else => return null,
+                }
+            }
+        },
+        .diff => {
+            if (!out.contains("hunks") and !out.contains("names")) {
+                try out.put(arena, "hunks", .{ .bool = true });
+            }
+            for (out.keys()) |key| {
+                const f = std.meta.stringToEnum(GitField, key) orelse return null;
+                switch (f) {
+                    .dir, .base, .rev, .range, .paths, .names, .hunks, .staged, .context => {},
+                    else => return null,
+                }
+            }
+        },
+        .log => {
+            if (!out.contains("log")) {
+                if (out.fetchSwapRemove("limit")) |lim| {
+                    try out.put(arena, "log", lim.value);
+                } else {
+                    try out.put(arena, "log", .{ .integer = 10 });
+                }
+            }
+            for (out.keys()) |key| {
+                const f = std.meta.stringToEnum(GitField, key) orelse return null;
+                switch (f) {
+                    .dir, .rev, .range, .paths, .log => {},
+                    else => return null,
+                }
+            }
+        },
+        .show => {
+            const show = get(out, "show");
+            if (show == .string and std.mem.findScalar(u8, show.string, ':') == null and
+                !out.contains("rev"))
+            {
+                _ = out.swapRemove("show");
+                try out.put(arena, "rev", show);
+            }
+            for (out.keys()) |key| {
+                const f = std.meta.stringToEnum(GitField, key) orelse return null;
+                switch (f) {
+                    .dir, .rev, .show, .paths, .files, .symbols => {},
+                    else => return null,
+                }
+            }
+        },
+    }
+    return .{ .tool = .git_state, .value = .{ .object = out } };
+}
 fn get(args: Object, key: []const u8) Value {
     return args.get(key) orelse .null;
 }

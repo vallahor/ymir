@@ -734,6 +734,8 @@ const Miss = struct {
     value: bool = false,
     name: []const u8 = "",
     text: []const u8 = "",
+    /// Bounded command output tail snippet for failed `run` calls under default `expect="ok"`.
+    tail: []const u8 = "",
     /// The default expect: a read of an outcome field handles it.
     implicit: bool = true,
     handled: bool = false,
@@ -1285,10 +1287,9 @@ pub fn run(
     return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), &options);
 }
 
-/// Most independent read-only calls prelaunched in parallel by ordinary `codemode.run`.
 const RUN_PREFETCH_MAX: usize = 16;
-
-/// Appends a copy-paste Lua equivalent hint when a refused script attempted an inline Python,
+pub const ASYNC_PENDING_BYTES: usize = prefetch_module.ASYNC_PENDING_BYTES;
+const RUN_MISS_TAIL_MAX: usize = 800;
 /// jq, sed, or awk shell command.
 fn attach_inline_shell_hint(
     arena: Allocator,
@@ -1369,10 +1370,10 @@ pub fn may_have_prefetch_reads(source: []const u8) bool {
         std.mem.find(u8, source, "grep(") != null or
         std.mem.find(u8, source, "query{") != null or
         std.mem.find(u8, source, "git{") != null or
+        std.mem.find(u8, source, "git.") != null or
         std.mem.find(u8, source, "pr{") != null or
         std.mem.find(u8, source, "issue{") != null;
 }
-
 /// Prelaunches independent read-only calls (`read`, `grep`, `find`, `ls`) before the first
 /// effect barrier when at least two unique reads are present in the straight-line prefix.
 fn start_run_prefetch(
@@ -1401,13 +1402,15 @@ fn start_run_prefetch(
 
     var unique: [RUN_PREFETCH_MAX]prefetch_module.Site = undefined;
     var count: usize = 0;
+    var pending_arg_bytes: usize = 0;
     for (extracted) |site| {
         if (count >= max_prefetch) break;
         const eligible = switch (site.tool) {
-            .read, .grep => true,
-            .git_state, .code_outline, .search_index => false,
+            .read, .grep, .git_state => true,
+            .code_outline, .search_index => false,
         };
         if (!eligible) continue;
+        if (site.args.len > ASYNC_PENDING_BYTES - pending_arg_bytes) break;
         var dup = false;
         for (unique[0..count]) |prev| {
             if (prev.tool == site.tool and prev.structured == site.structured and
@@ -1419,6 +1422,7 @@ fn start_run_prefetch(
         }
         if (dup) continue;
         unique[count] = site;
+        pending_arg_bytes += site.args.len;
         count += 1;
     }
     if (count < 2) return &.{};
@@ -3339,6 +3343,21 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             return if (t) |id| value.raw_get_str(&e.o, id, key) else NIL;
         }
     };
+    const job = Field.get(ev, fields, "job");
+    if (job.kind == .string) {
+        const run_fn = value.raw_get_str(&ev.o, ev.globals, "run");
+        if (run_fn.kind != .function) {
+            return eval.throw_at_caller(ev, "wait: job wait requires run");
+        }
+        const rq = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try value.raw_set_str(&ev.o, ev.arena, rq, "job", job);
+        var wait_sec = Field.get(ev, fields, "seconds");
+        if (!value.truthy(wait_sec)) wait_sec = Field.get(ev, fields, "timeout");
+        if (value.truthy(wait_sec)) {
+            try value.raw_set_str(&ev.o, ev.arena, rq, "wait", wait_sec);
+        }
+        return eval.call_function(ev, run_fn.u.func, &.{value.table_value(rq)});
+    }
     var ids = Field.get(ev, fields, "ids");
     if (!value.truthy(ids)) ids = Field.get(ev, fields, "id");
     if (!value.truthy(ids)) ids = Field.get(ev, fields, "run");
@@ -3645,10 +3664,42 @@ fn entry_miss(
             if (failed) "failed" else "passed",
             if (form.expect == .ok) "ok" else "fail",
         }),
+        .tail = if (failed and form.expect == .ok and
+            std.mem.eql(u8, catalog_module.shown_name(name), "run"))
+            try format_run_failure_tail(runner.arena, "", first, ev)
+        else
+            "",
         .implicit = !form.explicit,
         .watch = t,
     };
     if (!is_value) ev.watch = t;
+}
+
+fn format_run_failure_tail(
+    arena: Allocator,
+    fallback_text: []const u8,
+    val: Value,
+    ev: *const Eval,
+) Allocator.Error![]const u8 {
+    var raw: []const u8 = "";
+    if (val.kind == .table) {
+        const tail_v = value.raw_get_str(&ev.o, val.u.t, "tail");
+        if (tail_v.kind == .string and value.as_str(&ev.o, tail_v).len > 0) {
+            raw = value.as_str(&ev.o, tail_v);
+        } else {
+            const text_v = value.raw_get_str(&ev.o, val.u.t, "text");
+            if (text_v.kind == .string and value.as_str(&ev.o, text_v).len > 0) {
+                raw = value.as_str(&ev.o, text_v);
+            }
+        }
+    }
+    if (raw.len == 0) raw = fallback_text;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return "";
+    if (trimmed.len <= RUN_MISS_TAIL_MAX) return arena.dupe(u8, trimmed);
+    var start = trimmed.len - RUN_MISS_TAIL_MAX;
+    while (start < trimmed.len and (trimmed[start] & 0xC0) == 0x80) start += 1;
+    return arena.print("...{s}", .{trimmed[start..]});
 }
 
 /// A read of the watched helper result (Eval.on_watch): an outcome field marks the miss read.
@@ -4520,15 +4571,19 @@ fn begin_handle(
 ) LuaFailure![]const Value {
     if (tool.effect != .read) try drain_handles(runner, runner.handles.len);
     const size = tool.name.len + args_json.len;
-    if (size > runner.options.job_bytes - runner.handle_arg_bytes) {
+    if (runner.handle_result_bytes >= ASYNC_PENDING_BYTES or
+        size > runner.options.job_bytes - runner.handle_arg_bytes)
+    {
         try drain_handles(runner, runner.handles.len);
-        runner.limit_err = "Lua live argument budget exhausted";
+        runner.limit_err = if (runner.handle_result_bytes >= ASYNC_PENDING_BYTES)
+            "Lua pending async result budget exhausted"
+        else
+            "Lua live argument budget exhausted";
         runner.stop = .run_limit;
         runner.stop_at = try stop_position(runner, tool.name, args_json);
         try eval.check_stop(ev, 0);
         unreachable;
     }
-    try runner.handles.ensureUnusedCapacity(runner.arena, 1);
     const table = try value.new_table(&ev.o, ev.arena, 0, .handle);
     const owned_args = try runner.arena.dupe(u8, args_json);
     const call = try begin_nested(
@@ -4572,9 +4627,15 @@ fn drain_handles(runner: *Runner, end: usize) Allocator.Error!void {
             },
         };
         runner.handle_result_bytes += ready.text.len + ready.details_json.len;
+        if (runner.handle_result_bytes > ASYNC_PENDING_BYTES and runner.stop == null) {
+            runner.limit_err = "Lua pending async result budget exhausted";
+            runner.stop = .run_limit;
+            runner.stop_at = try stop_position(runner, call.target.spelling(), call.args_json);
+            state.* = .taken;
+            continue;
+        }
         state.* = .{ .ready = ready };
     }
-    if (runner.write_failed) return error.OutOfMemory;
 }
 
 fn record_nested(
@@ -7035,12 +7096,16 @@ fn give_result(
                     if (form.expect == .ok) "ok" else "fail",
                 },
             ),
+            .tail = if (result.failed and form.expect == .ok and
+                std.mem.eql(u8, target.shown(), "run"))
+                try format_run_failure_tail(runner.arena, text, v, ev)
+            else
+                "",
             .implicit = !form.explicit,
             .watch = if (v.kind == .table) v.u.t else .none,
         };
         if (exit_field) ev.watch = v.u.t;
     }
-    if (ev.protected == 0) try record_last_call_text(runner, text);
     return lib.ret1(ev, v);
 }
 /// Build the script result from the public fields of the completion, not its wire details.
@@ -7483,12 +7548,17 @@ fn statement_gate(runner: *Runner, k: u32) Allocator.Error!void {
         miss.* = .{};
         return;
     }
-    const message = try runner.arena.print(
-        "line {d}: {s}; {s} not run",
-        .{ miss.line, miss.text, st.head },
-    );
+    const message = if (miss.tail.len > 0)
+        try runner.arena.print(
+            "line {d}: {s}; {s} not run\n{s}",
+            .{ miss.line, miss.text, st.head, miss.tail },
+        )
+    else
+        try runner.arena.print(
+            "line {d}: {s}; {s} not run",
+            .{ miss.line, miss.text, st.head },
+        );
     runner.failed_err = message;
-    runner.gate_line = miss.line;
     runner.gate_call = miss.call;
     runner.gate_err = message;
     miss.* = .{};
@@ -8005,7 +8075,10 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     const miss = runner.miss;
     // The unread failure is the run's last printed text: one line feed after the others.
     if (miss.set and !(miss.implicit and miss.handled)) {
-        const line = try arena.print("[outcome] line {d}: {s}", .{ miss.line, miss.text });
+        const line = if (miss.tail.len > 0)
+            try arena.print("[outcome] line {d}: {s}\n{s}", .{ miss.line, miss.text, miss.tail })
+        else
+            try arena.print("[outcome] line {d}: {s}", .{ miss.line, miss.text });
         texts = if (texts.len > 0) try std.mem.concat(arena, u8, &.{ texts, "\n", line }) else line;
     }
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
@@ -10260,6 +10333,9 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
         try set_val(ev, out, "total", value.int_value(@intCast(res.entries[0].total)));
     }
     try set_val(ev, out, "entries", value.table_value(entries_tbl));
+    if (res.mode == .batch) {
+        try set_val(ev, out, "items", value.table_value(entries_tbl));
+    }
     try set_val(ev, out, "paths", value.table_value(paths_tbl));
     return helpers.text_result(ev, out);
 }

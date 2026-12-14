@@ -7500,3 +7500,65 @@ test "codemode helpers: procs{match}, subagent.list{limit}, and subagent.status{
     try testing.expect(std.mem.find(u8, cap.last_status, "\"id\":\"yw_42\"") != null);
     try testing.expect(std.mem.find(u8, cap.last_status, "\"run\"") == null);
 }
+
+test "codemode helpers: subagent.cleanup accepts run alias for ids" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const Capturer = struct {
+        test_arena: Allocator,
+        last_cleanup: []const u8 = "",
+        fn call(
+            ctx: *anyopaque,
+            _: Allocator,
+            helper: helpers.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) Allocator.Error!codemode.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (helper) {
+                .subagent_cleanup => {
+                    self.last_cleanup = try self.test_arena.dupe(u8, args_json);
+                    return .{ .text = "cleaned", .details_json = "{\"runs\":[]}" };
+                },
+                else => return .{ .text = "unexpected", .failed = true },
+            }
+        }
+    };
+
+    var cap: Capturer = .{ .test_arena = arena };
+    var fake: Fake = .{ .arena = arena };
+    const coord: helpers.Coordination = .{ .context = &cap, .call = Capturer.call };
+
+    const r1 = try codemode.run(
+        gpa,
+        arena,
+        fake.catalog(),
+        \\subagent.cleanup{run="yw_abc123", dry=true}
+        \\return "ok"
+    ,
+        .{ .stop = &stop, .coordination = coord },
+    );
+    try testing.expect(!r1.failed);
+    try testing.expectEqualStrings("ok", r1.text);
+    try testing.expect(std.mem.find(u8, cap.last_cleanup, "\"ids\":[\"yw_abc123\"]") != null);
+    try testing.expect(std.mem.find(u8, cap.last_cleanup, "\"run\"") == null);
+
+    // Explicit ids takes precedence over run alias.
+    const r2 = try codemode.run(
+        gpa,
+        arena,
+        fake.catalog(),
+        \\subagent.cleanup{ids={"yw_explicit"}, run="yw_ignored"}
+        \\return "ok"
+    ,
+        .{ .stop = &stop, .coordination = coord },
+    );
+    try testing.expect(!r2.failed);
+    try testing.expect(std.mem.find(u8, cap.last_cleanup, "\"ids\":[\"yw_explicit\"]") != null);
+    try testing.expect(std.mem.find(u8, cap.last_cleanup, "\"run\"") == null);
+}
