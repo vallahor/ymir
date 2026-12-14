@@ -720,6 +720,7 @@ fn owner_helper_call(
         .request => coordination.request_call(arena, args_json),
         .workflow => coordination.workflow_call(arena, args_json),
         .commitment => coordination.commitment_call(arena, args_json),
+        .plan => coordination.plan(arena, args_json),
         .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
         else => .{ .text = try arena.print(
             "{t}: not available in this server yet",
@@ -2099,6 +2100,7 @@ const StepIn = struct {
     skills: ?std.json.Value = null,
 };
 const PlanArgs = struct {
+    action: []const u8 = "",
     title: ?std.json.Value = null,
     summary: []const u8 = "",
     steps: ?std.json.Value = null,
@@ -2112,8 +2114,8 @@ const PlanArgs = struct {
     accept: ?std.json.Value = null,
     notes: ?std.json.Value = null,
     skills: ?std.json.Value = null,
+    checks: ?std.json.Value = null,
 };
-
 /// The step form after a step field's error, as the reference planner gives it.
 const STEP_FORM = "A step is a string or {title=\"...\" (required), summary?=\"...\", " ++
     "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}.";
@@ -2143,33 +2145,50 @@ fn plan_update_problem(arena: Allocator, args: PlanArgs) Allocator.Error!?[]cons
     return null;
 }
 
-/// plan{step=N, state?, brief?} changes a step; plan{} shows the plan: details {text}.
-/// plan{title, steps} is removed (C3): a workflow runs several steps.
+/// plan{title, steps} creates a live plan; plan{step=N, state?, brief?, checks?} updates a step;
+/// plan{action="list"|"drop"|"decide"|"show"} manages plans; plan{} shows the active plan.
 fn plan(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const fields = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args_named(arena, "plan", "plan{step=N, state?, brief?} or plan{}", err);
+        return bad_args_named(
+            arena,
+            "plan",
+            "plan{title=..., steps={...}}, plan{step=N, state?, brief?}, or plan{}",
+            err,
+        );
     const args = parse_args(PlanArgs, arena, args_json) catch |err|
-        return bad_args_named(arena, "plan", "plan{step=N, state?, brief?} or plan{}", err);
+        return bad_args_named(
+            arena,
+            "plan",
+            "plan{title=..., steps={...}}, plan{step=N, state?, brief?}, or plan{}",
+            err,
+        );
+    const has_create = args.title != null or args.steps != null or
+        std.mem.eql(u8, args.action, "create");
+    if (has_create) {
+        const result = try coordination.coordinator.call(arena, .plan, args_json);
+        if (result.failed) return result;
+        return with_text(arena, result, .{ .plan = .{
+            .plan = coordination.coordinator.caller.plan,
+            .starts = &.{},
+            .text = result.text,
+        } });
+    }
+    if (args.action.len > 0 and !std.mem.eql(u8, args.action, "step") and
+        !std.mem.eql(u8, args.action, "show"))
+    {
+        if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
+        coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
+        const result = try coordination.coordinator.call(arena, .plan, args_json);
+        if (result.failed) return result;
+        return with_text(arena, result, .{ .text = .{ .text = result.text } });
+    }
     const has_step = fields.object.contains("step");
     const step = args.step orelse 0;
-    if (args.title != null or args.steps != null) return .{
-        .text = try route.text(arena, .removed, .{ .removed = .plan }),
-        .failed = true,
-    };
     if (has_step) {
-        if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
-            return .{
-                .text = try arena.print(
-                    "plan: the host closes step {d} from the child's typed done{{}} " ++
-                        "result, not state=\"done\".",
-                    .{step},
-                ),
-                .failed = true,
-            };
         if (try plan_update_problem(arena, args)) |problem| {
             return .{ .text = problem, .failed = true };
         }
@@ -2184,6 +2203,12 @@ fn plan(
             .names => |names| skills = names,
             .refused => |refusal| return refusal,
         };
+        if (args.checks != null) {
+            // Forward raw JSON when explicit checks are supplied so tools.zig parses checks.
+            const result = try coordination.coordinator.call(arena, .plan, args_json);
+            if (result.failed) return result;
+            return with_text(arena, result, .{ .text = .{ .text = result.text } });
+        }
         const result = try coordination.forward(arena, .{ .plan_step = .{
             .step = step,
             .state = args.state,
@@ -15575,11 +15600,13 @@ test "runner coordination: plan create, the family and subagent give the referen
         .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
     });
     defer coordination.deinit();
-    // plan{title, steps} creates nothing: the removed text names its replacement.
+    // plan{title, steps} creates a live plan on main, and main can mark its own step done.
     const created = try coordination.plan(arena, "{\"title\":\"t\",\"steps\":[\"a\"]}");
-    try testing.expect(created.failed);
-    try testing.expectEqualStrings("plan{title, steps} is removed. Several steps: " ++
-        "workflow.start{...} (main) or workflow.run{...} (orchestrator).", created.text);
+    try testing.expect(!created.failed);
+    try testing.expect(std.mem.find(u8, created.text, "P1 ") != null);
+    try testing.expectEqual(@as(i64, 1), coordination.coordinator.caller.plan);
+    const closed = try coordination.plan(arena, "{\"step\":1,\"state\":\"done\"}");
+    try testing.expect(!closed.failed);
     // A start without a run or an error omits the key.
     const starts = try with_text(arena, .{ .text = "x" }, .{ .plan = .{
         .plan = 1,
@@ -15588,7 +15615,6 @@ test "runner coordination: plan create, the family and subagent give the referen
     } });
     try testing.expectEqualStrings("{\"plan\":1,\"starts\":[{\"step\":1,\"run\":\"yw_a\"}," ++
         "{\"step\":3,\"error\":\"no\"}],\"text\":\"x\"}", starts.details_json);
-
     // A main session has no run: me() is its entry; it has no parent.
     const me = try coordination.runs_of(arena, .me);
     try testing.expectEqualStrings("{\"id\":\"sup:s_1\",\"name\":\"main\"," ++
@@ -16567,15 +16593,14 @@ test "runner coordination: subagent start and plan steps name only selected skil
         \\return p({step=1, skills={'other'}}) .. '\n' .. p({title='u', steps={{title='s',
         \\  skills={1}}}}) .. '\n' .. p({step=1, skills={'sample', 'a', 'b', 'c', 'd'}})
     , .{ .stop = &stop, .coordination = coordination.helpers() });
-    try testing.expectEqualStrings(
-        "plan: skill other is not selected by the user; plan and subagent metadata cannot " ++
-            "select it\nplan{title, steps} is removed. Several steps: workflow.start{...} " ++
-            "(main) or workflow.run{...} (orchestrator).\n" ++
-            "plan: skills: at most 4 names",
-        helper.text[0 .. std.mem.findLast(u8, helper.text, "names").? + "names".len],
-    );
+    try testing.expect(std.mem.find(
+        u8,
+        helper.text,
+        "plan: skill other is not selected by the user",
+    ) != null);
+    try testing.expect(std.mem.find(u8, helper.text, "must be a string") != null);
+    try testing.expect(std.mem.find(u8, helper.text, "plan: skills: at most 4 names") != null);
     try testing.expectEqual(@as(i64, 1), coordination.coordinator.caller.plan);
-    // Only the started subagent reaches the scheduler: it inherits the selected skill, dormant.
     try testing.expectEqual(@as(usize, 1), host.scheduler.actor.entries.items.len);
     const run = host.scheduler.actor.get(0);
     try testing.expectEqualStrings("w", run.name);

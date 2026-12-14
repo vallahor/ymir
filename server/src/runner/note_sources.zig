@@ -145,12 +145,12 @@ const VTABLE: notes.Sources.VTable = .{
     .take_mail = take_mail,
     .fold_anchor = fold_anchor,
     .fold_ledger = fold_ledger,
+    .fold_plan = fold_plan,
     .keeper_backlog = keeper_backlog,
     .folded = folded,
     .plan_work = plan_work,
     .sleep_wait = sleep_wait,
 };
-
 pub fn deinit(note_sources: *NoteSources) void {
     note_sources.lesson_hints.deinit();
     if (note_sources.subagents) |*subagents| subagents.push.deinit();
@@ -162,9 +162,8 @@ pub fn sources(note_sources: *NoteSources) notes.Sources {
 }
 
 pub fn ledger_source(note_sources: *NoteSources) FoldController.LedgerSource {
-    return .{ .context = note_sources, .read_fn = fold_ledger };
+    return .{ .context = note_sources, .read_fn = fold_backend_state };
 }
-
 fn from(context: *anyopaque) *NoteSources {
     return @ptrCast(@alignCast(context));
 }
@@ -397,12 +396,64 @@ fn fold_ledger(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8
         };
 }
 
+fn fold_plan(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const subagents = if (from(context).subagents) |*subagents| subagents else return "";
+    const me = subagents.push.me;
+    if (std.mem.startsWith(u8, me, SESSION_PREFIX)) {
+        const session = me[SESSION_PREFIX.len..];
+        return planner.fold_block(subagents.planner_db, arena, "", session) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => "",
+            };
+    }
+    // Subagent: surface the open plan step owned by this run (if assigned), else any open plan
+    // owned by its run id so subagent checklists also survive folds.
+    var stmt = subagents.planner_db.prepare(
+        "SELECT plan, n FROM step WHERE who = ?1 AND state IN (0, 1, 4) ORDER BY updated DESC LIMIT 1",
+    ) catch return "";
+    defer stmt.finalize();
+    stmt.bind_text(1, me) catch return "";
+    if (stmt.step() catch false) {
+        const plan_id = stmt.column_int(0);
+        const step_n: u32 = @intCast(@max(stmt.column_int(1), 0));
+        return planner.fold_block_for_step(subagents.planner_db, arena, plan_id, step_n) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => "",
+            };
+    }
+    return planner.fold_block(subagents.planner_db, arena, "", me) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
+}
+
+/// Combines preserved goal anchor (when present), active plan snapshot, and open user requests
+/// ledger for external backend fold handoffs.
+fn fold_backend_state(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const anchor = fold_anchor(context);
+    const plan_block = try fold_plan(context, arena);
+    const ledger = try fold_ledger(context, arena);
+    var out: std.ArrayList(u8) = .empty;
+    if (anchor.len > 0) {
+        try out.appendSlice(arena, "Task (verbatim): ");
+        try out.appendSlice(arena, anchor);
+    }
+    for ([_][]const u8{ plan_block, ledger }) |part| {
+        if (part.len == 0) continue;
+        if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
+        try out.appendSlice(arena, part);
+    }
+    return out.items;
+}
+
 fn keeper_backlog(context: *anyopaque) ?notes.KeeperBacklog {
     const subagents = if (from(context).subagents) |*subagents| subagents else return null;
     if (subagents.backlog_project.len == 0) return null;
     return .{ .db = subagents.planner_db, .project = subagents.backlog_project };
 }
-
 /// The plan is the session's: a subagent reads none. A failed read gives none too: the guide
 /// then acts as it does in a session with no plan.
 fn plan_work(context: *anyopaque) notes.PlanWork {
@@ -814,4 +865,49 @@ test "note sources: folded clears lesson hints seen even without focus" {
         want,
         try agent_sources.vtable.lesson(agent_sources.context, arena, fail_call),
     );
+}
+
+test "note sources: fold_plan and backend ledger_source surface active session plan and subagent step" {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner_db.close();
+    var clock: FakeClock = .{ .wall = 10_000 };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = (try planner.create(planner_db, "/proj", "s_1", "Keep goals intact", "", &.{
+        .{ .title = "Step one", .who = "yw_child_1", .accept = &.{"all tests pass"} },
+        .{ .title = "Step two" },
+    }, 100)).ok;
+
+    // Main session gets full active plan in fold_plan and backend ledger_source.
+    var main_ns: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = "/nowhere" },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
+        .subagents = .init(testing.allocator, testing.io, clock.clock(), db, planner_db, "sup:s_1"),
+    };
+    defer main_ns.deinit();
+    const main_src = main_ns.sources();
+    const main_plan = try main_src.vtable.fold_plan(main_src.context, arena);
+    try testing.expect(std.mem.find(u8, main_plan, "Keep goals intact") != null);
+    try testing.expect(std.mem.find(u8, main_plan, "Remaining: 2 open step(s)") != null);
+    const backend_ls = main_ns.ledger_source();
+    const backend_state = try backend_ls.read_fn(backend_ls.context, arena);
+    try testing.expect(std.mem.find(u8, backend_state, "Keep goals intact") != null);
+
+    // Subagent assigned to step 1 gets its step + criteria in fold_plan.
+    var child_ns: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = "/nowhere" },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
+        .subagents = .init(testing.allocator, testing.io, clock.clock(), db, planner_db, "yw_child_1"),
+    };
+    defer child_ns.deinit();
+    const child_src = child_ns.sources();
+    const child_plan = try child_src.vtable.fold_plan(child_src.context, arena);
+    try testing.expect(std.mem.find(u8, child_plan, "1. Step one") != null);
+    try testing.expect(std.mem.find(u8, child_plan, "all tests pass") != null);
+    try testing.expect(std.mem.find(u8, child_plan, "2. Step two") == null);
 }

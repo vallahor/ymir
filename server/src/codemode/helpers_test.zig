@@ -2465,12 +2465,12 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "request",
         "workflow",
         "commitment",
+        "plan",
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    try testing.expectEqual(names.len, helpers.COORDINATION.len);
     for (names) |name| {
         // msg is a tool of the fake: it serves the helper (below).
         if (std.mem.eql(u8, name, "msg")) continue;

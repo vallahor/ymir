@@ -663,10 +663,9 @@ pub const DIRECT_JIT =
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation: subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=} " ++
     "(managed worktree; pass query={{clone=r.qid}} or name target paths in task).\n" ++
-    "Multi-step/fan-out: workflow.start{name|code, args?}. Ask user only on costly " ++
-    "ambiguity: ask_user{question=\"...\"}.\n" ++
+    "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
+    "Pipelines: workflow.start{name|code, args?}. Ask user: ask_user{question=\"...\"}.\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.";
-
 pub const DIRECT_MAIN_RESTRICTED =
     "\nCoordination: ask_user{question=\"...\"}; wait{mail=true}.";
 

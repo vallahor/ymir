@@ -1084,9 +1084,8 @@ test "subagents tools: consultant and oracle start no subagents; oracle reply to
     const oracle_plan = try rig.go(
         "return plan({title=\"P\", steps={{title=\"s\"}}, expect=\"fail\"})",
     );
-    try testing.expect(std.mem.find(u8, oracle_plan.text, "plan{title, steps} is removed") != null);
+    try testing.expect(std.mem.find(u8, oracle_plan.text, "an oracle only answers") != null);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
-    // The oracle answers a subagent's call to main that it took; main gets a notice of the
     // answer.
     rig.coordinator.caller.session = "o_1";
     const call = try db_module.mail_send(

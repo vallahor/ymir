@@ -827,20 +827,17 @@ pub const Inline = struct {
         if (found.from <= from and from <= found.at) {
             return if (found.at < text.len) found.at else null;
         }
-        var at = from;
-        while (at < text.len) : (at += 1) {
-            parts.scanned +|= 1;
-            const hit = switch (closer) {
-                .backtick => text[at] == '`',
-                .stars => text[at] == '*' and at + 1 < text.len and text[at + 1] == '*',
-                .tildes => std.mem.startsWith(u8, text[at..], "~~"),
-                .star => text[at] == '*',
-                .underscore => text[at] == '_',
-                .bracket => text[at] == ']',
-                .paren => text[at] == ')',
-            };
-            if (hit) break;
-        }
+        const hit_pos: ?usize = switch (closer) {
+            .backtick => std.mem.findScalarPos(u8, text, from, '`'),
+            .stars => std.mem.findPos(u8, text, from, "**"),
+            .tildes => std.mem.findPos(u8, text, from, "~~"),
+            .star => std.mem.findScalarPos(u8, text, from, '*'),
+            .underscore => std.mem.findScalarPos(u8, text, from, '_'),
+            .bracket => std.mem.findScalarPos(u8, text, from, ']'),
+            .paren => std.mem.findScalarPos(u8, text, from, ')'),
+        };
+        const at: u32 = if (hit_pos) |pos| @intCast(pos) else @intCast(text.len);
+        parts.scanned +|= (at - from) + @intFromBool(hit_pos != null);
         found.* = .{ .from = from, .at = at };
         return if (at < text.len) at else null;
     }
@@ -946,11 +943,18 @@ pub const Inline = struct {
                 else => {},
             }
             const kind: SpanKind = parts.emphasis.span_kind();
-            parts.position = start + 1;
+            // Fast-path: consume the entire plain-text run up to the next inline delimiter or
+            // active emphasis end in one vectorized scan instead of emitting byte-by-byte.
+            const next_mark: u32 = if (start + 1 < limit) blk: {
+                const pos = std.mem.findAnyPos(u8, text[0..limit], start + 1, "`*_~[");
+                break :blk if (pos) |p| @intCast(p) else limit;
+            } else limit;
+            const end = @max(start + 1, next_mark);
+            parts.position = end;
             if (parts.emphasis != .none and parts.position == parts.emphasis_end) {
                 parts.close_emphasis();
             }
-            return .{ .kind = kind, .start = start, .len = 1 };
+            return .{ .kind = kind, .start = start, .len = end - start };
         }
         return null;
     }

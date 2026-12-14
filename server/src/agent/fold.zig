@@ -39,6 +39,43 @@ pub fn trigger(window: u64, at: u64) u64 {
     return if (limit == 0) at else @min(at, limit);
 }
 
+/// Proactive background pre-fold starts at 65% of the active compaction threshold.
+pub const PREFOLD_RATIO_NUM: u64 = 65;
+pub const PREFOLD_RATIO_DEN: u64 = 100;
+/// Minimum context size before idle compaction is worthwhile (below this a cold re-read is cheap).
+pub const IDLE_COMPACT_MIN_TOKENS: u64 = 100_000;
+/// Lead time before prompt-cache expiry so idle compaction runs while the cache is still warm.
+pub const IDLE_COMPACT_LEAD_MS: i64 = 2 * 60 * 1000;
+
+/// True when `ctx_tokens` reached the proactive pre-fold watermark (`65%` of `at_tokens`) while
+pub fn should_prefold(ctx_tokens: u64, at_tokens: u64) bool {
+    if (at_tokens == 0 or ctx_tokens >= at_tokens) return false;
+    const prefold_at = @divFloor(at_tokens, PREFOLD_RATIO_DEN) * PREFOLD_RATIO_NUM +
+        @divFloor((at_tokens % PREFOLD_RATIO_DEN) * PREFOLD_RATIO_NUM, PREFOLD_RATIO_DEN);
+    return prefold_at > 0 and ctx_tokens >= prefold_at;
+}
+
+pub const IdleWindow = struct {
+    start_ms: i64,
+    end_ms: i64,
+};
+
+/// Returns the warm-cache idle compaction window `[start_ms, end_ms]` for a session whose last
+/// provider request happened at `last_request_ms` with a prompt cache TTL of `cache_ttl_ms`.
+/// Returns null when the context is too small or the TTL is too short.
+pub fn idle_compact_window(ctx_tokens: u64, last_request_ms: i64, cache_ttl_ms: i64) ?IdleWindow {
+    if (ctx_tokens < IDLE_COMPACT_MIN_TOKENS) return null;
+    if (last_request_ms <= 0 or cache_ttl_ms <= IDLE_COMPACT_LEAD_MS) return null;
+    const end_ms = last_request_ms + cache_ttl_ms;
+    return .{ .start_ms = end_ms - IDLE_COMPACT_LEAD_MS, .end_ms = end_ms };
+}
+
+/// True when `now_ms` falls inside the warm-cache idle compaction window.
+pub fn idle_compact_due(ctx_tokens: u64, last_request_ms: i64, cache_ttl_ms: i64, now_ms: i64) bool {
+    const win = idle_compact_window(ctx_tokens, last_request_ms, cache_ttl_ms) orelse return false;
+    return now_ms >= win.start_ms and now_ms < win.end_ms;
+}
+
 /// Token estimate for one tool_result block, matching `message_tokens`.
 pub fn result_block_tokens(text_len: usize, has_image: bool) u64 {
     const size: u64 = @as(u64, text_len) + if (has_image) @as(u64, 6_000) else 0;
@@ -787,12 +824,24 @@ pub fn skill_lines_cut(arena: Allocator, text: []const u8) Allocator.Error![]con
 }
 
 pub const LEDGER_HEAD = "Open user requests (verbatim, from the project db):";
+pub const PLAN_HEAD = "Active plan (from planner.db, complete or resolve all open steps before finishing):";
+pub const SESSION_GOAL_MAX: usize = 2048;
 
 /// Removes a prior host-written ledger block (from `LEDGER_HEAD` to the next blank line or end)
 /// so a subsequent fold replaces it with fresh rows from the database.
 pub fn ledger_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    const at = std.mem.find(u8, text, LEDGER_HEAD) orelse return text;
-    const after = text[at + LEDGER_HEAD.len ..];
+    return section_cut(arena, text, LEDGER_HEAD);
+}
+
+/// Removes a prior host-written active plan block (from `PLAN_HEAD` to the next blank line or end)
+/// so a subsequent fold replaces it with the live plan state from `planner.db`.
+pub fn plan_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return section_cut(arena, text, PLAN_HEAD);
+}
+
+fn section_cut(arena: Allocator, text: []const u8, head_marker: []const u8) Allocator.Error![]const u8 {
+    const at = std.mem.find(u8, text, head_marker) orelse return text;
+    const after = text[at + head_marker.len ..];
     const tail = if (std.mem.find(u8, after, "\n\n")) |end| after[end..] else "";
     const head = std.mem.trimEnd(u8, text[0..at], " \t\r\n");
     const rest = std.mem.trimStart(u8, tail, " \t\r\n");
@@ -801,9 +850,48 @@ pub fn ledger_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8
     return std.mem.concat(arena, u8, &.{ head, "\n\n", rest });
 }
 
+/// Extracts a verbatim session goal anchor from `messages` when no explicit focus anchor is set:
+/// prefers an existing `ANCHOR_LINE` from a prior fold note (preserving the original goal across
+/// repeated folds), otherwise falls back to the first non-summary user message text.
+pub fn session_goal_from_messages(arena: Allocator, messages: []const Message) Allocator.Error![]const u8 {
+    for (messages) |message| {
+        if (message.role != .user) continue;
+        for (message.blocks) |block| {
+            if (block != .text) continue;
+            const raw = std.mem.trim(u8, block.text, SPACE);
+            if (raw.len == 0) continue;
+            if (std.mem.startsWith(u8, raw, NOTE_PREFIX)) {
+                const after_prefix = raw[NOTE_PREFIX.len..];
+                if (std.mem.startsWith(u8, after_prefix, ANCHOR_LINE)) {
+                    const after_anchor = after_prefix[ANCHOR_LINE.len..];
+                    const end = std.mem.find(u8, after_anchor, "\n\n") orelse
+                        std.mem.find(u8, after_anchor, "\n## ") orelse
+                        after_anchor.len;
+                    const carried = std.mem.trim(u8, after_anchor[0..end], SPACE);
+                    if (carried.len > 0) return clip_text_to_cap(arena, carried, SESSION_GOAL_MAX);
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, raw, "[ymir ")) continue;
+            var out: std.ArrayList(u8) = .empty;
+            var lines = std.mem.splitScalar(u8, raw, '\n');
+            while (lines.next()) |line| {
+                const trimmed = std.mem.trim(u8, line, " \t\r");
+                if (trimmed.len == 0) continue;
+                if (out.items.len > 0) try out.append(arena, '\n');
+                try out.appendSlice(arena, trimmed);
+                if (out.items.len >= SESSION_GOAL_MAX) break;
+            }
+            if (out.items.len > 0) return clip_text_to_cap(arena, out.items, SESSION_GOAL_MAX);
+        }
+    }
+    return "";
+}
+
 pub const Note = struct {
     body: []const u8,
     anchor: []const u8 = "",
+    plan: []const u8 = "",
     ledger: []const u8 = "",
     scout: []const u8 = "",
     outline: []const u8 = "",
@@ -811,7 +899,6 @@ pub const Note = struct {
     regions: []const u8 = "",
     before: []const u8 = "",
 };
-
 /// Returns the largest index `<= limit` on a UTF-8 codepoint boundary.
 pub fn utf8_floor(s: []const u8, limit: usize) usize {
     if (limit >= s.len) return s.len;
@@ -856,6 +943,7 @@ fn render_note_raw(arena: Allocator, note: Note) Allocator.Error![]const u8 {
     var body: std.ArrayList(u8) = .empty;
     try body.appendSlice(arena, note.body);
     const sections = [_][]const u8{
+        note.plan,
         note.ledger,
         note.scout,
         note.outline,
@@ -872,11 +960,21 @@ fn render_note_raw(arena: Allocator, note: Note) Allocator.Error![]const u8 {
     var output: std.ArrayList(u8) = .empty;
     try output.appendSlice(arena, NOTE_PREFIX ++ ANCHOR_LINE);
     try output.appendSlice(arena, note.anchor);
-    var lines = std.mem.splitScalar(u8, body.items, '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0 and lines.index == null) break;
-        if (std.mem.startsWith(u8, std.mem.trim(u8, line, SPACE), ANCHOR_LINE)) continue;
-        try output.print(arena, "\n{s}", .{line});
+    if (body.items.len > 0) {
+        const sep = if (std.mem.findScalar(u8, note.anchor, '\n') != null) "\n\n" else "\n";
+        var wrote_sep = false;
+        var lines = std.mem.splitScalar(u8, body.items, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 and lines.index == null) break;
+            if (std.mem.startsWith(u8, std.mem.trim(u8, line, SPACE), ANCHOR_LINE)) continue;
+            if (!wrote_sep) {
+                try output.appendSlice(arena, sep);
+                try output.appendSlice(arena, line);
+                wrote_sep = true;
+            } else {
+                try output.print(arena, "\n{s}", .{line});
+            }
+        }
     }
     return output.items;
 }
@@ -922,10 +1020,11 @@ pub fn note_text_capped(
         if (candidate.len <= max_bytes) return candidate;
     }
 
-    // Core note (`NOTE_PREFIX`, `anchor`, `body`, `ledger`) still exceeds `max_bytes`.
+    // Core note (`NOTE_PREFIX`, `anchor`, `body`, `plan`, `ledger`) still exceeds `max_bytes`.
     const core_overhead = (try render_note_raw(arena, .{
         .body = "X",
         .anchor = trimmed.anchor,
+        .plan = trimmed.plan,
         .ledger = trimmed.ledger,
     })).len - 1;
     if (core_overhead < max_bytes) {
@@ -933,17 +1032,19 @@ pub fn note_text_capped(
         return render_note_raw(arena, .{
             .body = clipped_body,
             .anchor = trimmed.anchor,
+            .plan = trimmed.plan,
             .ledger = trimmed.ledger,
         });
     }
 
-    // Extreme case: `NOTE_PREFIX` + `anchor` + `ledger` alone reached `max_bytes`.
-    const anchor_overhead = (try render_note_raw(arena, .{
+    // Extreme case: `NOTE_PREFIX` + `anchor` + `plan` + `ledger` alone reached `max_bytes`.
+    const anchor_plan_overhead = (try render_note_raw(arena, .{
         .body = "X",
         .anchor = trimmed.anchor,
+        .plan = trimmed.plan,
     })).len - 1;
-    if (anchor_overhead < max_bytes) {
-        const rem = max_bytes - anchor_overhead;
+    if (anchor_plan_overhead < max_bytes) {
+        const rem = max_bytes - anchor_plan_overhead;
         const body_keep: usize = if (trimmed.body.len == 0)
             0
         else
@@ -957,7 +1058,31 @@ pub fn note_text_capped(
         return render_note_raw(arena, .{
             .body = clipped_body,
             .anchor = trimmed.anchor,
+            .plan = trimmed.plan,
             .ledger = clipped_ledger,
+        });
+    }
+
+    const anchor_overhead = (try render_note_raw(arena, .{
+        .body = "X",
+        .anchor = trimmed.anchor,
+    })).len - 1;
+    if (anchor_overhead < max_bytes) {
+        const rem = max_bytes - anchor_overhead;
+        const body_keep: usize = if (trimmed.body.len == 0)
+            0
+        else
+            @min(trimmed.body.len, @max(@min(rem / 4, 1024), 1));
+        const clipped_body = try clip_text_to_cap(arena, trimmed.body, body_keep);
+        const rem_plan = rem -| clipped_body.len;
+        const clipped_plan = if (trimmed.plan.len > 0 and rem_plan > 2)
+            try clip_text_to_cap(arena, trimmed.plan, rem_plan - 2)
+        else
+            "";
+        return render_note_raw(arena, .{
+            .body = clipped_body,
+            .anchor = trimmed.anchor,
+            .plan = clipped_plan,
         });
     }
 
@@ -1583,6 +1708,56 @@ test "fold note_text bounds oversized notes to NOTE_MAX_BYTES" {
     try testing.expect(std.mem.find(u8, clipped, "BODY_TAIL") != null);
     try testing.expect(std.mem.find(u8, clipped, "BEFORE_MARKER") == null);
     try testing.expect(std.mem.find(u8, clipped, scout) == null);
+}
+
+test "fold: plan_cut replaces stale plan and note_text_capped preserves plan in core" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const prior = "## Goal\nShip it.\n\n" ++ PLAN_HEAD ++ "\nPlan P1: Old\n  [ ] 1. Old step (todo)\n\n## Next\nContinue.";
+    const stripped = try plan_cut(arena, prior);
+    try testing.expect(std.mem.find(u8, stripped, PLAN_HEAD) == null);
+    try testing.expect(std.mem.find(u8, stripped, "## Goal\nShip it.") != null);
+    try testing.expect(std.mem.find(u8, stripped, "## Next\nContinue.") != null);
+
+    const plan_block = PLAN_HEAD ++ "\nPlan P2: Live\n  [x] 1. Done (done)\n  [>] 2. Open (active)";
+    const scout = try arena.alloc(u8, 40 * 1024);
+    @memset(scout, 's');
+    const before = try arena.alloc(u8, 70 * 1024);
+    @memset(before, 'b');
+    const rendered = try note_text_capped(arena, .{
+        .body = "## Goal\nKeep going.",
+        .anchor = "Line 1\nLine 2",
+        .plan = plan_block,
+        .scout = scout,
+        .before = before,
+    }, 4096);
+    try testing.expect(rendered.len <= 4096);
+    try testing.expect(std.mem.find(u8, rendered, "Line 1\nLine 2") != null);
+    try testing.expect(std.mem.find(u8, rendered, "Plan P2: Live") != null);
+    try testing.expect(std.mem.find(u8, rendered, "2. Open (active)") != null);
+}
+
+test "fold: should_prefold and warm-cache idle_compact_due boundaries" {
+    try testing.expect(!should_prefold(0, 100_000));
+    try testing.expect(!should_prefold(64_999, 100_000));
+    try testing.expect(should_prefold(65_000, 100_000));
+    try testing.expect(should_prefold(99_999, 100_000));
+    try testing.expect(!should_prefold(100_000, 100_000));
+    try testing.expect(!should_prefold(80_000, 0));
+
+    const five_min: i64 = 5 * 60 * 1000;
+    const last_req: i64 = 1_000_000;
+    try testing.expectEqual(@as(?IdleWindow, null), idle_compact_window(50_000, last_req, five_min));
+    try testing.expectEqual(@as(?IdleWindow, null), idle_compact_window(120_000, last_req, IDLE_COMPACT_LEAD_MS));
+    const win = idle_compact_window(120_000, last_req, five_min).?;
+    try testing.expectEqual(last_req + 3 * 60 * 1000, win.start_ms);
+    try testing.expectEqual(last_req + five_min, win.end_ms);
+    try testing.expect(!idle_compact_due(120_000, last_req, five_min, win.start_ms - 1));
+    try testing.expect(idle_compact_due(120_000, last_req, five_min, win.start_ms));
+    try testing.expect(idle_compact_due(120_000, last_req, five_min, win.end_ms - 1));
+    try testing.expect(!idle_compact_due(120_000, last_req, five_min, win.end_ms));
 }
 
 test {

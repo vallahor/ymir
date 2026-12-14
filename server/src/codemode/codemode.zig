@@ -14123,11 +14123,11 @@ fn is_builtin_catalog_tool(name: []const u8) bool {
         changes,
         claim,
         commitment,
+        plan,
     };
     return std.meta.stringToEnum(BuiltinName, name) != null or
         capability_search.has_builtin(name);
 }
-
 const HelpRequest = union(enum) {
     search: struct {
         query: []const u8,

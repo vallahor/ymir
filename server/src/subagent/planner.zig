@@ -926,6 +926,97 @@ pub fn write_outline_of(out: *std.Io.Writer, plan: Plan, only: u32) std.Io.Write
     }
 }
 
+/// Heading for host-written active plan blocks injected into compaction notes and handoffs.
+pub const FOLD_PLAN_HEAD = "Active plan (from planner.db, complete or resolve all open steps before finishing):";
+
+const FOLD_PLANS_MAX: u32 = 2;
+
+/// Renders a compact, fresh-from-DB snapshot of open plan(s) for `session` (filtered by `cwd`
+/// when non-empty) so the active checklist survives context folds without degradation.
+pub fn fold_block(
+    db: Db,
+    arena: std.mem.Allocator,
+    cwd: []const u8,
+    session: []const u8,
+) Error![]const u8 {
+    if (session.len == 0) return "";
+    var stmt = try db.prepare(if (cwd.len > 0)
+        \\SELECT id FROM plan WHERE cwd = ?1 AND session = ?2 AND state = 0
+        \\ ORDER BY updated DESC, id DESC LIMIT ?3
+    else
+        \\SELECT id FROM plan WHERE session = ?1 AND state = 0
+        \\ ORDER BY updated DESC, id DESC LIMIT ?2
+    );
+    defer stmt.finalize();
+    if (cwd.len > 0) {
+        try stmt.bind_text(1, cwd);
+        try stmt.bind_text(2, session);
+        try stmt.bind_int(3, FOLD_PLANS_MAX);
+    } else {
+        try stmt.bind_text(1, session);
+        try stmt.bind_int(2, FOLD_PLANS_MAX);
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var total_open: u32 = 0;
+    var plan_count: u32 = 0;
+    while (try stmt.step()) {
+        const record = (try load(db, arena, stmt.column_int(0))) orelse continue;
+        if (plan_count == 0) out.writer.writeAll(FOLD_PLAN_HEAD) catch return error.OutOfMemory;
+        plan_count += 1;
+        total_open += write_fold_plan(&out.writer, record, 0) catch return error.OutOfMemory;
+    }
+    if (plan_count == 0) return "";
+    out.writer.print(
+        "\nRemaining: {d} open step(s). Do not finish with open steps left unresolved.",
+        .{total_open},
+    ) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// Renders a fresh-from-DB snapshot of one step (and its unchecked criteria) for a subagent's
+/// fold note when the subagent is assigned to a plan step.
+pub fn fold_block_for_step(
+    db: Db,
+    arena: std.mem.Allocator,
+    plan_id: i64,
+    step_n: u32,
+) Error![]const u8 {
+    if (plan_id <= 0 or step_n == 0) return "";
+    const record = (try load(db, arena, plan_id)) orelse return "";
+    if (record.state != .open) return "";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    _ = write_fold_plan(&out.writer, record, step_n) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn write_fold_plan(out: *std.Io.Writer, plan: Plan, only_step: u32) std.Io.Writer.Error!u32 {
+    try out.print("\nPlan P{d}: {s}", .{ plan.id, plan.title });
+    if (plan.summary.len > 0) try out.print(" — {s}", .{plan.summary});
+    var open_count: u32 = 0;
+    for (plan.steps) |step| {
+        if (only_step != 0 and step.n != only_step) continue;
+        if (!ended(step.state)) open_count += 1;
+        const mark: u8 = switch (step.state) {
+            .todo => ' ',
+            .active => '>',
+            .done => 'x',
+            .skipped => '-',
+            .blocked => '!',
+        };
+        try out.print("\n  [{c}] {d}. {s} ({t})", .{ mark, step.n, step.title, step.state });
+        if (step.who.len > 0) try out.print(" · {s}", .{step.who});
+        if (!ended(step.state)) {
+            for (step.criteria, 1..) |c, k| {
+                const done_ok = c.pass orelse false;
+                if (done_ok) continue;
+                const tag = if (c.pass == null) "unchecked" else "failed";
+                try out.print("\n      - [{s}] #{d}: {s}", .{ tag, k, c.text });
+            }
+        }
+    }
+    return open_count;
+}
+
 /// The step's summary, criteria with their state, and notes: what its subagent and a reviewer of
 /// it get in their task.
 pub fn write_step_delivery(out: *std.Io.Writer, step: Step) std.Io.Writer.Error!void {
@@ -1509,4 +1600,27 @@ test "subagents planner: step kind persists and a step without kind keeps today'
         const migrated = (try load(rw, arena.allocator(), 1)).?;
         try testing.expectEqual(@as(?TaskKind, null), migrated.steps[0].kind);
     }
+}
+test "planner fold_block renders open steps, unchecked criteria, and remaining count" {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("", try fold_block(db, arena, "/p", "s_main"));
+    const id = (try create(db, "/p", "s_main", "Ship fold persistence", "Keep plan alive", &.{
+        .{ .title = "Add plan block", .accept = &.{"plan survives fold"} },
+        .{ .title = "Verify checks" },
+    }, 100)).ok;
+    const block = try fold_block(db, arena, "/p", "s_main");
+    try testing.expect(std.mem.find(u8, block, FOLD_PLAN_HEAD) != null);
+    try testing.expect(std.mem.find(u8, block, "Ship fold persistence") != null);
+    try testing.expect(std.mem.find(u8, block, "1. Add plan block") != null);
+    try testing.expect(std.mem.find(u8, block, "[unchecked] #1: plan survives fold") != null);
+    try testing.expect(std.mem.find(u8, block, "Remaining: 2 open step(s)") != null);
+
+    const step_block = try fold_block_for_step(db, arena, id, 1);
+    try testing.expect(std.mem.find(u8, step_block, "1. Add plan block") != null);
+    try testing.expect(std.mem.find(u8, step_block, "2. Verify checks") == null);
 }

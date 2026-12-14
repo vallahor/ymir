@@ -2866,6 +2866,12 @@ pub const PlanStart = struct {
     @"error": ?[]const u8 = null,
 };
 
+const PlanCheckArg = struct {
+    n: u32 = 0,
+    pass: bool = false,
+    note: []const u8 = "",
+};
+
 const PlanArgs = struct {
     const Action = enum { create, step, entry, decide, show, list, drop, continuation };
 
@@ -2886,6 +2892,7 @@ const PlanArgs = struct {
     accept: ?[]const []const u8 = null,
     notes: ?[]const u8 = null,
     skills: ?[]const []const u8 = null,
+    checks: ?[]const PlanCheckArg = null,
     decision: ?i64 = null,
     what: []const u8 = "",
     why: []const u8 = "",
@@ -2894,7 +2901,6 @@ const PlanArgs = struct {
     all: bool = false,
     after: i64 = 0,
 };
-
 /// Why a skills field cannot name `raw`: no skill has the name, or the user did not select it.
 /// Plan and subagent metadata never select a skill.
 pub fn skill_name_problem(
@@ -2933,14 +2939,12 @@ fn step_skills(
 }
 
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
-    if (args.action == .create or args.steps.len != 0) {
-        return coordinator.refuse(
-            arena,
-            "{s}",
-            .{route_module.RemovedCall.plan.refusal_text()},
-        );
-    }
     const now = coordinator.clock.wall_ms();
+    if (args.action == .create or args.steps.len != 0 or
+        (args.title.len != 0 and args.action == null and args.step == 0))
+    {
+        return coordinator.plan_create(arena, args, now);
+    }
     const id = if (args.plan > 0) args.plan else coordinator.caller.plan;
     switch (args.action orelse .show) {
         .entry => {
@@ -2963,16 +2967,6 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .{args.action.?},
         ),
     }
-    if ((args.step != 0 or args.action == .step) and
-        std.meta.stringToEnum(planner.StepState, args.state) == .done)
-    {
-        return coordinator.refuse(
-            arena,
-            "plan: the host closes step {d} from the child's typed done{{}} result, " ++
-                "not state=\"done\".",
-            .{args.step},
-        );
-    }
     if (args.action == .show and id == 0) return coordinator.refuse(
         arena,
         "plan: no readable current planner database (not created or migrated)",
@@ -2989,6 +2983,41 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             args.state,
         ) orelse
             return coordinator.refuse(arena, coord_prompts.PLAN_STATE_ERROR, .{});
+        var checks_buf: std.ArrayList(planner.Check) = .empty;
+        if (args.checks) |given_checks| {
+            for (given_checks) |c| {
+                try checks_buf.append(arena, .{ .k = c.n, .pass = c.pass, .note = c.note });
+            }
+        }
+        if (state == .done) {
+            if (try planner.load(coordinator.planner_db, arena, id)) |loaded| {
+                if (args.step >= 1 and args.step <= loaded.steps.len) {
+                    const target_step = loaded.steps[args.step - 1];
+                    // Delegated subagent steps are still closed by the child's typed done{}.
+                    if (std.mem.startsWith(u8, target_step.who, "yw_")) {
+                        return coordinator.refuse(
+                            arena,
+                            "plan: the host closes step {d} from the child's typed done{{}} " ++
+                                "result, not state=\"done\".",
+                            .{args.step},
+                        );
+                    }
+                    // Self-owned steps with unchecked criteria auto-pass when owner marks done
+                    // without explicit checks.
+                    if (checks_buf.items.len == 0 and target_step.criteria.len > 0) {
+                        for (target_step.criteria, 1..) |criterion, k| {
+                            if (criterion.pass == null) {
+                                try checks_buf.append(arena, .{
+                                    .k = @intCast(k),
+                                    .pass = true,
+                                    .note = "",
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return coordinator.change_step(arena, id, args.step, .{
             .state = state,
             .brief = args.brief,
@@ -2998,6 +3027,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .accept = args.accept,
             .notes = args.notes,
             .skills = if (args.skills) |names| try coordinator.step_skills(arena, names) else null,
+            .checks = checks_buf.items,
             .checker = coordinator.caller.id,
             .owner = true,
         }, now);
@@ -3020,9 +3050,151 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
     if (args.plan == 0) try coordinator.write_other_plans(&out.writer, id);
     return .{ .text = out.written() };
 }
+fn plan_create(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args: PlanArgs,
+    now: i64,
+) CallError!Result {
+    switch (coordinator.caller.role) {
+        .oracle => return coordinator.refuse(
+            arena,
+            "plan: an oracle only answers and cannot create plans.",
+            .{},
+        ),
+        .orchestrator => return coordinator.refuse(
+            arena,
+            "{s}",
+            .{route_module.RemovedCall.plan.refusal_text()},
+        ),
+        else => {},
+    }
+    const title = std.mem.trim(u8, args.title, " \t\r\n");
+    if (title.len == 0) return coordinator.refuse(
+        arena,
+        "plan: title is required to create a plan.",
+        .{},
+    );
+    if (args.steps.len == 0) return coordinator.refuse(
+        arena,
+        "plan: steps must be a non-empty list of strings or {{title=...}} tables.",
+        .{},
+    );
+    const steps_in = try arena.alloc(planner.StepIn, args.steps.len);
+    for (args.steps, steps_in, 1..) |raw, *dest, idx| {
+        switch (raw) {
+            .string => |s| {
+                dest.* = .{ .title = s };
+            },
+            .object => |obj| {
+                const stitle = if (obj.get("title")) |v| switch (v) {
+                    .string => |s| s,
+                    else => return coordinator.refuse(arena, "plan: steps[{d}].title must be a string.", .{idx}),
+                } else return coordinator.refuse(arena, "plan: steps[{d}].title is required.", .{idx});
+                const ssummary = if (obj.get("summary")) |v| switch (v) {
+                    .string => |s| s,
+                    else => "",
+                } else "";
+                const swho = if (obj.get("who")) |v| switch (v) {
+                    .string => |s| s,
+                    else => "",
+                } else "";
+                var accept_list: std.ArrayList([]const u8) = .empty;
+                if (obj.get("accept")) |v| if (v == .array) {
+                    for (v.array.items) |item| {
+                        if (item == .string) try accept_list.append(arena, item.string);
+                    }
+                };
+                var needs_list: std.ArrayList(u32) = .empty;
+                if (obj.get("needs")) |v| if (v == .array) {
+                    for (v.array.items) |item| {
+                        if (item == .integer and item.integer >= 1) {
+                            try needs_list.append(arena, @intCast(item.integer));
+                        }
+                    }
+                };
+                var uses_list: std.ArrayList(u32) = .empty;
+                if (obj.get("uses")) |v| if (v == .array) {
+                    for (v.array.items) |item| {
+                        if (item == .integer and item.integer >= 1) {
+                            try uses_list.append(arena, @intCast(item.integer));
+                        }
+                    }
+                };
+                var skills_joined: []const u8 = "";
+                if (obj.get("skills")) |v| if (v == .array) {
+                    var names: std.ArrayList([]const u8) = .empty;
+                    for (v.array.items, 1..) |item, sidx| {
+                        if (item != .string) return coordinator.refuse(
+                            arena,
+                            "plan: steps[{d}].skills[{d}] must be a string.",
+                            .{ idx, sidx },
+                        );
+                        try names.append(arena, item.string);
+                    }
+                    const validated = try coordinator.step_skills(arena, names.items);
+                    skills_joined = try std.mem.join(arena, "\n", validated);
+                };
+                const sdesign = if (obj.get("design")) |v| switch (v) {
+                    .bool => |b| b,
+                    else => false,
+                } else false;
+                const skind: ?planner.TaskKind = if (obj.get("kind")) |v| switch (v) {
+                    .string => |s| std.meta.stringToEnum(planner.TaskKind, s),
+                    else => null,
+                } else null;
+                dest.* = .{
+                    .title = stitle,
+                    .summary = ssummary,
+                    .who = swho,
+                    .accept = accept_list.items,
+                    .needs = needs_list.items,
+                    .design = sdesign,
+                    .kind = skind,
+                };
+            },
+            else => return coordinator.refuse(
+                arena,
+                "plan: steps[{d}] must be a string or {{title=...}} table.",
+                .{idx},
+            ),
+        }
+    }
+    const owner_session = if (coordinator.caller.session.len > 0)
+        coordinator.caller.session
+    else
+        coordinator.caller.id;
+    var others: planner.Others = .{ .arena = arena };
+    const created = try planner.create_noting(
+        coordinator.planner_db,
+        coordinator.caller.cwd,
+        owner_session,
+        title,
+        args.summary,
+        steps_in,
+        now,
+        &others,
+    );
+    const id = switch (created) {
+        .ok => |plan_id| plan_id,
+        .refused => |why| return coordinator.refuse(arena, "plan: {s}", .{switch (why) {
+            .no_title => "title and every step title must be non-empty.",
+            .too_many_steps => "steps must be 1..8.",
+            .too_many_criteria => "each step may have at most 8 accept criteria.",
+            .bad_criterion => "each accept criterion must be one line (<= 240 bytes).",
+            .bad_link => "needs/uses must reference other step numbers in range.",
+            else => @tagName(why),
+        }}),
+    };
+    coordinator.caller.plan = id;
+    const loaded = (try planner.load(coordinator.planner_db, arena, id)) orelse
+        return .{ .text = try arena.print("Plan P{d} created.", .{id}) };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try planner.write_outline(&out.writer, loaded);
+    return .{ .text = out.written() };
+}
 
 /// The caller's other open plans in this project, after plan show of `shown`, the newest
-/// one: writes then need plan=N. Nothing when there is no other.
 fn write_other_plans(
     coordinator: *Coordinator,
     out: *std.Io.Writer,

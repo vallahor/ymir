@@ -42,10 +42,12 @@ pub const COMPACT_NO_TOOLS =
 /// Safe byte cap for a fold handoff payload across all external backends (shared with
 /// `agent/fold.NOTE_MAX_BYTES`).
 pub const HANDOFF_MAX_BYTES: usize = agent_fold.NOTE_MAX_BYTES;
+pub const should_prefold = agent_fold.should_prefold;
+pub const idle_compact_window = agent_fold.idle_compact_window;
+pub const idle_compact_due = agent_fold.idle_compact_due;
 
 /// Heading placed before the newest verbatim entries of Ymir's record (spec 3.6 rule 5).
 pub const RECENT_HEAD = Session.RECENT_HEAD;
-
 /// Closed set of compaction controller phases.
 pub const Phase = enum {
     idle,
@@ -181,11 +183,11 @@ pub fn build_handoff_capped(
 ) Allocator.Error![]u8 {
     const effective_keep = if (keep_tokens > 0) keep_tokens else DEFAULT_KEEP_TOKENS;
     const keep_bytes: usize = @intCast(@min(effective_keep * 4, std.math.maxInt(usize)));
-    const trimmed = std.mem.trim(u8, summary, " \t\r\n");
+    const cleaned = try agent_fold.plan_cut(arena, try agent_fold.ledger_cut(arena, summary));
+    const trimmed = std.mem.trim(u8, cleaned, " \t\r\n");
 
     const ledger_total: usize = if (ledger.len > 0) 2 + ledger.len else 0;
     const base_len = SUMMARY_HEAD.len + trimmed.len + ledger_total;
-
     if (base_len <= cap) {
         const rem_cap = cap - base_len;
         const recent_overhead = 2 + RECENT_HEAD.len;

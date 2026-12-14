@@ -90,8 +90,8 @@ pub const Helper = enum {
     request,
     workflow,
     commitment,
+    plan,
 };
-
 /// The global coordination helpers: each calls `Coordination.call` and is bound in globals.
 pub const COORDINATION = [_]Helper{
     .wait,
@@ -111,8 +111,8 @@ pub const COORDINATION = [_]Helper{
     .request,
     .workflow,
     .commitment,
+    .plan,
 };
-
 /// The `subagent.*` management helpers: bound only under `subagent.*` (not as globals).
 pub const SUBAGENT_MANAGEMENT = [_]Helper{
     .subagent_list,
@@ -507,8 +507,16 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "added?, skipped?, file?, ok?, unowned_open?, merged_unverified?, " ++
             "merged_unverified_parts?, open_requests?}",
     },
+    .plan = .{
+        .fields = &.{
+            "action",  "title", "summary", "steps",  "plan",     "step",   "state",    "brief",
+            "who",     "needs", "uses",    "accept", "notes",    "skills", "checks",   "kind",
+            "verdict", "text",  "what",    "why",    "evidence", "result", "decision",
+        },
+        .usage = "plan{title=TITLE, steps={...}, summary?} or plan{step=N, state?, brief?, checks?} or plan{}",
+        .returns = "{plan?, text}",
+    },
 });
-
 /// The helper of a global name; null: no helper.
 pub fn helper_of(name: []const u8) ?Helper {
     return std.meta.stringToEnum(Helper, name);
@@ -789,8 +797,8 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .request = null,
     .workflow = null,
     .commitment = null,
+    .plan = null,
 });
-
 /// Binds the native helpers as bare globals over `helper_tools` (the internal catalog table).
 /// Call it after the other helpers are bound.
 pub fn setup(

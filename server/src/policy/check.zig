@@ -215,14 +215,12 @@ const ToolClass = enum {
 
 /// The `action` words of the msg tool that send; the others read or answer.
 const MsgVerb = enum { send, call, progress, forward };
-/// The `action` words of the plan tool that change the plan; `show` reads.
-const PlanVerb = enum { step, entry, decide };
+/// The `action` words of the plan tool that change the plan; `show`/`list` read.
+const PlanVerb = enum { create, step, entry, decide, drop };
 /// The argument words that change a plan verb: a step `state` and an entry `kind`.
 const PlanWord = enum { done, review };
 /// The `action` words of the workflow tool; each one spawns.
 const WorkflowVerb = enum { start, run, @"resume", patch };
-
-/// The plan verb of each other plan tool.
 const PLAN_VERBS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "decide", "decide" }, .{ "decision", "decide" }, .{ "done", "done" },
 });
@@ -527,15 +525,20 @@ fn coordination_actions(
         .plan => {
             if (verb) |word| {
                 const target = switch (std.meta.stringToEnum(PlanVerb, word) orelse return) {
+                    .create => "create",
+                    .drop => "drop",
                     .step => if (plan_word(document, "state") == .done) "close" else "step",
                     .entry => if (plan_word(document, "kind") == .review) "review" else "step",
                     .decide => "decide",
                 };
                 return out.append(arena, .{ .kind = .plan, .target = target });
             }
-            // plan{step}: a step; plan{}: a read.
-            if (document.find(ROOT, "step") != null) {
-                try out.append(arena, .{ .kind = .plan, .target = "step" });
+            // plan{title, steps}: create; plan{step}: step/close; plan{}: read.
+            if (document.find(ROOT, "title") != null or document.find(ROOT, "steps") != null) {
+                try out.append(arena, .{ .kind = .plan, .target = "create" });
+            } else if (document.find(ROOT, "step") != null) {
+                const target = if (plan_word(document, "state") == .done) "close" else "step";
+                try out.append(arena, .{ .kind = .plan, .target = target });
             }
         },
         .plan_verb => {
@@ -543,7 +546,6 @@ fn coordination_actions(
             try out.append(arena, .{ .kind = .plan, .target = target });
         },
         .workflow => {
-            // The helpers send the action in the arguments, as the tool does.
             const word = verb orelse string_member(document, "action") orelse return;
             _ = std.meta.stringToEnum(WorkflowVerb, word) orelse return;
             try append_spawn(arena, out, .workflow, try runs.caller_model(arena), false, false);

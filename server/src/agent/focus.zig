@@ -48,9 +48,10 @@ task_noted: bool = false,
 /// The host was told a signal: it shows the run drifting until a `Drift` with no signal.
 drifting: bool = false,
 
-/// Bytes of the anchor at most.
-pub const ANCHOR_MAX: usize = 300;
-/// Rounds between two notes; also the second level of idle above its first.
+/// Bytes of the preserved verbatim task anchor at most (survives folds).
+pub const ANCHOR_MAX: usize = 2048;
+/// Bytes of the one-line task reminder appended to inline drift notices.
+pub const DRIFT_ANCHOR_MAX: usize = 300;
 pub const NOTE_GAP: u32 = 10;
 /// The idle limit of a subagent before its first edit, check, test or commit call.
 pub const FIRST_CHECK: u32 = 12;
@@ -158,38 +159,62 @@ pub const Drift = struct { signal: ?Signal, level: u2 = 0, text: []const u8 = ""
 pub const StepAnchor =
     struct { plan: i64, step: u32, title: []const u8, accept: []const []const u8 = &.{} };
 
-/// The anchor of a task: its plan step's title and criteria, else the task's first line that
-/// is not blank. At most ANCHOR_MAX bytes.
+/// The anchor of a task: its plan step's title, criteria and brief, else the trimmed task text
+/// (preserving all requirements across lines). At most ANCHOR_MAX bytes.
 pub fn anchor_of(
     arena: Allocator,
     task: []const u8,
     anchor_step: ?StepAnchor,
 ) Allocator.Error![]const u8 {
-    var text: []const u8 = "";
+    var out: std.ArrayList(u8) = .empty;
     if (anchor_step) |anchor| {
-        text = try arena.print(
+        try out.print(
+            arena,
             "Plan P{d} step {d}: {s}",
             .{ anchor.plan, anchor.step, anchor.title },
         );
-        if (anchor.accept.len > 0) text = try arena.print(
-            "{s} (accept: {s})",
-            .{ text, try std.mem.join(arena, "; ", anchor.accept) },
-        );
-    } else {
-        var lines = std.mem.splitScalar(u8, task, '\n');
-        while (lines.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \t\r");
-            if (trimmed.len > 0) {
-                text = trimmed;
-                break;
-            }
+        if (anchor.accept.len > 0) {
+            try out.print(
+                arena,
+                " (accept: {s})",
+                .{try std.mem.join(arena, "; ", anchor.accept)},
+            );
         }
+        const trimmed_task = try normalize_anchor_lines(arena, task);
+        if (trimmed_task.len > 0 and
+            !std.mem.eql(u8, trimmed_task, anchor.title) and
+            !std.mem.eql(u8, trimmed_task, "task"))
+        {
+            try out.appendSlice(arena, "\n");
+            try out.appendSlice(arena, trimmed_task);
+        }
+    } else {
+        const normalized = try normalize_anchor_lines(arena, task);
+        try out.appendSlice(arena, normalized);
     }
-    const anchor = clip_utf8(text, ANCHOR_MAX);
+    const anchor = clip_utf8(out.items, ANCHOR_MAX);
     assert(anchor.len <= ANCHOR_MAX);
     return anchor;
 }
 
+/// Joins non-empty trimmed lines of `text` with `\n` so multi-item goals survive folds intact.
+pub fn normalize_anchor_lines(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.appendSlice(arena, trimmed);
+    }
+    return out.items;
+}
+
+/// First line of `anchor`, clipped to `DRIFT_ANCHOR_MAX` for concise drift notifications.
+fn drift_anchor(anchor: []const u8) []const u8 {
+    const first = anchor[0 .. std.mem.findScalar(u8, anchor, '\n') orelse anchor.len];
+    return clip_utf8(first, DRIFT_ANCHOR_MAX);
+}
 /// The longest head of `text` within `max` bytes that does not split a UTF-8 sequence.
 fn clip_utf8(text: []const u8, max: usize) []const u8 {
     if (text.len <= max) return text;
@@ -401,11 +426,10 @@ pub fn brief(focus: *Focus, text: []const u8) Allocator.Error!void {
 pub fn rebrief(focus: *Focus, task: []const u8, now_ms: i64) Allocator.Error!void {
     var next: Focus = .init(focus.gpa, focus.role, now_ms);
     errdefer next.deinit();
-    try next.set_anchor(task[0 .. std.mem.findScalar(u8, task, '\n') orelse task.len]);
+    var arena_state: std.heap.ArenaAllocator = .init(focus.gpa);
+    defer arena_state.deinit();
+    try next.set_anchor(try anchor_of(arena_state.allocator(), task, null));
     try next.brief(task);
-    next.own_tmp = focus.own_tmp;
-    focus.own_tmp = .empty;
-    // The host still shows the old signal: the next round without one clears it.
     next.drifting = focus.drifting;
     focus.deinit();
     focus.* = next;
@@ -428,7 +452,7 @@ pub fn note(
     const crossed = try focus.step(arena, cwd, calls, always, now_ms);
     // The host's text always names the task; the agent's note names it once.
     const task = if (focus.anchor.len > 0)
-        try arena.print("; task: {s}", .{focus.anchor})
+        try arena.print("; task: {s}", .{drift_anchor(focus.anchor)})
     else
         "";
     for (crossed) |cross| try drifts.append(arena, .{
@@ -453,7 +477,6 @@ pub fn note(
     const advice = if (next.len > 0) try arena.print(". {s}", .{next}) else "";
     return arena.print("[ymir focus] {s}{s}{s}", .{ try signal_text(arena, cross), echo, advice });
 }
-
 /// A signal is past its first level.
 fn any_level(focus: *const Focus) bool {
     for (std.enums.values(Signal)) |signal| {
@@ -1061,7 +1084,7 @@ test "focus: a reviewer gets the read-only advice; an agent with focus off gets 
     for (0..8) |_| try testing.expectEqualStrings("", try off.round(&.{read_b}, 0));
 }
 
-test "focus: the anchor is the plan step with its criteria, else the task's first line, cut at ANCHOR_MAX" {
+test "focus: the anchor preserves plan step criteria and multi-line goals, cut at ANCHOR_MAX" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1075,15 +1098,15 @@ test "focus: the anchor is the plan step with its criteria, else the task's firs
         }),
     );
     try testing.expectEqualStrings(
-        "Plan P3 step 2: Parse",
-        try anchor_of(arena, "task", .{ .plan = 3, .step = 2, .title = "Parse" }),
+        "Plan P3 step 2: Parse\nAlso handle UTF-8 boundaries.",
+        try anchor_of(arena, "Also handle UTF-8 boundaries.", .{ .plan = 3, .step = 2, .title = "Parse" }),
     );
     try testing.expectEqualStrings(
-        "First line.",
+        "First line.\nSecond.",
         try anchor_of(arena, "\n  \n  First line.  \nSecond.", null),
     );
-    var long: [400]u8 = undefined;
-    for (0..200) |index| long[2 * index ..][0..2].* = "\xc3\xa9".*;
+    var long: [ANCHOR_MAX + 200]u8 = undefined;
+    for (0..(ANCHOR_MAX + 200) / 2) |index| long[2 * index ..][0..2].* = "\xc3\xa9".*;
     const anchor = try anchor_of(arena, &long, null);
     try testing.expectEqual(ANCHOR_MAX, anchor.len);
     try testing.expect(std.unicode.utf8ValidateSlice(anchor));

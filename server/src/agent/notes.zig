@@ -91,6 +91,9 @@ pub const Sources = struct {
         /// The host-written open user requests ledger block for the fold summary.
         fold_ledger: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 =
             none_status,
+        /// The host-written active plan block from planner.db for the fold summary.
+        fold_plan: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 =
+            none_status,
         /// The planner.db and project key for keeper triage; null when none is wired.
         keeper_backlog: *const fn (context: *anyopaque) ?KeeperBacklog = none_keeper_backlog,
         /// A fold took the old tool results out of the context.
