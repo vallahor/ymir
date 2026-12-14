@@ -3,7 +3,7 @@
 This list holds the work that the Zig ymir does not need to be usable. Each item names its size (S, M, L)
 and the decision or the default that is on file. Do these items with the Zig ymir itself.
 
-Last update: 2026-12-13.
+Last update: 2026-12-14.
 
 ## User interface
 
@@ -17,16 +17,19 @@ Last update: 2026-12-13.
   to 112 pixels. Keep the original check and records. A future fix needs pre-blend coverage
   or an equivalent measurement, not a looser RGB cutoff.
 - **Real-terminal checks**. Test kitty (OSC 66, mode 2027, Shift+Enter) and Ctrl+Z in a real shell.
-- **A person looks at the GUI**. Check the themes, the tofu, the shapes and the `--font-scale` captures.
+- **A person looks at the GUI**. Run `zig build visual_review` to generate the themes, tofu,
+  shapes, role-size, diff-ink (1×/2×), and `--font-scale` PNGs under `zig-out/visual-review/`.
 
 ## Server
 
 - **Histogram diff** (M). It gives more readable patches. It is slower on typical edits in ReleaseFast, so
   Myers stays. The branch `ymir/yw_9114bfcadd91cf24` keeps the work.
-- **Codex CLI as a backend** (M, implemented; pending policy review). `codex/<model>` runs through
-  `codex app-server --stdio --strict-config` with `agents.enabled=false`, `features.multi_agent=false`,
-  `features.multi_agent_v2=false`, and native shell/apps/hooks/plugins/web-search disabled before the
-  first turn (`docs/design/codex-backend.md`).
+- **Codex CLI as a backend** (M, implemented; policy review passed 2026-12-14). `codex/<model>`
+  runs through `codex app-server --stdio --strict-config` with `agents.enabled=false`,
+  `features.multi_agent=false`, `features.multi_agent_v2=false`, native
+  shell/apps/hooks/plugins/web-search disabled, `approvalsReviewer=user`, fail-closed
+  `mcpServerStatus/list`, `-32601` unknown-request rejection, and `OPENAI_*`/`CODEX_*` env
+  stripping (`docs/design/codex-backend.md`, 70 codex tests passing).
 - **`worker_quota_confirm`** (L). The default is A: leave it as it is.
 - **Masking on the Claude child** (M). The default is A: do as the reference server does. Option B: hide the
   granted secret files from the Claude sandbox, and add `Read(//path)` deny entries.
@@ -48,13 +51,11 @@ Last update: 2026-12-13.
 
 ## Tooling and housekeeping
 
-- **AST rule impact measurement** (S). `.ymir/rules/*.zon` loading/evaluation,
-  `check_items.zig` integration, and `zig build ast_lint` are implemented. Remaining: paired A/B/C
-  runs and native latency benchmarks before enabling project rules by default.
+- **AST rule impact measurement** (S, measured 2026-12-14). Paired A/B/C `ReleaseFast`
+  benchmarks are recorded in `docs/metrics/ast-rules-bench.md` (269 Zig files: 6 ms / 4.5 s /
+  8.0 s median for 0 / 3 / 9 rules; 5-file changed set: 5 ms / 12 ms / 26 ms median). Safe for
+  changed-file `check{}` checks; keep full-repo `ast_lint` sweeps scoped or parallelized first.
 - **`zig-pkg` per worktree** (S). The default is B: leave it as it is. Each worktree fetches about 260 MB.
-- **Old worktrees and `/tmp`**. `yw_46b5c27d003cf985` is not merged and has 7 uncommitted files.
-  `yw_5898a29a23a006af` has no unique work and can go. `/tmp/aud`, `/tmp/yp0` and `/tmp/p9probe-o` hold
-  about 2.8 GB.
 
 ## Validation that decides done
 
