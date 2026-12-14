@@ -236,6 +236,9 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Allocator.Error!Host {
     const store_path = try gpa.dupeSentinel(u8, options.store_path, 0);
     errdefer gpa.free(store_path);
     const root = try gpa.dupe(u8, options.root);
+    if (std.fs.path.dirname(plugins_dir)) |state_path| {
+        Package.sweep_stale_snapshots(io, state_path);
+    }
     return .{
         .gpa = gpa,
         .io = io,

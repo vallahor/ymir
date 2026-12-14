@@ -1481,7 +1481,12 @@ fn run_content_mode_parallel(
             }
             defer _ = defs_arena_state.reset(.retain_capacity);
             const entries: []const read_defs.Entry = if (fm.bytes) |b|
-                (try extract_entries(defs_arena_state.allocator(), ctx.finder, fm.rel_path, b)) orelse &.{}
+                (try extract_entries(
+                    defs_arena_state.allocator(),
+                    ctx.finder,
+                    fm.rel_path,
+                    b,
+                )) orelse &.{}
             else
                 &.{};
             for (fm.hits) |h| {

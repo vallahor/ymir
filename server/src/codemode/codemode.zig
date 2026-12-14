@@ -35,6 +35,7 @@ const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const harness_catalog = @import("../harness/catalog.zig");
+const file_cache = @import("../harness/file_cache.zig");
 const model_text = @import("../harness/model_text.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
@@ -758,6 +759,7 @@ const Runner = struct {
     dynamic_mcp_tools: std.ArrayList(DynamicMcpTool) = .empty,
     prefetch_source: []const u8 = "",
     local_prefetched: []Prefetched = &.{},
+    file_lease: file_cache.Lease = .none,
     catalog: Catalog,
     options: Options,
     tools: []const Tool,
@@ -1382,8 +1384,8 @@ fn start_run_prefetch(
     catalog: Catalog,
     source: []const u8,
     options: *const Options,
+    file_lease: file_cache.Lease,
 ) Allocator.Error![]Prefetched {
-    if (source.len == 0 or source.len > prefetch_module.SOURCE_BYTES_MAX) return &.{};
     if (options.stop.load(.acquire)) return &.{};
     if (options.steered) |s| if (s.load(.acquire)) return &.{};
     const max_prefetch = @min(RUN_PREFETCH_MAX, options.calls_max);
@@ -1441,7 +1443,7 @@ fn start_run_prefetch(
         const id = catalog.start_with(
             name,
             args,
-            .{ .structured = site.structured, .script = true },
+            .{ .structured = site.structured, .script = true, .file_lease = file_lease },
             options.stop,
         ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1699,10 +1701,16 @@ fn run_parsed(
     }
     const prefetch_allowed = run_opts.prefetched.len == 0 and
         (run_opts.gate == null or run_opts.prerun != null);
+    const file_lease: file_cache.Lease = if (run_opts.io) |io|
+        file_cache.Lease.acquire(io)
+    else
+        .none;
+    defer if (run_opts.io) |io| file_lease.release(io);
     var runner: Runner = .{
         .arena = arena,
         .gpa = gpa,
         .prefetch_source = if (prefetch_allowed) source else "",
+        .file_lease = file_lease,
         .catalog = catalog,
         .options = run_opts,
         .tools = try run_tools(arena, catalog, options.bash_preferred),
@@ -1712,8 +1720,8 @@ fn run_parsed(
         .top_spans = parser.ast.top_spans.items,
     };
     defer runner.deinit_local_handles();
-    defer drain_prefetched(gpa, catalog, runner.local_prefetched);
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
+    defer drain_prefetched(gpa, catalog, runner.local_prefetched);
     const run_options: engine.Options = .{
         .mem_limit = options.mem_limit,
         .setup = setup,
@@ -2045,6 +2053,7 @@ fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Erro
             runner.catalog,
             runner.prefetch_source,
             &runner.options,
+            runner.file_lease,
         );
         if (started.len > 0) {
             runner.local_prefetched = started;
@@ -6886,6 +6895,7 @@ fn start_catalog(
             .structured = structured,
             .bash_purpose = runner.bash_purpose,
             .script = true,
+            .file_lease = runner.file_lease,
             .wait_scope = wait_scope,
             .helper = runner.helper_call,
             .call_id = if (runner.options.prerun) |check| try arena.print(
@@ -10098,6 +10108,7 @@ fn execute_unified_read(
             .handles = runner.handle_store_const(),
             .finder = if (runner.options.explore) |ex| ex.finder else null,
             .max_output_bytes = req.max_bytes,
+            .file_lease = runner.file_lease,
         };
         var res = unified_read.execute(scratch_arena.allocator(), &ctx, req) catch |err|
             switch (err) {
@@ -11376,6 +11387,9 @@ fn execute_unified_edit(
     if (outcome.failed) {
         invalidate_all_reads(runner);
         return eval.throw_at_caller(ev, try ev.arena.dupe(u8, outcome.text));
+    }
+    if (edit_out.written_files.len > 0) {
+        if (runner.options.io) |io| runner.file_lease.clear(io);
     }
     try update_unified_edit_reads(
         runner,

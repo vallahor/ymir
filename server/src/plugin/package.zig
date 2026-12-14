@@ -36,8 +36,9 @@ pub const Fingerprint = [64]u8;
 /// then random letters.
 pub const SNAPSHOT_PREFIX = "plugin-load-";
 pub const SNAPSHOT_TAG_BYTES = 16;
+const SNAPSHOT_PID_FILE = ".owner.pid";
+const STALE_SNAPSHOT_GRACE_NS: i96 = 60 * std.time.ns_per_s;
 pub const SnapshotName = [SNAPSHOT_PREFIX.len + SNAPSHOT_TAG_BYTES]u8;
-
 const OwnedSnapshot = struct {
     dir: []const u8,
     name: SnapshotName,
@@ -323,6 +324,17 @@ pub fn write_snapshot(
         .data = bytes,
         .flags = .{ .exclusive = true, .permissions = file_mode },
     }) catch return error.NativeSnapshotWrite;
+    if (!windows) {
+        var pid_buf: [32]u8 = undefined;
+        const pid_text = std.fmt.bufPrint(&pid_buf, "{d}\n", .{std.c.getpid()}) catch "";
+        if (pid_text.len > 0) {
+            folder.writeFile(io, .{
+                .sub_path = SNAPSHOT_PID_FILE,
+                .data = pid_text,
+                .flags = .{ .permissions = .fromMode(0o600) },
+            }) catch {};
+        }
+    }
     return snapshot;
 }
 
@@ -342,6 +354,42 @@ pub fn remove_snapshot(
         "plugins: the native snapshot {s} stays: {t}",
         .{ snapshot, err },
     );
+}
+
+fn is_pid_alive(pid: i32) bool {
+    if (pid <= 0) return false;
+    if (builtin.os.tag == .windows) return false;
+    const rc = std.c.kill(@intCast(pid), @fromBackingInt(@intCast(0)));
+    if (rc == 0) return true;
+    return std.posix.errno(rc) != .SRCH;
+}
+
+/// Removes orphan `plugin-load-*` snapshot folders left behind by crashed processes.
+/// Skips snapshots owned by a live PID and legacy snapshots newer than `STALE_SNAPSHOT_GRACE_NS`.
+pub fn sweep_stale_snapshots(io: std.Io, state_path: []const u8) void {
+    if (state_path.len == 0) return;
+    var state = std.Io.Dir.cwd().openDir(io, state_path, .{ .iterate = true }) catch return;
+    defer state.close(io);
+    const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+    var iter = state.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        if (!std.mem.startsWith(u8, entry.name, SNAPSHOT_PREFIX)) continue;
+        const stale = blk: {
+            var folder = state.openDir(io, entry.name, .{}) catch break :blk false;
+            defer folder.close(io);
+            var pid_buf: [32]u8 = undefined;
+            if (folder.readFile(io, SNAPSHOT_PID_FILE, &pid_buf)) |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (std.fmt.parseInt(i32, trimmed, 10)) |pid| {
+                    break :blk !is_pid_alive(pid);
+                } else |_| {}
+            } else |_| {}
+            const st = folder.stat(io) catch break :blk false;
+            break :blk (now_ns - st.mtime.nanoseconds) >= STALE_SNAPSHOT_GRACE_NS;
+        };
+        if (stale) state.deleteTree(io, entry.name) catch {};
+    }
 }
 
 /// Writes `bytes` to a private 0700 snapshot inside `state_path` and loads the native plugin
@@ -1108,4 +1156,41 @@ test "plugin package: load refuses a mismatched trust fingerprint or id" {
         "",
         null,
     ));
+}
+
+test "plugin package: sweep_stale_snapshots removes dead-pid snapshots and keeps live/other dirs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const state_path = try tmp.dir.realPathFileAlloc(io, ".", arena_state.allocator());
+
+    // 1. Live snapshot created by current process must stay.
+    const live = try write_snapshot(io, state_path, "live.so", "bytes");
+    // 2. Dead-PID snapshot must be swept immediately.
+    try tmp.dir.createDir(io, "plugin-load-deadpid0000000000", .default_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "plugin-load-deadpid0000000000/" ++ SNAPSHOT_PID_FILE,
+        .data = "999999\n",
+    });
+    // 3. Fresh legacy snapshot (no pid file, recent mtime) must stay during grace period.
+    try tmp.dir.createDir(io, "plugin-load-freshlegacy000000", .default_dir);
+    // 4. Unrelated directory must stay untouched.
+    try tmp.dir.createDir(io, "other-dir", .default_dir);
+
+    sweep_stale_snapshots(io, state_path);
+
+    // Live, fresh legacy, and other-dir stay; dead-pid is removed.
+    var d_live = try tmp.dir.openDir(io, &live, .{});
+    d_live.close(io);
+    var d_fresh = try tmp.dir.openDir(io, "plugin-load-freshlegacy000000", .{});
+    d_fresh.close(io);
+    var d_other = try tmp.dir.openDir(io, "other-dir", .{});
+    d_other.close(io);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.openDir(io, "plugin-load-deadpid0000000000", .{}),
+    );
 }

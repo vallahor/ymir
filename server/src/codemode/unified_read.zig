@@ -14,6 +14,7 @@ const regex = @import("../regex/regex.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const files = @import("../harness/files.zig");
+const file_cache = @import("../harness/file_cache.zig");
 const missing_path = @import("../harness/missing.zig");
 const model_text = @import("../harness/model_text.zig");
 const read_defs = @import("../harness/read_defs.zig");
@@ -1212,8 +1213,8 @@ pub const ReadContext = struct {
     handles: ?*const query_session.VirtualHandleStore = null,
     finder: ?Finder = null,
     max_output_bytes: ?usize = null,
+    file_lease: file_cache.Lease = .none,
 };
-
 /// One structural definition entry returned in `.outline` mode.
 pub const OutlineItem = struct {
     name: []const u8,
@@ -1693,7 +1694,14 @@ fn load_file(
 ) ReadError!LoadedFile {
     if (raw_path.len == 0) return error.MissingFile;
     const display_path = clean_display_path(raw_path);
-    const bytes = read_file_at(arena, ctx.io, root_dir, raw_path) catch |err| {
+    const bytes = read_file_at(
+        arena,
+        ctx.io,
+        ctx.root_path,
+        root_dir,
+        raw_path,
+        ctx.file_lease,
+    ) catch |err| {
         if (err == error.MissingFile) {
             const hint = try compute_missing_hint(arena, ctx.io, ctx.root_path, raw_path);
             last_error_detail.set(error.MissingFile, raw_path, hint);
@@ -1713,8 +1721,10 @@ fn clean_display_path(raw_path: []const u8) []const u8 {
 fn read_file_at(
     arena: Allocator,
     io: Io,
+    root_path: []const u8,
     base_dir: Io.Dir,
     path: []const u8,
+    lease: file_cache.Lease,
 ) ReadError![]const u8 {
     const opened = confine.open_entry_path(io, base_dir, path) catch |err| switch (err) {
         error.Missing, error.NulByte => return error.MissingFile,
@@ -1732,6 +1742,18 @@ fn read_file_at(
 
     const st = file.stat(io) catch return error.IoError;
     if (st.size > FILE_BYTES_MAX) return error.FileTooLarge;
+
+    const cache_key: []const u8 = if (lease != .none) blk: {
+        if (root_path.len > 0 and !std.fs.path.isAbsolute(path)) {
+            break :blk try std.fs.path.join(arena, &.{ root_path, path });
+        }
+        break :blk path;
+    } else "";
+    if (lease != .none) {
+        if (try lease.bytes(io, arena, cache_key, st, FILE_BYTES_MAX)) |cached| {
+            return cached;
+        }
+    }
 
     var reader_buf: [8192]u8 = undefined;
     var reader = file.reader(io, &reader_buf);
@@ -1755,6 +1777,11 @@ fn read_file_at(
         return error.BinaryFile;
     }
     if (has_nul) return error.BinaryFile;
+    if (lease != .none) {
+        if (file.stat(io)) |after| {
+            lease.remember(io, cache_key, st, after, bytes);
+        } else |_| {}
+    }
     return bytes;
 }
 
