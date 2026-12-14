@@ -7426,13 +7426,13 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
         \\
         \\[script error]
         \\[string "codemode"]:1: Error: file not found: missing.txt
-        \\Next step: run grep{} to list files in the workspace.
+        \\Nearest folder that exists: .. It has: a.txt, b.zig.
+        \\Next step: run query{from="files", depth=1} to list files in the workspace.
         \\>    1 | text(read{path='missing.txt', whole=true})
         \\summary: the script failed at line 1 after 0 calls; 0 ok; 1 not run
         \\not_run[1]{line,code:raw}:
         \\  5,write{path='c.txt', content='x'}
     , whole.text);
-    // The git state call failed; the read after it does not depend on it.
     try testing.expect(!git.is_error);
     try testing.expectEqualStrings(
         "path: b.zig\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tfn alpha() void {}\n\n\n" ++

@@ -7145,11 +7145,6 @@ fn bash_run(
             try value.raw_set_str(store, arena, out, "metadata", metadata);
         } else {
             try value.raw_set_str(store, arena, out, "ok", value.bool_value(false));
-            try value.raw_set_str(store, arena, out, "exit", value.int_value(-1));
-            try value.raw_set_str(store, arena, out, "ms", value.int_value(0));
-            const st = try value.str_copy(store, arena, "error");
-            try value.raw_set_str(store, arena, out, "state", st);
-            try value.raw_set_str(store, arena, out, "tail", rendered);
             try value.raw_set_str(store, arena, out, "error", rendered);
         }
         return bash_result(ev, out);
@@ -12231,9 +12226,9 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
             }
         }
     }
+    if (ev.protected == 0) try record_last_call_value(ev, runner, out_vals);
     return out_vals;
 }
-
 fn is_extra_verification_cmd(cmd: []const u8) bool {
     const markers = [_][]const u8{
         "zig build check",

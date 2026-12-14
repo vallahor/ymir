@@ -1056,8 +1056,8 @@ test "runner process: bash inherits Seatbelt and keeps the outer denial" {
         \\local first = run{cmd="/bin/echo fixture.txt"}
         \\local notice = "ymir: no OS sandbox here (already inside a sandbox (its rules apply)): "
         \\  .. "bash runs with the user's rights; the hard locks and the mode still apply.\n"
-        \\assert(first == "fixture.txt\n[stderr]\n" .. notice, first)
-        \\assert(run{cmd="/bin/echo fixture.txt"} == "fixture.txt\n")
+        \\assert(first.text == "fixture.txt\n[stderr]\n" .. notice, first.text)
+        \\assert(run{cmd="/bin/echo fixture.txt"}.text == "fixture.txt\n")
         \\local job = run({cmd="touch blocked-by-outer && exit 8; echo outer-denied",
         \\  background=true}, {structured=true})
         \\local result = run({job=job.job,wait=5}, {structured=true})

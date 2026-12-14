@@ -332,7 +332,7 @@ pub fn write_snapshot(
                 .sub_path = SNAPSHOT_PID_FILE,
                 .data = pid_text,
                 .flags = .{ .permissions = .fromMode(0o600) },
-            }) catch {};
+            }) catch |err| std.log.debug("plugins: snapshot pid file skipped: {t}", .{err});
         }
     }
     return snapshot;
@@ -388,7 +388,10 @@ pub fn sweep_stale_snapshots(io: std.Io, state_path: []const u8) void {
             const st = folder.stat(io) catch break :blk false;
             break :blk (now_ns - st.mtime.nanoseconds) >= STALE_SNAPSHOT_GRACE_NS;
         };
-        if (stale) state.deleteTree(io, entry.name) catch {};
+        if (stale) state.deleteTree(io, entry.name) catch |err| std.log.debug(
+            "plugins: stale snapshot {s} stays: {t}",
+            .{ entry.name, err },
+        );
     }
 }
 
