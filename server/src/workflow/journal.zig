@@ -27,6 +27,7 @@ pub const Verb = enum {
     wait,
     sleep,
     check,
+    inspect_tree,
     gate,
     cleanup,
     integrate,

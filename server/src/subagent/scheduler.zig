@@ -3773,19 +3773,107 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 },
                 .seed = 0,
             };
-            const child_args = try normalize_child_args(arena, spec, self.is_native);
-            self.pending_base_branch = spec.base_branch;
+            var effective_spec = spec;
+            const from_id = std.mem.trim(u8, effective_spec.from, " \t\r\n");
+            if (from_id.len > 0) {
+                const handoff_res = try self.collect_handoff(arena, from_id);
+                if (handoff_res.failed) return .{ .refused = handoff_res.text };
+                if (handoff_res.text.len > 0) {
+                    effective_spec.handoff = if (effective_spec.handoff.len > 0)
+                        try std.fmt.allocPrint(
+                            arena,
+                            "{s}\n\n{s}",
+                            .{ handoff_res.text, effective_spec.handoff },
+                        )
+                    else
+                        handoff_res.text;
+                }
+                if (effective_spec.base_branch.len == 0 and effective_spec.worktree) {
+                    const prior_branch = try self.prior_run_branch(arena, from_id);
+                    if (prior_branch.len > 0) {
+                        effective_spec.base_branch = prior_branch;
+                    }
+                }
+            }
+            const child_args = try normalize_child_args(arena, effective_spec, self.is_native);
+            self.pending_base_branch = effective_spec.base_branch;
             defer self.pending_base_branch = "";
             const res = try coord.start_child_json(
                 arena,
                 child_args,
-                spec.request_id,
+                effective_spec.request_id,
                 stage_step,
             );
             if (res.failed) return .{ .refused = res.text };
-            return .{ .ok = try arena.dupe(u8, spec.id) };
+            return .{ .ok = try arena.dupe(u8, effective_spec.id) };
         }
 
+        fn collect_handoff(
+            self: *const @This(),
+            arena: std.mem.Allocator,
+            of: []const u8,
+        ) workflow_runtime.CallbackError!handoff_module.Result {
+            var planner_db: ?Db = null;
+            defer if (planner_db) |*db| db.close();
+            if (self.scheduler.options.state_root.len > 0) {
+                planner_db = open_planner_for_limits(arena, self.scheduler.options.state_root);
+            }
+            const caller: Coordinator.Caller = .{
+                .id = self.owner,
+                .session = self.parent,
+                .cwd = self.cwd,
+                .policy = self.policy,
+                .skills = self.skills,
+                .role = .workflow,
+            };
+            const place: handoff_module.Place = .{
+                .project = self.scheduler.db,
+                .planner = planner_db,
+                .caller = caller,
+                .io = self.scheduler.options.io,
+                .query = .{
+                    .project = self.scheduler.db,
+                    .planner = planner_db orelse self.scheduler.db,
+                    .session = "",
+                    .caller = caller,
+                    .io = self.scheduler.options.io,
+                    .root = self.cwd,
+                },
+            };
+            return handoff_module.run(place, arena, .{ .of = of }) catch |e|
+                return map_err(e);
+        }
+
+        fn prior_run_branch(
+            self: *const @This(),
+            arena: std.mem.Allocator,
+            run_id: []const u8,
+        ) workflow_runtime.CallbackError![]const u8 {
+            if (self.scheduler.actor.find(run_id)) |ci| {
+                const r = self.scheduler.actor.get(ci);
+                if (r.wt_branch.len > 0) return arena.dupe(u8, r.wt_branch);
+            } else {
+                const persisted = db_module.run_get(
+                    self.scheduler.db,
+                    self.scheduler.gpa,
+                    run_id,
+                ) catch |e| return map_err(e);
+                if (persisted) |found| {
+                    var r = found;
+                    defer r.deinit(self.scheduler.gpa);
+                    if (r.wt_branch.len > 0) return arena.dupe(u8, r.wt_branch);
+                }
+            }
+            const ledger_row = branch_ledger.get(
+                self.scheduler.db,
+                arena,
+                run_id,
+            ) catch |e| return map_err(e);
+            if (ledger_row) |row| {
+                if (row.branch.len > 0) return row.branch;
+            }
+            return "";
+        }
         fn normalize_child_args(
             arena: std.mem.Allocator,
             spec: workflow_runtime.ChildSpec,
@@ -3853,8 +3941,15 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             if (obj.get("of")) |v| {
                 if (v == .string and v.string.len == 0) _ = obj.swapRemove("of");
             }
-            if (is_native and !obj.contains("query") and !obj.contains("query_skip")) {
-                try obj.put(arena, "query_skip", .{ .string = "native workflow stage" });
+            _ = obj.swapRemove("handoff");
+            _ = obj.swapRemove("base_branch");
+            _ = obj.swapRemove("from");
+            if ((is_native or spec.handoff.len > 0) and
+                !obj.contains("query") and !obj.contains("query_skip"))
+            {
+                try obj.put(arena, "query_skip", .{
+                    .string = if (is_native) "native workflow stage" else "workflow handoff",
+                });
             }
             return std.json.Stringify.valueAlloc(
                 arena,
@@ -4492,35 +4587,7 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
         ) workflow_runtime.CallbackError!workflow_journal.Outcome {
             const self: *Ctx = @ptrCast(@alignCast(raw.?));
             const of = try parse_of(arena, input_json);
-            var planner_db: ?Db = null;
-            defer if (planner_db) |*db| db.close();
-            if (self.scheduler.options.state_root.len > 0) {
-                planner_db = open_planner_for_limits(arena, self.scheduler.options.state_root);
-            }
-            const caller: Coordinator.Caller = .{
-                .id = self.owner,
-                .session = self.parent,
-                .cwd = self.cwd,
-                .policy = self.policy,
-                .skills = self.skills,
-                .role = .workflow,
-            };
-            const place: handoff_module.Place = .{
-                .project = self.scheduler.db,
-                .planner = planner_db,
-                .caller = caller,
-                .io = self.scheduler.options.io,
-                .query = .{
-                    .project = self.scheduler.db,
-                    .planner = planner_db orelse self.scheduler.db,
-                    .session = "",
-                    .caller = caller,
-                    .io = self.scheduler.options.io,
-                    .root = self.cwd,
-                },
-            };
-            const res = handoff_module.run(place, arena, .{ .of = of }) catch |e|
-                return Ctx.map_err(e);
+            const res = try self.collect_handoff(arena, of);
             if (res.failed) {
                 const json = try std.json.Stringify.valueAlloc(arena, HandoffErr{
                     .@"error" = res.text,
@@ -4532,6 +4599,135 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
                 .run = target,
                 .text = res.text,
             }, .{});
+            return .{ .done = json };
+        }
+    }.call;
+
+    const parse_check_target = struct {
+        fn parse(
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) std.mem.Allocator.Error!workflow_native.CheckTarget {
+            const parsed = std.json.parseFromSlice(
+                std.json.Value,
+                arena,
+                input_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .child_id = "" },
+            };
+            if (parsed.value != .object) return .{ .child_id = "" };
+            const obj = parsed.value.object;
+            const child_id: []const u8 = blk: {
+                for ([_][]const u8{ "run", "of", "child" }) |key| {
+                    if (obj.get(key)) |v| {
+                        if (v == .string and v.string.len > 0) break :blk v.string;
+                    }
+                }
+                break :blk "";
+            };
+            const branch: []const u8 = if (obj.get("branch")) |v|
+                (if (v == .string) v.string else "")
+            else
+                "";
+            const head: []const u8 = if (obj.get("head")) |v|
+                (if (v == .string) v.string else "")
+            else
+                "";
+            return .{
+                .child_id = child_id,
+                .branch = branch,
+                .head = head,
+            };
+        }
+    }.parse;
+
+    const verb_check = struct {
+        const CheckJson = struct {
+            ok: bool,
+            summary: []const u8,
+            exit: ?i32 = null,
+        };
+
+        fn call(
+            raw: ?*anyopaque,
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+            const self: *Ctx = @ptrCast(@alignCast(raw.?));
+            const target = try parse_check_target(arena, input_json);
+            const res = try Ctx.run_check(self, arena, target);
+            const payload: CheckJson = switch (res) {
+                .passed => .{ .ok = true, .summary = "checks passed", .exit = 0 },
+                .failed => |f| .{
+                    .ok = false,
+                    .summary = if (f.output.len > 0) f.output else "checks failed",
+                    .exit = f.exit_code,
+                },
+                .missing_config => .{
+                    .ok = false,
+                    .summary = "no project check command configured",
+                },
+            };
+            const json = try std.json.Stringify.valueAlloc(arena, payload, .{
+                .emit_null_optional_fields = false,
+            });
+            return .{ .done = json };
+        }
+    }.call;
+
+    const verb_inspect_tree = struct {
+        const InspectTreeJson = struct {
+            clean: bool,
+            branch: []const u8,
+            head: []const u8,
+            changed_files: ?[]const []const u8 = null,
+        };
+
+        fn call(
+            raw: ?*anyopaque,
+            arena: std.mem.Allocator,
+            input_json: []const u8,
+        ) workflow_runtime.CallbackError!workflow_journal.Outcome {
+            const self: *Ctx = @ptrCast(@alignCast(raw.?));
+            const target = try parse_check_target(arena, input_json);
+            if (self.scheduler.options.native_hooks) |hooks| {
+                if (hooks.inspect_tree != null) {
+                    const state = try Ctx.inspect_tree(self, arena, target);
+                    const json = try std.json.Stringify.valueAlloc(arena, InspectTreeJson{
+                        .clean = !state.dirty,
+                        .branch = state.branch,
+                        .head = target.head,
+                    }, .{ .emit_null_optional_fields = false });
+                    return .{ .done = json };
+                }
+            }
+            const dir = try self.child_work_dir(arena, target.child_id);
+            if (dir.len > 0) {
+                const io = self.scheduler.options.io orelse
+                    std.Io.Threaded.global_single_threaded.io();
+                if (try git_facts.read(arena, io, dir)) |facts| {
+                    const branch = if (facts.branch.len > 0)
+                        facts.branch
+                    else if (target.branch.len > 0)
+                        target.branch
+                    else
+                        "detached";
+                    const json = try std.json.Stringify.valueAlloc(arena, InspectTreeJson{
+                        .clean = (facts.dirty orelse 0) == 0,
+                        .branch = branch,
+                        .head = facts.head,
+                        .changed_files = if (facts.files.len > 0) facts.files else null,
+                    }, .{ .emit_null_optional_fields = false });
+                    return .{ .done = json };
+                }
+            }
+            const json = try std.json.Stringify.valueAlloc(arena, InspectTreeJson{
+                .clean = true,
+                .branch = if (target.branch.len > 0) target.branch else "detached",
+                .head = target.head,
+            }, .{ .emit_null_optional_fields = false });
             return .{ .done = json };
         }
     }.call;
@@ -4574,6 +4770,20 @@ fn run_workflow(scheduler: *Scheduler, index: u32) void {
             .name = "handoff",
             .call = verb_handoff,
             .ctx = &ctx,
+        },
+        .{
+            .verb = .check,
+            .name = "check",
+            .call = verb_check,
+            .ctx = &ctx,
+            .safe_to_repeat = true,
+        },
+        .{
+            .verb = .inspect_tree,
+            .name = "inspect_tree",
+            .call = verb_inspect_tree,
+            .ctx = &ctx,
+            .safe_to_repeat = true,
         },
     };
     var outcome = (if (native_wf) |nw| native_blk: {
@@ -4871,6 +5081,20 @@ pub fn dry_run_workflow(
             .name = "handoff",
             .call = DryReplayContext.no_handoff,
             .ctx = &ctx,
+        },
+        .{
+            .verb = .check,
+            .name = "check",
+            .call = DryReplayContext.no_handoff,
+            .ctx = &ctx,
+            .safe_to_repeat = true,
+        },
+        .{
+            .verb = .inspect_tree,
+            .name = "inspect_tree",
+            .call = DryReplayContext.no_handoff,
+            .ctx = &ctx,
+            .safe_to_repeat = true,
         },
     };
     var dry = try workflow_runtime.dry_replay(gpa, .{

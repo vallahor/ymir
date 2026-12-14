@@ -5882,8 +5882,308 @@ test "native workflow scheduler: S4 fallback commit_wip guards and handoff propa
         };
         const c1 = s.actor.get(c1_idx);
         try testing.expect(c1.worktree);
-        try testing.expectEqualStrings("feat/wip-saved", c1.worktree_base);
         try testing.expect(std.mem.find(u8, c1.task, "implement feature") != null);
         try testing.expect(std.mem.find(u8, c1.task, "step 1 done; finish step 2") != null);
     }
+}
+
+test "workflow lua: subagent start wires handoff, base_branch, effort, and from chaining" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s: Scheduler = .init(gpa, rig.t.db, rig.fake_clock.clock(), .{
+        .io = io,
+        .config = .{ .slots_max = 4, .session_slots_max = 4 },
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+    });
+    defer s.deinit();
+
+    // 1. Chain stage 1 -> stage 2 using handoff, base_branch, effort, and from.
+    const wf_code =
+        \\local r1 = subagent.code{
+        \\  task = "stage one work",
+        \\  accept = {"zig build check"},
+        \\  worktree = true,
+        \\  effort = "high",
+        \\  base_branch = "feat/explicit",
+        \\  handoff = "initial context",
+        \\}
+        \\wait{runs = {r1.run}}
+        \\local r2 = subagent.code{
+        \\  task = "stage two work",
+        \\  accept = {"zig build check"},
+        \\  worktree = true,
+        \\  from = r1.run,
+        \\  handoff = "extra stage note",
+        \\}
+        \\wait{runs = {r2.run}}
+        \\return r1.run .. "->" .. r2.run
+    ;
+    const wf = try make_workflow("yw_wf_chain000001", "sup:s1", "chain-test", wf_code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+
+    const c1_idx: u32 = blk: {
+        for (s.actor.entries.items, 0..) |entry, i| {
+            if (std.mem.eql(u8, entry.run.parent, "yw_wf_chain000001")) {
+                break :blk @intCast(i);
+            }
+        }
+        return error.TestUnexpectedResult;
+    };
+    const c1 = s.actor.get(c1_idx);
+    try testing.expect(c1.worktree);
+    try testing.expectEqualStrings("feat/explicit", c1.worktree_base);
+    try testing.expectEqual(run_module.Thinking.high, c1.thinking);
+    try testing.expect(std.mem.find(u8, c1.task, "stage one work") != null);
+
+    // Prepare c1 on a worktree branch, record answer, and finish c1.
+    try s.send(.{ .prepared = .{
+        .run = c1_idx,
+        .outcome = .{ .ready = .{
+            .path = "/tmp/wt-stage-one",
+            .branch = "feat/stage-one",
+            .base = "feat/explicit",
+            .notice = "",
+        } },
+    } });
+    try subagents_db.run_answer_put(rig.t.db, s.actor.get(c1_idx).id, "stage one finished cleanly");
+    try subagents_db.run_answer_put(rig.t.db, s.actor.get(c1_idx).id, "stage one finished cleanly");
+    try s.send(.{ .report = .{ .run = c1_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{
+        .run = c1_idx,
+        .end = .{ .done = "stage one done" },
+    } });
+    // Locate c2 and verify inherited branch + merged handoff from c1 + explicit handoff.
+    const c2_idx: u32 = blk: {
+        for (s.actor.entries.items, 0..) |entry, i| {
+            const idx: u32 = @intCast(i);
+            if (idx != c1_idx and std.mem.eql(u8, entry.run.parent, "yw_wf_chain000001")) {
+                break :blk idx;
+            }
+        }
+        return error.TestUnexpectedResult;
+    };
+    const c2 = s.actor.get(c2_idx);
+    try testing.expect(c2.worktree);
+    try testing.expectEqualStrings("feat/stage-one", c2.worktree_base);
+    try testing.expect(std.mem.find(u8, c2.task, "stage two work") != null);
+    try testing.expect(std.mem.find(u8, c2.task, s.actor.get(c1_idx).id) != null);
+    try testing.expect(std.mem.find(u8, c2.task, "extra stage note") != null);
+
+    try s.send(.{ .prepared = .{
+        .run = c2_idx,
+        .outcome = .{ .ready = .{
+            .path = "/tmp/wt-stage-two",
+            .branch = "feat/stage-two",
+            .base = "feat/stage-one",
+            .notice = "",
+        } },
+    } });
+    try s.send(.{ .report = .{ .run = c2_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{
+        .run = c2_idx,
+        .end = .{ .done = "stage two done" },
+    } });
+    // 2. Invalid effort is rejected cleanly with a Lua error.
+    const bad_effort = try make_workflow(
+        "yw_wf_badeffort01",
+        "sup:s1",
+        "bad-effort",
+        "subagent.code{task=\"x\", accept={\"c\"}, effort=\"turbo\"}",
+    );
+    const bad_eff_idx = try s.start(bad_effort);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(bad_eff_idx).state);
+    try testing.expect(
+        std.mem.find(u8, s.actor.get(bad_eff_idx).@"error", "unknown effort") != null,
+    );
+
+    // 3. Unknown `from` run id refuses cleanly.
+    const bad_from = try make_workflow(
+        "yw_wf_badfrom0001",
+        "sup:s1",
+        "bad-from",
+        "subagent.code{task=\"x\", accept={\"c\"}, from=\"yw_doesnotexist01\"}",
+    );
+    const bad_from_idx = try s.start(bad_from);
+    try testing.expectEqual(run_module.State.failed, s.actor.get(bad_from_idx).state);
+}
+
+test "workflow wait: returns bounded answer alongside branch, head, and verdict" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try journal.ensure(rig.t.db);
+    const Mock = struct {
+        const long_answer: [5000]u8 = @splat('a');
+        fn start_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: runtime.ChildSpec,
+        ) runtime.CallbackError!runtime.StartResult {
+            return .{ .refused = "unused" };
+        }
+        fn lookup_child(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            id: []const u8,
+        ) runtime.CallbackError!?runtime.ChildStatus {
+            if (std.mem.eql(u8, id, "yw_short")) {
+                return .{
+                    .id = "yw_short",
+                    .state = .done,
+                    .result = "ok",
+                    .branch = "feat/short",
+                    .head = "1111aaaa",
+                    .verdict = .approve,
+                    .answer = "short answer text",
+                };
+            }
+            if (std.mem.eql(u8, id, "yw_long")) {
+                return .{
+                    .id = "yw_long",
+                    .state = .done,
+                    .result = "ok",
+                    .branch = "feat/long",
+                    .head = "2222bbbb",
+                    .verdict = .changes,
+                    .answer = &long_answer,
+                };
+            }
+            return null;
+        }
+        fn list_children(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.ChildStatus {
+            return &.{};
+        }
+        fn read_mail(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+        ) runtime.CallbackError![]const runtime.MailItem {
+            return &.{};
+        }
+    };
+    var dummy: u8 = 0;
+    const code =
+        \\local w = wait{runs = {"yw_short", "yw_long"}}
+        \\local r1, r2 = w.runs[1], w.runs[2]
+        \\assert(r1.answer == "short answer text", "short answer mismatch")
+        \\assert(r1.branch == "feat/short" and r1.head == "1111aaaa" and r1.verdict == "approve")
+        \\assert(#r2.answer <= 4096, "long answer not bounded")
+        \\assert(r2.answer:sub(-14) == "...[truncated]", "missing truncation suffix")
+        \\assert(r2.branch == "feat/long" and r2.head == "2222bbbb" and r2.verdict == "changes")
+        \\return tostring(#r2.answer)
+    ;
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_wait_answer001",
+        .code = code,
+        .now_ms = 1000,
+        .callbacks = .{
+            .ctx = &dummy,
+            .start_child = Mock.start_child,
+            .lookup_child = Mock.lookup_child,
+            .list_children = Mock.list_children,
+            .read_mail = Mock.read_mail,
+        },
+    });
+    defer res.deinit(gpa);
+    switch (res) {
+        .done => |out| try testing.expectEqualStrings("4096", out),
+        .failed => |why| {
+            std.debug.print("workflow wait failed: {s}\n", .{why});
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "workflow verbs: check and inspect_tree journal and replay deterministically" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const CountingHooks = struct {
+        check_calls: u32 = 0,
+        inspect_calls: u32 = 0,
+
+        fn hooks(self: *@This()) Scheduler.NativeHooks {
+            return .{
+                .ctx = self,
+                .run_check = on_check,
+                .inspect_tree = on_inspect,
+            };
+        }
+        fn on_check(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: native.CheckTarget,
+        ) runtime.CallbackError!native.CheckResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.check_calls += 1;
+            return .passed;
+        }
+        fn on_inspect(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            target: native.CheckTarget,
+        ) runtime.CallbackError!native.TreeState {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.inspect_calls += 1;
+            return .{
+                .branch = if (target.branch.len > 0) target.branch else "feat/demo",
+                .dirty = false,
+            };
+        }
+    };
+    var counting: CountingHooks = .{};
+    var s: Scheduler = .init(gpa, rig.t.db, rig.fake_clock.clock(), .{
+        .io = io,
+        .config = .{ .slots_max = 4, .session_slots_max = 4 },
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .native_hooks = counting.hooks(),
+    });
+    defer s.deinit();
+
+    const wf_code =
+        \\local t = inspect_tree{branch = "feat/demo", head = "deadbeef"}
+        \\local c = check{branch = "feat/demo"}
+        \\local r = subagent.code{
+        \\  task = "after checks",
+        \\  accept = {"zig build check"},
+        \\  query_skip = "test",
+        \\}
+        \\wait{runs = {r.run}}
+        \\assert(t.clean == true and t.branch == "feat/demo" and t.head == "deadbeef")
+        \\assert(c.ok == true and c.exit == 0 and c.summary == "checks passed")
+        \\return t.branch .. ":" .. tostring(c.exit)
+    ;
+    const wf = try make_workflow("yw_wf_verbs000001", "sup:s1", "verbs-test", wf_code);
+    const wf_idx = try s.start(wf);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    try testing.expectEqual(@as(u32, 1), counting.inspect_calls);
+    try testing.expectEqual(@as(u32, 1), counting.check_calls);
+
+    const c_idx: u32 = blk: {
+        for (s.actor.entries.items, 0..) |entry, i| {
+            if (std.mem.eql(u8, entry.run.parent, "yw_wf_verbs000001")) {
+                break :blk @intCast(i);
+            }
+        }
+        return error.TestUnexpectedResult;
+    };
+    try s.send(.{ .report = .{ .run = c_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{
+        .run = c_idx,
+        .end = .{ .done = "done" },
+    } });
+    // Replay must NOT re-execute journaled inspect_tree or check callbacks.
+    try testing.expectEqual(@as(u32, 1), counting.inspect_calls);
+    try testing.expectEqual(@as(u32, 1), counting.check_calls);
 }

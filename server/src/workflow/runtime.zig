@@ -48,6 +48,7 @@ pub const ChildSpec = struct {
     effort: ?provider_types.Effort = null,
     base_branch: []const u8 = "",
     handoff: []const u8 = "",
+    from: []const u8 = "",
     worktree: bool = false,
     group: []const u8 = "",
 };
@@ -652,9 +653,34 @@ fn get_rt(ev: *Eval) *Runtime {
     return @ptrCast(@alignCast(ev.lib_ctx.?));
 }
 
+const WAIT_ANSWER_MAX_BYTES: usize = 4096;
+const WAIT_ANSWER_TRUNC_SUFFIX = "\n...[truncated]";
+
+fn bound_answer(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (raw.len <= WAIT_ANSWER_MAX_BYTES) return raw;
+    var cut = WAIT_ANSWER_MAX_BYTES - WAIT_ANSWER_TRUNC_SUFFIX.len;
+    while (cut > 0 and (raw[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ raw[0..cut], WAIT_ANSWER_TRUNC_SUFFIX });
+}
+
 fn field_str(ev: *Eval, t: lua_value.TableId, key: []const u8) []const u8 {
     const v = lua_value.raw_get_str(&ev.o, t, key);
     return if (v.kind == .string) lua_value.as_str(&ev.o, v) else "";
+}
+
+fn opt_field_str(
+    ev: *Eval,
+    t: lua_value.TableId,
+    key: []const u8,
+    fn_name: []const u8,
+) LuaError![]const u8 {
+    const v = lua_value.raw_get_str(&ev.o, t, key);
+    if (v.kind == .nil) return "";
+    if (v.kind != .string) {
+        const msg = try ev.arena.print("{s}: {s} must be a string", .{ fn_name, key });
+        return lua_eval.throw(ev, msg);
+    }
+    return lua_value.as_str(&ev.o, v);
 }
 
 fn field_bool(ev: *Eval, t: lua_value.TableId, key: []const u8) bool {
@@ -733,6 +759,20 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
                 return lua_eval.throw(ev, msg);
             };
     };
+    const effort_str = try opt_field_str(ev, tbl, "effort", fn_name);
+    const effort: ?provider_types.Effort = if (effort_str.len == 0)
+        null
+    else
+        std.meta.stringToEnum(provider_types.Effort, effort_str) orelse {
+            const msg = try ev.arena.print(
+                "{s}: unknown effort '{s}' (expected low, medium, high, or xhigh)",
+                .{ fn_name, effort_str },
+            );
+            return lua_eval.throw(ev, msg);
+        };
+    const base_branch = try opt_field_str(ev, tbl, "base_branch", fn_name);
+    const handoff = try opt_field_str(ev, tbl, "handoff", fn_name);
+    const from = try opt_field_str(ev, tbl, "from", fn_name);
 
     rt.stage_index += 1;
     const stage_index = rt.stage_index;
@@ -843,6 +883,10 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
         .stage_index = stage_index,
         .name = field_str(ev, tbl, "name"),
         .model = field_str(ev, tbl, "model"),
+        .effort = effort,
+        .base_branch = base_branch,
+        .handoff = handoff,
+        .from = from,
         .worktree = field_bool(ev, tbl, "worktree"),
         .group = field_str(ev, tbl, "group"),
     }) catch |err| {
@@ -990,6 +1034,7 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
         branch: []const u8,
         head: []const u8,
         verdict: []const u8,
+        answer: []const u8,
     };
     var out_runs = try ev.arena.alloc(JsonRun, statuses.items.len);
     for (statuses.items, 0..) |st, i| {
@@ -1002,6 +1047,7 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
             .branch = st.branch,
             .head = st.head,
             .verdict = if (st.verdict) |v| @tagName(v) else "",
+            .answer = try bound_answer(ev.arena, st.answer),
         };
     }
     const result_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .runs = out_runs }, .{});

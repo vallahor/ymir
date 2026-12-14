@@ -104,9 +104,9 @@ pub const StartVerb = enum {
 
     pub fn fields(verb: StartVerb) FieldSet {
         var set: FieldSet = .initMany(&.{
-            .task,     .name,     .label,   .model, .effort, .@"inline",
-            .lessons,  .step,     .plan,    .brief, .group,  .policy,
-            .metadata, .strategy, .request,
+            .task,     .name,     .label,   .model,   .effort,      .@"inline",
+            .lessons,  .step,     .plan,    .brief,   .group,       .policy,
+            .metadata, .strategy, .request, .handoff, .base_branch, .from,
         });
         if (verb.takes_scope()) {
             set.setUnion(.initMany(&.{ .query_skip, .query, .worktree }));
@@ -165,11 +165,15 @@ pub const Field = enum {
     metadata,
     strategy,
     request,
+    handoff,
+    base_branch,
+    from,
 
     fn shape(field: Field) Shape {
         return switch (field) {
             .task, .name, .label, .query_skip, .of, .audience, .scope => .string,
             .model, .effort, .lessons, .brief, .group, .goal, .specialist, .strategy => .string,
+            .handoff, .base_branch, .from => .string,
             .accept, .checks => .check_list,
             .query => .clone_list,
             .@"inline", .worktree => .boolean,
@@ -190,7 +194,7 @@ pub const Field = enum {
             .task, .name, .label, .accept, .query_skip, .query, .of, .model => null,
             .@"inline", .worktree, .step, .plan, .brief => null,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => null,
-            .request => null,
+            .request, .handoff, .base_branch, .from => null,
         };
     }
 
@@ -203,7 +207,7 @@ pub const Field = enum {
             .task, .name, .label, .accept, .query_skip, .query, .of, .model => true,
             .@"inline", .worktree, .step, .plan, .brief => true,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => true,
-            .request => true,
+            .request, .handoff, .base_branch, .from => true,
         };
     }
 };
@@ -428,11 +432,13 @@ pub fn validate_json(
     if (options.require_scout and verb.takes_scope() and !inline_on) {
         const skip_given = if (string_of(object, .query_skip)) |text| !is_blank(text) else false;
         const query_given = list_length(object, .query) > 0;
+        const handoff_given = if (string_of(object, .handoff)) |text| !is_blank(text) else false;
+        const from_given = if (string_of(object, .from)) |text| !is_blank(text) else false;
         const task_has_path = if (string_of(object, .task)) |text|
             task_names_repo_path(text)
         else
             false;
-        if (!query_given and !skip_given and !task_has_path) {
+        if (!query_given and !skip_given and !handoff_given and !from_given and !task_has_path) {
             return .{ .refusal = .no_query, .verb = verb, .field = "query" };
         }
     }
@@ -923,5 +929,20 @@ test "subagent input_check: explicit repo paths skip query requirement and label
         "{\"task\":\"Fix read/write handling\",\"accept\":[\"zig build check\"]}",
         .no_query,
         "query",
+    );
+}
+
+test "subagent input_check: handoff, base_branch, and from are accepted without no_query" {
+    var fixture: Fixture = .init();
+    defer fixture.deinit();
+    try fixture.expect_ok(
+        .code,
+        "{\"task\":\"Continue stage\",\"accept\":[\"zig build check\"]," ++
+            "\"handoff\":\"prior summary\",\"base_branch\":\"feat/x\",\"effort\":\"high\"}",
+    );
+    try fixture.expect_ok(
+        .code,
+        "{\"task\":\"Continue stage\",\"accept\":[\"zig build check\"]," ++
+            "\"from\":\"yw_prev0000000001\"}",
     );
 }
