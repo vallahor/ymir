@@ -69,6 +69,7 @@ pub fn save_local(app: *App) Error!void {
 fn begin_turn_start(
     app: *App,
     client: *Client,
+    arena: Allocator,
     session: []const u8,
     q: *queue.Queue,
     body: []const u8,
@@ -113,7 +114,20 @@ fn begin_turn_start(
     pts.request_id = req_id;
     app.pending_turn_start = pts;
     if (app.current()) |cur| {
-        if (std.mem.eql(u8, cur, session)) app.prompt_wait = true;
+        if (std.mem.eql(u8, cur, session)) {
+            app.prompt_wait = true;
+            if (mode == .queue and local_key == .none) {
+                app.timeline.set_pending_user(
+                    arena,
+                    input.text,
+                    input.images orelse &.{},
+                ) catch |err| {
+                    std.log.debug("timeline: pending user skipped: {t}", .{err});
+                };
+                app.view.cursor = null;
+                app.view.follow_requested = true;
+            }
+        }
     }
 }
 
@@ -148,6 +162,7 @@ pub fn finish_turn_start(
         &app.pending;
 
     const started = client.take_async(arena, view.id, .@"turn/start") catch |err| {
+        if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
         const body = pts.raw_text.items;
         if (refused(client, err)) {
             if (is_current) app.composer.refused(&client.last_error);
@@ -189,19 +204,28 @@ pub fn finish_turn_start(
 
     const body = pts.raw_text.items;
     if (pts.mode == .queue and started.queued) {
+        if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
         if (q) |local_q| {
             const idx: u32 = if (pts.local_key != .none)
                 local_q.find(pts.local_key) orelse blk: {
-                    _ = local_q.push(body);
-                    break :blk local_q.count - 1;
+                    try local_q.reserve_prompt(app.gpa, body);
+                    const key = local_q.push_pulled(body);
+                    break :blk local_q.find(key).?;
                 }
             else blk: {
-                _ = local_q.push(body);
-                break :blk local_q.count - 1;
+                try local_q.reserve_prompt(app.gpa, body);
+                const key = local_q.push_pulled(body);
+                break :blk local_q.find(key).?;
             };
             try take_raced_prompt(app, client, arena, session, pending, local_q, idx, started.item);
         }
         return true;
+    }
+    if (is_current and pts.mode == .queue and pts.local_key == .none) {
+        app.timeline.confirm_pending_user(started.item) catch |err| {
+            std.log.debug("timeline: confirm pending user failed: {t}", .{err});
+            app.timeline.remove_pending_user();
+        };
     }
     if (pts.mode == .steer and started.queued) {
         if (q) |local_q| try record_steer(app, local_q, pts.wire_text.items, body);
@@ -222,6 +246,8 @@ pub fn freeze_pending_turn_start(app: *App) void {
     defer pts.deinit(app.gpa);
     app.prompt_wait = false;
     const session = pts.session.text();
+    const is_current = if (app.current()) |cur| std.mem.eql(u8, cur, session) else false;
+    if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
     if (app.queues.slot_for(session)) |slot| {
         const q = &slot.queue;
         const body = pts.raw_text.items;
@@ -257,7 +283,7 @@ fn send(
     const body = q.text(i);
     const key = q.keys[i];
     const input = try app.composer.input_for(arena, body);
-    try begin_turn_start(app, client, session, q, body, input, mode, false, key);
+    try begin_turn_start(app, client, arena, session, q, body, input, mode, false, key);
 }
 
 /// Mark a queued steer as awaiting host delivery and retain its image chips for withdrawal.
@@ -305,19 +331,10 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
     if (q.needs_snapshot) return error.CheckDelivery;
     const body = app.composer.text();
     const input = try app.composer.input_for(arena, body);
-    // Reserve space in the local queue so the sent message stays visible while the runner starts
-    // and can also absorb a race cancellation without losing text.
-    var local_key: queue.Key = .none;
-    if (mode == .queue) {
-        try q.reserve_prompt(app.gpa, body);
-        local_key = q.push(body);
-    }
-    begin_turn_start(app, client, session, q, body, input, mode, true, local_key) catch |err| {
-        if (local_key != .none) {
-            if (q.find(local_key)) |idx| q.remove(idx, .local);
-        }
-        return err;
-    };
+    // Reserve space in the local queue so a race cancellation can recover the prompt without
+    // losing text, while showing the in-flight send as a normal user bubble (not queued).
+    if (mode == .queue) try q.reserve_prompt(app.gpa, body);
+    try begin_turn_start(app, client, arena, session, q, body, input, mode, true, .none);
     app.composer.sent();
 }
 
@@ -329,7 +346,6 @@ pub fn submit_direct(
     body: []const u8,
     mode: wire.TurnMode,
 ) Error!void {
-    _ = arena;
     const session = app.current().?;
     const q = try app.queues.get(app.gpa, session);
     if (q.needs_snapshot) return error.CheckDelivery;
@@ -337,6 +353,7 @@ pub fn submit_direct(
     try begin_turn_start(
         app,
         client,
+        arena,
         session,
         q,
         body,

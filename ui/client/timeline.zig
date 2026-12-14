@@ -611,6 +611,65 @@ pub const Timeline = struct {
         return index;
     }
 
+    /// Sentinel row id for an in-flight `turn/start` user prompt shown before host confirmation.
+    pub const PENDING_USER_ID = "__ymir_pending_user__";
+
+    /// Appends an optimistic user message row while `turn/start` is in flight so a normal send
+    /// renders immediately as a sent user bubble rather than a queued entry.
+    pub fn set_pending_user(
+        timeline: *Timeline,
+        scratch: Allocator,
+        body: []const u8,
+        images: []const wire.Image,
+    ) Error!void {
+        timeline.remove_pending_user();
+        const index = try timeline.append_row(PENDING_USER_ID, .user_message);
+        var data = timeline.rows.get(index);
+        data.state = .pending;
+        data.detail = .text;
+        try timeline.set(&data.body, body);
+        data.image_count = @intCast(@min(images.len, std.math.maxInt(u32)));
+        if (images.len > 0) {
+            var joined: std.ArrayList(u8) = .empty;
+            for (images, 0..) |image, at| {
+                if (at > 0) try joined.append(scratch, '\n');
+                try joined.appendSlice(scratch, image.base64);
+            }
+            try timeline.set(&data.images, joined.items);
+        }
+        timeline.rows.set(index, data);
+        timeline.touch(index);
+    }
+
+    /// Reconciles the optimistic pending user row once `turn/start` returns `item_id`.
+    /// Renames it in place if the server item event has not arrived yet; drops it if already
+    /// present under `item_id` or if the command produced no item.
+    pub fn confirm_pending_user(timeline: *Timeline, item_id: []const u8) Error!void {
+        const index = timeline.find(PENDING_USER_ID) orelse return;
+        if (item_id.len == 0 or timeline.find(item_id) != null) {
+            timeline.remove_pending_user();
+            return;
+        }
+        var data = timeline.rows.get(index);
+        try timeline.set(&data.id, item_id);
+        timeline.rows.set(index, data);
+        timeline.touch(index);
+    }
+
+    /// Removes any optimistic pending user row (on refusal, race-to-queue, or disconnect).
+    pub fn remove_pending_user(timeline: *Timeline) void {
+        const index = timeline.find(PENDING_USER_ID) orelse return;
+        const data = timeline.rows.get(index);
+        timeline.drop(data.id);
+        timeline.drop(data.turn);
+        timeline.drop(data.title);
+        timeline.drop(data.body);
+        timeline.drop(data.extra);
+        timeline.drop(data.images);
+        timeline.rows.orderedRemove(index);
+        timeline.forget_rows();
+    }
+
     /// The row of an item id or a request id. The search runs from the newest row: events
     /// name recent rows.
     pub fn find(timeline: *const Timeline, id: []const u8) ?u32 {
@@ -729,9 +788,29 @@ pub const Timeline = struct {
             if (data.answer) |answer| _ = try timeline.resolve(scratch, answer);
             return;
         }
-        const previous = timeline.find(item.id);
+        var previous = timeline.find(item.id);
+        var adopted_pending = false;
+        if (previous == null and item.kind == .user_message) {
+            if (timeline.find(PENDING_USER_ID)) |pending_idx| {
+                if (decode(wire.UserMessageData, scratch, item.data)) |fields| {
+                    const pending_body = timeline.text(timeline.rows.items(.body)[pending_idx]);
+                    const orig = if (fields.@"x-ymir/mention-original-bytes") |n|
+                        fields.text[0..@min(n, fields.text.len)]
+                    else
+                        fields.text;
+                    if (!fields.@"x-ymir/notice" and
+                        (std.mem.eql(u8, fields.text, pending_body) or
+                            std.mem.eql(u8, orig, pending_body)))
+                    {
+                        previous = pending_idx;
+                        adopted_pending = true;
+                    }
+                } else |_| {}
+            }
+        }
         const index = previous orelse try timeline.append_row(item.id, item.kind);
         var data = timeline.rows.get(index);
+        if (adopted_pending) try timeline.set(&data.id, item.id);
         const was_compacting = previous != null and data.kind == .compaction and
             data.state == .running;
         try timeline.set(&data.turn, item.turn orelse "");
@@ -2390,4 +2469,46 @@ test "timeline: item.updated stores tool status_text and clears it when the tool
         \\{"session":"s","seq":2,"type":"item.completed","data":{"id":"c0",
         \\"kind":"tool_call","status":"completed","data":{"tool":"bash","output":"ok"}}}
     ));
+}
+
+test "timeline: pending user row is adopted in place by matching item and removed on rollback" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    // 1. Server item arriving before confirm adopts the pending row in place without duplicating.
+    try timeline.set_pending_user(arena, "hello", &.{});
+    try testing.expectEqual(@as(u32, 1), timeline.row_count());
+    try testing.expectEqualStrings(Timeline.PENDING_USER_ID, timeline.row(0).id);
+    try testing.expectEqual(State.pending, timeline.row(0).state);
+
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","seq":1,"type":"item.completed","data":{"id":"u_1",
+        \\"kind":"user_message","status":"completed","data":{"text":"hello"}}}
+    ));
+    try testing.expectEqual(@as(u32, 1), timeline.row_count());
+    try testing.expectEqualStrings("u_1", timeline.row(0).id);
+    try testing.expectEqual(State.completed, timeline.row(0).state);
+    try timeline.confirm_pending_user("u_1");
+    try testing.expectEqual(@as(u32, 1), timeline.row_count());
+
+    // 2. Confirm arriving before server item renames the pending row so the item updates it.
+    try timeline.set_pending_user(arena, "second", &.{});
+    try testing.expectEqual(@as(u32, 2), timeline.row_count());
+    try timeline.confirm_pending_user("u_2");
+    try testing.expectEqualStrings("u_2", timeline.row(1).id);
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","seq":2,"type":"item.completed","data":{"id":"u_2",
+        \\"kind":"user_message","status":"completed","data":{"text":"second"}}}
+    ));
+    try testing.expectEqual(@as(u32, 2), timeline.row_count());
+    try testing.expectEqual(State.completed, timeline.row(1).state);
+
+    // 3. Remove drops the pending row cleanly on refusal or race.
+    try timeline.set_pending_user(arena, "third", &.{});
+    try testing.expectEqual(@as(u32, 3), timeline.row_count());
+    timeline.remove_pending_user();
+    try testing.expectEqual(@as(u32, 2), timeline.row_count());
 }

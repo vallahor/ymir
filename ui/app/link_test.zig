@@ -5608,23 +5608,26 @@ test "link: cold submit does not block UI, queues follow-up, diff starts before 
     try testing.expect(app.diff_pending);
     app.diff_pending = false;
 
-    // Submit while runner has not replied yet returns immediately and keeps composer free.
+    // Submit while runner has not replied yet returns immediately, renders as a user message
+    // in the timeline (not in the local queue), and keeps the composer free.
     app.composer.set_text("first while cold");
     app.ask(.{ .submit = .queue });
     try link.perform(&app, &client, arena, .{ .root = "/repo" });
     try testing.expectEqualStrings("", app.composer.text());
     try testing.expect(app.prompt_wait);
     try testing.expect(app.has_pending_turn_start("s_cold"));
-    try testing.expectEqual(@as(u32, 1), app.local_queue().?.count);
-    try testing.expectEqualStrings("first while cold", app.local_queue().?.text(0));
+    try testing.expectEqual(@as(u32, 0), app.local_queue().?.count);
+    try testing.expectEqual(@as(u32, 1), app.timeline.row_count());
+    try testing.expectEqual(.user_message, app.timeline.row(0).kind);
+    try testing.expectEqualStrings("first while cold", app.timeline.row(0).body);
 
     // Second prompt sent immediately while first is in flight queues locally without blocking.
     app.composer.set_text("second queued right away");
     app.ask(.{ .submit = .queue });
     try link.perform(&app, &client, arena, .{ .root = "/repo" });
     try testing.expectEqualStrings("", app.composer.text());
-    try testing.expectEqual(@as(u32, 2), app.local_queue().?.count);
-    try testing.expectEqualStrings("second queued right away", app.local_queue().?.text(1));
+    try testing.expectEqual(@as(u32, 1), app.local_queue().?.count);
+    try testing.expectEqualStrings("second queued right away", app.local_queue().?.text(0));
 
     var read_buf: [4096]u8 = undefined;
     var reader = peer.reader(io, &read_buf);
@@ -5645,11 +5648,60 @@ test "link: cold submit does not block UI, queues follow-up, diff starts before 
     );
     try writer.interface.writeAll(reply_line);
     try writer.interface.flush();
-    try testing.expect(try link.drain_async(&app, &client, arena, .{ .root = "/repo" }));
+    try settle_async_kind(&app, &client, arena, .{ .root = "/repo" }, .turn_start);
     try testing.expect(!app.prompt_wait);
     try testing.expect(!app.has_pending_turn_start("s_cold"));
+    try testing.expectEqual(@as(u32, 1), app.timeline.row_count());
+    try testing.expectEqualStrings("u_1", app.timeline.row(0).id);
+    try testing.expectEqualStrings("first while cold", app.timeline.row(0).body);
     try testing.expectEqual(@as(u32, 1), app.local_queue().?.count);
     try testing.expectEqualStrings("second queued right away", app.local_queue().?.text(0));
+}
+
+test "link: refused async submit removes optimistic user message and restores draft" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "refuse-async", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    client.served.insert(.@"turn/start");
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_ref", .title = "Ref", .status = .idle }});
+    try app.set_current("s_ref");
+
+    app.composer.set_text("will be refused");
+    app.ask(.{ .submit = .queue });
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    try testing.expectEqual(@as(u32, 0), app.local_queue().?.count);
+    try testing.expectEqual(@as(u32, 1), app.timeline.row_count());
+    try testing.expectEqualStrings("will be refused", app.timeline.row(0).body);
+
+    const turn_id = app.pending_turn_start.?.request_id;
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32602," ++
+            "\"message\":\"bad input\",\"data\":{{\"kind\":\"invalid_params\"}}}}}}\n",
+        .{turn_id},
+    ));
+    try writer.interface.flush();
+
+    try settle_async_kind(&app, &client, arena, .{ .root = "/repo" }, .turn_start);
+    try testing.expectEqual(@as(u32, 0), app.timeline.row_count());
+    try testing.expectEqual(@as(u32, 0), app.local_queue().?.count);
+    try testing.expectEqualStrings("will be refused", app.composer.text());
 }
 
 test "link: mention find_files and find_symbols run async without blocking and cancel stale" {
