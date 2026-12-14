@@ -103,9 +103,9 @@ pub const PROMPT_HEAD_READ_LEAN = GUARDRAILS_HEAD ++ GUARD_TOOLING_READ_LEAN ++ 
 const DIRECT_INTRO =
     "Understand the goal, make the minimal surgical change, and verify in minimal turns.\n" ++
     "Use codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}, stat{}, procs{}, " ++
-    "disk_free{}, tests{}) and write ad-hoc loops, parsing, or timing (run{}.ms) directly as " ++
-    "Lua codemode scripts instead of shelling out in run{} (never " ++
-    "git/cat/head/tail/sed/rg/find/ls/ps/df/jq/sleep or inline py/pl/node/rb in run{}).\n\n" ++
+    "disk_free{}, tests{}) and write loops, parsing, or timing (run{}.ms) directly in Lua " ++
+    "instead of run{} (no git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/pl/node/rb); " ++
+    "load non-core topics via help{load=\"...\"} in 1st call.\n\n" ++
     "Guardrails:\n";
 const DIRECT_GUARD_EDIT =
     "- Locate unknown paths first; edit directly with seen=true when lines are already in " ++
@@ -119,8 +119,6 @@ const DIRECT_GUARD_COMMON =
     "- Never leak secrets/local paths or run destructive git/fs ops without approval.\n" ++
     "- Resolve safe choices yourself; call ask_user{} only for costly ambiguities. Reply " ++
     "concisely in the user's language with normal spacing.";
-
-/// Direct heads (`PromptVariant.direct`): compact direction + non-overlapping guardrails.
 pub const PROMPT_HEAD_DIRECT = DIRECT_INTRO ++ DIRECT_GUARD_EDIT ++ DIRECT_GUARD_COMMON;
 pub const PROMPT_HEAD_EDIT_DIRECT = DIRECT_INTRO ++ DIRECT_GUARD_EDIT ++ DIRECT_GUARD_COMMON;
 pub const PROMPT_HEAD_READ_DIRECT = DIRECT_INTRO ++ DIRECT_GUARD_READ ++ DIRECT_GUARD_COMMON;

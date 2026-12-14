@@ -11341,3 +11341,139 @@ test "codemode read: batch paths supports tail=N and exposes item.text alongside
     try testing.expect(!res.is_error);
     try expect_has(res.text, "batch-tail-text-ok");
 }
+
+test "codemode topics: help load/drop/topics dedup, reload, fold, and help(\"http\")" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var store: codemode.SessionStore = .{};
+    defer store.deinit(gpa);
+    var fake: Fake = .{ .gpa = gpa };
+    defer fake.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const opts: codemode.Options = .{
+        .stop = &stop,
+        .io = io,
+        .session_store = &store,
+    };
+
+    // 1. First load emits full card with limits & recipes; list marks it [loaded].
+    const r1 = try codemode.run(gpa, arena, fake.catalog(),
+        \\local card = help{load="http"}
+        \\assert(card:find("<codemode_topic name=\"http\"", 1, true))
+        \\assert(card:find("max_response_bytes", 1, true))
+        \\assert(card:find("4194304", 1, true))
+        \\assert(card:find("r.json", 1, true))
+        \\local list = help{topics=true}
+        \\assert(list:find("- http [loaded]:", 1, true))
+        \\assert(list:find("- db:", 1, true))
+        \\return "r1-ok"
+    , opts);
+    errdefer std.debug.print("r1 err: {s}\n", .{r1.text});
+    try testing.expect(!r1.failed);
+    try testing.expectEqualStrings("r1-ok", r1.text);
+
+    // 2. Second run before fold returns compact ref unless full=true; multi-topic load works.
+    const r2 = try codemode.run(gpa, arena, fake.catalog(),
+        \\local compact = help{load="http"}
+        \\assert(compact:find("already loaded earlier in this session", 1, true))
+        \\local forced = help{load="http", full=true}
+        \\assert(forced:find("<codemode_topic name=\"http\"", 1, true))
+        \\local multi = help{load={"db", "expect"}}
+        \\assert(multi:find("<codemode_topic name=\"db\"", 1, true))
+        \\assert(multi:find("<codemode_topic name=\"expect\"", 1, true))
+        \\assert(multi:find("4000 bytes", 1, true))
+        \\return "r2-ok"
+    , opts);
+    errdefer std.debug.print("r2 err: {s}\n", .{r2.text});
+    try testing.expect(!r2.failed);
+    try testing.expectEqualStrings("r2-ok", r2.text);
+
+    // 3. Dropping a topic allows reloading it in full; unknown topic refuses with valid list.
+    const r3 = try codemode.run(gpa, arena, fake.catalog(),
+        \\local d = help{drop="http"}
+        \\assert(d:find("Dropped codemode topic(s): http", 1, true))
+        \\local reloaded = help{load="http"}
+        \\assert(reloaded:find("<codemode_topic name=\"http\"", 1, true))
+        \\local ok, err = pcall(help, {load="nope"})
+        \\assert(not ok and tostring(err):find("unknown topic", 1, true))
+        \\assert(tostring(err):find("http, db, mcp", 1, true))
+        \\return "r3-ok"
+    , opts);
+    errdefer std.debug.print("r3 err: {s}\n", .{r3.text});
+    try testing.expect(!r3.failed);
+    try testing.expectEqualStrings("r3-ok", r3.text);
+
+    // 4. Fold resets topic dedup and loaded state; help("http") also attaches the card.
+    store.on_fold(io);
+    const r4 = try codemode.run(gpa, arena, fake.catalog(),
+        \\local list = help{topics=true}
+        \\assert(not list:find("[loaded]", 1, true))
+        \\local h = help("http")
+        \\assert(h:find("<codemode_topic name=\"http\"", 1, true))
+        \\assert(h:find("4194304", 1, true))
+        \\return "r4-ok"
+    , opts);
+    errdefer std.debug.print("r4 err: {s}\n", .{r4.text});
+    try testing.expect(!r4.failed);
+    try testing.expectEqualStrings("r4-ok", r4.text);
+}
+
+test "codemode http: r.json auto-parse and truncation hint on cut body" {
+    const http_egress_mod = @import("http_egress.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const JsonMockTransport = struct {
+        chunks: [1][]const u8,
+        fn send(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            _: *const http_egress_mod.PreparedHttpEgress,
+        ) error{ OutOfMemory, TransportFailed }!http_egress_mod.RawHttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{
+                .status = 200,
+                .headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+                .body_chunks = &self.chunks,
+                .content_encoding = null,
+            };
+        }
+    };
+    const payload = "{\"status\":\"ok\",\"count\":42,\"items\":[1,2,3]}";
+    var mock: JsonMockTransport = .{ .chunks = .{payload} };
+    const ip = try std.Io.net.IpAddress.parseIp4("93.184.216.34", 443);
+    const ips = [_]std.Io.net.IpAddress{ip};
+    const stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .gpa = gpa };
+    defer fake.deinit();
+    const res = try codemode.run(gpa, arena, fake.catalog(),
+        \\local r = http.get{url="https://api.example.com/v1/data"}
+        \\assert(r.ok and r.status == 200 and not r.truncated)
+        \\assert(r.json ~= nil and r.json.status == "ok")
+        \\assert(r.json.count == 42 and #r.json.items == 3)
+        \\local cut = http.get{url="https://api.example.com/v1/data", max_response_bytes=16}
+        \\assert(cut.ok and cut.truncated and cut.json == nil)
+        \\assert(cut.text:find("body truncated at 16 bytes", 1, true))
+        \\assert(cut.text:find("max_response_bytes up to 4194304", 1, true))
+        \\local ok, err = pcall(json.decode, cut.body)
+        \\assert(not ok and tostring(err):find("truncated JSON", 1, true))
+        \\return "http-json-ok"
+    , .{
+        .stop = &stop,
+        .io = io,
+        .http_egress = .{
+            .resolved_ips = &ips,
+            .transport = .{ .context = &mock, .send = JsonMockTransport.send },
+        },
+    });
+    errdefer std.debug.print("http json err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try testing.expectEqualStrings("http-json-ok", res.text);
+}

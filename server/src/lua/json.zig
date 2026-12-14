@@ -609,9 +609,35 @@ pub fn decode(ev: *Eval, v: Value) Error!Value {
             "read{path=..., jsonl=true} the values";
         return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
     }
+    if (http_summary_text(s)) {
+        const msg = "json.decode: received http{} summary text (r.text), not raw JSON. " ++
+            "Use r.json (auto-parsed) or json.decode(r.body); if r.truncated, raise " ++
+            "max_response_bytes up to 4194304.";
+        return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
+    }
+    if (cm_json.truncated_at_eof(s)) {
+        const msg = try ev.arena.print(
+            "json.decode: truncated JSON (unexpected end of input at {d} bytes). " ++
+                "If from http{{}}, check r.truncated and raise max_response_bytes up to 4194304.",
+            .{s.len},
+        );
+        return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
+    }
     return eval.throw(ev, first);
 }
 
+/// True when `s` starts with an `http{}` summary header (`<METHOD> -> HTTP <status>...`).
+fn http_summary_text(s: []const u8) bool {
+    const line_end = std.mem.findScalar(u8, s, '\n') orelse s.len;
+    const line = s[0..line_end];
+    const arrow = std.mem.find(u8, line, " -> HTTP ") orelse return false;
+    if (arrow == 0 or arrow > 12) return false;
+    const after = line[arrow + " -> HTTP ".len ..];
+    if (after.len < 3) return false;
+    return std.ascii.isDigit(after[0]) and
+        std.ascii.isDigit(after[1]) and
+        std.ascii.isDigit(after[2]);
+}
 /// "… (N bytes; substr(col, K, N) reads on)" at the end.
 fn db_cut(s: []const u8) bool {
     const tail = ", N) reads on)";
@@ -762,5 +788,26 @@ test "json.decode limits the nodes, the array items and the object keys" {
     ,
         "ok\nJSON depth/node limit\nok\nJSON array cardinality limit\nok\nJSON object " ++
             "cardinality limit\n",
+    );
+}
+
+test "json.decode gives actionable diagnostics for http summary text and truncated JSON" {
+    try expect_output(
+        \\local function d(s)
+        \\  local ok, v = pcall(json.decode, s)
+        \\  assert(not ok)
+        \\  print(v)
+        \\end
+        \\d("GET -> HTTP 200 [truncated]\n{\"a\":1}")
+        \\d("{\"items\":[{\"name\":\"unterminated")
+        \\d("{\"items\":[1,2,3")
+    ,
+        "json.decode: received http{} summary text (r.text), not raw JSON. " ++
+            "Use r.json (auto-parsed) or json.decode(r.body); if r.truncated, raise " ++
+            "max_response_bytes up to 4194304.\n" ++
+            "json.decode: truncated JSON (unexpected end of input at 31 bytes). " ++
+            "If from http{}, check r.truncated and raise max_response_bytes up to 4194304.\n" ++
+            "json.decode: truncated JSON (unexpected end of input at 15 bytes). " ++
+            "If from http{}, check r.truncated and raise max_response_bytes up to 4194304.\n",
     );
 }

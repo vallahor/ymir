@@ -658,7 +658,7 @@ pub const DIRECT_CORE_RO =
     "[=[...]=] ([==[...]==] if text has ]=]/[=[; avoid [[...]] on ]]).";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
-    "help(\"topic\")/signature(\"name\") for db, http, mcp, expect, lessons.";
+    "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation: subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=} " ++
     "(managed worktree; pass query={{clone=r.qid}} or name target paths in task).\n" ++

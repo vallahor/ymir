@@ -63,6 +63,7 @@ const executed = @import("executed.zig");
 const hint_module = @import("hint.zig");
 const loop_brake = @import("loop_brake.zig");
 const discovery = @import("discovery.zig");
+const topics = @import("../prompts/topics.zig");
 const recent_text = @import("recent_text.zig");
 const bash_known = @import("../harness/bash_known.zig");
 const lua_parsers = @import("lua_parsers.zig");
@@ -797,7 +798,8 @@ const Runner = struct {
     observed: u32 = 0,
     /// Session-scoped 1-based codemode call number for read deduplication (0: no session store).
     read_call_num: u32 = 0,
-    /// The gate refused the last call.
+    /// Session-scoped discovery generation for signature/contract/topic dedup (0: none).
+    discovery_generation: u32 = 0,
     gate_refused: bool = false,
     /// The tool whose error ended the run, and that error.
     failed_tool: []const u8 = "",
@@ -1011,8 +1013,10 @@ pub const SessionStore = struct {
     values: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The loop brake of the session's codemode calls (loop_brake.zig).
     brake: loop_brake.Brake = .{},
-    /// The signature() and contract() texts the session's runs gave (discovery.zig).
+    /// The signature(), contract(), and topic texts the session's runs gave (discovery.zig).
     discovery: discovery.DiscoveryDedup = .{},
+    /// On-demand codemode topics currently loaded in the session context (`help{load=...}`).
+    loaded_topics: topics.TopicSet = .empty,
     /// Session-scoped file lines already shown to the model and their exact file identity.
     read_history: unified_read.ReadHistory = .{},
 
@@ -1022,9 +1026,9 @@ pub const SessionStore = struct {
         defer store.mutex.unlock(io);
         store.brake.reset();
         store.discovery.reset_on_fold();
+        store.loaded_topics = .empty;
         store.read_history.reset_on_fold();
     }
-
     /// Rolls back `read{}` dedup entries recorded during the latest call (used when that call's
     /// output was truncated or spilled so a subsequent `read{}` does not hide unseen lines).
     pub fn invalidate_latest_read_dedup(store: *SessionStore, io: std.Io) void {
@@ -1879,7 +1883,9 @@ fn resume_run(
         options.stop,
     );
     runner.read_call_num = begin_read_call(options);
-    helpers.bind_discovery(&k.ev, discovery_link(options));
+    const disc_link = discovery_link(options);
+    runner.discovery_generation = if (disc_link) |l| l.generation else 0;
+    helpers.bind_discovery(&k.ev, disc_link);
     const resumed = engine.resume_tree(
         &k.ev,
         host,
@@ -2929,7 +2935,9 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.stop,
     );
     runner.read_call_num = begin_read_call(runner.options);
-    helpers.bind_discovery(ev, discovery_link(runner.options));
+    const disc_link = discovery_link(runner.options);
+    runner.discovery_generation = if (disc_link) |l| l.generation else 0;
+    helpers.bind_discovery(ev, disc_link);
     try wrap_mcp_signature(ev, runner);
     // Mail and run waits share the router; subagent sessions also allow wait{} to end the turn.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
@@ -13079,10 +13087,20 @@ fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_val(ev, out, "ok", value.bool_value(redacted.ok));
     try set_val(ev, out, "status", value.int_value(@intCast(redacted.status)));
-    try set_str(ev, out, "body", redacted.body);
+    const body_val = try value.str_copy(&ev.o, ev.arena, redacted.body);
+    try set_val(ev, out, "body", body_val);
     try set_val(ev, out, "truncated", value.bool_value(redacted.truncated));
     try set_val(ev, out, "redacted", value.bool_value(redacted.redacted));
     try set_str(ev, out, "text", redacted.text);
+    if (!redacted.truncated and redacted.body.len > 0) {
+        const trimmed_body = std.mem.trimStart(u8, redacted.body, " \t\r\n");
+        if (trimmed_body.len > 0 and (trimmed_body[0] == '{' or trimmed_body[0] == '[')) {
+            switch (try json.decode_text(ev, body_val, body_val.n)) {
+                .ok => |parsed| try set_val(ev, out, "json", parsed),
+                .err => {},
+            }
+        }
+    }
     const hdr_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
     for (redacted.headers) |kv| try set_str(ev, hdr_tbl, kv.name, kv.value);
     try set_val(ev, out, "headers", value.table_value(hdr_tbl));
@@ -14110,14 +14128,125 @@ fn is_builtin_catalog_tool(name: []const u8) bool {
         capability_search.has_builtin(name);
 }
 
-fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
-    const runner = runner_of(ev);
-    const gpa = runner.gpa orelse ev.arena;
-    var query_str: []const u8 = "";
-    var opts: capability_search.SearchOptions = .{};
+const HelpRequest = union(enum) {
+    search: struct {
+        query: []const u8,
+        opts: capability_search.SearchOptions,
+    },
+    load_topics: struct {
+        items: []const topics.Topic,
+        full: bool,
+    },
+    drop_topics: union(enum) {
+        all,
+        items: []const topics.Topic,
+    },
+    list_topics,
+};
 
+fn parse_topic_list(ev: *Eval, v: Value, verb: []const u8) LuaFailure![]const topics.Topic {
+    var out: std.ArrayList(topics.Topic) = .empty;
+    switch (v.kind) {
+        .string => {
+            const raw = value.as_str(&ev.o, v);
+            const topic = topics.parse(raw) orelse return eval.throw_at_caller(
+                ev,
+                try ev.arena.print(
+                    "help: unknown topic \"{s}\" for {s} (valid: {s}; or help(\"{s}\"))",
+                    .{ raw, verb, topics.VALID_NAMES_CSV, raw },
+                ),
+            );
+            try out.append(ev.arena, topic);
+        },
+        .table => {
+            const raw_n = value.raw_len(&ev.o, v.u.t);
+            if (raw_n <= 0) {
+                return eval.throw_at_caller(
+                    ev,
+                    try ev.arena.print(
+                        "help: {s} list is empty (valid topics: {s})",
+                        .{ verb, topics.VALID_NAMES_CSV },
+                    ),
+                );
+            }
+            const n: usize = @intCast(raw_n);
+            for (1..n + 1) |i| {
+                const elem = value.raw_get(&ev.o, v.u.t, value.int_value(@intCast(i)));
+                if (elem.kind != .string) {
+                    return eval.throw_at_caller(
+                        ev,
+                        try ev.arena.print("help: {s} entries must be topic name strings", .{verb}),
+                    );
+                }
+                const raw = value.as_str(&ev.o, elem);
+                const topic = topics.parse(raw) orelse return eval.throw_at_caller(
+                    ev,
+                    try ev.arena.print(
+                        "help: unknown topic \"{s}\" for {s} (valid: {s})",
+                        .{ raw, verb, topics.VALID_NAMES_CSV },
+                    ),
+                );
+                var dup = false;
+                for (out.items) |existing| {
+                    if (existing == topic) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) try out.append(ev.arena, topic);
+            }
+        },
+        else => return eval.throw_at_caller(
+            ev,
+            try ev.arena.print(
+                "help: {s} expects a topic string or list of topic strings (valid: {s})",
+                .{ verb, topics.VALID_NAMES_CSV },
+            ),
+        ),
+    }
+    return out.items;
+}
+
+fn parse_help_request(ev: *Eval, args: []const Value) LuaFailure!HelpRequest {
     const a0 = lib.arg(args, 0);
     const a1 = lib.arg(args, 1);
+
+    if (a0.kind == .table) {
+        const tbl = a0.u.t;
+        const load_v = value.raw_get_str(&ev.o, tbl, "load");
+        const drop_v = value.raw_get_str(&ev.o, tbl, "drop");
+        const topics_v = value.raw_get_str(&ev.o, tbl, "topics");
+        const list_v = value.raw_get_str(&ev.o, tbl, "list");
+        const full_v = value.raw_get_str(&ev.o, tbl, "full");
+
+        const want_load = load_v.kind != .nil;
+        const want_drop = drop_v.kind != .nil;
+        const want_list = (topics_v.kind == .bool and topics_v.u.b) or
+            (list_v.kind == .bool and list_v.u.b);
+
+        if (want_load and want_drop) {
+            return eval.throw_at_caller(ev, "help: pass either load= or drop=, not both");
+        }
+        if (want_load) {
+            return .{ .load_topics = .{
+                .items = try parse_topic_list(ev, load_v, "load"),
+                .full = full_v.kind == .bool and full_v.u.b,
+            } };
+        }
+        if (want_drop) {
+            if (drop_v.kind == .string and std.ascii.eqlIgnoreCase(
+                std.mem.trim(u8, value.as_str(&ev.o, drop_v), " \t\r\n"),
+                "all",
+            )) {
+                return .{ .drop_topics = .all };
+            }
+            return .{ .drop_topics = .{ .items = try parse_topic_list(ev, drop_v, "drop") } };
+        }
+        if (want_list) return .list_topics;
+    }
+
+    var query_str: []const u8 = "";
+    var opts: capability_search.SearchOptions = .{};
     var opt_tbl: ?TableId = null;
 
     if (a0.kind == .string) {
@@ -14130,7 +14259,8 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
     } else if (a0.kind != .nil) {
         return eval.throw_at_caller(
             ev,
-            "help: pass help(\"keyword\"), help(), or help{query=\"...\", kind?=\"mcp\", limit?=5}",
+            "help: pass help(\"keyword\"), help(), help{load=\"http\"}, help{topics=true}, " ++
+                "or help{query=\"...\", kind?=\"mcp\", limit?=5}",
         );
     }
 
@@ -14147,13 +14277,72 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
         const lv = value.raw_get_str(&ev.o, tbl, "limit");
         if (lv.kind == .int and lv.u.i > 0) opts.limit = @intCast(lv.u.i);
     }
+    return .{ .search = .{ .query = query_str, .opts = opts } };
+}
 
-    const mcp_diag = try resolve_mcp_for_help(ev, runner, query_str, opts.kind);
+fn render_topic_card(
+    ev: *Eval,
+    runner: *Runner,
+    gpa: Allocator,
+    topic: topics.Topic,
+    force_full: bool,
+) LuaFailure![]const u8 {
+    const c = topics.card(topic);
+    var full_buf: std.ArrayList(u8) = .empty;
+    try full_buf.print(
+        ev.arena,
+        "<codemode_topic name=\"{s}\" title=\"{s}\">\n{s}\n",
+        .{ topic.name(), c.title, c.body },
+    );
+    if (topic == .mcp) {
+        const mcp_diag = try resolve_mcp_for_help(ev, runner, "mcp", .mcp);
+        var mcp_catalog: std.ArrayList(capability_search.CapabilityEntry) = .empty;
+        try append_runner_tools_to_help_catalog(ev, runner, &mcp_catalog);
+        if (mcp_catalog.items.len > 0) {
+            const mcp_rendered = capability_search.format_help(
+                gpa,
+                mcp_catalog.items,
+                "mcp",
+                .{ .kind = .mcp, .limit = capability_search.MAX_TOP_K },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (mcp_rendered) |mr| {
+                defer gpa.free(mr);
+                try full_buf.print(ev.arena, "\nConnected MCP tools:\n{s}\n", .{mr});
+            }
+        }
+        if (mcp_diag.len > 0) {
+            try full_buf.print(ev.arena, "{s}\n", .{mcp_diag});
+        }
+    }
+    try full_buf.appendSlice(ev.arena, "</codemode_topic>");
+    const full_text = full_buf.items;
 
-    var catalog: std.ArrayList(capability_search.CapabilityEntry) = .empty;
-    // 1. Built-ins.
-    try catalog.appendSlice(ev.arena, &capability_search.BUILTIN_CAPABILITIES);
-    // 2. Connected MCP tools (`mcp.<server>.<tool>`) and plugins from `runner.tools`.
+    if (runner.options.session_store) |store| {
+        if (runner.options.io) |io| {
+            store.mutex.lockUncancelable(io);
+            defer store.mutex.unlock(io);
+            const gen = if (runner.discovery_generation != 0)
+                runner.discovery_generation
+            else
+                store.discovery.begin_run();
+            const verdict = store.discovery.lookup(.topic, topic.name(), full_text, gen);
+            store.loaded_topics.insert(topic);
+            if (!force_full and verdict == .seen) {
+                return try discovery.compact_ref(ev.arena, .topic, topic.name());
+            }
+        }
+    }
+    return full_text;
+}
+
+fn append_runner_tools_to_help_catalog(
+    ev: *Eval,
+    runner: *Runner,
+    catalog: *std.ArrayList(capability_search.CapabilityEntry),
+) LuaFailure!void {
     for (runner.tools) |tool| {
         if (!tool.listed) continue;
         if (catalog_module.mcp_display_parts(tool.name, tool.description)) |parts| {
@@ -14198,26 +14387,132 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
             });
         }
     }
+}
 
-    const rendered = capability_search.format_help(
-        gpa,
-        catalog.items,
-        query_str,
-        opts,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.QueryTooLong => return eval.throw_at_caller(ev, "help: query exceeds 256 bytes"),
-        error.TooManyCapabilities => return eval.throw_at_caller(
-            ev,
-            "help: capability catalog limit exceeded",
-        ),
-    };
-    defer gpa.free(rendered);
-    if (mcp_diag.len > 0) {
-        const combined = try ev.arena.print("{s}\n{s}", .{ rendered, mcp_diag });
-        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, combined));
+fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const gpa = runner.gpa orelse ev.arena;
+    const req = try parse_help_request(ev, args);
+
+    switch (req) {
+        .load_topics => |load_req| {
+            var out: std.ArrayList(u8) = .empty;
+            for (load_req.items, 0..) |topic, i| {
+                if (i > 0) try out.appendSlice(ev.arena, "\n\n");
+                const rendered = try render_topic_card(ev, runner, gpa, topic, load_req.full);
+                try out.appendSlice(ev.arena, rendered);
+            }
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
+        },
+        .drop_topics => |drop_req| {
+            var dropped: std.ArrayList([]const u8) = .empty;
+            if (runner.options.session_store) |store| {
+                if (runner.options.io) |io| {
+                    store.mutex.lockUncancelable(io);
+                    defer store.mutex.unlock(io);
+                    switch (drop_req) {
+                        .all => {
+                            for (topics.ALL) |t| {
+                                if (store.loaded_topics.contains(t)) {
+                                    try dropped.append(ev.arena, t.name());
+                                }
+                                store.discovery.forget(.topic, t.name());
+                            }
+                            store.loaded_topics = .empty;
+                        },
+                        .items => |items| {
+                            for (items) |t| {
+                                store.loaded_topics.remove(t);
+                                store.discovery.forget(.topic, t.name());
+                                try dropped.append(ev.arena, t.name());
+                            }
+                        },
+                    }
+                }
+            } else {
+                switch (drop_req) {
+                    .all => {},
+                    .items => |items| {
+                        for (items) |t| try dropped.append(ev.arena, t.name());
+                    },
+                }
+            }
+            const msg = if (dropped.items.len == 0)
+                "No codemode topics were loaded."
+            else blk: {
+                var buf: std.ArrayList(u8) = .empty;
+                try buf.appendSlice(ev.arena, "Dropped codemode topic(s): ");
+                for (dropped.items, 0..) |name, i| {
+                    if (i > 0) try buf.appendSlice(ev.arena, ", ");
+                    try buf.appendSlice(ev.arena, name);
+                }
+                break :blk buf.items;
+            };
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, msg));
+        },
+        .list_topics => {
+            var loaded: topics.TopicSet = .empty;
+            if (runner.options.session_store) |store| {
+                if (runner.options.io) |io| {
+                    store.mutex.lockUncancelable(io);
+                    defer store.mutex.unlock(io);
+                    loaded = store.loaded_topics;
+                }
+            }
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(ev.arena, "Codemode topics (load via help{load=\"<name>\"}):\n");
+            for (topics.ALL) |t| {
+                const c = topics.card(t);
+                const tag: []const u8 = if (loaded.contains(t)) " [loaded]" else "";
+                try out.print(ev.arena, "- {s}{s}: {s}\n", .{ t.name(), tag, c.summary });
+            }
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
+        },
+        .search => |search_req| {
+            const query_str = search_req.query;
+            const opts = search_req.opts;
+            const mcp_diag = try resolve_mcp_for_help(ev, runner, query_str, opts.kind);
+
+            var catalog: std.ArrayList(capability_search.CapabilityEntry) = .empty;
+            try catalog.appendSlice(ev.arena, &capability_search.BUILTIN_CAPABILITIES);
+            try append_runner_tools_to_help_catalog(ev, runner, &catalog);
+
+            const rendered = capability_search.format_help(
+                gpa,
+                catalog.items,
+                query_str,
+                opts,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.QueryTooLong => return eval.throw_at_caller(
+                    ev,
+                    "help: query exceeds 256 bytes",
+                ),
+                error.TooManyCapabilities => return eval.throw_at_caller(
+                    ev,
+                    "help: capability catalog limit exceeded",
+                ),
+            };
+            defer gpa.free(rendered);
+
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(ev.arena, rendered);
+            if (mcp_diag.len > 0) {
+                try out.print(ev.arena, "\n{s}", .{mcp_diag});
+            }
+            // When the caller searches directly for a non-MCP topic name (e.g. help("http")),
+            // attach its full topic card immediately so limits & recipes arrive in one call.
+            if (opts.kind == null) {
+                if (topics.parse(query_str)) |topic| {
+                    if (topic != .mcp) {
+                        const card_text = try render_topic_card(ev, runner, gpa, topic, false);
+                        try out.print(ev.arena, "\n\n{s}", .{card_text});
+                    }
+                }
+            }
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
+        },
     }
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, rendered));
 }
 test {
     _ = @import("unified_edit.zig");

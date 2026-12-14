@@ -207,10 +207,12 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "http",
         .kind = .builtin,
-        .summary = "Send vault-backed HTTP requests with automatic egress secret redaction.",
+        .summary = "Send vault-backed HTTP requests with redaction, auto r.json, and " ++
+            "max_response_bytes (default 256 KiB, max 4 MiB).",
         .signature = "http{url, method?, headers?, query?, body?, json?, body_kind?, auth?, " ++
             "credentials?, credential_bindings?, timeout_ms?, max_response_bytes?}",
-        .example = "local r = http{url=\"https://api.example.com/v1/items\", method=\"get\"}",
+        .example = "local r = http.get{url=\"https://api.example.com/v1/items\", " ++
+            "max_response_bytes=1048576}",
         .tags = &.{ "web", "api", "fetch", "curl", "rest", "egress", "vault", "network" },
         .args = &.{
             "url",         "method",              "headers",    "query",
@@ -221,11 +223,22 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "help",
         .kind = .builtin,
-        .summary = "Fuzzy capability finder across built-ins, MCP tools, and plugins.",
-        .signature = "help(query?, opts?)",
-        .example = "text(help(\"staged diff\"))",
-        .tags = &.{ "discover", "docs", "search", "capabilities", "signature", "usage" },
-        .args = &.{ "query", "kind", "limit" },
+        .summary = "Fuzzy capability finder and on-demand topic loader (help{load=\"http\"}).",
+        .signature = "help(query?, opts?) | help{load|drop, full?} | help{topics=true}",
+        .example = "text(help{load=\"http\"})",
+        .tags = &.{ "discover", "docs", "search", "capabilities", "signature", "usage", "topics" },
+        .args = &.{ "query", "kind", "limit", "load", "drop", "topics", "list", "full" },
+    },
+    .{
+        .name = "expect",
+        .kind = .builtin,
+        .summary = "Non-fatal error mode (expect=\"any\") on tools and exact match-count " ++
+            "guard (expect=N) on replace edit.",
+        .signature = "tool{..., expect=\"any\", always?=true} | " ++
+            "edit{glob=..., steps=..., expect=N, dry?=true}",
+        .example = "local r = run{cmd=\"zig build check\", expect=\"any\"}",
+        .tags = &.{ "expect", "error", "pcall", "guard", "always", "dry", "retry" },
+        .args = &.{ "expect", "always", "dry" },
     },
     .{
         .name = "run",

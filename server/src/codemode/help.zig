@@ -521,11 +521,14 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "Pipes via r.qid into read{paths=r.qid} and edit{paths=r.qid, find=..., with=...}." },
     .{ "http", "http{url:string, method?:string, headers?:table, query?:table, body?:string, " ++
         "json?:any, body_kind?:string, auth?:table, credentials?:table, " ++
-        "credential_bindings?:table, timeout_ms?:integer, max_response_bytes?:integer} -> " ++
-        "{ok, status, headers, body, json?, truncated?, redacted?, text}: vault-backed HTTPS " ++
-        "with response redaction." },
-    .{ "help", "help(query:string, opts?:{kind?:string, limit?:integer}) -> string: live " ++
-        "search over built-ins, MCP tools, plugins, glossary, and rules." },
+        "credential_bindings?:table, timeout_ms?:integer (30000, max 120000), " ++
+        "max_response_bytes?:integer (262144, max 4194304)} -> " ++
+        "{ok, status, headers, body, json?, truncated, redacted, text}: vault-backed HTTPS " ++
+        "with response redaction and r.json auto-parse (when untruncated JSON)." },
+    .{ "help", "help(query?:string, opts?:{kind?:string, limit?:integer}) | " ++
+        "help{load:string|string[], full?:boolean} | help{drop:string|string[]|\"all\"} | " ++
+        "help{topics:true} -> string: fuzzy capability search and on-demand topic cards " ++
+        "(http, db, mcp, workflow, subagent, git, expect, lessons)." },
     .{ "continue", "continue{run:string} -> resumes a paused wait script with locals intact " ++
         "(must be the sole statement in the script)." },
     .{ "resume", "resume{run:string, edit?, lines?|line?, replace?|before?|after?} -> " ++
@@ -749,6 +752,18 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "query", "kind", "limit" },
             .required = &.{"query"},
+        },
+        .{
+            .fields = &.{ "load", "full" },
+            .required = &.{"load"},
+        },
+        .{
+            .fields = &.{"drop"},
+            .required = &.{"drop"},
+        },
+        .{
+            .fields = &.{ "topics", "list" },
+            .required = &.{},
         },
     } } },
     .{ "http", Arguments{ .variants = &.{

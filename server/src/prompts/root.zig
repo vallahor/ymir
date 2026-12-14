@@ -7,6 +7,7 @@ pub const codemode = @import("codemode.zig");
 pub const guides = @import("guides.zig");
 pub const hints = @import("hints.zig");
 pub const coordination = @import("coordination.zig");
+pub const topics = @import("topics.zig");
 
 test {
     const std = @import("std");
@@ -15,4 +16,5 @@ test {
     std.testing.refAllDecls(guides);
     std.testing.refAllDecls(hints);
     std.testing.refAllDecls(coordination);
+    std.testing.refAllDecls(topics);
 }

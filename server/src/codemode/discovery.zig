@@ -9,7 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
-pub const Lookup = enum { signature, contract };
+pub const Lookup = enum { signature, contract, topic };
 
 pub const Verdict = enum {
     /// Give the full text.
@@ -66,6 +66,17 @@ pub const DiscoveryDedup = struct {
         dedup.len = @min(dedup.len + 1, ENTRIES_MAX);
         return .full;
     }
+    /// Removes one `(kind, name)` entry so a subsequent lookup emits the full text again.
+    pub fn forget(dedup: *DiscoveryDedup, kind: Lookup, name: []const u8) void {
+        const key = key_of(kind, name);
+        for (0..dedup.len) |i| {
+            if (dedup.keys[i] == key) {
+                dedup.keys[i] = 0;
+                dedup.contents[i] = 0;
+                dedup.generations[i] = 0;
+            }
+        }
+    }
 
     /// A fold dropped the earlier texts: all lookups are full again.
     pub fn reset_on_fold(dedup: *DiscoveryDedup) void {
@@ -76,7 +87,6 @@ pub const DiscoveryDedup = struct {
 fn key_of(kind: Lookup, name: []const u8) u64 {
     return std.hash.Wyhash.hash(@backingInt(kind), name);
 }
-
 /// The session's tracker and the run's generation, as the helpers reach them.
 pub const Link = struct {
     mutex: *std.Io.Mutex,
@@ -93,6 +103,14 @@ pub const Link = struct {
 
 /// The one line that stands for a text an earlier run of the session gave.
 pub fn compact_ref(arena: Allocator, kind: Lookup, name: []const u8) Allocator.Error![]const u8 {
+    if (kind == .topic) {
+        return std.fmt.allocPrint(
+            arena,
+            "help{{load=\"{s}\"}}: already loaded earlier in this session; follow its card " ++
+                "above (pass help{{load=\"{s}\", full=true}} to show again).",
+            .{ name, name },
+        );
+    }
     return std.fmt.allocPrint(
         arena,
         "{s}(\"{s}\"): unchanged; an earlier codemode call of this session shows it in full. " ++
@@ -100,7 +118,6 @@ pub fn compact_ref(arena: Allocator, kind: Lookup, name: []const u8) Allocator.E
         .{ @tagName(kind), name, @tagName(kind), name },
     );
 }
-
 test {
     _ = @import("capability_search.zig");
     _ = @import("http_egress.zig");

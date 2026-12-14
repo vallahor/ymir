@@ -1144,6 +1144,14 @@ fn format_response_text(
     else
         "";
 
+    if (truncated) {
+        return try std.fmt.allocPrint(
+            gpa,
+            "{s} -> HTTP {d}{s} (body truncated at {d} bytes; " ++
+                "pass max_response_bytes up to {d})\n{s}",
+            .{ method.wire_name(), status, flags, body.len, MAX_RESPONSE_BYTES_CAP, body },
+        );
+    }
     return try std.fmt.allocPrint(
         gpa,
         "{s} -> HTTP {d}{s}\n{s}",

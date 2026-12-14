@@ -455,6 +455,39 @@ pub fn preflight(s: []const u8) ?[]const u8 {
     unreachable;
 }
 
+/// Returns true when `s` starts as a JSON object or array and fails because input ended early
+/// (unterminated string, token cut at EOF, or unclosed container at EOF).
+pub fn truncated_at_eof(s: []const u8) bool {
+    if (s.len == 0 or s.len > DECODE_TEXT_MAX or !std.unicode.utf8ValidateSlice(s)) return false;
+    var at = first_offset(s);
+    const first = next_token(s, &at);
+    if (first.kind != .open_brace and first.kind != .open_bracket) return false;
+    var depth: u32 = 1;
+    for (0..s.len + 1) |_| {
+        const t = next_token(s, &at);
+        switch (t.kind) {
+            .eof => return depth > 0,
+            .open_brace, .open_bracket => {
+                depth += 1;
+                if (depth > DECODE_DEPTH_MAX) return false;
+            },
+            .close_brace, .close_bracket => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            .string => if (!surrogates_ok(s[t.start..t.end])) return false,
+            .invalid => {
+                if (t.end < s.len) return false;
+                if (s[t.start] == '"') {
+                    return !string_end(s, t.start).closed;
+                }
+                return depth > 0;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
 test "preflight follows the JSON tokens and the escape rules" {
     const expect = std.testing.expect;
     try expect(preflight("{\"a\":[1,2.5,-0,1E-2,true,null]}") == null);
