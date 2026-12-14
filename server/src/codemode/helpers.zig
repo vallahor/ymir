@@ -8273,7 +8273,10 @@ fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             .{ verb.name(), verb.example_call() },
         ));
     const t: ?TableId = if (named) |fields| fields.table else null;
-    const input = try extract_git_op_input(ev, verb, t);
+    var input = try extract_git_op_input(ev, verb, t);
+    if (try git_ops.apply_flags(ev.arena, &input)) |why| {
+        return eval.throw_at_caller(ev, why);
+    }
     const plan = switch (try git_ops.validate(ev.arena, input)) {
         .ok => |p| p,
         .err => |why| return eval.throw_at_caller(ev, why),
@@ -8287,9 +8290,8 @@ fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         }
     }
 
-    const gate_json = try encode_git_op_gate_json(ev, verb, t);
+    const gate_json = try encode_git_op_gate_json(ev, verb, t, input);
     if (try codemode.git_op_gate(ev, gate_json)) |why| return eval.throw(ev, why);
-
     var effect_idx: ?u32 = null;
     if (plan.mutating) {
         try eval.check_tainted_args(ev, args);
@@ -8475,6 +8477,7 @@ fn encode_git_op_gate_json(
     ev: *Eval,
     verb: git_ops.Verb,
     maybe_tbl: ?TableId,
+    input: git_ops.Input,
 ) LuaFailure![]const u8 {
     const obj = try new_table(ev);
     try put_text(ev, obj, "verb", verb.name());
@@ -8488,6 +8491,13 @@ fn encode_git_op_gate_json(
             try value.raw_set(&ev.o, ev.arena, obj, next.k, next.v);
         }
     }
+    // Overlay normalized policy-relevant fields so PolicyGate sees post-flag semantics.
+    if (input.mode.len > 0) try put_text(ev, obj, "mode", input.mode);
+    if (input.action.len > 0) try put_text(ev, obj, "action", input.action);
+    if (input.staged) try put(ev, obj, "staged", bool_value(true));
+    if (input.worktree) try put(ev, obj, "worktree", bool_value(true));
+    if (input.no_verify) try put(ev, obj, "no_verify", bool_value(true));
+    if (input.flags.len > 0) try put(ev, obj, "flags", try text_list(ev, input.flags));
     return json.encode(ev, &.{value.table_value(obj)});
 }
 
@@ -8579,6 +8589,7 @@ fn extract_git_op_input(
     const tbl = maybe_tbl orelse return in;
     in.dir = try git_op_str(ev, verb, tbl, "dir");
     in.paths = try git_op_str_list(ev, verb, tbl, "paths");
+    in.flags = try git_op_str_list(ev, verb, tbl, "flags");
     const names_v = get(ev, tbl, "names");
     if (names_v.kind == .bool) {
         in.names_only = names_v.u.b;
@@ -8608,8 +8619,10 @@ fn extract_git_op_input(
     in.author = try git_op_str(ev, verb, tbl, "author");
     in.since = try git_op_str(ev, verb, tbl, "since");
     in.until = try git_op_str(ev, verb, tbl, "until");
+    in.pickaxe = try git_op_str(ev, verb, tbl, "pickaxe");
     in.mode = try git_op_str(ev, verb, tbl, "mode");
     in.action = try git_op_str(ev, verb, tbl, "action");
+    in.untracked = try git_op_str(ev, verb, tbl, "untracked");
     in.staged = try git_op_bool(ev, verb, tbl, "staged");
     in.worktree = try git_op_bool(ev, verb, tbl, "worktree");
     in.stat = try git_op_bool(ev, verb, tbl, "stat");
@@ -8626,12 +8639,14 @@ fn extract_git_op_input(
     in.amend = try git_op_bool(ev, verb, tbl, "amend");
     in.allow_empty = try git_op_bool(ev, verb, tbl, "allow_empty");
     in.no_edit = try git_op_bool(ev, verb, tbl, "no_edit");
+    in.no_verify = try git_op_bool(ev, verb, tbl, "no_verify");
     in.no_commit = try git_op_bool(ev, verb, tbl, "no_commit");
     in.autostash = try git_op_bool(ev, verb, tbl, "autostash");
     in.create = try git_op_bool(ev, verb, tbl, "create");
     in.detach = try git_op_bool(ev, verb, tbl, "detach");
     in.force = try git_op_bool(ev, verb, tbl, "force");
     in.include_untracked = try git_op_bool(ev, verb, tbl, "include_untracked");
+    in.keep_index = try git_op_bool(ev, verb, tbl, "keep_index");
     in.prune = try git_op_bool(ev, verb, tbl, "prune");
     in.tags_flag = try git_op_bool(ev, verb, tbl, "tags");
     in.rebase_flag = try git_op_bool(ev, verb, tbl, "rebase");
@@ -8639,6 +8654,10 @@ fn extract_git_op_input(
     in.set_upstream = try git_op_bool(ev, verb, tbl, "set_upstream");
     in.cached = try git_op_bool(ev, verb, tbl, "cached");
     in.recursive = try git_op_bool(ev, verb, tbl, "recursive");
+    in.ignored = try git_op_bool(ev, verb, tbl, "ignored");
+    in.ignore_space = try git_op_bool(ev, verb, tbl, "ignore_space");
+    in.no_merges = try git_op_bool(ev, verb, tbl, "no_merges");
+    in.first_parent = try git_op_bool(ev, verb, tbl, "first_parent");
     in.limit = try git_op_int(ev, verb, tbl, "limit");
     in.context = try git_op_int(ev, verb, tbl, "context");
     in.from = try git_op_int(ev, verb, tbl, "from");
