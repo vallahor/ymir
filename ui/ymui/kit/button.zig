@@ -194,7 +194,8 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const pixel = ctx.metrics.unit == .pixel;
     const height = ctx.metrics.control_height(size);
     const control_pad: metrics.Space = switch (size) {
-        .compact, .default => .sm,
+        .compact => .sm,
+        .default => .toolbar_pad,
         .medium, .large => .md,
     };
     // The frame overlays the edge in pixels, so the focus ring never moves the content. The
@@ -215,7 +216,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
             .none
         else
             ctx.options.theme.style_of(style_id).border,
-        .gap = if (is_wide) .toolbar_pad else .xs,
+        .gap = if (is_wide) .toolbar_pad else .sm,
         .align_x = .center,
         .align_y = .center,
         .overlay_border = true,

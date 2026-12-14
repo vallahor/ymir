@@ -60,7 +60,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .semantic = .status,
         .accessible_label = text,
         .height = badge_file.chip_height(ctx),
-        .padding_x = .sm,
+        .padding_x = .md,
         .align_y = .center,
         .overlay_border = true,
     });

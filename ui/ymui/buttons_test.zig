@@ -249,9 +249,9 @@ test "ymui buttons: danger ink and tints follow the reference" {
     try std.testing.expectEqual(1, fired);
 
     screen.options.disabled = true;
-    try expect_danger(try probe.frame_at(0, screen), 8, .muted, 128);
+    try expect_danger(try probe.frame_at(0, screen), 8, .muted, 180);
     try probe.t.click_tag(probe.ctx, "first");
-    try expect_danger(try probe.frame_at(0, screen), 8, .muted, 128);
+    try expect_danger(try probe.frame_at(0, screen), 8, .muted, 180);
     try std.testing.expectEqual(1, fired);
 
     screen.options.disabled = false;
@@ -327,7 +327,8 @@ test "ymui buttons: the sizes give the control heights and their side padding" {
         const box = try probe.box_of("first");
         const label = probe.shown("Save").?;
         const side: metrics.Space = switch (size) {
-            .compact, .default => .sm,
+            .compact => .sm,
+            .default => .toolbar_pad,
             .medium, .large => .md,
         };
         try std.testing.expectEqual(height, box.height);
@@ -367,12 +368,12 @@ test "ymui buttons: the geometry of a button with icons in pixels" {
     const leading = probe.shown(command.Icon.check.glyph()).?;
     const label = probe.shown("Save").?;
     const trailing = probe.shown(command.Icon.chevron_down.glyph()).?;
-    // Secondary keeps 4 px of clear side padding inside its 1 px border (5 px from outer edge).
-    try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = 70, .height = 22 }, box);
-    try std.testing.expectEqual(5, leading.x - box.x);
-    try std.testing.expectEqual(2, label.x - leading.x - leading.width);
-    try std.testing.expectEqual(2, trailing.x - label.x - label.width);
-    try std.testing.expectEqual(5, box.x + box.width - trailing.x - trailing.width);
+    // Secondary keeps 6 px of clear side padding inside its 1 px border (7 px from outer edge).
+    try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = 78, .height = 22 }, box);
+    try std.testing.expectEqual(7, leading.x - box.x);
+    try std.testing.expectEqual(4, label.x - leading.x - leading.width);
+    try std.testing.expectEqual(4, trailing.x - label.x - label.width);
+    try std.testing.expectEqual(7, box.x + box.width - trailing.x - trailing.width);
     try std.testing.expectEqual(box.center().y, leading.center().y);
     try std.testing.expectEqual(box.center().y, label.center().y);
 }
@@ -389,12 +390,12 @@ test "ymui buttons: the geometry of a button with an icon in cells" {
     };
     _ = try probe.settle(screen);
     const box = try probe.box_of("first");
-    try std.testing.expectEqual(Rect{ .x = 1, .y = 1, .width = 7, .height = 1 }, box);
+    try std.testing.expectEqual(Rect{ .x = 1, .y = 1, .width = 8, .height = 1 }, box);
     const glyph = command.Icon.check.glyph();
     const leading = probe.shown(glyph).?;
     try std.testing.expectEqual(Rect{ .x = 2, .y = 1, .width = 1, .height = 1 }, leading);
     const label = probe.shown("Save").?;
-    try std.testing.expectEqual(Rect{ .x = 3, .y = 1, .width = 4, .height = 1 }, label);
+    try std.testing.expectEqual(Rect{ .x = 4, .y = 1, .width = 4, .height = 1 }, label);
 }
 
 const Square = struct {

@@ -134,15 +134,15 @@ test "ymui badge: the geometry and the looks in pixels" {
     var probe: Probe(Chips) = try .init(pixels, .{});
     defer probe.deinit();
     _ = try probe.settle(Chips{});
-    // A pill as high as a compact control: small text (7 per glyph) and sm on each side.
+    // A pill as high as a compact control: small text (7 per glyph) and md on each side.
     const neutral = try probe.box_of("neutral");
-    try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = 15, .height = 18 }, neutral);
+    try std.testing.expectEqual(Rect{ .x = 4, .y = 4, .width = 23, .height = 18 }, neutral);
     const accent = try probe.box_of("accent");
-    try std.testing.expectEqual(Rect{ .x = 23, .y = 4, .width = 15, .height = 18 }, accent);
+    try std.testing.expectEqual(Rect{ .x = 31, .y = 4, .width = 23, .height = 18 }, accent);
     try std.testing.expectEqual(accent.center().y, probe.shown("3").?.center().y);
-    // A key cap: mono text (8 per glyph) and xs on each side.
+    // A key cap: mono text (8 per glyph) and sm on each side.
     const cap = try probe.box_of("kbd");
-    try std.testing.expectEqual(Rect{ .x = 42, .y = 4, .width = 44, .height = 18 }, cap);
+    try std.testing.expectEqual(Rect{ .x = 58, .y = 4, .width = 48, .height = 18 }, cap);
     try std.testing.expect(probe.recorded_has("radius=pill tag=neutral"));
     try std.testing.expect(probe.recorded_has("role=small color=text \"n\""));
     try std.testing.expect(probe.recorded_has("color=accent kind=thin radius=pill"));
@@ -208,7 +208,7 @@ const Tag = struct {
 
 test "ymui badge: a tag lays out its close button and removes only on activation" {
     const sizes = [_]Metrics{ cells, pixels };
-    for (sizes, [_]f32{ 1, 18 }, [_]f32{ 6, 49 }) |frame_metrics, height, width| {
+    for (sizes, [_]f32{ 1, 18 }, [_]f32{ 7, 55 }) |frame_metrics, height, width| {
         var probe: Probe(Tag) = try .init(frame_metrics, .{});
         defer probe.deinit();
         var fired: u32 = 0;

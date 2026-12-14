@@ -178,7 +178,7 @@ test "ymui checkbox: the geometry in pixels" {
     // A 16 px box, a 4 px gap and 5 letters of 8 px.
     try expectEqual(16 + 4 + 40, box.width);
     try expectEqual(16, box.height);
-    try expect(probe.recorded_has("rectangle 0,0 16x16 color=accent radius=chip"));
+    try expect(probe.recorded_has("rectangle 0,0 16x16 color=accent radius=checkbox"));
     try expect(probe.recorded_has("icon=check"));
 }
 
@@ -213,5 +213,5 @@ test "ymui checkbox: the element form toggles, runs on_change and draws the same
     _ = try t.settle(ctx, root);
     try expect(view.checked);
     try expectEqual(1, view.changes);
-    try expect(std.mem.indexOf(u8, t.recorded(), "color=accent radius=chip") != null);
+    try expect(std.mem.indexOf(u8, t.recorded(), "color=accent radius=checkbox") != null);
 }

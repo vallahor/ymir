@@ -212,7 +212,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .on = .{ .fill = .accent, .text = .strong },
             .disabled = .{ .fill = .border, .text = .faint },
         }),
-        .radius = .bubble,
+        .radius = .pill,
     },
     .segmented = .{
         .looks = looks(.{
@@ -236,6 +236,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     .input = .{
         .looks = looks(.{
             .normal = .{ .fill = .input, .text = .text, .border = .border },
+            .hover = .{ .border = .border_focus },
             .focus = .{ .border = .focus },
             .invalid = .{ .border = .danger },
             .disabled = .{ .text = .faint },
@@ -251,12 +252,12 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .active = .{ .fill = .danger, .fill_opacity = 102 },
             .on = .{ .fill = .danger, .fill_opacity = 102 },
             .focus = .{ .border = .focus },
-            // The disabled fill uses 15% of the normal tint; muted ink has 50% opacity.
+            // The disabled fill uses 15% of the normal tint; muted ink keeps readable contrast.
             .disabled = .{
                 .fill = .danger,
                 .fill_opacity = 8,
                 .text = .muted,
-                .text_opacity = 128,
+                .text_opacity = 180,
             },
         }),
         .radius = .round,
@@ -280,7 +281,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .disabled = .{ .fill = .raised, .text = .faint, .border = .border },
         }),
         .border = .thin,
-        .radius = .chip,
+        .radius = .checkbox,
     },
     .slider = .{
         .looks = looks(.{
@@ -307,6 +308,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
         .looks = looks(.{
             .normal = .{ .fill = .raised, .text = .text, .border = .border },
             .hover = .{ .fill = .hover },
+            .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
             .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
@@ -478,7 +480,7 @@ test "ymui style: the renderer receives each control state without a focus fill"
             .states = .{ .hover = true },
             .fill = .border_focus,
             .text = .strong,
-            .radius = .bubble,
+            .radius = .pill,
         },
         .{
             .id = .segmented,

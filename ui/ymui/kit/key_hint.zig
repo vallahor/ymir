@@ -42,7 +42,7 @@ fn lower(ctx: *Context, window: *Window, id: id_file.Id, node: Element) Error!vo
         .semantic = .text,
         .accessible_label = meta.label,
         .height = badge.chip_height(ctx),
-        .padding_x = .xs,
+        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .xs,
         .align_y = .center,
         .overlay_border = true,
     });

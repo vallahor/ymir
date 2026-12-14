@@ -10,6 +10,7 @@ const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
 const layer = @import("../layer.zig");
 const metrics = @import("../metrics.zig");
+const scroll = @import("../scroll.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -211,6 +212,18 @@ pub const Dialog = struct {
         return next;
     }
 
+    /// Enable or disable the automatic scrollable body viewport.
+    pub fn scrollable(dialog: Dialog, value: bool) Dialog {
+        var next = dialog;
+        next.options.scrollable = value;
+        return next;
+    }
+
+    /// Closes the scrollable body viewport early so subsequent controls render as a pinned footer.
+    pub fn end_body(ctx: *Context) void {
+        modal_end_body(ctx);
+    }
+
     pub fn begin(dialog: Dialog, ctx: *Context, src: SourceLocation, open: *bool) Error!Result {
         const id = try ctx.make_id(src, dialog.options.key);
         const state = try ctx.state(ModalState, id, 0, .{});
@@ -328,6 +341,7 @@ const Options = struct {
     max_size: ?metrics.Size = null,
     resize_tag: []const u8 = "dialog_resize",
     padding: metrics.Space = .md,
+    scrollable: ?bool = null,
     /// Null saves the element that has focus when the dialog opens.
     opener: ?Id = null,
     /// Null focuses the dialog itself until the first Tab or press.
@@ -345,6 +359,10 @@ const ModalState = struct {
     priority: layer.Layer = .modal,
     pending_close: ?CloseCause = null,
     grab_size: metrics.Size = .{ .width = 0, .height = 0 },
+    scroll_y: f32 = 0,
+    scroll_rem: f32 = 0,
+    vbar_grab: f32 = 0,
+    footer_height: f32 = 0,
 };
 
 const ResizeHandle = enum(u8) { corner, right, bottom };
@@ -362,6 +380,10 @@ const OpenModal = struct {
     close_on_escape: bool = true,
     close_on_outside_press: bool = true,
     is_inset: bool = false,
+    body_open: bool = false,
+    body_scrolled: bool = false,
+    body_clip_id: Id = .none,
+    body_pad: f32 = 0,
 };
 
 // Parent modals build first. Only the front modal from the last layout takes dismissals.
@@ -389,6 +411,7 @@ fn alert_body(ctx: *Context, card: Id, options: AlertDialog) Error!?CloseCause {
             if (icon) |mark| ctx.align_icon_to_label(mark, message);
         }
     }
+    Dialog.end_body(ctx);
     _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .align_x = .end, .gap = .sm });
     defer element.box_end(ctx);
     if (!options.locked and options.cancel_label.len != 0) {
@@ -606,6 +629,17 @@ fn modal_begin(
     if (options.title.len != 0) {
         _ = try element.label(ctx, @src(), options.title, .{ .role = .h3, .color = .strong });
     }
+    const use_scroll = options.scrollable orelse
+        (sheet == null and options.inset == null and resize_size == null);
+    if (use_scroll) {
+        const body_max_h = dialog_body_max_height(ctx, options, state.footer_height, gap);
+        const clip_id = try open_dialog_body(ctx, src, card, state, body_max_h, gap);
+        slot.body_open = true;
+        slot.body_scrolled = true;
+        slot.body_clip_id = clip_id;
+        const pad_px = ctx.metrics.space(options.padding) + ctx.metrics.border(.thin);
+        slot.body_pad = @floatFromInt(pad_px);
+    }
     if (!state.was_open) ctx.focus = options.initial_focus orelse card;
     if (ctx.focus == .none) ctx.focus = card;
     state.card = card;
@@ -761,6 +795,174 @@ fn draw_resize_grip(
     }
 }
 
+const BODY_CLIP_SRC = body_clip_src();
+const BODY_CONTENT_SRC = body_content_src();
+const BODY_VBAR_SRC = body_vbar_src();
+
+fn body_clip_src() SourceLocation {
+    return @src();
+}
+
+fn body_content_src() SourceLocation {
+    return @src();
+}
+
+fn body_vbar_src() SourceLocation {
+    return @src();
+}
+
+fn dialog_body_max_height(
+    ctx: *const Context,
+    options: Options,
+    footer_height: f32,
+    gap_token: metrics.Space,
+) f32 {
+    const frame = ctx.metrics.size;
+    const outer_margin: f32 = if (ctx.metrics.unit == .pixel)
+        @floatFromInt(ctx.metrics.space(.xxl))
+    else
+        0;
+    const clamped_win = @max(ctx.metrics.line, frame.height - 2 * outer_margin);
+    var modal_max_h = @min(ctx.metrics.modal_max.height, clamped_win);
+    if (options.max_size) |limit| modal_max_h = @min(modal_max_h, limit.height);
+    const pad: f32 = @floatFromInt(ctx.metrics.space(options.padding));
+    const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    const gap_px: f32 = @floatFromInt(ctx.metrics.space(gap_token));
+    var chrome: f32 = 2 * (pad + border);
+    if (options.title.len != 0) {
+        chrome += ctx.text_size(.h3, options.title).height + gap_px;
+    }
+    if (footer_height > 0) chrome += footer_height + gap_px;
+    return @max(ctx.metrics.line, modal_max_h - chrome);
+}
+
+fn open_dialog_body(
+    ctx: *Context,
+    src: SourceLocation,
+    card: Id,
+    state: *ModalState,
+    max_height: f32,
+    gap: metrics.Space,
+) Error!Id {
+    const clip_id = try ctx.make_id(BODY_CLIP_SRC, .none);
+    const content_id = id_file.make(clip_id, BODY_CONTENT_SRC, .none);
+    const bar_id = id_file.make(clip_id, BODY_VBAR_SRC, .none);
+    const outer_box = ctx.box_of(clip_id);
+    const inner_box = ctx.box_of(content_id);
+    if (outer_box == null or inner_box == null) ctx.refresh(src);
+    const view_height = if (outer_box) |box| box.height else 0;
+    const content_height = if (inner_box) |box| box.height else 0;
+    const limit: f32 = @max(0, content_height - view_height);
+    var vbar: scroll.VerticalBar = .{
+        .offset = state.scroll_y,
+        .view_height = view_height,
+        .content_height = content_height,
+    };
+    if (outer_box) |box| {
+        if (scroll.VerticalBar.drag(&state.vbar_grab, ctx, bar_id, box, &vbar)) {
+            state.scroll_y = vbar.offset;
+            state.scroll_rem = 0;
+        }
+    }
+    state.scroll_y = std.math.clamp(state.scroll_y, 0, limit);
+    if (limit > 0.5) {
+        if (ctx.target_of(clip_id)) |target| {
+            for (ctx.frame_events()) |*event| {
+                if (event.handled) continue;
+                switch (event.data) {
+                    .wheel => |wheel| {
+                        if (ctx.match(event, target, @src()) != .yes) continue;
+                        const down, _ = scroll.wheel_axes(wheel);
+                        if (down == 0 or !std.math.isFinite(down)) continue;
+                        if (ctx.wheel_claimed_by_child(event, clip_id, down, 0)) continue;
+                        if ((down < 0 and state.scroll_y <= 0) or
+                            (down > 0 and state.scroll_y >= limit))
+                        {
+                            state.scroll_rem = 0;
+                            continue;
+                        }
+                        const rows: f32 = @floatFromInt(scroll.wheel_rows(&state.scroll_rem, down));
+                        const next = state.scroll_y + rows * ctx.metrics.line;
+                        state.scroll_y = std.math.clamp(next, 0, limit);
+                        if (state.scroll_y != next) state.scroll_rem = 0;
+                        ctx.handle(event, @src());
+                    },
+                    .key => |key_ev| {
+                        if (ctx.focus != card or !key_ev.mods.is_none()) continue;
+                        const step = ctx.metrics.line;
+                        const next: f32 = switch (key_ev.code) {
+                            .up => state.scroll_y - step,
+                            .down => state.scroll_y + step,
+                            .page_up => state.scroll_y - view_height,
+                            .page_down => state.scroll_y + view_height,
+                            .home => 0,
+                            .end => limit,
+                            else => continue,
+                        };
+                        state.scroll_y = std.math.clamp(next, 0, limit);
+                        state.scroll_rem = 0;
+                        ctx.handle(event, @src());
+                    },
+                    else => {},
+                }
+            }
+        }
+    } else {
+        state.scroll_y = 0;
+        state.scroll_rem = 0;
+    }
+    state.scroll_y = std.math.clamp(state.scroll_y, 0, limit);
+    vbar.offset = state.scroll_y;
+
+    var outer = element.box_declaration(ctx, .{
+        .direction = .column,
+        .width = .grow,
+        .height = .fit,
+        .height_max = max_height,
+        .clip_y = true,
+    });
+    outer.clip.child_offset = .{ .x = 0, .y = -state.scroll_y };
+    if (ctx.metrics.unit == .pixel and vbar.needs_scrollbar()) {
+        outer.layout.padding.right +|= scroll.VerticalBar.gutter_px(ctx);
+    }
+    try ctx.open(clip_id, outer, .{});
+    if (limit > 0.5) {
+        ctx.record_scroll(.{
+            .id = clip_id,
+            .wheel_id = clip_id,
+            .can_up = state.scroll_y > 0,
+            .can_down = state.scroll_y < limit,
+        });
+        if (outer_box) |box| {
+            const draw_id = try ctx.make_id(BODY_VBAR_SRC, .none);
+            try scroll.VerticalBar.draw(ctx, draw_id, "dialog_vbar", box, vbar);
+        }
+    }
+    try element.box_open(ctx, try ctx.make_id(BODY_CONTENT_SRC, .none), .{
+        .direction = .column,
+        .width = .grow,
+        .height = .fit,
+        .gap = gap,
+    });
+    return clip_id;
+}
+
+fn modal_end_body(ctx: *Context) void {
+    const order = (ctx.store.find(
+        ModalOrder,
+        .{ .id = .none, .slot = 2 },
+    ) catch null) orelse return;
+    if (order.open_len == 0) return;
+    const top = (ctx.store.find(OpenModal, .{
+        .id = .none,
+        .slot = OPEN_SLOT_BASE + order.open_len - 1,
+    }) catch null) orelse return;
+    if (!top.body_open) return;
+    ctx.close();
+    ctx.close();
+    top.body_open = false;
+}
+
 fn modal_end(ctx: *Context) void {
     const order = (ctx.store.find(ModalOrder, .{ .id = .none, .slot = 2 }) catch null) orelse {
         ctx.layer_pop();
@@ -775,6 +977,27 @@ fn modal_end(ctx: *Context) void {
         ctx.layer_pop();
         return;
     };
+    const had_footer = top.body_scrolled and !top.body_open;
+    if (top.body_open) {
+        ctx.close();
+        ctx.close();
+        top.body_open = false;
+    }
+    if (had_footer) {
+        if (ctx.store.find(ModalState, .{ .id = top.id, .slot = 0 }) catch null) |state| {
+            if (ctx.box_of(top.card_id)) |card_box| {
+                if (ctx.box_of(top.body_clip_id)) |clip_box| {
+                    const card_bottom = card_box.y + card_box.height - top.body_pad;
+                    const clip_bottom = clip_box.y + clip_box.height;
+                    const next_footer = @max(0, card_bottom - clip_bottom);
+                    if (@abs(next_footer - state.footer_height) > 0.5) {
+                        state.footer_height = next_footer;
+                        ctx.refresh(@src());
+                    }
+                }
+            }
+        }
+    }
     const card_tree: elements.Tree = .{
         .outer = false,
         .closes = top.card_closes,

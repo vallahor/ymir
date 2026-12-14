@@ -303,7 +303,7 @@ pub const Metrics = struct {
                 .bubble = 10 * scale,
                 .chip = 4 * scale,
                 .checkbox = 3 * scale,
-                .field = 4,
+                .field = 4 * scale,
             }),
             .line = 20 * scale,
             .side_panel_width = 224 * scale,
@@ -334,7 +334,6 @@ pub const Metrics = struct {
     }
 
     pub fn radius(metrics: *const Metrics, token: Radius) f32 {
-        if (token == .field and metrics.unit == .pixel) return metrics.pixel_padding(4);
         return metrics.radii.get(token);
     }
 

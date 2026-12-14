@@ -4,11 +4,12 @@
 
 const std = @import("std");
 const context = @import("../context.zig");
+const element_file = @import("../element.zig");
 const elements = @import("../elements.zig");
 const id_file = @import("../id.zig");
 const layer = @import("../layer.zig");
 const metrics = @import("../metrics.zig");
-
+const scroll = @import("../scroll.zig");
 pub const Popover = @This();
 
 const Context = context.Context;
@@ -38,12 +39,17 @@ pub const Result = struct {
     uses_dismiss_outside: bool = false,
     close_on_escape: bool = true,
     close_on_outside_press: bool = true,
+    body_open: bool = false,
 
     /// Closes the card element opened by `begin`, completes focus handling, and records any
     /// dismissal for the immediate redo frame.
     pub fn end(result: Result, ctx: *Context) void {
         const card_id = result.card orelse return;
         const state = ctx.state(State, result.state_id, 0, .{}) catch unreachable;
+        if (result.body_open) {
+            ctx.close();
+            ctx.close();
+        }
         if (!result.hover) {
             finalize_focus(ctx, card_id, result.opened, result.stops_start);
         }
@@ -82,6 +88,7 @@ const Options = struct {
     height: ?f32 = null,
     close_on_escape: bool = true,
     close_on_outside_press: bool = true,
+    scrollable: bool = false,
 };
 
 const State = struct {
@@ -92,8 +99,10 @@ const State = struct {
     layer: layer.Layer = .menu,
     opener: Id = .none,
     pending_close: ?CloseCause = null,
+    scroll_y: f32 = 0,
+    scroll_rem: f32 = 0,
+    vbar_grab: f32 = 0,
 };
-
 pub fn new() Popover {
     return .{};
 }
@@ -157,6 +166,13 @@ pub fn close_on_escape(popover: Popover, value: bool) Popover {
 pub fn close_on_outside_press(popover: Popover, value: bool) Popover {
     var next = popover;
     next.options.close_on_outside_press = value;
+    return next;
+}
+
+/// Enable vertical overflow scrolling with a scrollbar inside the popover body.
+pub fn scrollable(popover: Popover, value: bool) Popover {
+    var next = popover;
+    next.options.scrollable = value;
     return next;
 }
 
@@ -242,6 +258,10 @@ fn lower(
         var child_el = window.first_child(node);
         while (child_el != .none) : (child_el = window.next_of(child_el)) {
             _ = try window.lower(child_el);
+        }
+        if (res.body_open) {
+            ctx.close();
+            ctx.close();
         }
         if (!res.hover) {
             finalize_focus(ctx, card_id, res.opened, res.stops_start);
@@ -390,6 +410,12 @@ fn place(
         if (!hover) ctx.focus = card;
         ctx.refresh(src);
     }
+    if (options.scrollable) {
+        const pad: f32 = @floatFromInt(ctx.metrics.space(.menu_hover_inset));
+        const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
+        const body_max_h = @max(ctx.metrics.line, size.height - 2 * (pad + border));
+        try open_popover_body(ctx, src, card, state, body_max_h);
+    }
     state.card = card;
     return .{
         .card = card,
@@ -403,7 +429,133 @@ fn place(
         .uses_dismiss_outside = uses_dismiss_outside,
         .close_on_escape = options.close_on_escape,
         .close_on_outside_press = options.close_on_outside_press,
+        .body_open = options.scrollable,
     };
+}
+
+const BODY_CLIP_SRC = body_clip_src();
+const BODY_CONTENT_SRC = body_content_src();
+const BODY_VBAR_SRC = body_vbar_src();
+
+fn body_clip_src() SourceLocation {
+    return @src();
+}
+
+fn body_content_src() SourceLocation {
+    return @src();
+}
+
+fn body_vbar_src() SourceLocation {
+    return @src();
+}
+
+fn open_popover_body(
+    ctx: *Context,
+    src: SourceLocation,
+    card: Id,
+    state: *State,
+    max_height: f32,
+) Error!void {
+    const clip_id = try ctx.make_id(BODY_CLIP_SRC, .none);
+    const content_id = id_file.make(clip_id, BODY_CONTENT_SRC, .none);
+    const bar_id = id_file.make(clip_id, BODY_VBAR_SRC, .none);
+    const outer_box = ctx.box_of(clip_id);
+    const inner_box = ctx.box_of(content_id);
+    if (outer_box == null or inner_box == null) ctx.refresh(src);
+    const view_height = if (outer_box) |box| box.height else 0;
+    const content_height = if (inner_box) |box| box.height else 0;
+    const limit: f32 = @max(0, content_height - view_height);
+    var vbar: scroll.VerticalBar = .{
+        .offset = state.scroll_y,
+        .view_height = view_height,
+        .content_height = content_height,
+    };
+    if (outer_box) |box| {
+        if (scroll.VerticalBar.drag(&state.vbar_grab, ctx, bar_id, box, &vbar)) {
+            state.scroll_y = vbar.offset;
+            state.scroll_rem = 0;
+        }
+    }
+    state.scroll_y = std.math.clamp(state.scroll_y, 0, limit);
+    if (limit > 0.5) {
+        if (ctx.target_of(clip_id)) |target| {
+            for (ctx.frame_events()) |*event| {
+                if (event.handled) continue;
+                switch (event.data) {
+                    .wheel => |wheel| {
+                        if (ctx.match(event, target, @src()) != .yes) continue;
+                        const down, _ = scroll.wheel_axes(wheel);
+                        if (down == 0 or !std.math.isFinite(down)) continue;
+                        if (ctx.wheel_claimed_by_child(event, clip_id, down, 0)) continue;
+                        if ((down < 0 and state.scroll_y <= 0) or
+                            (down > 0 and state.scroll_y >= limit))
+                        {
+                            state.scroll_rem = 0;
+                            continue;
+                        }
+                        const rows: f32 = @floatFromInt(scroll.wheel_rows(&state.scroll_rem, down));
+                        const next = state.scroll_y + rows * ctx.metrics.line;
+                        state.scroll_y = std.math.clamp(next, 0, limit);
+                        if (state.scroll_y != next) state.scroll_rem = 0;
+                        ctx.handle(event, @src());
+                    },
+                    .key => |key_ev| {
+                        if (ctx.focus != card or !key_ev.mods.is_none()) continue;
+                        const step = ctx.metrics.line;
+                        const next: f32 = switch (key_ev.code) {
+                            .up => state.scroll_y - step,
+                            .down => state.scroll_y + step,
+                            .page_up => state.scroll_y - view_height,
+                            .page_down => state.scroll_y + view_height,
+                            .home => 0,
+                            .end => limit,
+                            else => continue,
+                        };
+                        state.scroll_y = std.math.clamp(next, 0, limit);
+                        state.scroll_rem = 0;
+                        ctx.handle(event, @src());
+                    },
+                    else => {},
+                }
+            }
+        }
+    } else {
+        state.scroll_y = 0;
+        state.scroll_rem = 0;
+    }
+    state.scroll_y = std.math.clamp(state.scroll_y, 0, limit);
+    vbar.offset = state.scroll_y;
+
+    var outer = element_file.box_declaration(ctx, .{
+        .direction = .column,
+        .width = .grow,
+        .height = .fit,
+        .height_max = max_height,
+        .clip_y = true,
+    });
+    outer.clip.child_offset = .{ .x = 0, .y = -state.scroll_y };
+    if (ctx.metrics.unit == .pixel and vbar.needs_scrollbar()) {
+        outer.layout.padding.right +|= scroll.VerticalBar.gutter_px(ctx);
+    }
+    try ctx.open(clip_id, outer, .{});
+    if (limit > 0.5) {
+        ctx.record_scroll(.{
+            .id = clip_id,
+            .wheel_id = clip_id,
+            .can_up = state.scroll_y > 0,
+            .can_down = state.scroll_y < limit,
+        });
+        if (outer_box) |box| {
+            const draw_id = try ctx.make_id(BODY_VBAR_SRC, .none);
+            try scroll.VerticalBar.draw(ctx, draw_id, "popover_vbar", box, vbar);
+        }
+    }
+    try element_file.box_open(ctx, try ctx.make_id(BODY_CONTENT_SRC, .none), .{
+        .direction = .column,
+        .width = .grow,
+        .height = .fit,
+        .gap = .sm,
+    });
 }
 
 /// Keeps the card stop only when no child stop exists; moves focus to the first child on open.
@@ -435,6 +587,9 @@ fn finish(ctx: *Context, src: SourceLocation, state: *State, cause: CloseCause) 
     }
     state.card = .none;
     state.opener = .none;
+    state.scroll_y = 0;
+    state.scroll_rem = 0;
+    state.vbar_grab = 0;
     ctx.refresh(src);
     return .{ .closed = cause };
 }

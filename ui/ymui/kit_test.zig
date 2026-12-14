@@ -589,7 +589,7 @@ test "kit: KeyHint is a key name in a chip cap with mono text, faint when disabl
     var screen: OptionScreen = .{};
     _ = try t.settle(ctx, &screen);
     const cap = try box_of(ctx, "hint");
-    try expect_equal(@as(f32, 44), cap.width);
+    try expect_equal(@as(f32, 48), cap.width);
     try expect_equal(@as(f32, 18), cap.height);
     try expect(line_has(&t, "rectangle ", "color=raised radius=chip tag=hint"));
     try expect(line_has(&t, "role=mono color=text", "\"Cmd+K\""));
@@ -2582,4 +2582,170 @@ test "kit: Editor multiline scrolls with mouse wheel and draws vertical scrollba
     try t.push(.{ .wheel = .{ .position = ed_box.center(), .delta = .{ .x = 0, .y = -10 } } });
     _ = try t.settle(ctx, root);
     try expect(std.mem.find(u8, t.recorded(), "\"line 1\"") != null);
+}
+
+test "kit: Editor multiline chains wheel events at scroll boundaries and drags vertical scrollbar" {
+    const ChainScreen = struct {
+        storage: [512]u8 = undefined,
+        buf: Editor.TextBuffer = undefined,
+        outer_wheel_hits: u32 = 0,
+
+        pub fn run(s: *@This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{
+                .direction = .column,
+                .width = .{ .fixed = 240 },
+                .height = .{ .fixed = 120 },
+            });
+            defer element.box_end(ctx);
+            _ = try TextField.draw_textarea(ctx, @src(), &s.buf, .{
+                .tag = "chain_ed",
+                .lines = 3,
+                .width = .{ .fixed = 220 },
+            }, null, null);
+            for (ctx.frame_events()) |event| {
+                if (!event.handled and event.data == .wheel) s.outer_wheel_hits += 1;
+            }
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: ChainScreen = .{};
+    screen.buf = .init(&screen.storage);
+    try screen.buf.set("line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8");
+    _ = try t.settle(ctx, &screen);
+
+    const ed_box = try box_of(ctx, "chain_ed");
+    const vbar_box = try box_of(ctx, "editor_vbar");
+
+    // Already at bottom (caret at line 8): wheel down must NOT be consumed.
+    try t.push(.{ .wheel = .{ .position = ed_box.center(), .delta = .{ .x = 0, .y = 5 } } });
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(@as(u32, 1), screen.outer_wheel_hits);
+
+    // Drag vertical scrollbar thumb upward to reveal line 1.
+    const drag_start: metrics.Point = vbar_box.center();
+    const drag_end: metrics.Point = .{ .x = vbar_box.center().x, .y = ed_box.y + 4 };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = drag_start } });
+    try t.push(.{ .motion = .{ .button = .left, .position = drag_end } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = drag_end } });
+    _ = try t.settle(ctx, &screen);
+    try expect(std.mem.find(u8, t.recorded(), "\"line 1\"") != null);
+
+    // Already at top (line 1): wheel up must NOT be consumed.
+    const before_top_hits = screen.outer_wheel_hits;
+    try t.push(.{ .wheel = .{ .position = ed_box.center(), .delta = .{ .x = 0, .y = -5 } } });
+    _ = try t.settle(ctx, &screen);
+    try expect_equal(before_top_hits + 1, screen.outer_wheel_hits);
+}
+
+test "kit: Markdown Document code fence code_hbar drag scrolls horizontally without selection" {
+    const FenceScreen = struct {
+        doc: Markdown.Document = .{},
+        pub fn run(s: *@This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{
+                .direction = .column,
+                .width = .{ .fixed = 260 },
+                .height = .{ .fixed = 200 },
+            });
+            defer element.box_end(ctx);
+            s.doc.draw(gpa, ctx, 260, 200, .{ .wrap_lines = false }) catch |err| switch (err) {
+                error.OutOfMemory => unreachable,
+                else => |e| return e,
+            };
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: FenceScreen = .{};
+    defer screen.doc.deinit(gpa);
+    try screen.doc.set_source(
+        gpa,
+        "```zig\nconst very_long_identifier_name_that_exceeds_viewport_width = " ++
+            "1234567890;\n```\n",
+        &.{},
+    );
+    _ = try t.settle(ctx, &screen);
+    try t.push(.{ .motion = .{ .position = .{ .x = 80, .y = 40 } } });
+    _ = try t.settle(ctx, &screen);
+
+    const hbar = try box_of(ctx, "code_hbar");
+    const start: metrics.Point = .{ .x = hbar.x + 8, .y = hbar.center().y };
+    const dest: metrics.Point = .{ .x = start.x + 40, .y = start.y };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try t.push(.{ .motion = .{ .button = .left, .position = dest } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = dest } });
+    _ = try t.settle(ctx, &screen);
+
+    var scrolled = false;
+    var it = screen.doc.code_scrolls.valueIterator();
+    while (it.next()) |cs| {
+        if (cs.offset > 0) scrolled = true;
+    }
+    try expect(scrolled);
+    try expect(screen.doc.selection.anchor == null);
+}
+
+test "kit: Markdown Document tables render header code, fill, and hbar scroll" {
+    const TableScreen = struct {
+        doc: Markdown.Document = .{},
+        pub fn run(s: *@This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{
+                .direction = .column,
+                .width = .{ .fixed = 260 },
+                .height = .{ .fixed = 260 },
+            });
+            defer element.box_end(ctx);
+            s.doc.draw(gpa, ctx, 260, 260, .{}) catch |err| switch (err) {
+                error.OutOfMemory => unreachable,
+                else => |e| return e,
+            };
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: TableScreen = .{};
+    defer screen.doc.deinit(gpa);
+    try screen.doc.set_source(
+        gpa,
+        "| `HeaderCode` | ColTwo | ColThree | ColFour | " ++
+            "ColFive | ColSix | ColSeven | ColEight |\n" ++
+            "|---|---|---|---|---|---|---|---|\n" ++
+            "| val1 | val2 | val3 | val4 | val5 | val6 | val7 | val8 |\n",
+        &.{},
+    );
+    _ = try t.settle(ctx, &screen);
+
+    // Inline code in header renders without raw backticks and header row uses raised fill.
+    try expect(std.mem.find(u8, t.recorded(), "\"HeaderCode\"") != null);
+    try expect(std.mem.find(u8, t.recorded(), "`HeaderCode`") == null);
+    try expect(std.mem.find(u8, t.recorded(), "color=raised") != null);
+    try expect(std.mem.find(u8, t.recorded(), "color=surface") != null);
+
+    // Wide 8-column table scrolls horizontally via table_hbar drag without creating selection.
+    try t.push(.{ .motion = .{ .position = .{ .x = 80, .y = 30 } } });
+    _ = try t.settle(ctx, &screen);
+    const hbar = try box_of(ctx, "table_hbar");
+    const start: metrics.Point = .{ .x = hbar.x + 8, .y = hbar.center().y };
+    const dest: metrics.Point = .{ .x = start.x + 40, .y = start.y };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try t.push(.{ .motion = .{ .button = .left, .position = dest } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = dest } });
+    _ = try t.settle(ctx, &screen);
+
+    var scrolled = false;
+    var it = screen.doc.table_scrolls.valueIterator();
+    while (it.next()) |ts| {
+        if (ts.offset > 0) scrolled = true;
+    }
+    try expect(scrolled);
+    try expect(screen.doc.selection.anchor == null);
 }

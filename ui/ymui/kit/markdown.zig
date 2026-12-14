@@ -1152,19 +1152,30 @@ pub fn draw_table_copy_bar(
             ctx.capture == Clipboard.button_id(bar, markdown_src, .none));
     if (!card_hovered and !bar_hovered and !held and !copied) return .none;
     const gap = ctx.metrics.gap(.sm);
+    const chip_h = @min(bar_height, ctx.metrics.control_height(.compact));
+    const offset_y = @max(0, (bar_height - chip_h) * 0.5);
     var declaration = element.box_declaration(ctx, .{
-        .height = .{ .fixed = bar_height },
-        .fill = .surface,
+        .height = .{ .fixed = chip_h },
+        .padding_x = .xs,
+        .gap = .xs,
+        .fill = .raised,
+        .border = .thin,
+        .radius = .chip,
         .align_y = .center,
     });
     declaration.floating = .{
         .attach_to = .parent,
         .attach_points = .{ .element = .right_top, .parent = .right_top },
         .clip_to = .attached_parent,
-        .offset = .{ .x = -gap, .y = 0 },
+        .offset = .{ .x = -gap, .y = offset_y },
         .z_index = ctx.layer.z() + 1,
     };
-    try ctx.open(try ctx.make_id(table_copy_bar_src(), .none), declaration, .{ .color = .surface });
+    try ctx.open(try ctx.make_id(table_copy_bar_src(), .none), declaration, .{
+        .color = .raised,
+        .border = .thin,
+        .border_color = .border,
+        .radius = .chip,
+    });
     defer ctx.close();
     var action: TableCopyFormat = .none;
     if (try Clipboard.draw(ctx, csv_src, null, .{
@@ -1731,7 +1742,7 @@ const DocGrid = struct {
         }
         if (natural > width) {
             if (least >= width) {
-                for (widths, minimums) |*column, minimum| column.* = minimum * width / least;
+                for (widths, minimums) |*column, minimum| column.* = minimum;
             } else {
                 const share = (width - least) / (natural - least);
                 for (widths, minimums) |*column, minimum| {
@@ -2154,8 +2165,15 @@ fn doc_cell_runs(
     max_width: f32,
     buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
 ) []const text_wrap.Run {
-    if (head) return doc_plain_runs(bytes, .bold, buffer);
-    return doc_inline_runs(measure, scale, paths, bytes, max_width, buffer);
+    return doc_inline_runs_role(
+        measure,
+        scale,
+        paths,
+        bytes,
+        if (head) .bold else .ui,
+        max_width,
+        buffer,
+    );
 }
 
 const DocExtent = struct { natural: f32 = 0, word: f32 = 0 };
@@ -2208,6 +2226,7 @@ pub const Document = struct {
     grids: std.AutoHashMapUnmanaged(u32, DocGrid) = .empty,
     fence_wrap: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     code_scrolls: std.AutoHashMapUnmanaged(u32, markdown.CodeScroll) = .empty,
+    table_scrolls: std.AutoHashMapUnmanaged(u32, markdown.CodeScroll) = .empty,
     custom_entries: [CUSTOM_FENCE_MAX]CustomFenceEntry = undefined,
     custom_count: u16 = 0,
     custom_source: std.bit_set.Static(CUSTOM_FENCE_MAX) = .empty,
@@ -2218,7 +2237,7 @@ pub const Document = struct {
     layout_wrap: bool = false,
     laid_out: u32 = 0,
     last_list: Id = .none,
-    bar_grab: f32 = 0,
+    hbar_grab: f32 = 0,
     selection: DocSelection = .{},
     pending_web_buf: [PENDING_URL_BYTES_MAX]u8 = undefined,
     pending_web_len: u16 = 0,
@@ -2234,6 +2253,7 @@ pub const Document = struct {
         doc.grids.deinit(gpa);
         doc.fence_wrap.deinit(gpa);
         doc.code_scrolls.deinit(gpa);
+        doc.table_scrolls.deinit(gpa);
         doc.* = undefined;
     }
 
@@ -2245,12 +2265,14 @@ pub const Document = struct {
         doc.grids.clearRetainingCapacity();
         doc.fence_wrap.clearRetainingCapacity();
         doc.code_scrolls.clearRetainingCapacity();
+        doc.table_scrolls.clearRetainingCapacity();
         doc.custom_count = 0;
         doc.custom_source = .empty;
         doc.layout_valid = false;
         doc.layout_dirty = false;
         doc.laid_out = 0;
         doc.last_list = .none;
+        doc.hbar_grab = 0;
         doc.selection.clear();
         doc.pending_web_len = 0;
         doc.pending_source_len = 0;
@@ -2799,9 +2821,11 @@ pub const Document = struct {
                     ctx,
                     index,
                     window.end,
+                    width,
                     body_hash,
                     marks,
                     options,
+                    &sideways,
                 );
                 const tail = doc.doc_band(ctx, index);
                 try doc_vertical_gap(ctx, @src(), index, tail.after);
@@ -2989,8 +3013,8 @@ pub const Document = struct {
                     .view_width = gop.value_ptr.view_width,
                     .content_width = gop.value_ptr.content_width,
                 };
-                OverlayBar.drag(&doc.bar_grab, ctx, bar_id, target.box, &bar);
-                gop.value_ptr.offset = bar.offset;
+                OverlayBar.drag(&doc.hbar_grab, ctx, bar_id, target.box, &bar);
+                gop.value_ptr.clamp_offset(bar.offset);
                 doc.selection.add_skip(bar_id);
             }
             scroll = gop.value_ptr.*;
@@ -3105,9 +3129,11 @@ pub const Document = struct {
         ctx: *Context,
         first: u32,
         end: u32,
+        width: f32,
         body_hash: u64,
         marks: TextMarks,
         options: DocumentOptions,
+        sideways: *f32,
     ) DocumentError!u32 {
         const initial = doc.lines.items[first];
         const key = initial.block_start;
@@ -3121,6 +3147,55 @@ pub const Document = struct {
         }
         var total_h: f32 = 0;
         for (first..stop) |i| total_h += doc.doc_band(ctx, @intCast(i)).body;
+        const scrollable = width > 0 and grid.total > width + 0.5;
+        var view_tree: ?elements.Tree = null;
+        var shift_tree: ?elements.Tree = null;
+        var view_target: ?context.Target = null;
+        var view_hovered = false;
+        var table_bar_id: Id = .none;
+        var table_scroll: markdown.CodeScroll = .{
+            .view_width = width,
+            .content_width = grid.total,
+        };
+        var copy_anchor: Id = .none;
+        if (scrollable) {
+            const view_id = try ctx.make_id(@src(), .{ .number = first });
+            view_target = ctx.target_of(view_id);
+            view_hovered = if (view_target) |target| ctx.hovered(target) else false;
+            table_bar_id = try ctx.make_id(@src(), .none);
+            const gop = try doc.table_scrolls.getOrPutValue(gpa, key, .{});
+            gop.value_ptr.view_width = width;
+            gop.value_ptr.content_width = grid.total;
+            gop.value_ptr.clamp_offset(gop.value_ptr.offset);
+            if (view_hovered and sideways.* != 0) {
+                if (gop.value_ptr.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
+                sideways.* = 0;
+            }
+            if (view_target) |target| {
+                var bar: OverlayBar = .{
+                    .offset = gop.value_ptr.offset,
+                    .view_width = gop.value_ptr.view_width,
+                    .content_width = gop.value_ptr.content_width,
+                };
+                OverlayBar.drag(&doc.hbar_grab, ctx, table_bar_id, target.box, &bar);
+                gop.value_ptr.clamp_offset(bar.offset);
+                doc.selection.add_skip(table_bar_id);
+            }
+            table_scroll = gop.value_ptr.*;
+            view_tree = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().with_id(view_id).w(.{ .fixed = width }).h(.{ .fixed = total_h })
+                    .overflow_x_hidden(),
+            );
+            shift_tree = try elements.open(ctx).begin_and_close(
+                ctx,
+                div().w(.{ .fixed = width }).h(.{ .fixed = total_h })
+                    .child_offset(-table_scroll.offset, 0),
+            );
+            copy_anchor = view_id;
+        } else {
+            _ = doc.table_scrolls.remove(key);
+        }
         const card_id = try ctx.make_id(@src(), .{ .number = first });
         const card_hovered = try begin_table_card(
             ctx,
@@ -3129,16 +3204,22 @@ pub const Document = struct {
             total_h,
             grid.widths[0..columns],
         );
+        if (!scrollable) copy_anchor = card_id;
         var y: f32 = 0;
         for (first..stop) |i| {
             const pitch = doc.doc_band(ctx, @intCast(i)).body;
+            const head = i == first and initial.kind == .table_head;
             if (i != first) try draw_grid_rule(ctx, columns + i, 0, y, grid.total, scale);
             y += pitch;
+            if (head and stop == first + 1) {
+                try draw_grid_rule(ctx, columns + stop, 0, y - scale, grid.total, scale);
+            }
             var tree = elements.open(ctx);
             defer tree.close();
-            var line_box = try tree.begin(ctx, div().key(i).h(.{ .fixed = pitch }));
+            var row_el = div().key(i).w(.{ .fixed = grid.total }).h(.{ .fixed = pitch });
+            if (head) row_el = row_el.bg(.raised);
+            var line_box = try tree.begin(ctx, row_el);
             defer line_box.end(ctx);
-            const head = i == first and initial.kind == .table_head;
             const cells = markdown.table_cells(doc.line_bytes(doc.lines.items[i]));
             for (cells.values[0..cells.count], 0..) |cell, j| {
                 const col_id = try ctx.make_id(@src(), .{ .number = j });
@@ -3153,61 +3234,70 @@ pub const Document = struct {
                 for (doc.pieces.items[0..shown_lines], 0..) |piece, k| {
                     var piece_box = try text_box.begin(ctx, div().key(k)
                         .h(.{ .fixed = ctx.metrics.chat.body_line }).items_center());
-                    if (head) {
-                        const cell_text = shown[piece.start..piece.end];
-                        const base = @intFromPtr(doc.source.items.ptr);
-                        var slices: markdown.UnescapedPipeSlices = .{ .text = cell_text };
-                        var slice_index: usize = 0;
-                        while (slices.next()) |slice| : (slice_index += 1) {
-                            const lbl = try marks.label_id(ctx, @src(), slice, .{
-                                .key = .{ .number = slice_index },
-                                .role = .bold,
-                                .wrap = .none,
-                                .text_width = .advance,
-                            });
-                            const addr = @intFromPtr(slice.ptr);
-                            if (addr >= base and slice.len > 0) {
-                                doc.selection.add_run(.{
-                                    .box = lbl,
-                                    .start = @intCast(addr - base),
-                                    .end = @intCast(addr - base + slice.len),
-                                    .role = .bold,
-                                });
-                            }
-                        }
-                    } else {
-                        const mask = doc_path_mask(shown, piece.start, piece.end, options.paths);
-                        const link_opts: LinkOptions = .{
-                            .row_hash = body_hash,
-                            .body_base = @intFromPtr(doc.source.items.ptr),
-                            .list_clip = doc.last_list,
-                            .column_clip = col_id,
-                            .record_runs = true,
-                            .unescape_pipes = true,
-                            .file_chip_mask = mask,
-                        };
-                        var events: InlineEvents = .{};
-                        try draw_inline(
-                            ctx,
-                            shown,
-                            piece.start,
-                            piece.end,
-                            .text,
-                            marks,
-                            link_opts,
-                            &events,
-                        );
-                        doc.collect_inline_events(&events);
-                    }
+                    const mask = doc_path_mask(shown, piece.start, piece.end, options.paths);
+                    const link_opts: LinkOptions = .{
+                        .row_hash = body_hash,
+                        .body_base = @intFromPtr(doc.source.items.ptr),
+                        .list_clip = doc.last_list,
+                        .column_clip = col_id,
+                        .record_runs = true,
+                        .unescape_pipes = true,
+                        .file_chip_mask = mask,
+                    };
+                    var events: InlineEvents = .{};
+                    try draw_inline_role(
+                        ctx,
+                        shown,
+                        piece.start,
+                        piece.end,
+                        if (head) .bold else .ui,
+                        .text,
+                        marks,
+                        link_opts,
+                        &events,
+                    );
+                    doc.collect_inline_events(&events);
                     piece_box.end(ctx);
                 }
                 text_box.end(ctx);
+                try cell_box.lower(ctx, Gap.w(rich.TABLE_PAD_X * scale));
                 cell_box.end(ctx);
             }
         }
         const bar_h = ctx.metrics.chat.body_line + 2 * rich.TABLE_PAD_Y * scale;
-        doc.selection.add_skip(table_copy_bar_id(card_id));
-        switch (try draw_table_copy_bar(ctx, card_id, card_hovered, bar_h)) {
+        const bar_hovered = if (scrollable) view_hovered else card_hovered;
+        if (scrollable) {
+            end_table_card(ctx);
+            shift_tree.?.end(ctx);
+            doc.selection.add_skip(table_copy_bar_id(copy_anchor));
+            try doc.handle_table_copy(gpa, ctx, key, copy_anchor, bar_hovered, bar_h);
+            if (view_target) |target| {
+                const bar: OverlayBar = .{
+                    .offset = table_scroll.offset,
+                    .view_width = table_scroll.view_width,
+                    .content_width = table_scroll.content_width,
+                };
+                try OverlayBar.draw(ctx, table_bar_id, "table_hbar", target.box, view_hovered, bar);
+            }
+            view_tree.?.end(ctx);
+        } else {
+            doc.selection.add_skip(table_copy_bar_id(copy_anchor));
+            try doc.handle_table_copy(gpa, ctx, key, copy_anchor, bar_hovered, bar_h);
+            end_table_card(ctx);
+        }
+        return stop - 1;
+    }
+
+    fn handle_table_copy(
+        doc: *Document,
+        gpa: std.mem.Allocator,
+        ctx: *Context,
+        key: u32,
+        anchor: Id,
+        hovered: bool,
+        bar_h: f32,
+    ) DocumentError!void {
+        switch (try draw_table_copy_bar(ctx, anchor, hovered, bar_h)) {
             .none => {},
             .csv => {
                 const table_src = markdown.table_source(doc.source.items, key);
@@ -3218,8 +3308,6 @@ pub const Document = struct {
             },
             .markdown => try ctx.copy(markdown.table_source(doc.source.items, key)),
         }
-        end_table_card(ctx);
-        return stop - 1;
     }
 
     fn draw_custom_fence(
