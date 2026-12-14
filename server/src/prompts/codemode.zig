@@ -600,7 +600,8 @@ pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
     "- Batch reads: read{paths={\"a\",\"b\"}} (whole <=400L) or " ++
     "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs).\n" ++
-    "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", before|after=[=[...]=]}.\n" ++
+    "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", " ++
+    "before|after=[=[...]=]}.\n" ++
     "- Edit+Verify: edit{path=p, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=[...]=]}}, " ++
     "seen=true}; text(check{paths={p}}) -- 2-hex #tag from read{} only (else N); " ++
     "skip check on docs.\n" ++
