@@ -56,8 +56,10 @@ pub const LINE_PREVIEW_BYTES_MAX: usize = 240;
 const FFF_FILES_FETCH_MAX: u32 = 4096;
 /// Default deadline for in-process `libfff_c` queries (ms).
 const FFF_DEADLINE_MS: u64 = 5_000;
-
-/// Closed mode enum for unified `grep{}`.
+/// Minimum candidate files before splitting content/count scans across concurrent workers.
+const PARALLEL_FILES_MIN: usize = 16;
+/// Maximum concurrent worker tasks per `grep{}` scan.
+const PARALLEL_WORKERS_MAX: usize = 8;
 pub const GrepMode = enum {
     content,
     files,
@@ -1193,6 +1195,351 @@ fn lower_copy(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out;
 }
 
+const RawContentHit = struct {
+    line: u32,
+    col: u32,
+    text: []const u8,
+    before: []const ContextLine,
+    after: []const ContextLine,
+};
+
+const RawFileMatches = struct {
+    rel_path: []const u8,
+    hit_count: u32,
+    bytes: ?[]const u8,
+    hits: []const RawContentHit,
+};
+
+const ContentShard = struct {
+    keep_arena: std.heap.ArenaAllocator,
+    files: std.ArrayList(RawFileMatches) = .empty,
+    err: ?GrepError = null,
+
+    fn init(gpa: Allocator) ContentShard {
+        return .{ .keep_arena = .init(gpa) };
+    }
+
+    fn deinit(self: *ContentShard) void {
+        self.keep_arena.deinit();
+    }
+};
+
+fn dupe_context_lines(
+    arena: Allocator,
+    src: []const ContextLine,
+) Allocator.Error![]const ContextLine {
+    if (src.len == 0) return &.{};
+    const out = try arena.alloc(ContextLine, src.len);
+    for (src, 0..) |cl, i| {
+        out[i] = .{ .line = cl.line, .text = try arena.dupe(u8, cl.text) };
+    }
+    return out;
+}
+
+fn scan_content_shard(
+    shard: *ContentShard,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    slice: []const CandidateFile,
+    matcher: Matcher,
+    ignore_case: bool,
+    ctx_lines: u32,
+    max_rows: u32,
+) void {
+    scan_content_shard_inner(
+        shard,
+        scratch_gpa,
+        ctx,
+        root_dir,
+        slice,
+        matcher,
+        ignore_case,
+        ctx_lines,
+        max_rows,
+    ) catch |err| {
+        shard.err = err;
+    };
+}
+
+fn scan_content_shard_inner(
+    shard: *ContentShard,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    slice: []const CandidateFile,
+    matcher: Matcher,
+    ignore_case: bool,
+    ctx_lines: u32,
+    max_rows: u32,
+) GrepError!void {
+    const keep = shard.keep_arena.allocator();
+    var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer file_arena_state.deinit();
+    var match_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer match_arena_state.deinit();
+    var local_cache: regex.Cache = .init(scratch_gpa);
+    defer local_cache.deinit();
+    var collected_hits: u32 = 0;
+
+    for (slice) |cand| {
+        defer _ = file_arena_state.reset(.retain_capacity);
+        const file_arena = file_arena_state.allocator();
+        try check_limits(ctx);
+        const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => continue,
+            } orelse continue;
+
+        var file_hits_count: u32 = 0;
+        var file_raw: std.ArrayList(RawContentHit) = .empty;
+
+        if (matcher.can_scan_file()) {
+            var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);
+            var line_num: u32 = 1;
+            var counted_to: usize = 0;
+            while (scanner.next()) |hit| {
+                file_hits_count +|= 1;
+                if (collected_hits >= max_rows) continue;
+                collected_hits += 1;
+                line_num += @intCast(std.mem.count(u8, bytes[counted_to..hit.line_start], "\n"));
+                counted_to = hit.line_start;
+                const before = if (ctx_lines > 0)
+                    try collect_context_around(
+                        keep,
+                        bytes,
+                        hit.line_start,
+                        hit.raw_end,
+                        line_num,
+                        ctx_lines,
+                        true,
+                    )
+                else
+                    &[_]ContextLine{};
+                const after = if (ctx_lines > 0)
+                    try collect_context_around(
+                        keep,
+                        bytes,
+                        hit.line_start,
+                        hit.raw_end,
+                        line_num,
+                        ctx_lines,
+                        false,
+                    )
+                else
+                    &[_]ContextLine{};
+                try file_raw.append(keep, .{
+                    .line = line_num,
+                    .col = hit.col,
+                    .text = try keep.dupe(u8, hit.line_text),
+                    .before = before,
+                    .after = after,
+                });
+            }
+        } else {
+            if (!matcher.may_match(bytes, ignore_case)) continue;
+            const lines = try line_finder.split_lines(file_arena, bytes);
+            for (lines, 0..) |line_text, idx| {
+                if ((idx & 255) == 0) try check_limits(ctx);
+                defer _ = match_arena_state.reset(.retain_capacity);
+                const col = (try match_line(
+                    match_arena_state.allocator(),
+                    line_text,
+                    matcher,
+                    ignore_case,
+                    &local_cache,
+                )) orelse continue;
+                file_hits_count +|= 1;
+                if (collected_hits >= max_rows) continue;
+                collected_hits += 1;
+                const before = if (ctx_lines > 0)
+                    try collect_context(keep, lines, idx, ctx_lines, true)
+                else
+                    &[_]ContextLine{};
+                const after = if (ctx_lines > 0)
+                    try collect_context(keep, lines, idx, ctx_lines, false)
+                else
+                    &[_]ContextLine{};
+                try file_raw.append(keep, .{
+                    .line = @intCast(idx + 1),
+                    .col = col,
+                    .text = try keep.dupe(u8, line_text),
+                    .before = before,
+                    .after = after,
+                });
+            }
+        }
+        if (file_hits_count == 0) continue;
+        const kept_bytes: ?[]const u8 = if (file_raw.items.len > 0)
+            try keep.dupe(u8, bytes)
+        else
+            null;
+        try shard.files.append(keep, .{
+            .rel_path = cand.rel_path,
+            .hit_count = file_hits_count,
+            .bytes = kept_bytes,
+            .hits = file_raw.items,
+        });
+    }
+}
+
+fn run_content_mode_parallel(
+    arena: Allocator,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    pattern: []const u8,
+    matcher: Matcher,
+    ignore_case: bool,
+    ctx_lines: u32,
+    max_rows: u32,
+    out_budget: usize,
+) GrepError!GrepResult {
+    const worker_count: usize = @min(PARALLEL_WORKERS_MAX, @max(@as(usize, 2), candidates.len / 8));
+    var shards: [PARALLEL_WORKERS_MAX]ContentShard = undefined;
+    var inited: usize = 0;
+    defer for (shards[0..inited]) |*s| s.deinit();
+    for (0..worker_count) |i| {
+        shards[i] = .init(scratch_gpa);
+        inited += 1;
+    }
+
+    var jobs: Io.Group = .init;
+    const base_chunk = candidates.len / worker_count;
+    const rem = candidates.len % worker_count;
+    var offset: usize = base_chunk + @intFromBool(0 < rem);
+    const first_slice = candidates[0..offset];
+    for (1..worker_count) |i| {
+        const len = base_chunk + @intFromBool(i < rem);
+        const slice = candidates[offset .. offset + len];
+        offset += len;
+        jobs.concurrent(ctx.io, scan_content_shard, .{
+            &shards[i],
+            scratch_gpa,
+            ctx,
+            root_dir,
+            slice,
+            matcher,
+            ignore_case,
+            ctx_lines,
+            max_rows,
+        }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => {
+                scan_content_shard(
+                    &shards[i],
+                    scratch_gpa,
+                    ctx,
+                    root_dir,
+                    slice,
+                    matcher,
+                    ignore_case,
+                    ctx_lines,
+                    max_rows,
+                );
+                continue;
+            },
+        };
+    }
+    scan_content_shard(
+        &shards[0],
+        scratch_gpa,
+        ctx,
+        root_dir,
+        first_slice,
+        matcher,
+        ignore_case,
+        ctx_lines,
+        max_rows,
+    );
+    jobs.await(ctx.io) catch |err| switch (err) {
+        error.Canceled => {
+            ctx.io.recancel();
+            return error.Canceled;
+        },
+    };
+    for (shards[0..worker_count]) |s| {
+        if (s.err) |e| return e;
+    }
+
+    var rows: std.ArrayList(ContentRow) = .empty;
+    var unique: std.ArrayList([]const u8) = .empty;
+    var total_hits: u32 = 0;
+    var truncated = false;
+    var defs_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer defs_arena_state.deinit();
+
+    for (shards[0..worker_count]) |*s| {
+        for (s.files.items) |fm| {
+            total_hits +|= fm.hit_count;
+            try unique.append(arena, fm.rel_path);
+            if (rows.items.len >= max_rows) {
+                truncated = true;
+                continue;
+            }
+            defer _ = defs_arena_state.reset(.retain_capacity);
+            const entries: []const read_defs.Entry = if (fm.bytes) |b|
+                (try extract_entries(defs_arena_state.allocator(), ctx.finder, fm.rel_path, b)) orelse &.{}
+            else
+                &.{};
+            for (fm.hits) |h| {
+                if (rows.items.len >= max_rows) {
+                    truncated = true;
+                    break;
+                }
+                var sym_name: ?[]const u8 = null;
+                var sym_kind: ?[]const u8 = null;
+                if (read_defs.innermost(entries, h.line, false)) |enc| {
+                    sym_name = try arena.dupe(u8, enc.name);
+                    sym_kind = @tagName(enc.kind);
+                }
+                assert(h.col >= 1);
+                const role = hit_role.of(
+                    fm.rel_path,
+                    h.text,
+                    h.col - 1,
+                    entries,
+                    sym_name orelse "",
+                    h.line,
+                );
+                try rows.append(arena, .{
+                    .path = fm.rel_path,
+                    .line = h.line,
+                    .col = h.col,
+                    .text = try arena.dupe(u8, h.text),
+                    .symbol = sym_name,
+                    .kind = sym_kind,
+                    .role = role,
+                    .before = try dupe_context_lines(arena, h.before),
+                    .after = try dupe_context_lines(arena, h.after),
+                });
+            }
+            if (fm.hit_count > fm.hits.len) truncated = true;
+        }
+    }
+
+    const text = try format_content_text(
+        arena,
+        pattern,
+        rows.items,
+        total_hits,
+        unique.items.len,
+        ctx_lines,
+        out_budget,
+        &truncated,
+    );
+    return .{
+        .mode = .content,
+        .rows = .{ .content = rows.items },
+        .unique_paths = unique.items,
+        .total = total_hits,
+        .truncated = truncated,
+        .text = text,
+    };
+}
+
 fn run_content_mode(
     arena: Allocator,
     scratch_gpa: Allocator,
@@ -1208,6 +1555,21 @@ fn run_content_mode(
 ) GrepError!GrepResult {
     const pattern = req.pattern.?;
     const ctx_lines = @min(req.context, CONTEXT_MAX);
+    if (candidates.len >= PARALLEL_FILES_MIN) {
+        return run_content_mode_parallel(
+            arena,
+            scratch_gpa,
+            ctx,
+            root_dir,
+            candidates,
+            pattern,
+            matcher,
+            ignore_case,
+            ctx_lines,
+            max_rows,
+            out_budget,
+        );
+    }
 
     var rows: std.ArrayList(ContentRow) = .empty;
     var unique: std.ArrayList([]const u8) = .empty;
@@ -1406,6 +1768,201 @@ fn run_content_mode(
     };
 }
 
+const CountShard = struct {
+    keep_arena: std.heap.ArenaAllocator,
+    rows: std.ArrayList(CountRow) = .empty,
+    total_hits: u32 = 0,
+    err: ?GrepError = null,
+
+    fn init(gpa: Allocator) CountShard {
+        return .{ .keep_arena = .init(gpa) };
+    }
+
+    fn deinit(self: *CountShard) void {
+        self.keep_arena.deinit();
+    }
+};
+
+fn scan_count_shard(
+    shard: *CountShard,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    slice: []const CandidateFile,
+    matcher: Matcher,
+    ignore_case: bool,
+) void {
+    scan_count_shard_inner(
+        shard,
+        scratch_gpa,
+        ctx,
+        root_dir,
+        slice,
+        matcher,
+        ignore_case,
+    ) catch |err| {
+        shard.err = err;
+    };
+}
+
+fn scan_count_shard_inner(
+    shard: *CountShard,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    slice: []const CandidateFile,
+    matcher: Matcher,
+    ignore_case: bool,
+) GrepError!void {
+    const keep = shard.keep_arena.allocator();
+    var file_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer file_arena_state.deinit();
+    var match_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer match_arena_state.deinit();
+    var local_cache: regex.Cache = .init(scratch_gpa);
+    defer local_cache.deinit();
+
+    for (slice) |cand| {
+        defer _ = file_arena_state.reset(.retain_capacity);
+        const file_arena = file_arena_state.allocator();
+        try check_limits(ctx);
+        const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => continue,
+            } orelse continue;
+        var file_hits: u32 = 0;
+        if (matcher.can_scan_file()) {
+            var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);
+            while (scanner.next() != null) file_hits += 1;
+        } else {
+            if (!matcher.may_match(bytes, ignore_case)) continue;
+            const lines = try line_finder.split_lines(file_arena, bytes);
+            for (lines, 0..) |line_text, idx| {
+                if ((idx & 255) == 0) try check_limits(ctx);
+                defer _ = match_arena_state.reset(.retain_capacity);
+                const col_opt = try match_line(
+                    match_arena_state.allocator(),
+                    line_text,
+                    matcher,
+                    ignore_case,
+                    &local_cache,
+                );
+                if (col_opt != null) file_hits += 1;
+            }
+        }
+        if (file_hits == 0) continue;
+        shard.total_hits +|= file_hits;
+        try shard.rows.append(keep, .{ .path = cand.rel_path, .count = file_hits });
+    }
+}
+
+fn run_count_mode_parallel(
+    arena: Allocator,
+    scratch_gpa: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    matcher: Matcher,
+    ignore_case: bool,
+    max_rows: u32,
+    out_budget: usize,
+) GrepError!GrepResult {
+    const worker_count: usize = @min(PARALLEL_WORKERS_MAX, @max(@as(usize, 2), candidates.len / 8));
+    var shards: [PARALLEL_WORKERS_MAX]CountShard = undefined;
+    var inited: usize = 0;
+    defer for (shards[0..inited]) |*s| s.deinit();
+    for (0..worker_count) |i| {
+        shards[i] = .init(scratch_gpa);
+        inited += 1;
+    }
+
+    var jobs: Io.Group = .init;
+    const base_chunk = candidates.len / worker_count;
+    const rem = candidates.len % worker_count;
+    var offset: usize = base_chunk + @intFromBool(0 < rem);
+    const first_slice = candidates[0..offset];
+    for (1..worker_count) |i| {
+        const len = base_chunk + @intFromBool(i < rem);
+        const slice = candidates[offset .. offset + len];
+        offset += len;
+        jobs.concurrent(ctx.io, scan_count_shard, .{
+            &shards[i],
+            scratch_gpa,
+            ctx,
+            root_dir,
+            slice,
+            matcher,
+            ignore_case,
+        }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => {
+                scan_count_shard(
+                    &shards[i],
+                    scratch_gpa,
+                    ctx,
+                    root_dir,
+                    slice,
+                    matcher,
+                    ignore_case,
+                );
+                continue;
+            },
+        };
+    }
+    scan_count_shard(
+        &shards[0],
+        scratch_gpa,
+        ctx,
+        root_dir,
+        first_slice,
+        matcher,
+        ignore_case,
+    );
+    jobs.await(ctx.io) catch |err| switch (err) {
+        error.Canceled => {
+            ctx.io.recancel();
+            return error.Canceled;
+        },
+    };
+    for (shards[0..worker_count]) |s| {
+        if (s.err) |e| return e;
+    }
+
+    var rows: std.ArrayList(CountRow) = .empty;
+    var unique: std.ArrayList([]const u8) = .empty;
+    var total_hits: u32 = 0;
+    var truncated = false;
+    for (shards[0..worker_count]) |s| {
+        total_hits +|= s.total_hits;
+        for (s.rows.items) |row| {
+            try unique.append(arena, row.path);
+            if (rows.items.len < max_rows) {
+                try rows.append(arena, row);
+            } else {
+                truncated = true;
+            }
+        }
+    }
+
+    const text = try format_count_text(
+        arena,
+        rows.items,
+        total_hits,
+        unique.items.len,
+        out_budget,
+        &truncated,
+    );
+    return .{
+        .mode = .count,
+        .rows = .{ .count = rows.items },
+        .unique_paths = unique.items,
+        .total = total_hits,
+        .truncated = truncated,
+        .text = text,
+    };
+}
+
 fn run_count_mode(
     arena: Allocator,
     scratch_gpa: Allocator,
@@ -1418,6 +1975,19 @@ fn run_count_mode(
     max_rows: u32,
     out_budget: usize,
 ) GrepError!GrepResult {
+    if (candidates.len >= PARALLEL_FILES_MIN) {
+        return run_count_mode_parallel(
+            arena,
+            scratch_gpa,
+            ctx,
+            root_dir,
+            candidates,
+            matcher,
+            ignore_case,
+            max_rows,
+            out_budget,
+        );
+    }
     var rows: std.ArrayList(CountRow) = .empty;
     var unique: std.ArrayList([]const u8) = .empty;
     var total_hits: u32 = 0;
@@ -1427,7 +1997,6 @@ fn run_count_mode(
     var match_arena_state: std.heap.ArenaAllocator = .init(scratch_gpa);
     defer match_arena_state.deinit();
     for (candidates) |cand| {
-        defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
         const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
@@ -2862,4 +3431,69 @@ test "unified_grep: missing path surfaces missing.zig hints without leaking root
     try testing.expect(std.mem.find(u8, err_text, "Nearest folder that exists: src") != null);
     try testing.expect(std.mem.find(u8, err_text, "Close names there: router.zig") != null);
     try testing.expect(std.mem.find(u8, err_text, root_abs) == null);
+}
+
+test "unified_grep: parallel scan across 32 files preserves deterministic order and counts" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg");
+
+    for (0..32) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "pkg/f_{d:0>2}.zig", .{i}) catch unreachable;
+        var body_buf: [192]u8 = undefined;
+        const body = if (i % 3 == 0)
+            std.fmt.bufPrint(
+                &body_buf,
+                "// header {d}\npub fn hit_{d}() void {{}}\n// footer {d}\n",
+                .{ i, i, i },
+            ) catch unreachable
+        else
+            std.fmt.bufPrint(&body_buf, "// no match {d}\n", .{i}) catch unreachable;
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = body });
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root_abs };
+
+    // 1. Literal content search with context lines across > PARALLEL_FILES_MIN files.
+    const lit = try execute(arena, &ctx, .{
+        .pattern = "pub fn hit_",
+        .context = 1,
+    });
+    // i in 0..31 divisible by 3 -> 11 files: 0, 3, 6, ..., 30.
+    try testing.expectEqual(@as(u32, 11), lit.total);
+    try testing.expectEqual(@as(usize, 11), lit.unique_paths.len);
+    try testing.expectEqual(@as(usize, 11), lit.rows.content.len);
+    try testing.expectEqualStrings("pkg/f_00.zig", lit.rows.content[0].path);
+    try testing.expectEqualStrings("pkg/f_30.zig", lit.rows.content[10].path);
+    try testing.expectEqual(@as(usize, 1), lit.rows.content[0].before.len);
+    try testing.expectEqual(@as(usize, 1), lit.rows.content[0].after.len);
+
+    // 2. Regex content search with max_rows truncation preserves total_hits and unique_paths.
+    const rx = try execute(arena, &ctx, .{
+        .pattern = "hit_[0-9]+\\(",
+        .regex = true,
+        .max = 4,
+    });
+    try testing.expectEqual(@as(u32, 11), rx.total);
+    try testing.expectEqual(@as(usize, 11), rx.unique_paths.len);
+    try testing.expectEqual(@as(usize, 4), rx.rows.content.len);
+    try testing.expect(rx.truncated);
+    try testing.expectEqualStrings("pkg/f_00.zig", rx.rows.content[0].path);
+    try testing.expectEqualStrings("pkg/f_09.zig", rx.rows.content[3].path);
+
+    // 3. Count mode across 32 files preserves deterministic order and totals.
+    const cnt = try execute(arena, &ctx, .{
+        .pattern = "pub fn hit_",
+        .count = true,
+    });
+    try testing.expectEqual(@as(u32, 11), cnt.total);
+    try testing.expectEqual(@as(usize, 11), cnt.rows.count.len);
+    try testing.expectEqualStrings("pkg/f_00.zig", cnt.rows.count[0].path);
+    try testing.expectEqualStrings("pkg/f_30.zig", cnt.rows.count[10].path);
 }
