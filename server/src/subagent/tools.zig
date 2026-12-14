@@ -3089,8 +3089,16 @@ fn plan_create(
             .object => |obj| {
                 const stitle = if (obj.get("title")) |v| switch (v) {
                     .string => |s| s,
-                    else => return coordinator.refuse(arena, "plan: steps[{d}].title must be a string.", .{idx}),
-                } else return coordinator.refuse(arena, "plan: steps[{d}].title is required.", .{idx});
+                    else => return coordinator.refuse(
+                        arena,
+                        "plan: steps[{d}].title must be a string.",
+                        .{idx},
+                    ),
+                } else return coordinator.refuse(
+                    arena,
+                    "plan: steps[{d}].title is required.",
+                    .{idx},
+                );
                 const ssummary = if (obj.get("summary")) |v| switch (v) {
                     .string => |s| s,
                     else => "",

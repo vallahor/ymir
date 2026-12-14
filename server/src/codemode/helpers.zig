@@ -513,7 +513,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "who",     "needs", "uses",    "accept", "notes",    "skills", "checks",   "kind",
             "verdict", "text",  "what",    "why",    "evidence", "result", "decision",
         },
-        .usage = "plan{title=TITLE, steps={...}, summary?} or plan{step=N, state?, brief?, checks?} or plan{}",
+        .usage = "plan{title=TITLE, steps={...}, summary?} or " ++
+            "plan{step=N, state?, brief?, checks?} or plan{}",
         .returns = "{plan?, text}",
     },
 });

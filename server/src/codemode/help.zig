@@ -553,8 +553,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "accept?:string[], checks?:table[], notes?:string, action?:\"show\"|\"list\"|\"drop\"|" ++
         "\"decide\", plan?:integer} -> {plan?, text}: creates or updates a live session plan " ++
         "(persisted in planner.db and re-injected across folds)." },
-    .{ "console", "console.log(...) | .info(...) | .warn(...) | .error(...) | .debug(...) " ++
-        "-> nothing: prints values joined by a space." },
+    .{ "skill", "skill{load?:string | drop?:string | select?:string | deselect?:string} -> " ++
+        "text: loads, drops, selects, or deselects one named skill per call." },
     .{ "json", "json.encode(v) -> string; json.decode(s) -> value; json.array(t?) -> t; " ++
         "json.object(t?) -> t; json.null." },
     .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++

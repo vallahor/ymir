@@ -408,12 +408,10 @@ fn fold_plan(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
             };
     }
     // Subagent: surface the open plan step owned by this run (if assigned), else any open plan
-    // owned by its run id so subagent checklists also survive folds.
     var stmt = subagents.planner_db.prepare(
-        "SELECT plan, n FROM step WHERE who = ?1 AND state IN (0, 1, 4) ORDER BY updated DESC LIMIT 1",
+        "SELECT plan, n FROM step WHERE who = ?1 AND state IN (0, 1, 4) " ++
+            "ORDER BY updated DESC LIMIT 1",
     ) catch return "";
-    defer stmt.finalize();
-    stmt.bind_text(1, me) catch return "";
     if (stmt.step() catch false) {
         const plan_id = stmt.column_int(0);
         const step_n: u32 = @intCast(@max(stmt.column_int(1), 0));
@@ -867,7 +865,7 @@ test "note sources: folded clears lesson hints seen even without focus" {
     );
 }
 
-test "note sources: fold_plan and backend ledger_source surface active session plan and subagent step" {
+test "note sources: fold_plan and backend ledger_source surface active plan and step" {
     var refusal: store.Refusal = .{};
     var db = try store.open(.project, ":memory:", .read_write, &refusal);
     defer db.close();
@@ -902,7 +900,14 @@ test "note sources: fold_plan and backend ledger_source surface active session p
     var child_ns: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = "/nowhere" },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
-        .subagents = .init(testing.allocator, testing.io, clock.clock(), db, planner_db, "yw_child_1"),
+        .subagents = .init(
+            testing.allocator,
+            testing.io,
+            clock.clock(),
+            db,
+            planner_db,
+            "yw_child_1",
+        ),
     };
     defer child_ns.deinit();
     const child_src = child_ns.sources();

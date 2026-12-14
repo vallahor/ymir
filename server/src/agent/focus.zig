@@ -181,10 +181,7 @@ pub fn anchor_of(
             );
         }
         const trimmed_task = try normalize_anchor_lines(arena, task);
-        if (trimmed_task.len > 0 and
-            !std.mem.eql(u8, trimmed_task, anchor.title) and
-            !std.mem.eql(u8, trimmed_task, "task"))
-        {
+        if (trimmed_task.len > 0 and !std.mem.eql(u8, trimmed_task, anchor.title)) {
             try out.appendSlice(arena, "\n");
             try out.appendSlice(arena, trimmed_task);
         }
@@ -1090,7 +1087,7 @@ test "focus: the anchor preserves plan step criteria and multi-line goals, cut a
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
         "Plan P3 step 2: Parse (accept: tests pass; no leaks)",
-        try anchor_of(arena, "task", .{
+        try anchor_of(arena, "", .{
             .plan = 3,
             .step = 2,
             .title = "Parse",
@@ -1099,7 +1096,11 @@ test "focus: the anchor preserves plan step criteria and multi-line goals, cut a
     );
     try testing.expectEqualStrings(
         "Plan P3 step 2: Parse\nAlso handle UTF-8 boundaries.",
-        try anchor_of(arena, "Also handle UTF-8 boundaries.", .{ .plan = 3, .step = 2, .title = "Parse" }),
+        try anchor_of(arena, "Also handle UTF-8 boundaries.", .{
+            .plan = 3,
+            .step = 2,
+            .title = "Parse",
+        }),
     );
     try testing.expectEqualStrings(
         "First line.\nSecond.",

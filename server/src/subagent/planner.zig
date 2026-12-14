@@ -927,7 +927,8 @@ pub fn write_outline_of(out: *std.Io.Writer, plan: Plan, only: u32) std.Io.Write
 }
 
 /// Heading for host-written active plan blocks injected into compaction notes and handoffs.
-pub const FOLD_PLAN_HEAD = "Active plan (from planner.db, complete or resolve all open steps before finishing):";
+pub const FOLD_PLAN_HEAD =
+    "Active plan (from planner.db, complete or resolve all open steps before finishing):";
 
 const FOLD_PLANS_MAX: u32 = 2;
 

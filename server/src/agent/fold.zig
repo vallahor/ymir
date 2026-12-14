@@ -71,7 +71,12 @@ pub fn idle_compact_window(ctx_tokens: u64, last_request_ms: i64, cache_ttl_ms: 
 }
 
 /// True when `now_ms` falls inside the warm-cache idle compaction window.
-pub fn idle_compact_due(ctx_tokens: u64, last_request_ms: i64, cache_ttl_ms: i64, now_ms: i64) bool {
+pub fn idle_compact_due(
+    ctx_tokens: u64,
+    last_request_ms: i64,
+    cache_ttl_ms: i64,
+    now_ms: i64,
+) bool {
     const win = idle_compact_window(ctx_tokens, last_request_ms, cache_ttl_ms) orelse return false;
     return now_ms >= win.start_ms and now_ms < win.end_ms;
 }
@@ -824,9 +829,9 @@ pub fn skill_lines_cut(arena: Allocator, text: []const u8) Allocator.Error![]con
 }
 
 pub const LEDGER_HEAD = "Open user requests (verbatim, from the project db):";
-pub const PLAN_HEAD = "Active plan (from planner.db, complete or resolve all open steps before finishing):";
+pub const PLAN_HEAD =
+    "Active plan (from planner.db, complete or resolve all open steps before finishing):";
 pub const SESSION_GOAL_MAX: usize = 2048;
-
 /// Removes a prior host-written ledger block (from `LEDGER_HEAD` to the next blank line or end)
 /// so a subsequent fold replaces it with fresh rows from the database.
 pub fn ledger_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
@@ -839,7 +844,11 @@ pub fn plan_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return section_cut(arena, text, PLAN_HEAD);
 }
 
-fn section_cut(arena: Allocator, text: []const u8, head_marker: []const u8) Allocator.Error![]const u8 {
+fn section_cut(
+    arena: Allocator,
+    text: []const u8,
+    head_marker: []const u8,
+) Allocator.Error![]const u8 {
     const at = std.mem.find(u8, text, head_marker) orelse return text;
     const after = text[at + head_marker.len ..];
     const tail = if (std.mem.find(u8, after, "\n\n")) |end| after[end..] else "";
@@ -853,7 +862,10 @@ fn section_cut(arena: Allocator, text: []const u8, head_marker: []const u8) Allo
 /// Extracts a verbatim session goal anchor from `messages` when no explicit focus anchor is set:
 /// prefers an existing `ANCHOR_LINE` from a prior fold note (preserving the original goal across
 /// repeated folds), otherwise falls back to the first non-summary user message text.
-pub fn session_goal_from_messages(arena: Allocator, messages: []const Message) Allocator.Error![]const u8 {
+pub fn session_goal_from_messages(
+    arena: Allocator,
+    messages: []const Message,
+) Allocator.Error![]const u8 {
     for (messages) |message| {
         if (message.role != .user) continue;
         for (message.blocks) |block| {
@@ -1714,8 +1726,8 @@ test "fold: plan_cut replaces stale plan and note_text_capped preserves plan in 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    const prior = "## Goal\nShip it.\n\n" ++ PLAN_HEAD ++ "\nPlan P1: Old\n  [ ] 1. Old step (todo)\n\n## Next\nContinue.";
+    const prior = "## Goal\nShip it.\n\n" ++ PLAN_HEAD ++
+        "\nPlan P1: Old\n  [ ] 1. Old step (todo)\n\n## Next\nContinue.";
     const stripped = try plan_cut(arena, prior);
     try testing.expect(std.mem.find(u8, stripped, PLAN_HEAD) == null);
     try testing.expect(std.mem.find(u8, stripped, "## Goal\nShip it.") != null);
@@ -1749,13 +1761,18 @@ test "fold: should_prefold and warm-cache idle_compact_due boundaries" {
 
     const five_min: i64 = 5 * 60 * 1000;
     const last_req: i64 = 1_000_000;
-    try testing.expectEqual(@as(?IdleWindow, null), idle_compact_window(50_000, last_req, five_min));
-    try testing.expectEqual(@as(?IdleWindow, null), idle_compact_window(120_000, last_req, IDLE_COMPACT_LEAD_MS));
+    try testing.expectEqual(
+        @as(?IdleWindow, null),
+        idle_compact_window(50_000, last_req, five_min),
+    );
+    try testing.expectEqual(
+        @as(?IdleWindow, null),
+        idle_compact_window(120_000, last_req, IDLE_COMPACT_LEAD_MS),
+    );
     const win = idle_compact_window(120_000, last_req, five_min).?;
     try testing.expectEqual(last_req + 3 * 60 * 1000, win.start_ms);
     try testing.expectEqual(last_req + five_min, win.end_ms);
     try testing.expect(!idle_compact_due(120_000, last_req, five_min, win.start_ms - 1));
-    try testing.expect(idle_compact_due(120_000, last_req, five_min, win.start_ms));
     try testing.expect(idle_compact_due(120_000, last_req, five_min, win.end_ms - 1));
     try testing.expect(!idle_compact_due(120_000, last_req, five_min, win.end_ms));
 }

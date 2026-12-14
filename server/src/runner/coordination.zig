@@ -2166,8 +2166,9 @@ fn plan(
             "plan{title=..., steps={...}}, plan{step=N, state?, brief?}, or plan{}",
             err,
         );
-    const has_create = args.title != null or args.steps != null or
-        std.mem.eql(u8, args.action, "create");
+    const PlanAction = enum { create, step, entry, decide, show, list, drop, continuation };
+    const parsed_action = std.meta.stringToEnum(PlanAction, args.action);
+    const has_create = args.title != null or args.steps != null or parsed_action == .create;
     if (has_create) {
         const result = try coordination.coordinator.call(arena, .plan, args_json);
         if (result.failed) return result;
@@ -2177,14 +2178,18 @@ fn plan(
             .text = result.text,
         } });
     }
-    if (args.action.len > 0 and !std.mem.eql(u8, args.action, "step") and
-        !std.mem.eql(u8, args.action, "show"))
-    {
-        if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
-        coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
-        const result = try coordination.coordinator.call(arena, .plan, args_json);
-        if (result.failed) return result;
-        return with_text(arena, result, .{ .text = .{ .text = result.text } });
+    if (args.action.len > 0) {
+        const passthrough = if (parsed_action) |act| switch (act) {
+            .step, .show => false,
+            .create, .entry, .decide, .list, .drop, .continuation => true,
+        } else true;
+        if (passthrough) {
+            if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
+            coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
+            const result = try coordination.coordinator.call(arena, .plan, args_json);
+            if (result.failed) return result;
+            return with_text(arena, result, .{ .text = .{ .text = result.text } });
+        }
     }
     const has_step = fields.object.contains("step");
     const step = args.step orelse 0;
