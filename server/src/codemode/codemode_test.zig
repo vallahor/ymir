@@ -11043,7 +11043,11 @@ test "codemode run: failed expect=ok includes bounded output tail" {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             return .{ .text = self.err_out, .details_json = self.details, .failed = true };
         }
-        const VTABLE: catalog_module.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+        const VTABLE: catalog_module.Catalog.VTable = .{
+            .list = list,
+            .start = start,
+            .wait = wait,
+        };
     };
     var custom: Custom = .{ .err_out = err_out, .details = details };
     const cat: catalog_module.Catalog = .{ .context = &custom, .vtable = &Custom.VTABLE };
@@ -11054,7 +11058,10 @@ test "codemode run: failed expect=ok includes bounded output tail" {
         \\write{path="skipped.txt", content="x"}
     , .{ .stop = &stop });
     try testing.expect(out.failed);
-    try expect_has(out.text, "line 1: run failed (expected ok); write{path=\"skipped.txt\", content=\"x\"} not run");
+    try expect_has(
+        out.text,
+        "line 1: run failed (expected ok); write{path=\"skipped.txt\", content=\"x\"} not run",
+    );
     try expect_has(out.text, "FATAL_MARKER_AT_END: exit 1");
     try expect_has(out.text, "...");
 }
@@ -11098,7 +11105,11 @@ test "codemode run: wait{job=...} forwards to run{job=..., wait=...}" {
                 .failed = false,
             };
         }
-        const VTABLE: catalog_module.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+        const VTABLE: catalog_module.Catalog.VTable = .{
+            .list = list,
+            .start = start,
+            .wait = wait,
+        };
     };
     var custom: Custom = .{ .arena = arena };
     const cat: catalog_module.Catalog = .{ .context = &custom, .vtable = &Custom.VTABLE };

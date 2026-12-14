@@ -227,7 +227,9 @@ const Scan = struct {
             const key = unwrapped(ast, node.b);
             if (recv.kind == .global and recv.a == 0 and key.kind == .string) {
                 const recv_name = ast.name_text(recv.name);
-                if (std.meta.stringToEnum(Helper, recv_name) == .git and !scan.shadowed.contains(.git)) {
+                if (std.meta.stringToEnum(Helper, recv_name) == .git and
+                    !scan.shadowed.contains(.git))
+                {
                     const verb_name = ast.str_text(@intCast(key.v));
                     if (std.meta.stringToEnum(GitVerb, verb_name)) |verb| {
                         return .{ .git_verb = verb };

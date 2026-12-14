@@ -2465,7 +2465,7 @@ test "repo_query: files depth=1 emits no unknown-field note and prunes recursion
     const fx = try TestFixture.init(arena);
     defer fx.deinit();
     try TestFixture.write_file(fx.tmp.dir, "top.txt", "top\n");
-    // Create a large deep subtree under `big/` that would exhaust a small entry budget if descended.
+    // Create a large deep subtree under `big/` that would exhaust a small budget if descended.
     for (0..40) |i| {
         const sub = try std.fmt.allocPrint(arena, "big/nested/f_{d}.txt", .{i});
         try TestFixture.write_file(fx.tmp.dir, sub, "x\n");

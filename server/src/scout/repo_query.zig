@@ -1145,7 +1145,9 @@ fn execute_single(
             else
                 null;
             const prune_glob = entity == .files and has_prunable_glob(glob_pat);
-            const collected = if (entity == .files and !need_content and (max_depth != null or prune_glob))
+            const use_pruned = entity == .files and !need_content and
+                (max_depth != null or prune_glob);
+            const collected = if (use_pruned)
                 try collect_pruned_files_sources(
                     scout,
                     arena,
@@ -2856,7 +2858,8 @@ fn extract_where_max_depth(where_val: JsonValue) ?u32 {
             .eq, .le, .lte => json_nonneg_u32(entry.value_ptr.*),
             .lt => if (json_nonneg_u32(entry.value_ptr.*)) |n| (if (n > 0) n - 1 else 0) else null,
             .in, .one_of, .any_of => blk: {
-                if (entry.value_ptr.* != .array or entry.value_ptr.array.items.len == 0) break :blk null;
+                if (entry.value_ptr.* != .array) break :blk null;
+                if (entry.value_ptr.array.items.len == 0) break :blk null;
                 var m: u32 = 0;
                 for (entry.value_ptr.array.items) |item| {
                     const n = json_nonneg_u32(item) orelse break :blk null;
@@ -2865,7 +2868,8 @@ fn extract_where_max_depth(where_val: JsonValue) ?u32 {
                 break :blk m;
             },
             .between => blk: {
-                if (entry.value_ptr.* != .array or entry.value_ptr.array.items.len != 2) break :blk null;
+                if (entry.value_ptr.* != .array) break :blk null;
+                if (entry.value_ptr.array.items.len != 2) break :blk null;
                 break :blk json_nonneg_u32(entry.value_ptr.array.items[1]);
             },
             else => null,
