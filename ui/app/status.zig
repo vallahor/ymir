@@ -8,6 +8,7 @@ test {
 }
 
 const std = @import("std");
+const builtin = @import("builtin");
 const state_file = @import("state.zig");
 const status_format = @import("status_format.zig");
 const ymui = @import("ymui");
@@ -370,6 +371,39 @@ pub const Status = struct {
     terminal_focused: bool = true,
     /// The kind of front end: it gives the themes it lists and its default theme.
     host: themes.Host = .window,
+    /// Timestamp of the last live `statvfs` disk-space check (0 = never checked).
+    disk_check_at_ms: u64 = 0,
+    /// Most recently observed available bytes on the checked volume.
+    disk_free_bytes: ?u64 = null,
+
+    pub const DISK_CHECK_MS: u64 = 60_000;
+
+    /// Measures available bytes on the volume containing `path` using POSIX `statvfs` on
+    /// macOS and Linux, returning `null` gracefully on unsupported platforms or OS errors.
+    pub fn free_disk_bytes(path: []const u8) ?u64 {
+        if (Statvfs == void) return null;
+        if (path.len == 0 or path.len > std.fs.max_path_bytes) return null;
+        var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+        @memcpy(buffer[0..path.len], path);
+        buffer[path.len] = 0;
+        var facts: Statvfs = undefined;
+        if (statvfs(buffer[0..path.len :0], &facts) != 0) return null;
+        const unit: u64 = if (facts.frsize > 0) @intCast(facts.frsize) else @intCast(facts.bsize);
+        return std.math.mul(u64, @intCast(facts.bavail), unit) catch std.math.maxInt(u64);
+    }
+
+    /// Periodically samples live available disk space (at most once per `DISK_CHECK_MS`) for
+    /// feeding low-space toast observers (`toasts.observe_disk`). Returns the fresh byte count
+    /// only on frames where a new sample was taken.
+    pub fn poll_disk_free(status: *Status, now_ms: u64, path: []const u8) ?u64 {
+        if (status.disk_check_at_ms != 0 and now_ms -| status.disk_check_at_ms < DISK_CHECK_MS) {
+            return null;
+        }
+        status.disk_check_at_ms = if (now_ms == 0) 1 else now_ms;
+        const free = free_disk_bytes(path) orelse return null;
+        status.disk_free_bytes = free;
+        return free;
+    }
 
     pub fn set_runner_metrics(status: *Status, text: []const u8) void {
         const len = @min(text.len, status.runner_metrics_bytes.len);
@@ -392,8 +426,12 @@ pub const Status = struct {
             .usage = usage,
             .full_access_quiet = status.full_access_quiet,
             .full_access_highlight_s = status.full_access_highlight_s,
+            .disk_check_at_ms = status.disk_check_at_ms,
+            .disk_free_bytes = status.disk_free_bytes,
         };
     }
+
+    /// The theme in force: the host's `theme` setting when it is listed for this host, else the
     /// front end's default.
     pub fn theme(status: *const Status) themes.ThemeId {
         const default = themes.default_of(status.host);
@@ -1715,3 +1753,26 @@ test "status: thinking provider and backend model checks support antigravity" {
     const desc = mode_description_for(.auto, &status);
     try testing.expect(std.mem.find(u8, desc, "Antigravity") != null);
 }
+
+/// The head of `struct statvfs` (the C library's); `rest` covers the fields after it.
+const Statvfs = switch (builtin.os.tag) {
+    .linux => if (@sizeOf(c_ulong) == 8) extern struct {
+        bsize: c_ulong,
+        frsize: c_ulong,
+        blocks: u64,
+        bfree: u64,
+        bavail: u64,
+        rest: [16]u64,
+    } else void,
+    .macos => extern struct {
+        bsize: c_ulong,
+        frsize: c_ulong,
+        blocks: c_uint,
+        bfree: c_uint,
+        bavail: c_uint,
+        rest: [16]u64,
+    },
+    else => void,
+};
+
+extern "c" fn statvfs(path: [*:0]const u8, facts: *Statvfs) c_int;

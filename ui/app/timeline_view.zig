@@ -46,6 +46,7 @@ const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const Images = @import("Images.zig");
 const ImagePipeline = @import("ImagePipeline.zig");
+const mermaid = @import("mermaid.zig");
 const diff_view = @import("diff_view.zig");
 const DiffView = diff_view.DiffView;
 const mention_file = @import("mention.zig");
@@ -283,6 +284,7 @@ pub const LineKind = enum(u8) {
     table_body,
     rich_block,
     rich_failure,
+    mermaid_diagram,
     work,
     /// The one line of a tool call, a command or a file change.
     tool,
@@ -449,6 +451,8 @@ const RowLines = struct {
     user_full_lines: u32 = 0,
     /// Notice raw-error `Details` open state cached for this row.
     details_open: bool = false,
+    /// Dismissed error/warning notice state cached for this row.
+    dismissed: bool = false,
     /// The row ends a turn that changed files: the turn's card follows its lines.
     card: bool = false,
     /// What the lines take from the other rows of a script (`View.script_key`).
@@ -597,10 +601,12 @@ pub const Choices = struct {
     input_executed: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     diff_full: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    dismissed_notices: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     user_folds: timeline_layout.UserFoldState = .{},
     notice_open: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     card_folds: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     fence_wrap: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
+    mermaid_source: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
     output_scrolls: std.AutoHashMapUnmanaged(u32, OutputScroll) = .empty,
     code_scrolls: std.AutoHashMapUnmanaged(BlockKey, CodeScrollEntry) = .empty,
     pub fn exchange(choices: *Choices, view: *View) void {
@@ -622,6 +628,7 @@ pub const Choices = struct {
         choices.notice_open.deinit(gpa);
         choices.card_folds.deinit(gpa);
         choices.fence_wrap.deinit(gpa);
+        choices.mermaid_source.deinit(gpa);
         choices.output_scrolls.deinit(gpa);
         choices.code_scrolls.deinit(gpa);
     }
@@ -840,9 +847,14 @@ pub const View = struct {
     user_fold_clicked: bool = false,
     /// Per-row `Details` / `Hide details` toggle state for condensed error notices.
     notice_details_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// Per-row dismissed state for error and extension warning notices.
+    dismissed_notices: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    /// Per-fence Mermaid display override: true shows raw source, false/absent shows diagram.
+    mermaid_source: std.AutoHashMapUnmanaged(BlockKey, bool) = .empty,
+    /// Cached measured height for rendered inline Mermaid diagrams.
+    mermaid_heights: std.AutoHashMapUnmanaged(BlockKey, f32) = .empty,
     /// Self-contained timeline context menu (image chips and text selection).
     ctx_menu: ctx_menu.CtxMenu = .{},
-    /// Per user row with images: the height of its images shown under the bubble, in pixels.
     user_images_heights: std.AutoHashMapUnmanaged(u32, f32) = .empty,
     /// The inputs of the last `user_images_heights` measure: a new one measures again.
     user_images_key: u64 = 0,
@@ -867,17 +879,36 @@ pub const View = struct {
     rail_go: ?u32 = null,
     /// User prompt row index requested by clicking Retry on a failed turn.
     retry_row: ?u32 = null,
+    /// Message requested by clicking Fork here in a message footer.
+    fork_request: ?ForkRequest = null,
     /// Set when the user clicks "Set up a provider" inside the empty first-run timeline.
     setup_provider_clicked: bool = false,
     /// Per-session last-seen row counts persisted across `reset()` so background updates show
     session_seen: std.ArrayList(SessionSeen) = .empty,
+
+    pub const ForkRequest = struct {
+        row: u32,
+        id_bytes: [96]u8 = undefined,
+        id_len: u8 = 0,
+
+        pub fn id(self: *const ForkRequest) []const u8 {
+            return self.id_bytes[0..self.id_len];
+        }
+
+        fn from_row(row: RowView) ForkRequest {
+            var req: ForkRequest = .{ .row = row.index };
+            const n = @min(row.id.len, req.id_bytes.len);
+            @memcpy(req.id_bytes[0..n], row.id[0..n]);
+            req.id_len = @intCast(n);
+            return req;
+        }
+    };
 
     pub const SessionSeen = struct {
         id: [96]u8 = undefined,
         id_len: u8 = 0,
         rows: u32 = 0,
         at_s: i64 = 0,
-        /// The last record of the session (`View.next_cache_tick`).
         last_use: u64 = 0,
 
         fn slice(self: *const SessionSeen) []const u8 {
@@ -1146,6 +1177,13 @@ pub const View = struct {
         view.source_line = target.line;
     }
 
+    /// Consumes a pending per-message Fork here request once after the frame.
+    pub fn take_fork(view: *View) ?ForkRequest {
+        const req = view.fork_request;
+        view.fork_request = null;
+        return req;
+    }
+
     /// The command of a code block's Run, once after the frame: the app types it into a
     /// terminal.
     pub fn take_run(view: *View) ?[]const u8 {
@@ -1347,6 +1385,8 @@ pub const View = struct {
         view.session_seen.deinit(gpa);
         view.rail.users.deinit(gpa);
         view.fence_wrap.deinit(gpa);
+        view.mermaid_source.deinit(gpa);
+        view.mermaid_heights.deinit(gpa);
         view.code_scrolls.deinit(gpa);
         view.output_scrolls.deinit(gpa);
         view.clear_lua_displays(gpa);
@@ -1397,11 +1437,12 @@ pub const View = struct {
         view.restore_top = false;
         view.restore_anchor = false;
         view.fence_wrap.clearRetainingCapacity();
+        view.mermaid_source.clearRetainingCapacity();
+        view.mermaid_heights.clearRetainingCapacity();
         view.code_scrolls.clearRetainingCapacity();
         view.output_scrolls.clearRetainingCapacity();
         view.output_box_count = 0;
         view.fold_target_count = 0;
-        view.fold_targets_overflow = false;
         view.cite_len = 0;
         view.cite_action = .cite;
         view.open = .empty;
@@ -1424,8 +1465,9 @@ pub const View = struct {
         view.user_folds.clear();
         view.notice_open.clearRetainingCapacity();
         view.notice_details_open = .empty;
+        view.dismissed_notices = .empty;
         view.ctx_menu.destroy();
-        view.user_images_heights.clearRetainingCapacity();
+        view.fork_request = null;
         view.user_images_key = 0;
         view.open_image_len = 0;
         view.unseen_at = null;
@@ -1477,6 +1519,8 @@ pub const View = struct {
         try shift_map(usize, u8, gpa, &view.user_folds.steps, added);
         try shift_map(usize, void, gpa, &view.user_folds.opened, added);
         try shift_blocks(bool, gpa, &view.fence_wrap, added);
+        try shift_blocks(bool, gpa, &view.mermaid_source, added);
+        try shift_blocks(f32, gpa, &view.mermaid_heights, added);
         try shift_blocks(CodeScrollEntry, gpa, &view.code_scrolls, added);
         try view.flush_all_row_flags(gpa, null);
         try view.flush_turn_folds(gpa);
@@ -1486,12 +1530,13 @@ pub const View = struct {
             &view.open,         &view.groups_open,         &view.groups_touched,
             &view.calls_closed, &view.output_closed,       &view.output_full,
             &view.output_wrap,  &view.output_wrap_set,     &view.input_executed,
-            &view.diff_full,    &view.notice_details_open,
+            &view.diff_full,    &view.notice_details_open, &view.dismissed_notices,
         };
         for (sets) |set| shift_set(set, added);
         view.turn_folds_open = .empty;
         if (view.cursor) |row| view.cursor = row + added;
         if (view.retry_row) |row| view.retry_row = row + added;
+        if (view.fork_request) |*req| req.row += added;
         if (view.unseen_at) |at| view.unseen_at = at + added;
         for (&view.cite_sources) |*source| source.row += added;
         view.rows_seen += added;
@@ -2332,6 +2377,7 @@ pub const View = struct {
             .table_body,
             .rich_block,
             .rich_failure,
+            .mermaid_diagram,
             => false,
         };
     }
@@ -2956,6 +3002,7 @@ pub const View = struct {
             else
                 0,
             .details_open = row.kind == .notice and view.notice_details_open.isSet(index),
+            .dismissed = row.kind == .notice and view.dismissed_notices.isSet(index),
             .notice_open = if (row.automatic) view.notice_open.get(index) orelse 0 else 0,
             .card = turn_card.ends_turn(timeline, index, running),
             .script = view.script_key(timeline, row),
@@ -2972,9 +3019,9 @@ pub const View = struct {
             old.empty_response == fresh_key.empty_response and
             old.user_open == fresh_key.user_open and old.user_more == fresh_key.user_more and
             old.details_open == fresh_key.details_open and
+            old.dismissed == fresh_key.dismissed and
             old.notice_open == fresh_key.notice_open) return;
         // A script lists its calls and its last call ends with its output: the other rows
-        // of the script check their lines.
         if (script_of(timeline, row)) |script| view.check_from = @min(view.check_from, script);
         if (is_script(row)) view.check_from = @min(view.check_from, index + 1);
         if (index < view.starts_valid) view.invalidate_offset(view.line_starts.items[index]);
@@ -3207,6 +3254,7 @@ pub const View = struct {
             .notice => {
                 // The failed answer below says the same error with the retry count.
                 if (row.detail.notice.code == .retry_exhausted) return;
+                if (view.dismissed_notices.isSet(row.index)) return;
                 _ = try view.add(gpa, .{
                     .row = row.index,
                     .kind = .note,
@@ -3872,6 +3920,22 @@ pub const View = struct {
                                     lines = fence.after;
                                     continue;
                                 }
+                            }
+                        }
+                    }
+                    if (layout.pixel_scale > 0 and
+                        std.ascii.eqlIgnoreCase(first_word(language), "mermaid"))
+                    {
+                        const fence_key: BlockKey = .{ .row = row.index, .start = block_start };
+                        if (!(view.mermaid_source.get(fence_key) orelse false)) {
+                            if (lines.closed_fence(LINES_MAX)) |fence| {
+                                const from = lines.position;
+                                base.kind = .mermaid_diagram;
+                                base.start = from;
+                                base.len = fence.end - from;
+                                try view.cached.append(gpa, base);
+                                lines = fence.after;
+                                continue;
                             }
                         }
                     }
@@ -5327,11 +5391,15 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             b.body = s.action_line;
         },
         .rich_block => b.body = rich_height,
+        .mermaid_diagram => {
+            const key: BlockKey = .{ .row = line.row, .start = line.block_start };
+            const diagram_h = view.mermaid_heights.get(key) orelse (ctx.metrics.line * 8);
+            b.body = rich.FENCE_HEADER * scale + diagram_h + 2 * rich.FENCE_PAD_Y * scale;
+        },
         .table_head, .table_body => {
             const lines: f32 = @floatFromInt(@max(line.table_lines, 1));
             b.body = lines * s.body_line + 2 * rich.TABLE_PAD_Y * scale;
         },
-        // reference: src/gui/app_thinking.odin:42-52 (an open thought starts under its head)
         .note => b.after = if (!last and view.rows.items[line.row].thought) 0 else s.notice,
         .heading => {
             if (line.heading_level <= 3) b.body = s.heading_line[line.heading_level - 1];
@@ -5344,7 +5412,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     }
     const message = switch (line.kind) {
         .text, .list, .rule, .heading, .code, .language, .quote, .table_head, .table_body => true,
-        .rich_block, .rich_failure, .failure => true,
+        .rich_block, .rich_failure, .mermaid_diagram, .failure => true,
         else => false,
     };
     if (message) {
@@ -6376,6 +6444,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 view.rich_wheels.add(block.wheel);
                 break :body b;
             }
+            if (line.kind == .mermaid_diagram) {
+                try draw_mermaid_block(view, gpa, ctx, row, line, index, width);
+                break :body b;
+            }
             if (line.kind == .rich_failure) {
                 const failure: rich_block.Failure = .{
                     .info = line.rich.failure.info,
@@ -6598,6 +6670,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     if (shifted_rows) |content| content.end(ctx);
     if (window.end < count) {
+        if (!cells) {
+            if (ctx.box_of(outer)) |area_box| {
+                try draw_bottom_fade(ctx, area_box);
+            }
+        }
         if (try scroll_to_end(view, ctx, options.queued)) {
             view.cursor = null;
             view.follow_requested = true;
@@ -7125,8 +7202,38 @@ fn scroll_to_end(view: *View, ctx: *Context, queued: u32) Error!bool {
         if (pixels) pill = pill.popup_shadow();
         try tree.lower(ctx, pill);
     }
+    if (queued > 0) {
+        var tip_buf: [64]u8 = undefined;
+        const tip = if (queued == 1)
+            "1 queued message waiting at the bottom"
+        else
+            std.mem.print(&tip_buf, "{d} queued messages waiting at the bottom", .{queued}) catch
+                "Queued messages waiting at the bottom";
+        try ymui.Tooltip.new(id).text(tip).side(.above).show(ctx);
+    }
     ymui.Overlay.end(ctx);
     return hit.fired();
+}
+
+/// Subtle multi-step bottom gradient fade over the timeline tail when scrolled up.
+fn draw_bottom_fade(ctx: *Context, area: ymui.metrics.Rect) Error!void {
+    const total_h = @min(area.height * 0.25, ctx.metrics.line * 1.8);
+    if (total_h <= 1 or area.width <= 0) return;
+    const steps: usize = 6;
+    const step_h = total_h / @as(f32, @floatFromInt(steps));
+    const base_y = area.y + area.height - total_h;
+    const base_rgba = ctx.options.theme.rgba(.background);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    for (0..steps) |i| {
+        const frac = @as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(steps));
+        var rgba = base_rgba;
+        rgba.a = @intFromFloat(@round(frac * frac * 220.0));
+        try tree.lower(ctx, div().at(@src()).key(i).tag("timeline_bottom_fade")
+            .anchored().left(area.x).top(base_y + @as(f32, @floatFromInt(i)) * step_h)
+            .w(.{ .fixed = area.width }).h(.{ .fixed = step_h + 0.5 })
+            .fill_override(rgba));
+    }
 }
 
 fn first_word(text: []const u8) []const u8 {
@@ -7271,6 +7378,25 @@ fn draw_fence(
                     view.request_run(body);
                     ctx.refresh(@src());
                 },
+            }
+            if (!initial.input and std.ascii.eqlIgnoreCase(language, "mermaid") and
+                (mermaid.draw(ctx, body, .{}) catch null) != null)
+            {
+                const toggle_row = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                    .key(copy_key.number).w(.grow).pl(.md).pr(.md).pb(.xs)
+                    .justify_end().items_center());
+                defer toggle_row.end(ctx);
+                if (try ymui.Button.draw(ctx, @src(), "Show diagram", .{
+                    .key = copy_key,
+                    .variant = .subtle,
+                    .size = .compact,
+                    .icon = .eye,
+                })) {
+                    try view.mermaid_source.put(gpa, key, false);
+                    view.check_from = @min(view.check_from, row.index);
+                    view.rows.items[row.index].fence_changed = true;
+                    ctx.refresh(@src());
+                }
             }
             continue;
         }
@@ -8669,15 +8795,25 @@ fn message_footer(
         }
     }
     const copy_src = @src();
+    const link_src = @src();
     const layers_src = @src();
+    const fork_id = try ctx.make_id(@src(), .{ .number = row.index });
     const group_hit = try ctx.tab_stop(group, .field, 0);
     const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
     const held = ctx.capture != .none and
         (ctx.capture == ymui.Clipboard.button_id(footer_id, copy_src, .none) or
-            ctx.capture == ymui.Clipboard.button_id(footer_id, layers_src, .none));
-    if (!over and !group_hit.ring and !held) return;
+            ctx.capture == ymui.Clipboard.button_id(footer_id, link_src, .none) or
+            ctx.capture == ymui.Clipboard.button_id(footer_id, layers_src, .none) or
+            ctx.capture == fork_id);
+    const option_held = ctx.mods.alt;
+    if (!over and !group_hit.ring and !held) {
+        if (option_held and row.at_s != null) {
+            try draw_message_time(ctx, &footer, row.index, row.at_s, tz_offset_s);
+        }
+        return;
+    }
     const user = row.kind == .user_message;
-    if (user) try footer.lower(ctx, message_time(row.at_s, tz_offset_s));
+    if (user) try draw_message_time(ctx, &footer, row.index, row.at_s, tz_offset_s);
     // The reference trims the outer spaces first (app_msg_actions.odin:81-82).
     const trimmed = std.mem.trim(u8, copy_text(row), " \t\r\n\x0b\x0c");
     _ = try ymui.Clipboard.draw(ctx, copy_src, trimmed, .{
@@ -8687,7 +8823,6 @@ fn message_footer(
         .icon_size = .medium,
         .feedback = .beside_after,
         .gap = .md,
-        .tab = false,
     });
     if (!user) {
         if (timeline) |tl| {
@@ -8715,18 +8850,70 @@ fn message_footer(
             }
         }
     }
-    if (!user) try footer.lower(ctx, message_time(row.at_s, tz_offset_s));
+    if (!user) try draw_message_time(ctx, &footer, row.index, row.at_s, tz_offset_s);
+    var link_buf: [128]u8 = undefined;
+    const link_text = if (row.id.len > 0)
+        std.mem.print(&link_buf, "ymir://message/{s}", .{row.id}) catch "ymir://message"
+    else
+        std.mem.print(&link_buf, "ymir://message/row-{d}", .{row.index}) catch "ymir://message";
+    _ = try ymui.Clipboard.draw(ctx, link_src, link_text, .{
+        .tag = "copy_link",
+        .look = .plain_icon,
+        .side = height,
+        .icon = .link,
+        .icon_size = .medium,
+        .tooltip_text = "Copy link",
+        .tooltip_options = .{ .side = .above },
+        .feedback = .beside_after,
+        .gap = .md,
+        .tab = false,
+    });
+    {
+        const fork_hit = try ymui.element.interact(ctx, @src(), fork_id, .{ .tab = null });
+        const fork_color: ColorToken = if (fork_hit.hovered) .strong else .muted;
+        try footer.lower(ctx, div().with_id(fork_id).hit(fork_hit).tag("fork_here")
+            .semantic(.button).accessible_label("Fork here")
+            .w(.{ .fixed = height }).h(.{ .fixed = height })
+            .justify_center().items_center().rounded(.chip)
+            .bg(if (fork_hit.hovered) .hover else .none)
+            .child(kit.Icon.new(.git_branch).icon_size(.medium).text_color(fork_color)));
+        try ymui.Tooltip.new(fork_id).text("Fork here").side(.above).show(ctx);
+        if (fork_hit.fired()) {
+            view.fork_request = .from_row(row);
+            ctx.refresh(@src());
+        }
+    }
 }
-
-/// A square button `side` wide with a muted icon in its middle; the caller reads `id` first.
 fn icon_button_face(id: ymui.Id, side: f32, icon: ymui.command.Icon) Element {
     return div().with_id(id).semantic(.button).w(.{ .fixed = side }).h(.{ .fixed = side })
         .justify_center().items_center()
         .child(kit.Icon.new(icon).icon_size(.medium).text_color(.muted));
 }
 
-/// The message's local time "HH:MM"; `tz_offset_s` replaces the local offset.
-/// reference: src/gui/app_msg_actions.odin:89-91 (local_offset_s, then format_hm)
+/// The message's local time "HH:MM" with a full-timestamp tooltip "YYYY-MM-DD HH:MM:SS".
+/// reference: src/gui/app_msg_actions.odin:89-95
+fn draw_message_time(
+    ctx: *Context,
+    footer: *elements.Tree,
+    row_index: u32,
+    at_s: ?i64,
+    tz_offset_s: ?i64,
+) Error!void {
+    const seconds = at_s orelse return;
+    const offset = tz_offset_s orelse ymir_client.time.local_offset_s(seconds);
+    const local = seconds + offset;
+    const day_secs: u32 = @intCast(@mod(local, 24 * 60 * 60));
+    const hour: u16 = @intCast(day_secs / 3600);
+    const min: u16 = @intCast((day_secs % 3600) / 60);
+    const sec: u16 = @intCast(day_secs % 60);
+    const time_id = try ctx.make_id(@src(), .{ .number = row_index });
+    const short = elements.fmt_text("{d:0>2}:{d:0>2}", .{ hour, min });
+    try footer.lower(ctx, div().with_id(time_id).tag("message_time").items_center()
+        .child(small_text(short, .faint)));
+    var full_buf: [32]u8 = undefined;
+    const full = format_full_timestamp(&full_buf, local, hour, min, sec);
+    try ymui.Tooltip.new(time_id).text(full).side(.above).show(ctx);
+}
 fn message_time(at_s: ?i64, tz_offset_s: ?i64) Element {
     const seconds = at_s orelse return .none;
     const offset = tz_offset_s orelse ymir_client.time.local_offset_s(seconds);
@@ -8736,6 +8923,24 @@ fn message_time(at_s: ?i64, tz_offset_s: ?i64) Element {
     return small_text(time, .faint);
 }
 
+fn format_full_timestamp(buf: *[32]u8, local_s: i64, hour: u16, min: u16, sec: u16) []const u8 {
+    // Civil date from Unix days (Howard Hinnant's algorithm).
+    const z = @divFloor(local_s, 86_400) + 719_468;
+    const era = @divFloor(if (z >= 0) z else z - 146_096, 146_097);
+    const doe: u64 = @intCast(z - era * 146_097);
+    const yoe: u64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    const y: i64 = @as(i64, @intCast(yoe)) + era * 400;
+    const doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp: u64 = (5 * doy + 2) / 153;
+    const day: u64 = doy - (153 * mp + 2) / 5 + 1;
+    const month: u64 = if (mp < 10) mp + 3 else mp - 9;
+    const year: i64 = y + @as(i64, @intFromBool(month <= 2));
+    return std.mem.print(
+        buf,
+        "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}",
+        .{ year, month, day, hour, min, sec },
+    ) catch "";
+}
 const BUBBLE_INK: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
 
 /// The rows of a diff chip's card, and its width in logical pixels
@@ -9212,8 +9417,8 @@ fn draw_line(
                 try tree.lower(ctx, div().w(.{ .fixed = width }).child(icon_text(arrow)));
             }
         },
-        .user => unreachable, // A bubble holds all its visible lines.
-        .rich_block, .rich_failure => unreachable, // Drawn directly by the list.
+        // Drawn directly by the list.
+        .user, .rich_block, .rich_failure, .mermaid_diagram => unreachable,
         .quote => {
             try draw_md_quote(
                 marks,
@@ -9415,6 +9620,9 @@ fn draw_line(
             .notice => {
                 var err_buf: [512]u8 = undefined;
                 const condensed = timeline_layout.condense_error_notice(row.body, &err_buf);
+                const dismissible = condensed.has_details or
+                    row.detail.notice.level == .warning or
+                    row.detail.notice.level == .@"error";
                 if (condensed.has_details) {
                     const summary = elements.text(clip(condensed.summary)).text_color(.danger);
                     try tree.lower(ctx, summary.whitespace_nowrap());
@@ -9428,6 +9636,30 @@ fn draw_line(
                     };
                     const text = clip(if (part.len > 0) part else row.title);
                     try tree.lower(ctx, elements.text(text).text_color(color).whitespace_nowrap());
+                }
+                if (dismissible) {
+                    const dismiss_id = try ctx.make_id(@src(), .{ .number = row.index });
+                    view.selection.add_skip(dismiss_id);
+                    const hit = try ymui.element.interact(
+                        ctx,
+                        @src(),
+                        dismiss_id,
+                        .{ .tab = null },
+                    );
+                    const side = ctx.metrics.line;
+                    try tree.lower(ctx, div().with_id(dismiss_id).hit(hit).tag("dismiss_notice")
+                        .semantic(.button).accessible_label("Dismiss")
+                        .w(.{ .fixed = side }).h(.{ .fixed = side })
+                        .justify_center().items_center().rounded(.chip)
+                        .bg(if (hit.hovered) .hover else .none)
+                        .child(kit.Icon.new(.close).icon_size(.small)
+                        .text_color(if (hit.hovered) .strong else .muted)));
+                    try ymui.Tooltip.new(dismiss_id).text("Dismiss").side(.above).show(ctx);
+                    if (hit.fired()) {
+                        view.dismissed_notices.set(row.index);
+                        view.check_from = @min(view.check_from, row.index);
+                        ctx.refresh(@src());
+                    }
                 }
             },
             .mail => {
@@ -9443,7 +9675,6 @@ fn draw_line(
                 if (text.len > 0) try tree.lower(ctx, muted_text(text));
             },
             else => {
-                // A running thought reads "Thinking" or "Thinking for 12s" and ticks at 1 Hz; an
                 // ended thought reads "Thought" or "Thought for 12s" (app_thinking.odin:26-31).
                 const done_thinking = row.kind == .reasoning and !thought.live;
                 const live_thinking = row.kind == .reasoning and thought.live;
@@ -9728,7 +9959,9 @@ fn draw_line(
                     const silent = elements.text(silent_text).tag("tool_silent");
                     try tree.lower(ctx, small_text(silent, .warning));
                 }
-                if (row_hot) try tree.lower(ctx, message_time(row.at_s, draw_options.tz_offset_s));
+                if (row_hot or ctx.mods.alt) {
+                    try tree.lower(ctx, message_time(row.at_s, draw_options.tz_offset_s));
+                }
                 if (has_counts) {
                     // reference: src/gui/app_tools.odin:483-491 (the counts and their tip)
                     const gap = if (ctx.metrics.unit == .pixel) 6 * rich_scale(ctx) else 1;
@@ -10558,6 +10791,82 @@ fn draw_md_quote(
     try site.apply_events(ctx, diff, &events);
 }
 
+fn draw_mermaid_block(
+    view: *View,
+    gpa: Allocator,
+    ctx: *Context,
+    row: RowView,
+    line: Line,
+    index: u32,
+    width: f32,
+) Error!void {
+    const key: BlockKey = .{ .row = row.index, .start = line.block_start };
+    const body = row.body[line.start..][0..line.len];
+    const measured = mermaid.draw(ctx, body, .{}) catch {
+        // Unsupported or invalid diagram: fall back to raw fenced source code.
+        try view.mermaid_source.put(gpa, key, true);
+        view.check_from = @min(view.check_from, row.index);
+        view.rows.items[row.index].fence_changed = true;
+        ctx.refresh(@src());
+        return;
+    };
+    const prev_h = view.mermaid_heights.get(key) orelse 0;
+    if (@abs(prev_h - measured.height) > 0.5) {
+        try view.mermaid_heights.put(gpa, key, measured.height);
+        ctx.refresh(@src());
+    }
+    const scale = rich_scale(ctx);
+    const pad_x = rich.FENCE_PAD_X * scale;
+    const header_h = rich.FENCE_HEADER * scale;
+    const card = try ctx.make_id(@src(), .{ .number = index });
+    view.selection.add_skip(card);
+    const card_scope = try kit.Markdown.begin_fence_card(ctx, card, width);
+    defer card_scope.end(ctx);
+    const copy_key: ymui.id.Key = .{ .number = (@as(u64, row.index) << 32) | key.start };
+    {
+        var hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .key(copy_key.number).w(.grow).h(.{ .fixed = header_h })
+            .pl(.md).pr(.md).gap(.sm).items_center());
+        defer hdr.end(ctx);
+        try hdr.lower(ctx, file_icon(fence_icon("mermaid")));
+        try hdr.lower(ctx, small_text(elements.text("mermaid"), .muted));
+        try ymui.spacer(ctx, @src(), copy_key);
+        if (try ymui.Button.draw(ctx, @src(), "Show source", .{
+            .key = copy_key,
+            .tag = "mermaid_toggle",
+            .size = .compact,
+            .icon = .eye,
+        })) {
+            try view.mermaid_source.put(gpa, key, true);
+            view.check_from = @min(view.check_from, row.index);
+            view.rows.items[row.index].fence_changed = true;
+            ctx.refresh(@src());
+        }
+        _ = try ymui.Clipboard.draw(ctx, @src(), body, .{
+            .key = copy_key,
+            .tag = "copy_mermaid",
+            .look = .plain_icon,
+            .icon_size = .small,
+            .feedback = .beside_before,
+        });
+    }
+    const canvas = ymui.canvas_begin(ctx, @src(), .{
+        .key = copy_key,
+        .tag = "timeline_mermaid",
+        .label = "Mermaid diagram",
+        .height = .{ .fixed = measured.height },
+    }) catch |err| switch (err) {
+        error.CanvasFull, error.InvalidGeometry, error.OutOfMemory => return error.CommandsFull,
+        else => |rest| return rest,
+    };
+    defer ymui.canvas_end(ctx);
+    const draw_w = @max(1, width - 2 * pad_x);
+    _ = mermaid.draw(ctx, body, .{ .canvas = canvas, .width = draw_w }) catch |err| switch (err) {
+        error.Unsupported, error.InvalidDiagram, error.DiagramTooLarge => {},
+        else => |rest| return rest,
+    };
+}
+
 fn draw_md_list(
     marks: Marks,
     ctx: *Context,
@@ -10585,7 +10894,6 @@ fn draw_md_list(
     );
     try site.apply_events(ctx, diff, &events);
 }
-
 /// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
 /// side: code in mono, bold text in bold, a link underlined with its target.
 fn draw_inline(

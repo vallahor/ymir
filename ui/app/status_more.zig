@@ -19,7 +19,8 @@ pub const UsageScope = enum(u8) { session, project };
 pub const UsageFetch = enum(u8) { idle, requested, loading, ready, failed, no_session };
 /// Top models displayed in the status Usage popover.
 pub const USAGE_MODELS_MAX = 4;
-
+/// Segments displayed in the status Payload inspector popover.
+pub const PAYLOAD_SEGMENTS_MAX = 8;
 fn Text(comptime capacity: u16) type {
     return struct {
         const Self = @This();
@@ -70,6 +71,23 @@ pub const UsageSnapshot = struct {
     models_len: u8 = 0,
 };
 
+pub const PayloadSegment = struct {
+    label: Text(48) = .{},
+    bytes: u64 = 0,
+    tokens: u64 = 0,
+    preview: Text(160) = .{},
+};
+
+pub const PayloadSnapshot = struct {
+    model: Text(64) = .{},
+    provider: Text(32) = .{},
+    total_bytes: u64 = 0,
+    total_tokens: u64 = 0,
+    segments: [PAYLOAD_SEGMENTS_MAX]PayloadSegment = @splat(.{}),
+    segments_len: u8 = 0,
+    raw_preview: Text(1024) = .{},
+};
+
 opener: ymui.Id = .none,
 card: ymui.Id = .none,
 list: ymui.Id = .none,
@@ -80,6 +98,13 @@ viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
 plugins_open: bool = false,
 usage_open: bool = false,
+payload_open: bool = false,
+payload_ready: bool = false,
+payload_requested: bool = false,
+payload_data: PayloadSnapshot = .{},
+payload_height: f32 = 0,
+payload_rev: u32 = 0,
+payload_drawn_rev: u32 = 0,
 usage_scope: UsageScope = .session,
 usage_fetch: UsageFetch = .idle,
 usage_data: UsageSnapshot = .{},
@@ -90,7 +115,6 @@ usage_rev: u32 = 0,
 usage_drawn_rev: u32 = 0,
 open_usage_settings: ?UsageScope = null,
 requested: bool = false,
-
 pub const Action = enum {
     none,
     opened,
@@ -140,6 +164,15 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                     }
                     continue;
                 }
+                if (menu.payload_open) {
+                    if (key.code == .escape) {
+                        menu.payload_open = false;
+                        menu.list = .none;
+                        ctx.focus_from_keyboard(menu.opener, @src());
+                        ctx.refresh(@src());
+                    }
+                    continue;
+                }
                 if (menu.plugins_open) {
                     if (activate) {
                         ctx.drop_presses(@src());
@@ -155,7 +188,6 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                 }
                 if (key.code == .right and !list_open) {
                     menu.plugins_open = true;
-                    ctx.refresh(@src());
                     continue;
                 }
                 if (key.code != .escape and !(ready and activate)) continue;
@@ -187,9 +219,56 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
 }
 
 pub fn close(menu: *StatusMore) void {
-    menu.* = .{ .opener = menu.opener };
+    menu.* = .{
+        .opener = menu.opener,
+        .payload_ready = menu.payload_ready,
+        .payload_data = menu.payload_data,
+        .payload_rev = menu.payload_rev,
+    };
 }
 
+/// Returns true once when the Payload popover was opened and needs fresh last-request data.
+pub fn take_payload_fetch(menu: *StatusMore) bool {
+    if (!menu.payload_requested) return false;
+    menu.payload_requested = false;
+    return true;
+}
+
+/// Stores a structured last-request payload snapshot without heap allocations.
+pub fn set_payload(menu: *StatusMore, snap: PayloadSnapshot) void {
+    menu.payload_data = snap;
+    menu.payload_ready = true;
+    menu.payload_requested = false;
+    menu.invalidate_payload_layout();
+}
+
+/// Stores a raw JSON last-request payload preview without heap allocations.
+pub fn set_payload_json(
+    menu: *StatusMore,
+    model: []const u8,
+    provider: []const u8,
+    raw_json: []const u8,
+) void {
+    var snap: PayloadSnapshot = .{
+        .total_bytes = raw_json.len,
+    };
+    snap.model.set(model);
+    snap.provider.set(provider);
+    snap.raw_preview.set(raw_json);
+    menu.set_payload(snap);
+}
+
+pub fn clear_payload(menu: *StatusMore) void {
+    menu.payload_data = .{};
+    menu.payload_ready = false;
+    menu.payload_requested = false;
+    menu.invalidate_payload_layout();
+}
+
+fn invalidate_payload_layout(menu: *StatusMore) void {
+    menu.payload_height = 0;
+    menu.payload_rev +%= 1;
+}
 /// Returns the scope to fetch once when the Usage popover needs fresh data.
 pub fn take_usage_fetch(menu: *StatusMore) ?UsageScope {
     if (menu.usage_fetch != .requested) return null;
@@ -560,7 +639,7 @@ pub fn draw_bar(
     var choice: ?Choice = null;
     inline for (std.enums.values(Tab), 0..) |tab, i| {
         const id = try ctx.make_id(@src(), .{ .number = i });
-        const usable = tab == .plugins or tab == .usage or
+        const usable = tab == .plugins or tab == .usage or tab == .payload or
             (tab == .skills and availability == .ready);
         const hit = try ymui.element.interact(ctx, @src(), id, .{ .disabled = !usable });
         if (hit.fired()) {
@@ -568,23 +647,35 @@ pub fn draw_bar(
                 .skills => {
                     menu.plugins_open = false;
                     menu.usage_open = false;
+                    menu.payload_open = false;
                     if (picker.shown) picker.close() else picker.open();
                 },
                 .plugins => {
                     picker.close();
                     menu.usage_open = false;
+                    menu.payload_open = false;
                     menu.plugins_open = !menu.plugins_open;
                 },
                 .usage => {
                     picker.close();
                     menu.plugins_open = false;
+                    menu.payload_open = false;
                     menu.usage_open = !menu.usage_open;
                     if (menu.usage_open) {
                         menu.usage_fetch = .requested;
                         menu.invalidate_usage_layout();
                     }
                 },
-                .payload => unreachable,
+                .payload => {
+                    picker.close();
+                    menu.plugins_open = false;
+                    menu.usage_open = false;
+                    menu.payload_open = !menu.payload_open;
+                    if (menu.payload_open) {
+                        if (!menu.payload_ready) menu.payload_requested = true;
+                        menu.invalidate_payload_layout();
+                    }
+                },
             }
             ctx.refresh(@src());
         }
@@ -592,7 +683,7 @@ pub fn draw_bar(
             .skills => picker.shown,
             .plugins => menu.plugins_open,
             .usage => menu.usage_open,
-            .payload => false,
+            .payload => menu.payload_open,
         };
         const hot = hit.hovered or hit.ring;
         const chip_box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).hit(hit)
@@ -609,8 +700,7 @@ pub fn draw_bar(
                     "Loading skills…"
                 else
                     "No skills found for this project (Settings → Skills)",
-                .plugins, .usage => unreachable,
-                .payload => "Payload inspection is not available in this client",
+                .plugins, .usage, .payload => unreachable,
             })
             .side(.above)
             .show(ctx);
@@ -636,6 +726,9 @@ pub fn draw_bar(
     }
     if (menu.usage_open) {
         try menu.draw_usage(ctx, row, x + width / 2, bar_top);
+    }
+    if (menu.payload_open) {
+        try menu.draw_payload(ctx, row, x + width / 2, bar_top);
     }
     return choice;
 }
@@ -890,6 +983,162 @@ fn draw_usage(
     })) {
         menu.open_usage_settings = menu.usage_scope;
         ctx.refresh(@src());
+    }
+}
+
+/// Anchored Payload inspector popover above the More bar showing the last request payload.
+fn draw_payload(
+    menu: *StatusMore,
+    ctx: *Context,
+    row: ymui.metrics.Rect,
+    center_x: f32,
+    bar_top: f32,
+) Error!void {
+    const Rule = ymui.components.Rule;
+    const width = @min(row.width, ctx.metrics.line * 18);
+    const est_height: f32 = if (menu.payload_drawn_rev == menu.payload_rev and
+        menu.payload_height > 0)
+        menu.payload_height
+    else if (menu.payload_ready)
+        ctx.metrics.line * (7.5 + @as(f32, @floatFromInt(menu.payload_data.segments_len)) * 1.8)
+    else
+        ctx.metrics.line * 4.5;
+    const x = std.math.clamp(center_x - width / 2, row.x, @max(row.x, row.x + row.width - width));
+    const y = @max(0, bar_top - ctx.metrics.gap(.sm) - est_height);
+    const card = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+        .anchored().left(x).top(y).layer(.menu).popup_shadow().semantic(.group)
+        .tag("status_payload").flex_col().w(.{ .fixed = width }).p(.md).gap(.sm)
+        .bg(.surface).border(.thin).border_color(.border_focus).rounded(.card));
+    defer card.end(ctx);
+    menu.list = card.id;
+
+    if (menu.payload_drawn_rev != menu.payload_rev) {
+        menu.payload_drawn_rev = menu.payload_rev;
+        ctx.refresh(@src());
+    } else if (ctx.box_of(menu.list)) |solved| {
+        if (solved.height > 0 and @abs(menu.payload_height - solved.height) > 0.5) {
+            menu.payload_height = solved.height;
+            ctx.refresh(@src());
+        }
+    } else ctx.refresh(@src());
+
+    {
+        const hdr = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+            .flex_row().w(.grow).items_center().gap(.sm));
+        defer hdr.end(ctx);
+        _ = try ymui.label(ctx, @src(), "Last request payload", .{
+            .role = .bold,
+            .color = .strong,
+        });
+        if (menu.payload_ready and menu.payload_data.raw_preview.len > 0) {
+            _ = try ymui.Clipboard.draw(ctx, @src(), menu.payload_data.raw_preview.get(), .{
+                .tag = "status_payload_copy",
+                .look = .plain_icon,
+                .icon_size = .small,
+                .tooltip_text = "Copy payload",
+                .tooltip_options = .{ .side = .above },
+                .feedback = .beside_before,
+            });
+        }
+    }
+
+    try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+
+    if (!menu.payload_ready) {
+        _ = try ymui.label(ctx, @src(), "No request payload recorded yet", .{
+            .tag = "status_payload_empty",
+            .role = .small,
+            .color = .muted,
+        });
+        return;
+    }
+
+    const d = menu.payload_data;
+    var a: [format.TEXT_MAX]u8 = undefined;
+    var meta: Text(160) = .{};
+    if (d.model.len > 0) {
+        if (d.provider.len > 0) {
+            meta.print("{s} · {s}", .{ d.provider.get(), d.model.get() });
+        } else {
+            meta.set(d.model.get());
+        }
+        _ = try ymui.label(ctx, @src(), meta.get(), .{
+            .tag = "status_payload_model",
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
+    var bytes_buf: Text(48) = .{};
+    format_payload_bytes(&bytes_buf, d.total_bytes);
+    if (d.total_tokens > 0) {
+        meta.print("{s} · {s} tokens", .{ bytes_buf.get(), format.tokens(&a, d.total_tokens) });
+    } else {
+        meta.set(bytes_buf.get());
+    }
+    try draw_usage_kv(ctx, @src(), "Size", meta.get(), "status_payload_size", .strong);
+
+    if (d.segments_len > 0) {
+        try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+        for (d.segments[0..d.segments_len], 0..) |seg, at| {
+            var tag_buf: Text(32) = .{};
+            tag_buf.print("status_payload_seg_{d}", .{at});
+            var seg_bytes: Text(48) = .{};
+            format_payload_bytes(&seg_bytes, seg.bytes);
+            var val_buf: Text(64) = .{};
+            if (seg.tokens > 0) {
+                val_buf.print("{s} · {s}", .{ seg_bytes.get(), format.tokens(&a, seg.tokens) });
+            } else {
+                val_buf.set(seg_bytes.get());
+            }
+            const key: ymui.id.Key = .{ .number = at };
+            const row_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .key(at).tag(tag_buf.get()).flex_col().w(.grow).gap(.xs));
+            {
+                const top = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                    .key(at).flex_row().w(.grow).items_center().gap(.sm));
+                defer top.end(ctx);
+                _ = try ymui.label(ctx, @src(), seg.label.get(), .{
+                    .key = key,
+                    .role = .small,
+                    .color = .text,
+                    .wrap = .none,
+                });
+                try ymui.spacer(ctx, @src(), key);
+                _ = try ymui.label(ctx, @src(), val_buf.get(), .{
+                    .key = key,
+                    .role = .small,
+                    .color = .muted,
+                    .wrap = .none,
+                });
+            }
+            if (seg.preview.len > 0) {
+                _ = try ymui.label(ctx, @src(), seg.preview.get(), .{
+                    .key = key,
+                    .role = .mono,
+                    .color = .faint,
+                    .wrap = .none,
+                });
+            }
+            row_box.end(ctx);
+        }
+    } else if (d.raw_preview.len > 0) {
+        try Rule.put_h(ctx, @src(), Rule.hairline(ctx));
+        _ = try ymui.label(ctx, @src(), d.raw_preview.get(), .{
+            .tag = "status_payload_raw",
+            .role = .mono,
+            .color = .muted,
+        });
+    }
+}
+
+fn format_payload_bytes(out: *Text(48), bytes: u64) void {
+    if (bytes >= 1024 * 1024) {
+        out.print("{d:.1} MB", .{@as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0)});
+    } else if (bytes >= 1024) {
+        out.print("{d:.1} KB", .{@as(f64, @floatFromInt(bytes)) / 1024.0});
+    } else {
+        out.print("{d} B", .{bytes});
     }
 }
 

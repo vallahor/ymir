@@ -939,6 +939,20 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
             files.body.first = @intFromFloat(@round(vbar.offset));
         }
     }
+    const indent_step: u32 = if (pixel)
+        detect_indent_step(files.source.items, files.lines.items)
+    else
+        4;
+    const match_ident = if (pixel) selected_identifier(files) else null;
+    const code_left = visible.x + code_x;
+    const code_right = hbar_box.x + hbar_box.width;
+    const scale = ctx.metrics.line / 20;
+    const guide_w = @max(1, @round(scale));
+    var guide_rgba = ctx.options.theme.rgba(.border);
+    guide_rgba.a = 72;
+    var match_rgba = ctx.options.theme.rgba(.accent);
+    match_rgba.a = 52;
+
     var y: f32 = 0;
     var drawn: u32 = 0;
     for (files.body.first..count) |line| {
@@ -965,6 +979,41 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
             active,
             percent,
         );
+        if (pixel and list_target != null and code_right > code_left) {
+            const row_y = visible.y + y;
+            try draw_indent_guides(
+                ctx,
+                files.source.items,
+                files.lines.items,
+                row,
+                raw_line,
+                indent_step,
+                code_left,
+                code_right,
+                row_y,
+                g.pitch,
+                g.advance,
+                files.scroll_x,
+                guide_w,
+                guide_rgba,
+            );
+            if (match_ident) |ident| {
+                try draw_ident_matches(
+                    ctx,
+                    row,
+                    raw_line,
+                    ident,
+                    files.body.selection,
+                    code_left,
+                    code_right,
+                    row_y,
+                    g.pitch,
+                    g.advance,
+                    files.scroll_x,
+                    match_rgba,
+                );
+            }
+        }
         y += g.pitch;
         y += try files.body.draw_comment_box(ctx, row);
         drawn += 1;
@@ -993,17 +1042,225 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
 }
 
 /// The x of the first drawn text command whose bytes are `bytes`, or null.
-fn text_x(frame: ymui.command.Frame, bytes: []const u8) ?f32 {
-    for (frame.commands) |command| switch (command.kind) {
+fn text_x(list: ymui.command.Frame, bytes: []const u8) ?f32 {
+    for (list.commands) |command| switch (command.kind) {
         .text => |text| {
-            const shown = frame.text[text.text.start..][0..text.text.len];
-            if (std.mem.eql(u8, shown, bytes)) return command.box.x;
+            const slice = list.text[text.text.start..][0..text.text.len];
+            if (std.mem.eql(u8, slice, bytes)) return command.box.x;
         },
         else => {},
     };
     return null;
 }
 
+const INDENT_GUIDES_MAX = 16;
+const IDENT_MATCHES_PER_LINE_MAX = 24;
+const IDENT_BYTES_MAX = 128;
+
+fn is_ident_start(byte: u8) bool {
+    return std.ascii.isAlphabetic(byte) or byte == '_';
+}
+
+fn is_ident_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+fn is_identifier(slice: []const u8) bool {
+    if (slice.len == 0 or slice.len > IDENT_BYTES_MAX) return false;
+    if (!is_ident_start(slice[0])) return false;
+    for (slice[1..]) |byte| {
+        if (!is_ident_byte(byte)) return false;
+    }
+    return true;
+}
+
+fn leading_indent_cols(raw_line: []const u8) struct { cols: u32, blank: bool } {
+    var cols: u32 = 0;
+    for (raw_line) |byte| {
+        if (byte == ' ') {
+            cols += 1;
+        } else if (byte == '\t') {
+            cols += 4 - (cols % 4);
+        } else if (byte == '\r') {
+            continue;
+        } else {
+            return .{ .cols = cols, .blank = false };
+        }
+    }
+    return .{ .cols = cols, .blank = true };
+}
+
+fn detect_indent_step(source: []const u8, lines: []const u32) u32 {
+    if (lines.len <= 1) return 4;
+    const count: u32 = @intCast(lines.len - 1);
+    const limit = @min(count, 64);
+    var two_space: u32 = 0;
+    var four_space: u32 = 0;
+    for (0..limit) |i| {
+        const line = sel.line_slice(source, lines, @intCast(i));
+        const info = leading_indent_cols(line);
+        if (info.blank or info.cols == 0) continue;
+        if (info.cols % 4 == 0) {
+            four_space += 1;
+        } else if (info.cols % 2 == 0) {
+            two_space += 1;
+        }
+    }
+    return if (two_space > 0 and two_space * 2 >= four_space) 2 else 4;
+}
+fn effective_indent_cols(
+    source: []const u8,
+    lines: []const u32,
+    row: u32,
+    raw_line: []const u8,
+) u32 {
+    const info = leading_indent_cols(raw_line);
+    if (!info.blank) return info.cols;
+    const count: u32 = if (lines.len > 1) @intCast(lines.len - 1) else 0;
+    var prev_cols: u32 = 0;
+    var r = row;
+    var scanned: u32 = 0;
+    while (r > 0 and scanned < 16) : (scanned += 1) {
+        r -= 1;
+        const p = leading_indent_cols(sel.line_slice(source, lines, r));
+        if (!p.blank) {
+            prev_cols = p.cols;
+            break;
+        }
+    }
+    if (prev_cols == 0) return 0;
+    var next_cols: u32 = 0;
+    r = row + 1;
+    scanned = 0;
+    while (r < count and scanned < 16) : (scanned += 1) {
+        const n = leading_indent_cols(sel.line_slice(source, lines, r));
+        if (!n.blank) {
+            next_cols = n.cols;
+            break;
+        }
+        r += 1;
+    }
+    return @min(prev_cols, next_cols);
+}
+
+fn draw_indent_guides(
+    ctx: *ymui.Context,
+    source: []const u8,
+    lines: []const u32,
+    row: u32,
+    raw_line: []const u8,
+    indent_step: u32,
+    code_left: f32,
+    code_right: f32,
+    row_y: f32,
+    pitch: f32,
+    advance: f32,
+    scroll_x: f32,
+    guide_w: f32,
+    rgba: ymui.command.Rgba,
+) Error!void {
+    if (indent_step == 0 or advance <= 0) return;
+    const indent_cols = effective_indent_cols(source, lines, row, raw_line);
+    if (indent_cols < indent_step) return;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var col: u32 = 0;
+    var drawn: u32 = 0;
+    while (col < indent_cols and drawn < INDENT_GUIDES_MAX) : (col += indent_step) {
+        const x = code_left + @as(f32, @floatFromInt(col)) * advance - scroll_x;
+        if (x >= code_left and x + guide_w <= code_right) {
+            const key = (@as(u64, row) << 16) | col;
+            try tree.lower(ctx, div().at(@src()).key(key).tag("file_indent_guide")
+                .anchored().left(x).top(row_y)
+                .w(.{ .fixed = guide_w }).h(.{ .fixed = pitch })
+                .fill_override(rgba));
+            drawn += 1;
+        }
+    }
+}
+
+fn selected_identifier(files: *const Files) ?[]const u8 {
+    const s = files.body.selection orelse return null;
+    if (s.lines) return null;
+    const count: u32 = if (files.lines.items.len > 1) @intCast(files.lines.items.len - 1) else 0;
+    if (s.end.row >= count) return null;
+    const raw_line = ymui.markdown.clip_utf8(
+        sel.line_slice(files.source.items, files.lines.items, s.end.row),
+        LINE_BYTES_MAX,
+    );
+    if (!s.is_empty()) {
+        if (s.anchor.row != s.end.row) return null;
+        const lo = @min(s.anchor.byte, s.end.byte);
+        const hi = @min(@max(s.anchor.byte, s.end.byte), @as(u32, @intCast(raw_line.len)));
+        if (hi <= lo) return null;
+        const slice = raw_line[lo..hi];
+        return if (is_identifier(slice)) slice else null;
+    }
+    if (raw_line.len == 0) return null;
+    var pos: usize = @min(s.end.byte, @as(u32, @intCast(raw_line.len)));
+    if (pos == raw_line.len or !is_ident_byte(raw_line[pos])) {
+        if (pos > 0 and is_ident_byte(raw_line[pos - 1])) {
+            pos -= 1;
+        } else {
+            return null;
+        }
+    }
+    var lo = pos;
+    while (lo > 0 and is_ident_byte(raw_line[lo - 1])) lo -= 1;
+    var hi = pos + 1;
+    while (hi < raw_line.len and is_ident_byte(raw_line[hi])) hi += 1;
+    const slice = raw_line[lo..hi];
+    return if (is_identifier(slice)) slice else null;
+}
+
+fn draw_ident_matches(
+    ctx: *ymui.Context,
+    row: u32,
+    raw_line: []const u8,
+    ident: []const u8,
+    selection: ?sel.Selection,
+    code_left: f32,
+    code_right: f32,
+    row_y: f32,
+    pitch: f32,
+    advance: f32,
+    scroll_x: f32,
+    rgba: ymui.command.Rgba,
+) Error!void {
+    if (ident.len == 0 or raw_line.len < ident.len or advance <= 0) return;
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var at: usize = 0;
+    var drawn: u32 = 0;
+    while (at + ident.len <= raw_line.len and drawn < IDENT_MATCHES_PER_LINE_MAX) {
+        const found = std.mem.find(u8, raw_line[at..], ident) orelse break;
+        const start = at + found;
+        const end = start + ident.len;
+        at = end;
+        if (start > 0 and is_ident_byte(raw_line[start - 1])) continue;
+        if (end < raw_line.len and is_ident_byte(raw_line[end])) continue;
+        if (selection) |s| {
+            if (!s.is_empty() and !s.lines and s.anchor.row == row and s.end.row == row) {
+                const slo = @min(s.anchor.byte, s.end.byte);
+                const shi = @max(s.anchor.byte, s.end.byte);
+                if (start == slo and end == shi) continue;
+            }
+        }
+        const col_start = ymui.markdown.tab_fwd(raw_line, start);
+        const col_end = ymui.markdown.tab_fwd(raw_line, end);
+        const raw_x0 = code_left + @as(f32, @floatFromInt(col_start)) * advance - scroll_x;
+        const raw_x1 = code_left + @as(f32, @floatFromInt(col_end)) * advance - scroll_x;
+        const x0 = @max(raw_x0, code_left);
+        const x1 = @min(raw_x1, code_right);
+        if (x1 <= x0) continue;
+        const key = (@as(u64, row) << 16) | @as(u64, @intCast(start));
+        try tree.lower(ctx, div().at(@src()).key(key).tag("file_ident_match")
+            .anchored().left(x0).top(row_y)
+            .w(.{ .fixed = x1 - x0 }).h(.{ .fixed = pitch })
+            .fill_override(rgba));
+        drawn += 1;
+    }
+}
 // no reference test: user request 2026-12-04 (sideways scroll of the file preview)
 test "files view: a sideways wheel scrolls the code and the line numbers stay" {
     const testing = std.testing;
