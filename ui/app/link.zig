@@ -1832,11 +1832,17 @@ fn perform_intent(
         },
         .more_sessions => try more_sessions(app, client, project),
         .older_items => |target| try older_items(app, client, target),
-        .fork_session => |index| if (index < app.session_count()) {
-            const source = try arena.dupe(u8, app.session_id(index));
+        .fork_session => |index| {
+            const before_item = try arena.dupe(u8, app.take_fork_before_item());
+            const source_raw = if (index < app.session_count())
+                app.session_id(index)
+            else
+                app.current() orelse return;
+            const source = try arena.dupe(u8, source_raw);
             const forked = try client.call(arena, .@"session/fork", .{
                 .session = source,
                 .root = project.root,
+                .before_item = if (before_item.len > 0) before_item else null,
             });
             try load_sessions(app, client, arena, project);
             try open(app, client, arena, forked.session.id);
@@ -1939,6 +1945,7 @@ fn perform_intent(
     try sync_storage_worktrees(app, client, arena, project);
     try sync_worktrees(app, client, arena, project);
     try sync_usage_page(app, client, arena, project);
+    try sync_payload_popover(app, client, arena);
     if (app.palette.providers.take_wanted()) |call| {
         try provider_call(app, client, arena, project, call);
     }
@@ -2691,6 +2698,76 @@ fn sync_usage_popover(app: *App, client: *Client, arena: Allocator, project: Pro
     };
 }
 
+/// Copies `value` into a fixed `StatusMore.Text` buffer without allocating.
+fn copy_payload_text(dst: anytype, value: []const u8) void {
+    const n = @min(value.len, dst.bytes.len);
+    @memcpy(dst.bytes[0..n], value[0..n]);
+    dst.len = @intCast(n);
+}
+
+/// Fetches the last-request payload breakdown (`x-ymir/payload`) for the status Payload popover.
+fn sync_payload_popover(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!app.status.more.take_payload_fetch()) return;
+    const current = app.current() orelse return;
+    if (!client.serves(.@"x-ymir/payload")) return;
+    const session = try arena.dupe(u8, current);
+    const result = client.call(arena, .@"x-ymir/payload", .{
+        .session = session,
+    }) catch |err| switch (err) {
+        error.Remote => return,
+        else => |rest| return rest,
+    };
+    const obj = switch (result.value) {
+        .object => |o| o,
+        else => return,
+    };
+    if (obj.get("known")) |known| {
+        if (known == .bool and !known.bool) return;
+    }
+    const StatusMore = @import("status_more.zig");
+    var snap: StatusMore.PayloadSnapshot = .{};
+    copy_payload_text(&snap.model, app.status.model());
+    if (obj.get("estimate")) |est| {
+        if (est == .integer and est.integer > 0) {
+            snap.total_tokens = @intCast(est.integer);
+        }
+    }
+    var seg_tokens: u64 = 0;
+    if (obj.get("segments")) |segs_val| {
+        if (segs_val == .array) {
+            for (segs_val.array.items) |item| {
+                if (snap.segments_len >= StatusMore.PAYLOAD_SEGMENTS_MAX) break;
+                if (item != .object) continue;
+                var seg: StatusMore.PayloadSegment = .{};
+                const name = if (item.object.get("name")) |v|
+                    (if (v == .string) v.string else "")
+                else
+                    "";
+                const kind = if (item.object.get("kind")) |v|
+                    (if (v == .string) v.string else "")
+                else
+                    "";
+                copy_payload_text(&seg.label, if (name.len > 0) name else kind);
+                if (kind.len > 0 and !std.mem.eql(u8, kind, seg.label.get())) {
+                    copy_payload_text(&seg.preview, kind);
+                }
+                if (item.object.get("tokens")) |tok| {
+                    if (tok == .integer and tok.integer > 0) {
+                        seg.tokens = @intCast(tok.integer);
+                        seg_tokens += seg.tokens;
+                    }
+                }
+                snap.segments[snap.segments_len] = seg;
+                snap.segments_len += 1;
+            }
+        }
+    }
+    if (snap.total_tokens == 0) snap.total_tokens = seg_tokens;
+    const raw_json = std.json.Stringify.valueAlloc(arena, result.value, .{}) catch "";
+    snap.total_bytes = raw_json.len;
+    copy_payload_text(&snap.raw_preview, raw_json);
+    app.status.more.set_payload(snap);
+}
 fn sync_usage_page(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const page = &app.usage_page;
     if (!page.wants_call()) return;

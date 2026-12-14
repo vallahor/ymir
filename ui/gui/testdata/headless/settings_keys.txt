@@ -5,15 +5,15 @@
 size 1400 1400
 wait "Main"
 click "<Oct_Gear>"
-wait "Prefer codemode"
+wait "Search with"
 expect-not "<Rotate_Ccw>"
 click "Search settings"
-# the 17 visible pages after the field (General first), then the General page's first stop: Prefer codemode's switch
+# the 17 visible pages after the field (General first), then the General page's first stop: Search with
 key tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab
 key tab
-key space
+key right
 wait "<Rotate_Ccw>"
-# the row's ↺ comes before its switch
+# the row's ↺ comes before its control
 key shift+tab enter
 wait-gone "<Rotate_Ccw>"
 # the nav: back to the search field, then 13 pages down is Context; Enter opens it

@@ -763,7 +763,9 @@ pub const App = struct {
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
     end_taken: ?EndSession.Taken = null,
-    /// Quit guard modal when subagents are running (src/gui/app_quit.odin).
+    /// Optional `before_item` id carried by `Intent.fork_session` for per-message Fork here.
+    fork_before_item_bytes: [96]u8 = undefined,
+    fork_before_item_len: u8 = 0,
     quit_dialog: QuitDialog = .{},
     layout_dialog: LayoutDialog = .{},
     pending_dock_command: palette_file.CommandHook = .none,
@@ -1679,7 +1681,15 @@ pub const App = struct {
 
     pub fn request_fork(app: *App, index: u32) void {
         if (index >= app.sessions.items.len) return;
+        app.fork_before_item_len = 0;
         app.ask(.{ .fork_session = index });
+    }
+
+    /// Returns and clears the optional `before_item` id queued for `Intent.fork_session`.
+    pub fn take_fork_before_item(app: *App) []const u8 {
+        const len = app.fork_before_item_len;
+        app.fork_before_item_len = 0;
+        return app.fork_before_item_bytes[0..len];
     }
     /// The project folder's name in the breadcrumb; a longer one keeps its start.
     pub fn set_project(app: *App, name: []const u8) void {
@@ -3957,6 +3967,14 @@ pub const App = struct {
             app.toasts.push(.info, burn, ctx.now_ms +| ProviderUsage.SPEND_TOAST_MS);
         }
         app.spend.scan(&app.subagents, &app.toasts, ctx.now_ms);
+        if (ctx.now_ms > 0) {
+            const root = app.project_root();
+            if (root.len > 0) {
+                if (app.status.poll_disk_free(ctx.now_ms, root)) |free| {
+                    app.toasts.observe_disk(free);
+                }
+            }
+        }
         app.status.usage_popover.keys(&app.status.usage, ctx);
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (card_row == null and !grammars_shown and !image_menu and !app.palette.shown and
@@ -6210,6 +6228,21 @@ pub const App = struct {
                     app.ask(.{ .retry_turn = prompt_row });
                     app.focus = .composer;
                     ctx.refresh(@src());
+                }
+            }
+            if (app.view.take_fork()) |req| {
+                if (app.current()) |current_id| {
+                    if (!app.switching and !app.awaiting() and app.intent == .none) {
+                        const item_id = req.id();
+                        const n = @min(item_id.len, app.fork_before_item_bytes.len);
+                        @memcpy(app.fork_before_item_bytes[0..n], item_id[0..n]);
+                        app.fork_before_item_len = @intCast(n);
+                        app.ask(.{
+                            .fork_session = app.find_session(current_id) orelse
+                                std.math.maxInt(u32),
+                        });
+                        ctx.refresh(@src());
+                    }
                 }
             }
             if (app.view.take_cite()) |cite| {
