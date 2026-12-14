@@ -1843,23 +1843,6 @@ test "codemode helpers: fmt, signature and contract" {
     try expect_cases(&.{
         .{ .source = "return fmt('%d-%s', 1, 'a')", .text = "1-a" },
         .{
-            .source = "return signature('plan')",
-            .text = "plan{step:integer, state?, brief?} -> {text}: changes a step " ++
-                "(the host closes a step from the child's typed done{} result). " ++
-                "plan{} -> {text}: shows it. plan=ID: another plan. Several steps: " ++
-                "workflow.start{} (main) or workflow.run{} (orchestrator)." ++
-                "\nAs data (fields, required ones, return modes): contract(\"plan\").",
-        },
-        .{
-            .source = "return contract('plan')",
-            .text =
-            \\plan args 1 (helper check): {title, summary?, steps, plan?}
-            \\plan args 2 (helper check): {step, state?, brief?, who?, needs?, uses?, accept?, notes?, skills?, plan?}
-            \\plan args 3 (helper check): {plan?}
-            \\plan returns: unknown (signature("plan") describes it)
-            ,
-        },
-        .{
             .source = "return signature('pick')",
             .text =
             \\pick(r, fields:string[], max?:integer (200)) -> {items (each: the fields asked, plus path and line when the item has them), shown, total? (r's when known), truncated (r's truncated/more/partial, or true when max cut), path? (r's), text (one "path:line field=value" row each)}: a bounded projection of a structured result's items (or a list of item tables, or one record such as tests{}'s result as one row). A field no item has raises with the valid ones. Debug loop: locate evidence (grep{}, query{}, read{}), state a hypothesis, make the smallest fix, check{} and tests{}, then review git{}.
@@ -2424,7 +2407,7 @@ test "codemode helpers: subagent management help entries exist and removed ones 
     }
 }
 
-test "codemode helpers: agent.status and agent.orchestrator bind through the interface" {
+test "codemode helpers: agent.status binds through the interface" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2442,20 +2425,6 @@ test "codemode helpers: agent.status and agent.orchestrator bind through the int
     try testing.expect(!status.failed);
     try testing.expectEqualStrings("agent {\"action\":\"status\"}", desk.seen);
     try testing.expectEqualStrings("", fake.calls.items);
-    // agent.orchestrator routes through the agent helper with action="orchestrator".
-    const started = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "return agent.orchestrator{goal='own it', accept={'done'}, query_skip='no files'}",
-        .{ .stop = &stop, .coordination = desk.coordination() },
-    );
-    try testing.expect(!started.failed);
-    try testing.expectEqualStrings(
-        "agent {\"accept\":[\"done\"],\"goal\":\"own it\",\"query_skip\":\"no files\"," ++
-            "\"action\":\"orchestrator\"}",
-        desk.seen,
-    );
     // agent.status validates fields through subagent_list and strips call options.
     const bad = try codemode.run(
         testing.allocator,
@@ -2515,7 +2484,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .query => "{from='runs'}",
             .decision => "{what='x',why='x',evidence='x'}",
             .done => "{status='pass'}",
-            .deliver => "{verb='code',status='pass'}",
             .workflow => "{code='return 1'}",
             else => "{}",
         };
@@ -2604,7 +2572,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         testing.allocator,
         arena,
         fake.catalog(),
-        "local r = workflow.start{code='return 1', inline=true} return r.id",
+        "local r = workflow.start{code='return 1'} return r.id",
         .{ .stop = &stop, .coordination = desk.coordination() },
     );
     try testing.expect(!wf_start.failed);
@@ -6197,113 +6165,6 @@ test "start contract: start and start_subagent are removed from help" {
     try testing.expect(std.mem.find(u8, s.text, "unknown tool: start_subagent") != null);
 }
 
-test "orch-flow: subagent inline=true returns stage contract and starts nothing" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena };
-    const stop: std.atomic.Value(bool) = .init(false);
-    const r = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "local c = subagent.fix{inline=true}; " ++
-            "return tostring(c.inline) .. '|' .. c.verb .. '|' .. c.text",
-        .{ .stop = &stop },
-    );
-    try testing.expect(!r.failed);
-    try testing.expect(std.mem.find(u8, r.text, "true") != null);
-    try testing.expect(std.mem.find(u8, r.text, "fix") != null);
-    try testing.expect(std.mem.find(u8, r.text, "red_green") != null);
-    const rev_no_of = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "return select(2, pcall(subagent.review, {inline=true}))",
-        .{ .stop = &stop },
-    );
-    try testing.expect(!rev_no_of.failed);
-    try testing.expect(std.mem.find(u8, rev_no_of.text, "of is required") != null);
-    const rev_ok = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "local c = subagent.review{inline=true, of='yw_1'}; return c.of .. '|' .. c.verb",
-        .{ .stop = &stop },
-    );
-    try testing.expect(!rev_ok.failed);
-    try testing.expect(std.mem.find(u8, rev_ok.text, "yw_1") != null);
-    try testing.expect(std.mem.find(u8, rev_ok.text, "review") != null);
-}
-
-test "orch-flow: deliver helper binds through coordination" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena };
-    const stop: std.atomic.Value(bool) = .init(false);
-    const r = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "return select(2, pcall(deliver, {verb='code', status='pass', summary='ok'}))",
-        .{ .stop = &stop },
-    );
-    try testing.expect(!r.failed);
-    try testing.expect(std.mem.find(u8, r.text, "deliver") != null);
-    try testing.expect(std.mem.find(u8, r.text, "nil value") == null);
-}
-
-test "deliver parity: codemode.run passes deliver without verb through static_check and helpers" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena };
-    var desk: Desk = .{ .arena = arena };
-    const stop: std.atomic.Value(bool) = .init(false);
-
-    const direct = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "local r = deliver{status='pass', summary='coded it'} return r.id",
-        .{ .stop = &stop, .coordination = desk.coordination() },
-    );
-    try testing.expect(!direct.failed);
-    try testing.expectEqualStrings("3", direct.text);
-    try testing.expectEqualStrings(
-        "deliver {\"status\":\"pass\",\"summary\":\"coded it\"}",
-        desk.seen,
-    );
-
-    const nested = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "local r = deliver{result={status='pass', summary='nested'}} return r.id",
-        .{ .stop = &stop, .coordination = desk.coordination() },
-    );
-    try testing.expect(!nested.failed);
-    try testing.expectEqualStrings("3", nested.text);
-    try testing.expectEqualStrings(
-        "deliver {\"result\":{\"status\":\"pass\",\"summary\":\"nested\"}}",
-        desk.seen,
-    );
-
-    const sig = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "return signature('deliver')",
-        .{ .stop = &stop },
-    );
-    try testing.expect(!sig.failed);
-    try testing.expect(std.mem.find(u8, sig.text, "deliver{verb?:") != null);
-    const help = @import("help.zig");
-    const deliver_args = help.ARGUMENTS.get("deliver") orelse return error.TestExpectedEqual;
-    try testing.expectEqual(@as(usize, 0), deliver_args.variants[0].required.?.len);
-}
-
 test "workflow W2 help and contract: signature and contract golden" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -6321,9 +6182,9 @@ test "workflow W2 help and contract: signature and contract golden" {
     try testing.expect(!sig.failed);
     const expected_sig =
         "workflow.start{code?:string | path?:string | name?:string, args?:any, " ++
-        "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "idempotency_key?:string, source_revision?:string} -> " ++
         "{run:string, text:string}; workflow.run{code?:string | path?:string | name?:string, " ++
-        "args?:any, inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "args?:any, idempotency_key?:string, source_revision?:string} -> " ++
         "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." ++
         "\nAs data (fields, required ones, return modes): contract(\"workflow\")." ++
@@ -6341,9 +6202,6 @@ test "workflow W2 help and contract: signature and contract golden" {
         "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
         "script with local w = workflow.run{...}; text(subagent.wait{ids={w.run}}); main uses " ++
         "workflow.start{...}, and its end comes as mail." ++
-        "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
-        "subagent.<verb> or subagent.start is a stage brief that you run; " ++
-        "deliver{verb=KIND, status, summary, result} ends it and returns the next one." ++
         "\nExamples (also under examples/workflows/):\n" ++
         \\-- simple (examples/workflows/simple.lua):
         \\local c = subagent.start{
@@ -6389,12 +6247,10 @@ test "workflow W2 help and contract: signature and contract golden" {
         u8,
         sig_run.text,
         "workflow.run{code?:string | path?:string | name?:string, args?:any, " ++
-            "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+            "idempotency_key?:string, source_revision?:string} -> " ++
             "{run:string, text:string}: starts a durable workflow from inline Lua (code), a " ++
             "workspace file (path inside the workspace after symlink resolution, 64 KiB cap), " ++
-            "or a saved/native workflow name. Without inline it is the orchestrator's form. " ++
-            "inline=true or a first line `--- inline=true`: text is the first stage brief; " ++
-            "end each stage with deliver{}.",
+            "or a saved/native workflow name.",
     ));
     try testing.expect(std.mem.find(u8, sig_run.text, "examples/workflows/simple.lua") != null);
     try testing.expect(
@@ -6418,11 +6274,13 @@ test "workflow W2 help and contract: signature and contract golden" {
     );
     try testing.expect(!con.failed);
     try testing.expectEqualStrings(
-        \\workflow.run args 1 (helper check): {code, name?, args?, inline?, idempotency_key?, source_revision?}
-        \\workflow.run args 2 (helper check): {path, name?, args?, inline?, idempotency_key?, source_revision?}
-        \\workflow.run args 3 (helper check): {name, args?, inline?, idempotency_key?, source_revision?}
-        \\workflow.run returns data (always): {run, text}
-    ,
+        "workflow.run args 1 (helper check): {code, name?, args?, idempotency_key?, " ++
+            "source_revision?}\n" ++
+            "workflow.run args 2 (helper check): {path, name?, args?, idempotency_key?, " ++
+            "source_revision?}\n" ++
+            "workflow.run args 3 (helper check): {name, args?, idempotency_key?, " ++
+            "source_revision?}\n" ++
+            "workflow.run returns data (always): {run, text}",
         con.text,
     );
 }
@@ -6447,8 +6305,8 @@ test "codemode helpers: summarize signature and contract pinned" {
             ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} -> " ++
             "{run:string, role:string, text}: starts a " ++
             "subagent with role derived from the verb " ++
-            "(inline=true returns the stage checklist and pass schema without starting; " ++
-            "request=N puts backlog request row N in the lane, and the lane's merge closes it). " ++
+            "(request=N puts backlog request row N in the lane, " ++
+            "and the lane's merge closes it). " ++
             "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
             ".msg{}, .cancel{id}, .wait{ids}, " ++
             ".handoff{id, model?|effort?|limit?|give?|restart?}, " ++
@@ -6465,15 +6323,8 @@ test "codemode helpers: summarize signature and contract pinned" {
     );
     try testing.expect(!agent_sig.failed);
     try testing.expectEqualStrings(
-        "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
-            "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
-            "read-only summarize subagent on a cheap model. " ++
-            "agent.orchestrator{goal:string, accept:string[], limits?:string, " ++
-            "query|query_skip} -> {run, text}: main only; starts an orchestrator that owns " ++
-            "the goal. agent.oracle{question:string, handoff?:string, " ++
-            "context?:\"handoff\"|\"full\", model?} -> string: a read-only consultant's " ++
-            "answer; blocks until it ends. agent.status{} -> 2 values: rows, text: " ++
-            "subagent.list{} for your subagents; read only, starts nothing.",
+        "agent.status{} -> 2 values: rows, text: subagent.list{} for your " ++
+            "subagents; read only, starts nothing.",
         agent_sig.text,
     );
 }
@@ -6562,9 +6413,6 @@ test "help: dotted SIGNATURES resolve via signature() and WORKFLOW_GUIDE documen
     const stop: std.atomic.Value(bool) = .init(false);
 
     const dotted_keys = [_][]const u8{
-        "agent.summarize",
-        "agent.orchestrator",
-        "agent.oracle",
         "agent.status",
         "subagent.code",
         "subagent.fix",
@@ -7290,15 +7138,8 @@ test "codemode helpers: help, signature and contract for agent keep main bytes w
     );
     try testing.expect(!sig.failed);
     try testing.expectEqualStrings(
-        "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
-            "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
-            "read-only summarize subagent on a cheap model. " ++
-            "agent.orchestrator{goal:string, accept:string[], limits?:string, " ++
-            "query|query_skip} -> {run, text}: main only; starts an orchestrator that owns " ++
-            "the goal. agent.oracle{question:string, handoff?:string, " ++
-            "context?:\"handoff\"|\"full\", model?} -> string: a read-only consultant's " ++
-            "answer; blocks until it ends. agent.status{} -> 2 values: rows, text: " ++
-            "subagent.list{} for your subagents; read only, starts nothing.",
+        "agent.status{} -> 2 values: rows, text: subagent.list{} for your " ++
+            "subagents; read only, starts nothing.",
         sig.text,
     );
 

@@ -473,41 +473,6 @@ fn coordination_actions(
             const action_word = given(trimmed(string_member(document, "action"))) orelse return;
             const agent_action = subagent_module.AgentAction.parse(action_word) catch return;
             switch (agent_action) {
-                .oracle => {
-                    if (policy.role == .consultant) return;
-                    const model = given(trimmed(string_member(document, "model"))) orelse
-                        try runs.caller_model(arena);
-                    try out.append(arena, .{ .kind = .spawn, .target = try arena.print(
-                        "consultant model={s} worktree=no",
-                        .{model},
-                    ) });
-                },
-                .orchestrator => {
-                    if (policy.role == .consultant) return;
-                    const model = given(trimmed(string_member(document, "model"))) orelse
-                        try runs.caller_model(arena);
-                    const worktree = if (document.find(ROOT, "worktree")) |val|
-                        switch (document.tag(val)) {
-                            .true => true,
-                            .false => false,
-                            .null,
-                            .integer,
-                            .float,
-                            .string,
-                            .array,
-                            .object,
-                            => try runs.worktree_default(arena),
-                        }
-                    else
-                        try runs.worktree_default(arena);
-                    try append_spawn(arena, out, .orchestrator, model, worktree, false);
-                },
-                .summarize => {
-                    if (policy.role == .consultant) return;
-                    const model = given(trimmed(string_member(document, "model"))) orelse
-                        try runs.caller_model(arena);
-                    try append_spawn(arena, out, .reviewer, model, false, false);
-                },
                 .status => {},
             }
         },

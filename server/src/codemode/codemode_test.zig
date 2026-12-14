@@ -1486,10 +1486,6 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
     r.stop.store(false, .release);
-    try r.go("plan{title='x'}", r.opts());
-    try testing.expect(
-        std.mem.find(u8, r.result.text, "\nplan: plan is a direct call only") != null,
-    );
     try r.go("read{'a'}", r.opts());
     try testing.expectEqualStrings(
         "[script error]\nread: every argument needs a name, as in {path=\"a\", lines={1, 10}}; " ++
@@ -4013,8 +4009,8 @@ test "codemode: a denied write takes active snapshots before the gate but never 
     for ([_]Case{
         .{ .pieces = .empty, .reads = 0 },
         .{ .pieces = .initOne(.trace), .reads = 1 },
-        .{ .pieces = .initOne(.revert), .reads = 1 },
-        .{ .pieces = .initMany(&.{ .trace, .revert }), .reads = 2 },
+        .{ .pieces = .initOne(.revert), .reads = 0 },
+        .{ .pieces = .initMany(&.{ .trace, .revert }), .reads = 1 },
     }) |case| {
         var memory: std.heap.ArenaAllocator = .init(testing.allocator);
         defer memory.deinit();
@@ -6079,29 +6075,6 @@ test "prerun: denied subagent.code refuses before earlier write executes" {
     try testing.expect(std.mem.find(u8, r.result.text, "deny spawn subagent *") != null);
 }
 
-test "prerun: denied agent.summarize refuses before earlier write executes" {
-    const Policy = @import("../policy/check.zig").Policy;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var r: Run = .init();
-    defer r.deinit();
-    var clock = SystemClock.init(io);
-    var gate: PolicyGate = .init(gpa, io, try Policy.load(gpa, &.{
-        null, null, null, "{\"rules\":[{\"deny\":\"spawn reviewer *\"}]}",
-    }, .{ .workspace = "/p", .project = "/p" }), .main, clock.clock());
-    defer gate.deinit();
-    gate.guide_on = false;
-    var opts = r.opts();
-    opts.prerun = .{ .context = &gate, .check = gate_prerun_check };
-    try r.go(
-        "write{path='a', content='b'}\nagent.summarize{of='session'}",
-        opts,
-    );
-    try testing.expect(r.result.failed);
-    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
-    try testing.expect(std.mem.find(u8, r.result.text, "deny spawn reviewer *") != null);
-}
-
 test "codemode trim: context_window scales inline budgets and separates raw bash from code" {
     const trim = @import("trim.zig");
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -7369,35 +7342,7 @@ test "codemode run forwards job/wait/cwd and grep stays under tight mem_limit" {
     try testing.expectEqualStrings("1:1", grep_res.text);
 }
 
-test "agent.oracle routes through native agent tool" {
-    const AGENT_TOOLS = [_]Tool{
-        .{ .name = "agent", .description = "", .schema_json = "{}", .effect = .agents },
-    };
-    var r: Run = .init();
-    defer r.deinit();
-    var all: AllThere = .{};
-    r.fake.tools = &AGENT_TOOLS;
-    const res = try codemode.run(
-        testing.allocator,
-        r.arena.allocator(),
-        r.fake.catalog(),
-        "return agent.oracle{question='how?', handoff='ctx'}",
-        .{ .stop = &r.stop, .files = all.files() },
-    );
-    try testing.expect(!res.failed);
-    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
-    try testing.expectEqualStrings(
-        "agent {\"handoff\":\"ctx\",\"question\":\"how?\",\"action\":\"oracle\"}",
-        r.fake.calls.items[0],
-    );
-    // A consult that passed and changed nothing has no trace.
-    try testing.expectEqualStrings(
-        "agent {\"handoff\":\"ctx\",\"question\":\"how?\",\"action\":\"oracle\"}",
-        res.text,
-    );
-}
-
-test "agent start actions record nested trace rows and stop after unread read error" {
+test "agent.status failure throws plainly (not tool_error coord)" {
     const Coord = struct {
         fail_status: bool = false,
         calls: u32 = 0,
@@ -7417,59 +7362,9 @@ test "agent start actions record nested trace rows and stop after unread read er
             {
                 return .{ .text = "status boom", .failed = true };
             }
-            if (helper == .agent and std.mem.find(u8, args_json, "\"goal\":\"fail\"") != null) {
-                return .{ .text = "orchestrator boom", .failed = true };
-            }
             return .{ .text = "ok" };
         }
     };
-    const READ_TOOLS = [_]Tool{
-        .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read },
-    };
-
-    // Coordination-backed oracle records "consult"; summarize and orchestrator record "coord";
-    // status adds no trace row and throws plainly on failure. The orchestrator call fails inside
-    // pcall, so the trace is shown.
-    {
-        var r: Run = .init();
-        defer r.deinit();
-        var all: AllThere = .{};
-        var coord: Coord = .{};
-        const res = try codemode.run(
-            testing.allocator,
-            r.arena.allocator(),
-            r.fake.catalog(),
-            \\agent.oracle{question='q'}
-            \\agent.summarize{of='session'}
-            \\assert(not pcall(agent.orchestrator, {goal='fail', accept={'a'}, query_skip='s'}))
-            \\agent.status{}
-            \\return 'done'
-        ,
-            .{
-                .stop = &r.stop,
-                .files = all.files(),
-                .coordination = .{ .context = &coord, .call = Coord.call },
-            },
-        );
-        errdefer std.debug.print("codemode output:\n{s}\n", .{res.text});
-        try testing.expect(!res.failed);
-        try testing.expectEqual(@as(u32, 4), coord.calls);
-        try testing.expectEqualStrings(
-            "done\n\ntrace[3]{line,call,outcome,effect:raw}:\n" ++
-                "  1,consult,ok,-\n" ++
-                "  2,coord,ok,-\n" ++
-                "  3,coord,failed,-\n" ++
-                "net: no file changed\nverified: none in this run",
-            res.text,
-        );
-        // The record of a start holds the call that ran: the agent helper with its action.
-        try testing.expectEqual(3, res.nested.len);
-        try testing.expectEqualStrings(
-            "{\"verb\":\"agent\",\"of\":\"session\",\"action\":\"summarize\"}",
-            res.nested[1].args_json,
-        );
-    }
-
     // agent.status failure throws plainly (not tool_error "coord").
     {
         var r: Run = .init();
@@ -7488,34 +7383,6 @@ test "agent start actions record nested trace rows and stop after unread read er
         try testing.expect(res.failed);
         try testing.expect(std.mem.startsWith(u8, res.text, "[script error]\nstatus boom"));
         try testing.expect(std.mem.find(u8, res.text, "[tool error: coord]") == null);
-    }
-
-    // Failed read stops agent start actions before coordination runs.
-    for ([_][]const u8{
-        "read{path='a', fail=true}\nagent.oracle{question='q'}",
-        "read{path='a', fail=true}\nagent.summarize{of='session'}",
-        "read{path='a', fail=true}\n" ++
-            "agent.orchestrator{goal='g', accept={'a'}, query_skip='s'}",
-    }) |src| {
-        var r: Run = .init();
-        defer r.deinit();
-        var all: AllThere = .{};
-        r.fake.tools = &READ_TOOLS;
-        var coord: Coord = .{};
-        const res = try codemode.run(
-            testing.allocator,
-            r.arena.allocator(),
-            r.fake.catalog(),
-            src,
-            .{
-                .stop = &r.stop,
-                .files = all.files(),
-                .coordination = .{ .context = &coord, .call = Coord.call },
-            },
-        );
-        try testing.expect(res.failed);
-        try testing.expectEqual(@as(u32, 0), coord.calls);
-        try testing.expect(std.mem.find(u8, res.text, "[tool error: read]") != null);
     }
 }
 test "codemode: a failed read-only helper call keeps its error; the independent reads run" {
@@ -9097,7 +8964,7 @@ test "codemode expect: http and namespaces honor expect/always and check keys" {
         \\local e1 = subagent.code{task="x", expect="any", always=true}
         \\assert(tostring(e1):find("unknown field expect", 1, true) == nil, tostring(e1))
         \\assert(tostring(e1):find("unknown field always", 1, true) == nil, tostring(e1))
-        \\local e2 = agent.summarize{scope="bad", expect="any", always=true}
+        \\local e2 = agent.status{expect="any", always=true}
         \\assert(tostring(e2):find("unknown field expect", 1, true) == nil, tostring(e2))
         \\local e3 = workflow.resume{run="w_none", expect="any", always=true}
         \\assert(tostring(e3):find("unknown field expect", 1, true) == nil, tostring(e3))

@@ -433,9 +433,7 @@ test "reference: codemode payload failure contract" {
     }) |contract| try reference_contains_text(head, contract);
     try testing.expect(std.mem.find(u8, head, "full?") == null);
     for ([_][]const u8{
-        "plan{step",
         "subagent.code",
-        "deliver{status=",
         "msg{to",
         "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup",
         "wait{mail=true}",
@@ -627,11 +625,6 @@ test "codemode description: the project lines are the codemode strings of .ymir/
     try testing.expectEqualStrings("c -> d{}", lines[1]);
 }
 
-test "orch-flow: codemode description names inline=true and deliver once" {
-    try testing.expect(std.mem.find(u8, TAIL, "inline=true") != null);
-    try testing.expect(std.mem.find(u8, TAIL, "deliver{") != null);
-}
-
 test "codemode description: DELEGATE names workflow.start{name=" {
     try testing.expect(std.mem.find(u8, DELEGATE, "workflow.start{name=") != null);
 }
@@ -724,13 +717,13 @@ test "codemode description: strict role and capability segmentation (decision 39
     defer state.deinit();
     const arena = state.allocator();
 
-    // main: never done{}, never msg{to?=parent}, never workflow.run; has workflow.start & deliver.
+    // main: never done{}, never msg{to?=parent}, never workflow.run; has workflow.start.
     const main_text = try build(arena, .{ .form = .main });
     try testing.expect(std.mem.find(u8, main_text, "done{") == null);
     try testing.expect(std.mem.find(u8, main_text, "msg{to?=parent}") == null);
     try testing.expect(std.mem.find(u8, main_text, "workflow.run") == null);
     try testing.expect(std.mem.find(u8, main_text, "workflow.start") != null);
-    try testing.expect(std.mem.find(u8, main_text, "deliver{status=\"pass\"") != null);
+    try testing.expect(std.mem.find(u8, main_text, "deliver{") == null);
     try testing.expect(std.mem.find(u8, main_text, "full?") == null);
 
     // orchestrator: workflow.run, msg{to?=parent}, done{} once; omits workflow.start/deliver.
@@ -779,24 +772,6 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(
         std.mem.find(u8, main_text, "remove{caches?={\".zig-cache\",\"zig-out\"}, dir?}") != null,
     );
-}
-
-test "codemode description: deliver{} line shows inline stage form in main TAIL only" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const arena = state.allocator();
-
-    const want = "inline=true stages MUST end with deliver{status=\"pass\", summary=\"...\"} " ++
-        "(verb optional when 1 stage is open; host fills checks, git, not_checked; " ++
-        "signature(\"workflow\")).";
-    try testing.expect(std.mem.find(u8, TAIL, want) != null);
-    try testing.expect(std.mem.find(u8, SUBAGENT_TAIL, want) == null);
-    try testing.expect(std.mem.find(u8, ORCHESTRATOR_TAIL, want) == null);
-
-    const main_text = try build(arena, .{ .form = .main });
-    const sub_text = try build(arena, .{ .form = .subagent, .report = true });
-    try testing.expect(std.mem.find(u8, main_text, want) != null);
-    try testing.expect(std.mem.find(u8, sub_text, want) == null);
 }
 
 test "codemode description: marker budget and zero frequency markers on check/tests" {
@@ -867,7 +842,6 @@ test "codemode description: lean shrinks rendered bytes by 45-52% while keeping 
         "emit report, not only ok",
         "query={{clone=r.qid}}",
         "workflow.start{",
-        "deliver{status=\"pass\", summary=\"...\"}",
         "help(\"query\")",
         "signature(\"git\")",
         "help(\"expect\")",

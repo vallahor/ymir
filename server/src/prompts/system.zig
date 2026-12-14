@@ -150,8 +150,7 @@ pub const PROMPT_ORACLE_DIRECT = "\n\n" ++
     "and lines.";
 
 pub const PROMPT_MAIN = "\n\n" ++
-    "deliver{}). 2+ slices, fan-out, or code+review: workflow.start{name=... | code=...}. " ++
-    "Open-ended goal: agent.orchestrator{goal=..., accept={...}}.\n" ++
+    "2+ slices, fan-out, or code+review: workflow.start{name=... | code=...}.\n" ++
     "Do not block or poll subagents by default. Use pushed mail; continue independent " ++
     "work or end your turn. Wait when the user explicitly asks you to wait.\n" ++
     "For an ambiguous request, state your reading in one line, then act. Ask the user only " ++

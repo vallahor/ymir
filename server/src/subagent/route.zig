@@ -13,8 +13,6 @@ const Role = run.Role;
 pub const CoordCall = enum {
     /// A `subagent.<verb>{}` that starts a child.
     start,
-    /// `subagent.<verb>{inline=true}`: it returns a stage contract and starts no child.
-    subagent_inline,
     /// `subagent.list/status/msg/cancel/wait/handoff/cleanup`.
     subagent_manage,
     /// `plan{}`: show, list, step changes, entries, decisions.
@@ -30,13 +28,10 @@ pub const CoordCall = enum {
     /// `workflow.run{..., inline=true}` or a leading `--- inline=true`: the caller runs each
     /// stage and ends it with `deliver{}`.
     workflow_inline,
-    /// `agent.orchestrator{}`, `agent.oracle{}`, `agent.summarize{}`: starts an agent.
-    agent_start,
     /// `agent.status{}`: read-only status of your subagents, allowed for every role.
     agent_read,
     msg,
     done,
-    deliver,
     approval,
     decision,
     wait,
@@ -51,15 +46,12 @@ pub const CoordCall = enum {
             .workflow_start,
             .workflow_run,
             .workflow_inline,
-            .agent_start,
             => true,
-            .subagent_inline,
             .subagent_manage,
             .agent_read,
             .plan,
             .msg,
             .done,
-            .deliver,
             .approval,
             .decision,
             .wait,
@@ -202,16 +194,13 @@ fn workflow_form_allowed(role: Role, call: CoordCall) bool {
         .workflow_run => role == .orchestrator,
         .workflow_inline => role == .main or role == .orchestrator,
         .start,
-        .subagent_inline,
         .subagent_manage,
         .plan,
         .child_resume,
         .workflow,
-        .agent_start,
         .agent_read,
         .msg,
         .done,
-        .deliver,
         .approval,
         .decision,
         .wait,
@@ -334,7 +323,6 @@ test "route: table rows per role" {
         .workflow_start,
         .workflow_run,
         .workflow_inline,
-        .agent_start,
     };
     const MAIN = [_]CoordCall{.workflow_run};
     const ORCHESTRATOR = [_]CoordCall{ .start, .workflow_start };
@@ -565,31 +553,10 @@ test "route: C9 of_not_ended and of_not_yours format exact text" {
     );
 }
 
-test "route: agent_read allowed for every role while agent_start gates non-starters" {
+test "route: agent_read allowed for every role" {
     const testing = std.testing;
-    // agent_read is read-only and allowed for every role.
     for (std.enums.values(Role)) |role| {
         try testing.expect(allowed(role, .agent_read));
         try testing.expectEqual(@as(?RouteRefusal, null), check(role, .agent_read));
     }
-    // Starter roles pass TABLE for agent_start; non-starter roles hit start_refusal.
-    for ([_]Role{ .main, .orchestrator, .workflow }) |role| {
-        try testing.expect(allowed(role, .agent_start));
-        try testing.expectEqual(@as(?RouteRefusal, null), check(role, .agent_start));
-    }
-    for ([_]Role{ .subagent, .reviewer, .specialist }) |role| {
-        try testing.expect(!allowed(role, .agent_start));
-        try testing.expectEqual(
-            @as(?RouteRefusal, .subagent_starts_nothing),
-            check(role, .agent_start),
-        );
-    }
-    try testing.expectEqual(
-        @as(?RouteRefusal, .consultant_starts_nothing),
-        check(.consultant, .agent_start),
-    );
-    try testing.expectEqual(
-        @as(?RouteRefusal, .oracle_starts_nothing),
-        check(.oracle, .agent_start),
-    );
 }

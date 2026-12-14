@@ -272,32 +272,22 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "agent",
         .kind = .builtin,
-        .summary = "Start orchestrator, oracle, or summarize agents, or inspect agent status.",
-        .signature = "agent.orchestrator{goal, accept} | agent.oracle{question} | " ++
-            "agent.summarize{of} | agent.status{}",
-        .example = "local r = agent.oracle{question=\"check edge case\"}; text(r)",
-        .tags = &.{ "agent", "orchestrator", "oracle", "summarize", "status" },
-        .args = &.{ "goal", "accept", "question", "handoff", "of", "scope", "since" },
+        .summary = "Inspect active agent status.",
+        .signature = "agent.status{}",
+        .example = "local r = agent.status{}; text(r)",
+        .tags = &.{ "agent", "status" },
+        .args = &.{ "ids", "id", "state", "match" },
     },
     .{
         .name = "workflow",
         .kind = .builtin,
         .summary = "Start, run, resume, or patch durable Lua workflows.",
-        .signature = "workflow.start|run{code|path|name, args?, inline?} | " ++
+        .signature = "workflow.start|run{code|path|name, args?} | " ++
             "workflow.resume{ref} | workflow.patch{run, code}",
         .example = "local w = workflow.start{name=\"code_review\", args={base=\"main\"}}; " ++
             "text(w.text)",
         .tags = &.{ "workflow", "orchestration", "fanout", "durable", "resume", "patch" },
-        .args = &.{ "code", "path", "name", "args", "inline", "ref", "run" },
-    },
-    .{
-        .name = "plan",
-        .kind = .builtin,
-        .summary = "Inspect or update the active plan and its steps.",
-        .signature = "plan{} | plan{step, state?, brief?}",
-        .example = "text(plan{step=1, state=\"done\", brief=\"verified\"})",
-        .tags = &.{ "plan", "step", "progress", "coordination" },
-        .args = &.{ "title", "summary", "steps", "step", "state", "brief", "plan" },
+        .args = &.{ "code", "path", "name", "args", "ref", "run" },
     },
     .{
         .name = "done",
@@ -312,15 +302,6 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "red_green", "verdict", "blockers", "notes",  "criteria",
             "rework",
         },
-    },
-    .{
-        .name = "deliver",
-        .kind = .builtin,
-        .summary = "End an inline workflow or subagent stage with a validated result.",
-        .signature = "deliver{verb?, status=\"pass\"|\"issues\"|\"blocked\", summary, checks?}",
-        .example = "deliver{status=\"pass\", summary=\"stage verified\", checks=\"from_run\"}",
-        .tags = &.{ "deliver", "inline", "stage", "workflow", "complete" },
-        .args = &.{ "verb", "status", "summary", "checks", "result" },
     },
     .{
         .name = "msg",

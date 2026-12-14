@@ -73,7 +73,6 @@ pub const Helper = enum {
     subagent_wait,
     subagent_handoff,
     subagent_cleanup,
-    plan,
     msg,
     query,
     changes,
@@ -85,7 +84,6 @@ pub const Helper = enum {
     claim,
     decision,
     done,
-    deliver,
     ask_user,
     backlog,
     branch,
@@ -97,7 +95,6 @@ pub const Helper = enum {
 /// The global coordination helpers: each calls `Coordination.call` and is bound in globals.
 pub const COORDINATION = [_]Helper{
     .wait,
-    .plan,
     .msg,
     .query,
     .changes,
@@ -109,7 +106,6 @@ pub const COORDINATION = [_]Helper{
     .claim,
     .decision,
     .done,
-    .deliver,
     .backlog,
     .branch,
     .request,
@@ -395,14 +391,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "subagent.cleanup{ids?|filters?, dry?, expect?, discard?}",
         .returns = "{runs, text} or text",
     },
-    .plan = .{
-        .fields = &.{
-            "title", "summary", "steps",  "step",  "state",  "brief", "who",
-            "needs", "uses",    "accept", "notes", "skills", "plan",
-        },
-        .usage = "plan{step=N, state?, brief?} or plan{}",
-        .returns = "{text}",
-    },
     .msg = .{
         .fields = &.{ "to", "text", "call", "reply", "urgent" },
         .usage = "msg{to?, text, call?, reply?, urgent?}",
@@ -471,19 +459,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
             "dirty, no_changes, at, line, red_green, kind, result}",
     },
-    .deliver = .{
-        .fields = &.{
-            "verb",         "result",   "status",           "summary",   "text",
-            "checks",       "issues",   "not_checked",      "red_green", "red_green_verify",
-            "text_changes", "cause",    "answer",           "findings",  "open_questions",
-            "doc_path",     "slices",   "decisions_needed", "verdict",   "blockers",
-            "notes",        "criteria", "rework",
-        },
-        .usage = "deliver{verb?, status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, " ++
-            "result?}",
-        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
-            "dirty, no_changes, at, line, red_green, kind, result}",
-    },
     .ask_user = .{
         .fields = &.{"questions"},
         .usage = "ask_user{questions={{question, options or kind}}}",
@@ -512,11 +487,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .workflow = .{
         .fields = &.{
-            "action", "code", "path",   "name",            "args",
-            "ref",    "run",  "inline", "idempotency_key", "source_revision",
+            "action", "code", "path",            "name",            "args",
+            "ref",    "run",  "idempotency_key", "source_revision",
         },
-        .usage = "workflow.start{code=LUA | path=PATH | name=NAME, args?, inline?}, " ++
-            "workflow.run{code=LUA | path=PATH | name=NAME, args?, inline?}, " ++
+        .usage = "workflow.start{code=LUA | path=PATH | name=NAME, args?}, " ++
+            "workflow.run{code=LUA | path=PATH | name=NAME, args?}, " ++
             "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
         .returns = "{run, text}",
     },
@@ -571,12 +546,6 @@ pub const Coordination = struct {
     claims: ?*const fn (*anyopaque, Allocator) Allocator.Error!?[]const []const u8 = null,
     /// The subagent run's merge base (wt_base); empty when unknown.
     base: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
-    /// Open an inline stage for a main/oracle caller on subagent.<verb>{inline=true}.
-    inline_stage_open: ?*const fn (
-        context: *anyopaque,
-        arena: Allocator,
-        kind: @import("../subagent/run.zig").TaskKind,
-    ) Allocator.Error!?[]const u8 = null,
 };
 
 // ---- the native helpers
@@ -803,7 +772,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .subagent_wait = null,
     .subagent_handoff = null,
     .subagent_cleanup = null,
-    .plan = null,
     .msg = null,
     .query = null,
     .changes = null,
@@ -815,7 +783,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .claim = null,
     .decision = null,
     .done = null,
-    .deliver = null,
     .ask_user = null,
     .backlog = null,
     .branch = null,
@@ -1038,7 +1005,7 @@ fn lua_workflow_action(
     const tbl = try lib.check_table(ev, args, 0, fn_name);
     const allowed: []const []const u8 = switch (action) {
         .run, .start => &.{
-            "code", "path", "name", "args", "inline", "idempotency_key", "source_revision",
+            "code", "path", "name", "args", "idempotency_key", "source_revision",
         },
         .@"resume" => &.{ "ref", "run", "id" },
         .patch => &.{ "run", "ref", "id", "code" },
@@ -1291,7 +1258,6 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
         else
             &.{.{ .field = "from", .choice = "entity/table/qid, or continue=/recall=/queries=" }},
         .done => &.{.{ .field = "status" }},
-        .deliver => &.{},
         // schema=true lists the tables and needs no query.
         .db => if (value.truthy(get(ev, t, "schema")))
             &.{}
@@ -1333,7 +1299,6 @@ fn fail_at(
     // done{}'s field errors end with the whole form, as the reference's report_as gives them.
     const form: ?[]const u8 = switch (helper) {
         .done => DONE_FORM,
-        .deliver => DELIVER_FORM,
         else => null,
     };
     const msg = if (form) |whole|
@@ -1407,10 +1372,6 @@ fn done_unknown_field_where(key: []const u8) []const u8 {
 const DONE_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
     "not_checked={\"...\"}}";
-
-const DELIVER_FORM = "deliver{verb=\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|" ++
-    "\"review\"|\"eval\", status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
-    "checks={{cmd=\"./test.sh\", exit=0}}, result={...}}";
 
 /// The compatibility calls have their own required fields and positional forms.
 fn reference_coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
@@ -2464,7 +2425,7 @@ fn schema_type(arena: Allocator, schema: Schema, depth: u8, report: *Report) All
 }
 
 const VERB_TOOLS = std.StaticStringMap(void).initComptime(.{
-    .{"plan"}, .{"msg"}, .{"subagent"}, .{"wait"}, .{"edit"}, .{"grep"},
+    .{"msg"}, .{"subagent"}, .{"wait"}, .{"edit"}, .{"grep"},
 });
 
 /// True when a unified bare-global tool (`read`, `edit`, `grep`, `run`) is backed by a
@@ -2674,10 +2635,9 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
     }
     try report.appendSlice(arena, " (structured=true); errors raise.");
     // Only coordination tools add their description; a native tool's form is the call alone.
-    const ToolInfo = enum { subagent, msg, plan, claim, read_link };
-    if (std.meta.stringToEnum(ToolInfo, tool.name)) |info| {
+    const ToolInfo = enum { subagent, msg, claim, read_link };
+    if (std.meta.stringToEnum(ToolInfo, tool.name)) |_| {
         try report.print(arena, "\n{s}", .{tool.description});
-        if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
     }
 }
 
@@ -9701,6 +9661,6 @@ test "codemode helpers: every helper has a usage line and a return text" {
     try std.testing.expectEqualStrings("check{paths={...}}", SPECS.get(.check).usage);
     try std.testing.expectEqual(Helper.pick, helper_of("pick").?);
     try std.testing.expectEqual(@as(?Helper, null), helper_of("pik"));
-    try std.testing.expect(is_coordination(.plan));
+    try std.testing.expect(is_coordination(.msg));
     try std.testing.expect(!is_coordination(.pick));
 }

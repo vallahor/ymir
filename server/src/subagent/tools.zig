@@ -846,71 +846,22 @@ fn agent_dispatch(
     const obj = &parsed.object;
     const action_val = obj.get("action") orelse return coordinator.refuse(
         arena,
-        "agent: action must be one of orchestrator, oracle, summarize, status",
+        "agent: action must be status",
         .{},
     );
     if (action_val != .string) return coordinator.refuse(
         arena,
-        "agent: action must be one of orchestrator, oracle, summarize, status",
+        "agent: action must be status",
         .{},
     );
     const action = subagent.AgentAction.parse(action_val.string) catch return coordinator.refuse(
         arena,
-        "agent: action must be one of orchestrator, oracle, summarize, status",
+        "agent: action must be status",
         .{},
     );
     _ = obj.orderedRemove("action");
     const stripped = try std.json.Stringify.valueAlloc(arena, parsed, .{});
     return switch (action) {
-        .orchestrator => {
-            const decoded = try subagent.decode_agent_orchestrator(arena, stripped);
-            const role_payload = switch (decoded) {
-                .refused => |why| return .{ .text = why, .failed = true },
-                .ok => |payload| payload,
-            };
-            return switch (try subagent.decode_orchestrator_start(arena, role_payload)) {
-                .not_orchestrator => .{
-                    .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR,
-                    .failed = true,
-                },
-                .refused => |why| .{ .text = why, .failed = true },
-                .ok => |payload| {
-                    if (coordinator.caller.role != .main) {
-                        return .{
-                            .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR,
-                            .failed = true,
-                        };
-                    }
-                    return coordinator.start_with_options(
-                        arena,
-                        try parse(StartArgs, arena, payload),
-                        .{},
-                    );
-                },
-            };
-        },
-        .oracle => {
-            if (removed_consult_key(arena, stripped)) |key| return coordinator.refuse(
-                arena,
-                "consult: {s} has been removed with subagent budgets",
-                .{key},
-            );
-            return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, stripped));
-        },
-        .summarize => {
-            return switch (try subagent.decode_agent_summarize(arena, stripped)) {
-                .refused => |why| .{ .text = why, .failed = true },
-                .inline_stage => .{
-                    .text = "agent.summarize: inline=true is not supported",
-                    .failed = true,
-                },
-                .ok => |dec| coordinator.start_with_options(
-                    arena,
-                    try parse(StartArgs, arena, dec.payload_json),
-                    .{ .subagent_role = dec.role, .subagent_specialist = dec.specialist },
-                ),
-            };
-        },
         .status => {
             try coordinator.may_call(arena, .agent_read);
             if (coordinator.control.agent_status_fn) |status_fn| {
@@ -1391,43 +1342,6 @@ fn subagent_start(
     }
     return switch (try subagent.decode_start(arena, fixed_role, null, args_json)) {
         .refused => |why| .{ .text = why, .failed = true },
-        .inline_stage => |stage| blk: {
-            if (coordinator.caller.role == .main or coordinator.caller.role == .oracle) {
-                if (std.mem.trim(u8, coordinator.caller.id, " \t\r\n").len == 0) {
-                    break :blk .{
-                        .text = coord_prompts.SUBAGENT_NO_ID_INLINE,
-                        .failed = true,
-                    };
-                }
-                const head_raw = if (coordinator.caller.cwd.len > 0)
-                    if (coordinator.io) |io|
-                        try git(arena, io, coordinator.caller.cwd, &.{ "rev-parse", "HEAD" })
-                    else
-                        null
-                else
-                    null;
-                const base_head = if (head_raw) |h| std.mem.trim(u8, h, " \t\r\n") else "";
-                _ = db_module.inline_stage_open(
-                    coordinator.db,
-                    arena,
-                    coordinator.caller.id,
-                    coordinator.caller.role,
-                    stage.kind,
-                    coordinator.clock.wall_ms(),
-                    base_head,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => break :blk .{
-                        .text = try arena.print(
-                            "subagent: could not open inline stage ({t}).",
-                            .{err},
-                        ),
-                        .failed = true,
-                    },
-                };
-            }
-            break :blk .{ .text = stage.text, .details_json = stage.details_json };
-        },
         .ok => |dec| coordinator.start_with_options(
             arena,
             try parse(StartArgs, arena, dec.payload_json),

@@ -20,7 +20,6 @@ pub const InputRefusal = enum {
     empty_task,
     no_accept,
     no_query,
-    inline_unsupported,
     model_not_allowed,
 };
 
@@ -61,15 +60,6 @@ pub const StartVerb = enum {
         };
     }
 
-    /// A verb with a stage contract may run inline; a specialist has no known profile kind.
-    pub fn allows_inline(verb: StartVerb) bool {
-        return switch (verb) {
-            .code, .fix, .investigate, .design, .docs, .review, .eval, .summarize => true,
-            .integrate, .rework, .repro, .bench, .cleanup => true,
-            .specialist => false,
-        };
-    }
-
     fn requires_accept(verb: StartVerb) bool {
         return switch (verb) {
             .code, .fix, .docs, .integrate, .rework, .repro, .bench, .cleanup => true,
@@ -104,9 +94,10 @@ pub const StartVerb = enum {
 
     pub fn fields(verb: StartVerb) FieldSet {
         var set: FieldSet = .initMany(&.{
-            .task,     .name,     .label,   .model,   .effort,      .@"inline",
-            .lessons,  .step,     .plan,    .brief,   .group,       .policy,
-            .metadata, .strategy, .request, .handoff, .base_branch, .from,
+            .task,        .name,     .label,    .model,   .effort,
+            .lessons,     .step,     .plan,     .brief,   .group,
+            .policy,      .metadata, .strategy, .request, .handoff,
+            .base_branch, .from,
         });
         if (verb.takes_scope()) {
             set.setUnion(.initMany(&.{ .query_skip, .query, .worktree }));
@@ -154,7 +145,6 @@ pub const Field = enum {
     specialist,
     model,
     effort,
-    @"inline",
     worktree,
     lessons,
     step,
@@ -176,7 +166,7 @@ pub const Field = enum {
             .handoff, .base_branch, .from => .string,
             .accept, .checks => .check_list,
             .query => .clone_list,
-            .@"inline", .worktree => .boolean,
+            .worktree => .boolean,
             .step, .request => .integer,
             .plan, .since => .plan_id,
             .policy => .policy,
@@ -192,7 +182,7 @@ pub const Field = enum {
             .audience => comptime names_of(Audience),
             .scope => comptime names_of(Scope),
             .task, .name, .label, .accept, .query_skip, .query, .of, .model => null,
-            .@"inline", .worktree, .step, .plan, .brief => null,
+            .worktree, .step, .plan, .brief => null,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => null,
             .request, .handoff, .base_branch, .from => null,
         };
@@ -205,7 +195,7 @@ pub const Field = enum {
             .audience => std.meta.stringToEnum(Audience, text) != null,
             .scope => std.meta.stringToEnum(Scope, text) != null,
             .task, .name, .label, .accept, .query_skip, .query, .of, .model => true,
-            .@"inline", .worktree, .step, .plan, .brief => true,
+            .worktree, .step, .plan, .brief => true,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => true,
             .request, .handoff, .base_branch, .from => true,
         };
@@ -382,15 +372,10 @@ pub fn validate_json(
         };
     }
 
-    const inline_on = if (object.get("inline")) |value| value.bool else false;
-    if (inline_on and !verb.allows_inline()) {
-        return .{ .refusal = .inline_unsupported, .verb = verb, .field = "inline" };
-    }
-
     const of = string_of(object, .of);
     const of_given = if (of) |text| !is_blank(text) else false;
     const scope_given = if (string_of(object, .scope)) |text| !is_blank(text) else false;
-    const task_optional = inline_on or verb == .eval or
+    const task_optional = verb == .eval or
         (verb == .summarize and (of_given or scope_given));
     if (string_of(object, .task)) |task| {
         if (is_blank(task)) return .{ .refusal = .empty_task, .verb = verb, .field = "task" };
@@ -424,12 +409,12 @@ pub fn validate_json(
             .allowed = try std.mem.join(arena, ", ", models),
         };
     };
-    if (options.require_accept and verb.requires_accept() and !inline_on) {
+    if (options.require_accept and verb.requires_accept()) {
         if (list_length(object, .accept) == 0) {
             return .{ .refusal = .no_accept, .verb = verb, .field = "accept" };
         }
     }
-    if (options.require_scout and verb.takes_scope() and !inline_on) {
+    if (options.require_scout and verb.takes_scope()) {
         const skip_given = if (string_of(object, .query_skip)) |text| !is_blank(text) else false;
         const query_given = list_length(object, .query) > 0;
         const handoff_given = if (string_of(object, .handoff)) |text| !is_blank(text) else false;
@@ -476,10 +461,6 @@ pub fn refusal_text(gpa: Allocator, detail: RefusalDetail) Allocator.Error![]u8 
             "start requires a query handoff or a nonempty query_skip reason: " ++
                 "query={{clone=\"<qid>\"}} or query_skip=\"<why>\".",
         ),
-        .inline_unsupported => body: {
-            assert(!detail.verb.allows_inline());
-            break :body try gpa.dupe(u8, "inline=true needs a profile kind; none is known.");
-        },
         .model_not_allowed => try gpa.print(
             "model {s} is not allowed; allowed: {s} (settings verb_models).",
             .{ detail.value, detail.allowed },
@@ -550,7 +531,7 @@ test "input_check: StartVerb parses the start verbs and nothing else" {
     try testing.expectEqual(null, StartVerb.parse(""));
 }
 
-test "input_check: form hints and inline support per verb" {
+test "input_check: form hints per verb" {
     try testing.expectEqualStrings(
         "subagent.code{task, accept, query|query_skip}",
         StartVerb.code.form_hint(),
@@ -579,9 +560,6 @@ test "input_check: form hints and inline support per verb" {
         "subagent.specialist{name, task, query|query_skip}",
         StartVerb.specialist.form_hint(),
     );
-    for (std.enums.values(StartVerb)) |verb| {
-        try testing.expectEqual(verb != .specialist, verb.allows_inline());
-    }
 }
 
 test "input_check: refusal_text gives one exact text per refusal" {
@@ -603,9 +581,9 @@ test "input_check: refusal_text gives one exact text per refusal" {
         .{ .refusal = .missing_field, .verb = .eval, .field = "of", .allowed = "\"<run id>\"" },
     );
     try expect_text(
-        "subagent.fix: inline must be a boolean. " ++
+        "subagent.fix: worktree must be a boolean. " ++
             "Form: subagent.fix{task, accept, query|query_skip}.",
-        .{ .refusal = .wrong_type, .verb = .fix, .field = "inline", .allowed = "a boolean" },
+        .{ .refusal = .wrong_type, .verb = .fix, .field = "worktree", .allowed = "a boolean" },
     );
     try expect_text(
         "subagent.summarize: audience=team is not valid; allowed: user, agent. " ++
@@ -635,11 +613,6 @@ test "input_check: refusal_text gives one exact text per refusal" {
         .{ .refusal = .no_query, .verb = .investigate, .field = "query" },
     );
     try expect_text(
-        "subagent.specialist: inline=true needs a profile kind; none is known. " ++
-            "Form: subagent.specialist{name, task, query|query_skip}.",
-        .{ .refusal = .inline_unsupported, .verb = .specialist, .field = "inline" },
-    );
-    try expect_text(
         "subagent.code: model x is not allowed; allowed: a, b (settings verb_models). " ++
             "Form: subagent.code{task, accept, query|query_skip}.",
         .{
@@ -657,7 +630,7 @@ test "input_check: valid inputs pass for each verb shape" {
     defer fixture.deinit();
     try fixture.expect_ok(.code,
         \\{"task":"t","accept":["zig build check"],"query_skip":"no files","name":"n",
-        \\ "model":"m","effort":"high","inline":false,"worktree":true,"lessons":"off",
+        \\ "model":"m","effort":"high","worktree":true,"lessons":"off",
         \\ "step":2,"plan":"p1","brief":"b"}
     );
     try fixture.expect_ok(.investigate, "{\"task\":\"t\",\"query\":[{\"clone\":\"q1-aa\"}]}");
@@ -725,7 +698,6 @@ test "input_check: wrong_type refuses each field shape" {
     var fixture: Fixture = .init();
     defer fixture.deinit();
     try fixture.expect_refusal(.code, "{\"task\":1}", .wrong_type, "task");
-    try fixture.expect_refusal(.code, "{\"task\":\"t\",\"inline\":\"yes\"}", .wrong_type, "inline");
     try fixture.expect_refusal(.code, "{\"task\":\"t\",\"worktree\":1}", .wrong_type, "worktree");
     try fixture.expect_refusal(.code, "{\"task\":\"t\",\"accept\":\"c\"}", .wrong_type, "accept");
     try fixture.expect_refusal(
@@ -747,7 +719,7 @@ test "input_check: wrong_type refuses each field shape" {
     try fixture.expect_refusal(.code, "{\"task\":\"t\",\"query\":[\"src\"]}", .wrong_type, "query");
     try fixture.expect_refusal(.code, "{\"task\":\"t\",\"step\":\"2\"}", .wrong_type, "step");
     try fixture.expect_refusal(.code, "{\"task\":\"t\",\"plan\":true}", .wrong_type, "plan");
-    const detail = (try fixture.check(.code, "{\"task\":\"t\",\"inline\":1}", .{})).?;
+    const detail = (try fixture.check(.code, "{\"task\":\"t\",\"worktree\":1}", .{})).?;
     try testing.expectEqualStrings("a boolean", detail.allowed);
 }
 
@@ -827,22 +799,22 @@ test "input_check: missing_field refuses a missing of and a missing specialist n
         "\"query_skip\":\"k\"}");
 }
 
-test "input_check: inline_unsupported refuses inline only where no stage contract exists" {
+test "input_check: inline is rejected as an unknown field" {
     var fixture: Fixture = .init();
     defer fixture.deinit();
     try fixture.expect_refusal(
-        .specialist,
-        "{\"name\":\"sec\",\"task\":\"t\",\"inline\":true}",
-        .inline_unsupported,
+        .code,
+        "{\"task\":\"t\",\"inline\":true}",
+        .unknown_field,
         "inline",
     );
-    try fixture.expect_ok(.specialist, "{\"name\":\"sec\",\"task\":\"t\",\"inline\":false," ++
-        "\"query_skip\":\"k\"}");
-    // An inline stage needs no accept and no scout.
-    try fixture.expect_ok(.code, "{\"task\":\"t\",\"inline\":true}");
-    try fixture.expect_ok(.summarize, "{\"of\":\"y\",\"inline\":true}");
+    try fixture.expect_refusal(
+        .specialist,
+        "{\"name\":\"sec\",\"task\":\"t\",\"inline\":true}",
+        .unknown_field,
+        "inline",
+    );
 }
-
 test "input_check: no_accept refuses a subagent verb without checks" {
     var fixture: Fixture = .init();
     defer fixture.deinit();

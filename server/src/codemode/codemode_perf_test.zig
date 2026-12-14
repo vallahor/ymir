@@ -662,17 +662,6 @@ test "codemode timeout: an untimed wait past the deadline is no tool_hop; a time
     defer calls.deinit();
     const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .timeout_ms = 1000 };
     // agent waits past the first deadline; the deadline moves by its wait; the Lua loop
-    // then times out on its own: compute_lua, the one line.
-    const untimed = try codemode.run(
-        testing.allocator,
-        state.allocator(),
-        calls.catalog(),
-        "agent.oracle{question='q'}\nwhile true do end",
-        options,
-    );
-    try testing.expect(std.mem.startsWith(u8, untimed.text, "[stopped]\ntimed out after 1 s"));
-    try testing.expect(std.mem.find(u8, untimed.text, "(tool_hop)") == null);
-    // A timed call that ends past the deadline is the call's.
     calls.slow = "read";
     const timed = try codemode.run(
         testing.allocator,
@@ -684,19 +673,15 @@ test "codemode timeout: an untimed wait past the deadline is no tool_hop; a time
     try testing.expect(std.mem.find(u8, timed.text, "(tool_hop)") != null);
 }
 
-test "codemode timeout: an agent start or status past the deadline is a tool_hop" {
+test "codemode timeout: agent.status past the deadline is a tool_hop" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     var calls: Calls = .{ .gpa = testing.allocator, .slow = "agent" };
     defer calls.deinit();
     const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .timeout_ms = 1000 };
-    // Only agent.oracle waits for an answer (it records as consult). The other actions of the
-    // agent tool start a run or list the runs: their time is the call's.
     const sources = [_][]const u8{
         "agent.status{}\nwhile true do end",
-        "agent.orchestrator{goal='g', accept={'a'}, query_skip='s'}\nwhile true do end",
-        "agent.summarize{of='session'}\nwhile true do end",
     };
     for (sources) |source| {
         const timed = try codemode.run(

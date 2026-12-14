@@ -20,12 +20,11 @@ pub const HELPERS = [_][]const u8{
 
 /// Additional bare globals checked for close typos without altering the recorded HELPERS list.
 const EXTRA_HELPERS = [_][]const u8{
-    "stat",       "disk_free", "read",     "edit",     "write",   "grep",
-    "run",        "http",      "help",     "subagent", "agent",   "workflow",
-    "plan",       "msg",       "wait",     "done",     "deliver", "changes",
-    "lessons",    "lesson",    "disk",     "remove",   "pick",    "skill",
-    "continue",   "resume",    "ask_user", "backlog",  "branch",  "request",
-    "commitment", "contract",
+    "stat",     "disk_free", "read",   "edit",     "write",      "grep",
+    "run",      "http",      "help",   "subagent", "agent",      "workflow",
+    "msg",      "wait",      "done",   "changes",  "lessons",    "lesson",
+    "disk",     "remove",    "pick",   "skill",    "continue",   "resume",
+    "ask_user", "backlog",   "branch", "request",  "commitment", "contract",
 };
 
 /// The longest name the edit distance compares; a longer one is near no name.
@@ -274,7 +273,6 @@ pub fn hint_for(
     }
     for (
         [_][]const u8{
-            "plan",
             "msg",
         },
     ) |t| {

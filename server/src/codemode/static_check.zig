@@ -274,7 +274,7 @@ fn call_problems(
     if (defined.has(name)) return;
     if (helpers.helper_of(name)) |helper| {
         if (try literal_fields(arena, tree, node)) |fields| {
-            if ((helper == .plan or helper == .msg) and has_field(fields, "action")) {
+            if (helper == .msg and has_field(fields, "action")) {
                 return check_tool_call(
                     arena,
                     tree,

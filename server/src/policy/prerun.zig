@@ -92,9 +92,6 @@ pub fn literal_calls_from(
                 else => continue,
             };
             if (parsed != .object) continue;
-            if (parsed.object.get("inline")) |inline_val| {
-                if (inline_val == .bool and inline_val.bool) continue;
-            }
             try parsed.object.put(arena, "role", .{ .string = role });
             args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
         }
@@ -245,11 +242,6 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                         field,
                     ) orelse return null;
                     break :blk switch (verb) {
-                        .summarize, .orchestrator, .oracle => .{
-                            .name = "agent",
-                            .native = false,
-                            .injected_agent_action = verb,
-                        },
                         // agent.status reads; it starts nothing.
                         .status => return null,
                     };
@@ -383,7 +375,6 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "subagent_cancel", "subagent_cancel" },
     .{ "subagent_handoff", "subagent_handoff" },
     .{ "subagent_cleanup", "subagent_cleanup" },
-    .{ "plan", "plan" },
     .{ "msg", "msg" },
     .{ "agent", "agent" },
     .{ "done", "done" },
@@ -1028,41 +1019,13 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
     );
 }
 
-test "policy_prerun: subagent.code and agent.summarize refuse before earlier write" {
+test "policy_prerun: subagent.code refuses before earlier write" {
     var parser: Parser = undefined;
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
         \\write{path="a.txt", content="b"}
         \\subagent.code{task="x", query_skip="none"}
-        \\agent.summarize{of="session"}
-        \\subagent.code{task="inline", inline=true}
-    ;
-    try testing.expect(try parser.parse(source, .{}));
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const calls = try literal_calls(arena.allocator(), &parser.ast);
-    var policy = try Policy.load(
-        testing.allocator,
-        &.{"{\"rules\":[{\"deny\":\"spawn subagent *\"},{\"deny\":\"spawn reviewer *\"}]}"},
-        .{ .workspace = "/p" },
-    );
-    defer policy.deinit();
-    const result =
-        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
-    try testing.expectEqual(@as(usize, 2), result.refused.len);
-    try testing.expect(std.mem.find(u8, result.text, "deny spawn subagent *") != null);
-    try testing.expect(std.mem.find(u8, result.text, "deny spawn reviewer *") != null);
-}
-
-test "policy_prerun: agent.orchestrator and agent.oracle refuse before earlier write" {
-    var parser: Parser = undefined;
-    parser.init(testing.allocator);
-    defer parser.deinit();
-    const source =
-        \\write{path="a.txt", content="b"}
-        \\agent.orchestrator{goal="x", query_skip="none"}
-        \\agent.oracle{question="q"}
         \\agent.status{}
     ;
     try testing.expect(try parser.parse(source, .{}));
@@ -1070,18 +1033,17 @@ test "policy_prerun: agent.orchestrator and agent.oracle refuse before earlier w
     defer arena.deinit();
     const calls = try literal_calls(arena.allocator(), &parser.ast);
     // agent.status starts nothing: it is no call the policy checks.
-    try testing.expectEqual(@as(usize, 3), calls.len);
+    try testing.expectEqual(@as(usize, 2), calls.len);
     var policy = try Policy.load(
         testing.allocator,
-        &.{"{\"rules\":[{\"deny\":\"spawn orchestrator *\"},{\"deny\":\"spawn consultant *\"}]}"},
+        &.{"{\"rules\":[{\"deny\":\"spawn subagent *\"}]}"},
         .{ .workspace = "/p" },
     );
     defer policy.deinit();
     const result =
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
-    try testing.expectEqual(@as(usize, 2), result.refused.len);
-    try testing.expect(std.mem.find(u8, result.text, "deny spawn orchestrator *") != null);
-    try testing.expect(std.mem.find(u8, result.text, "deny spawn consultant *") != null);
+    try testing.expectEqual(@as(usize, 1), result.refused.len);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn subagent *") != null);
 }
 
 test "policy_prerun: C18 workflow verbs spawn and refuse before earlier write and start" {
@@ -1092,7 +1054,7 @@ test "policy_prerun: C18 workflow verbs spawn and refuse before earlier write an
         \\write{path="a.txt", content="b"}
         \\subagent.code{task="x", query_skip="none"}
         \\workflow.start{code="return 1"}
-        \\workflow.run{code="return 1", inline=true}
+        \\workflow.run{code="return 1"}
         \\workflow.resume{ref="w"}
         \\workflow.patch{run="w", code="return 2"}
     ;
@@ -1102,7 +1064,7 @@ test "policy_prerun: C18 workflow verbs spawn and refuse before earlier write an
     const calls = try literal_calls(arena.allocator(), &parser.ast);
     try testing.expectEqual(@as(usize, 6), calls.len);
     try testing.expectEqualStrings(
-        "{\"code\":\"return 1\",\"inline\":true,\"action\":\"run\"}",
+        "{\"code\":\"return 1\",\"action\":\"run\"}",
         calls[3].args,
     );
     var policy = try Policy.load(

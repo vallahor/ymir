@@ -236,17 +236,6 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
                     "\",\"report\":\"the report\\nline " ++
                     "2\"},{\"id\":\"w2\",\"state\":\"running\",\"reason\":\"working\"}]}",
             },
-        .plan => if (has(args, "\"title\"")) plan: {
-            if (!has(args, "\"steps\"")) break :plan .{
-                .text = "plan create needs at least one step " ++
-                    "(steps={\"...\"} or {{title=\"...\"}}).",
-                .failed = true,
-            };
-            break :plan .{ .text = "plan P7", .details_json = "{\"plan\":7}" };
-        } else if (has(args, "\"state\""))
-            .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"plan\":7}" }
-        else
-            .{ .text = "plan P7: t\n  1. s · open" },
         .subagent => .{
             .text = "started yw_new",
             .details_json = "{\"run\":\"yw_new\",\"text\":\"started yw_new\"}",

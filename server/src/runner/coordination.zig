@@ -380,16 +380,14 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
         .test_record = record_test,
         .claims = claims_of_caller,
         .base = base_of_caller,
-        .inline_stage_open = open_inline_stage,
     };
 }
 
-fn open_inline_stage(
-    context: *anyopaque,
+pub fn open_inline_stage(
+    coordination: *Coordination,
     arena: Allocator,
     kind: run_module.TaskKind,
 ) Allocator.Error!?[]const u8 {
-    const coordination: *Coordination = @ptrCast(@alignCast(context));
     const caller = coordination.coordinator.caller;
     switch (caller.role) {
         .main, .oracle => {},
@@ -693,7 +691,6 @@ fn owner_helper_call(
             break :manage manage_res;
         },
         .decision => coordination.plan_action(arena, helper, args_json),
-        .plan => coordination.plan(arena, args_json),
         .wait => coordination.wait_helper(arena, args_json, stop),
         .query => coordination.query_with(arena, args_json, stop, deadline_ms),
         .changes => coordination.changes_call(arena, args_json),
@@ -717,7 +714,6 @@ fn owner_helper_call(
         ),
         .me, .parent, .siblings => coordination.runs_of(arena, helper),
         .done => coordination.done(arena, helper, args_json, stop),
-        .deliver => coordination.deliver(arena, args_json, stop),
         .ask_user => coordination.ask_user(arena, args_json, stop),
         .backlog => coordination.backlog_call(arena, args_json),
         .branch => coordination.branch_call(arena, args_json),
@@ -864,22 +860,26 @@ fn coord_tool(
         .string => |word| std.meta.stringToEnum(CoordVerb, word),
         else => null,
     };
-    const helper: helpers_module.Helper = switch (verb orelse return .{
+    const resolved_verb = verb orelse return .{
         .text = "coord: verb is plan, start, msg, subagent_cancel, " ++
             "subagent_handoff or subagent_cleanup",
         .failed = true,
-    }) {
-        .plan => .plan,
-        .start => .subagent,
-        .msg => .msg,
-        .subagent_cancel => .subagent_cancel,
-        .subagent_handoff => .subagent_handoff,
-        .subagent_cleanup => .subagent_cleanup,
     };
     _ = input.object.orderedRemove("verb");
     const shaped = try std.json.Stringify.valueAlloc(arena, input, .{});
-    const result = try helper_call(context, arena, helper, shaped, stop);
-    if (result.failed) return .{ .text = result.text, .failed = true };
+    const result = if (resolved_verb == .plan)
+        try coordination_of(context).plan(arena, shaped)
+    else blk: {
+        const helper: helpers_module.Helper = switch (resolved_verb) {
+            .plan => unreachable,
+            .start => .subagent,
+            .msg => .msg,
+            .subagent_cancel => .subagent_cancel,
+            .subagent_handoff => .subagent_handoff,
+            .subagent_cleanup => .subagent_cleanup,
+        };
+        break :blk try helper_call(context, arena, helper, shaped, stop);
+    };
     if (result.details_json.len > 0) return .{ .text = result.details_json };
     return .{ .text = try arena.print(
         "{{\"text\":{s}}}",
@@ -1375,10 +1375,19 @@ fn bad_args(
     helper: helpers_module.Helper,
     err: ArgsError,
 ) Allocator.Error!catalog_module.Result {
+    return bad_args_named(arena, @tagName(helper), helpers_module.SPECS.get(helper).usage, err);
+}
+
+fn bad_args_named(
+    arena: Allocator,
+    name: []const u8,
+    usage: []const u8,
+    err: ArgsError,
+) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return .{ .text = try arena.print(
-        coord_prompts.BAD_ARGS_FMT,
-        .{ helper, err, helpers_module.SPECS.get(helper).usage },
+        "{s}: bad arguments ({t}). Form: {s}",
+        .{ name, err, usage },
     ), .failed = true };
 }
 
@@ -2028,78 +2037,18 @@ fn native_agent_status(
     return coordination.subagent_facts(arena, .subagent_list, .find, args_json);
 }
 
-/// agent.*{...}: delegates all actions to `Coordinator.Name.agent`, applying plan/step binding
-/// for summarize/orchestrator starts and wrapping `Started` details.
+/// agent.status{...}: delegates to `Coordinator.Name.agent`.
 fn agent_call(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
-    var forwarded = args_json;
-    var is_orchestrator = false;
-    var action_role: ?[]const u8 = null;
-    const parsed_opt = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        arena,
-        if (args_json.len == 0) "{}" else args_json,
-        .{},
-    ) catch null;
-    if (parsed_opt) |parsed_val| {
-        if (parsed_val == .object) {
-            var obj = parsed_val.object;
-            const step_num: i64 = if (obj.get("step")) |v| switch (v) {
-                .integer => |n| n,
-                else => 0,
-            } else 0;
-            const plan_num: i64 = if (obj.get("plan")) |v| switch (v) {
-                .integer => |n| n,
-                else => 0,
-            } else 0;
-            const action_str = if (obj.get("action")) |v| switch (v) {
-                .string => |s| s,
-                else => "",
-            } else "";
-            if (action_str.len > 0) action_role = action_str;
-            const action = subagent_module.AgentAction.parse(action_str) catch null;
-            is_orchestrator = action == .orchestrator;
-            const is_subagent_start = action == .summarize or is_orchestrator;
-            if (step_num != 0 and is_subagent_start) {
-                coordination.use_plan(plan_num) catch |err| return failed(arena, "subagent", err);
-            }
-            // status keeps plan: it is the subagent list's plan filter.
-            if (is_subagent_start and obj.swapRemove("plan")) {
-                forwarded = try std.json.Stringify.valueAlloc(
-                    arena,
-                    std.json.Value{ .object = obj },
-                    .{},
-                );
-            }
-        }
-    }
     const before = coordination.coordinator.stop;
     coordination.coordinator.stop = stop;
     defer coordination.coordinator.stop = before;
     coordination.coordinator.backlog_project = coordination.backlog_project;
-    const result = try coordination.coordinator.call(arena, .agent, forwarded);
-    if (result.failed) {
-        if (is_orchestrator) {
-            coordination.record_coord_refusal(
-                arena,
-                "agent.orchestrator",
-                classify_refusal_kind(result.text),
-            );
-        }
-        return result;
-    }
-    const started = try read_details(Started, arena, result.details_json) orelse return result;
-    return with_text(arena, result, .{
-        .started = .{
-            .run = started.run,
-            .role = started.role orelse action_role,
-            .text = result.text,
-        },
-    });
+    return coordination.coordinator.call(arena, .agent, args_json);
 }
 
 const LESSONS_ONLY_ON_START: catalog_module.Result = .{
@@ -2202,10 +2151,9 @@ fn plan(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const fields = parse_args(std.json.Value, arena, args_json) catch |err|
-        return bad_args(arena, .plan, err);
-    const args = std.json.parseFromValueLeaky(PlanArgs, arena, fields, .{
-        .ignore_unknown_fields = true,
-    }) catch |err| return bad_args(arena, .plan, err);
+        return bad_args_named(arena, "plan", "plan{step=N, state?, brief?} or plan{}", err);
+    const args = parse_args(PlanArgs, arena, args_json) catch |err|
+        return bad_args_named(arena, "plan", "plan{step=N, state?, brief?} or plan{}", err);
     const has_step = fields.object.contains("step");
     const step = args.step orelse 0;
     if (args.title != null or args.steps != null) return .{
@@ -7000,7 +6948,7 @@ fn close_own_step(
 
 /// deliver{verb, result?, status, summary?, checks?}: a main or oracle session ends an inline
 /// stage, validates with the shared done{} validator, and records the row in `run_result`.
-fn deliver(
+pub fn deliver(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
@@ -7037,7 +6985,7 @@ fn deliver_inner(
         .failed = true,
     };
     const args = parse_args(DeliverArgs, arena, args_json) catch |err|
-        return bad_args(arena, .deliver, err);
+        return bad_args_named(arena, "deliver", "deliver{verb?, status, summary, checks?}", err);
     const stage_opt = db_module.inline_stage_get(
         coordination.db,
         arena,
@@ -14343,7 +14291,7 @@ fn deliver_workflow_stage(
 ) Allocator.Error!catalog_module.Result {
     std.debug.assert(wf_stages.len > 0);
     const args = parse_args(DeliverArgs, arena, args_json) catch |err|
-        return bad_args(arena, .deliver, err);
+        return bad_args_named(arena, "deliver", "deliver{verb?, status, summary, checks?}", err);
     const verb_word = std.mem.trim(u8, args.verb, " \t\r\n");
     const workflow_id: []const u8, const task_kind: run_module.TaskKind =
         if (verb_word.len == 0) blk: {
@@ -26220,10 +26168,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         .caller = .{ .id = "yw_subagent_1", .session = "s_flow", .cwd = tree, .role = .subagent },
     });
     defer subagent_coord.deinit();
-    const w_res = try Coordination.helper_call(
-        &subagent_coord,
+    const w_res = try subagent_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"ok\"}",
         &stop,
     );
@@ -26243,13 +26189,9 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     });
     defer main_coord.deinit();
 
-    const main_h = main_coord.helpers();
-
     // 2a. Invalid verb refused.
-    const bad_verb = try Coordination.helper_call(
-        &main_coord,
+    const bad_verb = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"bogus\",\"status\":\"pass\"}",
         &stop,
     );
@@ -26261,10 +26203,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     ));
 
     // 2a2. Deliver without an open inline stage is refused.
-    const no_stage = try Coordination.helper_call(
-        &main_coord,
+    const no_stage = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"changed a.txt\"}",
         &stop,
     );
@@ -26276,13 +26216,11 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
 
     // Open inline code stage.
-    try testing.expect((try main_h.inline_stage_open.?(main_h.context, arena, .code)) == null);
+    try testing.expect((try main_coord.open_inline_stage(arena, .code)) == null);
 
     // 2a3. Delivering a different verb than the open stage is refused.
-    const wrong_verb = try Coordination.helper_call(
-        &main_coord,
+    const wrong_verb = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed\"}",
         &stop,
     );
@@ -26294,10 +26232,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
 
     // 2b. Code change without checks refused with the exact shared validator text.
-    const no_checks = try Coordination.helper_call(
-        &main_coord,
+    const no_checks = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"changed a.txt\"}",
         &stop,
     );
@@ -26316,7 +26252,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
 
     // 2c. Fix pass without verified red_green refused with the exact shared validator text.
-    try testing.expect((try main_h.inline_stage_open.?(main_h.context, arena, .fix)) == null);
+    const main_h = main_coord.helpers();
+    try testing.expect((try main_coord.open_inline_stage(arena, .fix)) == null);
     try main_h.test_record.?(main_h.context, arena, .{
         .kind = .step,
         .cmd = "make",
@@ -26324,10 +26261,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         .exit = 0,
         .from_steps = true,
     });
-    const fix_no_red = try Coordination.helper_call(
-        &main_coord,
+    const fix_no_red = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed\"," ++
             "\"checks\":\"from_run\",\"result\":{\"cause\":\"off by one\"}}",
         &stop,
@@ -26348,7 +26283,7 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
 
     // 2d. Valid code deliver with recorded check succeeds and writes to run_result.
-    try testing.expect((try main_h.inline_stage_open.?(main_h.context, arena, .code)) == null);
+    try testing.expect((try main_coord.open_inline_stage(arena, .code)) == null);
     try main_h.test_record.?(main_h.context, arena, .{
         .kind = .step,
         .cmd = "make",
@@ -26356,10 +26291,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         .exit = 0,
         .from_steps = true,
     });
-    const ok_code = try Coordination.helper_call(
-        &main_coord,
+    const ok_code = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"updated a.txt\"," ++
             "\"checks\":\"from_run\"}",
         &stop,
@@ -26400,7 +26333,7 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     });
     defer ora_coord.deinit();
     const ora_h = ora_coord.helpers();
-    try testing.expect((try ora_h.inline_stage_open.?(ora_h.context, arena, .investigate)) == null);
+    try testing.expect((try ora_coord.open_inline_stage(arena, .investigate)) == null);
     try ora_h.test_record.?(ora_h.context, arena, .{
         .kind = .step,
         .cmd = "rg",
@@ -26408,10 +26341,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         .exit = 0,
         .from_steps = true,
     });
-    const ok_ora = try Coordination.helper_call(
-        &ora_coord,
+    const ok_ora = try ora_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"investigate\",\"status\":\"pass\",\"summary\":\"checked\"," ++
             "\"checks\":\"from_run\",\"result\":{\"answer\":\"confirmed\"}}",
         &stop,
@@ -26427,10 +26358,8 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
         .caller = .{ .id = "", .session = "s_flow", .cwd = tree, .role = .main },
     });
     defer no_id_coord.deinit();
-    const no_id_res = try Coordination.helper_call(
-        &no_id_coord,
+    const no_id_res = try no_id_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"issues\",\"summary\":\"x\"}",
         &stop,
     );
@@ -26441,11 +26370,9 @@ test "orch-flow: deliver validates inline stages, records in run_result, and ref
     );
 
     // 5. build_typed_result uses deliver{} prefix and call name on invalid verdict.
-    try testing.expect((try main_h.inline_stage_open.?(main_h.context, arena, .review)) == null);
-    const bad_verdict = try Coordination.helper_call(
-        &main_coord,
+    try testing.expect((try main_coord.open_inline_stage(arena, .review)) == null);
+    const bad_verdict = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"review\",\"status\":\"issues\",\"summary\":\"r\",\"verdict\":\"maybe\"}",
         &stop,
     );
@@ -26499,37 +26426,28 @@ test "orch-flow rework: B1 multiple delivers and real oracle id keep all rows" {
     });
     defer ora_coord.deinit();
 
-    const mh = main_coord.helpers();
-    const oh = ora_coord.helpers();
-
     // Deliver 1: main code
-    try testing.expect((try mh.inline_stage_open.?(mh.context, arena, .code)) == null);
-    const r1 = try Coordination.helper_call(
-        &main_coord,
+    try testing.expect((try main_coord.open_inline_stage(arena, .code)) == null);
+    const r1 = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"issues\",\"summary\":\"stage 1\"}",
         &stop,
     );
     try testing.expect(!r1.failed);
 
     // Deliver 2: main investigate (same ms -> collision suffix _1)
-    try testing.expect((try mh.inline_stage_open.?(mh.context, arena, .investigate)) == null);
-    const r2 = try Coordination.helper_call(
-        &main_coord,
+    try testing.expect((try main_coord.open_inline_stage(arena, .investigate)) == null);
+    const r2 = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"investigate\",\"status\":\"issues\",\"summary\":\"stage 2\"}",
         &stop,
     );
     try testing.expect(!r2.failed);
 
     // Deliver 3: oracle with the real shared sup:s_b1 id
-    try testing.expect((try oh.inline_stage_open.?(oh.context, arena, .investigate)) == null);
-    const r3 = try Coordination.helper_call(
-        &ora_coord,
+    try testing.expect((try ora_coord.open_inline_stage(arena, .investigate)) == null);
+    const r3 = try ora_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"investigate\",\"status\":\"issues\",\"summary\":\"stage 3\"}",
         &stop,
     );
@@ -26598,12 +26516,10 @@ test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
         .exit = 0,
         .from_steps = true,
     });
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .code)) == null);
+    try testing.expect((try main_coord.open_inline_stage(arena, .code)) == null);
 
-    const res = try Coordination.helper_call(
-        &main_coord,
+    const res = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"edited\"," ++
             "\"checks\":[{\"cmd\":\"make\",\"exit\":0}]}",
         &stop,
@@ -26637,10 +26553,8 @@ test "orch-flow rework: B2a unrecorded hand-typed check exit is refused" {
         .exit = 1,
         .from_steps = true,
     });
-    const wrong_exit = try Coordination.helper_call(
-        &main_coord,
+    const wrong_exit = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"edited\"," ++
             "\"checks\":[{\"cmd\":\"make\",\"exit\":0}]}",
         &stop,
@@ -26691,7 +26605,7 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
     });
     defer main_coord.deinit();
     const h = main_coord.helpers();
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .fix)) == null);
+    try testing.expect((try main_coord.open_inline_stage(arena, .fix)) == null);
 
     // Without red run, fix deliver is refused.
     try h.test_record.?(h.context, arena, .{
@@ -26702,10 +26616,8 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
         .exit = 0,
         .passed = 1,
     });
-    const no_red = try Coordination.helper_call(
-        &main_coord,
+    const no_red = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed bug\"," ++
             "\"checks\":\"from_run\",\"result\":{\"cause\":\"off by one\"}," ++
             "\"red_green\":[\"pkg.bug\"]}",
@@ -26741,10 +26653,8 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
         .passed = 1,
     });
 
-    const res = try Coordination.helper_call(
-        &main_coord,
+    const res = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed bug\"," ++
             "\"checks\":\"from_run\",\"result\":{\"cause\":\"off by one\"}," ++
             "\"red_green\":[\"pkg.bug\"]}",
@@ -26768,7 +26678,7 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
     });
     defer ng_coord.deinit();
     const ngh = ng_coord.helpers();
-    try testing.expect((try ngh.inline_stage_open.?(ngh.context, arena, .fix)) == null);
+    try testing.expect((try ng_coord.open_inline_stage(arena, .fix)) == null);
     try ngh.test_record.?(ngh.context, arena, .{
         .kind = .tests,
         .cmd = "tests{names={\"pkg.ng\"}}",
@@ -26785,10 +26695,8 @@ test "orch-flow rework: B2c fix deliver passes with red then green in stage" {
         .exit = 0,
         .passed = 1,
     });
-    const ng_res = try Coordination.helper_call(
-        &ng_coord,
+    const ng_res = try ng_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"fixed nogit\"," ++
             "\"checks\":\"from_run\",\"result\":{\"cause\":\"bug\"}," ++
             "\"red_green\":[\"pkg.ng\"]}",
@@ -26843,13 +26751,10 @@ test "orch-flow rework: B2d investigate deliver with no file change and no check
         .caller = .{ .id = "sup:s_b2d", .session = "s_b2d", .cwd = tree, .role = .main },
     });
     defer main_coord.deinit();
-    const h = main_coord.helpers();
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .investigate)) == null);
+    try testing.expect((try main_coord.open_inline_stage(arena, .investigate)) == null);
 
-    const res = try Coordination.helper_call(
-        &main_coord,
+    const res = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"investigate\",\"status\":\"pass\",\"summary\":\"checked\"," ++
             "\"result\":{\"answer\":\"confirmed\"}}",
         &stop,
@@ -28204,7 +28109,7 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
         });
         defer main_coord.deinit();
         const h = main_coord.helpers();
-        try testing.expect((try h.inline_stage_open.?(h.context, arena, .investigate)) == null);
+        try testing.expect((try main_coord.open_inline_stage(arena, .investigate)) == null);
         try h.test_record.?(h.context, arena, .{
             .kind = .step,
             .cmd = "zig build check",
@@ -28212,10 +28117,8 @@ test "S8 C10: done and deliver pass refusals return ResultRefusal text ending wi
             .exit = 0,
             .from_steps = true,
         });
-        const r_del = try Coordination.helper_call(
-            &main_coord,
+        const r_del = try main_coord.deliver(
             arena,
-            .deliver,
             "{\"verb\":\"investigate\",\"status\":\"pass\",\"summary\":\"done\"," ++
                 "\"checks\":\"from_run\"}",
             &stop,
@@ -28515,10 +28418,8 @@ test "runner coordination: telemetry events write and query via query{from=event
         &stop,
     );
     try testing.expect(ref_done.failed);
-    const ref_deliv = try Coordination.helper_call(
-        &coord,
+    const ref_deliv = try coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"x\"}",
         &stop,
     );
@@ -28547,12 +28448,9 @@ test "runner coordination: telemetry events write and query via query{from=event
     try testing.expect(ref_orch.failed);
 
     // 4. autofill_applied via deliver{} inferring verb from an open inline stage.
-    const h = coord.helpers();
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .investigate)) == null);
-    const deliv_ok = try Coordination.helper_call(
-        &coord,
+    try testing.expect((try coord.open_inline_stage(arena, .investigate)) == null);
+    const deliv_ok = try coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"found root cause\"," ++
             "\"result\":{\"answer\":\"root cause confirmed\"}}",
         &stop,
@@ -28569,7 +28467,6 @@ test "runner coordination: telemetry events write and query via query{from=event
     );
     try testing.expect(!q_route.failed);
     try testing.expect(std.mem.find(u8, q_route.details_json, "route_loose") != null);
-
     const q_wf = try Coordination.helper_call(
         &coord,
         arena,

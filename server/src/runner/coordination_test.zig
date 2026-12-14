@@ -546,6 +546,22 @@ fn call_with_host(
     }
     return helpers.call(helpers.context, arena, kind, args, &stop, null);
 }
+fn deliver_with_host(
+    host: *TestHost,
+    coord: *Coordination,
+    arena: std.mem.Allocator,
+    args: []const u8,
+) !@import("../codemode/catalog.zig").Result {
+    var stop: std.atomic.Value(bool) = .init(false);
+    host.stop.store(false, .release);
+    const server = try std.Thread.spawn(.{}, TestHost.serve, .{host});
+    defer {
+        host.stop.store(true, .release);
+        host.bell.ring(testing.io, host.bell.port());
+        server.join();
+    }
+    return coord.deliver(arena, args, &stop);
+}
 
 fn workflow_run_of(arena: std.mem.Allocator, db: db_module.Db, json: []const u8) !run_module.Run {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
@@ -953,22 +969,18 @@ test "deliver parity: omitted verb on standalone inline stage infers verb and au
         .caller = .{ .id = "sup:s_del_auto", .session = "s_del_auto", .cwd = tree, .role = .main },
     });
     defer main_coord.deinit();
-    const h = main_coord.helpers();
 
     // 1. Omitted verb with no open stage returns a clear refusal.
-    const no_open = try h.call(
-        h.context,
+    const no_open = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"nothing open\"}",
         &stop,
-        null,
     );
     try testing.expect(no_open.failed);
     try testing.expect(std.mem.find(u8, no_open.text, "no open inline stage") != null);
 
     // 2. Open an inline code stage, record a check and a skipped step, then omit verb and checks.
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .code)) == null);
+    try testing.expect((try main_coord.open_inline_stage(arena, .code)) == null);
     const now_state = try red_green.tree_state(arena, io, tree);
     try red_green.save(main_coord.db, arena, "sup:s_del_auto", 6001, .{
         .kind = .check,
@@ -988,25 +1000,19 @@ test "deliver parity: omitted verb on standalone inline stage infers verb and au
     });
 
     // Explicit mismatched verb is still refused.
-    const wrong_verb = try h.call(
-        h.context,
+    const wrong_verb = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"wrong\"}",
         &stop,
-        null,
     );
     try testing.expect(wrong_verb.failed);
     try testing.expect(std.mem.find(u8, wrong_verb.text, "open inline stage is \"code\"") != null);
 
     // Omitted verb succeeds and host-fills checks, git facts, and not_checked.
-    const ok_res = try h.call(
-        h.context,
+    const ok_res = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"implemented feature\"}",
         &stop,
-        null,
     );
     errdefer std.debug.print("standalone deliver failed: {s}\n", .{ok_res.text});
     try testing.expect(!ok_res.failed);
@@ -1136,11 +1142,10 @@ test "deliver parity: inline workflow stage infers omitted verb and journals hos
     });
 
     // Explicit wrong verb on workflow stage refuses with echo-back showing open stage verb.
-    const wrong_wf_verb = try call_with_host(
+    const wrong_wf_verb = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"verb\":\"review\",\"status\":\"pass\",\"summary\":\"coded it\"}",
     );
     try testing.expect(wrong_wf_verb.failed);
@@ -1154,11 +1159,10 @@ test "deliver parity: inline workflow stage infers omitted verb and journals hos
     ) != null);
 
     // Deliver stage 1 with omitted verb and custom result field; host fills checks/git/red_green.
-    const stage2 = try call_with_host(
+    const stage2 = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"coded it\",\"result\":{\"custom_tag\":\"ok42\"}}",
     );
     errdefer std.debug.print("workflow stage 1 deliver failed: {s}\n", .{stage2.text});
@@ -1166,11 +1170,10 @@ test "deliver parity: inline workflow stage infers omitted verb and journals hos
     try testing.expect(std.mem.find(u8, stage2.text, "stage 2 (review): review ok42") != null);
 
     // Deliver stage 2 with omitted verb as well.
-    const finished = try call_with_host(
+    const finished = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"looks good\",\"result\":{\"verdict\":\"approve\"}}",
     );
     errdefer std.debug.print("workflow stage 2 deliver failed: {s}\n", .{finished.text});
@@ -1211,17 +1214,13 @@ test "deliver parity: refusals echo caller values, open stage verb, and missing-
         .caller = .{ .id = "sup:s_del_ref", .session = "s_del_ref", .cwd = tree, .role = .main },
     });
     defer main_coord.deinit();
-    const h = main_coord.helpers();
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .fix)) == null);
+    try testing.expect((try main_coord.open_inline_stage(arena, .fix)) == null);
 
     // 1. Bad status preserves caller summary, open stage verb, and fix missing-field template.
-    const bad_status = try h.call(
-        h.context,
+    const bad_status = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"maybe\",\"summary\":\"fixed parser\"}",
         &stop,
-        null,
     );
     try testing.expect(bad_status.failed);
     try testing.expect(std.mem.find(
@@ -1232,13 +1231,10 @@ test "deliver parity: refusals echo caller values, open stage verb, and missing-
     ) != null);
 
     // 2. Missing summary on blocked echoes verb and status="blocked".
-    const blocked_no_sum = try h.call(
-        h.context,
+    const blocked_no_sum = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"blocked\"}",
         &stop,
-        null,
     );
     try testing.expect(blocked_no_sum.failed);
     try testing.expect(std.mem.find(
@@ -1249,13 +1245,10 @@ test "deliver parity: refusals echo caller values, open stage verb, and missing-
     ) != null);
 
     // 3. Non-table result echoes caller values and open stage verb.
-    const bad_result = try h.call(
-        h.context,
+    const bad_result = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"fixed parser\",\"result\":\"oops\"}",
         &stop,
-        null,
     );
     try testing.expect(bad_result.failed);
     try testing.expect(std.mem.find(
@@ -1266,13 +1259,10 @@ test "deliver parity: refusals echo caller values, open stage verb, and missing-
     ) != null);
 
     // 4. Invalid verb while stage is open echoes open stage verb and caller values.
-    const bad_verb = try h.call(
-        h.context,
+    const bad_verb = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"verb\":\"bogus\",\"status\":\"pass\",\"summary\":\"fixed parser\"}",
         &stop,
-        null,
     );
     try testing.expect(bad_verb.failed);
     try testing.expect(std.mem.find(
@@ -1291,13 +1281,10 @@ test "deliver parity: refusals echo caller values, open stage verb, and missing-
         .ok = true,
         .exit = 0,
     });
-    const missing_cause = try h.call(
-        h.context,
+    const missing_cause = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"fixed parser\"}",
         &stop,
-        null,
     );
     try testing.expect(missing_cause.failed);
     try testing.expect(std.mem.find(
@@ -1309,24 +1296,18 @@ test "deliver parity: refusals echo caller values, open stage verb, and missing-
     ) != null);
 
     // 6. Non-pass invalid verdict refusals for review and eval echo caller status via refusal_form.
-    const close_fix = try h.call(
-        h.context,
+    const close_fix = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"blocked\",\"summary\":\"closing fix stage\"}",
         &stop,
-        null,
     );
     try testing.expect(!close_fix.failed);
 
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .review)) == null);
-    const bad_review_verdict = try h.call(
-        h.context,
+    try testing.expect((try main_coord.open_inline_stage(arena, .review)) == null);
+    const bad_review_verdict = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"issues\",\"summary\":\"partial review\",\"verdict\":\"bogus\"}",
         &stop,
-        null,
     );
     try testing.expect(bad_review_verdict.failed);
     try testing.expect(std.mem.find(
@@ -1335,24 +1316,18 @@ test "deliver parity: refusals echo caller values, open stage verb, and missing-
         "Form: deliver{verb=\"review\", status=\"issues\", summary=\"partial review\", " ++
             "result={verdict=\"approve\"|\"changes\"}",
     ) != null);
-    const close_review = try h.call(
-        h.context,
+    const close_review = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"blocked\",\"summary\":\"closing review stage\"}",
         &stop,
-        null,
     );
     try testing.expect(!close_review.failed);
 
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .eval)) == null);
-    const bad_eval_verdict = try h.call(
-        h.context,
+    try testing.expect((try main_coord.open_inline_stage(arena, .eval)) == null);
+    const bad_eval_verdict = try main_coord.deliver(
         arena,
-        .deliver,
         "{\"status\":\"issues\",\"summary\":\"partial eval\",\"verdict\":\"bogus\"}",
         &stop,
-        null,
     );
     try testing.expect(bad_eval_verdict.failed);
     try testing.expect(std.mem.find(
@@ -1388,61 +1363,6 @@ const EmptyCatalog = struct {
         return .{ .context = @ptrCast(&S.dummy), .vtable = &S.vtable };
     }
 };
-
-test "deliver parity: codemode.run delivers without verb end-to-end through coordination" {
-    // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const tree = try git_facts.test_repo(arena, io, &tmp);
-    const red_green = @import("../subagent/red_green.zig");
-    const codemode = @import("../codemode/codemode.zig");
-
-    var project_buffer: [256]u8 = undefined;
-    const tmp_dir = ".zig-cache/tmp/{s}/";
-    const sub = .{&tmp.sub_path};
-    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
-    var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
-    var clock: clock_module.FakeClock = .{ .wall = 8100 };
-    var stop: std.atomic.Value(bool) = .init(false);
-
-    var main_coord: Coordination = undefined;
-    try main_coord.open(gpa, io, clock.clock(), .{
-        .project_db = project_db,
-        .planner_db = planner_db,
-        .caller = .{ .id = "sup:s_lua_del", .session = "s_lua_del", .cwd = tree, .role = .main },
-    });
-    defer main_coord.deinit();
-    const h = main_coord.helpers();
-    try testing.expect((try h.inline_stage_open.?(h.context, arena, .code)) == null);
-
-    const now_state = try red_green.tree_state(arena, io, tree);
-    try red_green.save(main_coord.db, arena, "sup:s_lua_del", 8101, .{
-        .kind = .check,
-        .cmd = "zig build check -Dui=none",
-        .state = now_state,
-        .ok = true,
-        .exit = 0,
-    });
-
-    const lua_res = try codemode.run(
-        gpa,
-        arena,
-        EmptyCatalog.catalog(),
-        "local r = deliver{status=\"pass\", summary=\"coded via lua\"} " ++
-            "return r.kind .. \"|\" .. r.checks[1].cmd .. \"|\" .. r.summary",
-        .{ .stop = &stop, .coordination = h },
-    );
-    errdefer std.debug.print("codemode deliver failed: {s}\n", .{lua_res.text});
-    try testing.expect(!lua_res.failed);
-    try testing.expectEqualStrings("code|zig build check -Dui=none|coded via lua", lua_res.text);
-}
 
 test "deliver parity: multiple open inline workflows route by verb and refuse invalid" {
     // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
@@ -1514,11 +1434,10 @@ test "deliver parity: multiple open inline workflows route by verb and refuse in
     try testing.expect(std.mem.find(u8, wf_b.text, "stage 1 (review): review B") != null);
 
     // 1. Omitted verb refuses because multiple inline workflow stages are open.
-    const omitted = try call_with_host(
+    const omitted = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"ambiguous\"}",
     );
     try testing.expect(omitted.failed);
@@ -1527,11 +1446,10 @@ test "deliver parity: multiple open inline workflows route by verb and refuse in
     );
 
     // 2. Invalid verb falls back to DELIVER_FORM instead of echoing workflow A's verb.
-    const bad_verb = try call_with_host(
+    const bad_verb = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"verb\":\"bogus\",\"status\":\"pass\",\"summary\":\"oops\"}",
     );
     try testing.expect(bad_verb.failed);
@@ -1543,11 +1461,10 @@ test "deliver parity: multiple open inline workflows route by verb and refuse in
     );
 
     // 3. Valid verb matching 0 open stages refuses clearly.
-    const no_match = try call_with_host(
+    const no_match = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"verb\":\"fix\",\"status\":\"pass\",\"summary\":\"wrong verb\"}",
     );
     try testing.expect(no_match.failed);
@@ -1564,11 +1481,10 @@ test "deliver parity: multiple open inline workflows route by verb and refuse in
         .ok = true,
         .exit = 0,
     });
-    const done_b = try call_with_host(
+    const done_b = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"verb\":\"review\",\"status\":\"pass\",\"summary\":\"looks good\"," ++
             "\"result\":{\"verdict\":\"approve\"}}",
     );
@@ -1577,11 +1493,10 @@ test "deliver parity: multiple open inline workflows route by verb and refuse in
     try testing.expect(std.mem.find(u8, done_b.text, "done: B:approve") != null);
 
     // 5. Only workflow A remains open; omitted verb now delivers cleanly to workflow A.
-    const done_a = try call_with_host(
+    const done_a = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"coded A\"}",
     );
     errdefer std.debug.print("deliver workflow A failed: {s}\n", .{done_a.text});
@@ -1593,11 +1508,10 @@ test "deliver parity: multiple open inline workflows route by verb and refuse in
     try testing.expect(!wf_c.failed);
     const wf_d = try call_with_host(&host, &main_coord, arena, .workflow, wf_a_args);
     try testing.expect(!wf_d.failed);
-    const dup_verb = try call_with_host(
+    const dup_verb = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"verb\":\"code\",\"status\":\"pass\",\"summary\":\"which one\"}",
     );
     try testing.expect(dup_verb.failed);
@@ -1700,11 +1614,10 @@ test "deliver parity: host-enriched typed result fields win over conflicting raw
     });
 
     // Pass conflicting commit/files/tests in args.result alongside custom_tag.
-    const stage2 = try call_with_host(
+    const stage2 = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"coded it\",\"result\":{" ++
             "\"commit\":\"0000000fake\",\"files\":[\"bogus.zig\"]," ++
             "\"tests\":[{\"name\":\"fake.test\",\"green\":false}],\"custom_tag\":\"keep_me\"}}",
@@ -1713,11 +1626,10 @@ test "deliver parity: host-enriched typed result fields win over conflicting raw
     try testing.expect(!stage2.failed);
 
     // Pass unnormalized whitespace verdict alongside custom review_tag; normalized typed wins.
-    const finished = try call_with_host(
+    const finished = try deliver_with_host(
         &host,
         &main_coord,
         arena,
-        .deliver,
         "{\"status\":\"pass\",\"summary\":\"reviewed\",\"result\":{" ++
             "\"verdict\":\"  approve  \",\"review_tag\":\"rev99\"}}",
     );

@@ -1297,8 +1297,8 @@ test "workflow patch: golden texts for workflow tool, codemode helper, decide, p
     // 2. Codemode workflow helper usage text.
     const helpers = @import("../codemode/helpers.zig");
     try testing.expectEqualStrings(
-        "workflow.start{code=LUA | path=PATH | name=NAME, args?, inline?}, " ++
-            "workflow.run{code=LUA | path=PATH | name=NAME, args?, inline?}, " ++
+        "workflow.start{code=LUA | path=PATH | name=NAME, args?}, " ++
+            "workflow.run{code=LUA | path=PATH | name=NAME, args?}, " ++
             "workflow.resume{ref=ID_OR_NAME}, or workflow.patch{run=ID_OR_NAME, code=LUA}",
         helpers.SPECS.get(.workflow).usage,
     );

@@ -398,28 +398,25 @@ pub const DELEGATE_ORCHESTRATOR =
 /// Tail for main sessions (never `done{}`, never `msg{to?=parent}`, never `workflow.run`).
 pub const TAIL =
     "\n" ++
-    "Coordination (implicit run/plan/step): plan{step=N,state=?,brief=?}; plan{}. " ++
+    "Coordination (implicit run/plan/step): " ++
     "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|summarize{of=}|" ++
-    "specialist{name=} -> {run,role,text} (inline=true: checklist+schema); " ++
+    "specialist{name=} -> {run,role,text}; " ++
     "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
-    "workflow.start|resume|patch; inline=true stages MUST end with " ++
-    "deliver{status=\"pass\", summary=\"...\"} (verb optional when 1 stage is open; " ++
-    "host fills checks, git, not_checked; signature(\"workflow\")).\n" ++
+    "workflow.start|resume|patch (signature(\"workflow\")).\n" ++
     "msg{to=\"<child_id>\",text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.orchestrator{goal,accept},
-    ++ " agent.oracle{question,handoff}, agent.summarize{of}, agent.status{}, " ++
-    "ask_user.";
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.status{}, ask_user.
+    ;
 /// Tail for main sessions without subagent delegation in their catalog.
 pub const MAIN_RESTRICTED_TAIL =
     "\n" ++
-    "Coordination (implicit run/plan/step): plan{step=N,state=?,brief=?}; plan{}. " ++
+    "Coordination (implicit run/plan/step): " ++
     "wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
     ;
-/// Tail for orchestrator sessions (`workflow.run`, `msg{to?=parent}`, `done{}` once; no `deliver`).
+/// Tail for orchestrator sessions (`workflow.run`, `msg{to?=parent}`, `done{}` once).
 pub const ORCHESTRATOR_TAIL =
     "\n" ++
-    "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
+    "Coordination (implicit run/plan/step/parent): " ++
     "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|summarize{of=}|" ++
     "specialist{name=} -> {run,role,text}; " ++
     "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
@@ -427,8 +424,8 @@ pub const ORCHESTRATOR_TAIL =
     "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
     "host fills checks, red_green, git, not_checked).\n" ++
     "msg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.oracle{question,handoff},
-    ++ " agent.summarize{of}, agent.status{}, ask_user.";
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.status{}, ask_user.
+    ;
 /// The single `done{}` clause included in subagent descriptions when `options.report == true`.
 pub const REPORT_HELPER =
     "MUST end work with done{status=\"pass\", summary=\"...\"} " ++
@@ -436,7 +433,7 @@ pub const REPORT_HELPER =
 /// Tail for subagents when `options.report == true` (`done{}` appears once).
 pub const SUBAGENT_TAIL_REPORT =
     "\n" ++
-    "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
+    "Coordination (implicit run/plan/step/parent): " ++
     REPORT_HELPER ++ " " ++
     "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
@@ -444,7 +441,7 @@ pub const SUBAGENT_TAIL_REPORT =
 /// Tail for subagents when `options.report == false`.
 pub const SUBAGENT_TAIL =
     "\n" ++
-    "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
+    "Coordination (implicit run/plan/step/parent): " ++
     "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
     ;
@@ -514,7 +511,6 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{ "re", "local m = re.find(line, [=[fn (\\w+)]=]); if m then print(m) end" },
     .{ "db", "text(db{name=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})" },
-    .{ "plan", "text(plan{step=1, state=\"done\", brief=\"verified\"})" },
     .{
         "done",
         "done{status=\"pass\", summary=\"verified\", checks={{cmd=\"zig build check\", exit=0}}}",
@@ -555,9 +551,6 @@ pub const WORKFLOW_GUIDE =
     "query_skip is refused for source tasks); an orchestrator starts and waits in one " ++
     "script with local w = workflow.run{...}; text(subagent.wait{ids={w.run}}); main uses " ++
     "workflow.start{...}, and its end comes as mail." ++
-    "\nInline: with inline=true, or `--- inline=true` as the first line, each " ++
-    "subagent.<verb> or subagent.start is a stage brief that you run; " ++
-    "deliver{verb=KIND, status, summary, result} ends it and returns the next one." ++
     "\nExamples (also under examples/workflows/):" ++
     "\n-- simple (examples/workflows/simple.lua):\n" ++
     \\local c = subagent.start{

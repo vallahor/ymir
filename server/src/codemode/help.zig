@@ -4,75 +4,70 @@ const std = @import("std");
 const prompts = @import("../prompts/codemode.zig");
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "plan", "plan{step:integer, state?, brief?} -> {text}: changes a step (the host " ++
-        "closes a step from the child's typed done{} result). plan{} -> {text}: shows it. " ++
-        "plan=ID: another plan. Several steps: workflow.start{} (main) or workflow.run{} " ++
-        "(orchestrator)." },
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
         ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} -> " ++
         "{run:string, role:string, text}: starts a " ++
         "subagent with role derived from the verb " ++
-        "(inline=true returns the stage checklist and pass schema without starting; " ++
-        "request=N puts backlog request row N in the lane, and the lane's merge closes it). " ++
+        "(request=N puts backlog request row N in the lane, and the lane's merge closes it). " ++
         "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
         ".msg{}, .cancel{id}, .wait{ids}, .handoff{id, model?|effort?|limit?|give?|restart?}, " ++
         ".cleanup{ids?|filters?, dry?, expect?, discard?}." },
     .{ "subagent.code", "subagent.code{task?:string, accept?:string[], fix?:string, " ++
         "issue?:string, pr?:string, query?:table | query_skip?:string, name?:string, " ++
-        "model?:string, effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "model?:string, effort?:string, worktree?:boolean, lessons?:boolean, " ++
         "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
         "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a code subagent." },
     .{ "subagent.fix", "subagent.fix{task?:string, accept?:string[], issue?:string, " ++
         "pr?:string, fix?:string, query?:table | query_skip?:string, name?:string, " ++
-        "model?:string, effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "model?:string, effort?:string, worktree?:boolean, lessons?:boolean, " ++
         "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
         "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a fix subagent." },
     .{ "subagent.investigate", "subagent.investigate{task?:string, issue?:string, pr?:string, " ++
         "fix?:string, query?:table | query_skip?:string, name?:string, model?:string, " ++
-        "effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, step?:integer, " ++
+        "effort?:string, worktree?:boolean, lessons?:boolean, step?:integer, " ++
         "plan?:integer, brief?:string, group?:string, policy?:table, metadata?:table, " ++
         "request?:integer, strategy?:string} -> {run:string, role:string, text}: starts an " ++
         "investigate subagent." },
     .{ "subagent.design", "subagent.design{task:string, query?:table | query_skip?:string, " ++
-        "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
+        "name?:string, model?:string, effort?:string, worktree?:boolean, " ++
         "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
         "policy?:table, metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a design subagent." },
     .{ "subagent.docs", "subagent.docs{task:string, accept:string[], query?:table | " ++
-        "query_skip?:string, name?:string, model?:string, effort?:string, inline?:boolean, " ++
+        "query_skip?:string, name?:string, model?:string, effort?:string, " ++
         "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
         "group?:string, policy?:table, metadata?:table, request?:integer, strategy?:string} " ++
         "-> {run:string, role:string, text}: starts a docs subagent." },
     .{ "subagent.review", "subagent.review{task:string, of?:string, pr?:string, " ++
         "issue?:string, fix?:string, query?:table | query_skip?:string, name?:string, " ++
-        "model?:string, effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "model?:string, effort?:string, worktree?:boolean, lessons?:boolean, " ++
         "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
         "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a reviewer subagent for finished child `of` " ++
         "(never self)." },
     .{ "subagent.eval", "subagent.eval{of:string, task?:string, goal?:string, " ++
         "accept?:string[], checks?:string[], query?:table | query_skip?:string, " ++
-        "name?:string, model?:string, effort?:string, inline?:boolean, worktree?:boolean, " ++
+        "name?:string, model?:string, effort?:string, worktree?:boolean, " ++
         "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
         "policy?:table, metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts an evaluation reviewer for `of`." },
     .{ "subagent.integrate", "subagent.integrate{task:string, accept?:string[], " ++
         "of?:string, query?:table | query_skip?:string, name?:string, model?:string, " ++
-        "effort?:string, inline?:boolean, worktree?:boolean, group?:string, " ++
+        "effort?:string, worktree?:boolean, group?:string, " ++
         "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts an integrate subagent " ++
         "(workflow verb alias for kind=\"integrate\")." },
     .{ "subagent.summarize", "subagent.summarize{of?:string, scope?:string, task?:string, " ++
         "audience?:\"user\"|\"agent\", since?:cursor|ms, name?:string, model?:string, " ++
-        "effort?:string, inline?:boolean, lessons?:boolean, step?:integer, plan?:integer, " ++
+        "effort?:string, lessons?:boolean, step?:integer, plan?:integer, " ++
         "brief?:string, group?:string, policy?:table, metadata?:table, request?:integer, " ++
         "strategy?:string} -> {run:string, role:string, text}: starts a read-only summarize " ++
         "subagent." },
     .{ "subagent.specialist", "subagent.specialist{name:string, task:string, " ++
         "specialist?:string, query?:table | query_skip?:string, model?:string, " ++
-        "effort?:string, inline?:boolean, worktree?:boolean, lessons?:boolean, " ++
+        "effort?:string, worktree?:boolean, lessons?:boolean, " ++
         "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
         "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a named specialist subagent." },
@@ -103,24 +98,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{[id]={id, state, phase, reason, next?, since, report?, verdict?, verdict_by?, " ++
         "result?, text}, notice?, woke_by?, mail?}: waits until any listed subagent finishes " ++
         "(untimed, default 30, max 120); mail=true also wakes on mail." },
-    .{ "agent", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
-        "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
-        "read-only summarize subagent on a cheap model. " ++
-        "agent.orchestrator{goal:string, accept:string[], limits?:string, query|query_skip} " ++
-        "-> {run, text}: main only; starts an orchestrator that owns the goal. " ++
-        "agent.oracle{question:string, handoff?:string, context?:\"handoff\"|\"full\", " ++
-        "model?} -> string: a read-only consultant's answer; blocks until it ends. " ++
-        "agent.status{} -> 2 values: rows, text: subagent.list{} for your subagents; read only, " ++
-        "starts nothing." },
-    .{ "agent.summarize", "agent.summarize{of:\"session\"|\"project\", since?:cursor|ms, " ++
-        "audience?:\"user\"|\"agent\"} -> {run:string, role:string, text}: starts a " ++
-        "read-only summarize subagent on a cheap model." },
-    .{ "agent.orchestrator", "agent.orchestrator{goal:string, accept:string[], " ++
-        "limits?:string, query?:table | query_skip?:string} -> {run:string, text:string}: " ++
-        "main only; starts an orchestrator that owns the goal." },
-    .{ "agent.oracle", "agent.oracle{question:string, handoff?:string, " ++
-        "context?:\"handoff\"|\"full\", model?:string} -> string: a read-only consultant's " ++
-        "answer; blocks until it ends." },
+    .{ "agent", "agent.status{} -> 2 values: rows, text: subagent.list{} for your " ++
+        "subagents; read only, starts nothing." },
     .{ "agent.status", "agent.status{} -> 2 values: rows, text: subagent.list{} for your " ++
         "subagents; read only, starts nothing." },
     .{ "done", "done{status:\"pass\"|\"issues\"|\"blocked\", summary?:string, text?:string " ++
@@ -161,11 +140,6 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "evidence={cmd=\"zig build check\"}}}}\n" ++
         "  -- issues: done{status=\"issues\", summary=\"server fixed; gui unchecked\", " ++
         "issues={\"gui test not run\"}, not_checked={\"zig build gui_test\"}}" },
-    .{ "deliver", "deliver{verb?:\"code\"|\"fix\"|\"investigate\"|\"design\"|\"docs\"|\"review\"" ++
-        "|\"eval\", status:\"pass\"|\"issues\"|\"blocked\", summary?:string, checks?, result?} " ++
-        "-> {..., line}: main, oracle or orchestrator (or a workflow's inline actor) ends an " ++
-        "inline stage and records the validated result; for a workflow stage it returns the " ++
-        "next stage brief or the end." },
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
         "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
         "with the text (resumed is its id)." },
@@ -459,23 +433,20 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "left out)." },
 
     .{ "workflow", "workflow.start{code?:string | path?:string | name?:string, args?:any, " ++
-        "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "idempotency_key?:string, source_revision?:string} -> " ++
         "{run:string, text:string}; workflow.run{code?:string | path?:string | name?:string, " ++
-        "args?:any, inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "args?:any, idempotency_key?:string, source_revision?:string} -> " ++
         "{run:string, text:string}; workflow.resume{ref:string} -> {run:string, text:string}; " ++
         "workflow.patch{run:string, code:string} -> {run:string, text:string}." },
     .{ "workflow.start", "workflow.start{code?:string | path?:string | name?:string, " ++
-        "args?:any, inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "args?:any, idempotency_key?:string, source_revision?:string} -> " ++
         "{run:string, text:string}: main only; starts a durable workflow (code, path, or " ++
-        "named workflow) that runs on its own; its end comes as mail. inline=true: one " ++
-        "background actor runs its stages and ends each with deliver{}." },
+        "named workflow) that runs on its own; its end comes as mail." },
     .{ "workflow.run", "workflow.run{code?:string | path?:string | name?:string, args?:any, " ++
-        "inline?:boolean, idempotency_key?:string, source_revision?:string} -> " ++
+        "idempotency_key?:string, source_revision?:string} -> " ++
         "{run:string, text:string}: starts a durable workflow from inline Lua (code), a " ++
         "workspace file (path inside the workspace after symlink resolution, 64 KiB cap), or " ++
-        "a saved/native workflow name. Without inline it is the orchestrator's form. " ++
-        "inline=true or a first line `--- inline=true`: text is the first stage brief; " ++
-        "end each stage with deliver{}." },
+        "a saved/native workflow name." },
     .{ "workflow.resume", "workflow.resume{ref:string} -> {run:string, text:string}: resumes " ++
         "a workflow run by id or name from its journal." },
     .{ "workflow.patch", "workflow.patch{run:string, code:string} -> " ++
@@ -686,18 +657,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
-    .{ "deliver", Arguments{ .variants = &.{
-        .{
-            .fields = &.{
-                "verb",         "result",   "status",           "summary",   "text",
-                "checks",       "issues",   "not_checked",      "red_green", "red_green_verify",
-                "text_changes", "cause",    "answer",           "findings",  "open_questions",
-                "doc_path",     "slices",   "decisions_needed", "verdict",   "blockers",
-                "notes",        "criteria", "rework",
-            },
-            .required = &.{},
-        },
-    } } },
     .{ "done", Arguments{ .variants = &.{
         .{
             .fields = &.{
@@ -885,20 +844,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{"text"},
         },
     } } },
-    .{ "plan", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "title", "summary", "steps", "plan" },
-            .required = &.{ "title", "steps" },
-        },
-        .{
-            .fields = &.{ "step", "state", "brief", "who", "needs", "uses", "accept", "notes", "skills", "plan" },
-            .required = &.{"step"},
-        },
-        .{
-            .fields = &.{"plan"},
-            .required = &.{},
-        },
-    } } },
     .{ "procs", Arguments{ .variants = &.{
         .{
             .fields = &.{ "match", "regex" },
@@ -989,24 +934,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{},
         },
     } } },
-    .{ "agent.summarize", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "of", "scope", "since", "audience" },
-            .required = &.{},
-        },
-    } } },
-    .{ "agent.orchestrator", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "goal", "accept", "limits", "query", "query_skip" },
-            .required = &.{ "goal", "accept" },
-        },
-    } } },
-    .{ "agent.oracle", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "question", "handoff", "context", "model" },
-            .required = &.{"question"},
-        },
-    } } },
     .{ "agent.status", Arguments{ .variants = &.{
         .{
             .fields = &.{
@@ -1020,11 +947,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.code", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "accept",     "fix",     "issue",    "pr",
-                "query",    "query_skip", "name",    "model",    "effort",
-                "inline",   "worktree",   "lessons", "step",     "plan",
-                "brief",    "group",      "policy",  "metadata", "request",
-                "strategy",
+                "task",     "accept",     "fix",      "issue",   "pr",
+                "query",    "query_skip", "name",     "model",   "effort",
+                "worktree", "lessons",    "step",     "plan",    "brief",
+                "group",    "policy",     "metadata", "request", "strategy",
             },
             .required = &.{ "task", "accept" },
         },
@@ -1032,11 +958,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.fix", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "accept",     "issue",   "pr",       "fix",
-                "query",    "query_skip", "name",    "model",    "effort",
-                "inline",   "worktree",   "lessons", "step",     "plan",
-                "brief",    "group",      "policy",  "metadata", "request",
-                "strategy",
+                "task",     "accept",     "issue",    "pr",      "fix",
+                "query",    "query_skip", "name",     "model",   "effort",
+                "worktree", "lessons",    "step",     "plan",    "brief",
+                "group",    "policy",     "metadata", "request", "strategy",
             },
             .required = &.{ "task", "accept" },
         },
@@ -1055,10 +980,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.design", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",    "query",    "query_skip", "name",    "model",
-                "effort",  "inline",   "worktree",   "lessons", "step",
-                "plan",    "brief",    "group",      "policy",  "metadata",
-                "request", "strategy",
+                "task",     "query",    "query_skip", "name",     "model",
+                "effort",   "worktree", "lessons",    "step",     "plan",
+                "brief",    "group",    "policy",     "metadata", "request",
+                "strategy",
             },
             .required = &.{"task"},
         },
@@ -1066,10 +991,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.docs", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "accept",  "query",    "query_skip", "name",
-                "model",    "effort",  "inline",   "worktree",   "lessons",
-                "step",     "plan",    "brief",    "group",      "policy",
-                "metadata", "request", "strategy",
+                "task",    "accept",   "query",    "query_skip", "name",
+                "model",   "effort",   "worktree", "lessons",    "step",
+                "plan",    "brief",    "group",    "policy",     "metadata",
+                "request", "strategy",
             },
             .required = &.{ "task", "accept" },
         },
@@ -1077,11 +1002,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.review", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "of",         "pr",      "issue",    "fix",
-                "query",    "query_skip", "name",    "model",    "effort",
-                "inline",   "worktree",   "lessons", "step",     "plan",
-                "brief",    "group",      "policy",  "metadata", "request",
-                "strategy",
+                "task",     "of",         "pr",       "issue",   "fix",
+                "query",    "query_skip", "name",     "model",   "effort",
+                "worktree", "lessons",    "step",     "plan",    "brief",
+                "group",    "policy",     "metadata", "request", "strategy",
             },
             .required = &.{ "task", "of" },
         },
@@ -1089,10 +1013,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.eval", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "of",         "task",    "goal",     "accept", "checks", "query",
-                "query_skip", "name",    "model",    "effort", "inline", "worktree",
-                "lessons",    "step",    "plan",     "brief",  "group",  "policy",
-                "metadata",   "request", "strategy",
+                "of",         "task",     "goal",  "accept", "checks",   "query",
+                "query_skip", "name",     "model", "effort", "worktree", "lessons",
+                "step",       "plan",     "brief", "group",  "policy",   "metadata",
+                "request",    "strategy",
             },
             .required = &.{"of"},
         },
@@ -1100,25 +1024,25 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.summarize", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "of",    "task",   "audience", "scope",    "since",   "name",
-                "model", "effort", "inline",   "lessons",  "step",    "plan",
-                "brief", "group",  "policy",   "metadata", "request", "strategy",
+                "of",    "task",   "audience", "scope",   "since",    "name",
+                "model", "effort", "lessons",  "step",    "plan",     "brief",
+                "group", "policy", "metadata", "request", "strategy",
             },
             .required = &.{"of"},
         },
         .{
             .fields = &.{
-                "scope", "task",   "audience", "of",       "since",   "name",
-                "model", "effort", "inline",   "lessons",  "step",    "plan",
-                "brief", "group",  "policy",   "metadata", "request", "strategy",
+                "scope", "task",   "audience", "of",      "since",    "name",
+                "model", "effort", "lessons",  "step",    "plan",     "brief",
+                "group", "policy", "metadata", "request", "strategy",
             },
             .required = &.{"scope"},
         },
         .{
             .fields = &.{
-                "task",  "of",     "audience", "scope",    "since",   "name",
-                "model", "effort", "inline",   "lessons",  "step",    "plan",
-                "brief", "group",  "policy",   "metadata", "request", "strategy",
+                "task",  "of",     "audience", "scope",   "since",    "name",
+                "model", "effort", "lessons",  "step",    "plan",     "brief",
+                "group", "policy", "metadata", "request", "strategy",
             },
             .required = &.{"task"},
         },
@@ -1126,10 +1050,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.specialist", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "name",     "task",    "specialist", "query",    "query_skip",
-                "model",    "effort",  "inline",     "worktree", "lessons",
-                "step",     "plan",    "brief",      "group",    "policy",
-                "metadata", "request", "strategy",
+                "name",    "task",     "specialist", "query",   "query_skip",
+                "model",   "effort",   "worktree",   "lessons", "step",
+                "plan",    "brief",    "group",      "policy",  "metadata",
+                "request", "strategy",
             },
             .required = &.{ "name", "task" },
         },
@@ -1206,19 +1130,19 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "workflow", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "action", "code", "name", "args", "inline", "idempotency_key", "source_revision",
+                "action", "code", "name", "args", "idempotency_key", "source_revision",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "action", "path", "name", "args", "inline", "idempotency_key", "source_revision",
+                "action", "path", "name", "args", "idempotency_key", "source_revision",
             },
             .required = &.{"path"},
         },
         .{
             .fields = &.{
-                "action", "name", "args", "inline", "idempotency_key", "source_revision",
+                "action", "name", "args", "idempotency_key", "source_revision",
             },
             .required = &.{"name"},
         },
@@ -1230,36 +1154,36 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "workflow.start", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "code", "name", "args", "inline", "idempotency_key", "source_revision",
+                "code", "name", "args", "idempotency_key", "source_revision",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "path", "name", "args", "inline", "idempotency_key", "source_revision",
+                "path", "name", "args", "idempotency_key", "source_revision",
             },
             .required = &.{"path"},
         },
         .{
-            .fields = &.{ "name", "args", "inline", "idempotency_key", "source_revision" },
+            .fields = &.{ "name", "args", "idempotency_key", "source_revision" },
             .required = &.{"name"},
         },
     } } },
     .{ "workflow.run", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "code", "name", "args", "inline", "idempotency_key", "source_revision",
+                "code", "name", "args", "idempotency_key", "source_revision",
             },
             .required = &.{"code"},
         },
         .{
             .fields = &.{
-                "path", "name", "args", "inline", "idempotency_key", "source_revision",
+                "path", "name", "args", "idempotency_key", "source_revision",
             },
             .required = &.{"path"},
         },
         .{
-            .fields = &.{ "name", "args", "inline", "idempotency_key", "source_revision" },
+            .fields = &.{ "name", "args", "idempotency_key", "source_revision" },
             .required = &.{"name"},
         },
     } } },
@@ -1513,20 +1437,6 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "subagent.cleanup",
         "[{\"mode\":\"data\",\"optional\":[\"runs\"],\"required\":[\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "agent.summarize",
-        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
-            "\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "agent.orchestrator",
-        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"text\"]," ++
-            "\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "agent.oracle",
-        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
     },
     .{
         "agent.status",

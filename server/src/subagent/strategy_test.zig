@@ -590,7 +590,7 @@ test "strategy test 10: TaskKind.parse refuses bogus and decode_start parses str
         .refused => |msg| {
             try testing.expect(std.mem.find(u8, msg, TaskKind.NAMES) != null);
         },
-        .ok, .inline_stage => return error.TestUnexpectedResult,
+        .ok => return error.TestUnexpectedResult,
     }
 
     // Valid strategy= parses cleanly and is stripped from payload_json.
@@ -604,7 +604,7 @@ test "strategy test 10: TaskKind.parse refuses bogus and decode_start parses str
             try testing.expectEqual(StrategyRef{ .baked = .solo }, dec.strategy_ref.?);
             try testing.expect(std.mem.find(u8, dec.payload_json, "\"strategy\"") == null);
         },
-        .refused, .inline_stage => return error.TestUnexpectedResult,
+        .refused => return error.TestUnexpectedResult,
     }
 
     // Empty strategy= is refused at the decode edge.
@@ -617,7 +617,7 @@ test "strategy test 10: TaskKind.parse refuses bogus and decode_start parses str
         .refused => |msg| {
             try testing.expect(std.mem.find(u8, msg, "strategy") != null);
         },
-        .ok, .inline_stage => return error.TestUnexpectedResult,
+        .ok => return error.TestUnexpectedResult,
     }
 }
 
