@@ -8,8 +8,7 @@
 
 const std = @import("std");
 const protocol = @import("../wire/protocol.zig");
-
-/// Folder levels below a skills folder that are searched.
+const PromptVariant = @import("../settings/table.zig").PromptVariant;
 pub const DEPTH_MAX = 4;
 /// Folders walked up from the working folder.
 pub const LEVELS_MAX = 32;
@@ -305,6 +304,10 @@ const PROMPT_HEAD =
     "unload/remove command or request. drop unloads text but preserves task selection; " ++
     "only an explicit client Remove or user-requested deselect revokes it. Paths in a " ++
     "skill are relative to its folder.\n<available_skills>\n";
+const PROMPT_HEAD_DIRECT =
+    "\n\n<skills>\nInstalled skill catalog (not auto-loaded). Load a skill via " ++
+    "skill{load=\"name\"} only when asked by the user or project instructions.\n" ++
+    "<available_skills>\n";
 const DESCRIPTION_BYTES_MAX = 150;
 
 fn description_head(description: []const u8) []const u8 {
@@ -322,11 +325,20 @@ fn description_head(description: []const u8) []const u8 {
 }
 
 pub fn prompt(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMemory}![]const u8 {
+    return prompt_variant(arena, entries, .reference);
+}
+
+pub fn prompt_variant(
+    arena: std.mem.Allocator,
+    entries: []const Entry,
+    variant: PromptVariant,
+) error{OutOfMemory}![]const u8 {
     std.debug.assert(entries.len <= ENTRIES_MAX);
+    const head = if (variant == .direct) PROMPT_HEAD_DIRECT else PROMPT_HEAD;
     var out: std.ArrayList(u8) = .empty;
     for (entries) |entry| {
         if (entry.hidden or entry.sub) continue;
-        if (out.items.len == 0) try out.appendSlice(arena, PROMPT_HEAD);
+        if (out.items.len == 0) try out.appendSlice(arena, head);
         const description = entry.info.description;
         try out.print(
             arena,
@@ -341,7 +353,6 @@ pub fn prompt(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMemor
     if (out.items.len > 0) try out.appendSlice(arena, "</available_skills>\n</skills>");
     return out.items;
 }
-
 const testing = std.testing;
 
 fn put(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
@@ -489,4 +500,26 @@ test "skills catalog: discovery reads only frontmatter and does not retain full 
     try testing.expectEqualStrings("big-skill", entries[0].info.name);
     try testing.expectEqualStrings("concise frontmatter summary", entries[0].info.description);
     try testing.expect(arena_state.queryCapacity() < body_size / 4);
+}
+
+test "skills prompt_variant: direct uses compact 2-line skills header" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]Entry{.{
+        .info = .{
+            .name = "zig-lang",
+            .description = "Zig core rules",
+            .path = "/p/.agents/skills/zig-lang/SKILL.md",
+            .on = true,
+        },
+        .hidden = false,
+        .sub = false,
+    }};
+    const std_text = try prompt_variant(arena, &entries, .lean);
+    const dir_text = try prompt_variant(arena, &entries, .direct);
+    try testing.expect(PROMPT_HEAD_DIRECT.len <= 200);
+    try testing.expect(dir_text.len + 700 < std_text.len);
+    try testing.expect(std.mem.find(u8, dir_text, "skill{load=\"name\"}") != null);
+    try testing.expect(std.mem.find(u8, dir_text, "<name>zig-lang</name>") != null);
 }

@@ -104,9 +104,9 @@ pub const StartVerb = enum {
 
     pub fn fields(verb: StartVerb) FieldSet {
         var set: FieldSet = .initMany(&.{
-            .task,    .name,     .model,    .effort,  .@"inline",
-            .lessons, .step,     .plan,     .brief,   .group,
-            .policy,  .metadata, .strategy, .request,
+            .task,     .name,     .label,   .model, .effort, .@"inline",
+            .lessons,  .step,     .plan,    .brief, .group,  .policy,
+            .metadata, .strategy, .request,
         });
         if (verb.takes_scope()) {
             set.setUnion(.initMany(&.{ .query_skip, .query, .worktree }));
@@ -141,6 +141,7 @@ pub const ValidationOptions = struct {
 pub const Field = enum {
     task,
     name,
+    label,
     accept,
     query_skip,
     query,
@@ -167,7 +168,7 @@ pub const Field = enum {
 
     fn shape(field: Field) Shape {
         return switch (field) {
-            .task, .name, .query_skip, .of, .audience, .scope => .string,
+            .task, .name, .label, .query_skip, .of, .audience, .scope => .string,
             .model, .effort, .lessons, .brief, .group, .goal, .specialist, .strategy => .string,
             .accept, .checks => .check_list,
             .query => .clone_list,
@@ -186,7 +187,7 @@ pub const Field = enum {
             .lessons => comptime names_of(Lessons),
             .audience => comptime names_of(Audience),
             .scope => comptime names_of(Scope),
-            .task, .name, .accept, .query_skip, .query, .of, .model => null,
+            .task, .name, .label, .accept, .query_skip, .query, .of, .model => null,
             .@"inline", .worktree, .step, .plan, .brief => null,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => null,
             .request => null,
@@ -199,7 +200,7 @@ pub const Field = enum {
             .lessons => std.meta.stringToEnum(Lessons, text) != null,
             .audience => std.meta.stringToEnum(Audience, text) != null,
             .scope => std.meta.stringToEnum(Scope, text) != null,
-            .task, .name, .accept, .query_skip, .query, .of, .model => true,
+            .task, .name, .label, .accept, .query_skip, .query, .of, .model => true,
             .@"inline", .worktree, .step, .plan, .brief => true,
             .since, .goal, .checks, .specialist, .group, .policy, .metadata, .strategy => true,
             .request => true,
@@ -282,7 +283,58 @@ pub fn is_blank(text: []const u8) bool {
     return true;
 }
 
-/// A string field after the shape check; null when absent.
+const KNOWN_PATH_PREFIXES = [_][]const u8{
+    "src/",      "ui/",      "server/",   "docs/",    "tools/",    "tests/",
+    "test/",     "cmd/",     "pkg/",      "lib/",     "internal/", "app/",
+    "packages/", "scripts/", "examples/", ".agents/", ".ymir/",
+};
+
+const KNOWN_FILE_EXTS = [_][]const u8{
+    ".zig", ".md",   ".txt",  ".json", ".zon",  ".c",     ".h",    ".cc",
+    ".cpp", ".hpp",  ".go",   ".rs",   ".ts",   ".tsx",   ".js",   ".jsx",
+    ".py",  ".lua",  ".sh",   ".toml", ".yaml", ".yml",   ".html", ".css",
+    ".sql", ".odin", ".java", ".kt",   ".rb",   ".swift",
+};
+
+/// True when `task` names at least one explicit relative repo file path
+/// (such as `src/...`, `ui/...`, `server/...`, `build.zig`, or `README.md`).
+pub fn task_names_repo_path(task: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, task, " \t\r\n`\"'()[]{}<>,;=");
+    while (words.next()) |word| {
+        if (std.mem.find(u8, word, "://") != null) continue;
+        const head = if (std.mem.cutScalar(u8, word, ':')) |pair| pair[0] else word;
+        const raw = std.mem.trimEnd(u8, head, ".");
+        if (raw.len < 3) continue;
+        if (raw[0] == '/' or raw[0] == '~' or raw[0] == '-') continue;
+        if (std.mem.find(u8, raw, "..") != null) continue;
+        var valid_chars = true;
+        for (raw) |c| {
+            if (c <= ' ' or c == 127) {
+                valid_chars = false;
+                break;
+            }
+        }
+        if (!valid_chars) continue;
+        const slash_count = std.mem.count(u8, raw, "/");
+        if (slash_count > 0) {
+            if (raw[0] == '/') continue;
+            for (KNOWN_PATH_PREFIXES) |prefix| {
+                if (std.mem.startsWith(u8, raw, prefix) and raw.len > prefix.len) return true;
+            }
+            if (slash_count >= 2) return true;
+            const ext = std.fs.path.extension(raw);
+            if (ext.len >= 2 and ext.len <= 8) return true;
+        } else {
+            const ext = std.fs.path.extension(raw);
+            if (ext.len >= 2 and raw.len > ext.len) {
+                for (KNOWN_FILE_EXTS) |known| {
+                    if (std.mem.eql(u8, ext, known)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 fn string_of(object: ObjectMap, comptime field: Field) ?[]const u8 {
     comptime assert(field.shape() == .string);
     const value = object.get(@tagName(field)) orelse return null;
@@ -376,7 +428,11 @@ pub fn validate_json(
     if (options.require_scout and verb.takes_scope() and !inline_on) {
         const skip_given = if (string_of(object, .query_skip)) |text| !is_blank(text) else false;
         const query_given = list_length(object, .query) > 0;
-        if (!query_given and !skip_given) {
+        const task_has_path = if (string_of(object, .task)) |text|
+            task_names_repo_path(text)
+        else
+            false;
+        if (!query_given and !skip_given and !task_has_path) {
             return .{ .refusal = .no_query, .verb = verb, .field = "query" };
         }
     }
@@ -845,4 +901,27 @@ test "input_check: model_not_allowed names the allowed models" {
         no_model,
         .{ .allowed_models = models },
     ));
+}
+
+test "subagent input_check: explicit repo paths skip query requirement and label is accepted" {
+    var fixture: Fixture = .init();
+    defer fixture.deinit();
+    try fixture.expect_ok(
+        .code,
+        "{\"task\":\"Update server/src/prompts/system.zig\",\"accept\":[\"zig build check\"]}",
+    );
+    try fixture.expect_ok(
+        .code,
+        "{\"task\":\"Fix ui/app/view.zig\",\"accept\":[\"zig build check\"],\"label\":\"ui-fix\"}",
+    );
+    try fixture.expect_ok(
+        .investigate,
+        "{\"task\":\"Inspect build.zig and README.md\",\"label\":\"scout\"}",
+    );
+    try fixture.expect_refusal(
+        .code,
+        "{\"task\":\"Fix read/write handling\",\"accept\":[\"zig build check\"]}",
+        .no_query,
+        "query",
+    );
 }

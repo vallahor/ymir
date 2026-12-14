@@ -1432,12 +1432,11 @@ pub fn run(
             .cwd = launch,
             .project_root = launch_root,
             .run_dir = prompt_run_dir_of(prompt_role, run_folder),
-            .skills = try skill_catalog.prompt(arena, installed_skills),
+            .skills = try skill_catalog.prompt_variant(arena, installed_skills, prompt_variant),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
                 system_clock.clock().wall_ms(),
             )))[0..10],
-            .instructions = loads.instructions,
         },
         .parts_source = parts_feed.source(),
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
@@ -5257,9 +5256,12 @@ const ReloadFeed = struct {
             switch (err) {
                 error.OutOfMemory, error.CatalogFull => return error.OutOfMemory,
             };
-        const catalog = try skill_catalog.prompt(arena, entries);
+        const catalog = try skill_catalog.prompt_variant(
+            arena,
+            entries,
+            feed.models.base.prompt_variant,
+        );
         errdefer comptime unreachable;
-        feed.skills.set_entries(entries);
         var parts = feed.models.base.parts;
         parts.skills = catalog;
         feed.models.set_parts(parts);

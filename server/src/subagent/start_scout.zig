@@ -131,6 +131,11 @@ pub fn prepare_with(
         if (named.len != 0) {
             const nr = try named_recipe(arena, named);
             try combined_items.appendSlice(arena, nr.array.items);
+        } else if (options.verb != .review and
+            options.verb != .eval and
+            input_check.task_names_repo_path(task))
+        {
+            return .{ .text = "" };
         } else if (options.verb) |verb| {
             return refusal(try input_check.refusal_text(arena, .{
                 .refusal = .no_query,
@@ -183,11 +188,13 @@ pub fn prepare_with(
 }
 
 const CLONE_TRIM_NOTE = "\n[… trimmed to fit subagent start budget]";
+const CLONE_TRIM_NOTE_MAX_ENC: usize = 96;
 const CLONE_TEXT_MIN: usize = 128;
 
 /// Compacts oversized `.clone` packet texts at clean line/UTF-8 boundaries so normal
-/// `scout={{clone="id"}}` handoffs fit within `max_bytes`. Returns null when even after
-/// trimming text the packet metadata cannot fit (preserving the oversize refusal).
+/// `query={{clone="id"}}` handoffs fit within `max_bytes`, keeping leading rows and a
+/// row-count summary note. Returns null only when un-trimmable packet metadata alone
+/// exceeds `max_bytes`.
 fn trim_clones(
     arena: Allocator,
     packets: []Packet,
@@ -204,7 +211,8 @@ fn trim_clones(
     }
     if (clone_count == 0) return null;
     var base_json = try std.json.Stringify.valueAlloc(arena, packets, .{});
-    const min_needed = clone_count * (CLONE_TEXT_MIN + CLONE_TRIM_NOTE.len + 16);
+    const min_note_needed = clone_count * (CLONE_TRIM_NOTE_MAX_ENC + 16);
+    const min_needed = clone_count * (CLONE_TEXT_MIN + CLONE_TRIM_NOTE_MAX_ENC + 16);
     var text_needed: usize = 0;
     for (packets, 0..) |packet, i| {
         if (packet == .clone) text_needed += json_escaped_len(originals[i]);
@@ -215,7 +223,11 @@ fn trim_clones(
         try cut_files(arena, packets, base_json.len, max_bytes -| text_reserve);
         base_json = try std.json.Stringify.valueAlloc(arena, packets, .{});
     }
-    if (base_json.len + min_needed > max_bytes) {
+    if (base_json.len + min_note_needed > max_bytes) {
+        try cut_roots(arena, packets, base_json.len, max_bytes -| min_note_needed);
+        base_json = try std.json.Stringify.valueAlloc(arena, packets, .{});
+    }
+    if (base_json.len + min_note_needed > max_bytes) {
         for (packets, 0..) |*packet, i| {
             if (packet.* == .clone) packet.clone.text = originals[i];
         }
@@ -239,39 +251,36 @@ fn trim_clones(
         }
     }
 
-    const note_enc_len = json_escaped_len(CLONE_TRIM_NOTE);
-    const per_big_enc = if (big_count > 0) (remaining / big_count) -| note_enc_len else 0;
-    if (big_count > 0 and per_big_enc < CLONE_TEXT_MIN) {
-        for (packets, 0..) |*packet, i| {
-            if (packet.* == .clone) packet.clone.text = originals[i];
-        }
-        return null;
-    }
-
+    const per_big_enc = if (big_count > 0)
+        (remaining / big_count) -| CLONE_TRIM_NOTE_MAX_ENC
+    else
+        0;
+    var per_budgets: [ITEMS_MAX]usize = @splat(per_big_enc);
     for (packets, 0..) |*packet, i| {
         if (!trimmed_flags[i]) continue;
-        packet.clone.text = try trim_text_to_json_budget(arena, originals[i], per_big_enc);
+        packet.clone.text = try trim_text_to_json_budget(arena, originals[i], per_budgets[i]);
     }
-
     var encoded = try std.json.Stringify.valueAlloc(arena, packets, .{});
     if (encoded.len <= max_bytes) return encoded;
 
-    // Tighten once if exact JSON overhead exceeded the estimate by a few bytes.
-    var over = encoded.len - max_bytes;
-    for (packets, 0..) |*packet, i| {
-        if (!trimmed_flags[i] or over == 0) continue;
-        const cur_body = if (std.mem.endsWith(u8, packet.clone.text, CLONE_TRIM_NOTE))
-            packet.clone.text[0 .. packet.clone.text.len - CLONE_TRIM_NOTE.len]
-        else
-            packet.clone.text;
-        const cur_enc = json_escaped_len(cur_body);
-        if (cur_enc <= CLONE_TEXT_MIN + over) continue;
-        const next_enc = cur_enc - over;
-        packet.clone.text = try trim_text_to_json_budget(arena, originals[i], next_enc);
-        over = 0;
+    // Tighten cleanly if exact JSON overhead exceeded the estimate.
+    var attempt: u8 = 0;
+    while (encoded.len > max_bytes and attempt < 4) : (attempt += 1) {
+        var over = encoded.len - max_bytes;
+        var reduced = false;
+        for (packets, 0..) |*packet, i| {
+            if (!trimmed_flags[i] or over == 0) continue;
+            if (per_budgets[i] == 0) continue;
+            const cut = @min(per_budgets[i], over);
+            per_budgets[i] -= cut;
+            over -= cut;
+            packet.clone.text = try trim_text_to_json_budget(arena, originals[i], per_budgets[i]);
+            reduced = true;
+        }
+        encoded = try std.json.Stringify.valueAlloc(arena, packets, .{});
+        if (encoded.len <= max_bytes) return encoded;
+        if (!reduced) break;
     }
-    encoded = try std.json.Stringify.valueAlloc(arena, packets, .{});
-    if (encoded.len <= max_bytes) return encoded;
 
     for (packets, 0..) |*packet, i| {
         if (packet.* == .clone) packet.clone.text = originals[i];
@@ -279,6 +288,29 @@ fn trim_clones(
     return null;
 }
 
+/// Cuts extra `roots` entries from the end of the clone that has the most (keeping at least 1)
+/// until `target_bytes` is reached.
+fn cut_roots(
+    arena: Allocator,
+    packets: []Packet,
+    encoded_bytes: usize,
+    target_bytes: usize,
+) Allocator.Error!void {
+    var bytes = encoded_bytes;
+    var cuts: u32 = 0;
+    while (bytes > target_bytes and cuts < FILE_CUTS_MAX) : (cuts += 1) {
+        var most: ?*Store.Record = null;
+        for (packets) |*packet| {
+            if (packet.* != .clone) continue;
+            if (packet.clone.roots.len <= 1) continue;
+            if (most == null or packet.clone.roots.len > most.?.roots.len) most = &packet.clone;
+        }
+        const record = most orelse return;
+        const kept = record.roots.len - 1;
+        bytes -|= (try std.json.Stringify.valueAlloc(arena, record.roots[kept], .{})).len;
+        record.roots = record.roots[0..kept];
+    }
+}
 /// The cited files a start can cut: each clone holds no more than a Store record does.
 const FILE_CUTS_MAX: u32 = ITEMS_MAX * (Store.FILES_MAX + Store.ACCESS_PATHS_MAX);
 
@@ -320,6 +352,16 @@ fn json_escaped_len(s: []const u8) usize {
     return n;
 }
 
+fn count_rows(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    var rows: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len > 0) rows += 1;
+    }
+    return rows;
+}
+
 fn trim_text_to_json_budget(
     arena: Allocator,
     text: []const u8,
@@ -343,9 +385,18 @@ fn trim_text_to_json_budget(
     if (std.mem.findScalarLast(u8, text[0..end], '\n')) |nl| {
         if (nl >= end / 2) end = nl;
     }
-    return std.mem.concat(arena, u8, &.{ text[0..end], CLONE_TRIM_NOTE });
+    const kept_rows = count_rows(text[0..end]);
+    const total_rows = count_rows(text);
+    const note = if (total_rows > kept_rows)
+        try std.fmt.allocPrint(
+            arena,
+            "\n[… kept {d} of {d} rows; trimmed to fit subagent start budget]",
+            .{ kept_rows, total_rows },
+        )
+    else
+        CLONE_TRIM_NOTE;
+    return std.mem.concat(arena, u8, &.{ text[0..end], note });
 }
-
 /// True when a start with this task and neither scout field gets a recipe from its names.
 pub fn names_source(arena: Allocator, context: ?Context, task: []const u8) Allocator.Error!bool {
     return (try named_paths(arena, context, task, null)).len != 0;
@@ -1997,4 +2048,33 @@ test "start_scout: non-clone query handoff tells caller to omit query= when path
     });
     try std.testing.expect(res.failed);
     try std.testing.expectEqualStrings(BAD_QUERY_HANDOFF, res.text);
+}
+
+test "subagent start_scout: oversized clone auto-truncates to leading rows with row count note" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var big_rows: std.ArrayList(u8) = .empty;
+    for (0..400) |i| {
+        try big_rows.print(
+            arena,
+            "server/src/file_{d}.zig:10: fn sample_{d}() void {{}}\n",
+            .{ i, i },
+        );
+    }
+    var packets = [_]Packet{.{ .clone = .{
+        .short = "s1-big",
+        .session = "sess",
+        .text = big_rows.items,
+        .files = &.{.{ .path = "server/src/file_0.zig", .version = 1 }},
+        .roots = &.{"server/src"},
+    } }};
+    const trimmed = (try trim_clones(arena, &packets, 8144 - FRAME_BYTES)) orelse
+        return error.TestExpectedEqual;
+    try std.testing.expect(trimmed.len <= 8144 - FRAME_BYTES);
+    try std.testing.expect(std.mem.find(u8, trimmed, "server/src/file_0.zig") != null);
+    try std.testing.expect(
+        std.mem.find(u8, trimmed, "of 400 rows; trimmed to fit subagent start budget") != null,
+    );
 }

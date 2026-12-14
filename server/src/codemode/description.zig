@@ -109,6 +109,7 @@ pub const Options = struct {
 pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     assert(!options.report or options.form == .subagent);
     const editable = options.allows_edit();
+    if (options.variant == .direct) return build_direct(arena, options, editable);
     var out: std.ArrayList(u8) = .empty;
     if (options.preferred) {
         const head = if (options.variant == .batch_reads)
@@ -182,6 +183,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             .shell_result,
             => try out.appendSlice(arena, HEAD_SEARCH),
             .lean => try out.appendSlice(arena, HEAD_SEARCH_LEAN),
+            .direct => unreachable,
         }
     } else {
         switch (options.variant) {
@@ -189,9 +191,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
                 &out,
                 arena,
                 HEAD_SEARCH_RO,
-                "  Search: grep{pattern?|patterns?, path?, glob?, ext?, regex?, literal?, " ++
-                    "case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, limit?, depth?, " ++
-                    "context?, expand?, body?} -> {rows,paths,qid,total,text}",
+                "context?, expand?, body?} -> {rows,paths,qid,total,text}",
                 "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
                     "place goes to query{}): grep{pattern?|patterns?, path?, glob?, ext?, " ++
                     "regex?, literal?, case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, " ++
@@ -218,10 +218,10 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             .shell_result,
             => try out.appendSlice(arena, HEAD_SEARCH_RO),
             .lean => try out.appendSlice(arena, HEAD_SEARCH_RO_LEAN),
+            .direct => unreachable,
         }
     }
     if (options.powershell) {
-        // Only rewrite built-in examples, not project-supplied text.
         var rendered = out.items;
         for ([_]struct { []const u8, []const u8 }{
             .{ "sleep 9; make", "Start-Sleep -Seconds 9; make" },
@@ -270,7 +270,52 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     }
     return out.items;
 }
-/// Fix the replacement span at build time; a missing or repeated anchor is an error.
+
+fn build_direct(
+    arena: Allocator,
+    options: Options,
+    editable: bool,
+) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, prompts.DIRECT_INTRO);
+    try out.appendSlice(
+        arena,
+        if (editable) prompts.DIRECT_PATTERNS_EDIT else prompts.DIRECT_PATTERNS_RO,
+    );
+    try out.appendSlice(
+        arena,
+        if (editable) prompts.DIRECT_CORE_EDIT else prompts.DIRECT_CORE_RO,
+    );
+    try out.appendSlice(arena, prompts.DIRECT_JIT);
+    switch (options.form) {
+        .main => {
+            if (options.can_delegate()) {
+                try out.appendSlice(arena, prompts.DIRECT_DELEGATE_MAIN);
+            } else {
+                try out.appendSlice(arena, prompts.DIRECT_MAIN_RESTRICTED);
+            }
+        },
+        .orchestrator => {
+            if (options.can_delegate()) {
+                try out.appendSlice(arena, prompts.DIRECT_DELEGATE_ORCHESTRATOR);
+            } else {
+                try out.appendSlice(arena, prompts.DIRECT_SUBAGENT_REPORT);
+            }
+        },
+        .subagent => {
+            try out.appendSlice(
+                arena,
+                if (options.report) prompts.DIRECT_SUBAGENT_REPORT else prompts.DIRECT_SUBAGENT,
+            );
+        },
+        .oracle => try out.appendSlice(arena, prompts.DIRECT_ORACLE),
+    }
+    if (options.project_lines.len > 0) {
+        try out.appendSlice(arena, PROJECT_HEAD);
+        for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
+    }
+    return out.items;
+}
 fn append_variant(
     out: *std.ArrayList(u8),
     arena: Allocator,
@@ -896,5 +941,45 @@ test "codemode description: lean shrinks rendered bytes by 45-52% while keeping 
                 try testing.expect(std.mem.find(u8, line, "tests{") == null);
             }
         }
+    }
+}
+
+test "codemode description: direct meets strict byte caps and omits cold tools upfront" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const lean_main = try build(arena, .{ .form = .main, .variant = .lean });
+    const direct_main = try build(arena, .{
+        .form = .main,
+        .variant = .direct,
+        .lsp = true,
+        .tree_sitter = true,
+    });
+    const direct_sub = try build(arena, .{
+        .form = .subagent,
+        .report = true,
+        .variant = .direct,
+        .lsp = true,
+        .tree_sitter = true,
+    });
+    const direct_orch = try build(arena, .{ .form = .orchestrator, .variant = .direct });
+    const direct_oracle = try build(arena, .{ .form = .oracle, .variant = .direct });
+
+    try testing.expect(direct_sub.len <= 2400);
+    try testing.expect(direct_main.len <= 2800);
+    try testing.expect(direct_orch.len <= 2800);
+    try testing.expect(direct_oracle.len <= 2400);
+    try testing.expect(((lean_main.len - direct_main.len) * 100) / lean_main.len >= 60);
+
+    for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
+        try testing.expect(std.mem.find(u8, desc, "lsp{") == null);
+        try testing.expect(std.mem.find(u8, desc, "pr{") == null);
+        try testing.expect(std.mem.find(u8, desc, "issue{") == null);
+        try testing.expect(std.mem.find(u8, desc, "tests{") == null);
+        try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
+        try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
+        try testing.expect(std.mem.find(u8, desc, "MUST") == null);
+        try testing.expect(std.mem.find(u8, desc, "CRITICAL") == null);
     }
 }

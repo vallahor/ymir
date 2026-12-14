@@ -30,6 +30,9 @@ pub const PROMPT_HEAD_READ = prompts.PROMPT_HEAD_READ;
 pub const PROMPT_HEAD_LEAN = prompts.PROMPT_HEAD_LEAN;
 pub const PROMPT_HEAD_EDIT_LEAN = prompts.PROMPT_HEAD_EDIT_LEAN;
 pub const PROMPT_HEAD_READ_LEAN = prompts.PROMPT_HEAD_READ_LEAN;
+pub const PROMPT_HEAD_DIRECT = prompts.PROMPT_HEAD_DIRECT;
+pub const PROMPT_HEAD_EDIT_DIRECT = prompts.PROMPT_HEAD_EDIT_DIRECT;
+pub const PROMPT_HEAD_READ_DIRECT = prompts.PROMPT_HEAD_READ_DIRECT;
 pub const PROMPT_MAIN = prompts.PROMPT_MAIN;
 pub const PROMPT_START_SCOUT = prompts.PROMPT_START_SCOUT;
 pub const PROMPT_STYLE = prompts.PROMPT_STYLE;
@@ -93,6 +96,17 @@ fn role_text(comptime role: Role) []const u8 {
     };
 }
 
+fn role_text_direct(comptime role: Role) []const u8 {
+    return switch (role) {
+        .main => prompts.PROMPT_MAIN_DIRECT,
+        .orchestrator => prompts.PROMPT_ORCHESTRATOR_DIRECT,
+        .subagent => prompts.PROMPT_SUBAGENT_DIRECT,
+        .reviewer => prompts.PROMPT_REVIEWER_DIRECT,
+        .eval => prompts.PROMPT_EVAL_DIRECT,
+        .summarize => prompts.PROMPT_SUMMARIZE_DIRECT,
+        .oracle => prompts.PROMPT_ORACLE_DIRECT,
+    };
+}
 const CHECK_EDIT_OLD = "Check edited code before builds/tests.";
 const CHECK_EDIT_NEW = "Check edited code in the call that edits it, before builds/tests.";
 
@@ -105,25 +119,28 @@ fn with_check_in_edit(comptime head: []const u8) []const u8 {
 const PROMPT_HEAD_CHECK_IN_EDIT = with_check_in_edit(PROMPT_HEAD);
 const PROMPT_HEAD_EDIT_CHECK_IN_EDIT = with_check_in_edit(PROMPT_HEAD_EDIT);
 
-const HeadStyle = enum { standard, check_in_edit, lean };
+const HeadStyle = enum { standard, check_in_edit, lean, direct };
 
 /// The common head for the role's capabilities: read-only roles get no edit, claim or
 /// delegation text; subagents get no delegation text.
 fn prompt_head_for(comptime role: Role, comptime style: HeadStyle) []const u8 {
     if (!role.can_edit()) {
         return switch (style) {
+            .direct => PROMPT_HEAD_READ_DIRECT,
             .lean => PROMPT_HEAD_READ_LEAN,
             .standard, .check_in_edit => PROMPT_HEAD_READ,
         };
     }
     if (!role.can_delegate()) {
         return switch (style) {
+            .direct => PROMPT_HEAD_EDIT_DIRECT,
             .lean => PROMPT_HEAD_EDIT_LEAN,
             .check_in_edit => PROMPT_HEAD_EDIT_CHECK_IN_EDIT,
             .standard => PROMPT_HEAD_EDIT,
         };
     }
     return switch (style) {
+        .direct => PROMPT_HEAD_DIRECT,
         .lean => PROMPT_HEAD_LEAN,
         .check_in_edit => PROMPT_HEAD_CHECK_IN_EDIT,
         .standard => PROMPT_HEAD,
@@ -137,6 +154,12 @@ fn head_text(
 ) []const u8 {
     const tpl = if (line == .tpl) "\n" ++ OUTCOME_TPL else "";
     const guide = if (line == .guide and role.can_edit()) PROMPT_GUIDE else "";
+    if (style == .direct) {
+        return prompt_head_for(role, style) ++
+            tpl ++
+            role_text_direct(role) ++
+            guide;
+    }
     return prompt_head_for(role, style) ++
         tpl ++
         role_text(role) ++
@@ -165,6 +188,7 @@ pub fn head_of_variant(
     const style: HeadStyle = switch (variant) {
         .check_in_edit_call => .check_in_edit,
         .lean => .lean,
+        .direct => .direct,
         .reference,
         .batch_reads,
         .ready_edit,
@@ -1044,4 +1068,24 @@ test "agent prompt: tail includes Model line only when Parts.model is provided" 
         "\n\nWorking directory: /p\nDate: 2026-12-13\n",
         without_model.written(),
     );
+}
+
+test "agent prompt: direct cuts >60% vs lean, omits language_style, and avoids MUST/CRITICAL spam" {
+    const lean_main = head_of_variant(.main, outcome_pieces.DEFAULT, .lean);
+    const direct_main = head_of_variant(.main, outcome_pieces.DEFAULT, .direct);
+    const direct_sub = head_of_variant(.subagent, outcome_pieces.DEFAULT, .direct);
+    const direct_orch = head_of_variant(.orchestrator, outcome_pieces.DEFAULT, .direct);
+
+    try testing.expect(direct_main.len <= 2000);
+    try testing.expect(direct_sub.len <= 2000);
+    try testing.expect(direct_orch.len <= 2000);
+    try testing.expect(((lean_main.len - direct_main.len) * 100) / lean_main.len >= 60);
+
+    for ([_]Role{ .main, .subagent, .orchestrator, .reviewer, .eval, .summarize, .oracle }) |role| {
+        const direct = head_of_variant(role, outcome_pieces.DEFAULT, .direct);
+        try testing.expect(direct.len <= 2000);
+        try testing.expect(std.mem.find(u8, direct, "<language_style>") == null);
+        try testing.expect(std.mem.find(u8, direct, "MUST") == null);
+        try testing.expect(std.mem.find(u8, direct, "CRITICAL") == null);
+    }
 }

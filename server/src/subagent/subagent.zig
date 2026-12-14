@@ -67,11 +67,11 @@ pub const Verb = enum {
 pub const KNOWN_SPECIALISTS: []const []const u8 = &.{};
 
 pub const SUBAGENT_FIELDS = [_][]const u8{
-    "role",     "kind",   "name",       "specialist", "task",    "of",
-    "accept",   "checks", "goal",       "since",      "scope",   "audience",
-    "inline",   "step",   "plan",       "brief",      "model",   "effort",
-    "worktree", "group",  "query_skip", "query",      "lessons", "policy",
-    "metadata", "issue",  "pr",         "fix",        "request", "strategy",
+    "role",       "kind",    "name",     "label",  "specialist", "task",     "of",
+    "accept",     "checks",  "goal",     "since",  "scope",      "audience", "inline",
+    "step",       "plan",    "brief",    "model",  "effort",     "worktree", "group",
+    "query_skip", "query",   "lessons",  "policy", "metadata",   "issue",    "pr",
+    "fix",        "request", "strategy",
 };
 
 const COMMON_PROPS =
@@ -79,8 +79,7 @@ const COMMON_PROPS =
     "\"type\":\"string\"}," ++
     "\"name\":{\"description\":\"short name (or specialist profile name for specialist)\"," ++
     "\"type\":\"string\"}," ++
-    "\"step\":{\"description\":\"plan step number\",\"type\":\"integer\"}," ++
-    "\"model\":{\"description\":\"provider/id[:thinking]\",\"type\":\"string\"}," ++
+    "\"label\":{\"description\":\"optional display label\",\"type\":\"string\"}," ++
     "\"effort\":{\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\"," ++
     "\"xhigh\"],\"type\":\"string\"}," ++
     "\"worktree\":{\"type\":\"boolean\"}," ++
@@ -703,6 +702,16 @@ pub fn decode_start_with_options(
     }
 
     // 7. Build normalized payload for Coordinator.start_with_options.
+    if (obj.get("label")) |lbl| {
+        if (sub_role != .specialist and lbl == .string and !input_check.is_blank(lbl.string)) {
+            const has_name = if (obj.get("name")) |n|
+                n == .string and !input_check.is_blank(n.string)
+            else
+                false;
+            if (!has_name) try obj.put(arena, "name", lbl);
+        }
+        _ = obj.swapRemove("label");
+    }
     _ = obj.swapRemove("inline");
     _ = obj.swapRemove("specialist");
     if (saved_issue) |v| try obj.put(arena, "issue", v);
@@ -1433,5 +1442,30 @@ test "subagent: fields include query, request, strategy and summarize takes scop
     switch (try decode_agent_summarize(arena, "{\"of\":\"session\",\"scope\":\"project\"}")) {
         .refused => {},
         .ok, .inline_stage => return error.TestExpectedEqual,
+    }
+}
+
+test "subagent decode_start: label is accepted as optional display hint and omitted from payload" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    switch (try decode_start_with_options(
+        arena,
+        .subagent,
+        .code,
+        "{\"task\":\"Edit server/src/agent/prompt.zig\",\"accept\":[\"zig build check\"]," ++
+            "\"label\":\"prompt-slice\"}",
+        .{ .require_scout = true },
+    )) {
+        .ok => |dec| {
+            const has_name = std.mem.find(
+                u8,
+                dec.payload_json,
+                "\"name\":\"prompt-slice\"",
+            ) != null;
+            try testing.expect(has_name);
+            try testing.expect(std.mem.find(u8, dec.payload_json, "\"label\"") == null);
+        },
+        .refused, .inline_stage => return error.TestExpectedEqual,
     }
 }
