@@ -4304,6 +4304,20 @@ test "codemode resume: the code runs in place of the failed statement with the k
     try testing.expect(slot.kept == null);
 }
 
+test "codemode resume: nested long-string brackets in resume code repair and still resume" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    // Nested [=[ ... ]=] inside code=[=[ ... ]=] triggers long-string repair before resume runs.
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[=[local s = [=[ok]=]\nn = n + #s]=]}");
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "repaired the long string delimiters");
+    try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 44");
+    try testing.expect(slot.kept == null);
+}
+
 test "codemode resume: positional lines and line before/after/replace patch the failed statement" {
     var r: Run = .init();
     defer r.deinit();

@@ -14,6 +14,7 @@ const elements = @import("../elements.zig");
 const event_file = @import("../event.zig");
 const id_file = @import("../id.zig");
 const metrics = @import("../metrics.zig");
+const scroll = @import("../scroll.zig");
 const text_edit = @import("../text_edit.zig");
 const text_wrap = @import("../text_wrap.zig");
 const tooltip_file = @import("tooltip.zig");
@@ -705,11 +706,17 @@ const Edit = struct {
     previous_masked: bool = false,
     /// The first line in view (many lines).
     top_line: u32 = 0,
+    /// Sub-line wheel remainder for smooth trackpad/mouse scrolling in multiline editors.
+    wheel_rem: f32 = 0,
+    /// Pointer grab offset inside the vertical scrollbar thumb.
+    vbar_grab: f32 = 0,
+    /// Previous frame's total visual line count and visible line count (for pre-input thumb drag).
+    previous_total_lines: u32 = 0,
+    previous_lines: u16 = 0,
     /// One line in cells: the first byte in view, on a codepoint edge of the caret's line.
     first: u32 = 0,
     /// One line: the distance the viewport moves to keep the caret in the box.
     scroll_x: f32 = 0,
-
     fn selection(edit: Edit) struct { u32, u32 } {
         return .{ @min(edit.caret, edit.anchor), @max(edit.caret, edit.anchor) };
     }
@@ -1172,6 +1179,8 @@ pub fn draw_field(
     const id = hit.id;
     const masked = options.presentation != .plain and !frame.revealed;
     const edit = try ctx.state(Edit, id, 0, .{ .caret = buffer.len, .anchor = buffer.len });
+    const caret_before = edit.caret;
+    const caret_to_set = buffer.caret_to != null;
     if (buffer.caret_to) |at| {
         if (buffer.anchor_to) |anchor_at| {
             edit.move(@min(anchor_at, buffer.len), false);
@@ -1201,7 +1210,23 @@ pub fn draw_field(
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     var gutter = gutter_width(ctx, options, buffer);
     var synced_version: ?u64 = null;
+    const vbar_src = @src();
+    const vbar_id = id_file.make(id, vbar_src, .none);
+    var bar_dragged = false;
     if (hit.target) |target| {
+        if (options.multiline and edit.previous_lines > 0 and
+            edit.previous_total_lines > edit.previous_lines)
+        {
+            var prev_vbar: scroll.VerticalBar = .{
+                .offset = @floatFromInt(edit.top_line),
+                .view_height = @floatFromInt(edit.previous_lines),
+                .content_height = @floatFromInt(edit.previous_total_lines),
+            };
+            if (scroll.VerticalBar.drag(&edit.vbar_grab, ctx, vbar_id, target.box, &prev_vbar)) {
+                edit.top_line = @intFromFloat(@round(prev_vbar.offset));
+                bar_dragged = true;
+            }
+        }
         const origin: Point = .{
             .x = target.box.x + inset_x + gutter,
             .y = target.box.y + inset_y,
@@ -1281,20 +1306,62 @@ pub fn draw_field(
     else
         null;
     const caret_line = if (visual) |v| v.index else line_index(shown, edit.caret);
-    if (caret_line < edit.top_line) edit.top_line = caret_line;
-    if (caret_line >= edit.top_line + lines) edit.top_line = caret_line + 1 - lines;
-    const last_line = if (visual) |v| last: {
+    const total_lines: u32 = if (!options.multiline)
+        1
+    else if (visual) |v| total: {
         var remaining = v.remaining;
-        var last = v.index;
-        while (edit.top_line > 0 and last + 1 < edit.top_line + lines) {
-            _ = remaining.next(ctx, shown, options.role, options.wrap_width) orelse break;
-            last += 1;
+        var count = v.index + 1;
+        while (remaining.next(ctx, shown, options.role, options.wrap_width) != null) {
+            count += 1;
         }
-        break :last last;
-    } else line_index(shown, @intCast(shown.len));
-    if (last_line + 1 < edit.top_line + lines) {
-        edit.top_line = (last_line + 1) -| lines;
+        break :total count;
+    } else line_index(shown, @intCast(shown.len)) + 1;
+    const max_top: u32 = total_lines -| lines;
+    var wheeled = false;
+    if (options.multiline and max_top > 0) {
+        if (hit.target) |target| {
+            for (ctx.frame_events()) |*event| {
+                if (event.handled) continue;
+                const wheel = switch (event.data) {
+                    .wheel => |w| w,
+                    else => continue,
+                };
+                if (ctx.match(event, target, @src()) != .yes) continue;
+                const down, _ = scroll.wheel_axes(wheel);
+                if (down == 0 or !std.math.isFinite(down)) continue;
+                if ((down < 0 and edit.top_line == 0) or
+                    (down > 0 and edit.top_line >= max_top))
+                {
+                    edit.wheel_rem = 0;
+                    continue;
+                }
+                const rows = scroll.wheel_rows(&edit.wheel_rem, down);
+                ctx.handle(event, @src());
+                wheeled = true;
+                if (rows != 0) {
+                    const next_top: u32 = if (rows < 0)
+                        edit.top_line -| @as(u32, @intCast(-rows))
+                    else
+                        @min(max_top, edit.top_line +| @as(u32, @intCast(rows)));
+                    if (next_top != edit.top_line) {
+                        edit.top_line = next_top;
+                        ctx.refresh(src);
+                    }
+                }
+            }
+        }
+    } else {
+        edit.wheel_rem = 0;
     }
+    const follow = !wheeled and !bar_dragged and
+        (caret_to_set or edit.caret != caret_before or result.changed or pending.len > 0);
+    if (follow) {
+        if (caret_line < edit.top_line) edit.top_line = caret_line;
+        if (caret_line >= edit.top_line + lines) edit.top_line = caret_line + 1 - lines;
+    }
+    if (edit.top_line > max_top) edit.top_line = max_top;
+    edit.previous_total_lines = total_lines;
+    edit.previous_lines = lines;
     edit.first = 0;
     if (options.multiline or options.width == .fit) {
         edit.scroll_x = 0;
@@ -1366,12 +1433,21 @@ pub fn draw_field(
             .invalid = options.invalid,
         };
     }
-    const row_offset: f32 = @floatFromInt(caret_line - edit.top_line);
+    const caret_visible = caret_line >= edit.top_line and caret_line < edit.top_line + lines;
+    const row_offset: f32 = if (caret_visible) @floatFromInt(caret_line - edit.top_line) else 0;
     const leading = (line_height - label_height) / 2;
     const ink_anchor: command.InkAnchor = if (ctx.options.form_ink_alignment and
         single_line and options.code == null) .{ .input = id } else .none;
     var caret_owner = id;
     var caret_inset: Point = .{ .x = inset_x, .y = inset_y + row_offset * line_height + leading };
+    if (options.multiline and max_top > 0) {
+        ctx.record_scroll(.{
+            .id = id,
+            .wheel_id = id,
+            .can_up = edit.top_line > 0,
+            .can_down = edit.top_line < max_top,
+        });
+    }
     if (buffer.len == 0 and options.placeholder.len > 0 and
         (!hit.focused or (options.placeholder_focused and ctx.composition()[0].len == 0)))
     {
@@ -1402,9 +1478,18 @@ pub fn draw_field(
             caret_inset = .{ .x = 0, .y = leading };
         }
     }
+    if (options.multiline and ctx.metrics.unit == .pixel and max_top > 0) {
+        if (hit.target) |target| {
+            try scroll.VerticalBar.draw(ctx, try ctx.make_id(vbar_src, .none), "editor_vbar", target.box, .{
+                .offset = @floatFromInt(edit.top_line),
+                .view_height = @floatFromInt(lines),
+                .content_height = @floatFromInt(total_lines),
+            });
+        } else ctx.refresh(src);
+    }
     field_tree.end(ctx);
 
-    if (hit.focused) {
+    if (hit.focused and caret_visible) {
         const start = if (visual) |v| v.piece.start else line_start(shown, edit.caret);
         const prefix = span_width(
             ctx,

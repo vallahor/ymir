@@ -120,18 +120,30 @@ pub const VerticalBar = struct {
         if (ctx.metrics.unit != .pixel or !bar.needs_scrollbar()) return false;
         const target = ctx.target_of(id) orelse return false;
         const track = Track.of(ctx, box, bar.*);
+        const scale = ctx.metrics.line / 20;
+        const grab_w = @min(VBAR_W * scale, box.width);
+        var track_target = target;
+        track_target.box = .{
+            .x = box.x + @max(0, box.width - grab_w),
+            .y = box.y,
+            .width = grab_w,
+            .height = box.height,
+        };
         const events = ctx.frame_events();
         assert(events.len <= ctx.options.events_max);
         var moved = false;
         for (events) |*event| {
-            if (ctx.match(event, target, @src()) != .yes) continue;
+            if (ctx.match(event, track_target, @src()) != .yes) continue;
             const y = switch (event.data) {
                 .mouse => |mouse| mouse: {
                     if (mouse.button != .left) continue;
                     switch (mouse.action) {
                         .press => {
                             ctx.capture_set(id);
-                            grab.* = mouse.position.y - target.box.y;
+                            grab.* = if (target.box.contains(mouse.position))
+                                mouse.position.y - target.box.y
+                            else
+                                track.thumb / 2;
                         },
                         .release => {
                             if (ctx.capture != id) continue;

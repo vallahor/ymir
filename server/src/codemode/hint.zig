@@ -281,6 +281,9 @@ pub fn hint_for(
     if (has(msg, "failed (expected ok)") or has(msg, "passed (expected fail)")) {
         return prompts.STATIC.get(.outcome_stop);
     }
+    if (has(msg, "regex parse error")) {
+        return prompts.STATIC.get(.grep_regex_literal);
+    }
     // code pasted into a quoted string: its quotes and escapes end the string early
     if (has(msg, "expected") or has(msg, "unexpected symbol") or has(
         msg,
@@ -2771,4 +2774,18 @@ test "codemode hint: built-in function indexed, namespace table called, and json
         "[string \"codemode\"]:1: attempt to call a nil value (field 'push')",
     );
     try testing.expect(std.mem.find(u8, h_push, "table.insert") != null);
+}
+
+test "codemode hint: grep regex parse error suggests regex=false instead of long brackets" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const h = try hint(
+        arena,
+        "local g = grep{pattern=\".icon(\", path=\"ui/app\"}\nprint(\"a\\nb\")",
+        "search failed: regex parse error in \".icon(\": unexpected end (an unclosed [, ( or {, or a trailing \\?)",
+    );
+    try testing.expect(std.mem.find(u8, h, "regex=false") != null);
+    try testing.expect(std.mem.find(u8, h, "long brackets") == null);
 }

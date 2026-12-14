@@ -3270,6 +3270,52 @@ fn draw_files(
             view.files[file].scroll_x = bar.offset;
         }
     }
+    // With wrap off, rows end above the sideways bar's band so the bar never covers row text.
+    const rows_end = if (view.wrap)
+        height
+    else
+        height - ymui.components.OverlayBar.band_height(ctx);
+    // Work backwards in section-sized steps to find the last top row that fills the list.
+    var left = rows_end;
+    var total: u32 = 0;
+    var tail: u32 = 0;
+    for (0..view.count) |back| {
+        const i: u32 = @intCast(view.count - 1 - back);
+        if (view.hide_tests and view.files[i].is_test) continue;
+        const n = if (view.files[i].open)
+            section_layout(view, i, g, list_width, left_w, pixel).visual_total
+        else
+            0;
+        total += 1 + n;
+        if (left <= 0) continue;
+        const lines: u32 = @intFromFloat(@floor(left / g.pitch));
+        const used = @min(n, lines);
+        tail += used;
+        left -= @as(f32, @floatFromInt(used)) * g.pitch;
+        if (used < n or left < sizes.row) {
+            left = 0;
+        } else {
+            tail += 1;
+            left -= sizes.row;
+        }
+    }
+    const max_first = total -| @max(1, tail);
+    const needs_vbar = pixel and max_first > 0;
+    if (needs_vbar != view.has_vbar) {
+        view.has_vbar = needs_vbar;
+        ctx.redo_frame(@src());
+    }
+    body.first = @min(body.first, max_first);
+    if (pixel and max_first > 0) if (list_target) |target| {
+        var vbar: ymui.scroll.VerticalBar = .{
+            .offset = @floatFromInt(body.first),
+            .view_height = @floatFromInt(total - max_first),
+            .content_height = @floatFromInt(total),
+        };
+        if (ymui.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, target.box, &vbar)) {
+            body.first = @intFromFloat(@round(vbar.offset));
+        }
+    };
     try body.draw_selection(ctx, if (content) |c| c.id else list, g);
     body.input(ctx, list, &view.rows, g);
     if (body.sideways_file) |file| {
@@ -3317,36 +3363,6 @@ fn draw_files(
         }
     }
     view.layout_key = next_key;
-
-    // With wrap off, rows end above the sideways bar's band so the bar never covers row text.
-    const rows_end = if (view.wrap)
-        height
-    else
-        height - ymui.components.OverlayBar.band_height(ctx);
-    // Work backwards in section-sized steps to find the last top row that fills the list.
-    var left = rows_end;
-    var total: u32 = 0;
-    var tail: u32 = 0;
-    for (0..view.count) |back| {
-        const i: u32 = @intCast(view.count - 1 - back);
-        if (view.hide_tests and view.files[i].is_test) continue;
-        const n = if (view.files[i].open)
-            section_layout(view, i, g, list_width, left_w, pixel).visual_total
-        else
-            0;
-        total += 1 + n;
-        if (left <= 0) continue;
-        const lines: u32 = @intFromFloat(@floor(left / g.pitch));
-        const used = @min(n, lines);
-        tail += used;
-        left -= @as(f32, @floatFromInt(used)) * g.pitch;
-        if (used < n or left < sizes.row) {
-            left = 0;
-        } else {
-            tail += 1;
-            left -= sizes.row;
-        }
-    }
     if (view.jump) |flat| {
         if (ctx.box_of(list) != null) {
             const index = if (flat_jump_target(view, flat)) |target|
@@ -3358,23 +3374,7 @@ fn draw_files(
             view.jump = null;
         } else ctx.refresh(@src());
     }
-    const max_first = total -| @max(1, tail);
-    const needs_vbar = pixel and max_first > 0;
-    if (needs_vbar != view.has_vbar) {
-        view.has_vbar = needs_vbar;
-        ctx.redo_frame(@src());
-    }
     body.first = @min(body.first, max_first);
-    if (pixel and max_first > 0) if (list_target) |target| {
-        var vbar: ymui.scroll.VerticalBar = .{
-            .offset = @floatFromInt(body.first),
-            .view_height = @floatFromInt(total - max_first),
-            .content_height = @floatFromInt(total),
-        };
-        if (ymui.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, target.box, &vbar)) {
-            body.first = @intFromFloat(@round(vbar.offset));
-        }
-    };
     const at_end = max_first > 0 and body.first >= max_first;
     var skip = body.first;
     var y: f32 = 0;
@@ -4703,6 +4703,57 @@ test "diff view: per-file viewed toggle, toolbar progress, reload hash tracking,
     _ = try t.settle(ctx, &screen);
     try testing.expect(view.files[1].viewed);
     try testing.expect(std.mem.find(u8, t.recorded(), "2 / 3 viewed") != null);
+}
+
+test "diff view: clicking and dragging vertical scrollbar scrolls without selecting text" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var patch_buf: std.Io.Writer.Allocating = .init(gpa);
+    defer patch_buf.deinit();
+    try patch_buf.writer.writeAll("@@ -1,40 +1,40 @@\n");
+    for (1..41) |n| {
+        try patch_buf.writer.print(" line {d} of diff content for vertical scrollbar\n", .{n});
+    }
+    const items = [_]FileInput{.{
+        .path = "src/long.zig",
+        .add = 0,
+        .del = 0,
+        .patch = patch_buf.written(),
+    }};
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.deinit();
+    try view.load(&items, "feat", "main");
+
+    const Screen = struct {
+        v: *DiffView,
+        pub fn run(self: *@This(), ctx: *Context) Error!void {
+            _ = try draw(self.v, ctx, false, null, .{
+                .width = ctx.metrics.size.width,
+                .code_font = 13,
+            });
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 600, .height = 240 }, 1));
+    defer t.deinit();
+    var screen: Screen = .{ .v = &view };
+    _ = try t.settle(ctx, &screen);
+
+    const vbar_box = ctx.box_of(ctx.find_tag("diff_vbar") orelse return error.TagNotFound).?;
+    const list_box = ctx.box_of(ctx.find_tag("diff_list") orelse return error.TagNotFound).?;
+    try testing.expectEqual(@as(u32, 0), view.body.first);
+
+    // Drag thumb downward: scrolls diff without creating a text selection.
+    const start_pt = vbar_box.center();
+    const end_pt: ymui.event.Point = .{ .x = start_pt.x, .y = list_box.y + list_box.height - 16 };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start_pt } });
+    try t.push(.{ .motion = .{ .position = end_pt, .button = .left } });
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end_pt } });
+    _ = try t.settle(ctx, &screen);
+
+    try testing.expect(view.body.first > 0);
+    try testing.expect(view.body.selection == null);
 }
 
 test {

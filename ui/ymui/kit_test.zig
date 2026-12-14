@@ -2544,3 +2544,42 @@ test "kit: Editor element() tree fires on_change and on_submit with zero leaks" 
     try expect(view.changes >= 1);
     try expect_equal(@as(u32, 1), view.submits);
 }
+
+test "kit: Editor multiline scrolls with mouse wheel and draws vertical scrollbar" {
+    const View = struct {
+        pub const Cx = elements.Cx(@This());
+        storage: [512]u8 = undefined,
+        buf: Editor.TextBuffer = undefined,
+
+        pub fn render(v: *@This(), _: *Window, _: *Cx) Element {
+            return div().w(.{ .fixed = 240 }).h(.{ .fixed = 120 }).child(
+                Editor.new(.none)
+                    .value(&v.buf)
+                    .lines(3)
+                    .tag("wheel_ed")
+                    .element(),
+            );
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    view.buf = .init(&view.storage);
+    try view.buf.set("line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8");
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    // Caret starts at end (line 8), so line 1 is scrolled out and vertical scrollbar is drawn.
+    try expect(ctx.find_tag("editor_vbar") != null);
+    try expect(std.mem.find(u8, t.recorded(), "\"line 1\"") == null);
+    try expect(std.mem.find(u8, t.recorded(), "\"line 8\"") != null);
+
+    // Wheel up over the editor scrolls to reveal line 1 without moving caret back down.
+    const ed_box = try box_of(ctx, "wheel_ed");
+    try t.push(.{ .wheel = .{ .position = ed_box.center(), .delta = .{ .x = 0, .y = -10 } } });
+    _ = try t.settle(ctx, root);
+    try expect(std.mem.find(u8, t.recorded(), "\"line 1\"") != null);
+}

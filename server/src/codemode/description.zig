@@ -914,7 +914,7 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
             std.mem.find(u8, desc, "stat{path}, procs{match?}, disk_free{path?}") != null,
         );
         try testing.expect(
-            std.mem.find(u8, desc, "no git/cat/sed/rg/find/ls/ps/df/jq/sleep") != null,
+            std.mem.find(u8, desc, "no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "never tostring()") != null);
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);

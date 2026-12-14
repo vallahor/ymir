@@ -141,7 +141,7 @@ pub const Support = packed struct(u8) {
 /// Base layout dimensions for formatted text, before the UI scale. The table bearing
 /// is in device pixels, and tab width is in monospace cells.
 pub const RichText = struct {
-    pub const FENCE_HEADER = 28;
+    pub const FENCE_HEADER = 34;
     pub const FENCE_PAD_X = 14;
     pub const FENCE_PAD_Y = 12;
     pub const MONO_PITCH = 19.5;

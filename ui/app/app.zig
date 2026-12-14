@@ -6432,6 +6432,19 @@ pub const App = struct {
         if (flow) |box| {
             box.end(ctx);
             if (center.notice) try app.draw_notice(ctx, center);
+            if (pixels and app.host_status.height(ctx) > 0) {
+                var host_tree = elements.open(ctx);
+                const host_row = try host_tree.begin(ctx, div().at(@src()).w(.grow).justify_center());
+                const host_area = try host_row.begin_and_close(ctx, div().at(@src())
+                    .flex_col().w(.{ .fixed = width }));
+                host_tree.close();
+                try app.host_status.draw(ctx);
+                if (ctx.find_tag("host_restart")) |restart_id| {
+                    try ymui.Tooltip.new(restart_id).text("ymir --host-stop").side(.above).show(ctx);
+                }
+                host_area.end(ctx);
+                host_row.end(ctx);
+            }
             if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
         const anchored_popup = popup == .palette and
@@ -6450,10 +6463,6 @@ pub const App = struct {
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
         if (pixels) {
-            try app.host_status.draw(ctx);
-            if (ctx.find_tag("host_restart")) |restart_id| {
-                try ymui.Tooltip.new(restart_id).text("ymir --host-stop").side(.above).show(ctx);
-            }
             try app.draw_exited_strip(ctx);
         }
         if (pixels and app.current() != null and app.continuation.active()) {

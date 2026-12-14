@@ -887,7 +887,17 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     }
     bar.clamp_offset(bar.offset);
     files.scroll_x = bar.offset;
-
+    if (count > visible_rows) {
+        files.body.first = @min(files.body.first, count -| visible_rows);
+        var vbar: ymui.scroll.VerticalBar = .{
+            .offset = @floatFromInt(files.body.first),
+            .view_height = @floatFromInt(visible_rows),
+            .content_height = @floatFromInt(count),
+        };
+        if (ymui.scroll.VerticalBar.drag(&files.vbar_grab, ctx, vbar_id, visible, &vbar)) {
+            files.body.first = @intFromFloat(@round(vbar.offset));
+        }
+    }
     try files.body.draw_selection(ctx, if (content) |c| c.id else list, g);
     files.body.input_file(
         ctx,
@@ -929,16 +939,6 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         } else ctx.refresh(@src());
     }
     files.body.first = @min(files.body.first, count -| visible_rows);
-    if (count > visible_rows) {
-        var vbar: ymui.scroll.VerticalBar = .{
-            .offset = @floatFromInt(files.body.first),
-            .view_height = @floatFromInt(visible_rows),
-            .content_height = @floatFromInt(count),
-        };
-        if (ymui.scroll.VerticalBar.drag(&files.vbar_grab, ctx, vbar_id, visible, &vbar)) {
-            files.body.first = @intFromFloat(@round(vbar.offset));
-        }
-    }
     const indent_step: u32 = if (pixel)
         detect_indent_step(files.source.items, files.lines.items)
     else

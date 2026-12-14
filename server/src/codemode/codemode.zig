@@ -1276,6 +1276,66 @@ pub fn run(
     );
     const message = parser.err().message;
     if (try repair.long_strings(gpa, arena, source, message)) |rep| {
+        if (options.kept) |slot| {
+            var resumed: ?Result = null;
+            switch (try resume_module.parse_continue(gpa, arena, rep.fixed.source)) {
+                .other => {},
+                .usage => resumed = try refusal(
+                    arena,
+                    resume_module.REFUSED_HEAD,
+                    resume_module.CONTINUE_USAGE,
+                    rep.fixed.source.len,
+                ),
+                .alone => resumed = try refusal(
+                    arena,
+                    resume_module.REFUSED_HEAD,
+                    resume_module.CONTINUE_ALONE,
+                    rep.fixed.source.len,
+                ),
+                .spec => |spec| resumed = try resume_run(
+                    gpa,
+                    arena,
+                    catalog,
+                    slot,
+                    spec.to_args(),
+                    rep.fixed.source.len,
+                    options,
+                ),
+            }
+            if (resumed == null) {
+                switch (try resume_module.form(gpa, arena, rep.fixed.source)) {
+                    .other => {},
+                    .usage => resumed = try refusal(
+                        arena,
+                        resume_module.REFUSED_HEAD,
+                        resume_module.RESUME_USAGE,
+                        rep.fixed.source.len,
+                    ),
+                    .alone => resumed = try refusal(
+                        arena,
+                        resume_module.REFUSED_HEAD,
+                        resume_module.RESUME_ALONE,
+                        rep.fixed.source.len,
+                    ),
+                    .args => |args| resumed = try resume_run(
+                        gpa,
+                        arena,
+                        catalog,
+                        slot,
+                        args,
+                        rep.fixed.source.len,
+                        options,
+                    ),
+                }
+            }
+            if (resumed) |*result| {
+                result.text = try arena.print(
+                    "(repaired the {s}: {s})\n{s}",
+                    .{ rep.label, rep.fixed.note, result.text },
+                );
+                return result.*;
+            }
+        }
         const fixed_source = try keep_text(kept, rep.fixed.source);
         var again: Parser = undefined;
         again.init(parse_gpa);

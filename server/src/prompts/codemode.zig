@@ -634,7 +634,7 @@ pub const DIRECT_CORE_EDIT =
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or py/node/rb/pl)\n" ++
+    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
@@ -651,12 +651,12 @@ pub const DIRECT_CORE_RO =
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or py/node/rb/pl)\n" ++
+    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
-    "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
+    "\nMore: stat{path}, procs{match?}, disk_free{path?}, db{name,sql|schema}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation: subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=} " ++

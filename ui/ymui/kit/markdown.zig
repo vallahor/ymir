@@ -1025,6 +1025,7 @@ pub fn draw_fence_header(
     defer lane_tree.end(ctx);
 
     var action: FenceAction = .none;
+    const btn_gap = ctx.metrics.gap(.sm);
     if (btns.show_wrap) {
         if (try IconButton.button(ctx, wrap_src, .wrap, .{
             .tag = "wrap_fence",
@@ -1033,6 +1034,7 @@ pub fn draw_fence_header(
         })) {
             action = .toggle_wrap;
         }
+        if (btns.show_run or btns.show_copy) try Gap.put_w(ctx, @src(), btn_gap);
     }
     if (btns.show_run) {
         if (try IconButton.button(ctx, run_src, .play, .{
@@ -1041,6 +1043,7 @@ pub fn draw_fence_header(
         })) {
             action = .run;
         }
+        if (btns.show_copy) try Gap.put_w(ctx, @src(), btn_gap);
     }
     if (btns.show_copy) {
         _ = try Clipboard.draw(ctx, copy_src, body, .{
@@ -2215,6 +2218,7 @@ pub const Document = struct {
     layout_wrap: bool = false,
     laid_out: u32 = 0,
     last_list: Id = .none,
+    bar_grab: f32 = 0,
     selection: DocSelection = .{},
     pending_web_buf: [PENDING_URL_BYTES_MAX]u8 = undefined,
     pending_web_len: u16 = 0,
@@ -2978,6 +2982,16 @@ pub const Document = struct {
             if (hovered and sideways.* != 0) {
                 if (gop.value_ptr.wheel(sideways.* * WHEEL_PX * scale)) ctx.refresh(@src());
                 sideways.* = 0;
+            }
+            if (card_target) |target| {
+                var bar: OverlayBar = .{
+                    .offset = gop.value_ptr.offset,
+                    .view_width = gop.value_ptr.view_width,
+                    .content_width = gop.value_ptr.content_width,
+                };
+                OverlayBar.drag(&doc.bar_grab, ctx, bar_id, target.box, &bar);
+                gop.value_ptr.offset = bar.offset;
+                doc.selection.add_skip(bar_id);
             }
             scroll = gop.value_ptr.*;
         }

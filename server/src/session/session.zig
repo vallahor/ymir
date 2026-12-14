@@ -932,13 +932,15 @@ const SKILL_BASELINE_SQL =
     \\ SELECT seq, json_extract(data, '$.data.details.name') AS name,
     \\  json_extract(data, '$.data.custom_type') AS type,
     \\  json_quote(json_extract(data, '$.data.details.names')) AS names
-    \\ FROM item WHERE seq < ? AND kind = 'x-ymir/custom' AND json_valid(data) LIMIT -1
+    \\ FROM item WHERE seq < ? AND kind = 'x-ymir/custom'
+    \\  AND instr(data, 'ymir-skill') > 0 AND json_valid(data) LIMIT -1
     \\), marks AS (
     \\ SELECT seq, name, type FROM custom WHERE type IN ('ymir-skill', 'ymir-skill-off')
     \\ UNION ALL
     \\ SELECT seq, substr(body, 1, instr(body, '"') - 1), 'ymir-skill'
     \\ FROM (SELECT seq, substr(json_extract(data, '$.data.text'), 14) AS body
-    \\  FROM item WHERE seq < ? AND kind = 'user_message' AND json_valid(data)
+    \\  FROM item WHERE seq < ? AND kind = 'user_message'
+    \\   AND instr(substr(data, 1, 2048), '<skill name=') > 0 AND json_valid(data)
     \\   AND substr(json_extract(data, '$.data.text'), 1, 13) = '<skill name="')
     \\ WHERE instr(body, '"') > 1
     \\ UNION ALL

@@ -29,6 +29,7 @@ pub const codemode = struct {
         iterator_not_table,
         tool_call_limit,
         return_last_statement,
+        grep_regex_literal,
         long_brackets_for_code,
         shell_unquoted_format,
         read_exit_facts_line,
@@ -101,6 +102,8 @@ pub const codemode = struct {
             "with a loop), or split the list over scripts with store(key, value) and load(key).",
         .return_last_statement = "return must be the last statement of its block: emit a value " ++
             "with text(v) and go on, or move the return to the end of the script.",
+        .grep_regex_literal = "pass regex=false for literal text (or escape (, [, { and \\ " ++
+            "in a regex).",
         .long_brackets_for_code = "text that holds quotes, backslashes " ++
             "or several lines (code for replace, before, after or content) goes in long " ++
             "brackets, not in quotes: replace=[=[...]=] keeps it as it is, with real line " ++
