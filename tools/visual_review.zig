@@ -5,6 +5,7 @@
 //! Covers themes, glyph fallback (tofu), kit shapes, `--font-scale` (1.0x / 1.25x / 1.5x),
 //! GUI role sizes, and 1x vs 2x Mocha diff captures without needing a live server.
 const std = @import("std");
+const safe_root = @import("safe_root");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -29,7 +30,7 @@ const TOFU_FIXTURE_JSON =
     \\      {"id": "i_1", "kind": "user_message", "status": "completed",
     \\        "data": {"text": "Main | \u2b21 test \u2318 \ud55c\uad6d\uc5b4 \u10d0"}},
     \\      {"id": "i_2", "kind": "agent_message", "status": "completed",
-    \\        "data": {"text": "Fallback symbols: \u2b21 \u2318 \u2192\u2190\u2191\u2193 \u2211\u221e\u2248\nBox drawing: \u250c\u2500\u2500\u2510 \u2514\u2500\u2500\u2518\nScripts: \ud55c\uad6d\uc5b4 \u65e5\u672c\u8a9e \u10d0\u10d1\u10d2 \u03b1\u03b2\u03b3"}}
+    \\        "data": {"text": "Fallback: \u2b21 \u2318 \u2192\u2190 \u2211\u221e\u2248\nBox: \u250c\u2500\u2510 \u2514\u2500\u2518\nScripts: \ud55c\uad6d\uc5b4 \u65e5\u672c\u8a9e \u10d0\u10d1\u10d2"}}
     \\    ]
     \\  },
     \\  "diff": {"head": "main", "base": "main", "files": [
@@ -185,6 +186,17 @@ pub const ParseOutcome = union(enum) {
     usage_error: []const u8,
 };
 
+const Flag = enum {
+    help,
+    out,
+};
+
+const FLAGS = std.StaticStringMap(Flag).initComptime(.{
+    .{ "--help", .help },
+    .{ "-h", .help },
+    .{ "--out", .out },
+});
+
 pub fn parse_args(args: []const []const u8) ParseOutcome {
     if (args.len < 2) return .{ .usage_error = "missing GUI_EXE argument" };
     var gui_exe: ?[]const u8 = null;
@@ -192,13 +204,15 @@ pub fn parse_args(args: []const []const u8) ParseOutcome {
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            return .help;
-        }
-        if (std.mem.eql(u8, arg, "--out")) {
-            if (i + 1 >= args.len) return .{ .usage_error = "missing value for --out" };
-            i += 1;
-            out_dir = args[i];
+        if (FLAGS.get(arg)) |flag| {
+            switch (flag) {
+                .help => return .help,
+                .out => {
+                    if (i + 1 >= args.len) return .{ .usage_error = "missing value for --out" };
+                    i += 1;
+                    out_dir = args[i];
+                },
+            }
             continue;
         }
         if (std.mem.startsWith(u8, arg, "-")) {
@@ -214,36 +228,35 @@ pub fn parse_args(args: []const []const u8) ParseOutcome {
     return .{ .ok = .{ .gui_exe = exe, .out_dir = out_dir } };
 }
 
-pub fn main(init: std.process.Init) u8 {
+pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
     var out_buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &out_buf);
     var err_buf: [1024]u8 = undefined;
     var stderr = Io.File.stderr().writer(io, &err_buf);
-    defer stdout.interface.flush() catch {};
-    defer stderr.interface.flush() catch {};
 
-    const args = init.minimal.args.toSlice(arena) catch {
-        stderr.interface.writeAll("visual_review: failed to read arguments\n") catch {};
-        return 2;
-    };
+    const args = try init.minimal.args.toSlice(arena);
     const opts = switch (parse_args(args)) {
         .ok => |o| o,
         .help => {
-            stdout.interface.writeAll(USAGE) catch {};
+            try stdout.interface.writeAll(USAGE);
+            try stdout.interface.flush();
             return 0;
         },
         .usage_error => |msg| {
-            stderr.interface.print("visual_review: {s}\n{s}", .{ msg, USAGE }) catch {};
+            try stderr.interface.print("visual_review: {s}\n{s}", .{ msg, USAGE });
+            try stderr.interface.flush();
             return 2;
         },
     };
 
     run_captures(arena, io, opts, &stdout.interface, &stderr.interface) catch |err| {
-        stderr.interface.print("visual_review: {s}\n", .{@errorName(err)}) catch {};
+        try stderr.interface.print("visual_review: {s}\n", .{@errorName(err)});
+        try stderr.interface.flush();
         return 1;
     };
+    try stdout.interface.flush();
     return 0;
 }
 
@@ -257,9 +270,18 @@ fn run_captures(
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, opts.out_dir);
 
+    var isolated = try safe_root.IsolatedRoot.create(arena, io);
+    defer isolated.deinit(arena, io);
+    const env_cfg = isolated.env();
+
     const tofu_path = try std.fs.path.join(arena, &.{ opts.out_dir, TOFU_FIXTURE_NAME });
     try cwd.writeFile(io, .{ .sub_path = tofu_path, .data = TOFU_FIXTURE_JSON });
-    defer cwd.deleteFile(io, tofu_path) catch {};
+    defer cwd.deleteFile(io, tofu_path) catch |err| {
+        err_out.print("visual_review: cleanup warning ({s}): {s}\n", .{
+            tofu_path,
+            @errorName(err),
+        }) catch |write_err| std.debug.panic("stderr write failed: {s}", .{@errorName(write_err)});
+    };
 
     try out.print("Visual review captures -> {s}/\n\n", .{opts.out_dir});
 
@@ -291,7 +313,7 @@ fn run_captures(
             try argv.appendSlice(arena, &.{ "--font-scale", fs });
         }
 
-        const res = try std.process.run(arena, io, .{ .argv = argv.items });
+        const res = try safe_root.run_isolated(arena, io, env_cfg, .{ .argv = argv.items });
         const exited_ok = switch (res.term) {
             .exited => |code| code == 0,
             else => false,
