@@ -98,7 +98,7 @@ pub const Verb = enum {
 
     pub fn allowed_fields(v: Verb) []const []const u8 {
         return switch (v) {
-            .status => &.{ "dir", "paths" },
+            .status => &.{ "dir", "paths", "untracked", "ignored", "flags" },
             .diff => &.{
                 "dir",
                 "base",
@@ -110,6 +110,8 @@ pub const Verb = enum {
                 "stat",
                 "hunks",
                 "context",
+                "ignore_space",
+                "flags",
             },
             .log => &.{
                 "dir",
@@ -124,19 +126,61 @@ pub const Verb = enum {
                 "since",
                 "until",
                 "stat",
+                "no_merges",
+                "first_parent",
+                "all",
+                "pickaxe",
+                "flags",
             },
-            .show => &.{ "dir", "spec", "rev", "path", "from", "stat", "hunks" },
-            .blame => &.{ "dir", "path", "from", "to", "rev" },
-            .rev_parse => &.{ "dir", "ref", "short", "verify", "abbrev_ref", "top_level" },
-            .branches => &.{ "dir", "all", "remotes", "limit" },
+            .show => &.{
+                "dir",
+                "spec",
+                "rev",
+                "path",
+                "paths",
+                "from",
+                "stat",
+                "hunks",
+                "names",
+                "flags",
+            },
+            .blame => &.{ "dir", "path", "from", "to", "rev", "ignore_space", "flags" },
+            .rev_parse => &.{
+                "dir",
+                "ref",
+                "short",
+                "verify",
+                "abbrev_ref",
+                "top_level",
+                "flags",
+            },
+            .branches => &.{ "dir", "all", "remotes", "limit", "flags" },
             .tags => &.{ "dir", "pattern", "limit" },
             .stashes => &.{ "dir", "limit" },
-            .add => &.{ "dir", "paths", "all", "update", "intent_to_add" },
-            .commit => &.{ "dir", "message", "all", "amend", "allow_empty", "no_edit", "paths" },
-            .cherry_pick => &.{ "dir", "rev", "revs", "mode", "no_commit" },
-            .merge => &.{ "dir", "ref", "mode", "message" },
-            .rebase => &.{ "dir", "onto", "mode", "autostash" },
-            .@"switch" => &.{ "dir", "branch", "create", "detach", "force", "start_point" },
+            .add => &.{ "dir", "paths", "all", "update", "intent_to_add", "flags" },
+            .commit => &.{
+                "dir",
+                "message",
+                "all",
+                "amend",
+                "allow_empty",
+                "no_edit",
+                "no_verify",
+                "paths",
+                "flags",
+            },
+            .cherry_pick => &.{ "dir", "rev", "revs", "mode", "no_commit", "flags" },
+            .merge => &.{ "dir", "ref", "mode", "message", "flags" },
+            .rebase => &.{ "dir", "onto", "mode", "autostash", "flags" },
+            .@"switch" => &.{
+                "dir",
+                "branch",
+                "create",
+                "detach",
+                "force",
+                "start_point",
+                "flags",
+            },
             .branch => &.{
                 "dir",
                 "action",
@@ -147,8 +191,19 @@ pub const Verb = enum {
                 "all",
                 "remotes",
                 "limit",
+                "flags",
             },
-            .tag => &.{ "dir", "action", "name", "target", "message", "pattern", "limit", "force" },
+            .tag => &.{
+                "dir",
+                "action",
+                "name",
+                "target",
+                "message",
+                "pattern",
+                "limit",
+                "force",
+                "flags",
+            },
             .stash => &.{
                 "dir",
                 "action",
@@ -156,102 +211,98 @@ pub const Verb = enum {
                 "index",
                 "paths",
                 "include_untracked",
+                "keep_index",
+                "staged",
                 "limit",
+                "flags",
             },
-            .restore => &.{ "dir", "paths", "staged", "worktree", "source" },
-            .reset => &.{ "dir", "mode", "ref", "paths" },
-            .fetch => &.{ "dir", "remote", "refspec", "prune", "tags", "all" },
-            .pull => &.{ "dir", "remote", "branch", "rebase", "ff_only" },
-            .push => &.{ "dir", "remote", "refspec", "mode", "set_upstream" },
-            .rm => &.{ "dir", "paths", "cached", "recursive", "force" },
-            .mv => &.{ "dir", "source", "destination", "force" },
+            .restore => &.{ "dir", "paths", "staged", "worktree", "source", "flags" },
+            .reset => &.{ "dir", "mode", "ref", "paths", "flags" },
+            .fetch => &.{ "dir", "remote", "refspec", "prune", "tags", "all", "flags" },
+            .pull => &.{ "dir", "remote", "branch", "rebase", "ff_only", "flags" },
+            .push => &.{ "dir", "remote", "refspec", "mode", "set_upstream", "flags" },
+            .rm => &.{ "dir", "paths", "cached", "recursive", "force", "flags" },
+            .mv => &.{ "dir", "source", "destination", "force", "flags" },
         };
     }
 
     pub fn signature_line(v: Verb) []const u8 {
         return switch (v) {
-            .status => "git.status{dir?, paths?} -> {ok, exit, action," ++
-                " branch, head, upstream, ahead, behind, clean," ++
-                " items={{code, path}}, stdout, stderr, text}",
+            .status => "git.status{dir?, paths?, untracked?=\"normal\"|\"all\"|\"no\"," ++
+                " ignored?, flags?} -> {ok, exit, action, branch, head, upstream," ++
+                " ahead, behind, clean, items={{code, path}}, stdout, stderr, text}",
             .diff => "git.diff{dir?, base?, rev?, range?, staged?, paths?," ++
-                " names?, stat?, hunks?, context?} -> {ok, exit, action," ++
-                " files, add, del, items, hunks?, stdout, stderr," ++
-                " text}",
+                " names?, stat?, hunks?, context?, ignore_space?, flags?} ->" ++
+                " {ok, exit, action, files, add, del, items, hunks?, stdout," ++
+                " stderr, text}",
             .log => "git.log{dir?, base?, rev?, range?, paths?, limit?," ++
-                " files?, grep?, author?, since?, until?, stat?} -> {ok," ++
-                " exit, action, commits={{hash, subject, files?}}, more," ++
-                " stdout, stderr, text}",
-            .show => "git.show{dir?, spec?=\"REV:PATH\"|rev?, path?," ++
-                " from?, stat?, hunks?} -> {ok, exit, action, rev?, path?," ++
-                " stdout, stderr, text}",
-            .blame => "git.blame{dir?, path, from?, to?, rev?} -> {ok," ++
-                " exit, action, path, items={{line, last, commit," ++
-                " author, date, text}}, stdout, stderr, text}",
+                " files?, grep?, author?, since?, until?, stat?, no_merges?," ++
+                " first_parent?, all?, pickaxe?, flags?} -> {ok, exit, action," ++
+                " commits={{hash, subject, files?}}, more, stdout, stderr, text}",
+            .show => "git.show{dir?, spec?=\"REV:PATH\"|rev?, path?, paths?," ++
+                " from?, stat?, hunks?, names?, flags?} -> {ok, exit, action," ++
+                " rev?, path?, stdout, stderr, text}",
+            .blame => "git.blame{dir?, path, from?, to?, rev?, ignore_space?," ++
+                " flags?} -> {ok, exit, action, path, items={{line, last," ++
+                " commit, author, date, text}}, stdout, stderr, text}",
             .rev_parse => "git.rev_parse{dir?, ref?=\"HEAD\", short?, verify?," ++
-                " abbrev_ref?, top_level?} -> {ok, exit, action," ++
+                " abbrev_ref?, top_level?, flags?} -> {ok, exit, action," ++
                 " sha, ref, stdout, stderr, text}",
-            .branches => "git.branches{dir?, all?, remotes?, limit?} -> " ++
+            .branches => "git.branches{dir?, all?, remotes?, limit?, flags?} -> " ++
                 "{ok, exit, action, current, items={{name, sha," ++
-                " current, upstream, remote}}, stdout, stderr, " ++
-                "text}",
+                " current, upstream, remote}}, stdout, stderr, text}",
             .tags => "git.tags{dir?, pattern?, limit?} -> {ok, exit," ++
                 " action, items={{name, sha, subject}}, stdout," ++
                 " stderr, text}",
             .stashes => "git.stashes{dir?, limit?} -> {ok, exit, action," ++
                 " items={{ref, index, subject}}, stdout, stderr," ++
                 " text}",
-            .add => "git.add{dir?, paths?, all?, update?, intent_to_add?} " ++
-                "-> {ok, exit, action, changed, stdout, stderr," ++
-                " text}",
+            .add => "git.add{dir?, paths?, all?, update?, intent_to_add?," ++
+                " flags?} -> {ok, exit, action, changed, stdout, stderr, text}",
             .commit => "git.commit{dir?, message?, all?, amend?, allow_empty?," ++
-                " no_edit?, paths?} -> {ok, exit, action, sha, branch, changed," ++
-                " stdout, stderr, text}",
+                " no_edit?, no_verify?, paths?, flags?} -> {ok, exit, action," ++
+                " sha, branch, changed, stdout, stderr, text}",
             .cherry_pick => "git.cherry_pick{dir?, rev?|revs?, mode?=\"pick\"|" ++
-                "\"abort\"|\"continue\"|\"skip\", no_commit?} -> " ++
+                "\"abort\"|\"continue\"|\"skip\", no_commit?, flags?} -> " ++
                 "{ok, exit, action, sha?, branch?, conflicts?, " ++
                 "stdout, stderr, text}",
             .merge => "git.merge{dir?, ref?, mode?=\"default\"|\"ff_only\"|" ++
-                "\"no_ff\"|\"squash\"|\"abort\"|\"continue\", message?} " ++
+                "\"no_ff\"|\"squash\"|\"abort\"|\"continue\", message?, flags?} " ++
                 "-> {ok, exit, action, sha?, branch?, conflicts?," ++
                 " stdout, stderr, text}",
             .rebase => "git.rebase{dir?, onto?, mode?=\"start\"|\"abort\"|" ++
-                "\"continue\"|\"skip\", autostash?} -> {ok, exit," ++
-                " action, sha?, branch?, conflicts?, stdout, stderr," ++
-                " text}",
+                "\"continue\"|\"skip\", autostash?, flags?} -> {ok, exit," ++
+                " action, sha?, branch?, conflicts?, stdout, stderr, text}",
             .@"switch" => "git.switch{dir?, branch?, create?, start_point?," ++
-                " detach?, force?} -> {ok, exit, action, branch?," ++
+                " detach?, force?, flags?} -> {ok, exit, action, branch?," ++
                 " sha?, stdout, stderr, text}",
             .branch => "git.branch{dir?, action?=\"list\"|\"create\"|\"delete\"|" ++
                 "\"rename\", name?, new_name?, start_point?, force?," ++
-                " all?, remotes?, limit?} -> {ok, exit, action," ++
+                " all?, remotes?, limit?, flags?} -> {ok, exit, action," ++
                 " branch?, items?, stdout, stderr, text}",
             .tag => "git.tag{dir?, action?=\"list\"|\"create\"|\"delete\"," ++
-                " name?, target?, message?, pattern?, limit?, force?} " ++
-                "-> {ok, exit, action, items?, stdout, stderr, " ++
-                "text}",
+                " name?, target?, message?, pattern?, limit?, force?, flags?} " ++
+                "-> {ok, exit, action, items?, stdout, stderr, text}",
             .stash => "git.stash{dir?, action?=\"list\"|\"push\"|\"pop\"|" ++
-                "\"apply\"|\"drop\"|\"show\", message?, index?," ++
-                " paths?, include_untracked?, limit?} -> {ok, exit," ++
-                " action, items?, conflicts?, stdout, stderr, text}",
-            .restore => "git.restore{dir?, paths, staged?, worktree?, source?} " ++
-                "-> {ok, exit, action, changed, stdout, stderr," ++
-                " text}",
+                "\"apply\"|\"drop\"|\"show\", message?, index?, paths?," ++
+                " include_untracked?, keep_index?, staged?, limit?, flags?} ->" ++
+                " {ok, exit, action, items?, conflicts?, stdout, stderr, text}",
+            .restore => "git.restore{dir?, paths, staged?, worktree?, source?," ++
+                " flags?} -> {ok, exit, action, changed, stdout, stderr, text}",
             .reset => "git.reset{dir?, mode?=\"mixed\"|\"soft\"|\"hard\"|" ++
-                "\"merge\"|\"keep\", ref?, paths?} -> {ok, exit," ++
-                " action, sha?, branch?, changed?, stdout, stderr," ++
-                " text}",
+                "\"merge\"|\"keep\", ref?, paths?, flags?} -> {ok, exit," ++
+                " action, sha?, branch?, changed?, stdout, stderr, text}",
             .fetch => "git.fetch{dir?, remote?, refspec?, prune?, tags?," ++
-                " all?} -> {ok, exit, action, stdout, stderr, text}",
-            .pull => "git.pull{dir?, remote?, branch?, rebase?, ff_only?} " ++
-                "-> {ok, exit, action, sha?, branch?, conflicts?," ++
+                " all?, flags?} -> {ok, exit, action, stdout, stderr, text}",
+            .pull => "git.pull{dir?, remote?, branch?, rebase?, ff_only?," ++
+                " flags?} -> {ok, exit, action, sha?, branch?, conflicts?," ++
                 " stdout, stderr, text}",
             .push => "git.push{dir?, remote?, refspec?, mode?=\"normal\"|" ++
-                "\"force_with_lease\"|\"tags\"|\"delete\", set_upstream?} " ++
-                "-> {ok, exit, action, stdout, stderr, text}",
-            .rm => "git.rm{dir?, paths, cached?, recursive?, force?} " ++
-                "-> {ok, exit, action, changed, stdout, stderr," ++
-                " text}",
-            .mv => "git.mv{dir?, source, destination, force?} -> {ok," ++
+                "\"force_with_lease\"|\"tags\"|\"delete\", set_upstream?," ++
+                " flags?} -> {ok, exit, action, stdout, stderr, text}",
+            .rm => "git.rm{dir?, paths, cached?, recursive?, force?, flags?} " ++
+                "-> {ok, exit, action, changed, stdout, stderr, text}",
+            .mv => "git.mv{dir?, source, destination, force?, flags?} -> {ok," ++
                 " exit, action, changed, stdout, stderr, text}",
         };
     }
@@ -310,6 +361,18 @@ pub const Alias = enum {
     search,
     after,
     before,
+    soft,
+    mixed,
+    hard,
+    force_with_lease,
+    delete,
+    tags,
+    no_ff,
+    squash,
+    @"continue",
+    u,
+    w,
+    S,
     pub const Field = enum {
         limit,
         rev,
@@ -327,6 +390,11 @@ pub const Alias = enum {
         grep,
         since,
         until,
+        set_upstream,
+        update,
+        include_untracked,
+        ignore_space,
+        pickaxe,
     };
     pub const Target = union(enum) {
         /// The field takes the value of the alias: `n=5` is `limit=5`.
@@ -418,7 +486,7 @@ pub const Alias = enum {
                 else => null,
             },
             .name_only => switch (verb) {
-                .diff => .{ .value = .names },
+                .diff, .show => .{ .value = .names },
                 else => null,
             },
             .m => switch (verb) {
@@ -437,10 +505,41 @@ pub const Alias = enum {
                 .log => .{ .value = .until },
                 else => null,
             },
+            .soft, .mixed, .hard => switch (verb) {
+                .reset => .mode,
+                else => null,
+            },
+            .force_with_lease, .delete, .tags => switch (verb) {
+                .push => .mode,
+                else => null,
+            },
+            .no_ff, .squash => switch (verb) {
+                .merge => .mode,
+                else => null,
+            },
+            .@"continue" => switch (verb) {
+                .merge, .rebase, .cherry_pick => .mode,
+                else => null,
+            },
+            .u => switch (verb) {
+                .push => .{ .value = .set_upstream },
+                .add => .{ .value = .update },
+                .stash => .{ .value = .include_untracked },
+                else => null,
+            },
+            .w => switch (verb) {
+                .diff, .blame => .{ .value = .ignore_space },
+                else => null,
+            },
+            .S => switch (verb) {
+                .log => .{ .value = .pickaxe },
+                else => null,
+            },
         };
     }
 };
 
+pub const UntrackedMode = enum { normal, all, no };
 pub const ResetMode = enum { soft, mixed, hard, merge, keep };
 pub const MergeMode = enum { default, ff_only, no_ff, squash, abort, @"continue" };
 pub const CherryPickMode = enum { pick, abort, @"continue", skip };
@@ -462,6 +561,8 @@ pub const PolicyFields = struct {
     staged: bool = false,
     worktree: bool = false,
     refspec: []const u8 = "",
+    no_verify: bool = false,
+    flags: []const []const u8 = &.{},
 };
 
 /// Policy actions and optional hard lock for one `git_op` call.
@@ -504,7 +605,33 @@ fn restores_whole_worktree(paths: []const []const u8) bool {
 
 /// Classifies a `git_op` call into the exact PolicyGate actions and hard locks equivalent to
 /// running the corresponding `git` CLI command in bash.
-pub fn classify_policy(fields: PolicyFields) PolicySpec {
+pub fn classify_policy(raw_fields: PolicyFields) PolicySpec {
+    var fields = raw_fields;
+    for (fields.flags) |raw_flag| {
+        const resolved = resolve_flag_for_verb(fields.verb, raw_flag) orelse continue;
+        switch (resolved) {
+            .bool_field => |bf| switch (bf) {
+                .staged => fields.staged = true,
+                .worktree => fields.worktree = true,
+                .no_verify => fields.no_verify = true,
+                else => {},
+            },
+            .mode => |m| {
+                const escalate = (fields.verb == .reset and std.mem.eql(u8, m, "hard")) or
+                    (fields.verb == .push and (std.mem.eql(u8, m, "force_with_lease") or
+                        std.mem.eql(u8, m, "delete")));
+                if (fields.mode.len == 0 or escalate) fields.mode = m;
+            },
+            .action => |a| {
+                const escalate = fields.verb == .branch and std.mem.eql(u8, a.action, "delete");
+                if (fields.action.len == 0 or escalate) fields.action = a.action;
+            },
+            .refused_hint => {
+                if (fields.verb == .push) fields.mode = "force_with_lease";
+            },
+            .untracked, .needs_value => {},
+        }
+    }
     switch (fields.verb) {
         .status => return .{ .exec_target = "git status" },
         .diff => return .{ .exec_target = "git diff" },
@@ -640,11 +767,21 @@ pub fn classify_policy(fields: PolicyFields) PolicySpec {
             .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
             .mutating = true,
         },
-        .commit => return .{
-            .exec_target = "git commit",
-            .git_target = "commit",
-            .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
-            .mutating = true,
+        .commit => {
+            if (fields.no_verify) {
+                return .{
+                    .exec_target = "git commit --no-verify",
+                    .git_target = "commit.no_verify",
+                    .hard_lock = "git commit --no-verify (skips git hooks)",
+                    .mutating = true,
+                };
+            }
+            return .{
+                .exec_target = "git commit",
+                .git_target = "commit",
+                .hard_lock = if (any_dot_git_path(fields)) "writes to .git/" else null,
+                .mutating = true,
+            };
         },
         .cherry_pick => return .{
             .exec_target = "git cherry-pick",
@@ -843,37 +980,523 @@ pub fn validate_path(
     return null;
 }
 
-const AddPathFlag = enum { all, update, intent_to_add };
+/// Closed set of boolean fields on `Input` that a CLI flag can enable.
+pub const BoolField = enum {
+    all,
+    update,
+    intent_to_add,
+    staged,
+    worktree,
+    stat,
+    names_only,
+    hunks,
+    files,
+    short,
+    verify,
+    abbrev_ref,
+    top_level,
+    remotes,
+    amend,
+    allow_empty,
+    no_edit,
+    no_verify,
+    no_commit,
+    autostash,
+    create,
+    detach,
+    force,
+    include_untracked,
+    keep_index,
+    prune,
+    tags_flag,
+    rebase_flag,
+    ff_only,
+    set_upstream,
+    cached,
+    recursive,
+    ignored,
+    ignore_space,
+    no_merges,
+    first_parent,
 
-const ADD_PATH_FLAGS = std.StaticStringMap(AddPathFlag).initComptime(.{
-    .{ "-A", .all },
-    .{ "--all", .all },
-    .{ "-u", .update },
-    .{ "--update", .update },
-    .{ "-N", .intent_to_add },
-    .{ "--intent-to-add", .intent_to_add },
+    pub fn field_name(f: BoolField) []const u8 {
+        return switch (f) {
+            .names_only => "names",
+            .tags_flag => "tags",
+            .rebase_flag => "rebase",
+            else => @tagName(f),
+        };
+    }
+
+    pub fn set(f: BoolField, in: *Input) void {
+        switch (f) {
+            .all => in.all = true,
+            .update => in.update = true,
+            .intent_to_add => in.intent_to_add = true,
+            .staged => in.staged = true,
+            .worktree => in.worktree = true,
+            .stat => in.stat = true,
+            .names_only => in.names_only = true,
+            .hunks => in.hunks = true,
+            .files => in.files = true,
+            .short => in.short = true,
+            .verify => in.verify = true,
+            .abbrev_ref => in.abbrev_ref = true,
+            .top_level => in.top_level = true,
+            .remotes => in.remotes = true,
+            .amend => in.amend = true,
+            .allow_empty => in.allow_empty = true,
+            .no_edit => in.no_edit = true,
+            .no_verify => in.no_verify = true,
+            .no_commit => in.no_commit = true,
+            .autostash => in.autostash = true,
+            .create => in.create = true,
+            .detach => in.detach = true,
+            .force => in.force = true,
+            .include_untracked => in.include_untracked = true,
+            .keep_index => in.keep_index = true,
+            .prune => in.prune = true,
+            .tags_flag => in.tags_flag = true,
+            .rebase_flag => in.rebase_flag = true,
+            .ff_only => in.ff_only = true,
+            .set_upstream => in.set_upstream = true,
+            .cached => in.cached = true,
+            .recursive => in.recursive = true,
+            .ignored => in.ignored = true,
+            .ignore_space => in.ignore_space = true,
+            .no_merges => in.no_merges = true,
+            .first_parent => in.first_parent = true,
+        }
+    }
+};
+
+pub const ActionFlag = struct {
+    action: []const u8,
+    force: bool = false,
+};
+
+/// Closed typed resolution for a CLI flag passed in `flags={...}` or mistakenly in `paths={...}`.
+/// Never passes raw strings to git argv; every accepted flag maps to typed `Input` fields.
+pub const ResolvedFlag = union(enum) {
+    bool_field: BoolField,
+    mode: []const u8,
+    action: ActionFlag,
+    untracked: []const u8,
+    needs_value: []const u8,
+    refused_hint: []const u8,
+};
+
+const FlagEntry = struct { []const u8, ResolvedFlag };
+
+fn flag_map(comptime entries: []const FlagEntry) std.StaticStringMap(ResolvedFlag) {
+    return std.StaticStringMap(ResolvedFlag).initComptime(entries);
+}
+
+const STATUS_FLAGS = flag_map(&.{
+    .{ "-uall", .{ .untracked = "all" } },
+    .{ "--untracked-files=all", .{ .untracked = "all" } },
+    .{ "-uno", .{ .untracked = "no" } },
+    .{ "--untracked-files=no", .{ .untracked = "no" } },
+    .{ "-unormal", .{ .untracked = "normal" } },
+    .{ "--untracked-files=normal", .{ .untracked = "normal" } },
+    .{ "--ignored", .{ .bool_field = .ignored } },
 });
 
-fn add_path_flag_error(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
-    const flag = ADD_PATH_FLAGS.get(path) orelse return null;
-    return switch (flag) {
-        .all => try std.fmt.allocPrint(
+const DIFF_FLAGS = flag_map(&.{
+    .{ "--staged", .{ .bool_field = .staged } },
+    .{ "--cached", .{ .bool_field = .staged } },
+    .{ "--stat", .{ .bool_field = .stat } },
+    .{ "--name-only", .{ .bool_field = .names_only } },
+    .{ "-p", .{ .bool_field = .hunks } },
+    .{ "--patch", .{ .bool_field = .hunks } },
+    .{ "-w", .{ .bool_field = .ignore_space } },
+    .{ "--ignore-all-space", .{ .bool_field = .ignore_space } },
+});
+
+const LOG_FLAGS = flag_map(&.{
+    .{ "--stat", .{ .bool_field = .stat } },
+    .{ "--name-only", .{ .bool_field = .files } },
+    .{ "--no-merges", .{ .bool_field = .no_merges } },
+    .{ "--first-parent", .{ .bool_field = .first_parent } },
+    .{ "--all", .{ .bool_field = .all } },
+    .{ "-n", .{ .needs_value = "limit" } },
+    .{ "--max-count", .{ .needs_value = "limit" } },
+    .{ "--grep", .{ .needs_value = "grep" } },
+    .{ "--author", .{ .needs_value = "author" } },
+    .{ "--since", .{ .needs_value = "since" } },
+    .{ "--after", .{ .needs_value = "since" } },
+    .{ "--until", .{ .needs_value = "until" } },
+    .{ "--before", .{ .needs_value = "until" } },
+    .{ "-S", .{ .needs_value = "pickaxe" } },
+});
+
+const SHOW_FLAGS = flag_map(&.{
+    .{ "--stat", .{ .bool_field = .stat } },
+    .{ "--name-only", .{ .bool_field = .names_only } },
+    .{ "-p", .{ .bool_field = .hunks } },
+    .{ "--patch", .{ .bool_field = .hunks } },
+});
+
+const BLAME_FLAGS = flag_map(&.{
+    .{ "-w", .{ .bool_field = .ignore_space } },
+    .{ "--ignore-all-space", .{ .bool_field = .ignore_space } },
+    .{ "-L", .{ .needs_value = "from/to" } },
+});
+
+const REV_PARSE_FLAGS = flag_map(&.{
+    .{ "--short", .{ .bool_field = .short } },
+    .{ "--verify", .{ .bool_field = .verify } },
+    .{ "--abbrev-ref", .{ .bool_field = .abbrev_ref } },
+    .{ "--show-toplevel", .{ .bool_field = .top_level } },
+});
+
+const BRANCHES_FLAGS = flag_map(&.{
+    .{ "-a", .{ .bool_field = .all } },
+    .{ "--all", .{ .bool_field = .all } },
+    .{ "-r", .{ .bool_field = .remotes } },
+    .{ "--remotes", .{ .bool_field = .remotes } },
+});
+
+const ADD_FLAGS = flag_map(&.{
+    .{ "-A", .{ .bool_field = .all } },
+    .{ "--all", .{ .bool_field = .all } },
+    .{ "-u", .{ .bool_field = .update } },
+    .{ "--update", .{ .bool_field = .update } },
+    .{ "-N", .{ .bool_field = .intent_to_add } },
+    .{ "--intent-to-add", .{ .bool_field = .intent_to_add } },
+});
+
+const COMMIT_FLAGS = flag_map(&.{
+    .{ "-a", .{ .bool_field = .all } },
+    .{ "--all", .{ .bool_field = .all } },
+    .{ "--amend", .{ .bool_field = .amend } },
+    .{ "--allow-empty", .{ .bool_field = .allow_empty } },
+    .{ "--no-edit", .{ .bool_field = .no_edit } },
+    .{ "--no-verify", .{ .bool_field = .no_verify } },
+    .{ "-m", .{ .needs_value = "message" } },
+    .{ "--message", .{ .needs_value = "message" } },
+});
+
+const CHERRY_PICK_FLAGS = flag_map(&.{
+    .{ "--abort", .{ .mode = "abort" } },
+    .{ "--continue", .{ .mode = "continue" } },
+    .{ "--skip", .{ .mode = "skip" } },
+    .{ "-n", .{ .bool_field = .no_commit } },
+    .{ "--no-commit", .{ .bool_field = .no_commit } },
+});
+
+const MERGE_FLAGS = flag_map(&.{
+    .{ "--ff-only", .{ .mode = "ff_only" } },
+    .{ "--no-ff", .{ .mode = "no_ff" } },
+    .{ "--squash", .{ .mode = "squash" } },
+    .{ "--abort", .{ .mode = "abort" } },
+    .{ "--continue", .{ .mode = "continue" } },
+    .{ "-m", .{ .needs_value = "message" } },
+    .{ "--message", .{ .needs_value = "message" } },
+});
+
+const REBASE_FLAGS = flag_map(&.{
+    .{ "--abort", .{ .mode = "abort" } },
+    .{ "--continue", .{ .mode = "continue" } },
+    .{ "--skip", .{ .mode = "skip" } },
+    .{ "--autostash", .{ .bool_field = .autostash } },
+});
+
+const SWITCH_FLAGS = flag_map(&.{
+    .{ "-c", .{ .bool_field = .create } },
+    .{ "--create", .{ .bool_field = .create } },
+    .{ "-d", .{ .bool_field = .detach } },
+    .{ "--detach", .{ .bool_field = .detach } },
+    .{ "-f", .{ .bool_field = .force } },
+    .{ "--force", .{ .bool_field = .force } },
+});
+
+const BRANCH_FLAGS = flag_map(&.{
+    .{ "-a", .{ .bool_field = .all } },
+    .{ "--all", .{ .bool_field = .all } },
+    .{ "-r", .{ .bool_field = .remotes } },
+    .{ "--remotes", .{ .bool_field = .remotes } },
+    .{ "-f", .{ .bool_field = .force } },
+    .{ "--force", .{ .bool_field = .force } },
+    .{ "-d", .{ .action = .{ .action = "delete" } } },
+    .{ "--delete", .{ .action = .{ .action = "delete" } } },
+    .{ "-D", .{ .action = .{ .action = "delete", .force = true } } },
+    .{ "-m", .{ .action = .{ .action = "rename" } } },
+    .{ "--move", .{ .action = .{ .action = "rename" } } },
+    .{ "-M", .{ .action = .{ .action = "rename", .force = true } } },
+});
+
+const TAG_FLAGS = flag_map(&.{
+    .{ "-f", .{ .bool_field = .force } },
+    .{ "--force", .{ .bool_field = .force } },
+    .{ "-d", .{ .action = .{ .action = "delete" } } },
+    .{ "--delete", .{ .action = .{ .action = "delete" } } },
+    .{ "-l", .{ .action = .{ .action = "list" } } },
+    .{ "--list", .{ .action = .{ .action = "list" } } },
+    .{ "-m", .{ .needs_value = "message" } },
+    .{ "--message", .{ .needs_value = "message" } },
+});
+
+const STASH_FLAGS = flag_map(&.{
+    .{ "-u", .{ .bool_field = .include_untracked } },
+    .{ "--include-untracked", .{ .bool_field = .include_untracked } },
+    .{ "-k", .{ .bool_field = .keep_index } },
+    .{ "--keep-index", .{ .bool_field = .keep_index } },
+    .{ "-S", .{ .bool_field = .staged } },
+    .{ "--staged", .{ .bool_field = .staged } },
+    .{ "-m", .{ .needs_value = "message" } },
+    .{ "--message", .{ .needs_value = "message" } },
+});
+
+const RESTORE_FLAGS = flag_map(&.{
+    .{ "-S", .{ .bool_field = .staged } },
+    .{ "--staged", .{ .bool_field = .staged } },
+    .{ "--cached", .{ .bool_field = .staged } },
+    .{ "-W", .{ .bool_field = .worktree } },
+    .{ "--worktree", .{ .bool_field = .worktree } },
+    .{ "--source", .{ .needs_value = "source" } },
+});
+
+const RESET_FLAGS = flag_map(&.{
+    .{ "--soft", .{ .mode = "soft" } },
+    .{ "--mixed", .{ .mode = "mixed" } },
+    .{ "--hard", .{ .mode = "hard" } },
+    .{ "--merge", .{ .mode = "merge" } },
+    .{ "--keep", .{ .mode = "keep" } },
+});
+
+const FETCH_FLAGS = flag_map(&.{
+    .{ "-p", .{ .bool_field = .prune } },
+    .{ "--prune", .{ .bool_field = .prune } },
+    .{ "-t", .{ .bool_field = .tags_flag } },
+    .{ "--tags", .{ .bool_field = .tags_flag } },
+    .{ "--all", .{ .bool_field = .all } },
+});
+
+const PULL_FLAGS = flag_map(&.{
+    .{ "-r", .{ .bool_field = .rebase_flag } },
+    .{ "--rebase", .{ .bool_field = .rebase_flag } },
+    .{ "--ff-only", .{ .bool_field = .ff_only } },
+});
+
+const PUSH_FORCE_HINT =
+    "pass mode=\"force_with_lease\" or flags={\"--force-with-lease\"} instead " ++
+    "(raw --force is blocked)";
+
+const PUSH_FLAGS = flag_map(&.{
+    .{ "--force-with-lease", .{ .mode = "force_with_lease" } },
+    .{ "--tags", .{ .mode = "tags" } },
+    .{ "-d", .{ .mode = "delete" } },
+    .{ "--delete", .{ .mode = "delete" } },
+    .{ "-u", .{ .bool_field = .set_upstream } },
+    .{ "--set-upstream", .{ .bool_field = .set_upstream } },
+    .{ "-f", .{ .refused_hint = PUSH_FORCE_HINT } },
+    .{ "--force", .{ .refused_hint = PUSH_FORCE_HINT } },
+});
+
+const RM_FLAGS = flag_map(&.{
+    .{ "--cached", .{ .bool_field = .cached } },
+    .{ "-r", .{ .bool_field = .recursive } },
+    .{ "--recursive", .{ .bool_field = .recursive } },
+    .{ "-f", .{ .bool_field = .force } },
+    .{ "--force", .{ .bool_field = .force } },
+});
+
+const MV_FLAGS = flag_map(&.{
+    .{ "-f", .{ .bool_field = .force } },
+    .{ "--force", .{ .bool_field = .force } },
+});
+
+const COMMON_VALUE_FLAGS = flag_map(&.{
+    .{ "-C", .{ .needs_value = "dir" } },
+});
+
+/// Resolves a CLI flag string for `verb` using closed comptime tables.
+pub fn resolve_flag_for_verb(verb: Verb, flag: []const u8) ?ResolvedFlag {
+    const per_verb: ?ResolvedFlag = switch (verb) {
+        .status => STATUS_FLAGS.get(flag),
+        .diff => DIFF_FLAGS.get(flag),
+        .log => LOG_FLAGS.get(flag),
+        .show => SHOW_FLAGS.get(flag),
+        .blame => BLAME_FLAGS.get(flag),
+        .rev_parse => REV_PARSE_FLAGS.get(flag),
+        .branches => BRANCHES_FLAGS.get(flag),
+        .tags, .stashes => null,
+        .add => ADD_FLAGS.get(flag),
+        .commit => COMMIT_FLAGS.get(flag),
+        .cherry_pick => CHERRY_PICK_FLAGS.get(flag),
+        .merge => MERGE_FLAGS.get(flag),
+        .rebase => REBASE_FLAGS.get(flag),
+        .@"switch" => SWITCH_FLAGS.get(flag),
+        .branch => BRANCH_FLAGS.get(flag),
+        .tag => TAG_FLAGS.get(flag),
+        .stash => STASH_FLAGS.get(flag),
+        .restore => RESTORE_FLAGS.get(flag),
+        .reset => RESET_FLAGS.get(flag),
+        .fetch => FETCH_FLAGS.get(flag),
+        .pull => PULL_FLAGS.get(flag),
+        .push => PUSH_FLAGS.get(flag),
+        .rm => RM_FLAGS.get(flag),
+        .mv => MV_FLAGS.get(flag),
+    };
+    return per_verb orelse COMMON_VALUE_FLAGS.get(flag);
+}
+
+/// Human-readable list of supported `flags={...}` strings for `verb`.
+pub fn list_flags(verb: Verb) []const u8 {
+    return switch (verb) {
+        .status => "-uall, --untracked-files=all, -uno, --untracked-files=no," ++
+            " -unormal, --untracked-files=normal, --ignored",
+        .diff => "--staged, --cached, --stat, --name-only, -p, --patch, -w, --ignore-all-space",
+        .log => "--stat, --name-only, --no-merges, --first-parent, --all",
+        .show => "--stat, --name-only, -p, --patch",
+        .blame => "-w, --ignore-all-space",
+        .rev_parse => "--short, --verify, --abbrev-ref, --show-toplevel",
+        .branches => "-a, --all, -r, --remotes",
+        .tags, .stashes => "",
+        .add => "-A, --all, -u, --update, -N, --intent-to-add",
+        .commit => "-a, --all, --amend, --allow-empty, --no-edit, --no-verify",
+        .cherry_pick => "--abort, --continue, --skip, -n, --no-commit",
+        .merge => "--ff-only, --no-ff, --squash, --abort, --continue",
+        .rebase => "--abort, --continue, --skip, --autostash",
+        .@"switch" => "-c, --create, -d, --detach, -f, --force",
+        .branch => "-a, --all, -r, --remotes, -f, --force, -d, --delete, -D, -m, --move, -M",
+        .tag => "-f, --force, -d, --delete, -l, --list",
+        .stash => "-u, --include-untracked, -k, --keep-index, -S, --staged",
+        .restore => "-S, --staged, --cached, -W, --worktree",
+        .reset => "--soft, --mixed, --hard, --merge, --keep",
+        .fetch => "-p, --prune, -t, --tags, --all",
+        .pull => "-r, --rebase, --ff-only",
+        .push => "--force-with-lease, --tags, -d, --delete, -u, --set-upstream",
+        .rm => "--cached, -r, --recursive, -f, --force",
+        .mv => "-f, --force",
+    };
+}
+
+/// Expands `in.flags` into typed fields on `in`, rejecting unknown, value-requiring,
+/// refused, or conflicting flags with actionable errors.
+pub fn apply_flags(arena: Allocator, in: *Input) Allocator.Error!?[]const u8 {
+    for (in.flags) |raw_flag| {
+        const resolved = resolve_flag_for_verb(in.verb, raw_flag) orelse {
+            const supported = list_flags(in.verb);
+            if (supported.len == 0) {
+                return try std.fmt.allocPrint(
+                    arena,
+                    "Error: git.{s}: flag \"{s}\" is not supported (this verb takes no flags).\n" ++
+                        "Next step: {s}",
+                    .{ in.verb.name(), raw_flag, in.verb.example_call() },
+                );
+            }
+            return try std.fmt.allocPrint(
+                arena,
+                "Error: git.{s}: unknown flag \"{s}\" (valid flags: {s}).\nNext step: {s}",
+                .{ in.verb.name(), raw_flag, supported, in.verb.example_call() },
+            );
+        };
+        switch (resolved) {
+            .bool_field => |bf| bf.set(in),
+            .mode => |m| {
+                if (in.mode.len > 0 and !std.mem.eql(u8, in.mode, m)) {
+                    return try std.fmt.allocPrint(
+                        arena,
+                        "Error: git.{s}: conflicting mode \"{s}\" and flag \"{s}\" " ++
+                            "(sets mode=\"{s}\").\nNext step: pass only one mode.",
+                        .{ in.verb.name(), in.mode, raw_flag, m },
+                    );
+                }
+                in.mode = m;
+            },
+            .action => |a| {
+                if (in.action.len > 0 and !std.mem.eql(u8, in.action, a.action)) {
+                    return try std.fmt.allocPrint(
+                        arena,
+                        "Error: git.{s}: conflicting action \"{s}\" and flag \"{s}\" " ++
+                            "(sets action=\"{s}\").\nNext step: pass only one action.",
+                        .{ in.verb.name(), in.action, raw_flag, a.action },
+                    );
+                }
+                in.action = a.action;
+                if (a.force) in.force = true;
+            },
+            .untracked => |u| {
+                if (in.untracked.len > 0 and !std.mem.eql(u8, in.untracked, u)) {
+                    return try std.fmt.allocPrint(
+                        arena,
+                        "Error: git.{s}: conflicting untracked \"{s}\" and flag \"{s}\" " ++
+                            "(sets untracked=\"{s}\").\nNext step: pass only one untracked mode.",
+                        .{ in.verb.name(), in.untracked, raw_flag, u },
+                    );
+                }
+                in.untracked = u;
+            },
+            .needs_value => |field| {
+                return try std.fmt.allocPrint(
+                    arena,
+                    "Error: git.{s}: flag \"{s}\" requires a value; pass {s}=... as a field " ++
+                        "instead.\nNext step: {s}",
+                    .{ in.verb.name(), raw_flag, field, in.verb.example_call() },
+                );
+            },
+            .refused_hint => |hint| {
+                return try std.fmt.allocPrint(
+                    arena,
+                    "Error: git.{s}: flag \"{s}\" is refused; {s}.\nNext step: {s}",
+                    .{ in.verb.name(), raw_flag, hint, in.verb.example_call() },
+                );
+            },
+        }
+    }
+    return null;
+}
+
+/// Returns an actionable error when a caller mistakenly passes a known CLI flag inside
+/// `paths={...}` or `path="..."`.
+fn path_flag_error(arena: Allocator, verb: Verb, path: []const u8) Allocator.Error!?[]const u8 {
+    if (path.len == 0 or path[0] != '-') return null;
+    const resolved = resolve_flag_for_verb(verb, path) orelse return null;
+    return switch (resolved) {
+        .bool_field => |bf| try std.fmt.allocPrint(
             arena,
-            "Error: git.add: \"{s}\" is a CLI flag, not a file path; pass all=true instead.\n" ++
-                "Next step: git.add{{all=true}}",
-            .{path},
+            "Error: git.{s}: \"{s}\" is a CLI flag, not a file path; pass {s}=true or " ++
+                "flags={{\"{s}\"}} instead.\nNext step: {s}",
+            .{ verb.name(), path, bf.field_name(), path, verb.example_call() },
         ),
-        .update => try std.fmt.allocPrint(
+        .mode => |m| try std.fmt.allocPrint(
             arena,
-            "Error: git.add: \"{s}\" is a CLI flag, not a file path; pass update=true instead.\n" ++
-                "Next step: git.add{{update=true}}",
-            .{path},
+            "Error: git.{s}: \"{s}\" is a CLI flag, not a file path; pass mode=\"{s}\" or " ++
+                "flags={{\"{s}\"}} instead.\nNext step: {s}",
+            .{ verb.name(), path, m, path, verb.example_call() },
         ),
-        .intent_to_add => try std.fmt.allocPrint(
+        .action => |a| if (a.force)
+            try std.fmt.allocPrint(
+                arena,
+                "Error: git.{s}: \"{s}\" is a CLI flag, not a file path; pass action=\"{s}\", " ++
+                    "force=true or flags={{\"{s}\"}} instead.\nNext step: {s}",
+                .{ verb.name(), path, a.action, path, verb.example_call() },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena,
+                "Error: git.{s}: \"{s}\" is a CLI flag, not a file path; pass action=\"{s}\" or " ++
+                    "flags={{\"{s}\"}} instead.\nNext step: {s}",
+                .{ verb.name(), path, a.action, path, verb.example_call() },
+            ),
+        .untracked => |u| try std.fmt.allocPrint(
             arena,
-            "Error: git.add: \"{s}\" is a CLI flag, not a file path; pass intent_to_add=true " ++
-                "instead.\nNext step: git.add{{paths={{\"src/main.zig\"}}, intent_to_add=true}}",
-            .{path},
+            "Error: git.{s}: \"{s}\" is a CLI flag, not a file path; pass untracked=\"{s}\" or " ++
+                "flags={{\"{s}\"}} instead.\nNext step: {s}",
+            .{ verb.name(), path, u, path, verb.example_call() },
+        ),
+        .needs_value => |field| try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: \"{s}\" is a CLI flag, not a file path; pass {s}=... instead.\n" ++
+                "Next step: {s}",
+            .{ verb.name(), path, field, verb.example_call() },
+        ),
+        .refused_hint => |hint| try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: \"{s}\" is a CLI flag, not a file path; {s}.\nNext step: {s}",
+            .{ verb.name(), path, hint, verb.example_call() },
         ),
     };
 }
@@ -885,6 +1508,7 @@ pub const Input = struct {
     dir: []const u8 = "",
     paths: []const []const u8 = &.{},
     names: []const []const u8 = &.{},
+    flags: []const []const u8 = &.{},
     // Refs & specs
     base: []const u8 = "",
     rev: []const u8 = "",
@@ -909,9 +1533,11 @@ pub const Input = struct {
     author: []const u8 = "",
     since: []const u8 = "",
     until: []const u8 = "",
+    pickaxe: []const u8 = "",
     // Enums (raw strings validated by parse_enum)
     mode: []const u8 = "",
     action: []const u8 = "",
+    untracked: []const u8 = "",
     // Flags
     staged: bool = false,
     worktree: bool = false,
@@ -930,12 +1556,14 @@ pub const Input = struct {
     amend: bool = false,
     allow_empty: bool = false,
     no_edit: bool = false,
+    no_verify: bool = false,
     no_commit: bool = false,
     autostash: bool = false,
     create: bool = false,
     detach: bool = false,
     force: bool = false,
     include_untracked: bool = false,
+    keep_index: bool = false,
     prune: bool = false,
     tags_flag: bool = false,
     rebase_flag: bool = false,
@@ -943,6 +1571,10 @@ pub const Input = struct {
     set_upstream: bool = false,
     cached: bool = false,
     recursive: bool = false,
+    ignored: bool = false,
+    ignore_space: bool = false,
+    no_merges: bool = false,
+    first_parent: bool = false,
     // Integers
     limit: ?i64 = null,
     context: ?i64 = null,
@@ -1068,7 +1700,10 @@ pub const ParseMode = enum { default, branches, tags, stashes, stash_show };
 
 /// Validates all inputs for `in.verb` and builds the exact shell-free `argv` and policy spec.
 /// Does not spawn any subprocess.
-pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
+pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
+    var in = raw_in;
+    if (try apply_flags(arena, &in)) |why| return .{ .err = why };
+
     var argv: std.ArrayList([]const u8) = .empty;
     const pol = classify_policy(.{
         .verb = in.verb,
@@ -1081,19 +1716,39 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
         .staged = in.staged,
         .worktree = in.worktree,
         .refspec = in.refspec,
+        .no_verify = in.no_verify,
     });
 
     switch (in.verb) {
         .status => {
+            const untracked: UntrackedMode = if (in.untracked.len == 0)
+                .normal
+            else switch (try parse_enum(
+                UntrackedMode,
+                arena,
+                in.verb,
+                "untracked",
+                in.untracked,
+            )) {
+                .ok => |v| v,
+                .err => |e| return .{ .err = e },
+            };
+            const untracked_arg: []const u8 = switch (untracked) {
+                .normal => "--untracked-files=normal",
+                .all => "--untracked-files=all",
+                .no => "--untracked-files=no",
+            };
             try argv.appendSlice(arena, &.{
                 "status",
                 "--porcelain=v2",
                 "--branch",
-                "--untracked-files=normal",
+                untracked_arg,
             });
+            if (in.ignored) try argv.append(arena, "--ignored");
             if (in.paths.len > 0) {
                 try argv.append(arena, "--");
                 for (in.paths) |p| {
+                    if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
                     if (try validate_path(arena, in.verb, p, false)) |why| return .{ .err = why };
                     try argv.append(arena, p);
                 }
@@ -1150,6 +1805,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                     "--no-textconv",
                     if (names_only) "--name-only" else "--numstat",
                 });
+                if (in.ignore_space) try argv.append(arena, "-w");
                 if (in.hunks) try argv.appendSlice(arena, &.{
                     "-p",
                     try arena.print("-U{d}", .{ctx}),
@@ -1163,6 +1819,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                     "--no-textconv",
                 });
                 if (in.staged) try argv.append(arena, "--cached");
+                if (in.ignore_space) try argv.append(arena, "-w");
                 try argv.append(arena, if (names_only) "--name-only" else "--numstat");
                 if (in.hunks) try argv.appendSlice(arena, &.{
                     "-p",
@@ -1178,6 +1835,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             }
             try argv.append(arena, "--");
             for (in.paths) |p| {
+                if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
                 if (try validate_path(arena, in.verb, p, false)) |why| return .{ .err = why };
                 try argv.append(arena, p);
             }
@@ -1203,6 +1861,9 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 try argv.append(arena, "--name-only")
             else if (in.stat)
                 try argv.append(arena, "--stat");
+            if (in.no_merges) try argv.append(arena, "--no-merges");
+            if (in.first_parent) try argv.append(arena, "--first-parent");
+            if (in.all) try argv.append(arena, "--all");
             if (in.grep.len > 0) {
                 if (has_control_byte(in.grep)) {
                     return .{
@@ -1235,6 +1896,14 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 }
                 try argv.append(arena, try arena.print("--until={s}", .{in.until}));
             }
+            if (in.pickaxe.len > 0) {
+                if (has_control_byte(in.pickaxe)) {
+                    return .{
+                        .err = "Error: git.log: invalid pickaxe pattern (control chars).",
+                    };
+                }
+                try argv.append(arena, try arena.print("-S{s}", .{in.pickaxe}));
+            }
             if (in.range.len > 0) {
                 if (try validate_ref(arena, in.verb, "range", in.range)) |w| return .{ .err = w };
                 try argv.append(arena, in.range);
@@ -1247,6 +1916,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             }
             try argv.append(arena, "--");
             for (in.paths) |p| {
+                if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
                 if (try validate_path(arena, in.verb, p, false)) |why| return .{ .err = why };
                 try argv.append(arena, p);
             }
@@ -1263,10 +1933,19 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
         },
 
         .show => {
+            if (in.spec.len > 0 and in.paths.len > 0) {
+                return .{ .err = "Error: git.show: spec cannot be combined with paths.\n" ++
+                    "Next step: git.show{rev=\"HEAD\", paths={\"src/main.zig\"}}" };
+            }
+            if (in.path.len > 0 and in.paths.len > 0) {
+                return .{ .err = "Error: git.show: path cannot be combined with paths.\n" ++
+                    "Next step: git.show{rev=\"HEAD\", paths={\"src/main.zig\"}}" };
+            }
             const target_spec: []const u8 = blk: {
                 if (in.spec.len > 0) break :blk in.spec;
                 if (in.rev.len > 0 and in.path.len > 0) {
                     if (try validate_ref(arena, in.verb, "rev", in.rev)) |w| return .{ .err = w };
+                    if (try path_flag_error(arena, in.verb, in.path)) |w| return .{ .err = w };
                     if (try validate_path(arena, in.verb, in.path, false)) |w| return .{ .err = w };
                     break :blk try arena.print("{s}:{s}", .{ in.rev, in.path });
                 }
@@ -1284,11 +1963,20 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 "--no-ext-diff",
                 "--no-textconv",
             });
-            if (in.stat and !in.hunks) try argv.append(arena, "--stat");
+            if (in.names_only and !in.hunks and !in.stat) {
+                try argv.append(arena, "--name-only");
+            } else if (in.stat and !in.hunks) {
+                try argv.append(arena, "--stat");
+            }
             try argv.appendSlice(arena, &.{
                 target_spec,
                 "--",
             });
+            for (in.paths) |p| {
+                if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
+                if (try validate_path(arena, in.verb, p, false)) |why| return .{ .err = why };
+                try argv.append(arena, p);
+            }
             return .{ .ok = .{
                 .verb = in.verb,
                 .action = "show",
@@ -1304,10 +1992,12 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 return .{ .err = "Error: git.blame: path is required.\nNext step: " ++
                     "git.blame{path=\"src/main.zig\", from=1, to=40}" };
             }
+            if (try path_flag_error(arena, in.verb, in.path)) |w| return .{ .err = w };
             if (try validate_path(arena, in.verb, in.path, false)) |w| return .{ .err = w };
             if (in.rev.len > 0) if (try validate_ref(arena, in.verb, "rev", in.rev)) |w|
                 return .{ .err = w };
             try argv.appendSlice(arena, &.{ "blame", "--porcelain" });
+            if (in.ignore_space) try argv.append(arena, "-w");
             const from_l = @max(1, in.from orelse 1);
             const max_to = from_l + @as(i64, BLAME_LINES_MAX) - 1;
             const to_l = if (in.to) |t| @min(t, max_to) else max_to;
@@ -1444,7 +2134,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             if (in.paths.len > 0) {
                 try argv.append(arena, "--");
                 for (in.paths) |p| {
-                    if (try add_path_flag_error(arena, p)) |why| return .{ .err = why };
+                    if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
                     if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
                     try argv.append(arena, p);
                 }
@@ -1475,6 +2165,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             if (in.all) try argv.append(arena, "--all");
             if (in.amend) try argv.append(arena, "--amend");
             if (in.allow_empty) try argv.append(arena, "--allow-empty");
+            if (in.no_verify) try argv.append(arena, "--no-verify");
             if (in.message.len > 0) {
                 try argv.appendSlice(arena, &.{ "-m", in.message });
             } else if (in.amend or in.no_edit) {
@@ -1483,6 +2174,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             if (in.paths.len > 0) {
                 try argv.append(arena, "--");
                 for (in.paths) |p| {
+                    if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
                     if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
                     try argv.append(arena, p);
                 }
@@ -1929,6 +2621,8 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 .push => {
                     try argv.appendSlice(arena, &.{ "stash", "push" });
                     if (in.include_untracked) try argv.append(arena, "--include-untracked");
+                    if (in.keep_index) try argv.append(arena, "--keep-index");
+                    if (in.staged) try argv.append(arena, "--staged");
                     if (in.message.len > 0) {
                         if (std.mem.findScalar(u8, in.message, 0) != null) {
                             return .{
@@ -1941,6 +2635,8 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                     if (in.paths.len > 0) {
                         try argv.append(arena, "--");
                         for (in.paths) |p| {
+                            if (try path_flag_error(arena, in.verb, p)) |why|
+                                return .{ .err = why };
                             if (try validate_path(arena, in.verb, p, true)) |why|
                                 return .{ .err = why };
                             try argv.append(arena, p);
@@ -2014,6 +2710,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             }
             try argv.append(arena, "--");
             for (in.paths) |p| {
+                if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
                 if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
                 try argv.append(arena, p);
             }
@@ -2063,6 +2760,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             if (in.paths.len > 0) {
                 try argv.append(arena, "--");
                 for (in.paths) |p| {
+                    if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
                     if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
                     try argv.append(arena, p);
                 }
@@ -2191,6 +2889,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             if (in.force) try argv.append(arena, "-f");
             try argv.append(arena, "--");
             for (in.paths) |p| {
+                if (try path_flag_error(arena, in.verb, p)) |why| return .{ .err = why };
                 if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
                 try argv.append(arena, p);
             }
