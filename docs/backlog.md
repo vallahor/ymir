@@ -7,11 +7,6 @@ Last update: 2026-12-13.
 
 ## User interface
 
-- **Windows TUI** (M). On Windows only the GUI is the target now. The user may build the TUI with the Zig
-  ymir, as a performance test of it. Missing parts: the console API, VT mode, resize, Ctrl+C.
-- **Screen reader tree** (L). Build a tree each frame from the elements that have a semantic role. Add a
-  platform adapter (NSAccessibility on macOS, UIA on Windows) and a diff between frames. Also missing: a name
-  for icon buttons, a stored on and selected state, and a name for a text field without a placeholder.
 - **GUI role sizes** (S). The sizes are fixed.
 - **Diff toolbar ink check** (S, not a release blocker). `diff-size-changes-ink-px` at 1×
   expects 56×14 but measures 56×13 on Mocha. At 2× it measures the expected 111×26.
@@ -21,33 +16,20 @@ Last update: 2026-12-13.
   and final RGB (114,118,139). Counting both recovers the top row but widens the 2× label
   to 112 pixels. Keep the original check and records. A future fix needs pre-blend coverage
   or an equivalent measurement, not a looser RGB cutoff.
-- **Timeline paging** (L). Fetch only the visible window of a very long session from the server.
-- **Settings palette UX** (S). A choice closes the palette. The better match comes first, a command or a
-  setting; a tie keeps the commands first. Up and Down wrap at the ends.
 - **Real-terminal checks**. Test kitty (OSC 66, mode 2027, Shift+Enter) and Ctrl+Z in a real shell.
 - **A person looks at the GUI**. Check the themes, the tofu, the shapes and the `--font-scale` captures.
 
 ## Server
 
-- **Shell policy**. Names resolved outside the checked source are not seen. This includes inherited functions,
-  aliases and changes to executable lookup. Enforce the boundary at execution as well as during parsing.
 - **Histogram diff** (M). It gives more readable patches. It is slower on typical edits in ReleaseFast, so
   Myers stays. The branch `ymir/yw_9114bfcadd91cf24` keeps the work.
 - **Codex CLI as a backend** (M, implemented; pending policy review). `codex/<model>` runs through
   `codex app-server --stdio --strict-config` with `agents.enabled=false`, `features.multi_agent=false`,
   `features.multi_agent_v2=false`, and native shell/apps/hooks/plugins/web-search disabled before the
   first turn (`docs/design/codex-backend.md`).
-- **H22 rare gap** (S). A notice skips the hold, but a restart reloads its run as held. If its told mark
-  fails, the notice goes only at the next restart.
-- **`files/*` methods in schema-v1**. These wait for a spec update.
 - **`worker_quota_confirm`** (L). The default is A: leave it as it is.
 - **Masking on the Claude child** (M). The default is A: do as the reference server does. Option B: hide the
   granted secret files from the Claude sandbox, and add `Read(//path)` deny entries.
-- **Masking env file on Windows** (M). It is plain text.
-- **`update --install` memory** (S). `std.zip` reads the whole archive into memory, up to 256 MiB. Use a
-  streaming unpack.
-- **Line diff budget** (S). No test uses a real-size input of 4 000 000 compares.
-- **`choices` in settings/schema** (S). This needs a spec update. Today the client keeps its own lists.
 
 ## Release and platforms
 
@@ -66,15 +48,9 @@ Last update: 2026-12-13.
 
 ## Tooling and housekeeping
 
-- **AST search, declarative rules, and impact measurement** (M). Add native Zig Tree-sitter structural
-  search under `server/src/syntax/` (exposed as the scout `ast` op and codemode `ast_search{}` with
-  S-expression queries, `inside`/`not_inside`/`any`/`all`, and literal pre-filtering) and declarative
-  project rules (`.ymir/rules/*.zon` with actionable replacement guidance, companion shortcut bans, and
-  no inline suppressions). Wire per-file rule checks into `check{paths={...}}`
-  (`server/src/codemode/check_items.zig`) and `zig build ast_lint` / subagent `accept`. Measure before
-  enabling by default: native latency microbench (< 5 ms/file, < 150 ms repo scan) plus paired A/B/C
-  runs tracking 0-violation completion, hidden-rule shortcut counts, rounds/tool calls/first-edit
-  position, rework rate, and cost per clean pass.
+- **AST rule impact measurement** (S). `.ymir/rules/*.zon` loading/evaluation,
+  `check_items.zig` integration, and `zig build ast_lint` are implemented. Remaining: paired A/B/C
+  runs and native latency benchmarks before enabling project rules by default.
 - **`zig-pkg` per worktree** (S). The default is B: leave it as it is. Each worktree fetches about 260 MB.
 - **Old worktrees and `/tmp`**. `yw_46b5c27d003cf985` is not merged and has 7 uncommitted files.
   `yw_5898a29a23a006af` has no unique work and can go. `/tmp/aud`, `/tmp/yp0` and `/tmp/p9probe-o` hold
