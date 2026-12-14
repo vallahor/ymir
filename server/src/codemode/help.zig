@@ -555,6 +555,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "(persisted in planner.db and re-injected across folds)." },
     .{ "skill", "skill{load?:string | drop?:string | select?:string | deselect?:string} -> " ++
         "text: loads, drops, selects, or deselects one named skill per call." },
+    .{ "console", "console.log(...) | .info(...) | .warn(...) | .error(...) | .debug(...) " ++
+        "-> nothing: prints values joined by a space." },
     .{ "json", "json.encode(v) -> string; json.decode(s) -> value; json.array(t?) -> t; " ++
         "json.object(t?) -> t; json.null." },
     .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++
@@ -637,6 +639,16 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .fields = &.{
                 "add",    "kind",   "source", "parts", "run",    "id",    "part", "state",
                 "branch", "commit", "gate",   "test",  "reason", "check", "file",
+            },
+            .required = &.{},
+        },
+    } } },
+    .{ "plan", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "action",  "title", "summary", "steps",  "plan",     "step",   "state",    "brief",
+                "who",     "needs", "uses",    "accept", "notes",    "skills", "checks",   "kind",
+                "verdict", "text",  "what",    "why",    "evidence", "result", "decision",
             },
             .required = &.{},
         },
@@ -1495,6 +1507,11 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "commitment",
         "[{\"mode\":\"data\",\"optional\":[\"id\",\"state\",\"parts\",\"ok\"]," ++
+            "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "plan",
+        "[{\"mode\":\"data\",\"optional\":[\"plan\",\"starts\"]," ++
             "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{

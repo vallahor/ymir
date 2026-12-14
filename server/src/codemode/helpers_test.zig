@@ -2473,11 +2473,12 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     var stop: std.atomic.Value(bool) = .init(false);
     try testing.expectEqual(names.len, helpers.COORDINATION.len);
     for (names) |name| {
+        // msg is a tool of the fake: it serves the helper (below).
+        if (std.mem.eql(u8, name, "msg")) continue;
         var fake: Fake = .{ .arena = arena };
         // Valid requests reach the binding, not the missing-field checks.
         const helper = helpers.helper_of(name).?;
         const args = switch (helper) {
-            .db => "{schema=true}",
             .query => "{from='runs'}",
             .decision => "{what='x',why='x',evidence='x'}",
             .done => "{status='pass'}",
