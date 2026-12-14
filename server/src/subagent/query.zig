@@ -2449,6 +2449,24 @@ pub const PeerAccess = union(enum) {
 
 pub const PeerError = ReadError || std.Io.Cancelable;
 
+/// True when the caller is a `/btw` side session (`b_...`) and `target_session` matches its
+/// `meta.parent` in the caller's `session.db`.
+fn is_btw_parent(place: Place, arena: Allocator, target_session: []const u8) bool {
+    if (!std.mem.startsWith(u8, place.caller.session, "b_")) return false;
+    const raw_path = if (place.session.len > 0)
+        place.session
+    else
+        session_path(place, arena, place.caller.session) catch return false;
+    if (raw_path.len == 0) return false;
+    const path_z = arena.dupeSentinel(u8, raw_path, 0) catch return false;
+    var db = sqlite.Db.open(path_z, .read_only) catch return false;
+    defer db.close();
+    var stmt = db.prepare("SELECT parent FROM meta WHERE k = 0") catch return false;
+    defer stmt.finalize();
+    if (!(stmt.step() catch return false)) return false;
+    return std.mem.eql(u8, stmt.column_text(0), target_session);
+}
+
 /// Shared read admission for another session or run id. Calls `policy/peer.peer_access`.
 pub fn check_peer_read(
     place: Place,
@@ -2457,10 +2475,11 @@ pub fn check_peer_read(
     own_tree: bool,
 ) PeerError!PeerAccess {
     if (own_tree) return .own;
+    const target_session = try session_of_id(place, arena, target_id);
+    if (target_session.len > 0 and is_btw_parent(place, arena, target_session)) return .own;
     const io = place.io orelse return .{ .locked = .session };
     const root = peer_root(place);
     const local = std.fs.path.dirname(place.project.filename()) orelse "";
-    const target_session = try session_of_id(place, arena, target_id);
     if (target_session.len == 0) {
         // Owning session is unknown: check project/global locks, then fail closed.
         const project_decision = try peer.peer_access(
@@ -5463,4 +5482,45 @@ test "subagent query: gte, lte, one_of, any_of aliases and order table error for
     try testing.expect(
         std.mem.find(u8, r_ord.text, "use order=\"-id\" or order={\"-id\"}") != null,
     );
+}
+
+test "fork btw: check_peer_read grants read access to parent session history" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fixture: TestPlace = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const btw_path = try std.fs.path.joinZ(gpa, &.{ root, "session.db" });
+    defer gpa.free(btw_path);
+    {
+        var db = try sqlite.Db.open(btw_path, .read_write_create);
+        defer db.close();
+        try db.exec(
+            "CREATE TABLE meta (k INTEGER PRIMARY KEY CHECK(k=0), id TEXT NOT NULL, " ++
+                "parent TEXT NOT NULL DEFAULT '', fork_seq INTEGER NOT NULL DEFAULT 0, " ++
+                "fork_item TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, " ++
+                "title TEXT NOT NULL DEFAULT '');" ++
+                "INSERT INTO meta (k, id, parent, created) VALUES (0, 'b_side1', 's_parent1', 1);",
+        );
+    }
+
+    var place = fixture.place(.{ .id = "b_side1", .session = "b_side1", .cwd = root });
+    place.session = btw_path;
+
+    // Reading the /btw parent session is admitted as `.own`.
+    const parent_access = try check_peer_read(place, arena, "s_parent1", false);
+    try testing.expect(parent_access == .own);
+
+    // An unrelated session is not admitted by the /btw parent check.
+    const other_access = try check_peer_read(place, arena, "s_other9", false);
+    try testing.expect(other_access != .own);
 }

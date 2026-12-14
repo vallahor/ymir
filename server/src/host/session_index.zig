@@ -190,6 +190,7 @@ pub const Listed = struct {
     id: []const u8,
     title: []const u8,
     parent: []const u8,
+    created: i64 = 0,
     last_active: i64,
     last_seq: i64 = 0,
 };
@@ -250,7 +251,8 @@ const TitleError = Error || store.OpenError || paths.Error;
 const ListError = TitleError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error ||
     error{TooManySessions};
 
-/// Older sessions have no index row. Read their head and title without writing either file.
+/// Older sessions have no index row. Read their head and title, and backfill into `project.db`
+/// when open read-write so subsequent `session/list` calls avoid reopening `session.db`.
 pub fn discover(
     h: *Host,
     arena: std.mem.Allocator,
@@ -267,7 +269,20 @@ pub fn discover(
     for (page.rows) |stored| {
         var row = stored;
         if (row.title.len == 0) {
-            if (try read_head(arena, root, row.id)) |head| row.title = head.title;
+            if (try read_head(arena, root, row.id)) |head| {
+                row.title = head.title;
+                if (head.title.len > 0) {
+                    if (db) |index| {
+                        set_title(index, row.id, head.title) catch |err| switch (err) {
+                            error.ReadOnly => {},
+                            else => std.log.warn(
+                                "host: the title of {s} was not persisted: {t}",
+                                .{ row.id, err },
+                            ),
+                        };
+                    }
+                }
+            }
         }
         rows.appendAssumeCapacity(row);
     }
@@ -311,6 +326,7 @@ fn scan_unindexed(
             if (found) continue;
         }
         const row = (try read_head(arena, root, entry.name)) orelse continue;
+        if (db) |index| backfill(index, row);
         if (before) |cursor| {
             if (row.last_active > cursor.last_active) continue;
             if (row.last_active == cursor.last_active) {
@@ -320,6 +336,22 @@ fn scan_unindexed(
         try rows.append(arena, row);
     }
     unreachable;
+}
+
+fn backfill(db: Db, row: Listed) void {
+    var statement = db.prepare(
+        \\INSERT OR IGNORE INTO session
+        \\ (id, kind, title, parent, backend, created, last_seq, last_active)
+        \\ VALUES (?1, 'user', ?2, ?3, 'ymir', ?4, ?5, ?6)
+    ) catch return;
+    defer statement.finalize();
+    statement.bind_text(1, row.id) catch return;
+    statement.bind_text(2, row.title) catch return;
+    statement.bind_text(3, row.parent) catch return;
+    statement.bind_int(4, row.created) catch return;
+    statement.bind_int(5, row.last_seq) catch return;
+    statement.bind_int(6, row.last_active) catch return;
+    _ = statement.step() catch return;
 }
 
 fn newer(_: void, left: Listed, right: Listed) bool {
@@ -343,7 +375,7 @@ fn read_head(arena: std.mem.Allocator, root: []const u8, id: []const u8) TitleEr
 
 fn session_head(db: Db, arena: std.mem.Allocator, id: []const u8) Error!?Listed {
     var meta = try db.prepare(
-        \\SELECT title, parent, MAX(created, COALESCE(
+        \\SELECT title, parent, created, MAX(created, COALESCE(
         \\  (SELECT at FROM event ORDER BY seq DESC LIMIT 1), 0)),
         \\  COALESCE((SELECT seq FROM event ORDER BY seq DESC LIMIT 1), 0) FROM meta WHERE k = 0
     );
@@ -354,8 +386,9 @@ fn session_head(db: Db, arena: std.mem.Allocator, id: []const u8) Error!?Listed 
         .id = try arena.dupe(u8, id),
         .title = if (title.len > 0) try arena.dupe(u8, title) else try first_user(db, arena),
         .parent = try arena.dupe(u8, meta.column_text(1)),
-        .last_active = @max(0, meta.column_int(2)),
-        .last_seq = @max(0, meta.column_int(3)),
+        .created = @max(0, meta.column_int(2)),
+        .last_active = @max(0, meta.column_int(3)),
+        .last_seq = @max(0, meta.column_int(4)),
     };
 }
 

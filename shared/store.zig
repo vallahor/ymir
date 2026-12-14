@@ -102,8 +102,7 @@ pub fn open_with_timeout(
     var db = try Db.open(path, open_mode);
     errdefer db.close();
     try db.busy_timeout(busy_timeout_ms);
-
-    // The version first: a refused file gets no write, not even the journal mode.
+    try db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384");
     const version = try db.user_version();
     refusal.found = version;
     if (mode == .read_only) {

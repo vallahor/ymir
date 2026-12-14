@@ -9,12 +9,14 @@ const sqlite = @import("../store/sqlite.zig");
 const transcript = @import("../agent/transcript.zig");
 const schema = @import("../store/schema.zig");
 
+pub const USAGE_TOTALS_KEY = "x-ymir/usage_totals";
+
 db: sqlite.Db,
 /// The table exists. A session file gets `agent_message` at its first append, so a
 /// session that never had a message has no table.
 has_rows_table: bool = false,
 has_request_table: bool = false,
-
+has_setting_table: ?bool = null,
 pub fn log(message_log: *MessageLog) transcript.Log {
     return .{
         .context = message_log,
@@ -83,6 +85,26 @@ fn insert(
         if (!try has_table(db)) try db.exec(schema.in_place.agent_message.sql);
         message_log.has_rows_table = true;
     }
+    const setting_exists = message_log.has_setting_table orelse blk: {
+        const found = try has_named_table(db, "setting");
+        message_log.has_setting_table = found;
+        break :blk found;
+    };
+    if (setting_exists) {
+        try db.begin_immediate();
+        errdefer db.rollback();
+        const row_n = try insert_row(db, at_ms, data, ctx_window) orelse {
+            try db.commit();
+            return null;
+        };
+        try update_usage_totals_on_insert(db, row_n, at_ms);
+        try db.commit();
+        return row_n;
+    }
+    return insert_row(db, at_ms, data, ctx_window);
+}
+
+fn insert_row(db: sqlite.Db, at_ms: i64, data: []const u8, ctx_window: u64) sqlite.Error!?i64 {
     var statement = try db.prepare(
         "INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n",
     );
@@ -190,6 +212,149 @@ pub const SavedUsage = struct {
     }
 };
 
+const UsageTotals = struct {
+    last_n: i64 = 0,
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    has_answers: bool = false,
+    cost_reported: f64 = 0,
+    cost_estimated: f64 = 0,
+    cost_known: i64 = 0,
+    cost_estimates: i64 = 0,
+    cost_unknown: i64 = 0,
+
+    fn valid(t: UsageTotals) bool {
+        return t.last_n >= 0 and
+            t.input >= 0 and t.output >= 0 and t.cache_read >= 0 and t.cache_write >= 0 and
+            std.math.isFinite(t.cost_reported) and t.cost_reported >= 0 and
+            std.math.isFinite(t.cost_estimated) and t.cost_estimated >= 0 and
+            t.cost_known >= 0 and t.cost_estimates >= 0 and t.cost_unknown >= 0;
+    }
+
+    fn to_saved(t: UsageTotals) SavedUsage {
+        return .{
+            .input = t.input,
+            .output = t.output,
+            .cache_read = t.cache_read,
+            .cache_write = t.cache_write,
+            .has_answers = t.has_answers,
+            .cost = .{
+                .reported = t.cost_reported,
+                .estimated = t.cost_estimated,
+                .known = t.cost_known,
+                .estimates = t.cost_estimates,
+                .unknown = t.cost_unknown,
+            },
+        };
+    }
+
+    fn from_saved(last_n: i64, u: SavedUsage) UsageTotals {
+        return .{
+            .last_n = last_n,
+            .input = u.input,
+            .output = u.output,
+            .cache_read = u.cache_read,
+            .cache_write = u.cache_write,
+            .has_answers = u.has_answers,
+            .cost_reported = u.cost.reported,
+            .cost_estimated = u.cost.estimated,
+            .cost_known = u.cost.known,
+            .cost_estimates = u.cost.estimates,
+            .cost_unknown = u.cost.unknown,
+        };
+    }
+};
+
+fn read_usage_totals(db: sqlite.Db) sqlite.Error!?UsageTotals {
+    var stmt = try db.prepare("SELECT value FROM setting WHERE key = ?");
+    defer stmt.finalize();
+    try stmt.bind_text(1, USAGE_TOTALS_KEY);
+    if (!try stmt.step()) return null;
+    var buf: [1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    const parsed = std.json.parseFromSliceLeaky(
+        UsageTotals,
+        fba.allocator(),
+        stmt.column_text(0),
+        .{ .ignore_unknown_fields = true },
+    ) catch return null;
+    return if (parsed.valid()) parsed else null;
+}
+
+fn write_usage_totals(db: sqlite.Db, totals: UsageTotals, at_ms: i64) sqlite.Error!void {
+    var buf: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    writer.print(
+        "{{\"last_n\":{d},\"input\":{d},\"output\":{d},\"cache_read\":{d},\"cache_write\":{d}," ++
+            "\"has_answers\":{s},\"cost_reported\":{d},\"cost_estimated\":{d}," ++
+            "\"cost_known\":{d},\"cost_estimates\":{d},\"cost_unknown\":{d}}}",
+        .{
+            totals.last_n,
+            totals.input,
+            totals.output,
+            totals.cache_read,
+            totals.cache_write,
+            if (totals.has_answers) "true" else "false",
+            totals.cost_reported,
+            totals.cost_estimated,
+            totals.cost_known,
+            totals.cost_estimates,
+            totals.cost_unknown,
+        },
+    ) catch return;
+    var stmt = try db.prepare(
+        "INSERT OR REPLACE INTO setting (key, value, at) VALUES (?, ?, ?)",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, USAGE_TOTALS_KEY);
+    try stmt.bind_text(2, writer.buffered());
+    try stmt.bind_int(3, at_ms);
+    _ = try stmt.step();
+}
+
+fn read_row_usage(db: sqlite.Db, row_n: i64) sqlite.Error!?SavedAnswer {
+    var stmt = try db.prepare(
+        \\SELECT json_extract(data, '$.usage') FROM agent_message
+        \\WHERE n = ?1 AND CASE WHEN json_valid(data)
+        \\  THEN json_extract(data, '$.role') = 'assistant'
+        \\  AND json_type(data, '$.usage') = 'object' ELSE 0 END
+    );
+    try stmt.bind_int(1, row_n);
+    if (!try stmt.step()) return null;
+    var buf: [4096]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    return std.json.parseFromSliceLeaky(
+        SavedAnswer,
+        fba.allocator(),
+        stmt.column_text(0),
+        .{ .ignore_unknown_fields = true },
+    ) catch null;
+}
+
+fn update_usage_totals_on_insert(db: sqlite.Db, row_n: i64, at_ms: i64) sqlite.Error!void {
+    if (try read_usage_totals(db)) |existing| {
+        if (existing.last_n >= row_n) return;
+        const answer = (try read_row_usage(db, row_n)) orelse return;
+        var usage = existing.to_saved();
+        usage.add(answer);
+        try write_usage_totals(db, UsageTotals.from_saved(row_n, usage), at_ms);
+        return;
+    }
+    if (row_n != 1) return;
+    var usage: SavedUsage = .{};
+    if (try read_row_usage(db, row_n)) |answer| usage.add(answer);
+    try write_usage_totals(db, UsageTotals.from_saved(row_n, usage), at_ms);
+}
+
+fn is_query_only(db: sqlite.Db) bool {
+    var stmt = db.prepare("PRAGMA query_only") catch return true;
+    defer stmt.finalize();
+    if (!(stmt.step() catch return true)) return true;
+    return stmt.column_int(0) != 0;
+}
+
 /// Reads saved answer usage in order, including answers that a fold took out of the context.
 /// The saved amounts do not change when the model price changes.
 pub fn restore_usage(
@@ -197,17 +362,53 @@ pub fn restore_usage(
     db: sqlite.Db,
 ) (sqlite.Error || error{ UsageLimit, OutOfMemory })!SavedUsage {
     if (!try has_table(db)) return .{};
+    var max_n: i64 = 0;
+    {
+        var max_stmt = try db.prepare("SELECT COALESCE(MAX(n), 0) FROM agent_message");
+        defer max_stmt.finalize();
+        if (try max_stmt.step()) max_n = max_stmt.column_int(0);
+    }
+    if (max_n == 0) return .{};
+
+    const setting_exists = try has_named_table(db, "setting");
+    var start_n: i64 = 0;
+    var usage: SavedUsage = .{};
+    var had_cache = false;
+    if (setting_exists) {
+        if (try read_usage_totals(db)) |cached| {
+            if (cached.last_n <= max_n) {
+                start_n = cached.last_n;
+                usage = cached.to_saved();
+                had_cache = true;
+                if (start_n == max_n) return usage;
+            }
+        }
+    }
+
     var statement = try db.prepare(
         \\SELECT json_extract(data, '$.usage') FROM agent_message
-        \\WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.role') = 'assistant'
+        \\WHERE n > ?1 AND CASE WHEN json_valid(data)
+        \\  THEN json_extract(data, '$.role') = 'assistant'
         \\  AND json_type(data, '$.usage') = 'object' ELSE 0 END ORDER BY n
     );
     defer statement.finalize();
+    try statement.bind_int(1, start_n);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var usage: SavedUsage = .{};
     for (0..transcript.ROWS_MAX) |_| {
-        if (!try statement.step()) return usage;
+        if (!try statement.step()) {
+            if (setting_exists and (!had_cache or max_n > start_n) and !is_query_only(db)) {
+                write_usage_totals(db, UsageTotals.from_saved(max_n, usage), 0) catch |err|
+                    switch (err) {
+                        error.ReadOnly => {},
+                        else => std.log.warn(
+                            "message log: usage totals cache was not written: {t}",
+                            .{err},
+                        ),
+                    };
+            }
+            return usage;
+        }
         const answer = std.json.parseFromSliceLeaky(
             SavedAnswer,
             arena_state.allocator(),
@@ -228,10 +429,15 @@ pub fn restore_usage(
 }
 
 fn has_table(db: sqlite.Db) sqlite.Error!bool {
+    return has_named_table(db, "agent_message");
+}
+
+fn has_named_table(db: sqlite.Db, name: []const u8) sqlite.Error!bool {
     var statement = try db.prepare(
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_message'",
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
     );
     defer statement.finalize();
+    try statement.bind_text(1, name);
     return statement.step();
 }
 
@@ -562,4 +768,54 @@ test "message log: restore_usage tolerates null usage fields from proxied backen
     try testing.expectEqual(@as(i64, 0), saved.cache_write);
     try testing.expectEqual(@as(i64, 2), saved.cost.known);
     try testing.expectEqual(@as(i64, 0), saved.cost.unknown);
+}
+
+test "message log: incremental usage totals accumulate and recompute when cleared" {
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    try db.exec(
+        "CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, " ++
+            "author TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);",
+    );
+    try db.exec(schema.in_place.agent_message.sql);
+
+    var message_log: MessageLog = .{ .db = db };
+    const r1 = "{\"role\":\"user\",\"content\":[]}";
+    const r2 = "{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":10,\"output\":4," ++
+        "\"cacheRead\":20,\"cacheWrite\":3,\"cost\":{\"total\":0.25}}}";
+    const r3 = "{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":5,\"output\":2," ++
+        "\"costAccounting\":{\"reported\":0.1,\"estimated\":0.05,\"known\":1," ++
+        "\"estimates\":1,\"unknown\":0}}}";
+    _ = (try message_log.insert(1, r1, 100)) orelse return error.NotStored;
+    _ = (try message_log.insert(2, r2, 100)) orelse return error.NotStored;
+    _ = (try message_log.insert(3, r3, 100)) orelse return error.NotStored;
+
+    // Incremental cache row exists and matches the full totals.
+    const cached = (try read_usage_totals(db)).?;
+    try testing.expectEqual(@as(i64, 3), cached.last_n);
+    try testing.expectEqual(@as(i64, 15), cached.input);
+    try testing.expectEqual(@as(i64, 6), cached.output);
+    try testing.expectEqual(@as(i64, 20), cached.cache_read);
+    try testing.expectEqual(@as(i64, 3), cached.cache_write);
+    try testing.expect(cached.has_answers);
+
+    // Append an uncached row past last_n; restore_usage scans only n > last_n.
+    try db.exec(
+        "INSERT INTO agent_message (at, data, ctx_window) VALUES (4, " ++
+            "'{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":7,\"output\":1," ++
+            "\"cost\":{\"total\":0.15}}}', 100)",
+    );
+    const merged = try restore_usage(testing.allocator, db);
+    try testing.expectEqual(@as(i64, 22), merged.input);
+    try testing.expectEqual(@as(i64, 7), merged.output);
+    try testing.expectEqual(@as(i64, 3), merged.cost.known);
+
+    // Clearing cached totals falls back to a full scan and backfills the setting row.
+    try db.exec("DELETE FROM setting WHERE key = '" ++ USAGE_TOTALS_KEY ++ "'");
+    const recomputed = try restore_usage(testing.allocator, db);
+    try testing.expectEqual(@as(i64, 22), recomputed.input);
+    try testing.expectEqual(@as(i64, 7), recomputed.output);
+    try testing.expectEqual(@as(i64, 20), recomputed.cache_read);
+    try testing.expectEqual(@as(i64, 3), recomputed.cache_write);
+    try testing.expectEqual(@as(i64, 4), (try read_usage_totals(db)).?.last_n);
 }

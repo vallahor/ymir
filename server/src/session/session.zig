@@ -468,8 +468,6 @@ pub fn read_subscribe(
     gpa: std.mem.Allocator,
     request: SubscribeRead,
 ) error{OutOfMemory}!SubscribeResult {
-    var result: SubscribeResult = .{};
-    errdefer result.deinit(gpa);
     // Declared before the connection: it stays valid until the connection closes.
     const interrupt: sqlite.Interrupt = .{ .flag = request.cancelled };
     var refusal: store.Refusal = .{};
@@ -481,11 +479,21 @@ pub fn read_subscribe(
         &refusal,
     ) catch |err| switch (err) {
         error.NoMemory => return error.OutOfMemory,
-        else => return result,
+        else => return .{},
     };
     defer db.close();
     // A cancelled read stops inside a long statement too.
     db.interrupt_with(&interrupt);
+    return read_subscribe_on(gpa, db, request);
+}
+/// Same as `read_subscribe`, reusing an already-open read-only session database connection.
+pub fn read_subscribe_on(
+    gpa: std.mem.Allocator,
+    db: sqlite.Db,
+    request: SubscribeRead,
+) error{OutOfMemory}!SubscribeResult {
+    var result: SubscribeResult = .{};
+    errdefer result.deinit(gpa);
     db.exec("BEGIN") catch return result;
     defer db.exec("ROLLBACK") catch |err| std.log.warn(
         "session: the read rollback failed: {t}",

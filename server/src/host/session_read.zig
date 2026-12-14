@@ -40,9 +40,25 @@ const SNAPSHOT_SETTING_KEYS = [_][]const u8{
     "subagent_bar_bottom",
 };
 
-pub const SnapshotExtras = struct {
-    settings: []const protocol.SettingValue = &.{},
-    stats: ?protocol.SessionStats = null,
+pub const OffLoopExtrasInput = struct {
+    io: std.Io,
+    root: []const u8,
+    session: []const u8,
+    global_settings: ?[]const u8 = null,
+    subagent_env: []const []const u8 = &.{},
+};
+
+pub const OffLoopExtras = struct {
+    /// Pre-encoded `,"settings":[...]` fragment (empty when no settings). Owned by `gpa`.
+    settings_fragment: []u8 = &.{},
+    saved_usage: MessageLog.SavedUsage = .{},
+    context_window: i64 = 0,
+    has_stats: bool = false,
+
+    pub fn deinit(extras: *OffLoopExtras, gpa: std.mem.Allocator) void {
+        gpa.free(extras.settings_fragment);
+        extras.* = .{};
+    }
 };
 
 pub fn serve_read(
@@ -70,19 +86,28 @@ pub fn serve_settings(
         host.reply_error(h, ref, id, .internal, "session settings failed");
 }
 
+fn session_settings_files_of(
+    arena: std.mem.Allocator,
+    global_settings: ?[]const u8,
+    root: []const u8,
+    session: []const u8,
+) !files.Files {
+    const folder = try host.paths.run_file(arena, .native, root, .session, session);
+    return .{
+        .global = if (global_settings) |p| if (p.len == 0) null else p else null,
+        .shared = try host.paths.project_file(arena, .native, root, .shared_settings),
+        .local = try host.paths.project_file(arena, .native, root, .local_settings),
+        .session = try host.paths.join(arena, .native, &.{ folder, host.paths.SETTINGS_FILE }),
+    };
+}
+
 fn session_settings_files(
     h: *host.Host,
     arena: std.mem.Allocator,
     root: []const u8,
     session: []const u8,
 ) !files.Files {
-    const folder = try host.paths.run_file(arena, .native, root, .session, session);
-    return .{
-        .global = if (h.config.settings_file.len == 0) null else h.config.settings_file,
-        .shared = try host.paths.project_file(arena, .native, root, .shared_settings),
-        .local = try host.paths.project_file(arena, .native, root, .local_settings),
-        .session = try host.paths.join(arena, .native, &.{ folder, host.paths.SETTINGS_FILE }),
-    };
+    return session_settings_files_of(arena, h.config.settings_file, root, session);
 }
 
 fn read_settings(
@@ -433,43 +458,39 @@ fn build_stats(
     return session_stats;
 }
 
-/// Reads essential session settings and stats (including `tree_cost`) for 1-shot
-/// `session/subscribe` snapshots without starting a runner.
-pub fn read_snapshot_extras(
-    h: *host.Host,
-    arena: std.mem.Allocator,
-    project_index: u32,
-    session: []const u8,
-) !SnapshotExtras {
-    const root = h.projects.items[project_index].root;
-    const db_path = try session_module.db_path(arena, root, session);
-    var refusal: store.Refusal = .{};
-    var db = try store.open_with_timeout(
-        .session,
-        db_path,
-        .read_only,
-        store.BUSY_TIMEOUT_MS,
-        &refusal,
-    );
-    defer db.close();
+/// Reads essential session settings and saved usage off the host event loop, reusing an
+/// already-open read-only `session.db` connection. Does not touch `Host` or `ymir.db`.
+pub fn read_snapshot_extras_on_db(
+    gpa: std.mem.Allocator,
+    db: sqlite.Db,
+    input: OffLoopExtrasInput,
+) !OffLoopExtras {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
     const backend = try read_backend(arena, db);
     const oracle_report = try read_oracle_report(arena, db);
     const last_answer = try read_last_answer(arena, db);
     const saved_usage: MessageLog.SavedUsage = if (backend == .ymir)
-        MessageLog.restore_usage(h.gpa, db) catch |err| switch (err) {
+        MessageLog.restore_usage(gpa, db) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => .{},
         }
     else
         .{};
 
-    const file_paths = try session_settings_files(h, arena, root, session);
-    const loaded = try files.load(arena, h.io, .cwd(), file_paths);
+    const file_paths = try session_settings_files_of(
+        arena,
+        input.global_settings,
+        input.root,
+        input.session,
+    );
+    const loaded = try files.load(arena, input.io, .cwd(), file_paths);
     const resolved = try resolve_model(
         arena,
         &loaded.stack,
-        h.config.subagent_env,
+        input.subagent_env,
         last_answer,
         backend,
     );
@@ -478,7 +499,7 @@ pub fn read_snapshot_extras(
     if (resolved.model.len > 0) {
         const values = try model_settings(
             arena,
-            session,
+            input.session,
             resolved,
             &loaded,
             oracle_report,
@@ -505,10 +526,43 @@ pub fn read_snapshot_extras(
         });
     }
 
+    var settings_fragment: []u8 = &.{};
+    if (settings_list.items.len > 0) {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        errdefer out.deinit();
+        try out.writer.writeAll(",\"settings\":");
+        try codec.encode(&out.writer, settings_list.items);
+        settings_fragment = try out.toOwnedSlice();
+    }
+
     return .{
-        .settings = settings_list.items,
-        .stats = build_stats(h, session, saved_usage, resolved.context_window),
+        .settings_fragment = settings_fragment,
+        .saved_usage = saved_usage,
+        .context_window = resolved.context_window,
+        .has_stats = true,
     };
+}
+
+/// Finishes snapshot extras on the host event loop by combining pre-encoded settings with
+/// `stats` (including the O(1) main-loop `ymir.db` `tree_cost` lookup).
+pub fn encode_snapshot_extras_tail(
+    h: *host.Host,
+    arena: std.mem.Allocator,
+    session: []const u8,
+    extras: *const OffLoopExtras,
+) []const u8 {
+    if (extras.settings_fragment.len == 0 and !extras.has_stats) return "";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    if (extras.settings_fragment.len > 0) {
+        w.writeAll(extras.settings_fragment) catch return "";
+    }
+    if (extras.has_stats) {
+        const stats = build_stats(h, session, extras.saved_usage, extras.context_window);
+        w.writeAll(",\"stats\":") catch return "";
+        codec.encode(w, stats) catch return "";
+    }
+    return out.written();
 }
 
 fn read_session(

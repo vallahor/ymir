@@ -23,10 +23,10 @@ const store = @import("../store/store.zig");
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const oracle_seed = @import("../runner/oracle_seed.zig");
+const MessageLog = @import("../runner/message_log.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const paths = host.paths;
-
 pub const SNAPSHOT_JOBS = 8;
 pub const FORK_JOBS = 4;
 /// The live bridges of all jobs together.
@@ -46,22 +46,26 @@ pub const SnapshotJob = struct {
     pending: bool = false,
     cancelled: std.atomic.Value(bool) = .init(false),
     gpa: std.mem.Allocator = undefined,
+    io: std.Io = undefined,
     client: Ref = .{ .slot = 0, .gen = 0 },
     runner: ?Ref = null,
     ready: bool = false,
     observed: i64 = 0,
     db_path: [:0]u8 = undefined,
     db_path_set: bool = false,
+    project_root: ?[]u8 = null,
+    global_settings: ?[]const u8 = null,
+    subagent_env: []const []const u8 = &.{},
     project_db_path: ?[:0]u8 = null,
     planner_db_path: ?[:0]u8 = null,
     highlighter: ?*host.highlight_module.Highlighter = null,
     session: []u8 = &.{},
     project_id: []u8 = &.{},
-    project_index: ?u32 = null,
     id: []u8 = &.{},
     after: ?i64 = null,
     full: bool = false,
     result: session_module.SubscribeResult = .{},
+    extras: session_read.OffLoopExtras = .{},
     has_result: bool = false,
     live: std.ArrayList(LiveEvent) = .empty,
     live_bytes: u32 = 0,
@@ -165,12 +169,14 @@ fn job_free(h: *Host, job: *SnapshotJob) void {
     std.debug.assert(job.state != .running);
     live_clear(h, job);
     if (job.db_path_set) h.gpa.free(job.db_path);
+    if (job.project_root) |p| h.gpa.free(p);
     if (job.project_db_path) |p| h.gpa.free(p);
     if (job.planner_db_path) |p| h.gpa.free(p);
     h.gpa.free(job.session);
     h.gpa.free(job.project_id);
     h.gpa.free(job.id);
     if (job.has_result) job.result.deinit(h.gpa);
+    job.extras.deinit(h.gpa);
     job.* = .{};
 }
 
@@ -382,18 +388,25 @@ pub fn subscribe(
         defer h.gpa.free(file);
         break :blk h.gpa.dupeSentinel(u8, file, 0) catch null;
     };
+    const project_root: ?[]u8 = if (in_run_folder)
+        null
+    else
+        h.gpa.dupe(u8, root) catch null;
     job.* = .{
         .pending = true,
         .gpa = h.gpa,
+        .io = h.io,
         .client = ref,
         .db_path = db_path,
         .db_path_set = true,
+        .project_root = project_root,
+        .global_settings = if (h.config.settings_file.len == 0) null else h.config.settings_file,
+        .subagent_env = h.config.subagent_env,
         .project_db_path = project_db_path,
         .planner_db_path = planner_db_path,
         .highlighter = h.highlighter,
         .session = session_copy,
         .project_id = project_copy,
-        .project_index = if (in_run_folder) null else index,
         .id = id_copy,
         .after = after,
         .full = mode == .full,
@@ -460,7 +473,22 @@ pub fn on_runner_ready(h: *Host, slot: u32) void {
 fn snapshot_run(context: *anyopaque) void {
     const job: *SnapshotJob = @ptrCast(@alignCast(context));
     if (job.cancelled.load(.acquire)) return;
-    job.result = session_module.read_subscribe(job.gpa, .{
+    const interrupt: sqlite.Interrupt = .{ .flag = &job.cancelled };
+    var refusal: store.Refusal = .{};
+    var db = store.open_with_timeout(
+        .session,
+        job.db_path,
+        .read_only,
+        store.BUSY_TIMEOUT_MS,
+        &refusal,
+    ) catch {
+        job.result = .{};
+        job.has_result = true;
+        return;
+    };
+    defer db.close();
+    db.interrupt_with(&interrupt);
+    job.result = session_module.read_subscribe_on(job.gpa, db, .{
         .db_path = job.db_path,
         .session = job.session,
         .project_id = job.project_id,
@@ -473,6 +501,19 @@ fn snapshot_run(context: *anyopaque) void {
         .highlighter = job.highlighter,
         .cancelled = &job.cancelled,
     }) catch .{};
+    if (job.result.failure == .none and job.result.snapshot.len > 0 and
+        !job.cancelled.load(.acquire))
+    {
+        if (job.project_root) |root| {
+            job.extras = session_read.read_snapshot_extras_on_db(job.gpa, db, .{
+                .io = job.io,
+                .root = root,
+                .session = job.session,
+                .global_settings = job.global_settings,
+                .subagent_env = job.subagent_env,
+            }) catch .{};
+        }
+    }
     job.has_result = true;
 }
 
@@ -577,22 +618,7 @@ fn build_snapshot_extras_tail(
     arena: std.mem.Allocator,
     job: *const SnapshotJob,
 ) []const u8 {
-    const project_index = job.project_index orelse return "";
-    if (project_index >= h.projects.items.len) return "";
-    const extras = session_read.read_snapshot_extras(h, arena, project_index, job.session) catch
-        return "";
-    if (extras.settings.len == 0 and extras.stats == null) return "";
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    if (extras.settings.len > 0) {
-        w.writeAll(",\"settings\":") catch return "";
-        codec.encode(w, extras.settings) catch return "";
-    }
-    if (extras.stats) |stats| {
-        w.writeAll(",\"stats\":") catch return "";
-        codec.encode(w, stats) catch return "";
-    }
-    return out.written();
+    return session_read.encode_snapshot_extras_tail(h, arena, job.session, &job.extras);
 }
 
 fn publish(h: *Host, job: *SnapshotJob) void {
@@ -952,11 +978,16 @@ fn drop_dir(io: std.Io, dir: []const u8) void {
     );
 }
 
-/// The new session.db: a consistent copy of the parent's (VACUUM INTO, safe while the parent's
-/// runner writes) with the child's meta (parent, fork_seq = the last event copied) and no
-/// queued prompts, inbox or peers of the parent. An oracle's is a new one: the messages of
-/// the seed's capture as its `agent_message` rows, main's backend row and the setting row
-/// `x-ymir/oracle {seed, source, generation}`, in one transaction.
+/// The new session.db:
+/// - full `.fork` (no `before_item`): a consistent copy of the parent's (`VACUUM INTO`, safe while
+///   the parent's runner writes) with the child's meta and no queued prompts, inbox or peers.
+/// - selective `.fork` (`before_item.len > 0`): a fresh DB populated only with parent rows before
+///   the cutoff item, avoiding full-DB `VACUUM INTO` + `DELETE`.
+/// - `.btw`: a fresh DB with parent's `settings.json`, `setting` rows (without usage totals),
+///   `meta` (`parent`, `title`, `fork_seq`), and only the active model context via
+///   `oracle_seed.write_context`; parent history stays readable via `check_peer_read`.
+/// - `.oracle`: a fresh DB with the seed capture's `agent_message` rows, main's `backend` row,
+///   and `x-ymir/oracle`.
 fn fork_write(job: *ForkJob) ForkError!void {
     const cwd = std.Io.Dir.cwd();
     // Any access failure means no readable parent: the fork is refused.
@@ -972,10 +1003,269 @@ fn fork_write(job: *ForkJob) ForkError!void {
     errdefer drop_dir(job.io, job.dir);
     // The host's stop cancels this pool task; a long copy or write then stops too.
     const interrupt: sqlite.Interrupt = .{ .io = job.io };
-    if (job.side != .oracle) {
+    switch (job.side) {
+        .btw => try fork_write_btw(job, &interrupt),
+        .oracle => try fork_write_oracle(job, &interrupt),
+        .fork => if (job.before_item.len > 0)
+            try fork_write_before_item(job, &interrupt)
+        else
+            try fork_write_full(job, &interrupt),
+    }
+}
+
+fn has_table(db: sqlite.Db, name: []const u8) sqlite.Error!bool {
+    var stmt = try db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+    );
+    defer stmt.finalize();
+    try stmt.bind_text(1, name);
+    return stmt.step();
+}
+
+fn copy_settings_excluding_usage(source: sqlite.Db, target: sqlite.Db) sqlite.Error!void {
+    var select = try source.prepare(
+        "SELECT key, value, author, at FROM setting WHERE key != ?",
+    );
+    defer select.finalize();
+    try select.bind_text(1, MessageLog.USAGE_TOTALS_KEY);
+    var insert = try target.prepare(
+        "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, ?, ?)",
+    );
+    defer insert.finalize();
+    while (try select.step()) {
+        try insert.bind_text(1, select.column_text(0));
+        try insert.bind_text(2, select.column_text(1));
+        try insert.bind_text(3, select.column_text(2));
+        try insert.bind_int(4, select.column_int(3));
+        _ = try insert.step();
+        insert.reset();
+    }
+}
+
+fn read_parent_title(arena: std.mem.Allocator, source: sqlite.Db) ![]const u8 {
+    var stmt = try source.prepare("SELECT title FROM meta WHERE k = 0");
+    defer stmt.finalize();
+    if (!try stmt.step()) return "";
+    return arena.dupe(u8, stmt.column_text(0));
+}
+
+fn fork_write_btw(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!void {
+    try copy_parent_settings(job);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.session, job.to, .read_write, &refusal);
+    defer db.close();
+    db.interrupt_with(interrupt);
+    try store.ensure(db, schema.in_place.agent_message, &refusal);
+
+    var source = try sqlite.Db.open(job.from, .read_only);
+    defer source.close();
+    source.interrupt_with(interrupt);
+
+    var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parent_title = try read_parent_title(arena, source);
+    var parent_fork_seq: i64 = 0;
+    {
+        var seq_stmt = try source.prepare("SELECT COALESCE(MAX(seq), 0) FROM event");
+        defer seq_stmt.finalize();
+        if (try seq_stmt.step()) parent_fork_seq = seq_stmt.column_int(0);
+    }
+    const source_has_messages = try has_table(source, "agent_message");
+
+    try db.begin_immediate();
+    errdefer db.rollback();
+    try copy_settings_excluding_usage(source, db);
+    {
+        var insert = try db.prepare(
+            "INSERT OR REPLACE INTO meta (k, id, parent, fork_seq, fork_item, created, title) " ++
+                "VALUES (0, ?, ?, ?, '', ?, ?)",
+        );
+        defer insert.finalize();
+        try insert.bind_text(1, job.session);
+        try insert.bind_text(2, job.parent);
+        try insert.bind_int(3, parent_fork_seq);
+        try insert.bind_int(4, job.now_ms);
+        try insert.bind_text(5, parent_title);
+        _ = try insert.step();
+    }
+    if (source_has_messages) {
+        _ = try oracle_seed.write_context(arena, source, db, job.now_ms);
+    }
+    try db.commit();
+}
+
+fn fork_write_before_item(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!void {
+    var source = try sqlite.Db.open(job.from, .read_only);
+    defer source.close();
+    source.interrupt_with(interrupt);
+
+    var cutoff_seq: ?i64 = null;
+    var cutoff_at: i64 = 0;
+    {
+        var find = try source.prepare(
+            "SELECT seq, at FROM event WHERE item = ? ORDER BY seq ASC LIMIT 1",
+        );
+        defer find.finalize();
+        try find.bind_text(1, job.before_item);
+        if (try find.step()) {
+            cutoff_seq = find.column_int(0);
+            cutoff_at = find.column_int(1);
+        }
+    }
+    if (cutoff_seq == null) {
+        var find_item = try source.prepare("SELECT seq FROM item WHERE id = ?");
+        defer find_item.finalize();
+        try find_item.bind_text(1, job.before_item);
+        if (try find_item.step()) {
+            cutoff_seq = find_item.column_int(0);
+        }
+    }
+    const seq = cutoff_seq orelse return error.BeforeItemNotFound;
+    const source_has_messages = try has_table(source, "agent_message");
+
+    var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
+    defer arena_state.deinit();
+    const parent_title = try read_parent_title(arena_state.allocator(), source);
+
+    try copy_parent_settings(job);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.session, job.to, .read_write, &refusal);
+    defer db.close();
+    db.interrupt_with(interrupt);
+    if (source_has_messages) try store.ensure(db, schema.in_place.agent_message, &refusal);
+
+    try db.begin_immediate();
+    errdefer db.rollback();
+
+    // Copy events strictly before cutoff_seq.
+    {
+        var select = try source.prepare(
+            "SELECT seq, type, turn, item, author, at, data FROM event WHERE seq < ? ORDER BY seq",
+        );
+        defer select.finalize();
+        try select.bind_int(1, seq);
+        var insert = try db.prepare(
+            "INSERT INTO event (seq, type, turn, item, author, at, data) " ++
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        );
+        defer insert.finalize();
+        while (try select.step()) {
+            try insert.bind_text(2, select.column_text(1));
+            try insert.bind_text(3, select.column_text(2));
+            try insert.bind_text(4, select.column_text(3));
+            try insert.bind_text(5, select.column_text(4));
+            try insert.bind_int(6, select.column_int(5));
+            try insert.bind_text(7, select.column_text(6));
+            _ = try insert.step();
+            insert.reset();
+        }
+    }
+    // Copy items strictly before cutoff_seq.
+    {
+        var select = try source.prepare(
+            "SELECT id, seq, kind, data FROM item WHERE seq < ? ORDER BY seq",
+        );
+        defer select.finalize();
+        try select.bind_int(1, seq);
+        var insert = try db.prepare(
+            "INSERT INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?)",
+        );
+        defer insert.finalize();
+        while (try select.step()) {
+            try insert.bind_text(1, select.column_text(0));
+            try insert.bind_int(2, select.column_int(1));
+            try insert.bind_text(3, select.column_text(2));
+            try insert.bind_text(4, select.column_text(3));
+            _ = try insert.step();
+            insert.reset();
+        }
+    }
+    // Copy agent_message rows before cutoff_at (or all when cutoff_at == 0).
+    if (source_has_messages) {
+        var select = if (cutoff_at > 0)
+            try source.prepare(
+                "SELECT n, at, data, ctx_window FROM agent_message WHERE at < ? ORDER BY n",
+            )
+        else
+            try source.prepare("SELECT n, at, data, ctx_window FROM agent_message ORDER BY n");
+        defer select.finalize();
+        if (cutoff_at > 0) try select.bind_int(1, cutoff_at);
+        var insert = try db.prepare(
+            "INSERT INTO agent_message (n, at, data, ctx_window) VALUES (?, ?, ?, ?)",
+        );
+        defer insert.finalize();
+        while (try select.step()) {
+            try insert.bind_int(1, select.column_int(0));
+            try insert.bind_int(2, select.column_int(1));
+            try insert.bind_text(3, select.column_text(2));
+            try insert.bind_int(4, select.column_int(3));
+            _ = try insert.step();
+            insert.reset();
+        }
+    }
+    // Copy policy_event rows before cutoff_at (or all when cutoff_at == 0).
+    {
+        var select = if (cutoff_at > 0)
+            try source.prepare(
+                "SELECT id, at, run, call_id, tool, action, decision, rule, layer, answer, " ++
+                    "answered_by, answered_at, note FROM policy_event WHERE at < ? ORDER BY id",
+            )
+        else
+            try source.prepare(
+                "SELECT id, at, run, call_id, tool, action, decision, rule, layer, answer, " ++
+                    "answered_by, answered_at, note FROM policy_event ORDER BY id",
+            );
+        defer select.finalize();
+        if (cutoff_at > 0) try select.bind_int(1, cutoff_at);
+        var insert = try db.prepare(
+            "INSERT INTO policy_event (id, at, run, call_id, tool, action, decision, rule, " ++
+                "layer, answer, answered_by, answered_at, note) " ++
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        defer insert.finalize();
+        while (try select.step()) {
+            try insert.bind_int(1, select.column_int(0));
+            try insert.bind_int(2, select.column_int(1));
+            try insert.bind_text(3, select.column_text(2));
+            try insert.bind_text(4, select.column_text(3));
+            try insert.bind_text(5, select.column_text(4));
+            try insert.bind_text(6, select.column_text(5));
+            try insert.bind_text(7, select.column_text(6));
+            try insert.bind_text(8, select.column_text(7));
+            try insert.bind_text(9, select.column_text(8));
+            try insert.bind_text(10, select.column_text(9));
+            try insert.bind_text(11, select.column_text(10));
+            try insert.bind_int(12, select.column_int(11));
+            try insert.bind_text(13, select.column_text(12));
+            _ = try insert.step();
+            insert.reset();
+        }
+    }
+    // Exclude usage totals so the truncated fork recomputes usage accurately.
+    try copy_settings_excluding_usage(source, db);
+    {
+        var insert = try db.prepare(
+            "INSERT OR REPLACE INTO meta (k, id, parent, fork_seq, fork_item, created, title) " ++
+                "VALUES (0, ?, ?, (SELECT COALESCE(MAX(seq), 0) FROM event), ?, ?, ?)",
+        );
+        defer insert.finalize();
+        try insert.bind_text(1, job.session);
+        try insert.bind_text(2, job.parent);
+        try insert.bind_text(3, job.before_item);
+        try insert.bind_int(4, job.now_ms);
+        try insert.bind_text(5, parent_title);
+        _ = try insert.step();
+    }
+    try db.commit();
+}
+
+fn fork_write_full(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!void {
+    {
         var source = try sqlite.Db.open(job.from, .read_only);
         defer source.close();
-        source.interrupt_with(&interrupt);
+        source.interrupt_with(interrupt);
         var statement = try source.prepare("VACUUM INTO ?");
         defer statement.finalize();
         try statement.bind_text(1, job.to);
@@ -985,66 +1275,37 @@ fn fork_write(job: *ForkJob) ForkError!void {
     var refusal: store.Refusal = .{};
     var db = try store.open(.session, job.to, .read_write, &refusal);
     defer db.close();
-    db.interrupt_with(&interrupt);
-    if (job.side == .oracle) try store.ensure(db, schema.in_place.agent_message, &refusal);
+    db.interrupt_with(interrupt);
     try db.begin_immediate();
     errdefer db.rollback();
-    if (job.side != .oracle and job.before_item.len > 0) {
-        var cutoff_seq: ?i64 = null;
-        var cutoff_at: i64 = 0;
-        {
-            var find = try db.prepare(
-                "SELECT seq, at FROM event WHERE item = ? ORDER BY seq ASC LIMIT 1",
-            );
-            defer find.finalize();
-            try find.bind_text(1, job.before_item);
-            if (try find.step()) {
-                cutoff_seq = find.column_int(0);
-                cutoff_at = find.column_int(1);
-            }
-        }
-        if (cutoff_seq == null) {
-            var find_item = try db.prepare("SELECT seq FROM item WHERE id = ?");
-            defer find_item.finalize();
-            try find_item.bind_text(1, job.before_item);
-            if (try find_item.step()) {
-                cutoff_seq = find_item.column_int(0);
-            }
-        }
-        const seq = cutoff_seq orelse return error.BeforeItemNotFound;
-        {
-            var del_ev = try db.prepare("DELETE FROM event WHERE seq >= ?");
-            defer del_ev.finalize();
-            try del_ev.bind_int(1, seq);
-            _ = try del_ev.step();
-        }
-        {
-            var del_it = try db.prepare("DELETE FROM item WHERE seq >= ?");
-            defer del_it.finalize();
-            try del_it.bind_int(1, seq);
-            _ = try del_it.step();
-        }
-        if (cutoff_at > 0) {
-            var has_agent_msg = false;
-            {
-                var check_tbl = try db.prepare(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_message'",
-                );
-                defer check_tbl.finalize();
-                has_agent_msg = try check_tbl.step();
-            }
-            if (has_agent_msg) {
-                var del_am = try db.prepare("DELETE FROM agent_message WHERE at >= ?");
-                defer del_am.finalize();
-                try del_am.bind_int(1, cutoff_at);
-                _ = try del_am.step();
-            }
-            var del_pe = try db.prepare("DELETE FROM policy_event WHERE at >= ?");
-            defer del_pe.finalize();
-            try del_pe.bind_int(1, cutoff_at);
-            _ = try del_pe.step();
-        }
+    {
+        var insert = try db.prepare("INSERT OR IGNORE INTO meta (k, id, created) VALUES (0, ?, ?)");
+        defer insert.finalize();
+        try insert.bind_text(1, job.session);
+        try insert.bind_int(2, job.now_ms);
+        _ = try insert.step();
     }
+    {
+        var update = try db.prepare("UPDATE meta SET id = ?, parent = ?, created = ?, fork_seq " ++
+            "= (SELECT COALESCE(MAX(seq), 0) FROM event), fork_item = '' WHERE k = 0");
+        defer update.finalize();
+        try update.bind_text(1, job.session);
+        try update.bind_text(2, job.parent);
+        try update.bind_int(3, job.now_ms);
+        _ = try update.step();
+    }
+    try db.exec("DELETE FROM queue; DELETE FROM inbox; DELETE FROM peer;");
+    try db.commit();
+}
+
+fn fork_write_oracle(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!void {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.session, job.to, .read_write, &refusal);
+    defer db.close();
+    db.interrupt_with(interrupt);
+    try store.ensure(db, schema.in_place.agent_message, &refusal);
+    try db.begin_immediate();
+    errdefer db.rollback();
     {
         var insert = try db.prepare("INSERT OR IGNORE INTO meta (k, id, created) VALUES (0, ?, ?)");
         defer insert.finalize();
@@ -1063,39 +1324,37 @@ fn fork_write(job: *ForkJob) ForkError!void {
         _ = try update.step();
     }
     try db.exec("DELETE FROM queue; DELETE FROM inbox; DELETE FROM peer;");
-    if (job.side == .oracle) {
-        // The oracle runs on main's agent backend (the runner's `backend` row).
-        var source = try sqlite.Db.open(job.from, .read_only);
-        defer source.close();
-        source.interrupt_with(&interrupt);
-        var backend = try source.prepare("SELECT value, at FROM setting WHERE key = 'backend'");
-        defer backend.finalize();
-        if (try backend.step()) {
-            var insert = try db.prepare(
-                "INSERT OR REPLACE INTO setting (key, value, at) VALUES ('backend', ?, ?)",
-            );
-            defer insert.finalize();
-            try insert.bind_text(1, backend.column_text(0));
-            try insert.bind_int(2, backend.column_int(1));
-            _ = try insert.step();
-        }
-        // oracle_capture gave a row of main's history.
-        std.debug.assert(job.row > 0);
-        var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
-        defer arena_state.deinit();
-        _ = try oracle_seed.write(arena_state.allocator(), source, db, job.row, job.now_ms);
-        var value: std.Io.Writer.Allocating = .init(job.gpa);
-        defer value.deinit();
-        try oracle_seed.write_setting(&value.writer, job.seed, job.parent, job.generation);
+    // The oracle runs on main's agent backend (the runner's `backend` row).
+    var source = try sqlite.Db.open(job.from, .read_only);
+    defer source.close();
+    source.interrupt_with(interrupt);
+    var backend = try source.prepare("SELECT value, at FROM setting WHERE key = 'backend'");
+    defer backend.finalize();
+    if (try backend.step()) {
         var insert = try db.prepare(
-            "INSERT OR REPLACE INTO setting (key, value, at) VALUES (?, ?, ?)",
+            "INSERT OR REPLACE INTO setting (key, value, at) VALUES ('backend', ?, ?)",
         );
         defer insert.finalize();
-        try insert.bind_text(1, "x-ymir/oracle");
-        try insert.bind_text(2, value.written());
-        try insert.bind_int(3, job.now_ms);
+        try insert.bind_text(1, backend.column_text(0));
+        try insert.bind_int(2, backend.column_int(1));
         _ = try insert.step();
     }
+    // oracle_capture gave a row of main's history.
+    std.debug.assert(job.row > 0);
+    var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
+    defer arena_state.deinit();
+    _ = try oracle_seed.write(arena_state.allocator(), source, db, job.row, job.now_ms);
+    var value: std.Io.Writer.Allocating = .init(job.gpa);
+    defer value.deinit();
+    try oracle_seed.write_setting(&value.writer, job.seed, job.parent, job.generation);
+    var insert = try db.prepare(
+        "INSERT OR REPLACE INTO setting (key, value, at) VALUES (?, ?, ?)",
+    );
+    defer insert.finalize();
+    try insert.bind_text(1, "x-ymir/oracle");
+    try insert.bind_text(2, value.written());
+    try insert.bind_int(3, job.now_ms);
+    _ = try insert.step();
     try db.commit();
 }
 
@@ -1383,18 +1642,61 @@ test "fork subagent: copies parent history without queue/inbox, no overwrite, mi
     {
         var db = try store.open(.session, parent_path, .read_write, &refusal);
         defer db.close();
+        try store.ensure(db, schema.in_place.agent_message, &refusal);
         try db.exec("INSERT INTO meta (k, id, created, title) " ++
             "VALUES (0, 's_parent', 1, 'the title');" ++
             "INSERT INTO event (type, at, data) VALUES ('turn.started', 1, '{}'), " ++
             "('turn.completed', 2, '{}');" ++
             "INSERT INTO item (id, seq, kind, data) VALUES ('i1', 1, 'user_message', '{}');" ++
+            "INSERT INTO setting (key, value, at) VALUES " ++
+            "('backend', '\"ymir\"', 1), " ++
+            "('x-ymir/usage_totals', '{\"last_n\":3,\"input\":99}', 1);" ++
             "INSERT INTO queue (pos, text, at) VALUES (0, 'queued', 1);" ++
-            "INSERT INTO inbox (at, sender, text) VALUES (1, 'x', 'mail');");
+            "INSERT INTO inbox (at, sender, text) VALUES (1, 'x', 'mail');" ++
+            "INSERT INTO agent_message (at, data, ctx_window) VALUES " ++
+            "(1, '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"old\"}]}', 100)," ++
+            "(2, '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"fold\"}]," ++
+            "\"ymirFoldKeep\":3}', 100)," ++
+            "(3, '{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"," ++
+            "\"text\":\"recent\"}]}', 100);");
     }
 
+    // Regular `.fork`: full history copy without queue/inbox.
+    const fork_path = try session_module.db_path(gpa, root, "s_fork");
+    defer gpa.free(fork_path);
+    var full_job: ForkJob = .{
+        .gpa = gpa,
+        .io = io,
+        .side = .fork,
+        .parent = "s_parent",
+        .session = "s_fork",
+        .dir = std.fs.path.dirname(fork_path).?,
+        .from = parent_path,
+        .to = fork_path,
+        .now_ms = 4,
+    };
+    fork_run(&full_job);
+    try testing.expect(full_job.outcome.? == .written);
+    {
+        var db = try store.open(.session, fork_path, .read_only, &refusal);
+        defer db.close();
+        try testing.expectEqual(@as(i64, 2), try test_count(db, "SELECT count(*) FROM event"));
+        try testing.expectEqual(@as(i64, 1), try test_count(db, "SELECT count(*) FROM item"));
+        try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM queue"));
+        try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM inbox"));
+        try testing.expectEqual(@as(
+            i64,
+            2,
+        ), try test_count(db, "SELECT fork_seq FROM meta WHERE id = 's_fork' " ++
+            "AND parent = 's_parent' AND title = 'the title' AND created = 4"));
+    }
+
+    // `.btw` side fork: context-only (0 event/item, active messages after fold,
+    // settings without usage_totals).
     const side_path = try session_module.db_path(gpa, root, "b_side");
     defer gpa.free(side_path);
     var job: ForkJob = .{
+        .gpa = gpa,
         .io = io,
         .side = .btw,
         .parent = "s_parent",
@@ -1417,10 +1719,21 @@ test "fork subagent: copies parent history without queue/inbox, no overwrite, mi
     {
         var db = try store.open(.session, side_path, .read_only, &refusal);
         defer db.close();
-        try testing.expectEqual(@as(i64, 2), try test_count(db, "SELECT count(*) FROM event"));
-        try testing.expectEqual(@as(i64, 1), try test_count(db, "SELECT count(*) FROM item"));
-        try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM queue"));
+        try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM event"));
+        try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM item"));
         try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM inbox"));
+        try testing.expectEqual(
+            @as(i64, 2),
+            try test_count(db, "SELECT count(*) FROM agent_message"),
+        );
+        try testing.expectEqual(
+            @as(i64, 1),
+            try test_count(db, "SELECT count(*) FROM setting WHERE key = 'backend'"),
+        );
+        try testing.expectEqual(
+            @as(i64, 0),
+            try test_count(db, "SELECT count(*) FROM setting WHERE key = 'x-ymir/usage_totals'"),
+        );
         try testing.expectEqual(@as(
             i64,
             2,
@@ -1462,9 +1775,9 @@ test "fork subagent: copies parent history without queue/inbox, no overwrite, mi
         null,
         try index.side_last(gpa, io, root, &id_buffer, "s_parent", .oracle),
     );
-    try testing.expectEqual(
-        null,
-        try index.side_last(gpa, io, root, &id_buffer, "s_parent", .fork),
+    try testing.expectEqualStrings(
+        "s_fork",
+        (try index.side_last(gpa, io, root, &id_buffer, "s_parent", .fork)).?,
     );
 
     // A missing parent: refused, and no folder for the new session.
@@ -1473,6 +1786,7 @@ test "fork subagent: copies parent history without queue/inbox, no overwrite, mi
     const lost_path = try session_module.db_path(gpa, root, "s_x");
     defer gpa.free(lost_path);
     var lost: ForkJob = .{
+        .gpa = gpa,
         .io = io,
         .parent = "s_none",
         .session = "s_x",
@@ -1500,14 +1814,100 @@ test "fork subagent: copies parent history without queue/inbox, no overwrite, mi
     );
 }
 
+test "fork before_item: selective copy truncates history and recomputes usage" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const parent_path = try session_module.db_path(gpa, root, "s_parent");
+    defer gpa.free(parent_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(parent_path).?);
+    var refusal: store.Refusal = .{};
+    {
+        var db = try store.open(.session, parent_path, .read_write, &refusal);
+        defer db.close();
+        try store.ensure(db, schema.in_place.agent_message, &refusal);
+        try db.exec(
+            "INSERT INTO meta (k, id, created, title) VALUES (0, 's_parent', 1, 'cut title');" ++
+                "INSERT INTO event (seq, type, item, at, data) VALUES " ++
+                "(1, 'item.created', 'i1', 10, '{}'), " ++
+                "(2, 'item.created', 'i2', 20, '{}'), " ++
+                "(3, 'item.created', 'i3', 30, '{}');" ++
+                "INSERT INTO item (id, seq, kind, data) VALUES " ++
+                "('i1', 1, 'user_message', '{}'), " ++
+                "('i2', 2, 'user_message', '{}'), " ++
+                "('i3', 3, 'user_message', '{}');" ++
+                "INSERT INTO agent_message (at, data, ctx_window) VALUES " ++
+                "(10, '{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":12," ++
+                "\"output\":3,\"cost\":{\"total\":0.1}}}', 100), " ++
+                "(25, '{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":50," ++
+                "\"output\":9,\"cost\":{\"total\":0.5}}}', 100);" ++
+                "INSERT INTO policy_event (at, call_id, tool, action, decision) VALUES " ++
+                "(10, 'c1', 'read', 'read', 'deny'), (25, 'c2', 'edit', 'write', 'deny');" ++
+                "INSERT INTO setting (key, value, at) VALUES " ++
+                "('backend', '\"ymir\"', 1), " ++
+                "('x-ymir/usage_totals', '{\"last_n\":2,\"input\":62,\"output\":12," ++
+                "\"has_answers\":true}', 25);",
+        );
+    }
+
+    const cut_path = try session_module.db_path(gpa, root, "s_cut");
+    defer gpa.free(cut_path);
+    var job: ForkJob = .{
+        .gpa = gpa,
+        .io = io,
+        .side = .fork,
+        .parent = "s_parent",
+        .session = "s_cut",
+        .before_item = "i2",
+        .dir = std.fs.path.dirname(cut_path).?,
+        .from = parent_path,
+        .to = cut_path,
+        .now_ms = 50,
+    };
+    fork_run(&job);
+    try testing.expect(job.outcome.? == .written);
+    var db = try store.open(.session, cut_path, .read_only, &refusal);
+    defer db.close();
+    try testing.expectEqual(@as(i64, 1), try test_count(db, "SELECT count(*) FROM event"));
+    try testing.expectEqual(@as(i64, 1), try test_count(db, "SELECT count(*) FROM item"));
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(db, "SELECT count(*) FROM agent_message"),
+    );
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(db, "SELECT count(*) FROM policy_event"),
+    );
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'backend'"),
+    );
+    try testing.expectEqual(
+        @as(i64, 0),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'x-ymir/usage_totals'"),
+    );
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(
+            db,
+            "SELECT fork_seq FROM meta WHERE id = 's_cut' AND parent = 's_parent' " ++
+                "AND fork_item = 'i2' AND title = 'cut title' AND created = 50",
+        ),
+    );
+    const saved = try MessageLog.restore_usage(gpa, db);
+    try testing.expectEqual(@as(i64, 12), saved.input);
+    try testing.expectEqual(@as(i64, 3), saved.output);
+}
+
 test "host work: a client token resolves only its live generation, even after other slots fill" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
-    defer t.destroy();
     const first = try t.open_client(0);
     const second = try t.open_client(1);
-    t.clients[0].id = 1;
     t.clients[1].id = 2;
     const table = try testing.allocator.alloc(host.Client, 1002);
     defer testing.allocator.free(table);
