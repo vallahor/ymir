@@ -1480,7 +1480,8 @@ pub fn draw_field(
     }
     if (options.multiline and ctx.metrics.unit == .pixel and max_top > 0) {
         if (hit.target) |target| {
-            try scroll.VerticalBar.draw(ctx, try ctx.make_id(vbar_src, .none), "editor_vbar", target.box, .{
+            const draw_vbar_id = try ctx.make_id(vbar_src, .none);
+            try scroll.VerticalBar.draw(ctx, draw_vbar_id, "editor_vbar", target.box, .{
                 .offset = @floatFromInt(edit.top_line),
                 .view_height = @floatFromInt(lines),
                 .content_height = @floatFromInt(total_lines),
