@@ -908,7 +908,14 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
     for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
-        try testing.expect(std.mem.find(u8, desc, "tests{") == null);
+        try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
+        try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
+        try testing.expect(
+            std.mem.find(u8, desc, "stat{path}, procs{match?}, disk_free{path?}") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, desc, "no git/cat/sed/rg/find/ls/ps/df/jq/sleep") != null,
+        );
         try testing.expect(std.mem.find(u8, desc, "never tostring()") != null);
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);

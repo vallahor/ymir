@@ -590,27 +590,25 @@ pub const WORKFLOW_GUIDE =
 /// Direct variant (`PromptVariant.direct`): compact intro, fill-in-the-blank turn-saving
 /// recipes, Core 7 signatures, 1-line JIT discovery pointer, and compact role tails.
 pub const DIRECT_INTRO =
-    "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; use text()/print()/return to " ++
-    "emit output).\n" ++
-    "Reads parallelize automatically; effects run in order, stop on error, and are not " ++
-    "rolled back. Minimize turns: 1 call for a known edit, <=2 calls for multi-file work.";
+    "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; emit via text()/print()/return).\n" ++
+    "Reads parallelize; effects run in order, stop on error, and do not roll back. " ++
+    "Minimize turns: 1 call per known edit, <=2 for multi-file.";
 
 pub const DIRECT_PATTERNS_EDIT =
-    "\nRecipes (fill in and run in 1 call):\n" ++
-    "- Locate+Read (never guess paths): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
+    "\nRecipes (1 call):\n" ++
+    "- Locate+Read: local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "text(read{paths=g.qid}) -- or query{from=\"files\", where={path={contains=\"name\"}}}.\n" ++
-    "- Known-file Read+Edit: local r = read{path=p}; edit{path=p, lines={a,b}, " ++
+    "- Read+Edit: local r = read{path=p}; edit{path=p, lines={a,b}, " ++
     "replace=\"...\"}; -- or edits={{lines={a,b}, replace=\"...\"}, ...}.\n" ++
-    "- Confident Edit+Verify (lines already in context, or fresh from check{}/lint/compiler " ++
-    "error -> pass seen=true, do not re-read): edit{path=p, lines={a,b}, replace=\"...\", " ++
-    "seen=true}; local r = check{paths={p}}; text(r) -- skip check{} on docs/copy.\n" ++
+    "- Edit+Verify (lines in context/check/lint -> seen=true): edit{path=p, lines={a,b}, " ++
+    "replace=\"...\", seen=true}; local r = check{paths={p}}; text(r) -- skip on docs/copy.\n" ++
     "- Multi-file Replace+Test: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
-    "with=\"new\"}}, expect=N}; local r = run{cmd=\"...\", expect=\"any\"}; text(r.tail).\n" ++
-    "- Recover stopped script without replaying writes: resume{run=\"rN\", ...}.";
+    "with=\"new\"}}, expect=N}; local r = tests{names={\"...\"}}; text(r).\n" ++
+    "- Recover stopped script (applied writes stay): resume{run=\"rN\", ...}.";
 
 pub const DIRECT_PATTERNS_RO =
-    "\nRecipes (fill in and run in 1 call):\n" ++
-    "- Locate+Read (never guess paths): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
+    "\nRecipes (1 call):\n" ++
+    "- Locate+Read: local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "text(read{paths=g.qid}) -- or query{from=\"files\", where={path={contains=\"name\"}}}.\n" ++
     "- Batch Read+Filter: local r = read{paths={\"a.zig\",\"b.zig\"}}; filter in Lua and " ++
     "emit concise text().\n" ++
@@ -618,39 +616,43 @@ pub const DIRECT_PATTERNS_RO =
 
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
-    "- read{path|paths|qid, lines?={a,b}, symbol?|symbols?, outline?} -> " ++
-    "{path,first,last,total,lines,text|items}\n" ++
+    "- read{path|paths|qid, lines?={a,b}, tail?, json?, symbol?|symbols?, outline?} -> " ++
+    "{path,first,last,total,lines,text|items} (or lib:pkg/file)\n" ++
     "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
     "{rows,paths,qid,total,text}\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
-    "limit?} -> {rows,count,qid,text} (files column is path, not name)\n" ++
-    "- edit (2 separate modes, never mix lines/line with steps/find/with): " ++
-    "positional edit{path, lines={a,b}|line=N, replace|before|after, edits?, seen?} OR " ++
-    "replace edit{path|glob|paths|qid, steps={{find,with,regex?}}, expect=N}\n" ++
+    "limit?} -> {rows,count,qid,text} (files: path col, depth=1 lists dir)\n" ++
+    "- edit (never mix modes): positional edit{path, lines={a,b}|line=N, " ++
+    "replace|before|after, edits?, seen?} OR replace edit{path|glob|paths|qid, " ++
+    "steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, branch, switch, " ++
     "restore, reset)\n" ++
-    "- check{paths?={...}} -> {ok,report,items,text}\n" ++
-    "- run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} (builds/tests only)\n" ++
+    "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
+    "{ok,passed,failed,text}\n" ++
+    "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
     "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
     "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); [=[...]=].";
 
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
-    "- read{path|paths|qid, lines?={a,b}, symbol?|symbols?, outline?} -> " ++
-    "{path,first,last,total,lines,text|items}\n" ++
+    "- read{path|paths|qid, lines?={a,b}, tail?, json?, symbol?|symbols?, outline?} -> " ++
+    "{path,first,last,total,lines,text|items} (or lib:pkg/file)\n" ++
     "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
     "{rows,paths,qid,total,text}\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
-    "limit?} -> {rows,count,qid,text} (files column is path, not name)\n" ++
+    "limit?} -> {rows,count,qid,text} (files: path col, depth=1 lists dir)\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, branch)\n" ++
-    "- check{paths?={...}} -> {ok,report,items,text}\n" ++
-    "- run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} (builds/tests only)\n" ++
+    "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
+    "{ok,passed,failed,text}\n" ++
+    "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
     "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
     "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); [=[...]=].";
 pub const DIRECT_JIT =
-    "\nMore: help(\"topic\") and signature(\"name\") cover advanced helpers (tests, http, mcp, " ++
-    "expect, db, lessons).";
+    "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
+    "help(\"topic\")/signature(\"name\") for db, http, mcp, expect, lessons.";
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation: subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=} " ++
     "(managed worktree; pass query={{clone=r.qid}} or name target paths in task).\n" ++

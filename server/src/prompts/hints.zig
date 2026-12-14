@@ -436,15 +436,20 @@ pub const shell = struct {
     pub const GIT_WRITE_HINT =
         "hint: use git.<verb>{dir?, ...} (git.add, git.commit, git.push, ...) instead of " ++
         "git in run{}; signature(\"git\")";
-    pub const NativeRead = enum { find, grep, json, stat, disk };
+    pub const NativeRead = enum { find, ls, grep, json, stat, disk, procs, sleep, read };
 
     pub const NATIVE_READ_TEXT = std.enums.EnumArray(NativeRead, []const u8).init(.{
         .find = "hint: query{from=\"files\", path=..., glob=\"*.zig\"} lists files without run{}",
-        .grep = "hint: query{from=\"refs\", path=..., where={text={contains=...}}} " ++
+        .ls = "hint: query{from=\"files\", path=..., depth=1} lists a directory without run{}",
+        .grep = "hint: grep{pattern=..., path=..., glob=...} (or query{from=\"refs\", ...}) " ++
             "searches without run{}",
-        .json = "hint: query{from=\"json\", path=...} queries JSON without run{}",
+        .json = "hint: read{path=..., json=true} or query{from=\"json\", path=...} " ++
+            "reads JSON without run{}",
         .stat = "hint: stat{path=...} gives exists, kind, size and mtime_ns without run{}",
         .disk = "hint: disk_free{path=...} gives free_bytes and total_bytes without run{}",
+        .procs = "hint: procs{match=...} lists running processes without run{}",
+        .sleep = "hint: wait{seconds=N} waits without run{}",
+        .read = "hint: read{path=..., lines={a,b}} (or tail=N) reads files without run{}",
     });
 
     pub const Habit = enum { none, log_file, pipe_tail, echo_exit };

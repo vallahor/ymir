@@ -36,6 +36,10 @@ const ShellCommand = enum {
     jq,
     stat,
     df,
+    ls,
+    ps,
+    pgrep,
+    sleep,
     other,
 };
 const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
@@ -45,6 +49,10 @@ const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
     .{ "jq", .jq },
     .{ "stat", .stat },
     .{ "df", .df },
+    .{ "ls", .ls },
+    .{ "ps", .ps },
+    .{ "pgrep", .pgrep },
+    .{ "sleep", .sleep },
     .{ "tail", .tail },
     .{ "head", .head },
     .{ "cat", .cat },
@@ -154,25 +162,33 @@ pub const Shell = struct {
         failed: bool,
         checks: checks_config.Config,
     ) Allocator.Error![]const u8 {
-        var line = try shell.habit_line(io, arena, command);
+        const hab = try shell.habit_check(io, arena, command);
+        var line = hab.line;
         if (failed) return line;
         if (line.len == 0) line = try shell.runner_once(io, arena, command, checks);
         var nav = try bash_nav(arena, command);
         if (nav.len == 0) nav = try shell.git_write_once(io, arena, command);
         if (nav.len == 0) nav = try shell.git_read_once(io, arena, command);
-        if (nav.len == 0) nav = try shell.native_read_once(io, arena, command);
+        if (nav.len == 0 and hab.habit != .log_file) {
+            nav = try shell.native_read_once(io, arena, command);
+        }
         if (line.len == 0) return nav;
         if (nav.len == 0) return line;
         return std.mem.concat(arena, u8, &.{ line, "\n", nav });
     }
 
-    /// The habit line of `command`, once per kind; keeps the files it writes.
-    fn habit_line(
+    const HabitCheck = struct {
+        habit: Habit,
+        line: []const u8,
+    };
+
+    /// The habit kind and once-per-kind line of `command`; keeps the files it writes.
+    fn habit_check(
         shell: *Shell,
         io: Io,
         arena: Allocator,
         command: []const u8,
-    ) Allocator.Error![]const u8 {
+    ) Allocator.Error!HabitCheck {
         shell.mutex.lockUncancelable(io);
         defer shell.mutex.unlock(io);
         var logs: [LOGS_MAX][]const u8 = undefined;
@@ -194,9 +210,11 @@ pub const Shell = struct {
             shell.lens[slot] = @intCast(file.len);
             shell.next +%= 1;
         }
-        if (found.habit == .none or shell.shown.contains(found.habit)) return "";
+        if (found.habit == .none or shell.shown.contains(found.habit)) {
+            return .{ .habit = found.habit, .line = "" };
+        }
         shell.shown.insert(found.habit);
-        return HABIT_TEXT.get(found.habit);
+        return .{ .habit = found.habit, .line = HABIT_TEXT.get(found.habit) };
     }
 
     /// The runner line of `command`, once per shell.
@@ -427,7 +445,7 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
                 .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) },
             );
         },
-        .less, .wc, .awk, .echo, .git, .find, .fd, .rg, .jq, .stat, .df, .other => return "",
+        .less, .wc, .awk, .echo, .git, .find, .fd, .rg, .jq, .stat, .df, .ls, .ps, .pgrep, .sleep, .other => return "",
     }
 }
 
@@ -573,6 +591,37 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
     }
 }
 
+fn has_read_file_arg(cmd: ShellCommand, w: []const []const u8, seg: []const u8) bool {
+    if (std.mem.find(u8, seg, "<<") != null) return false;
+    switch (cmd) {
+        .cat => {
+            for (w[1..]) |arg| {
+                if (arg.len > 0 and !std.mem.startsWith(u8, arg, "-")) return true;
+            }
+            return false;
+        },
+        .head, .tail => {
+            var i: usize = 1;
+            while (i < w.len) : (i += 1) {
+                const arg = w[i];
+                if ((std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "-c")) and
+                    i + 1 < w.len)
+                {
+                    i += 1;
+                    continue;
+                }
+                if (arg.len > 0 and !std.mem.startsWith(u8, arg, "-")) return true;
+            }
+            return false;
+        },
+        .sed => {
+            return w.len >= 4 and std.mem.eql(u8, w[1], "-n") and
+                std.mem.endsWith(u8, w[2], "p") and !std.mem.startsWith(u8, w[3], "-");
+        },
+        else => return false,
+    }
+}
+
 /// The first shell wrapper in `command` that a native call or helper covers; null: none.
 pub fn native_read_of(arena: Allocator, command: []const u8) Allocator.Error!?NativeRead {
     var start: usize = 0;
@@ -580,15 +629,22 @@ pub fn native_read_of(arena: Allocator, command: []const u8) Allocator.Error!?Na
     var from_pipe = false;
     while (segments < PARTS_MAX) : (segments += 1) {
         const segment = split_end(command, start);
-        const w = try nav_words(arena, command[start..segment.end]);
+        const seg = command[start..segment.end];
+        const w = try nav_words(arena, seg);
         if (w.len > 0) switch (SHELL_COMMANDS.get(w[0]) orelse .other) {
             .find, .fd => return .find,
+            .ls => return .ls,
             .rg => return .grep,
             .grep => if (!from_pipe) return .grep,
             .jq => return .json,
             .stat => return .stat,
             .df => return .disk,
-            .tail, .head, .cat, .less, .wc, .sed, .awk, .echo, .git, .other => {},
+            .ps, .pgrep => return .procs,
+            .sleep => return .sleep,
+            .cat, .head, .tail, .sed => |c| if (!from_pipe and has_read_file_arg(c, w, seg)) {
+                return .read;
+            },
+            .less, .wc, .awk, .echo, .git, .other => {},
         };
         if (segment.width == 0) break;
         from_pipe = segment.width == 1 and command[segment.end] == '|';
@@ -680,6 +736,7 @@ fn segment_git_read(arena: Allocator, segment: []const u8) Allocator.Error!?GitR
 fn nav_words(arena: Allocator, segment: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
+    var skip_redir_target = false;
     while (i < segment.len and out.items.len < PARTS_MAX) {
         if (std.mem.findScalar(u8, " \t\r\n", segment[i]) != null) {
             i += 1;
@@ -723,7 +780,17 @@ fn nav_words(arena: Allocator, segment: []const u8) Allocator.Error![]const []co
                 },
             }
         }
-        if (redirect) continue;
+        if (redirect) {
+            if (word.items.len > 0) {
+                const last = word.items[word.items.len - 1];
+                if (last == '>' or last == '<') skip_redir_target = true;
+            }
+            continue;
+        }
+        if (skip_redir_target) {
+            skip_redir_target = false;
+            continue;
+        }
         if (out.items.len == 0 and assign) continue;
         if (word.items.len > 0) try out.append(arena, word.items);
     }
@@ -813,7 +880,7 @@ pub fn habit_of(
                             }
                         }
                     },
-                    .echo, .git, .find, .fd, .rg, .jq, .stat, .df, .other => {},
+                    .echo, .git, .find, .fd, .rg, .jq, .stat, .df, .ls, .ps, .pgrep, .sleep, .other => {},
                 }
             }
             if (habit == .log_file) continue;
@@ -1270,6 +1337,14 @@ test "shell hints: find, fd, rg, jq, stat and df name their native call once per
         .{ .command = "stat a.txt", .want = "" },
         .{ .command = "df -h .", .want = NATIVE_READ_TEXT.get(.disk) },
         .{ .command = "df -k", .want = "" },
+        .{ .command = "ls -la src", .want = NATIVE_READ_TEXT.get(.ls) },
+        .{ .command = "ls .", .want = "" },
+        .{ .command = "ps aux | grep zig", .want = NATIVE_READ_TEXT.get(.procs) },
+        .{ .command = "pgrep ymir-server", .want = "" },
+        .{ .command = "sleep 5", .want = NATIVE_READ_TEXT.get(.sleep) },
+        .{ .command = "sleep 1", .want = "" },
+        .{ .command = "cat notes.txt", .want = NATIVE_READ_TEXT.get(.read) },
+        .{ .command = "head -n 20 README.md", .want = "" },
         .{ .command = "make build", .want = "" },
     };
     for (cases) |case| {
@@ -1296,8 +1371,20 @@ test "shell hints: find, fd, rg, jq, stat and df name their native call once per
         try grep_shell.hint(io, arena, "rg foo src", false, .{}),
     );
     try testing.expectEqual(@as(?NativeRead, null), try native_read_of(arena, "make | grep error"));
+    try testing.expectEqual(@as(?NativeRead, null), try native_read_of(arena, "make | tail -20"));
+    try testing.expectEqual(@as(?NativeRead, null), try native_read_of(arena, "cat > notes.txt"));
+    try testing.expectEqual(
+        @as(?NativeRead, null),
+        try native_read_of(arena, "sed -i 's/a/b/' notes.txt"),
+    );
+    try testing.expectEqual(@as(?NativeRead, .read), try native_read_of(arena, "sed -n 1,20p run.sh"));
+    try testing.expectEqual(@as(?NativeRead, .read), try native_read_of(arena, "tail -n 10 app.log"));
+    try testing.expectEqual(@as(?NativeRead, .procs), try native_read_of(arena, "pgrep ymir"));
     // A word after the command is no command.
-    try testing.expectEqual(@as(?NativeRead, null), try native_read_of(arena, "echo find rg"));
+    try testing.expectEqual(
+        @as(?NativeRead, null),
+        try native_read_of(arena, "echo find rg ls ps sleep"),
+    );
 }
 
 test "shell hints: read-only git commands suggest query{} helpers once per subcommand" {
