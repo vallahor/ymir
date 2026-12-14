@@ -6055,6 +6055,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (details != .object) return lib.ret1(ev, text);
         const status = details.object.get("outcome") orelse return lib.ret1(ev, text);
         if (status == .string and std.meta.stringToEnum(Outcome, status.string) != null) {
+            if (ev.protected == 0) try record_last_call_text(runner, result.text);
             return lib.ret2(ev, NIL, text);
         }
         return lib.ret1(ev, text);
@@ -6079,7 +6080,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         u8,
         result.details_json,
         "{\"outcome\":\"timeout\"}",
-    )) return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
+    )) {
+        if (ev.protected == 0) try record_last_call_text(runner, result.text);
+        return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
+    }
     switch (helper) {
         .decision => {
             const details = if (result.details_json.len > 0)
@@ -8148,6 +8152,10 @@ fn record_last_call_value(
             if (tv.kind == .string) break :blk value.as_str(&ev.o, tv);
             break :blk "";
         },
+        .nil => if (vals.len >= 2 and vals[1].kind == .string)
+            value.as_str(&ev.o, vals[1])
+        else
+            "",
         else => "",
     };
     try record_last_call_text(runner, s);

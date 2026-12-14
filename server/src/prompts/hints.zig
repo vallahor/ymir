@@ -41,6 +41,12 @@ pub const codemode = struct {
         check_returns_tuple,
         string_lines_single_value,
         concat_boolean,
+        wait_mail_not_table,
+        skill_not_table,
+        decision_returns_tuple,
+        list_returns_tuple,
+        claim_returns_bool,
+        db_planner_entities,
     };
 
     pub const STATIC = std.enums.EnumArray(Static, []const u8).init(.{
@@ -132,6 +138,21 @@ pub const codemode = struct {
         .concat_boolean = "a boolean joins text with .. (\"ok=\" .. ok); this error means " ++
             "a nil: check the table fields (r.text / r.report) instead of unpacking " ++
             "multiple values.",
+        .wait_mail_not_table = "wait{mail=true} returns string | (nil, reason), not a table; " ++
+            "use local m, why = wait{mail=true}; text(m or why) (or bare wait{mail=true}).",
+        .skill_not_table = "skill{load=...} returns a status string (not a table) and " ++
+            "auto-outputs it; use bare skill{load=\"...\"} or local s = skill{load=\"...\"}; " ++
+            "text(s).",
+        .decision_returns_tuple = "decision{...} returns 2 values (id, text), not a table; " ++
+            "use local id, out = decision{...}; text(out).",
+        .list_returns_tuple = "subagent.list{} and agent.status{} return 2 values " ++
+            "(rows, text), not a table with .rows/.text; use local rows, out = " ++
+            "subagent.list{}; text(out).",
+        .claim_returns_bool = "claim{paths={...}} returns true (a boolean, not a table) and " ++
+            "raises if a path is busy; call claim{paths={...}} directly.",
+        .db_planner_entities = "backlog, requests, and lessons live in " ++
+            "query{from=\"backlog\"|\"requests\"|\"lessons\"}, not SQLite " ++
+            "db{name=\"planner\"} tables.",
     });
     pub const SPLIT_HINT =
         "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or " ++

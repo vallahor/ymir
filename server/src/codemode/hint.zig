@@ -329,6 +329,7 @@ pub fn hint_for(
             return prompts.STATIC.get(.no_io_os_require);
         }
     }
+    if (non_table_index_hint(code, msg)) |h| return h;
     // read{...}.lines: a text string's "lines" is string.lines, a function
     if (has(msg, "attempt to index a function value (field 'lines')") or has(
         msg,
@@ -418,6 +419,157 @@ pub fn hint_for(
         "attempt to call a nil value (global '",
     )) |name| return unknown_global_hint(arena, name, known);
     return "";
+}
+
+/// Hints for indexing non-table / multi-return helpers (`wait`, `skill`, `decision`,
+/// `subagent.list`, `agent.status`, `claim`) and for querying Ymir planner entities via `db{}`.
+fn non_table_index_hint(code: []const u8, msg: []const u8) ?[]const u8 {
+    // db{name="planner", sql="... backlog|requests|lessons ..."}
+    const is_db_ctx = has(code, "db{") or has(code, "db.query{") or has(msg, "db_query");
+    const is_db_err = has(msg, "no such table") or has(msg, "refused") or
+        has(msg, "not allowed") or has(msg, "db_query");
+    if (is_db_ctx and is_db_err and (has(code, "backlog") or has(code, "requests") or
+        has(code, "lessons") or has(msg, "backlog") or has(msg, "requests") or
+        has(msg, "lessons")))
+    {
+        return prompts.STATIC.get(.db_planner_entities);
+    }
+
+    const is_nil_index = has(msg, "attempt to index a nil value");
+    const is_str_index = has(msg, "attempt to index a string value") or
+        has(msg, "text has no field '");
+    const is_num_index = has(msg, "attempt to index a number value");
+    const is_bool_index = has(msg, "attempt to index a boolean value");
+    if (!is_nil_index and !is_str_index and !is_num_index and !is_bool_index) return null;
+
+    // 1. Direct nil provenance from the Lua VM (`X is nil: the result of <callee> at line N`).
+    if (is_nil_index or is_str_index) {
+        if (has(msg, "the result of wait ") or has(msg, "the result of wait{") or
+            has(msg, "the result of wait("))
+        {
+            return prompts.STATIC.get(.wait_mail_not_table);
+        }
+        if (has(msg, "the result of skill ") or has(msg, "the result of skill{") or
+            has(msg, "the result of skill("))
+        {
+            return prompts.STATIC.get(.skill_not_table);
+        }
+    }
+    if (is_nil_index or is_num_index or is_str_index) {
+        if (has(msg, "the result of decision ") or has(msg, "the result of decision{") or
+            has(msg, "the result of decision("))
+        {
+            return prompts.STATIC.get(.decision_returns_tuple);
+        }
+    }
+    if (is_nil_index) {
+        if (has(msg, "the result of subagent.list") or has(msg, "the result of agent.status")) {
+            return prompts.STATIC.get(.list_returns_tuple);
+        }
+    }
+
+    // 2. Local variable assignment match when `(local 'name')` is named in the error.
+    if (quoted_after(msg, "(local '")) |lname| {
+        if ((is_nil_index or is_str_index) and local_assigned_from(code, lname, "wait", true)) {
+            return prompts.STATIC.get(.wait_mail_not_table);
+        }
+        if ((is_nil_index or is_str_index) and local_assigned_from(code, lname, "skill", false)) {
+            return prompts.STATIC.get(.skill_not_table);
+        }
+        if ((is_nil_index or is_num_index or is_str_index) and
+            local_assigned_from(code, lname, "decision", false))
+        {
+            return prompts.STATIC.get(.decision_returns_tuple);
+        }
+        if (is_bool_index and local_assigned_from(code, lname, "claim", false)) {
+            return prompts.STATIC.get(.claim_returns_bool);
+        }
+        if (is_nil_index and (local_assigned_from(code, lname, "subagent.list", false) or
+            local_assigned_from(code, lname, "agent.status", false)))
+        {
+            return prompts.STATIC.get(.list_returns_tuple);
+        }
+    }
+
+    // 3. Fallback: inline indexing (`wait{mail=true}.text`, `skill{...}.text`, `claim{...}.ok`,
+    //    or `r.rows[1]` after `local r = subagent.list{}`).
+    if ((is_nil_index or is_str_index) and has_bare_wait_mail(code)) {
+        return prompts.STATIC.get(.wait_mail_not_table);
+    }
+    if ((is_nil_index or is_str_index) and has_bare_call(code, "skill")) {
+        return prompts.STATIC.get(.skill_not_table);
+    }
+    if ((is_nil_index or is_num_index or is_str_index) and has_bare_call(code, "decision")) {
+        return prompts.STATIC.get(.decision_returns_tuple);
+    }
+    if (is_bool_index and has_bare_call(code, "claim")) {
+        return prompts.STATIC.get(.claim_returns_bool);
+    }
+    if (is_nil_index and (has(code, "subagent.list") or has(code, "agent.status"))) {
+        return prompts.STATIC.get(.list_returns_tuple);
+    }
+    return null;
+}
+
+fn is_ident_char(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// True when `code` contains a bare call `callee{` or `callee(` (not preceded by `.` or ident).
+fn has_bare_call(code: []const u8, callee: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, code, pos, callee)) |at| : (pos = at + callee.len) {
+        if (at > 0 and (is_ident_char(code[at - 1]) or code[at - 1] == '.')) continue;
+        const after = std.mem.trimStart(u8, code[at + callee.len ..], " \t");
+        if (after.len > 0 and (after[0] == '{' or after[0] == '(')) return true;
+    }
+    return false;
+}
+
+/// True when `code` contains a bare `wait{...}` / `wait(...)` that is not a run-ids wait.
+fn has_bare_wait_mail(code: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, code, pos, "wait")) |at| : (pos = at + 4) {
+        if (at > 0 and (is_ident_char(code[at - 1]) or code[at - 1] == '.')) continue;
+        const after = std.mem.trimStart(u8, code[at + 4 ..], " \t");
+        if (after.len == 0 or (after[0] != '{' and after[0] != '(')) continue;
+        // Skip `wait{ids=...}` which returns a table.
+        const line_end = std.mem.findScalar(u8, after, '\n') orelse after.len;
+        const slice = after[0..line_end];
+        if (has(slice, "ids=") or has(slice, "ids =")) continue;
+        return true;
+    }
+    return false;
+}
+
+/// True when a line in `code` assigns local `lname` from `callee{` or `callee(`.
+/// When `skip_wait_ids` is true, ignores `wait{ids=...}` (which returns a table).
+fn local_assigned_from(
+    code: []const u8,
+    lname: []const u8,
+    callee: []const u8,
+    skip_wait_ids: bool,
+) bool {
+    var it = std.mem.splitScalar(u8, code, '\n');
+    while (it.next()) |line| {
+        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
+        // Ignore `==` comparisons.
+        if (eq + 1 < line.len and line[eq + 1] == '=') continue;
+        const lhs = std.mem.trim(u8, line[0..eq], " \t\r");
+        // Check that `lname` is the assigned name (`local m` or `m`).
+        const assigned = if (std.mem.startsWith(u8, lhs, "local "))
+            std.mem.trim(u8, lhs["local ".len..], " \t")
+        else
+            lhs;
+        if (!std.mem.eql(u8, assigned, lname)) continue;
+        const rhs = std.mem.trimStart(u8, line[eq + 1 ..], " \t");
+        if (!std.mem.startsWith(u8, rhs, callee)) continue;
+        const after = std.mem.trimStart(u8, rhs[callee.len..], " \t");
+        if (after.len == 0 or (after[0] != '{' and after[0] != '(')) continue;
+        if (skip_wait_ids and (has(after, "ids=") or has(after, "ids ="))) continue;
+        return true;
+    }
+    return false;
 }
 /// Other-language field names called on json.* or table.*.
 const TableFieldMethod = enum {
@@ -2808,4 +2960,105 @@ test "codemode hint: edit tag mismatch with expected does not trigger long brack
         "edit: end line 2 tag mismatch in a.zig (expected #bb, disk has #cc)",
     );
     try testing.expect(std.mem.find(u8, h, "long brackets") == null);
+}
+
+test "codemode hint: wait{mail=true} nil or string index gives dedicated non-table hint" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Nil return (timeout / no mail) with VM nil provenance.
+    const h_nil = try hint(
+        arena,
+        "local m = wait{mail=true}\ntext(m.text)",
+        "[string \"codemode\"]:2: attempt to index a nil value (local 'm')\n" ++
+            "m is nil: the result of wait at line 1",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        h_nil,
+        "local m, why = wait{mail=true}; text(m or why)",
+    ) != null);
+
+    // 2. Nil return with streamed empty code still matches via provenance.
+    const h_stream = try hint(
+        arena,
+        "",
+        "[string \"codemode\"]:2: attempt to index a nil value (local 'm')\n" ++
+            "m is nil: the result of wait at line 1",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        h_stream,
+        "local m, why = wait{mail=true}; text(m or why)",
+    ) != null);
+
+    // 3. String return (mail arrived) indexed as a table.
+    const h_str = try hint(
+        arena,
+        "local m = wait{mail=true}\ntext(m.text)",
+        "[string \"codemode\"]:2: attempt to index a string value (local 'm')",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        h_str,
+        "local m, why = wait{mail=true}; text(m or why)",
+    ) != null);
+
+    // 4. subagent.wait{ids=...} returns a table and must not trigger the mail wait hint.
+    const h_sub = try hint(
+        arena,
+        "local w = subagent.wait{ids={\"r1\"}}\ntext(w.missing.x)",
+        "[string \"codemode\"]:2: attempt to index a nil value (field 'missing')",
+    );
+    try testing.expect(std.mem.find(u8, h_sub, "wait{mail=true}") == null);
+}
+
+test "codemode hint: non-table helper indexing and planner db queries give targeted hints" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const h_skill = try hint(
+        arena,
+        "local s = skill{load=\"zig-lang\"}\ntext(s.text)",
+        "[string \"codemode\"]:2: attempt to index a string value (local 's')",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        h_skill,
+        "skill{load=...} returns a status string",
+    ) != null);
+
+    const h_dec = try hint(
+        arena,
+        "local d = decision{what=\"x\", why=\"y\", evidence=\"z\"}\ntext(d.text)",
+        "[string \"codemode\"]:2: attempt to index a number value (local 'd')",
+    );
+    try testing.expect(std.mem.find(u8, h_dec, "local id, out = decision{...}") != null);
+
+    const h_list = try hint(
+        arena,
+        "local r = subagent.list{}\ntext(r.rows[1])",
+        "[string \"codemode\"]:2: attempt to index a nil value (field 'rows')",
+    );
+    try testing.expect(std.mem.find(u8, h_list, "local rows, out = subagent.list{}") != null);
+
+    const h_claim = try hint(
+        arena,
+        "local c = claim{paths={\"a.zig\"}}\ntext(c.ok)",
+        "[string \"codemode\"]:2: attempt to index a boolean value (local 'c')",
+    );
+    try testing.expect(std.mem.find(u8, h_claim, "claim{paths={...}} returns true") != null);
+
+    const h_db = try hint(
+        arena,
+        "db{name=\"planner\", sql=\"SELECT * FROM backlog\"}",
+        "db_query: no such table: backlog",
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        h_db,
+        "query{from=\"backlog\"|\"requests\"|\"lessons\"}",
+    ) != null);
 }

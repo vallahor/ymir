@@ -618,73 +618,75 @@ pub const DIRECT_PATTERNS_RO =
 
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
-    "- read{path|paths|qid,lines?={a,b},tail?,json?|jsonl?,symbol?|symbols?,outline?} -> " ++
-    "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
+    "- read{path|paths|qid,lines?={a,b},tail?,json?,symbol?,outline?} -> " ++
+    "path:{content,text,lines,total}; paths:{items={{path,content,text}}}\n" ++
     "- grep{pattern|patterns,path?,glob?,regex?=true,context?,body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\",path?,where?," ++
-    "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
-    "- edit (no mix): edit{path,lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\"," ++
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
+    "\"lessons\",path?,where?,limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "- edit: edit{path,lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\"," ++
     "replace|before|after,edits?,seen?,force?} OR " ++
-    "edit{path|glob|paths|qid,steps={{find,with,regex?}},expect=N}\n" ++
+    "edit{path|glob|qid,steps={{find,with,regex?}},expect=N}\n" ++
     "- write{path,content}\n" ++
     "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
-    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, " ++
+    "log{limit?,grep?,range?,paths?,files?}, show{spec?|rev?,path?}, " ++
     "add{paths?|all?}, commit{message}, push, branch, switch, " ++
     "merge, cherry_pick, stash, restore, reset\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
+    "(builds/scripts; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep/py/node/rb/pl)\n" ++
     "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); " ++
-    "non-nil text/tail/rows/paths/lines/items " ++
-    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
+    "non-nil text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; text(r)/`.. r`). " ++
+    "Tables: read/grep/query/git/check/tests/run; non-table: wait->str|nil,why; skill->str. " ++
+    "Raw [=[...]=] ([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
-    "- read{path|paths|qid,lines?={a,b},tail?,json?|jsonl?,symbol?|symbols?,outline?} -> " ++
-    "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
+    "- read{path|paths|qid,lines?={a,b},tail?,json?,symbol?,outline?} -> " ++
+    "path:{content,text,lines,total}; paths:{items={{path,content,text}}}\n" ++
     "- grep{pattern|patterns,path?,glob?,regex?=true,context?,body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\",path?,where?," ++
-    "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
+    "\"lessons\",path?,where?,limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
     "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
-    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, branch\n" ++
+    "log{limit?,grep?,range?,paths?,files?}, show{spec?|rev?,path?}, branch\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
+    "(builds/scripts; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep/py/node/rb/pl)\n" ++
     "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); " ++
-    "non-nil text/tail/rows/paths/lines/items " ++
-    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
+    "non-nil text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; text(r)/`.. r`). " ++
+    "Tables: read/grep/query/git/check/tests/run; non-table: wait->str|nil,why; skill->str. " ++
+    "Raw [=[...]=] ([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
-    "\nMore: stat{path}, procs{match?}, disk_free{path?}, db{name,sql|schema}, wait{seconds=N}; " ++
-    "topics: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
+    "\nMore: stat{path}, procs{match?}, disk_free{path?}, db{name,sql|schema}; " ++
+    "help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
 pub const DIRECT_DELEGATE_MAIN =
-    "\nDelegation: subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=} " ++
-    "(managed worktree; pass query={{clone=r.qid}} or name target paths in task).\n" ++
+    "\nDelegation: subagent.code|fix|investigate|design|docs{task,accept={...},query|query_skip}" ++
+    "|review{of?=}|eval{of=} (worktree; query={{clone=r.qid}} or query_skip).\n" ++
     "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
     "Pipelines: workflow.start{name|code, args?}. Ask user: ask_user{question=\"...\"}.\n" ++
-    "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.";
+    "Child completions arrive as pushed mail (no polling or idle wait{mail=true}); " ++
+    "msg{to, text}; local m,why=wait{mail=true}.";
 pub const DIRECT_MAIN_RESTRICTED =
-    "\nCoordination: ask_user{question=\"...\"}; wait{mail=true}.";
+    "\nCoordination: ask_user{question=\"...\"}; local m,why=wait{mail=true}.";
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
-    "\nDelegation: run children via workflow.run{name|code, args?} using subagent.<verb>{} " ++
-    "(pass query={{clone=r.qid}} or name paths in task; reviews go to subagent.review{of?=}).\n" ++
+    "\nDelegation: workflow.run{name|code, args?} using " ++
+    "subagent.<verb>{task,accept={...},query|query_skip} " ++
+    "(query={{clone=r.qid}} or query_skip; reviews: subagent.review{of?=}).\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
-    "wait{mail=true}.\n" ++
-    "End work with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
+    "local m,why=wait{mail=true}.\n" ++
+    "End: done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
     "checks, red_green, git, not_checked).";
 
 pub const DIRECT_SUBAGENT_REPORT =
-    "\nCoordination: msg{to?=parent, text}; wait{mail=true}.\n" ++
-    "End work with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
+    "\nCoordination: msg{to?=parent, text}; local m,why=wait{mail=true}.\n" ++
+    "End: done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
     "checks, red_green, git, not_checked).";
 
 pub const DIRECT_SUBAGENT =
-    "\nCoordination: msg{to?=parent, text}; wait{mail=true}.";
+    "\nCoordination: msg{to?=parent, text}; local m,why=wait{mail=true}.";
 
 pub const DIRECT_ORACLE =
-    "\nCoordination: msg{to?=parent, text}; wait{mail=true}.";
+    "\nCoordination: msg{to?=parent, text}; local m,why=wait{mail=true}.";

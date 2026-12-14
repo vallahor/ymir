@@ -143,9 +143,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
         "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
         "with the text (resumed is its id)." },
-    .{ "wait", "wait{mail=true, seconds?:number, call?:integer} -> mail text, or nil and " ++
-        "the text after the time (untimed, default 30, max 120); call=N: only the answer to " ++
-        "your call #N. To wait for subagents, use subagent.wait{ids={...}, seconds?}." },
+    .{ "wait", "wait{mail=true, seconds?:number, call?:integer} -> string | (nil, reason), not " ++
+        "a table (use local m, why = wait{mail=true}; text(m or why), or bare wait{mail=true}; " ++
+        "untimed, default 30, max 120); call=N: only the answer to your call #N. " ++
+        "To wait for subagents, use subagent.wait{ids={...}, seconds?}." },
     .{ "changes", "changes{since?:cursor|ms, limit?:integer (max 50)} -> " ++
         "{items, cursor, cut, text}: commits, ended child runs, mail and checks in your " ++
         "subtree since your cursor, oldest first. Default calls advance the stored cursor " ++

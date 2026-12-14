@@ -954,6 +954,15 @@ test "codemode: bare skill{} auto-outputs status without duplicating explicit te
     try r.go("skill{load='missing', fail=true}", r.opts());
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "skill") != null);
+
+    // Indexing a data field on the returned string produces the dedicated non-table hint.
+    try r.go("local s = skill{load='zig-lang'}\ntext(s.ok)", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r.result.text,
+        "skill{load=...} returns a status string (not a table)",
+    ) != null);
 }
 
 test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {
@@ -4845,7 +4854,40 @@ test "codemode wait cap: the waits of one script stop at the cap; the next scrip
     try testing.expectEqual(3, slow.count);
     try testing.expect(!r.result.failed);
 }
+test "codemode wait{mail=true}: bare timeout auto-outputs reason and nil indexing gives hint" {
+    const TimeoutWait = struct {
+        fn call(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: helpers_module.Helper,
+            _: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            return .{ .text = "no mail in 30 s", .details_json = "{\"outcome\":\"timeout\"}" };
+        }
+    };
+    var dummy: u8 = 0;
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.io = testing.io;
+    o.coordination = .{ .context = &dummy, .call = TimeoutWait.call };
 
+    // Bare wait{mail=true} on timeout emits the reason text instead of "(no output)".
+    try r.go("wait{mail=true}", o);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("no mail in 30 s", r.result.text);
+
+    // Indexing the nil timeout result emits the dedicated wait{mail=true} hint.
+    try r.go("local m = wait{mail=true}\ntext(m.text)", o);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        r.result.text,
+        "local m, why = wait{mail=true}; text(m or why)",
+    ) != null);
+}
 test "codemode job bytes: a result past the limit stops the run before the script takes it" {
     var r: Run = .init();
     defer r.deinit();
