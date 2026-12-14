@@ -9885,6 +9885,102 @@ test "codemode edit: seen applies current lines across unread, changed, touched,
     try testing.expect(r_oob.is_error);
     try expect_has(r_oob.text, "exceed");
 }
+test "codemode edit: changed refusal guidance, before/after Retry syntax, and write->edit flow" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+
+    // 1. Improved .changed refusal explains why and gives concrete read{} and seen= recovery.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "refusal.zig",
+        .data = "r1\nr2\nr3\nr4\n",
+    });
+    _ = try tree.run("text(read{path='refusal.zig', lines={1, 4}})");
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "refusal.zig",
+        .data = "FMT1\nr2\nr3\nr4\n",
+    });
+    const r_ch = try tree.run("edit{path='refusal.zig', lines={2, 3}, replace='X2\\nX3'}");
+    try testing.expect(r_ch.is_error);
+    try expect_has(r_ch.text, "changed since last read");
+    try expect_has(r_ch.text, "write{}, a formatter, or run{} modified the file on disk");
+    try expect_has(r_ch.text, "read{path=\"refusal.zig\", lines={2, 3}}");
+    try expect_has(r_ch.text, "seen=\"lint\"|true on edit{}");
+
+    // 2. format_pos_refusal emits valid line=N syntax (not lines={a, b}) for after= and before=.
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "refusal.zig",
+        .data = "FMT2\nr2\nr3\nr4\n",
+    });
+    const r_after = try tree.run("edit{path='refusal.zig', line=3, after='INSERTED'}");
+    try testing.expect(r_after.is_error);
+    try expect_has(r_after.text, "Retry: edit{path=\"refusal.zig\", line=3, after=\"INSERTED\"}");
+    try testing.expect(std.mem.find(u8, r_after.text, "lines={3, 3}, after=") == null);
+    const r_after_retry = try tree.run(
+        "text(edit{path='refusal.zig', line=3, after='INSERTED'})",
+    );
+    try testing.expect(!r_after_retry.is_error);
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "refusal.zig",
+        .data = "FMT3\nr2\nr3\nINSERTED\nr4\n",
+    });
+    const r_before = try tree.run("edit{path='refusal.zig', line=2, before='PRE'}");
+    try testing.expect(r_before.is_error);
+    try expect_has(r_before.text, "Retry: edit{path=\"refusal.zig\", line=2, before=\"PRE\"}");
+    try testing.expect(std.mem.find(u8, r_before.text, "lines={2, 2}, before=") == null);
+    const r_before_retry = try tree.run(
+        "text(edit{path='refusal.zig', line=2, before='PRE'})",
+    );
+    try testing.expect(!r_before_retry.is_error);
+    const after_ins = try tree.run("text(read{path='refusal.zig', whole=true})");
+    try testing.expectEqualStrings("FMT3\nPRE\nr2\nr3\nINSERTED\nr4\n", after_ins.text);
+
+    // Out-of-bounds after= also emits line=<clamped> rather than lines={a, b}.
+    const r_oob_after = try tree.run("edit{path='refusal.zig', line=99, after='TAIL'}");
+    try testing.expect(r_oob_after.is_error);
+    try expect_has(r_oob_after.text, "Retry: edit{path=\"refusal.zig\", line=6, after=\"TAIL\"}");
+
+    // 3. Whole-file write{path, content=...} updates read_history (.edit_only) so follow-up
+    //    positional edit{} succeeds without spurious changed/unread errors, while read{} still
+    //    returns full lines and subsequent external edits are still caught.
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "written.zig", .data = "old1\nold2\n" });
+    _ = try tree.run("text(read{path='written.zig', lines={1, 2}})");
+    const w_whole = try tree.run("write{path='written.zig', content='w1\\nw2\\nw3\\n'}");
+    try testing.expect(!w_whole.is_error);
+    const e_after_write = try tree.run("text(edit{path='written.zig', line=2, replace='W2'})");
+    try testing.expect(!e_after_write.is_error);
+    try testing.expect(std.mem.find(u8, e_after_write.text, "changed since last read") == null);
+    try testing.expect(std.mem.find(u8, e_after_write.text, "not previously read") == null);
+    const chk_written = try tree.run("text(read{path='written.zig', whole=true})");
+    try testing.expectEqualStrings("w1\nW2\nw3\n", chk_written.text);
+
+    // Fresh whole-file write followed by read{} must not dedup as "unchanged since call".
+    const w_fresh = try tree.run("write{path='written.zig', content='n1\\nn2\\nn3\\n'}");
+    try testing.expect(!w_fresh.is_error);
+    const r_after_write = try tree.run("text(read{path='written.zig'})");
+    try testing.expect(!r_after_write.is_error);
+    try testing.expect(std.mem.find(u8, r_after_write.text, "unchanged since call") == null);
+    try expect_has(r_after_write.text, "  1\tn1\n  2\tn2\n  3\tn3\n");
+
+    // External modification after whole-file write{} still refuses with changed since last read.
+    const w_ext = try tree.run("write{path='written.zig', content='k1\\nk2\\nk3\\n'}");
+    try testing.expect(!w_ext.is_error);
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "written.zig", .data = "EXT1\nk2\nk3\n" });
+    const e_ext = try tree.run("edit{path='written.zig', line=2, replace='K2'}");
+    try testing.expect(e_ext.is_error);
+    try expect_has(e_ext.text, "changed since last read");
+
+    // 4. write{path, append=...} invalidates without authorizing the newly appended lines.
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "appended.zig", .data = "a1\na2\n" });
+    _ = try tree.run("text(read{path='appended.zig', lines={1, 2}})");
+    const w_app = try tree.run("write{path='appended.zig', append='a3\\n'}");
+    try testing.expect(!w_app.is_error);
+    const e_app = try tree.run("edit{path='appended.zig', line=3, replace='A3'}");
+    try testing.expect(e_app.is_error);
+    try expect_has(e_app.text, "changed since last read");
+}
 test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, and taint guard" {
     var tree: GrepTree = undefined;
     try tree.init();

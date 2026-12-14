@@ -526,9 +526,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "(unified options). Bare read{path} reads whole file up to 800 lines." },
     .{ "edit", "edit{path, lines={a,b}, replace=...} after a read; line=N with before|after " ++
         "inserts; edits={...} applies disjoint ranges bottom-up (highest lines first, same " ++
-        "snapshot). Pass seen=true|\"lint\" (top-level or per item) when lines come from " ++
-        "lint/check/diff (uses current disk lines, no remap). After an edit/check without " ++
-        "re-reading, only lines before earlier edits keep original numbers. edit{path:string, " ++
+        "snapshot). write{}, formatters (zig fmt), and file-modifying run{} invalidate prior " ++
+        "read{} snapshots: re-read target lines (read{path, lines={a,b}}) before edit{}, or " ++
+        "pass seen=true|\"lint\" (e.g. edit{path=p, lines={a,b}, replace=..., seen=true}, " ++
+        "top-level or per item) when lines come from fresh check/compiler/lint/diff output " ++
+        "(uses current disk lines, no remap). After an edit/check without re-reading, only " ++
+        "lines before earlier edits keep original numbers. edit{path:string, " ++
         "lines:{a,b}, replace:string, seen?:boolean|string, dry?:boolean} | edit{path:string, " ++
         "line:integer, last?:integer, before|after|replace:string, seen?:boolean|string, " ++
         "dry?:boolean} | edit{path:string, edits:{{lines:{a,b}, replace:string, " ++

@@ -829,6 +829,8 @@ const Runner = struct {
     bash_purpose: catalog_module.BashPurpose = .tool,
     /// A helper's own tool call runs: StartOptions.helper.
     helper_call: bool = false,
+    /// An internal edit helper (`unified_edit` / `replace`) is rewriting a file via `.write`.
+    internal_write: bool = false,
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
@@ -1103,6 +1105,62 @@ fn invalidate_read_path(runner: *Runner, raw_path: []const u8) Allocator.Error!v
     store.read_history.invalidate(canonical);
 }
 
+fn write_is_whole_content(arena: Allocator, args_json: []const u8) bool {
+    const WriteKey = enum { content, append };
+    if (args_json.len == 0) return false;
+    var scanner: std.json.Scanner = .initCompleteInput(arena, args_json);
+    if ((scanner.next() catch return false) != .object_begin) return false;
+    var has_content = false;
+    var has_append = false;
+    while (true) {
+        const key_tok = scanner.next() catch return false;
+        switch (key_tok) {
+            .object_end => break,
+            .string => |key| {
+                if (std.meta.stringToEnum(WriteKey, key)) |field| switch (field) {
+                    .content => has_content = true,
+                    .append => has_append = true,
+                };
+                scanner.skipValue() catch return false;
+            },
+            else => return false,
+        }
+    }
+    return has_content and !has_append;
+}
+
+/// Records the full line range of a whole-file `write{path, content=...}` in `read_history`
+/// with `.edit_only` scope so immediate follow-up `edit{}` calls do not trigger spurious
+/// `changed since last read` refusals while subsequent `read{}` calls still return full lines.
+fn record_whole_write_read(runner: *Runner, raw_path: []const u8) Allocator.Error!void {
+    if (raw_path.len == 0 or runner.options.root.len == 0) return;
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse return;
+    const io = runner.options.io orelse return;
+    var scratch_state: std.heap.ArenaAllocator = .init(store_gpa);
+    defer scratch_state.deinit();
+    const id = (try unified_read.load_file_identity(
+        scratch_state.allocator(),
+        io,
+        runner.options.root,
+        raw_path,
+    )) orelse return;
+    const total: u32 = @intCast(id.lines.len);
+    if (total == 0) return;
+    const call_num = if (runner.read_call_num > 0) runner.read_call_num else 1;
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    try store.read_history.record_shown_scoped(
+        store_gpa,
+        id.canonical_path,
+        id.bytes,
+        id.mtime_ns,
+        total,
+        call_num,
+        &.{.{ .first = 1, .last = total }},
+        .edit_only,
+    );
+}
 fn invalidate_all_reads(runner: *Runner) void {
     const store = runner.options.session_store orelse return;
     const io = runner.options.io orelse return;
@@ -4830,6 +4888,9 @@ fn record_nested(
     };
     if (is_write and !result.failed) {
         try invalidate_read_path(runner, call.path);
+        if (!runner.internal_write and write_is_whole_content(runner.arena, args_json)) {
+            try record_whole_write_read(runner, call.path);
+        }
     }
     const patch = if (target.is_patch() and !result.failed)
         try details_patch(arena, result.details_json)
@@ -5275,10 +5336,30 @@ const Link = struct {
         return if (why.len > 0) why else "claim did not grant the paths";
     }
 
-    fn write_replacement(context: *anyopaque, arena: Allocator, path: []const u8, content: []const u8) LuaFailure![]const u8 {
+    fn write_replacement(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        content: []const u8,
+    ) LuaFailure![]const u8 {
         const link: *Link = @ptrCast(@alignCast(context));
-        const args = try std.json.Stringify.valueAlloc(arena, .{ .content = content, .path = path }, .{});
-        const result = try nested_call(link.ev, link.runner, .{ .builtin = .write }, args, false, link.effect_of(.write), .ok);
+        const previous_internal = link.runner.internal_write;
+        link.runner.internal_write = true;
+        defer link.runner.internal_write = previous_internal;
+        const args = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .content = content, .path = path },
+            .{},
+        );
+        const result = try nested_call(
+            link.ev,
+            link.runner,
+            .{ .builtin = .write },
+            args,
+            false,
+            link.effect_of(.write),
+            .ok,
+        );
         return if (result.failed) result.text else "";
     }
 
@@ -5378,6 +5459,9 @@ const Link = struct {
         content: []const u8,
     ) LuaFailure![]const u8 {
         const link: *Link = @ptrCast(@alignCast(context));
+        const previous_internal = link.runner.internal_write;
+        link.runner.internal_write = true;
+        defer link.runner.internal_write = previous_internal;
         const args = try std.json.Stringify.valueAlloc(
             arena,
             .{ .path = path, .content = content },
@@ -10795,7 +10879,7 @@ fn format_pos_refusal(
     id: unified_read.FileIdentity,
     req_first: u32,
     req_last: u32,
-    op_name: []const u8,
+    op: PosEditOp,
     op_text: []const u8,
 ) Allocator.Error![]const u8 {
     const total: u32 = @intCast(id.lines.len);
@@ -10832,19 +10916,33 @@ fn format_pos_refusal(
             }
         }
     }
+    const op_name: []const u8 = @tagName(op);
     const quoted = try format_lua_quoted(arena, op_text);
     const retry_a = if (clamped_first > 0) clamped_first else 1;
     const retry_b = if (clamped_last >= retry_a) clamped_last else retry_a;
-    if (clamped_first > 0 and !win.truncated) {
-        w.print(
-            "Retry: edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
+    const retry_edit = switch (op) {
+        .replace => try std.fmt.allocPrint(
+            arena,
+            "edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
             .{ raw_path, retry_a, retry_b, op_name, quoted },
-        ) catch return error.OutOfMemory;
+        ),
+        .before => try std.fmt.allocPrint(
+            arena,
+            "edit{{path=\"{s}\", line={d}, {s}={s}}}",
+            .{ raw_path, retry_a, op_name, quoted },
+        ),
+        .after => try std.fmt.allocPrint(
+            arena,
+            "edit{{path=\"{s}\", line={d}, {s}={s}}}",
+            .{ raw_path, retry_b, op_name, quoted },
+        ),
+    };
+    if (clamped_first > 0 and !win.truncated) {
+        w.print("Retry: {s}", .{retry_edit}) catch return error.OutOfMemory;
     } else {
         w.print(
-            "Retry: text(read{{path=\"{s}\", lines={{{d}, {d}}}}}); " ++
-                "edit{{path=\"{s}\", lines={{{d}, {d}}}, {s}={s}}}",
-            .{ raw_path, retry_a, retry_b, raw_path, retry_a, retry_b, op_name, quoted },
+            "Retry: text(read{{path=\"{s}\", lines={{{d}, {d}}}}}); {s}",
+            .{ raw_path, retry_a, retry_b, retry_edit },
         ) catch return error.OutOfMemory;
     }
     return out.written();
@@ -11173,12 +11271,17 @@ fn prepare_single_file_edit(
                             id,
                             first,
                             last,
-                            op_name,
+                            op,
                             op_text,
                         ),
                     );
                 },
                 .changed => {
+                    const read_first: u32 = if (total == 0) 1 else @min(@max(first, 1), total);
+                    const read_last: u32 = if (total == 0)
+                        read_first
+                    else
+                        @min(@max(last, read_first), total);
                     return eval.throw_at_caller(
                         ev,
                         try format_pos_refusal(
@@ -11187,14 +11290,17 @@ fn prepare_single_file_edit(
                             try std.fmt.allocPrint(
                                 ev.arena,
                                 "edit: {s} changed since last read " ++
-                                    "(re-read, or pass seen=\"lint\"|true with current lines)",
-                                .{id.display_path},
+                                    "(write{{}}, a formatter, or run{{}} modified the file on " ++
+                                    "disk; re-read with read{{path=\"{s}\", lines={{{d}, " ++
+                                    "{d}}}}}, or pass seen=\"lint\"|true on edit{{}} if lines " ++
+                                    "come from current check/lint output)",
+                                .{ id.display_path, raw_path, read_first, read_last },
                             ),
                             raw_path,
                             id,
                             first,
                             last,
-                            op_name,
+                            op,
                             op_text,
                         ),
                     );
@@ -11224,7 +11330,7 @@ fn prepare_single_file_edit(
                     id,
                     eff_first,
                     eff_last,
-                    op_name,
+                    op,
                     op_text,
                 ),
             );

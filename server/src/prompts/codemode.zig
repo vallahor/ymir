@@ -113,12 +113,15 @@ const FILES_WRITE =
     "edit{path, line=N, before|after=...} | edit{path, edits={{lines={a,b}, replace=...}, " ++
     "{line=N, before|after=...}}} (inclusive lines from read{}; validated before the file is " ++
     "written; edits={...} applies disjoint ranges bottom-up against the same snapshot, highest " ++
-    "lines first). If lines come from lint/check/diff rather than read{}, pass " ++
-    "seen=\"lint\"|true (top-level or per item) to apply to current disk lines without " ++
-    "remapping. After an edit or check without re-reading, only lines before earlier edits " ++
-    "keep their original numbers; re-read changed/later lines or pass seen=\"check\"|true " ++
-    "with current lines. Multi-file: edit{glob|paths|qid, find, with, regex?, kinds?, " ++
-    "steps?, expect?}; write{path, content|append}. Never guess unread lines.\n";
+    "lines first). write{}, formatters (e.g. zig fmt), and any run{} command that modifies a " ++
+    "file invalidate prior read{} snapshots: re-read target lines (read{path, lines={a,b}}) " ++
+    "before edit{}, or pass seen=true|\"lint\" (e.g. edit{path=p, lines={a,b}, replace=..., " ++
+    "seen=true}, top-level or per item) when lines come from fresh check/compiler/lint/diff " ++
+    "output (applies to current disk lines without remapping). After an edit or check without " ++
+    "re-reading, only lines before earlier edits keep their original numbers; re-read " ++
+    "changed/later lines or pass seen=\"check\"|true with current lines. Multi-file: " ++
+    "edit{glob|paths|qid, find, with, regex?, kinds?, steps?, expect?}; " ++
+    "write{path, content|append}. Never guess unread lines.\n";
 const QUERY_LINE =
     "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
     "limit?, format?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|" ++
@@ -175,10 +178,12 @@ const FILES_LEAN_READ =
 const FILES_LEAN_WRITE =
     ". MUST: after reading, edit by position (inclusive lines from read{}; validated before " ++
     "write). edits={...} applies disjoint ranges bottom-up (highest lines first, same " ++
-    "snapshot). For lines from lint/check/diff (not read{}), pass seen=\"lint\"|true " ++
-    "(current disk lines, no remap). After edit/check without re-reading, only lines before " ++
-    "earlier edits keep original numbers; re-read changed/later lines or pass " ++
-    "seen=\"check\"|true. Never guess unread lines.\n";
+    "snapshot). write{}, formatters (zig fmt), and file-modifying run{} invalidate prior " ++
+    "read{} snapshots: re-read (read{path, lines={a,b}}) before edit{}, or pass " ++
+    "seen=\"lint\"|true (e.g. edit{path=p, lines={a,b}, replace=..., seen=true}) for fresh " ++
+    "check/lint/diff lines (current disk lines, no remap). After edit/check without " ++
+    "re-reading, only lines before earlier edits keep original numbers; re-read " ++
+    "changed/later lines or pass seen=\"check\"|true. Never guess unread lines.\n";
 const QUERY_LEAN =
     "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
     "limit?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|contains|like|" ++
