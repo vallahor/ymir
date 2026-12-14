@@ -28,6 +28,9 @@ pub const pacing = @import("pacing.zig");
 pub const process_metrics = @import("process_metrics.zig");
 pub const apple_speech = @import("apple_speech.zig");
 pub const a11y_platform = @import("a11y_platform.zig");
+pub const UpdateCheck = @import("UpdateCheck.zig");
+pub const ScratchWatch = @import("ScratchWatch.zig");
+pub const dictation_state = @import("dictation_state.zig");
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
     _ = font;
@@ -61,4 +64,7 @@ test {
     _ = apple_speech;
     _ = a11y_platform;
     _ = @import("a11y_platform_test.zig");
+    _ = UpdateCheck;
+    _ = ScratchWatch;
+    _ = dictation_state;
 }
