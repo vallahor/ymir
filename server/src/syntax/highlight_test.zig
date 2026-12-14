@@ -922,7 +922,8 @@ test "syntax highlight: enrich_item_json fast-path skips already-enriched and no
     defer highlighter.deinit();
 
     const user_json =
-        "{\"id\":\"i1\",\"kind\":\"user_message\",\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\"}}";
+        "{\"id\":\"i1\",\"kind\":\"user_message\"," ++
+        "\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\"}}";
     const user_out = try highlight.enrich_item_json(&highlighter, arena, user_json);
     try testing.expectEqual(user_json.ptr, user_out.ptr);
 
@@ -938,7 +939,8 @@ test "syntax highlight: enrich_item_json fast-path skips already-enriched and no
     try testing.expectEqual(already_hl.ptr, already_out.ptr);
 
     const fenced_agent =
-        "{\"id\":\"i4\",\"kind\":\"agent_message\",\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\"}}";
+        "{\"id\":\"i4\",\"kind\":\"agent_message\"," ++
+        "\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\"}}";
     const enriched = try highlight.enrich_item_json(&highlighter, arena, fenced_agent);
     try testing.expect(std.mem.find(u8, enriched, "\"x-ymir/highlight\"") != null);
 }
