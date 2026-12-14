@@ -617,13 +617,19 @@ pub fn classify_policy(raw_fields: PolicyFields) PolicySpec {
                 else => {},
             },
             .mode => |m| {
-                const escalate = (fields.verb == .reset and std.mem.eql(u8, m, "hard")) or
-                    (fields.verb == .push and (std.mem.eql(u8, m, "force_with_lease") or
-                        std.mem.eql(u8, m, "delete")));
+                const escalate = switch (fields.verb) {
+                    .reset => std.meta.stringToEnum(ResetMode, m) == .hard,
+                    .push => switch (std.meta.stringToEnum(PushMode, m) orelse .normal) {
+                        .force_with_lease, .delete => true,
+                        .normal, .tags => false,
+                    },
+                    else => false,
+                };
                 if (fields.mode.len == 0 or escalate) fields.mode = m;
             },
             .action => |a| {
-                const escalate = fields.verb == .branch and std.mem.eql(u8, a.action, "delete");
+                const escalate = fields.verb == .branch and
+                    std.meta.stringToEnum(BranchAction, a.action) == .delete;
                 if (fields.action.len == 0 or escalate) fields.action = a.action;
             },
             .refused_hint => {
