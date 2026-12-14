@@ -30,7 +30,7 @@ const EMPTY_RECENT = 8;
 const UNFILTERED_RECENT = 5;
 /// Row height for project, session, and worktree items, in logical px.
 const PALETTE_ROW = 30;
-/// Maximum width of the main content column (prompt card, recent sessions, worktrees), in logical px.
+/// Maximum width of the main content column (card, sessions, worktrees), in logical px.
 pub const RECENT_WIDTH_MAX: f32 = 640;
 const PROJECTS_COL_WIDTH: f32 = 240;
 const MAIN_COL_MIN_WIDTH: f32 = 340;
@@ -587,7 +587,7 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
     }
     const start_busy = prompt.busy or prompt.start_phase != .idle;
 
-    // Unified elevated Start Card: deferred prompt input on top, model/access + start actions below.
+    // Unified elevated Start Card: deferred prompt on top, model/access and start actions below.
     // Typing creates no session or runner until Enter or Start (lesson 128).
     {
         var card = try inner.begin(ctx, div().at(@src()).tag("home_start_card").flex_col()

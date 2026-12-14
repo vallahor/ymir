@@ -6014,7 +6014,14 @@ pub const App = struct {
                 const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
                 const underlined = before == null and !app.btw_active() and empty and
                     center.timeline_lines > center.flow_lines;
-                if (try diff_view.main_strip(&app.diff, ctx, sizes, app, underlined, center.width)) {
+                if (try diff_view.main_strip(
+                    &app.diff,
+                    ctx,
+                    sizes,
+                    app,
+                    underlined,
+                    center.width,
+                )) {
                     if (!app.panels.shown(.right)) app.toggle_side(.right);
                 }
                 try frame_layout.pane_body_begin(ctx, @src(), !underlined);

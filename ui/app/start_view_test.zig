@@ -162,8 +162,8 @@ test "start view: the recent list is centred and a long title ends with an ellip
                 return error.NoBox;
             try testing.expectApproxEqAbs(middle, box.center().x, 1);
         }
-        const search = ctx.box_of(ctx.find_tag("home_session_search") orelse return error.NoTag) orelse
-            return error.NoBox;
+        const search_id = ctx.find_tag("home_session_search") orelse return error.NoTag;
+        const search = ctx.box_of(search_id) orelse return error.NoBox;
         const cont = ctx.box_of(ctx.find_tag("continue_last") orelse return error.NoTag) orelse
             return error.NoBox;
         const row = ctx.box_of(ctx.find_tag("start_session_0") orelse return error.NoTag) orelse
