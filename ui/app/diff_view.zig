@@ -395,13 +395,17 @@ pub const DiffView = struct {
     dock_views: ymui.Id = .none,
     /// Horizontal scroll state of the center tab strip when tabs overflow.
     center_tabs_scroll: @import("tabs.zig").StripScroll = .{},
+    /// Horizontal scroll state of the right panel tab strip when tabs overflow.
+    panel_tabs_scroll: @import("tabs.zig").StripScroll = .{},
+    /// User-ordered right panel tabs (pinned first, then unpinned).
+    panel_tab_order: [PANEL_TABS_MAX]PanelTabEntry = undefined,
+    panel_tab_order_len: u8 = 0,
     files_list: std.ArrayList(File) = .empty,
     files: []File = &.{},
     count: u32 = 0,
     paths_buf: std.ArrayList(u8) = .empty,
     paths: []u8 = &.{},
     paths_len: u32 = 0,
-    /// Set of `File.content_hash` entries marked viewed; survives reload when patch is unchanged.
     viewed_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     head_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
     head_len: u8 = 0,
@@ -1025,12 +1029,57 @@ pub fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
-fn subagent_menu(
+const PANEL_TABS_MAX: usize = 2 + TerminalTabs.TABS_MAX;
+
+const PanelTabKind = union(enum) {
+    surface,
+    file,
+    terminal: TerminalTabs.Id,
+
+    fn eql(a: PanelTabKind, b: PanelTabKind) bool {
+        return switch (a) {
+            .surface => b == .surface,
+            .file => b == .file,
+            .terminal => |id| switch (b) {
+                .terminal => |other| id == other,
+                else => false,
+            },
+        };
+    }
+};
+
+const PanelTabEntry = struct {
+    kind: PanelTabKind,
+    pinned: bool = false,
+};
+
+const TabMenuAction = enum {
+    none,
+    pin,
+    move_start,
+    move_end,
+    close,
+    close_others,
+    close_right,
+};
+
+const TabMenuOptions = struct {
+    pinned: bool = false,
+    can_pin: bool = true,
+    can_move_start: bool = false,
+    can_move_end: bool = false,
+    can_close: bool = true,
+    can_close_others: bool = false,
+    can_close_right: bool = false,
+    pin_tag: []const u8 = "subagent_pin",
+};
+
+fn tab_context_menu(
     view: *DiffView,
     ctx: *Context,
     id: ymui.Id,
-    pinned: bool,
-) Error!bool {
+    opts: TabMenuOptions,
+) Error!TabMenuAction {
     if (ctx.target_of(id)) |target| for (ctx.frame_events()) |*event| {
         if (event.data != .mouse or ctx.match(event, target, @src()) != .yes) continue;
         const mouse = event.data.mouse;
@@ -1041,21 +1090,77 @@ fn subagent_menu(
         ctx.refresh(@src());
     };
     var open = view.launcher == .subagent and view.subagent_menu_owner == id;
-    const items = [_]ymui.Menu.Item{.{
-        .label = if (pinned) "Unpin tab" else "Pin tab",
-        .tag = "subagent_pin",
-        .icon = .oct_pin,
-    }};
+    var items: [7]ymui.Menu.Item = undefined;
+    var actions: [7]TabMenuAction = undefined;
+    var count: usize = 0;
+    if (opts.can_pin) {
+        items[count] = .{
+            .label = if (opts.pinned) "Unpin tab" else "Pin tab",
+            .tag = opts.pin_tag,
+            .icon = .oct_pin,
+        };
+        actions[count] = .pin;
+        count += 1;
+    }
+    items[count] = .{
+        .label = "Move to start",
+        .tag = "tab_move_start",
+        .disabled = !opts.can_move_start,
+    };
+    actions[count] = .move_start;
+    count += 1;
+    items[count] = .{
+        .label = "Move to end",
+        .tag = "tab_move_end",
+        .disabled = !opts.can_move_end,
+    };
+    actions[count] = .move_end;
+    count += 1;
+    items[count] = .{ .kind = .separator };
+    actions[count] = .none;
+    count += 1;
+    items[count] = .{
+        .label = "Close tab",
+        .tag = "tab_close",
+        .disabled = !opts.can_close,
+    };
+    actions[count] = .close;
+    count += 1;
+    items[count] = .{
+        .label = "Close other tabs",
+        .tag = "tab_close_others",
+        .disabled = !opts.can_close_others,
+    };
+    actions[count] = .close_others;
+    count += 1;
+    items[count] = .{
+        .label = "Close tabs to right",
+        .tag = "tab_close_right",
+        .disabled = !opts.can_close_right,
+    };
+    actions[count] = .close_right;
+    count += 1;
+
     const result = try ymui.Menu.new().tag("view_menu").key(.{ .number = @backingInt(id) })
-        .show(ctx, @src(), id, &open, &items);
+        .show(ctx, @src(), id, &open, items[0..count]);
     if (!open and view.launcher == .subagent and view.subagent_menu_owner == id) {
         view.launcher = .closed;
     }
-    return result.picked != null;
+    if (result.picked) |picked| return actions[picked];
+    return .none;
 }
 
 /// What a click on a subagent tab or its menu does.
-const TabAction = enum { none, select, close, pin };
+const TabAction = enum {
+    none,
+    select,
+    close,
+    pin,
+    move_start,
+    move_end,
+    close_others,
+    close_right,
+};
 
 pub fn main_strip(
     view: *DiffView,
@@ -1292,7 +1397,14 @@ pub fn main_strip(
         var title_buf: [subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
         var label_buf: [SUBAGENT_TAB_BYTES_MAX]u8 = undefined;
         const pinned = app.subagent_tab_pinned(subagent);
-        const pin = try subagent_menu(view, ctx, ids[i], pinned);
+        const menu_act = try tab_context_menu(view, ctx, ids[i], .{
+            .pinned = pinned,
+            .can_move_start = app.subagents.destination(subagent, 0) != subagent,
+            .can_move_end = app.subagents.destination(subagent, sub_count) != subagent,
+            .can_close = true,
+            .can_close_others = sub_count > 1,
+            .can_close_right = subagent + 1 < sub_count,
+        });
         {
             var tree = elements.open(ctx);
             defer tree.close();
@@ -1310,10 +1422,18 @@ pub fn main_strip(
                 .drag = .horizontal,
             }).with_id(ids[i]).tag(tag));
         }
-        const result: TabAction = if (pin) .pin else switch (Tab.action(ctx, ids[i])) {
-            .none => .none,
-            .select => .select,
+        const result: TabAction = switch (menu_act) {
+            .pin => .pin,
+            .move_start => .move_start,
+            .move_end => .move_end,
             .close => .close,
+            .close_others => .close_others,
+            .close_right => .close_right,
+            .none => switch (Tab.action(ctx, ids[i])) {
+                .none => .none,
+                .select => .select,
+                .close => .close,
+            },
         };
         if (result != .none) {
             act = result;
@@ -1353,6 +1473,28 @@ pub fn main_strip(
         .select => app.activate_subagent_tab(index),
         .close => app.close_subagent_tab(index),
         .pin => app.toggle_subagent_tab_pin(index),
+        .move_start => {
+            const dest = app.subagents.destination(index, 0);
+            app.subagents.move(index, dest);
+        },
+        .move_end => {
+            const dest = app.subagents.destination(index, app.subagent_tab_count());
+            app.subagents.move(index, dest);
+        },
+        .close_others => {
+            var k = app.subagent_tab_count();
+            while (k > 0) {
+                k -= 1;
+                if (k != index) app.close_subagent_tab(k);
+            }
+        },
+        .close_right => {
+            var k = app.subagent_tab_count();
+            while (k > index + 1) {
+                k -= 1;
+                app.close_subagent_tab(k);
+            }
+        },
     }
     ctx.refresh(@src());
     return picked;
@@ -1413,6 +1555,132 @@ fn drop_subagent(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
     }, .{ .fill = .accent, .tag = "tab_insertion" });
 }
 
+fn sync_panel_tabs(
+    view: *DiffView,
+    has_file: bool,
+    terminals: ?*TerminalTabs,
+) void {
+    var live: [PANEL_TABS_MAX]PanelTabKind = undefined;
+    var live_len: usize = 0;
+    live[live_len] = .surface;
+    live_len += 1;
+    if (has_file) {
+        live[live_len] = .file;
+        live_len += 1;
+    }
+    if (terminals) |tabs| {
+        for (tabs.slots) |slot| {
+            const terminal = slot orelse continue;
+            if (live_len < PANEL_TABS_MAX) {
+                live[live_len] = .{ .terminal = terminal.id };
+                live_len += 1;
+            }
+        }
+    }
+
+    var next: [PANEL_TABS_MAX]PanelTabEntry = undefined;
+    var next_len: usize = 0;
+    for ([_]bool{ true, false }) |pinned_pass| {
+        for (view.panel_tab_order[0..view.panel_tab_order_len]) |entry| {
+            if (entry.pinned != pinned_pass) continue;
+            var is_live = false;
+            for (live[0..live_len]) |kind| {
+                if (kind.eql(entry.kind)) {
+                    is_live = true;
+                    break;
+                }
+            }
+            if (!is_live) continue;
+            next[next_len] = entry;
+            next_len += 1;
+        }
+    }
+    for (live[0..live_len]) |kind| {
+        var present = false;
+        for (next[0..next_len]) |entry| {
+            if (entry.kind.eql(kind)) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) {
+            next[next_len] = .{ .kind = kind, .pinned = false };
+            next_len += 1;
+        }
+    }
+    @memcpy(view.panel_tab_order[0..next_len], next[0..next_len]);
+    view.panel_tab_order_len = @intCast(next_len);
+}
+const PanelTabRange = struct { low: usize, high: usize };
+
+fn panel_tab_group(entries: []const PanelTabEntry, index: usize) PanelTabRange {
+    var pinned_count: usize = 0;
+    for (entries) |entry| {
+        if (entry.pinned) pinned_count += 1;
+    }
+    if (entries[index].pinned) return .{ .low = 0, .high = pinned_count };
+    return .{ .low = pinned_count, .high = entries.len };
+}
+
+fn panel_tab_move(entries: []PanelTabEntry, from: usize, to: usize) bool {
+    if (from >= entries.len) return false;
+    const range = panel_tab_group(entries, from);
+    var dest = std.math.clamp(to, range.low, range.high);
+    if (dest > from) dest -= 1;
+    if (dest == from) return false;
+    const item = entries[from];
+    if (dest < from) {
+        @memmove(entries[dest + 1 .. from + 1], entries[dest..from]);
+    } else {
+        @memmove(entries[from..dest], entries[from + 1 .. dest + 1]);
+    }
+    entries[dest] = item;
+    return true;
+}
+
+fn panel_tab_pin(entries: []PanelTabEntry, index: usize, on: bool) void {
+    if (index >= entries.len or entries[index].pinned == on) return;
+    entries[index].pinned = on;
+    var at = index;
+    if (on) {
+        while (at > 0 and !entries[at - 1].pinned) : (at -= 1) {
+            std.mem.swap(PanelTabEntry, &entries[at], &entries[at - 1]);
+        }
+    } else {
+        while (at + 1 < entries.len and entries[at + 1].pinned) : (at += 1) {
+            std.mem.swap(PanelTabEntry, &entries[at], &entries[at + 1]);
+        }
+    }
+}
+
+fn close_panel_tab_kind(
+    view: *DiffView,
+    kind: PanelTabKind,
+    app: ?*App,
+    files: ?*@import("files_view.zig"),
+    terminals: ?*TerminalTabs,
+    action: *Action,
+) void {
+    switch (kind) {
+        .surface => action.* = .close,
+        .file => {
+            if (files) |state| state.close();
+            view.file_shown = false;
+        },
+        .terminal => |tid| {
+            if (terminals) |tabs| {
+                if (app) |a| {
+                    tabs.close(a.gpa, tid);
+                } else if (action.* == .none) {
+                    action.* = .{ .close_terminal = tid };
+                }
+            } else if (action.* == .none) {
+                action.* = .{ .close_terminal = tid };
+            }
+        },
+    }
+}
+
 pub fn panel_strip(
     view: *DiffView,
     ctx: *Context,
@@ -1422,8 +1690,9 @@ pub fn panel_strip(
     files: ?*@import("files_view.zig"),
     terminals: ?*TerminalTabs,
 ) Error!Action {
+    const StripScroll = @import("tabs.zig").StripScroll;
     var action: Action = .none;
-    try strip_begin(ctx, sizes, "panel_tabs");
+    const pixels = ctx.metrics.unit == .pixel;
     const opened = if (files) |state| state.open_path() else null;
     // reference: src/gui/app_panel.odin:91-110: over Diff an opened file is its own tab. A click
     // on Diff hides the file (surf_hide), a click on the file tab shows it (surf_show).
@@ -1443,67 +1712,294 @@ pub fn panel_strip(
         .plan => "Plan",
         .pulls => "Pull requests",
     };
-    // The panel tab drags the views panel; a click on it leaves a terminal for the surface.
+
+    sync_panel_tabs(view, opened != null, terminals);
+    const tab_count: usize = view.panel_tab_order_len;
+
+    const strip_id = try ctx.make_id(@src(), .none);
+    const viewport_id = try ctx.make_id(@src(), .none);
     view.dock_views = try ctx.make_id(@src(), .none);
-    {
-        var tree = elements.open(ctx);
-        defer tree.close();
-        try tree.lower(ctx, Tab.new(title, .{
-            .active = !terminal_on and !(beside_diff and view.file_shown),
-            .icon = icon,
-            .close_tag = "tab_close",
-            .join = .flush_left,
-            .drag = .both,
-            .tab_stop = true,
-        }).with_id(view.dock_views).tag("panel_tab"));
+    const file_id = if (opened != null) try ctx.make_id(@src(), .none) else ymui.Id.none;
+    var tab_ids: [PANEL_TABS_MAX]ymui.Id = undefined;
+    var term_titles: [PANEL_TABS_MAX][24]u8 = undefined;
+    var starts: [PANEL_TABS_MAX]f32 = undefined;
+    var widths: [PANEL_TABS_MAX]f32 = undefined;
+    const tab_gap: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.tab_gap)) else 0;
+    const tab_chrome = Tab.chrome(.of(&ctx.metrics));
+
+    var active_slot: u32 = 0;
+    var cursor_x: f32 = 0;
+    for (view.panel_tab_order[0..tab_count], 0..) |entry, i| {
+        const id: ymui.Id = switch (entry.kind) {
+            .surface => view.dock_views,
+            .file => file_id,
+            .terminal => |tid| try ctx.make_id(@src(), .{ .number = @backingInt(tid) }),
+        };
+        tab_ids[i] = id;
+        const label: []const u8 = switch (entry.kind) {
+            .surface => title,
+            .file => std.fs.path.basenamePosix(opened.?),
+            .terminal => |tid| std.mem.print(
+                &term_titles[i],
+                "Terminal {d}",
+                .{@backingInt(tid)},
+            ) catch unreachable,
+        };
+        const is_active = switch (entry.kind) {
+            .surface => !terminal_on and !(beside_diff and view.file_shown),
+            .file => (!beside_diff or view.file_shown) and !terminal_on,
+            .terminal => |tid| terminals != null and terminals.?.selected == tid,
+        };
+        if (is_active) active_slot = @intCast(i);
+        const w = if (ctx.box_of(id)) |b|
+            b.width
+        else
+            tab_chrome + ctx.text_size(.small, label).width;
+        starts[i] = cursor_x;
+        widths[i] = w;
+        cursor_x += w + tab_gap;
     }
-    switch (Tab.action(ctx, view.dock_views)) {
-        .none => {},
-        .close => action = .close,
-        .select => {
-            if (terminals) |tabs| tabs.selected = null;
-            // Over an opened file or pull request, a click on the tab goes back to the panel.
-            if (beside_diff) {
-                view.file_shown = false;
-            } else if (opened != null or view.pull_tab != null) {
-                if (files) |state| state.close();
-                view.pull_tab = null;
+
+    const content_width = @max(@as(f32, 0), cursor_x - tab_gap);
+    const trailing_w: f32 = if (pixels)
+        sizes.strip_button * 2 + tab_gap * 3 + (if (maxed) @as(f32, 96) else 0)
+    else
+        0;
+    const strip_width: f32 = if (ctx.box_of(strip_id)) |b|
+        @max(@as(f32, 0), b.width - trailing_w)
+    else if (ctx.box_of(viewport_id)) |b|
+        b.width
+    else
+        content_width;
+    const overflow = pixels and strip_width > 0 and content_width > strip_width + 0.5;
+    var scroll = &view.panel_tabs_scroll;
+    const btn_step = sizes.strip_button + tab_gap;
+    var viewport_width = strip_width;
+    if (overflow) {
+        const tentative_left = scroll.offset > 0.5;
+        const tentative_right = scroll.offset + strip_width < content_width - 0.5;
+        const reserved = (if (tentative_left) btn_step else 0) +
+            (if (tentative_right) btn_step else 0);
+        viewport_width = @max(@as(f32, 1), strip_width - reserved);
+        scroll.offset = StripScroll.clamp(scroll.offset, content_width, viewport_width);
+
+        if (scroll.last_active != active_slot or scroll.last_count != tab_count) {
+            scroll.offset = StripScroll.reveal(
+                starts[0..tab_count],
+                widths[0..tab_count],
+                content_width,
+                viewport_width,
+                scroll.offset,
+                active_slot,
+            );
+        }
+        if (ctx.target_of(strip_id)) |target| {
+            for (ctx.frame_events()) |*event| {
+                if (event.data != .wheel or ctx.match(event, target, @src()) != .yes) continue;
+                const reverse = if (app) |a| a.client_settings.tabs_wheel_reverse else false;
+                const delta = StripScroll.wheel_step(
+                    event.data.wheel.delta.x,
+                    event.data.wheel.delta.y,
+                    reverse,
+                );
+                if (delta == 0) continue;
+                const next = StripScroll.clamp(
+                    scroll.offset + delta,
+                    content_width,
+                    viewport_width,
+                );
+                if (next != scroll.offset) {
+                    scroll.offset = next;
+                    ctx.handle(event, @src());
+                    ctx.refresh(@src());
+                }
             }
+        }
+    } else {
+        scroll.offset = 0;
+    }
+    scroll.last_active = active_slot;
+    scroll.last_count = @intCast(tab_count);
+
+    const show_left = overflow and scroll.offset > 0.5;
+    const show_right = overflow and scroll.offset + viewport_width < content_width - 0.5;
+
+    const outline = Tab.outline(ctx);
+    var outer_tree = elements.open(ctx);
+    defer outer_tree.close();
+    var strip = try outer_tree.begin(ctx, div().with_id(strip_id).tag("panel_tabs").w(.grow)
+        .h(.{ .fixed = sizes.strip }).bg(if (pixels) .tab_bar else .none)
+        .border(if (outline) .hairline else .none).border_color(.tab_outline)
+        .border_sides(.{ .left = false, .top = false, .right = false }).overlay_border()
+        .items_end());
+    defer strip.end(ctx);
+    var row = try strip.begin(ctx, div().at(@src()).w(.grow)
+        .h(.{ .fixed = sizes.tab_height }).gap(.tab_gap));
+    defer row.end(ctx);
+
+    if (show_left) {
+        var btn_box = try row.begin(ctx, div().at(@src()).h(.{ .fixed = sizes.tab_height })
+            .items_center());
+        if (try square(
+            ctx,
+            @src(),
+            .chevron_left,
+            sizes.strip_button,
+            false,
+            false,
+            "panel_tabs_scroll_left",
+        )) {
+            scroll.offset = StripScroll.step_prev(
+                starts[0..tab_count],
+                widths[0..tab_count],
+                content_width,
+                viewport_width,
+                scroll.offset,
+            );
             ctx.refresh(@src());
-        },
-    }
-    if (opened) |name| {
-        // reference: src/gui/app_panel.odin:98 and app_surfaces.odin:132-135,163: the File
-        // tab shows the .File icon, the base name and an x that closes the file.
-        const file_on = !beside_diff or view.file_shown;
-        const file_id = try ctx.make_id(@src(), .none);
-        {
-            var tree = elements.open(ctx);
-            defer tree.close();
-            try tree.lower(ctx, Tab.new(std.fs.path.basenamePosix(name), .{
-                .active = file_on and !terminal_on,
-                .icon = .file,
-                .close_tag = "file_tab_close",
-            }).with_id(file_id).tag("open_file_tab"));
         }
-        switch (Tab.action(ctx, file_id)) {
-            .none => {},
-            .close => {
-                if (files) |state| state.close();
-                view.file_shown = false;
-                ctx.refresh(@src());
-            },
-            .select => if (!file_on or terminal_on) {
-                if (terminals) |tabs| tabs.selected = null;
-                view.file_shown = true;
-                ctx.refresh(@src());
-            },
+        btn_box.end(ctx);
+    }
+
+    var menu_action: TabMenuAction = .none;
+    var menu_index: usize = 0;
+
+    var viewport = if (overflow)
+        try row.begin(ctx, div().with_id(viewport_id).w(.{ .fixed = viewport_width })
+            .h(.{ .fixed = sizes.tab_height }).gap(.tab_gap).overflow_x_hidden()
+            .child_offset(-scroll.offset, 0))
+    else
+        null;
+    {
+        for (view.panel_tab_order[0..tab_count], 0..) |entry, i| {
+            const id = tab_ids[i];
+            const range = panel_tab_group(view.panel_tab_order[0..tab_count], i);
+            const m_act = try tab_context_menu(view, ctx, id, .{
+                .pinned = entry.pinned,
+                .can_pin = true,
+                .can_move_start = i > range.low,
+                .can_move_end = i + 1 < range.high,
+                .can_close = true,
+                .can_close_others = tab_count > 1,
+                .can_close_right = i + 1 < tab_count,
+                .pin_tag = "panel_tab_pin",
+            });
+            if (m_act != .none) {
+                menu_action = m_act;
+                menu_index = i;
+            }
+            switch (entry.kind) {
+                .surface => {
+                    {
+                        var tree = elements.open(ctx);
+                        defer tree.close();
+                        try tree.lower(ctx, Tab.new(title, .{
+                            .active = !terminal_on and !(beside_diff and view.file_shown),
+                            .icon = icon,
+                            .close_tag = "tab_close",
+                            .join = if (i == 0) .flush_left else .curved,
+                            .drag = .both,
+                            .tab_stop = true,
+                        }).with_id(id).tag("panel_tab"));
+                    }
+                    switch (Tab.action(ctx, id)) {
+                        .none => {},
+                        .close => action = .close,
+                        .select => {
+                            if (terminals) |tabs| tabs.selected = null;
+                            if (beside_diff) {
+                                view.file_shown = false;
+                            } else if (opened != null or view.pull_tab != null) {
+                                if (files) |state| state.close();
+                                view.pull_tab = null;
+                            }
+                            ctx.refresh(@src());
+                        },
+                    }
+                },
+                .file => {
+                    const name = opened.?;
+                    const file_on = !beside_diff or view.file_shown;
+                    {
+                        var tree = elements.open(ctx);
+                        defer tree.close();
+                        try tree.lower(ctx, Tab.new(std.fs.path.basenamePosix(name), .{
+                            .active = file_on and !terminal_on,
+                            .icon = .file,
+                            .pinned = entry.pinned,
+                            .close_tag = "file_tab_close",
+                            .join = if (i == 0) .flush_left else .curved,
+                        }).with_id(id).tag("open_file_tab"));
+                    }
+                    switch (Tab.action(ctx, id)) {
+                        .none => {},
+                        .close => {
+                            if (files) |state| state.close();
+                            view.file_shown = false;
+                            ctx.refresh(@src());
+                        },
+                        .select => if (!file_on or terminal_on) {
+                            if (terminals) |tabs| tabs.selected = null;
+                            view.file_shown = true;
+                            ctx.refresh(@src());
+                        },
+                    }
+                },
+                .terminal => |tid| {
+                    const number = @backingInt(tid);
+                    var label_buf: [24]u8 = undefined;
+                    const label = std.mem.print(
+                        &label_buf,
+                        "Terminal {d}",
+                        .{number},
+                    ) catch unreachable;
+                    {
+                        var tree = elements.open(ctx);
+                        defer tree.close();
+                        try tree.lower(ctx, Tab.new(label, .{
+                            .pinned = entry.pinned,
+                            .close_tag = "terminal_close",
+                            .join = if (i == 0) .flush_left else .curved,
+                        }).with_id(id).tag("terminal_tab"));
+                    }
+                    switch (Tab.action(ctx, id)) {
+                        .none => {},
+                        .select => {
+                            if (terminals) |tabs| tabs.selected = tid;
+                            action = .focus_terminal;
+                        },
+                        .close => action = .{ .close_terminal = tid },
+                    }
+                },
+            }
         }
     }
-    if (terminals) |tabs| {
-        const tab_action = try terminal_tabs(ctx, tabs);
-        if (action == .none) action = tab_action;
+    if (viewport) |*vp| vp.end(ctx);
+
+    if (show_right) {
+        var btn_box = try row.begin(ctx, div().at(@src()).h(.{ .fixed = sizes.tab_height })
+            .items_center());
+        if (try square(
+            ctx,
+            @src(),
+            .chevron_right,
+            sizes.strip_button,
+            false,
+            false,
+            "panel_tabs_scroll_right",
+        )) {
+            scroll.offset = StripScroll.step_next(
+                starts[0..tab_count],
+                widths[0..tab_count],
+                content_width,
+                viewport_width,
+                scroll.offset,
+            );
+            ctx.refresh(@src());
+        }
+        btn_box.end(ctx);
     }
+
     try ymui.spacer(ctx, @src(), .none);
     _ = try view_launcher(view, ctx, sizes, .right, app, terminals);
     if (maxed) {
@@ -1517,36 +2013,70 @@ pub fn panel_strip(
     } else if (try square(ctx, @src(), .expand, sizes.strip_button, false, false, "panel_max")) {
         action = .maximize;
     }
-    strip_end(ctx);
-    return action;
-}
-
-fn terminal_tabs(ctx: *Context, tabs: *TerminalTabs) Error!Action {
-    var tree = elements.open(ctx);
-    defer tree.close();
-    var action: Action = .none;
-    for (tabs.slots) |slot| {
-        const terminal = slot orelse continue;
-        const number = @backingInt(terminal.id);
-        var title: [24]u8 = undefined;
-        const tab_id = try ctx.make_id(@src(), .{ .number = number });
-        const label = std.mem.print(&title, "Terminal {d}", .{number}) catch unreachable;
-        try tree.lower(ctx, Tab.new(label, .{
-            .active = terminal.id == tabs.selected,
-            .close_tag = "terminal_close",
-        }).with_id(tab_id).tag("terminal_tab"));
-        switch (Tab.action(ctx, tab_id)) {
-            .none => {},
-            .select => {
-                tabs.selected = terminal.id;
-                action = .focus_terminal;
-            },
-            .close => action = .{ .close_terminal = terminal.id },
-        }
+    switch (menu_action) {
+        .none => {},
+        .pin => {
+            const entries = view.panel_tab_order[0..tab_count];
+            panel_tab_pin(entries, menu_index, !entries[menu_index].pinned);
+            ctx.refresh(@src());
+        },
+        .move_start => {
+            const entries = view.panel_tab_order[0..tab_count];
+            const range = panel_tab_group(entries, menu_index);
+            if (panel_tab_move(entries, menu_index, range.low)) ctx.refresh(@src());
+        },
+        .move_end => {
+            const entries = view.panel_tab_order[0..tab_count];
+            const range = panel_tab_group(entries, menu_index);
+            if (panel_tab_move(entries, menu_index, range.high)) ctx.refresh(@src());
+        },
+        .close => {
+            close_panel_tab_kind(
+                view,
+                view.panel_tab_order[menu_index].kind,
+                app,
+                files,
+                terminals,
+                &action,
+            );
+            ctx.refresh(@src());
+        },
+        .close_others => {
+            var k = tab_count;
+            while (k > 0) {
+                k -= 1;
+                if (k != menu_index) {
+                    close_panel_tab_kind(
+                        view,
+                        view.panel_tab_order[k].kind,
+                        app,
+                        files,
+                        terminals,
+                        &action,
+                    );
+                }
+            }
+            ctx.refresh(@src());
+        },
+        .close_right => {
+            var k = tab_count;
+            while (k > menu_index + 1) {
+                k -= 1;
+                close_panel_tab_kind(
+                    view,
+                    view.panel_tab_order[k].kind,
+                    app,
+                    files,
+                    terminals,
+                    &action,
+                );
+            }
+            ctx.refresh(@src());
+        },
     }
+
     return action;
 }
-
 /// Both strips open the same choices. Keep rows disabled until their views exist.
 fn view_launcher(
     view: *DiffView,

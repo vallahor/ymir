@@ -193,6 +193,16 @@ pub const CommandHook = union(enum) {
     new_session,
     new_session_in,
     toggle_left,
+    maximize_panel,
+    close_tab,
+    previous_session,
+    next_session,
+    find_in_changes,
+    cycle_width,
+    rebuild,
+    open_files,
+    open_terminal,
+    settings_about,
     save_layout,
     reset_layout,
     /// The slot of `dock.LAYOUT_NAMES`.
@@ -1090,6 +1100,87 @@ pub const Palette = struct {
                     .action = .toggle_changes,
                 };
                 count += 1;
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Maximize panel",
+                        .shortcut = "⇧Esc",
+                        .action = .settings,
+                        .command_hook = .maximize_panel,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Close tab",
+                        .shortcut = "⌘W",
+                        .action = .settings,
+                        .command_hook = .close_tab,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Previous session",
+                        .shortcut = "⌘⇧[",
+                        .action = .settings,
+                        .command_hook = .previous_session,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Next session",
+                        .shortcut = "⌘⇧]",
+                        .action = .settings,
+                        .command_hook = .next_session,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Find in changes",
+                        .shortcut = "⌘F",
+                        .action = .settings,
+                        .command_hook = .find_in_changes,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Cycle width",
+                        .shortcut = "⌘\\",
+                        .action = .settings,
+                        .command_hook = .cycle_width,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Rebuild",
+                        .shortcut = "⌘⇧R",
+                        .action = .settings,
+                        .command_hook = .rebuild,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Open Files",
+                        .shortcut = "⌘⇧E",
+                        .action = .settings,
+                        .command_hook = .open_files,
+                    };
+                    count += 1;
+                }
+                if (count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Open Terminal",
+                        .shortcut = "⌃`",
+                        .action = .settings,
+                        .command_hook = .open_terminal,
+                    };
+                    count += 1;
+                }
                 if (palette.can_copy_session_path) {
                     buffer[count] = .{
                         .label = "Copy session path",
@@ -1138,6 +1229,15 @@ pub const Palette = struct {
                     buffer[count] = .{ .label = label, .split = PAGE_SPLIT, .action = .{
                         .page = page,
                     } };
+                    count += 1;
+                }
+                if (!palette.workspace_actions_only and count < buffer.len) {
+                    buffer[count] = .{
+                        .label = "Settings: About",
+                        .split = PAGE_SPLIT,
+                        .action = .settings,
+                        .command_hook = .settings_about,
+                    };
                     count += 1;
                 }
             },
@@ -3578,7 +3678,7 @@ test "palette: ⌘K: a Settings row per page, drawn as two texts; Enter returns 
     var buffer: [ROWS_MAX]Row = undefined;
     const listed = palette.rows(&status, &buffer);
     const pages = std.enums.values(Page);
-    try testing.expectEqual(pages.len, listed.len);
+    try testing.expectEqual(pages.len + 1, listed.len);
     // The shorter label ranks first: each page has its row, in some order.
     for (pages) |page| {
         const row = for (listed) |row| {
@@ -3587,6 +3687,11 @@ test "palette: ⌘K: a Settings row per page, drawn as two texts; Enter returns 
         try testing.expectEqualStrings("Settings:", row.label[0..row.split]);
         try testing.expectEqualStrings(page.title(), row.label[row.split + 1 ..]);
     }
+    const about_row = for (listed) |row| {
+        if (row.command_hook == .settings_about) break row;
+    } else return error.TestExpectedEqual;
+    try testing.expectEqualStrings("Settings:", about_row.label[0..about_row.split]);
+    try testing.expectEqualStrings("About", about_row.label[about_row.split + 1 ..]);
     const chosen = palette.take(listed[0].action, &status).?;
     try testing.expectEqual(listed[0].action, chosen);
     try testing.expect(!palette.shown);

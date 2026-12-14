@@ -5469,7 +5469,7 @@ pub const App = struct {
                 docks.saved[slot] = null;
                 docks.names[slot] = .{};
             },
-            .none, .new_session, .new_session_in, .toggle_left => unreachable,
+            else => unreachable,
         }
         app.dock_layouts_list();
     }
@@ -6765,6 +6765,14 @@ pub const App = struct {
         if (popup == .menu and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             app.menu.place(ctx, &app.palette, &app.status, &options);
         }
+        if (popup == .mention and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+            if (app.mention.caret_origin(ctx)) |origin| {
+                options.spec.origin = origin;
+                options.spec.card.radius = .card;
+                options.spec.card.fill = .surface;
+                options.spec.card.border_color = .focus;
+            }
+        }
         if (popup == .card and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             if (ctx.find_tag("composer_area")) |area_id| {
                 if (ctx.box_of(area_id)) |box| {
@@ -6902,8 +6910,22 @@ pub const App = struct {
         }
         app.composer.subagents = roster;
         app.mention.subagents = roster;
+        var sessions: mention_file.SessionRoster = .{};
+        const scount = @min(app.session_count(), mention_file.SESSIONS_MAX);
+        for (0..scount) |i| {
+            const idx: u32 = @intCast(i);
+            const p = app.sessions.items[idx].project;
+            const proj_name: []const u8 = if (p < app.side.project_count) blk: {
+                const proj = &app.side.projects[p];
+                if (proj.name.len > 0) break :blk proj.name.get();
+                const root = proj.cwd.get();
+                if (root.len > 0) break :blk std.fs.path.basename(root);
+                break :blk "";
+            } else "";
+            sessions.add(app.session_id(idx), app.session_title(idx), proj_name);
+        }
+        app.mention.sessions = sessions;
     }
-
     /// Records 1-based line numbers from a `x-ymir/symbols/find` answer.
     pub fn record_symbols(app: *App, symbols: []const wire.Symbol) void {
         for (symbols) |sym| {
@@ -7237,7 +7259,7 @@ pub const App = struct {
         app.focus_home_no_project(ctx);
         app.open_home_hub(ctx);
     }
-    fn open_quick_switcher(app: *App, ctx: *Context) void {
+    pub fn open_quick_switcher(app: *App, ctx: *Context) void {
         app.palette.workspace_actions_only = app.current() == null;
         app.palette.can_copy_session_path = app.session_path_len != 0;
         app.palette.can_install_skills = app.install_skills.available;
@@ -7287,6 +7309,65 @@ pub const App = struct {
             .toggle_left => {
                 app.toggle_side(.left);
                 ctx.refresh(@src());
+            },
+            .maximize_panel => {
+                app.panel_max_toggle();
+                ctx.refresh(@src());
+            },
+            .close_tab => _ = app.close_key(ctx),
+            .previous_session => {
+                if (app.intent == .none) {
+                    const jump: session_jump.Jump = .previous;
+                    if (jump.target(app)) |index| {
+                        if (!app.is_current(index) or app.btw_active()) {
+                            app.ask(.{ .open = index });
+                            app.focus = .composer;
+                        }
+                    }
+                }
+                ctx.refresh(@src());
+            },
+            .next_session => {
+                if (app.intent == .none) {
+                    const jump: session_jump.Jump = .next;
+                    if (jump.target(app)) |index| {
+                        if (!app.is_current(index) or app.btw_active()) {
+                            app.ask(.{ .open = index });
+                            app.focus = .composer;
+                        }
+                    }
+                }
+                ctx.refresh(@src());
+            },
+            .find_in_changes => {
+                app.show_views();
+                app.diff.surface = .diff;
+                app.diff.find.shown = true;
+                app.diff.find.focus = true;
+                app.focus = .diff_view;
+                ctx.focus = .none;
+                ctx.refresh(@src());
+            },
+            .cycle_width => {
+                app.client_settings.chat_width =
+                    state_file.next_width(app.client_settings.chat_width);
+                ctx.refresh(@src());
+            },
+            .rebuild => {
+                app.rebuild.start(&app.composer, ctx.now_ms);
+                ctx.refresh(@src());
+            },
+            .open_files => {
+                app.show_files();
+                app.files.open_len = 0;
+                app.focus = .diff_view;
+                ctx.focus = .none;
+                ctx.refresh(@src());
+            },
+            .open_terminal => app.show_terminal(ctx, .new),
+            .settings_about => {
+                app.show_settings_window(ctx, null);
+                app.settings_window.schema_page = null;
             },
             .save_layout => {
                 app.layout_dialog.begin();

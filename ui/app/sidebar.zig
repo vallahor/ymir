@@ -2990,6 +2990,9 @@ fn search_build(
 ) Error!void {
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    if (hit.fired()) {
+        app.open_quick_switcher(ctx);
+    }
     const fill: ColorToken = if (hit.hovered)
         .hover
     else if (pixels) ctx.options.theme.title_fill else .none;

@@ -78,7 +78,9 @@ pub const SUBAGENT_REF_SUFFIX = "›";
 pub const SUBAGENT_ID_BYTES_MAX = 64;
 pub const SUBAGENT_ROLE_BYTES_MAX = 16;
 pub const SUBAGENTS_MAX = 64;
-
+pub const SESSIONS_MAX = 64;
+const SESSION_ID_BYTES_MAX = 64;
+const SESSION_PROJECT_BYTES_MAX = 64;
 pub const Status = enum(u8) {
     /// A path alone.
     plain,
@@ -510,6 +512,21 @@ pub fn subagent_edit(text: []const u8, active: Active, subagent_id: []const u8) 
     return edit;
 }
 
+/// A session row: `@ymir:<id>` in place of the mention's `@` and query.
+pub fn session_edit(text: []const u8, active: Active, session_id: []const u8) ?Edit {
+    if (session_id.len == 0 or session_id.len > SESSION_ID_BYTES_MAX) return null;
+    if (!path_representable(session_id)) return null;
+    const mention = active.mention;
+    var end = mention.path_end;
+    if (mention.quoted and end < text.len and text[end] == '"') end += 1;
+    var edit: Edit = .{ .count = 1 };
+    const replace = &edit.parts[0];
+    replace.* = .{ .start = mention.start, .end = end };
+    const opening = if (mention.quoted) mention.path_start - 1 else mention.path_start;
+    replace.put(&.{ text[mention.start..opening], SESSION_PREFIX, session_id });
+    edit.caret = mention.start + replace.len;
+    return edit;
+}
 /// A `#` issue or pull-request trigger span in prompt text.
 pub const ForgeTrigger = struct {
     start: u32,
@@ -780,16 +797,16 @@ pub fn kind_of(word: []const u8) ?Kind {
     return null;
 }
 
-pub const RowKind = enum(u8) { file, kind, symbol, subagent, forge };
+pub const RowKind = enum(u8) { file, kind, symbol, subagent, session, forge };
 
-/// A row of the popup: a path, a kind, a declaration, a subagent, or an issue/PR.
+/// A row of the popup: a path, a kind, a declaration, a subagent, a session, or an issue/PR.
 pub const Row = struct {
     kind: RowKind,
     index: u16,
 };
 
 pub const ROWS_MAX = @max(
-    PATHS_MAX + SUBAGENTS_MAX,
+    PATHS_MAX + SUBAGENTS_MAX + SESSIONS_MAX,
     SYMBOLS_MAX,
     std.enums.values(Kind).len,
     issue_pr_search.RESULTS_MAX,
@@ -947,6 +964,64 @@ pub const SubagentRoster = struct {
     }
 };
 
+/// Owned display facts of one session across projects (value-only, no pointers).
+pub const SessionEntry = struct {
+    id_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
+    id_len: u8 = 0,
+    title_bytes: [LABEL_BYTES_MAX]u8 = undefined,
+    title_len: u8 = 0,
+    project_bytes: [SESSION_PROJECT_BYTES_MAX]u8 = undefined,
+    project_len: u8 = 0,
+
+    pub fn id(entry: *const SessionEntry) []const u8 {
+        return entry.id_bytes[0..entry.id_len];
+    }
+
+    pub fn title(entry: *const SessionEntry) []const u8 {
+        return entry.title_bytes[0..entry.title_len];
+    }
+
+    pub fn project(entry: *const SessionEntry) []const u8 {
+        return entry.project_bytes[0..entry.project_len];
+    }
+};
+
+/// Bounded cross-project session snapshot shared with the `@` mention popup.
+pub const SessionRoster = struct {
+    entries: [SESSIONS_MAX]SessionEntry = undefined,
+    count: u8 = 0,
+
+    pub fn clear(roster: *SessionRoster) void {
+        roster.count = 0;
+    }
+
+    pub fn slice(roster: *const SessionRoster) []const SessionEntry {
+        return roster.entries[0..roster.count];
+    }
+
+    pub fn add(
+        roster: *SessionRoster,
+        session_id: []const u8,
+        display_title: []const u8,
+        project_name: []const u8,
+    ) void {
+        if (roster.count >= SESSIONS_MAX) return;
+        if (session_id.len == 0 or session_id.len > SESSION_ID_BYTES_MAX) return;
+        if (!path_representable(session_id)) return;
+        var entry: SessionEntry = .{};
+        @memcpy(entry.id_bytes[0..session_id.len], session_id);
+        entry.id_len = @intCast(session_id.len);
+        const title_src = if (display_title.len > 0) display_title else session_id;
+        const title_fit = clip_utf8_bytes(title_src, LABEL_BYTES_MAX);
+        @memcpy(entry.title_bytes[0..title_fit.len], title_fit);
+        entry.title_len = @intCast(title_fit.len);
+        const proj_fit = clip_utf8_bytes(project_name, SESSION_PROJECT_BYTES_MAX);
+        @memcpy(entry.project_bytes[0..proj_fit.len], proj_fit);
+        entry.project_len = @intCast(proj_fit.len);
+        roster.entries[roster.count] = entry;
+        roster.count += 1;
+    }
+};
 fn kind_at(index: u16) Kind {
     return @fromBackingInt(@as(u8, @intCast(index)));
 }
@@ -1023,6 +1098,7 @@ pub const Menu = struct {
     bind_path: bool = false,
     store: std.ArrayList(u8) = .empty,
     subagents: SubagentRoster = .{},
+    sessions: SessionRoster = .{},
     /// Unified issue/PR catalog searched by `#`.
     forge: ForgeCatalog = .{},
     /// Ranked hits for the active `#` query.
@@ -1145,6 +1221,17 @@ pub const Menu = struct {
         return strip_subagent_mention_prefix(menu.query());
     }
 
+    /// The filter after `@ymir:` when targeting sessions; else null.
+    fn session_query(menu: *const Menu) ?[]const u8 {
+        if (menu.in_selector) return null;
+        const q = menu.query();
+        if (q.len >= SESSION_PREFIX.len and
+            std.ascii.eqlIgnoreCase(q[0..SESSION_PREFIX.len], SESSION_PREFIX))
+        {
+            return q[SESSION_PREFIX.len..];
+        }
+        return null;
+    }
     /// Looks up a cached 1-based line for `(path, name)` in the last `set_symbols` answer.
     pub fn symbol_line(menu: *const Menu, path_name: []const u8, name: []const u8) ?u32 {
         for (menu.symbols.items) |sym| {
@@ -1206,7 +1293,8 @@ pub const Menu = struct {
         menu.in_selector = in_selector;
         menu.selector_start = if (in_selector) active.selector_start else 0;
         menu.has_path = mention_path_now.len > 0;
-        if (menu.dismissed or menu.kind_selector() or menu.subagent_query() != null) return false;
+        if (menu.dismissed or menu.kind_selector() or menu.subagent_query() != null or
+            menu.session_query() != null) return false;
         if (in_selector and mention_path_now.len > PATH_BYTES_MAX) return false;
         return !menu.asked;
     }
@@ -1343,7 +1431,8 @@ pub const Menu = struct {
 
     /// The server has not answered the query yet.
     pub fn searching(menu: *const Menu) bool {
-        if (menu.in_forge or menu.kind_selector() or menu.subagent_query() != null) return false;
+        if (menu.in_forge or menu.kind_selector() or menu.subagent_query() != null or
+            menu.session_query() != null) return false;
         if (menu.in_selector) return !menu.symbols_current();
         if (!menu.answered or menu.answered_selector) return true;
         return !std.mem.eql(u8, menu.answered_bytes[0..menu.answered_len], menu.query());
@@ -1362,6 +1451,9 @@ pub const Menu = struct {
         }
         if (menu.subagent_query() != null) {
             return if (row_count == 0) "No matching subagents" else null;
+        }
+        if (menu.session_query() != null) {
+            return if (row_count == 0) "No matching sessions" else null;
         }
         if (menu.in_selector) {
             if (!menu.has_path and menu.query().len == 0) return "Type to search symbols";
@@ -1397,7 +1489,30 @@ pub const Menu = struct {
         const typed = menu.query();
         const pq = path_query_split(typed);
         const wq = menu.subagent_query();
+        const sq = menu.session_query();
         var count: u32 = 0;
+        if (sq) |sfilter| {
+            // Prefix matches on session ID first, then title/project/substring matches.
+            for (menu.sessions.slice(), 0..) |*entry, index| {
+                if (sfilter.len > 0 and
+                    !std.ascii.startsWithIgnoreCase(entry.id(), sfilter)) continue;
+                if (count < ROWS_MAX) {
+                    buffer[count] = .{ .kind = .session, .index = @intCast(index) };
+                    count += 1;
+                }
+            }
+            if (sfilter.len > 0) {
+                for (menu.sessions.slice(), 0..) |*entry, index| {
+                    if (std.ascii.startsWithIgnoreCase(entry.id(), sfilter)) continue;
+                    if (!session_matches(entry, sfilter)) continue;
+                    if (count < ROWS_MAX) {
+                        buffer[count] = .{ .kind = .session, .index = @intCast(index) };
+                        count += 1;
+                    }
+                }
+            }
+            return buffer[0..count];
+        }
         if (pq == null) {
             const filter = wq orelse typed;
             for (menu.subagents.slice(), 0..) |*entry, index| {
@@ -1420,6 +1535,15 @@ pub const Menu = struct {
             }
             buffer[count] = .{ .kind = .file, .index = @intCast(index) };
             count += 1;
+        }
+        if (pq == null and typed.len >= 2) {
+            for (menu.sessions.slice(), 0..) |*entry, index| {
+                if (!std.ascii.startsWithIgnoreCase(entry.id(), typed)) continue;
+                if (count < ROWS_MAX) {
+                    buffer[count] = .{ .kind = .session, .index = @intCast(index) };
+                    count += 1;
+                }
+            }
         }
         return buffer[0..count];
     }
@@ -1454,7 +1578,9 @@ pub const Menu = struct {
     pub fn visible(menu: *const Menu) bool {
         if (!menu.active or menu.dismissed) return false;
         if (menu.in_forge) return menu.forge_hit_count > 0;
-        if (menu.in_selector or menu.subagent_query() != null) return true;
+        if (menu.in_selector or menu.subagent_query() != null or menu.session_query() != null) {
+            return true;
+        }
         var buffer: [ROWS_MAX]Row = undefined;
         return menu.rows(&buffer).len > 0 or menu.searching();
     }
@@ -1569,9 +1695,11 @@ pub const Menu = struct {
                 if (row.kind == .forge and row.index < menu.forge_hit_count) {
                     menu.forge_refs.record(menu.forge.get(menu.forge_hits[row.index].index));
                 }
+                const keep_browsing = row.kind == .file and
+                    std.mem.endsWith(u8, menu.path(row.index), "/");
                 menu.cursor = 0;
                 menu.keep_first = false;
-                menu.accepted = true;
+                menu.accepted = !keep_browsing;
                 return .{ .edit = edit };
             },
         }
@@ -1590,6 +1718,7 @@ pub const Menu = struct {
         return switch (row.kind) {
             .file => file_edit(text, active, menu.path(row.index)),
             .subagent => subagent_edit(text, active, menu.subagents.entries[row.index].id()),
+            .session => session_edit(text, active, menu.sessions.entries[row.index].id()),
             .kind => if (active.in_selector())
                 selector_edit(text, active, KIND_LABELS.get(kind_at(row.index)), "", false)
             else
@@ -1615,9 +1744,34 @@ pub const Menu = struct {
         const status_line: usize = if (count > 0 and menu.status(count) != null) 1 else 0;
         return @intCast(@max(1, @min(count, ROWS_SHOWN) + status_line) + 2);
     }
+    /// Computes the pixel mention popup origin at the composer caret, flipping upward if clipped.
+    pub fn caret_origin(menu: *const Menu, ctx: *Context) ?ymui.metrics.Point {
+        const card = ctx.box_of(ctx.find_tag("prompt_card") orelse return null) orelse return null;
+        const owner = ctx.box_of(ctx.caret_owner) orelse return null;
+        const caret = (ctx.extras.caret orelse return null).box;
+        var buffer: [ROWS_MAX]Row = undefined;
+        const listed = menu.rows(&buffer);
+        const status_rows: usize = if (menu.status(listed.len) != null) 1 else 0;
+        const rows_shown = @max(@as(usize, 1), @min(listed.len, ROWS_SHOWN) + status_rows);
+        const count: f32 = @floatFromInt(rows_shown);
+        const gaps: f32 = @floatFromInt(rows_shown -| 1);
+        const pad_xs: f32 = @floatFromInt(ctx.metrics.space(.xs));
+        const margin: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const pad_md: f32 = @floatFromInt(ctx.metrics.space(.md));
+        const width = slash_menu_file.menu_width(ctx) + 2 * ctx.metrics.gap(.menu_hover_inset);
+        const height = count * ctx.metrics.line + gaps * ctx.metrics.gap(.menu_row_gap) +
+            2 * ctx.metrics.gap(.menu_hover_inset) + 2 * pad_md;
+        const y = owner.y + caret.y;
+        const above = y - pad_xs - height;
+        const below = y + caret.height + pad_xs;
+        const origin_y = if (above >= margin) above else below;
+        const right = @max(card.x, card.x + card.width - width);
+        return .{
+            .x = std.math.clamp(owner.x + caret.x, card.x, right),
+            .y = origin_y,
+        };
+    }
 
-    /// The rows in view, as the slash menu draws them: the label with the matched characters in
-    /// the accent color, then the description; "searching…" while there is no row.
     pub fn draw(menu: *Menu, ctx: *Context) Error!void {
         var buffer: [ROWS_MAX]Row = undefined;
         const listed = menu.rows(&buffer);
@@ -1637,10 +1791,13 @@ pub const Menu = struct {
         }
         const pq = if (!menu.in_selector) path_query_split(menu.query()) else null;
         const wq = menu.subagent_query();
+        const sq = menu.session_query();
         const filter = if (menu.kind_selector())
             kind_filter(menu.query())
         else if (wq) |w|
             w
+        else if (sq) |s|
+            s
         else if (pq) |q|
             q.rest
         else
@@ -1675,6 +1832,17 @@ pub const Menu = struct {
                         entry.id(),
                     }) catch "";
                     break :subagent .{ entry.title(), described };
+                },
+                .session => session: {
+                    const entry = &menu.sessions.entries[row.index];
+                    const described = if (entry.project().len > 0)
+                        std.mem.print(&symbol_detail, "{s} · {s}", .{
+                            entry.title(),
+                            entry.project(),
+                        }) catch ""
+                    else
+                        entry.title();
+                    break :session .{ entry.id(), described };
                 },
                 .kind => .{
                     KIND_LABELS.get(kind_at(row.index)),
@@ -1737,6 +1905,14 @@ pub const Menu = struct {
                     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
                         .key = .{ .number = @intCast(index) },
                         .icon = icon,
+                        .color = .faint_text,
+                        .wrap = .none,
+                    });
+                },
+                .session => {
+                    _ = try ymui.label(ctx, @src(), ymui.command.Icon.message_square.glyph(), .{
+                        .key = .{ .number = @intCast(index) },
+                        .icon = .message_square,
                         .color = .faint_text,
                         .wrap = .none,
                     });
@@ -1821,6 +1997,16 @@ pub const PathQuery = struct {
     prefix: []const u8,
     rest: []const u8,
 };
+
+fn session_matches(entry: *const SessionEntry, filter: []const u8) bool {
+    if (filter.len == 0) return true;
+    if (std.ascii.findIgnoreCase(entry.id(), filter) != null) return true;
+    if (std.ascii.findIgnoreCase(entry.title(), filter) != null) return true;
+    if (entry.project().len > 0 and std.ascii.findIgnoreCase(entry.project(), filter) != null) {
+        return true;
+    }
+    return false;
+}
 
 pub fn path_query_split(query: []const u8) ?PathQuery {
     const is_path = std.mem.startsWith(u8, query, "~/") or
