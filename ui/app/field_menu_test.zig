@@ -226,19 +226,37 @@ test "field menu: unavailable rows do not change an empty prompt or its clipboar
     }
 }
 
-test "field menu: Attach files and Dictate stay visible but unavailable" {
+test "field menu: Attach files and Dictate fire their actions when available" {
     var screen: Screen = undefined;
     try screen.init();
     defer screen.deinit();
+
+    // Attach files triggers pick_files in pixel mode.
     try screen.open();
-    for ([_][]const u8{ "Attach files…", "Dictate" }, [_][]const u8{
-        "field_attach", "field_dictate",
-    }) |label, tag| {
-        try testing.expect(std.mem.find(u8, screen.t.recorded(), label) != null);
-        try screen.pick(tag);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Attach files…") != null);
+    try screen.pick("field_attach");
+    try testing.expect(screen.ctx.find_tag("field_menu") == null);
+    try testing.expect(screen.app.composer.pick_files);
+    screen.app.composer.pick_files = false;
+
+    // Dictate triggers mic_clicked when voice is idle.
+    try screen.open();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Dictate") != null);
+    try screen.pick("field_dictate");
+    try testing.expect(screen.ctx.find_tag("field_menu") == null);
+    try testing.expect(screen.app.composer.mic_clicked);
+    screen.app.composer.mic_clicked = false;
+
+    // Dictate is disabled when voice is off or decoding (transcribing).
+    for ([_]@TypeOf(screen.app.composer.voice){ .off, .decoding }) |voice_state| {
+        screen.app.composer.voice = voice_state;
+        try screen.settle();
+        try screen.open();
+        try screen.pick("field_dictate");
         try testing.expect(screen.ctx.find_tag("field_menu") != null);
-        try testing.expectEqual(.none, screen.app.take_intent());
-        try testing.expectEqualStrings("", screen.app.composer.text());
+        try testing.expect(!screen.app.composer.mic_clicked);
+        try screen.t.press_key(.escape, .{});
+        try screen.settle();
     }
 }
 

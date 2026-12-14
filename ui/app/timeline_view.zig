@@ -877,6 +877,10 @@ pub const View = struct {
     rail: timeline_rail.Rail = .{},
     /// The row that a click on the rail brings to the top in the next frame.
     rail_go: ?u32 = null,
+    /// Continuous Option/Alt hold start timestamp (ms) for debounced message timestamps.
+    alt_held_since_ms: ?u64 = null,
+    /// Set when another key is pressed while Option/Alt is held so chords never flash timestamps.
+    alt_cancelled: bool = false,
     /// User prompt row index requested by clicking Retry on a failed turn.
     retry_row: ?u32 = null,
     /// Message requested by clicking Fork here in a message footer.
@@ -5554,8 +5558,77 @@ fn draw_empty(
     empty_tree.end(ctx);
 }
 
+pub const ALT_TIMES_MS: u64 = 400;
+
+pub const MessageLink = struct {
+    session: []const u8,
+    entry: []const u8,
+};
+
+/// Parses `ymir://session/<session_id>#<entry_id>`.
+pub fn parse_message_link(url: []const u8) ?MessageLink {
+    const prefix = "ymir://session/";
+    if (!std.mem.startsWith(u8, url, prefix)) return null;
+    const rest = url[prefix.len..];
+    const hash = std.mem.findScalar(u8, rest, '#') orelse return null;
+    const session = rest[0..hash];
+    const entry = rest[hash + 1 ..];
+    if (session.len == 0 or entry.len == 0) return null;
+    return .{ .session = session, .entry = entry };
+}
+
+/// Jumps the timeline to `entry_id` (matching `row.id` or `row-<index>`).
+pub fn jump_to_entry_id(view: *View, timeline: *const Timeline, entry_id: []const u8) bool {
+    if (entry_id.len == 0) return false;
+    const count = timeline.row_count();
+    for (0..count) |i| {
+        const idx: u32 = @intCast(i);
+        const r = timeline.row(idx);
+        if (r.id.len > 0 and std.mem.eql(u8, r.id, entry_id)) {
+            view.goto_target = idx;
+            return true;
+        }
+    }
+    if (std.mem.startsWith(u8, entry_id, "row-")) {
+        const idx = std.fmt.parseInt(u32, entry_id["row-".len..], 10) catch return false;
+        if (idx < count) {
+            view.goto_target = idx;
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn alt_times_shown(view: *const View, now_ms: u64) bool {
+    const since = view.alt_held_since_ms orelse return false;
+    return !view.alt_cancelled and now_ms >= since and now_ms - since >= ALT_TIMES_MS;
+}
+
+fn update_alt_times(view: *View, ctx: *Context) void {
+    if (!ctx.mods.alt) {
+        view.alt_held_since_ms = null;
+        view.alt_cancelled = false;
+        return;
+    }
+    for (ctx.frame_events()) |event| {
+        if (event.data == .key) {
+            view.alt_cancelled = true;
+            view.alt_held_since_ms = null;
+            return;
+        }
+    }
+    if (view.alt_cancelled) return;
+    if (view.alt_held_since_ms == null) {
+        view.alt_held_since_ms = ctx.now_ms;
+    }
+    if (!alt_times_shown(view, ctx.now_ms)) {
+        ctx.refresh(@src());
+    }
+}
+
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     assert(options.lines > 0);
+    update_alt_times(view, ctx);
     view.setup_provider_clicked = false;
     view.selection.begin(ctx);
     const cells = ctx.metrics.unit == .cell;
@@ -6404,6 +6477,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                         .actions = trailing.user_actions,
                         .images = if (last and !fold_next) UserImages.of(options) else null,
                         .tz_offset_s = options.tz_offset_s,
+                        .session = options.session,
                     },
                 );
             }
@@ -6593,6 +6667,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                     group,
                     tail.action,
                     options.tz_offset_s,
+                    options.session,
                 );
             }
             if (row_end or index + 1 == end) {
@@ -7476,8 +7551,25 @@ fn draw_fence(
     try vertical_gap(ctx, @src(), i, fence_bottom(view, ctx, i - 1));
     if (card_target) |target| {
         if (!wrapped) {
-            const bar = overlay(scroll);
-            try kit.OverlayBar.draw(ctx, bar_id, "code_hbar", target.box, hovered, bar);
+            const band_h = kit.OverlayBar.band_height(ctx);
+            const bar_box: ?ymui.metrics.Rect = if (target.clip) |clip_rect| blk: {
+                const max_bottom = @min(
+                    target.box.y + target.box.height,
+                    clip_rect.y + clip_rect.height,
+                );
+                const h = max_bottom - target.box.y;
+                if (h < band_h or max_bottom <= clip_rect.y) break :blk null;
+                break :blk .{
+                    .x = target.box.x,
+                    .y = target.box.y,
+                    .width = target.box.width,
+                    .height = h,
+                };
+            } else target.box;
+            if (bar_box) |box| {
+                const bar = overlay(scroll);
+                try kit.OverlayBar.draw(ctx, bar_id, "code_hbar", box, hovered, bar);
+            }
         }
     }
     card_scope.end(ctx);
@@ -7636,21 +7728,46 @@ fn draw_output_box(
         const card_height = top_gap +
             @as(f32, @floatFromInt(i - first)) * rich.MONO_PITCH * scale +
             @max(0, bottom_gap);
+        const clipped_height: f32 = if (target.clip) |clip_rect|
+            @max(0, @min(target.box.y + card_height, clip_rect.y + clip_rect.height) - target.box.y)
+        else
+            card_height;
         const bar_box: ymui.metrics.Rect = .{
             .x = target.box.x,
             .y = target.box.y,
             .width = width,
-            .height = card_height,
+            .height = clipped_height,
         };
+        const band_h = kit.OverlayBar.band_height(ctx);
+        const has_hbar = sideways_scroll != null and overlay(sideways_scroll.?.*).view_width > 0 and
+            overlay(sideways_scroll.?.*).content_width > overlay(sideways_scroll.?.*).view_width;
+        const vbar_reserve: f32 = if (vertical != null)
+            ymui.scroll.VerticalBar.gutter_width(ctx)
+        else
+            0;
         if (card_box != null or ctx.capture == thumb_id) {
             if (vertical) |scroll| {
-                try output_vertical_bar(ctx, thumb_id, bar_box, scroll, scale);
+                const vbar_box: ymui.metrics.Rect = .{
+                    .x = bar_box.x,
+                    .y = bar_box.y,
+                    .width = bar_box.width,
+                    .height = @max(0, bar_box.height - if (has_hbar) band_h else 0),
+                };
+                try output_vertical_bar(ctx, thumb_id, vbar_box, scroll, scale);
             }
         }
         if (sideways_scroll) |scroll| {
-            const shown = card_box != null;
-            const bar = overlay(scroll.*);
-            try kit.OverlayBar.draw(ctx, bar_id, "output_hbar", bar_box, shown, bar);
+            if (bar_box.height >= band_h) {
+                const hbar_box: ymui.metrics.Rect = .{
+                    .x = bar_box.x,
+                    .y = bar_box.y,
+                    .width = @max(0, bar_box.width - vbar_reserve),
+                    .height = bar_box.height,
+                };
+                const shown = card_box != null;
+                const bar = overlay(scroll.*);
+                try kit.OverlayBar.draw(ctx, bar_id, "output_hbar", hbar_box, shown, bar);
+            }
         }
     }
     card_tree.end(ctx);
@@ -8499,6 +8616,7 @@ fn bubble(
         actions: bool,
         images: ?UserImages,
         tz_offset_s: ?i64,
+        session: ?[]const u8 = null,
     },
 ) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
@@ -8623,7 +8741,7 @@ fn bubble(
     }
     const action = if (footer.actions) ctx.metrics.chat.action_line else 0;
     if (action > 0) {
-        try message_footer(view, null, ctx, row, group, action, footer.tz_offset_s);
+        try message_footer(view, null, ctx, row, group, action, footer.tz_offset_s, footer.session);
     }
     try vertical_gap(ctx, @src(), row.index, footer.height - action - images_height);
 }
@@ -8768,6 +8886,7 @@ fn message_footer(
     height: f32,
     /// Replaces the local timezone offset of the message time (tests).
     tz_offset_s: ?i64,
+    session_id: ?[]const u8,
 ) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
@@ -8805,7 +8924,7 @@ fn message_footer(
             ctx.capture == ymui.Clipboard.button_id(footer_id, link_src, .none) or
             ctx.capture == ymui.Clipboard.button_id(footer_id, layers_src, .none) or
             ctx.capture == fork_id);
-    const option_held = ctx.mods.alt;
+    const option_held = alt_times_shown(view, ctx.now_ms);
     if (!over and !group_hit.ring and !held) {
         if (option_held and row.at_s != null) {
             try draw_message_time(ctx, &footer, row.index, row.at_s, tz_offset_s);
@@ -8851,11 +8970,23 @@ fn message_footer(
         }
     }
     if (!user) try draw_message_time(ctx, &footer, row.index, row.at_s, tz_offset_s);
-    var link_buf: [128]u8 = undefined;
-    const link_text = if (row.id.len > 0)
-        std.mem.print(&link_buf, "ymir://message/{s}", .{row.id}) catch "ymir://message"
+    var entry_buf: [32]u8 = undefined;
+    const entry_id = if (row.id.len > 0)
+        row.id
     else
-        std.mem.print(&link_buf, "ymir://message/row-{d}", .{row.index}) catch "ymir://message";
+        std.mem.print(&entry_buf, "row-{d}", .{row.index}) catch "row";
+    var link_buf: [256]u8 = undefined;
+    const link_text = if (session_id) |sid|
+        if (sid.len > 0)
+            std.mem.print(
+                &link_buf,
+                "ymir://session/{s}#{s}",
+                .{ sid, entry_id },
+            ) catch "ymir://session"
+        else
+            std.mem.print(&link_buf, "ymir://message/{s}", .{entry_id}) catch "ymir://message"
+    else
+        std.mem.print(&link_buf, "ymir://message/{s}", .{entry_id}) catch "ymir://message";
     _ = try ymui.Clipboard.draw(ctx, link_src, link_text, .{
         .tag = "copy_link",
         .look = .plain_icon,
@@ -9959,7 +10090,7 @@ fn draw_line(
                     const silent = elements.text(silent_text).tag("tool_silent");
                     try tree.lower(ctx, small_text(silent, .warning));
                 }
-                if (row_hot or ctx.mods.alt) {
+                if (row_hot or alt_times_shown(view, ctx.now_ms)) {
                     try tree.lower(ctx, message_time(row.at_s, draw_options.tz_offset_s));
                 }
                 if (has_counts) {

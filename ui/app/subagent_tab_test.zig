@@ -1720,3 +1720,34 @@ test "center tab strip: overflow wheel scroll, reverse setting, chevrons, and ac
     _ = try t.settle(ctx, &app);
     try T.expect(app.diff.center_tabs_scroll.offset > 0);
 }
+
+test "session panel keep: files view scroll, active line, and find query round-trip" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_file_a");
+    try T.expect(app.files.open(.{ .path = "src/main.zig" }));
+    app.diff.file_shown = true;
+    app.files.body.first = 420;
+    app.files.scroll_x = 128.5;
+    app.files.active_line = 425;
+    app.files.find.shown = true;
+    const query = "needle";
+    @memcpy(app.files.find.query[0..query.len], query);
+    app.files.find.len = query.len;
+
+    try app.switch_session("s_file_b", .existing);
+    try T.expectEqual(@as(?[]const u8, null), app.files.open_path());
+    try T.expectEqual(@as(u32, 0), app.files.body.first);
+    try T.expectEqual(@as(f32, 0), app.files.scroll_x);
+    try T.expectEqual(@as(?u32, null), app.files.active_line);
+    try T.expect(!app.files.find.shown);
+
+    try app.switch_session("s_file_a", .existing);
+    try T.expectEqualStrings("src/main.zig", app.files.open_path() orelse "");
+    try T.expect(app.diff.file_shown);
+    try T.expectEqual(@as(u32, 420), app.files.body.first);
+    try T.expectEqual(@as(f32, 128.5), app.files.scroll_x);
+    try T.expectEqual(@as(?u32, 425), app.files.active_line);
+    try T.expect(app.files.find.shown);
+    try T.expectEqualStrings(query, app.files.find.query[0..app.files.find.len]);
+}

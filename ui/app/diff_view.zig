@@ -3260,11 +3260,12 @@ fn draw_files(
             view.bar_file = null;
         } else if (list_target) |target| {
             var bar = file_bar(view, file, g, left_w);
+            const visible = target.clip orelse target.box;
             const hbar_box: ymui.metrics.Rect = .{
-                .x = target.box.x,
-                .y = target.box.y,
-                .width = @max(0, target.box.width - vbar_gutter),
-                .height = target.box.height,
+                .x = visible.x,
+                .y = visible.y,
+                .width = @max(0, visible.width - vbar_gutter),
+                .height = visible.height,
             };
             ymui.components.OverlayBar.drag(&view.bar_grab, ctx, bar_id, hbar_box, &bar);
             view.files[file].scroll_x = bar.offset;
@@ -3306,18 +3307,28 @@ fn draw_files(
         ctx.redo_frame(@src());
     }
     body.first = @min(body.first, max_first);
-    if (pixel and max_first > 0) if (list_target) |target| {
+    const visible_box: ?ymui.metrics.Rect = if (list_target) |target|
+        target.clip orelse target.box
+    else
+        null;
+    const hit_box: ?ymui.metrics.Rect = if (visible_box) |visible| .{
+        .x = visible.x,
+        .y = visible.y,
+        .width = @max(0, visible.width - vbar_gutter),
+        .height = visible.height,
+    } else null;
+    if (pixel and max_first > 0) if (visible_box) |visible| {
         var vbar: ymui.scroll.VerticalBar = .{
             .offset = @floatFromInt(body.first),
             .view_height = @floatFromInt(total - max_first),
             .content_height = @floatFromInt(total),
         };
-        if (ymui.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, target.box, &vbar)) {
+        if (ymui.scroll.VerticalBar.drag(&view.vbar_grab, ctx, vbar_id, visible, &vbar)) {
             body.first = @intFromFloat(@round(vbar.offset));
         }
     };
     try body.draw_selection(ctx, if (content) |c| c.id else list, g);
-    body.input(ctx, list, &view.rows, g);
+    body.input(ctx, list, &view.rows, g, hit_box);
     if (body.sideways_file) |file| {
         if (!view.wrap and list_target != null) {
             var bar = file_bar(view, file, g, left_w);
@@ -3503,8 +3514,8 @@ fn draw_files(
             try draw_bar(view, ctx, target, bar_id, g, left_w, vbar_gutter);
         }
     }
-    if (pixel and max_first > 0) if (list_target) |target| {
-        try ymui.scroll.VerticalBar.draw(ctx, vbar_id, "diff_vbar", target.box, .{
+    if (pixel and max_first > 0) if (visible_box) |visible| {
+        try ymui.scroll.VerticalBar.draw(ctx, vbar_id, "diff_vbar", visible, .{
             .offset = @floatFromInt(body.first),
             .view_height = @floatFromInt(total - max_first),
             .content_height = @floatFromInt(total),
@@ -3555,11 +3566,12 @@ fn draw_bar(
     }
     const bar = file_bar(view, file, g, side_width);
     const shown = ctx.hovered(target);
+    const visible = target.clip orelse target.box;
     const hbar_box: ymui.metrics.Rect = .{
-        .x = target.box.x,
-        .y = target.box.y,
-        .width = @max(0, target.box.width - vbar_gutter),
-        .height = target.box.height,
+        .x = visible.x,
+        .y = visible.y,
+        .width = @max(0, visible.width - vbar_gutter),
+        .height = visible.height,
     };
     try ymui.components.OverlayBar.draw(ctx, bar_id, "diff_hbar", hbar_box, shown, bar);
 }

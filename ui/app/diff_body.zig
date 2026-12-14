@@ -261,8 +261,9 @@ pub const Body = struct {
         id: ymui.Id,
         store: *const patch.Store,
         g: Geometry,
+        hit_box: ?ymui.metrics.Rect,
     ) void {
-        body.input_source(ctx, id, .{ .diff = store }, g);
+        body.input_source(ctx, id, .{ .diff = store }, g, hit_box);
     }
 
     /// Pointer and wheel input for a plain source file (src/gui/app_files.odin:655-696, 743-777).
@@ -274,12 +275,14 @@ pub const Body = struct {
         lines: []const u32,
         g: Geometry,
         active_line: *?u32,
+        hit_box: ?ymui.metrics.Rect,
     ) void {
         body.input_source(
             ctx,
             id,
             .{ .file = .{ .source = source, .lines = lines, .active = active_line } },
             g,
+            hit_box,
         );
     }
 
@@ -426,7 +429,14 @@ pub const Body = struct {
         }
     }
 
-    fn input_source(body: *Body, ctx: *Context, id: ymui.Id, src: InputSource, g: Geometry) void {
+    fn input_source(
+        body: *Body,
+        ctx: *Context,
+        id: ymui.Id,
+        src: InputSource,
+        g: Geometry,
+        hit_box: ?ymui.metrics.Rect,
+    ) void {
         const target = ctx.target_of(id) orelse return;
         if (body.comment_open) return;
         for (ctx.frame_events()) |*event| {
@@ -439,6 +449,7 @@ pub const Body = struct {
             const position = switch (event.data) {
                 .wheel => |wheel| {
                     const down, const right = ymui.scroll.wheel_axes(wheel);
+                    var moved = false;
                     if (right != 0) {
                         const lx = wheel.position.x - target.box.x;
                         const ly = wheel.position.y - target.box.y;
@@ -448,15 +459,30 @@ pub const Body = struct {
                             if (hit.wrap_cols == 0) {
                                 body.sideways_file = hit.file;
                                 body.sideways += right;
+                                moved = true;
                             }
                             break;
                         }
                     }
-                    const rows = ymui.scroll.wheel_rows(&body.wheel_remainder, down);
-                    const next = @as(i64, body.first) + rows;
-                    body.first = @intCast(std.math.clamp(next, 0, std.math.maxInt(u32)));
-                    ctx.handle(event, @src());
-                    ctx.refresh(@src());
+                    if (down != 0) {
+                        if (!(down < 0 and body.first == 0)) {
+                            const rows = ymui.scroll.wheel_rows(&body.wheel_remainder, down);
+                            const next = @as(i64, body.first) + rows;
+                            const clamped: u32 = @intCast(
+                                std.math.clamp(next, 0, std.math.maxInt(u32)),
+                            );
+                            if (clamped != body.first or rows == 0) {
+                                body.first = clamped;
+                                moved = true;
+                            }
+                        } else {
+                            body.wheel_remainder = 0;
+                        }
+                    }
+                    if (moved) {
+                        ctx.handle(event, @src());
+                        ctx.refresh(@src());
+                    }
                     continue;
                 },
                 .mouse => |mouse| if (mouse.button == .left) mouse.position else continue,
@@ -466,6 +492,9 @@ pub const Body = struct {
             const is_press = event.data == .mouse and event.data.mouse.action == .press;
             const is_release = event.data == .mouse and event.data.mouse.action == .release;
             if (is_press) {
+                if (hit_box) |box| {
+                    if (!box.contains(position)) continue;
+                }
                 const lx = position.x - target.box.x;
                 const ly = position.y - target.box.y;
                 if (body.selection_card) |card| {
@@ -1541,7 +1570,7 @@ test "selection: diff press below last line, small move click, and double-click 
             const list_id = try c.make_id(@src(), .none);
             const open = elements.open(c);
             const tree = try open.begin_and_close(c, div().with_id(list_id).flex_col().size_full());
-            self.body.input(c, list_id, self.store, g);
+            self.body.input(c, list_id, self.store, g, null);
             self.body.count = 0;
             _ = try self.body.draw_line(self.store, c, g, 0, 0, 0, .{});
             _ = try self.body.draw_line(self.store, c, g, 0, 1, g.pitch, .{});

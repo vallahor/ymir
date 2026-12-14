@@ -1053,6 +1053,9 @@ fn app_loop(
             pending = .intent;
         }
         const folder = app.project_root();
+        if (renderer.take_dictation_key_release()) {
+            if (app.composer.dictation_key_up(renderer.now_ms())) pending = .input;
+        }
         floats.update(app);
         const origin = renderer.place();
         app.window_origin = .{ .x = @floatFromInt(origin.x), .y = @floatFromInt(origin.y) };
@@ -1159,6 +1162,12 @@ fn app_loop(
                 }
             }
             const plan_exported = app.perform_plan_export(renderer.io, home, folder, false);
+            const session_exported = app.perform_session_export(
+                renderer.io,
+                home,
+                loop.state_root orelse folder,
+                false,
+            );
             const fonts_loaded = load_system_font_catalog(app, arena);
             const checks_changed = @import("checks_io.zig").perform(
                 app,
@@ -1190,7 +1199,7 @@ fn app_loop(
             };
             const skill_added = try skills_ctrl.tick(app, ctx, renderer.io, loop.environ, home);
             pending = if (app.intent != .none or export_request != null or
-                plan_exported or image_opened or skill_added or
+                plan_exported or session_exported or image_opened or skill_added or
                 fonts_loaded or checks_changed or build_changed)
                 .intent
             else if (frames_max != null) .forced else null;
