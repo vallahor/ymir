@@ -400,3 +400,72 @@ test "ymui dialog: dragging the corner handle resizes inside limits" {
     try equal(280, model.size.width);
     try equal(200, model.size.height);
 }
+
+test "ymui dialog: tall body scrolls with wheel and scrollbar while header and footer stay pinned" {
+    const TallModel = struct {
+        open: bool = true,
+        footer_clicks: u32 = 0,
+        outer_wheel_hits: u32 = 0,
+
+        pub fn run(m: *@This(), ctx: *context.Context) context.Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+            defer element.box_end(ctx);
+            const dlg = dialog.Dialog.new()
+                .tag("tall_dialog")
+                .title("Long Terms")
+                .width(360);
+            const res = try dlg.begin(ctx, @src(), &m.open);
+            if (res.card != null) {
+                defer dlg.end(ctx);
+                for (0..30) |i| {
+                    var buf: [24]u8 = undefined;
+                    const text_label = std.fmt.bufPrint(&buf, "Row {d}", .{i}) catch unreachable;
+                    _ = try element.label(ctx, @src(), text_label, .{ .key = .{ .number = i } });
+                }
+                dialog.Dialog.end_body(ctx);
+                if (try Button.wide(ctx, @src(), "Accept", .{ .tag = "footer_accept" })) {
+                    m.footer_clicks += 1;
+                }
+            }
+            for (ctx.frame_events()) |ev| {
+                if (!ev.handled and ev.data == .wheel) m.outer_wheel_hits += 1;
+            }
+        }
+    };
+
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const frame_640: metrics.Metrics = .pixels(.{ .width = 640, .height = 480 }, 1);
+    var ui: Testing = .init(gpa, frame_640);
+    defer ui.deinit();
+    var model: TallModel = .{};
+    _ = try ui.settle(ctx, &model);
+
+    const card = ctx.box_of(ctx.find_tag("tall_dialog").?).?;
+    const vbar = ctx.box_of(ctx.find_tag("dialog_vbar").?).?;
+    try expect(card.height <= 480);
+
+    // Header and footer remain pinned and clickable.
+    try ui.click_tag(ctx, "footer_accept");
+    _ = try ui.settle(ctx, &model);
+    try equal(@as(u32, 1), model.footer_clicks);
+
+    // At top boundary, wheel up chains to outer container (not consumed).
+    try ui.push(.{ .wheel = .{ .position = card.center(), .delta = .{ .x = 0, .y = -3 } } });
+    _ = try ui.settle(ctx, &model);
+    try equal(@as(u32, 1), model.outer_wheel_hits);
+
+    // Wheel down scrolls the body and consumes the wheel event.
+    try ui.push(.{ .wheel = .{ .position = card.center(), .delta = .{ .x = 0, .y = 5 } } });
+    _ = try ui.settle(ctx, &model);
+    try equal(@as(u32, 1), model.outer_wheel_hits);
+
+    // Dragging dialog_vbar scrolls further without closing the dialog.
+    const start: event.Point = .{ .x = vbar.center().x, .y = vbar.y + 8 };
+    const dest: event.Point = .{ .x = vbar.center().x, .y = vbar.y + vbar.height - 8 };
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try ui.push(.{ .motion = .{ .button = .left, .position = dest } });
+    try ui.push(.{ .mouse = .{ .button = .left, .action = .release, .position = dest } });
+    _ = try ui.settle(ctx, &model);
+    try expect(model.open);
+}

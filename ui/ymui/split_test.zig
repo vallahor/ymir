@@ -112,9 +112,9 @@ test "ymui split: vertical pixel panes record; drag clamps to each minimum and r
     probe.screen.options.second_min = 36;
     probe.screen.options.reset_ratio = 0.4;
     try probe.settle();
-    try equal(metrics.Rect{ .y = 60, .width = 320, .height = 4 }, probe.box("divider"));
-    try equal(64, probe.box("second").y);
-    try expect(std.mem.find(u8, probe.recorder.recorded(), "rectangle 0,60 320x4") != null);
+    try equal(metrics.Rect{ .y = 58, .width = 320, .height = 8 }, probe.box("divider"));
+    try equal(66, probe.box("second").y);
+    try expect(std.mem.find(u8, probe.recorder.recorded(), "320x1") != null);
     try probe.drag_to(.{ .x = 160, .y = -100 });
     try equal(28, probe.box("first").height);
     try probe.drag_to(.{ .x = 160, .y = 200 });
@@ -123,14 +123,32 @@ test "ymui split: vertical pixel panes record; drag clamps to each minimum and r
     try probe.mouse(divider, .press, 2);
     try equal(@as(f32, 0.4), probe.screen.ratio);
     try probe.mouse(divider, .release, 2);
-    try equal(48, probe.box("first").height);
+    try equal(@as(f32, 46.4), probe.box("first").height);
     try probe.key(.tab);
     try probe.key(.up);
-    try equal(40, probe.box("first").height);
+    try equal(@as(f32, 38.4), probe.box("first").height);
     try probe.key(.down);
-    try equal(48, probe.box("first").height);
+    try equal(@as(f32, 46.4), probe.box("first").height);
     try probe.key(.right);
-    try equal(48, probe.box("first").height);
+    try equal(@as(f32, 46.4), probe.box("first").height);
+}
+
+test "ymui split: hovering or dragging divider sets resize pointer cursor" {
+    var probe: Probe = try .init(PIXELS);
+    defer probe.deinit();
+    probe.screen.options.orientation = .horizontal;
+    try probe.settle();
+    try equal(@as(f32, 8), probe.box("divider").width);
+    try probe.recorder.move_to(probe.ctx, "divider");
+    try probe.settle();
+    try equal(.resize_horizontal, probe.ctx.extras.pointer);
+
+    probe.screen.options.orientation = .vertical;
+    try probe.settle();
+    try equal(@as(f32, 8), probe.box("divider").height);
+    try probe.recorder.move_to(probe.ctx, "divider");
+    try probe.settle();
+    try equal(.resize_vertical, probe.ctx.extras.pointer);
 }
 
 test "ymui split: disabled input and unsatisfiable minima leave the preferred ratio alone" {

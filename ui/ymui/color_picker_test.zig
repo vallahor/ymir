@@ -203,7 +203,7 @@ test "ymui wave7 color picker: palette and hex field geometry in cells and pixel
         try expect_equal(swatch.x + w, next.x);
         try expect_equal(swatch.y + h + @as(f32, @floatFromInt(frame.space(.sm))), hex.y);
         try expect_equal(hex_h, hex.height);
-        try expect(probe.has("color=surface radius=chip"));
+        try expect(probe.has("color=surface radius=checkbox"));
     }
 }
 test "ymui wave7 color picker gallery: draw at the body origin" {

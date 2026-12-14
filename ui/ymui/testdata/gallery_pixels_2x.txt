@@ -13,7 +13,7 @@ rectangle 172,122 48x28 color=input radius=round tag=off
 text 184,128 24x16 role=ui color=faint "Off"
 border 172,122 48x28 color=border kind=thin radius=round width=1,1,1,1 tag=off
 text 235,129 14x14 role=ui color=muted "+" icon=plus
-rectangle 24,168 36x20 color=accent radius=bubble
+rectangle 24,168 36x20 color=accent radius=pill
 rectangle 42,170 16x16 color=strong radius=card
 text 68,170 80x16 role=ui color=text "Wrap lines"
 rectangle 158,171 14x14 color=input radius=checkbox

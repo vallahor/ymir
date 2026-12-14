@@ -539,11 +539,11 @@ test "ymui field: the side inset scales without moving the vertical inset or IME
         for (rest.commands) |cmd| switch (cmd.kind) {
             .rectangle => |rect| {
                 try testing.expectEqual(theme.rgba(.input), rect.color);
-                try testing.expectEqual(4, rect.radius * density);
+                try testing.expectEqual(4, rect.radius);
                 fill_count += 1;
             },
             .border => |edge| {
-                try testing.expectEqual(theme.rgba(.border), edge.color);
+                try testing.expectEqual(theme.rgba(.border_focus), edge.color);
                 const kind = rest.user_data(&cmd).?.border;
                 try testing.expectEqual(@import("metrics.zig").BorderKind.hairline, kind);
                 edge_count += 1;

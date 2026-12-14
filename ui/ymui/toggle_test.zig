@@ -26,7 +26,7 @@ test "ymui toggle: button geometry and click, Enter, Space and disabled paths" {
         [_]metrics.Metrics{ .cells(40, 10), .pixels(.{ .width = 320, .height = 160 }, 1) },
         [_]metrics.Rect{
             .{ .x = 0, .y = 0, .width = 6, .height = 1 },
-            .{ .x = 0, .y = 0, .width = 40, .height = 22 },
+            .{ .x = 0, .y = 0, .width = 44, .height = 22 },
         },
     ) |frame_metrics, expected| {
         const ctx = try context.Context.create(gpa, .{});

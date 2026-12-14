@@ -155,3 +155,59 @@ test "ymui popover: hover delays open and close and cancels close over the card"
     try equal(popover.CloseCause.hover_left, screen.closed.?);
     try expect(!screen.open);
 }
+
+test "ymui popover: scrollable option draws popover_vbar, scrolls with wheel, and chains at boundary" {
+    const ScrollScreen = struct {
+        open: bool = true,
+        outer_wheel_hits: u32 = 0,
+
+        pub fn run(s: *@This(), ctx: *context.Context) context.Error!void {
+            _ = try element.box_begin(ctx, @src(), .{ .direction = .column });
+            defer element.box_end(ctx);
+            const anchor = try element.box_begin(ctx, @src(), .{
+                .tag = "anchor",
+                .width = .{ .fixed = 60 },
+                .height = .{ .fixed = 20 },
+            });
+            element.box_end(ctx);
+            const pop = popover.Popover.new()
+                .tag("scroll_pop")
+                .width(180)
+                .height(80)
+                .scrollable(true);
+            const res = try pop.begin(ctx, @src(), anchor, &s.open);
+            if (res.card != null) {
+                defer res.end(ctx);
+                for (0..15) |i| {
+                    var buf: [24]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&buf, "Item {d}", .{i}) catch unreachable;
+                    _ = try element.label(ctx, @src(), lbl, .{ .key = .{ .number = i } });
+                }
+            }
+            for (ctx.frame_events()) |ev| {
+                if (!ev.handled and ev.data == .wheel) s.outer_wheel_hits += 1;
+            }
+        }
+    };
+
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const frame_px: metrics.Metrics = .pixels(.{ .width = 400, .height = 300 }, 1);
+    var ui: Testing = .init(gpa, frame_px);
+    defer ui.deinit();
+    var screen: ScrollScreen = .{};
+    _ = try ui.settle(ctx, &screen);
+
+    const card = ctx.box_of(ctx.find_tag("scroll_pop").?).?;
+    try expect(ctx.find_tag("popover_vbar") != null);
+
+    // At top boundary, wheel up chains out (unhandled).
+    try ui.push(.{ .wheel = .{ .position = card.center(), .delta = .{ .x = 0, .y = -3 } } });
+    _ = try ui.settle(ctx, &screen);
+    try equal(@as(u32, 1), screen.outer_wheel_hits);
+
+    // Wheel down scrolls inside popover and consumes the event.
+    try ui.push(.{ .wheel = .{ .position = card.center(), .delta = .{ .x = 0, .y = 3 } } });
+    _ = try ui.settle(ctx, &screen);
+    try equal(@as(u32, 1), screen.outer_wheel_hits);
+}

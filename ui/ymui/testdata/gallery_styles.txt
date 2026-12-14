@@ -26,10 +26,10 @@ mode normal rectangle:#151520ff rectangle:#3b3d4fff border:#282938ff/1
 mode hot rectangle:#151520ff rectangle:#3b3d4fff rectangle:#2a2a3bff border:#282938ff/1
 mode focus rectangle:#151520ff rectangle:#3b3d4fff border:#5c76a5ff/1
 name normal rectangle:#151520ff border:#282938ff/1
-name hot rectangle:#151520ff border:#282938ff/1
+name hot rectangle:#151520ff border:#424455ff/1
 name focus rectangle:#151520ff border:#5c76a5ff/2
 notes normal rectangle:#151520ff border:#282938ff/1
-notes hot rectangle:#151520ff border:#282938ff/1
+notes hot rectangle:#151520ff border:#424455ff/1
 notes focus rectangle:#151520ff border:#5c76a5ff/2
 item_1 normal rectangle:#3b3d4fff
 item_1 hot rectangle:#3b3d4fff

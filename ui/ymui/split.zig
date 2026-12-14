@@ -7,6 +7,7 @@ const drag = @import("drag.zig");
 const element = @import("element.zig");
 const id_file = @import("id.zig");
 const metrics = @import("metrics.zig");
+const command = @import("command.zig");
 const Context = context.Context;
 const Error = context.Error;
 const SourceLocation = std.lang.SourceLocation;
@@ -87,7 +88,7 @@ pub fn split_begin(ctx: *Context, src: SourceLocation, ratio: *f32, options: Opt
         else => if (old) |box| if (horizontal) box.width else box.height else frame_size,
     };
     if (old == null) ctx.refresh(src);
-    const thickness = @min(@max(0, available), if (cell) 1 else @max(1, 4 * ctx.metrics.line / 20));
+    const thickness = @min(@max(0, available), if (cell) 1 else @max(1, 8 * ctx.metrics.line / 20));
     const bounds = Bounds.init(@max(0, available - thickness), options, cell);
     try element.box_open(ctx, id, .{
         .tag = options.tag,
@@ -137,9 +138,25 @@ pub fn split_begin(ctx: *Context, src: SourceLocation, ratio: *f32, options: Opt
 pub fn split_next(ctx: *Context, frame: Frame) Error!void {
     ctx.close();
     const horizontal = frame.orientation == .horizontal;
+    const cell = ctx.metrics.unit == .cell;
     const size: element.Sizing = .{ .fixed = frame.thickness };
     const dragging = ctx.drag.owner == frame.divider and ctx.drag.phase == .moving;
     const emphasized = frame.hit.ring or dragging;
+    if (!frame.disabled and (frame.hit.hovered or dragging)) {
+        ctx.extras.pointer = if (horizontal) .resize_horizontal else .resize_vertical;
+    }
+    const rule_px: f32 = if (cell)
+        frame.thickness
+    else if (emphasized or frame.hit.hovered)
+        @min(frame.thickness, @max(1, @round(2 * ctx.metrics.line / 20)))
+    else
+        @min(frame.thickness, @max(1, @round(ctx.metrics.line / 20)));
+    const rule_color: command.ColorToken = if (emphasized)
+        .focus
+    else if (frame.hit.hovered)
+        .muted
+    else
+        .splitter;
     try element.box_open(ctx, frame.divider, .{
         .tag = frame.divider_tag,
         .semantic = .slider,
@@ -147,8 +164,19 @@ pub fn split_next(ctx: *Context, frame: Frame) Error!void {
         .states = frame.hit.states(false, frame.disabled),
         .width = if (horizontal) size else .grow,
         .height = if (horizontal) .grow else size,
-        .fill = if (emphasized) .focus else if (frame.hit.hovered) .muted else .splitter,
+        .align_x = .center,
+        .align_y = .center,
+        .fill = if (cell) rule_color else .none,
     });
+    if (!cell) {
+        const rule_size: element.Sizing = .{ .fixed = rule_px };
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = if (horizontal) rule_size else .grow,
+            .height = if (horizontal) .grow else rule_size,
+            .fill = rule_color,
+        });
+        ctx.close();
+    }
     ctx.close();
     _ = try element.box_begin(ctx, @src(), .{
         .tag = frame.second_tag,

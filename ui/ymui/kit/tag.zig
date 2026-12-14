@@ -160,7 +160,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const pad_x: metrics.Space = if (ctx.metrics.unit == .cell and !options.removable)
         .none
     else
-        .sm;
+        .toolbar_pad;
     try element.styled_open(ctx, id, look, .{
         .tag = options.tag,
         .semantic = if (options.clickable) .button else .group,
@@ -169,7 +169,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
         .padding_x = pad_x,
         .align_y = .center,
         .overlay_border = true,
-        .gap = .xs,
+        .gap = .sm,
     });
     defer ctx.close();
     if (options.tooltip_text.len > 0) {
