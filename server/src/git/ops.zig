@@ -1170,25 +1170,33 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 try argv.append(arena, "--stat");
             if (in.grep.len > 0) {
                 if (has_control_byte(in.grep)) {
-                    return .{ .err = "Error: git.log: invalid grep pattern (contains control characters)." };
+                    return .{
+                        .err = "Error: git.log: invalid grep pattern (control chars).",
+                    };
                 }
                 try argv.append(arena, try arena.print("--grep={s}", .{in.grep}));
             }
             if (in.author.len > 0) {
                 if (has_control_byte(in.author)) {
-                    return .{ .err = "Error: git.log: invalid author (contains control characters)." };
+                    return .{
+                        .err = "Error: git.log: invalid author (control chars).",
+                    };
                 }
                 try argv.append(arena, try arena.print("--author={s}", .{in.author}));
             }
             if (in.since.len > 0) {
                 if (has_control_byte(in.since)) {
-                    return .{ .err = "Error: git.log: invalid since (contains control characters)." };
+                    return .{
+                        .err = "Error: git.log: invalid since (control chars).",
+                    };
                 }
                 try argv.append(arena, try arena.print("--since={s}", .{in.since}));
             }
             if (in.until.len > 0) {
                 if (has_control_byte(in.until)) {
-                    return .{ .err = "Error: git.log: invalid until (contains control characters)." };
+                    return .{
+                        .err = "Error: git.log: invalid until (control chars).",
+                    };
                 }
                 try argv.append(arena, try arena.print("--until={s}", .{in.until}));
             }

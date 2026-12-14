@@ -3684,8 +3684,7 @@ fn entry_miss(
             if (form.expect == .ok) "ok" else "fail",
         }),
         .tail = if (failed and form.expect == .ok and
-            (std.mem.eql(u8, catalog_module.shown_name(name), "run") or
-                std.mem.eql(u8, catalog_module.shown_name(name), "check")))
+            std.meta.stringToEnum(enum { run, check }, catalog_module.shown_name(name)) != null)
             try format_run_failure_tail(runner.arena, "", first, ev)
         else
             "",

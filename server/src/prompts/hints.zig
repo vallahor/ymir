@@ -595,7 +595,7 @@ pub const scout_missing = struct {
     pub const NEAREST_EMPTY_FMT = "\nNearest folder that exists: {s}.";
     /// Suffix when the nearest existing ancestor directory has too many entries to list.
     pub const NEAREST_MANY_FMT =
-        "\nNearest folder that exists: {s} ({d} entries, no close name; query{{from=\"files\", depth=1}} lists them).";
-    /// Suffix when the nearest existing ancestor directory lists all visible entries.
+        "\nNearest folder that exists: {s} ({d} entries, no close name; " ++
+        "query{{from=\"files\", depth=1}} lists them).";
     pub const NEAREST_LIST_FMT = "\nNearest folder that exists: {s}. It has: {s}.";
 };

@@ -2710,7 +2710,8 @@ test "bash parse: shell hygiene rejects runtime shadow attempts with closed reas
         "shopt -u expand_aliases; echo ok",
         "bash --noprofile --norc -c 'echo ok'",
         "bash script.sh -i",
-        "SPATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin\"; env -i PATH=\"$SPATH\" echo ok",
+        "SPATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin\"; " ++
+            "env -i PATH=\"$SPATH\" echo ok",
         "SPATH=/usr/local/bin:/usr/bin:/bin; export PATH=\"$SPATH:$PATH\"; echo ok",
     };
     for (ok_cases) |cmd| {

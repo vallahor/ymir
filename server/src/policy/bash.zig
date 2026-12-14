@@ -841,7 +841,9 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     while (at < words.len and steps < WORDS_MAX) : (steps += 1) {
         const word = words[at];
         if (is_assignment(word) or shell_hygiene.is_exported_func_assignment(word)) {
-            try parser.check_assignment(word, words.len == 1 or at + 1 == words.len or is_assignment(words[at + 1]));
+            const is_local = words.len == 1 or at + 1 == words.len or
+                is_assignment(words[at + 1]);
+            try parser.check_assignment(word, is_local);
             at += 1;
             continue;
         }
@@ -933,7 +935,7 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
             try parser.push_source(try std.mem.join(parser.arena, " ", args), depth + 1);
         },
         .@"export", .declare, .typeset, .local, .readonly => {
-            var_builtin_lock(parser, program, args);
+            try var_builtin_lock(parser, program, args);
         },
         .alias => alias_lock(parser, args),
         .shopt => shopt_lock(parser, args),
@@ -1009,7 +1011,7 @@ fn shell_flags_lock(parser: *Parser, args: []const []const u8) void {
 
 /// Checks `export`, `declare`, `typeset`, `local`, and `readonly` for function exports or
 /// hazardous environment/PATH assignments.
-fn var_builtin_lock(parser: *Parser, program: Program, args: []const []const u8) void {
+fn var_builtin_lock(parser: *Parser, program: Program, args: []const []const u8) Error!void {
     var options_done = false;
     var saw_f = false;
     var saw_x = false;
@@ -1028,7 +1030,7 @@ fn var_builtin_lock(parser: *Parser, program: Program, args: []const []const u8)
             };
             continue;
         }
-        parser.check_assignment(arg, true) catch {};
+        try parser.check_assignment(arg, true);
     }
     switch (program) {
         .@"export" => if (saw_f and !saw_n) parser.shadow(.exported_function),
