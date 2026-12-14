@@ -14,7 +14,7 @@ pub const Tool = union(enum) {
     builtin: @import("../harness/catalog.zig").Kind,
     helper: @import("helpers.zig").Helper,
     subagent: @import("../subagent/tools.zig").Name,
-    native: enum { skill, lsp, git_state, test_run, checkpoint, rewind },
+    native: enum { skill, git_state, test_run, checkpoint, rewind },
     mcp,
     other,
 

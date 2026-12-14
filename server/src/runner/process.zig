@@ -1193,7 +1193,7 @@ pub fn run(
             init.environ_map.get("YMIR_SUBAGENTS") orelse "",
         );
     }
-    // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
+    // The agent's tools: the harness and MCP tools, and codemode over them plus scout and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
     // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
     // description and the guide.
@@ -8681,14 +8681,13 @@ test "runner process: a deny rule inside a tree that a rule makes writable again
     });
 }
 
-test "runner process: one codemode call runs grep, read outline and lsp through the session catalog" {
+test "runner process: one codemode call runs grep and read outline through the session catalog" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
     const fake = @import("../providers/fake.zig");
-    const languages = @import("../settings/languages.zig");
     var system_clock: SystemClock = .init(io);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -8751,20 +8750,9 @@ test "runner process: one codemode call runs grep, read outline and lsp through 
         .session = "s_1",
     });
     defer session_catalog.deinit();
-    // The fake language server reads .fk files.
-    const fake_lsp = std.json.fmt(
-        try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").fake_lsp, arena),
-        .{},
-    );
-    const table = try languages.merge(arena, &.{try arena.print(
-        \\[{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"fake-lsp","command":[{f},"serve"]}}}}]
-    , .{fake_lsp})});
-    session_catalog.set_table(&table);
-
     const code =
         \\text(grep{pattern="alpha",path="."})
         \\text(read{path="a.zig",outline=true})
-        \\text(lsp{action="hover",path="a.fk",symbol="alpha"})
     ;
     const replies = [_]fake.Reply{ .{ .script = .{
         .tool = code,
@@ -8822,8 +8810,6 @@ test "runner process: one codemode call runs grep, read outline and lsp through 
         output,
         "summary: 3 definitions in a.zig (7 lines, zig)\nshown: all\n",
     ) != null);
-    // lsp: the fake language server answers the hover.
-    try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }
 
 test "runner process: subagent focus anchor is task/resume first line; consultant has none" {
@@ -12515,14 +12501,6 @@ test "sandbox tools retain an inaccessible deny when the switch is off for catal
     const compiler = catalog.store.compiler;
     const stop: std.atomic.Value(bool) = .init(false);
     const args = "{\"path\":\"input\"}";
-    const started = catalog.client.launch_server(command, root);
-    try testing.expect(started == .server);
-    const end = catalog.servers.wait_end(started.server.id, .{ .duration = .{
-        .raw = .fromSeconds(10),
-        .clock = .awake,
-    } }) orelse return error.TestUnexpectedResult;
-    catalog.servers.free(started.server.id);
-    try testing.expect(end.success());
     try compiler.vtable.run(compiler.context, arena, command, root, null);
     const checks = catalog.check_catalog.catalog();
     const checked = try checks.wait(try checks.start("check", args, false, &stop), arena);
@@ -12530,10 +12508,6 @@ test "sandbox tools retain an inaccessible deny when the switch is off for catal
     try tmp.dir.access(io, "root/checked", .{});
 
     try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"sandbox\":\"on\"}" });
-    const refused = catalog.client.launch_server(command, root);
-    try testing.expect(refused == .failure and refused.failure == .start);
-    try testing.expectEqual(.access_denied, refused.failure.start.reason);
-    try testing.expectEqual(0, refused.failure.start.code);
     var diagnostic: @import("../syntax/installer.zig").ToolDiagnostics = .{};
     try testing.expectError(error.NotRun, compiler.vtable.run(
         compiler.context,

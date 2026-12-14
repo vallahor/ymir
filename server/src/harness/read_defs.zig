@@ -1365,7 +1365,7 @@ const OutlineSupport = struct { state: OutlineState, hint: []const u8, fallback:
 fn outline_support(arena: Allocator, path: []const u8) Allocator.Error!OutlineSupport {
     const language = hint_language(path) orelse return .{
         .state = .unavailable,
-        .hint = "no usable outline for this file; use LSP or text search; line-based guesses " ++
+        .hint = "no usable outline for this file; use text search; line-based guesses " ++
             "do not establish symbol absence",
     };
     if (language.outline) return .{ .state = .missing_install, .hint = try arena.print(
@@ -1374,7 +1374,7 @@ fn outline_support(arena: Allocator, path: []const u8) Allocator.Error!OutlineSu
         .{ language.id, language.id },
     ) };
     return .{ .state = .no_upstream_outline, .hint = try arena.print(
-        "{s} has no pinned upstream outline; use LSP or text search; line-based guesses do not " ++
+        "{s} has no pinned upstream outline; use text search; line-based guesses do not " ++
             "establish symbol absence",
         .{language.id},
     ) };
@@ -1763,7 +1763,7 @@ fn project_root(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]con
 
 fn incomplete_search(arena: Allocator, why: []const u8) Allocator.Error!Result {
     var result = try files.fail(arena, "incomplete symbol search: {s}; absence is not " ++
-        "established; narrow the path or use LSP/text search", .{why});
+        "established; narrow the path or use text search", .{why});
     // The keys in the order of the reference wire item (it sorts them), so a direct call's
     // item shows the same bytes.
     const Details = struct { hint: []const u8, incomplete: bool };
@@ -1920,7 +1920,7 @@ fn answer(
     const guessed = !shape.tree and guessed_only(sources);
     if (shape.single_symbol and guessed and missing.items.len == 1 and names.len == 1) {
         return files.fail(arena, "symbol \"{s}\" not resolved by line-based guesses in {s}; " ++
-            "absence is not established; use LSP or text search", .{ names[0], where });
+            "absence is not established; use text search", .{ names[0], where });
     }
     if (shape.bare_symbol and names.len == 1) {
         const found = try find(arena, all, names[0]);
@@ -1991,8 +1991,9 @@ fn write_callees(
     entry: Entry,
 ) Allocator.Error!void {
     const calls = try finder.calls(arena, source.full, source.data) orelse {
-        w.writeAll("callees unavailable: outline queries do not provide call references; " ++
-            "use a configured LSP for semantic navigation\n") catch return error.OutOfMemory;
+        w.writeAll(
+            "callees unavailable: outline queries do not provide call references\n",
+        ) catch return error.OutOfMemory;
         return;
     };
     var first_call: std.StringHashMapUnmanaged(u32) = .empty;
@@ -2473,7 +2474,7 @@ fn write_callers(w: *Writer, found: Callers, name: []const u8) Writer.Error!void
     if (found.partial) {
         try w.print("caller search partial: {d} of {d} candidate files support call references; " ++
             "candidate/reference limits or missing call captures can hide callers; outlines " ++
-            "alone cannot prove callers absent; use a configured LSP for semantic navigation\n", .{
+            "alone cannot prove callers absent\n", .{
             found.searched,
             found.candidates,
         });

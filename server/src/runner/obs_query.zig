@@ -80,7 +80,6 @@ pub const LogLevel = enum {
 
 /// Closed set of diagnostic sources merged into `diagnostics`.
 pub const DiagSource = enum {
-    lsp,
     check,
 
     pub fn name(source: DiagSource) []const u8 {
@@ -131,7 +130,7 @@ pub const ProcProvider = struct {
     ) Allocator.Error![]const ProcEntry,
 };
 
-/// Structured diagnostic row merged from LSP and `check{}` snapshots.
+/// Structured diagnostic row from `check{}` snapshots.
 pub const DiagItem = struct {
     source: DiagSource,
     path: []const u8,
@@ -154,7 +153,7 @@ pub const ObsContext = struct {
     proc_provider: ?ProcProvider = null,
     /// Optional static process entries (used when `proc_provider` is null).
     proc_entries: []const ProcEntry = &.{},
-    /// Optional structured diagnostics (LSP and/or check).
+    /// Optional structured diagnostics.
     diagnostics: []const DiagItem = &.{},
     /// Optional raw `check_items.Item` slice (converted with `source = .check`).
     check_items: []const check_items_mod.Item = &.{},
@@ -1644,7 +1643,7 @@ test "obs_query: TOON/fx2 omits noisy col while preserving rows and scales with 
     var i: usize = 0;
     while (i < 45) : (i += 1) {
         try diags.append(arena, .{
-            .source = .lsp,
+            .source = .check,
             .path = if (i < 25) "src/a.zig" else "src/b.zig",
             .line = @intCast(i + 1),
             .col = 7,

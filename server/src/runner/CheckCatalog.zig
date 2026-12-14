@@ -26,7 +26,7 @@ tool: *Check,
 admission: *Admission,
 tools: []const Tool,
 slots: [PENDING_MAX]Slot,
-/// Serializes checks and known LSP writes, but never file reads.
+/// Serializes checks, but never file reads.
 check_mutex: std.Io.Mutex = .init,
 /// Notes and watched calls have a separate lock: a checker may run for minutes.
 notes_mutex: std.Io.Mutex = .init,

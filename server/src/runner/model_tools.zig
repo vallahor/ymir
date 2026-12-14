@@ -60,7 +60,7 @@ const EDIT = [2][2]ToolSchema{
     },
 };
 
-pub const Extra = enum { check, lsp };
+pub const Extra = enum { check };
 
 pub fn extra(kind: Extra) ToolSchema {
     return EXTRA.get(kind);
@@ -168,22 +168,5 @@ const EXTRA = std.EnumArray(Extra, ToolSchema).init(.{
         .schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"ar" ++
             "ray\",\"items\":{\"type\":\"string\"},\"description\":\"file" ++
             "s/folders; empty = uncommitted changes\"}}}",
-    },
-    .lsp = .{
-        .name = "lsp",
-        .description = "Navigate before reading or editing: definition (do" ++
-            "cs, body at path:line), references (callers, uses)" ++
-            ", hover (types, docs), symbols (outline of path, o" ++
-            "r query search).",
-        .schema = "{\"type\":\"object\",\"required\":[\"action\"],\"properties" ++
-            "\":{\"action\":{\"type\":\"string\",\"enum\":[\"definition\"," ++
-            "\"references\",\"hover\",\"symbols\",\"diagnostics\"]},\"pa" ++
-            "th\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"de" ++
-            "scription\":\"1-based (default: symbol's line)\"},\"sy" ++
-            "mbol\":{\"type\":\"string\"},\"column\":{\"type\":\"integer\"" ++
-            ",\"description\":\"1-based, without symbol\"},\"query\":" ++
-            "{\"type\":\"string\",\"description\":\"symbols: project s" ++
-            "earch\"},\"server\":{\"type\":\"string\",\"description\":\"w" ++
-            "hen a result asks\"}}}",
     },
 });

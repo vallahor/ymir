@@ -1,5 +1,5 @@
 //! The session's production tools. The agent gets the harness tools, the MCP tools and
-//! `codemode{code}`. A codemode script calls the harness tools, lsp, the MCP tools and
+//! `codemode{code}`. A codemode script calls the harness tools, the MCP tools and
 //! the plugin tools through one catalog; codemode checks each nested call with the policy gate
 //! on its final arguments before it starts.
 //!
@@ -35,10 +35,6 @@ const TreeFinder = @import("../syntax/tree_finder.zig");
 const scout_tool = @import("../scout/tool.zig");
 const RecallStore = @import("../scout/store.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
-const LspServers = @import("../lsp/servers.zig");
-const lsp_client = @import("../lsp/client.zig");
-const lsp_config = @import("../lsp/config.zig");
-const lsp_tool = @import("../lsp/tool.zig");
 const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
 const guard_module = @import("../sandbox/guard.zig");
@@ -82,9 +78,9 @@ pub const Inputs = struct {
     root: []const u8,
     /// The grammar store root (`<state>/grammars`).
     grammar_root: []const u8,
-    /// The environment of the language servers.
+    /// The environment of project checkers.
     env: []const []const u8,
-    /// The PATH the language servers are looked for in.
+    /// The PATH project checkers are looked for in.
     path_env: []const u8,
     guard: guard_module.Guard,
     /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
@@ -127,10 +123,6 @@ pub const SessionCatalog = struct {
     watches: scout_tool.Watches,
     harness_view: HarnessView,
     scout: scout_tool.Scout,
-    servers: LspServers,
-    client: lsp_client.Client,
-    lsp: lsp_tool.LspTool,
-    lsp_catalog: lsp_tool.LspCatalog,
     check: Check,
     check_catalog: CheckCatalog,
     git_state_catalog: GitStateCatalog,
@@ -204,31 +196,6 @@ pub const SessionCatalog = struct {
         session.recalls.root = inputs.root;
         session.watches = .{ .gpa = gpa, .io = io };
         errdefer session.recalls.deinit();
-        try session.servers.start(.{
-            .gpa = gpa,
-            .io = io,
-            .clock = inputs.clock,
-            .guard = inputs.guard,
-            .env = inputs.env,
-        });
-        errdefer session.servers.deinit();
-        var checks_files = lsp_config.NO_CHECKS;
-        const checks_count = @min(inputs.checks.files.len, checks_files.len);
-        @memcpy(checks_files[0..checks_count], inputs.checks.files[0..checks_count]);
-        session.client = .init(.{
-            .gpa = gpa,
-            .io = io,
-            .clock = inputs.clock,
-            .servers = &session.servers,
-            .admission = &session.harness.admission,
-            .workspace = inputs.root,
-            .path_env = inputs.path_env,
-            .checks_files = checks_files,
-            .fallback = session.trees.finder(),
-            .library_roots = &inputs.harness.library_roots,
-        });
-        errdefer session.client.deinit();
-        session.lsp = .{ .client = &session.client, .table = &EMPTY_TABLE };
         inputs.harness.library_roots.scope = if (inputs.policy) |gate| .{
             .context = gate,
             .check = library_read_refusal,
@@ -244,9 +211,6 @@ pub const SessionCatalog = struct {
             .watches = &session.watches,
             .secrets = inputs.harness.spill.secrets,
             .session = inputs.session,
-            .semantic = session.lsp.semantic(),
-            .inventory_settings = &EMPTY_TABLE,
-            .inventory_client = &session.client,
             .watch_scope = if (inputs.policy) |gate| .{
                 .context = gate,
                 .check = watch_read_refusal,
@@ -259,8 +223,6 @@ pub const SessionCatalog = struct {
         session.harness_view = try .init(gpa, inputs.harness.script_catalog());
         errdefer session.harness_view.deinit(gpa);
         session.harness_view.set_outcome(inputs.outcome);
-        session.lsp_catalog = try .init(gpa, session.harness_view.catalog(), &session.lsp);
-        errdefer session.lsp_catalog.deinit();
         session.check = .{
             .io = io,
             .clock = inputs.clock,
@@ -270,11 +232,12 @@ pub const SessionCatalog = struct {
             .guard = inputs.guard,
             .gate = inputs.gate,
             .checks = &session.codemode.checks,
-            .lsp_tool = &session.lsp,
+            .table = &EMPTY_TABLE,
+            .finder = session.trees.finder(),
         };
         session.check_catalog = try .init(
             gpa,
-            session.lsp_catalog.catalog(),
+            session.harness_view.catalog(),
             &session.check,
             &session.harness.admission,
         );
@@ -357,7 +320,6 @@ pub const SessionCatalog = struct {
         errdefer comptime unreachable;
         session.probe = .init(gpa, io, &EMPTY_TABLE, inputs.path_env);
         session.probe.store = &session.store;
-        session.probe.checks_files = checks_files;
         session.file_types = .pending;
         session.file_types_arena = .init(gpa);
         session.tooling_mutex = .init;
@@ -424,10 +386,7 @@ pub const SessionCatalog = struct {
         session.test_run_catalog.deinit();
         session.git_state_catalog.deinit();
         session.check_catalog.deinit();
-        session.lsp_catalog.deinit();
         session.harness_view.deinit(session.gpa);
-        session.client.deinit();
-        session.servers.deinit();
         session.watches.clear();
         session.recalls.deinit();
         session.root_dir.close(session.io);
@@ -443,8 +402,7 @@ pub const SessionCatalog = struct {
 
     /// The language table of the session's settings; it must outlive the catalog.
     pub fn set_table(session: *SessionCatalog, table: *const languages.Table) void {
-        session.lsp.table = table;
-        session.scout.inventory_settings = table;
+        session.check.table = table;
         session.codemode.checks.languages = table.*;
         session.probe.table = table;
     }
@@ -574,13 +532,12 @@ pub const SessionCatalog = struct {
         };
     }
 
-    /// The codemode description of `options` in the agent's schemas from now on, with the LSP
-    /// and tree-sitter lines of the file types `tooling_block` listed against the probe now.
+    /// The codemode description of `options` in the agent's schemas from now on, with the
+    /// tree-sitter line of the file types `tooling_block` listed against the probe now.
     pub fn describe(session: *SessionCatalog, options: description.Options) Allocator.Error!void {
         session.harness.prompt_variant = options.variant;
         var full = options;
         full.powershell = session.harness.powershell_version() != null;
-        full.lsp = session.covers(.lsp);
         full.tree_sitter = session.covers(.tree_sitter);
         if (full.form == .oracle or
             (session.codemode.catalog.find("edit") == null and
@@ -635,7 +592,7 @@ pub const SessionCatalog = struct {
     fn tooling_again(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
         const session: *SessionCatalog = @ptrCast(@alignCast(context));
         try session.ensure_file_types(arena, null);
-        try session.agent_tools.retool(session.covers(.lsp), session.covers(.tree_sitter));
+        try session.agent_tools.retool(session.covers(.tree_sitter));
         return switch (session.current_file_types()) {
             .pending, .unavailable => "",
             .listed => |listed| tooling.section(arena, listed, session.probe.probe()),
@@ -866,12 +823,11 @@ const AgentTools = struct {
         agent_tools.tools_only_next.store(if (tools_only) 2 else 1, .release);
     }
 
-    /// The descriptions with the LSP and tree-sitter lines of the tooling now; the same
+    /// The descriptions with the tree-sitter line of the tooling now; the same
     /// descriptions when it did not change. The agent's thread only.
-    fn retool(agent_tools: *AgentTools, lsp: bool, tree_sitter: bool) Allocator.Error!void {
+    fn retool(agent_tools: *AgentTools, tree_sitter: bool) Allocator.Error!void {
         var next = agent_tools.options orelse return;
-        if (next.lsp == lsp and next.tree_sitter == tree_sitter) return;
-        next.lsp = lsp;
+        if (next.tree_sitter == tree_sitter) return;
         next.tree_sitter = tree_sitter;
         try agent_tools.describe(next);
     }
@@ -945,7 +901,6 @@ const AgentTools = struct {
         }
         out.appendAssumeCapacity(codemode_schema);
         out.appendAssumeCapacity(model_tools.extra(.check));
-        out.appendAssumeCapacity(model_tools.extra(.lsp));
         var plugin_tools: usize = 0;
         for (entries) |entry| {
             if (entry.descriptor != .tool) continue;
@@ -1072,10 +1027,7 @@ const AgentTools = struct {
         const kind = harness_catalog.kind_of(call.name) orelse return result;
         const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
         switch (kind) {
-            .bash, .powershell => {
-                invalidate_bash_changes(session, arena, result.details) catch |err|
-                    std.log.warn("lsp: could not invalidate bash changes: {t}", .{err});
-            },
+            .bash, .powershell => {},
             .read => if (!result.is_error and call.mention_source_left == null) {
                 session.check_catalog.read_completed(arena, call.args_json) catch |err|
                     std.log.warn("check: could not clear the format note: {t}", .{err});
@@ -1083,31 +1035,6 @@ const AgentTools = struct {
             .edit, .write, .grep, .find, .ls => {},
         }
         return result;
-    }
-
-    fn invalidate_bash_changes(
-        session: *SessionCatalog,
-        arena: Allocator,
-        details: []const u8,
-    ) Allocator.Error!void {
-        // Use native command facts, not a [changed: ...] line printed by the command.
-        const details_bytes_max = 128 << 20;
-        if (details.len == 0 or details.len > details_bytes_max) return;
-        const Facts = struct { files: []const []const u8 = &.{} };
-        const facts = std.json.parseFromSliceLeaky(Facts, arena, details, .{
-            .ignore_unknown_fields = true,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return,
-        };
-        if (facts.files.len == 0) return;
-        const io = session.io;
-        const workspace = session.client.options.workspace;
-        const changed_files = @import("../harness/changed_files.zig");
-        const root = try changed_files.git_root(arena, io, workspace);
-        session.check_catalog.check_mutex.lockUncancelable(io);
-        defer session.check_catalog.check_mutex.unlock(io);
-        try session.client.invalidate_opened(arena, root orelse workspace, facts.files);
     }
 
     /// The tools that `run` sends on itself; another name goes to the plugins or the harness.
@@ -1163,7 +1090,7 @@ const AgentTools = struct {
 
 /// Calls in flight in an MCP catalog at most; codemode waits for each call before the next.
 const PENDING_MAX: u32 = 8;
-/// MCP call ids carry this bit; the inner catalogs (harness, lsp) never use it.
+/// MCP call ids carry this bit; the inner catalogs never use it.
 const MCP_BIT: u32 = 1 << 29;
 
 /// A tool catalog plus the session's MCP tools. An MCP call runs when it starts; its result
@@ -1599,15 +1526,14 @@ test {
 const sc_test = @import("session_catalog_test.zig");
 
 test "session catalog: each catalog layer marks its call ids with its own bit" {
-    // The coordination catalog wraps the lsp catalog, and the lsp catalog wraps the harness
-    // view: a shared bit sends one layer's call to another layer's slots.
+    // Each catalog layer wraps the one below it: a shared bit sends one layer's call to
+    // another layer's slots.
     const bits = [_]u32{
         HarnessView.REFUSED_BIT,
         GitStateCatalog.STATE_BIT,
         TestRunCatalog.TEST_RUN_BIT,
         MCP_BIT,
         PLUGIN_BIT,
-        lsp_tool.LSP_BIT,
         CheckCatalog.CHECK_BIT,
         @import("../subagent/tools.zig").COORD_BIT,
     };
@@ -1927,7 +1853,7 @@ test "session catalog: preference and tooling changes rebuild the descriptions" 
     var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, null);
     defer agent_tools.deinit(testing.allocator);
     // Not described yet: a retool and a preference change keep codemode's own text.
-    try agent_tools.retool(true, true);
+    try agent_tools.retool(true);
     agent_tools.set_preferred(false);
     try testing.expectEqualStrings(
         AgentTool.DESCRIPTION,
@@ -1964,11 +1890,10 @@ test "session catalog: preference and tooling changes rebuild the descriptions" 
     const bash = comptime model_tools.harness(.bash).description;
     try testing.expectEqualStrings(bash ++ " " ++ description.BASH_PREFERENCE, sent[0].description);
     try testing.expectEqualStrings(main, sent[1].description);
-    // The tooling: no grammar covers a type now, an LSP server does.
-    try agent_tools.retool(true, false);
+    // The tooling: no grammar covers a type now.
+    try agent_tools.retool(false);
     sent = agent_tools.tools().schemas();
     try testing.expect(std.mem.find(u8, sent[1].description, description.TS_LINE) == null);
-    try testing.expect(std.mem.find(u8, sent[1].description, description.LSP_LINE) != null);
     // The tools mode codemode: the head leaves out the direct-call clause; all brings it back.
     agent_tools.set_tools_only(true);
     sent = agent_tools.tools().schemas();

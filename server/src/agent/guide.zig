@@ -942,7 +942,7 @@ fn hint_search(
     var files: i64 = 0;
     for (calls) |call| {
         switch (tool_of(call) orelse continue) {
-            .read, .query, .lsp => return "",
+            .read, .query => return "",
             .grep => {},
             else => continue,
         }
@@ -1568,7 +1568,6 @@ const Tool = enum {
     bash,
     grep,
     query,
-    lsp,
     codemode,
     subagent,
 };
@@ -2215,7 +2214,7 @@ test "guide: Search uses summary thresholds and skips a batch that reads code" {
         two,
         "text(read{paths=g1.qid}); text(read{paths=g2.qid})",
     ));
-    for ([_][]const u8{ "read", "query", "lsp" }) |name| {
+    for ([_][]const u8{ "read", "query" }) |name| {
         const reads = [_]Call{ grep, .{ .name = name } };
         try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &reads, false));
     }

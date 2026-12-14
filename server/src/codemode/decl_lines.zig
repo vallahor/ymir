@@ -1,4 +1,4 @@
-//! Where a line of source sits without a language server: the declaration that starts on a line,
+//! Where a line of source sits by syntax: the declaration that starts on a line,
 //! the last line of a declaration, and the innermost declaration around a line. Line-based: a
 //! declaration is a line that starts like one in the common languages (`name :: proc`, `func`,
 //! `def`, `fn`, `function`, `class`, `struct`, C-like `type name(args) {`). Its end is the closing

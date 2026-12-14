@@ -26,7 +26,7 @@ const codec = @import("../wire/codec.zig");
 const agent_module = @import("agent.zig");
 const Output = agent_module.Output;
 const stdio = @import("../mcp/stdio.zig");
-const lsp_config = @import("../lsp/config.zig");
+const paths = @import("../platform/paths.zig");
 const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const secret_mask = @import("../agent/secret_mask.zig");
@@ -1548,7 +1548,7 @@ pub const ClaudeAgent = struct {
         const arena = scratch.allocator();
         // Under the sandbox wrapper a missing program would start (the wrapper) and end at
         // once: look for it first.
-        const exe = try lsp_config.find_program(
+        const exe = try paths.find_program(
             arena,
             claude.io,
             claude.config.path_env,

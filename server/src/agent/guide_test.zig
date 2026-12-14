@@ -3246,7 +3246,6 @@ test "guide: route classifies bare globals and detects nested edits" {
         .{ .bare = "bash", .expected = .exec_call },
         .{ .bare = "run", .expected = .exec_call },
         .{ .bare = "grep", .expected = .read_call },
-        .{ .bare = "lsp", .expected = .read_call },
         .{ .bare = "skill", .expected = .other },
         .{ .bare = "ask_user", .expected = .other },
     };

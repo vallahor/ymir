@@ -409,7 +409,6 @@ fn valid_backends(document: *const Document) bool {
 /// The fields of a language entry.
 pub const LanguageField = enum {
     id,
-    lsp_id,
     grammar,
     comment,
     icon,
@@ -423,7 +422,6 @@ pub const LanguageField = enum {
     test_files,
     skills,
     lint,
-    lsp,
     @"test",
     test_commands,
     check_commands,
@@ -434,7 +432,7 @@ fn valid_language_field(document: *const Document, name: []const u8, value: Inde
     const tag = document.tag(value);
     if (tag == .null) return field != .id and field != .remove;
     switch (field) {
-        .id, .lsp_id, .grammar, .comment, .icon => return tag == .string and document.string(
+        .id, .grammar, .comment, .icon => return tag == .string and document.string(
             value,
         ).len > 0,
         .remove => return tag == .true or tag == .false,
@@ -457,7 +455,7 @@ fn valid_language_field(document: *const Document, name: []const u8, value: Inde
             }
             return true;
         },
-        .lint, .lsp => {
+        .lint => {
             if (tag != .object) return false;
             const id = document.find(value, "id") orelse return false;
             return document.tag(id) == .string and document.string(id).len > 0;

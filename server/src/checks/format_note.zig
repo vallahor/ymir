@@ -6,7 +6,6 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const config = @import("config.zig");
-const lsp_config = @import("../lsp/config.zig");
 const platform_paths = @import("../platform/paths.zig");
 
 /// The most line ranges a note names; one more range ends the list with "…".
@@ -248,7 +247,7 @@ fn check_for(
 ) Allocator.Error!?*const config.Checker {
     for (checkers) |*checker| {
         if (!checker.enabled or checker.run.len == 0 or !checker.matches(file)) continue;
-        const program = try lsp_config.find_program(arena, io, path_env, checker.run[0]);
+        const program = try platform_paths.find_program(arena, io, path_env, checker.run[0]);
         if (program != null) return checker;
     }
     return null;

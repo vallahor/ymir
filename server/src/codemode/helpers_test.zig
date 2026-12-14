@@ -24,7 +24,6 @@ const READ_SCHEMA =
     "\"symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"path\"]}";
 
 const TOOLS = [_]Tool{
-    @import("../lsp/tool.zig").TOOL,
     .{
         .name = "read",
         .description = "Read a file.",
@@ -421,8 +420,7 @@ const RULES = [_]Rule{
             "xt\",\"s6.txt\"],\"text\":\"refs of go (tree-sitter, by name)" ++
             ": 1 in 1 of 7 files; reference scan unavailable, not se" ++
             "arched: s1.txt, s2.txt, s3.txt, s4.txt, s5.txt …; par" ++
-            "tial search, not proof of absent references; use a conf" ++
-            "igured LSP for semantic navigation\\na.zig:2:8 definitio" ++
+            "tial search, not proof of absent references\\na.zig:2:8 definitio" ++
             "n: fn go() u32 {\"}",
     },
     .{
@@ -438,8 +436,7 @@ const RULES = [_]Rule{
             ".zig\"],\"text\":\"refs of go (tree-sitter, by name): 1 in " ++
             "1 of 2 files; reference scan unavailable, not searched:" ++
             " bin.zig; partial search, not proof of absent reference" ++
-            "s; use a configured LSP for semantic navigation\\na.zig:" ++
-            "3:5 use: go\"}",
+            "s\\na.zig:3:5 use: go\"}",
     },
     .{
         .name = "grep",
@@ -469,7 +466,7 @@ const RULES = [_]Rule{
             ",\"b.md\"],\"text\":\"refs of go (tree-sitter, by name): 0 i" ++
             "n 0 of 2 files; reference scan unavailable, not searche" ++
             "d: a.txt, b.md; partial search, not proof of absent ref" ++
-            "erences; use a configured LSP for semantic navigation\"}",
+            "erences\"}",
     },
     .{
         .name = "grep",
@@ -736,7 +733,7 @@ fn many_uses(arena: Allocator) Allocator.Error!Result {
         "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"kind\":\"use\",\"text\":\"go\"}]," ++
             "\"skipped\":[],\"files\":2,\"partial\":true,\"text\":" ++
             "\"refs of many_refs (tree-sitter, by name): 2001 in 2 of 2 files; partial search, " ++
-            "not proof of absent references; use a configured LSP for semantic navigation\\n" ++
+            "not proof of absent references\\n" ++
             "… 1901 more (structured=true or path= narrows)\"}",
     );
     return .{ .text = details.items };
@@ -1872,10 +1869,12 @@ test "codemode helpers: fmt, signature and contract" {
 
         .{
             .source = "return signature('check')",
-            .text =
-            \\check{paths?:string[]} -> 3 values, not a table: local ok, report, items = check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the enclosing definition of an error; source: the checker or language server); diagnostics do not raise.
-            \\As data (fields, required ones, return modes): contract("check").
-            ,
+            .text = "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = " ++
+                "check{...}. ok:boolean (true when clean), report:string (text), items:{path, " ++
+                "line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] " ++
+                "(symbol: the enclosing definition of an error; source: the checker); " ++
+                "diagnostics do not raise.\n" ++
+                "As data (fields, required ones, return modes): contract(\"check\").",
         },
         .{
             .source = "return signature('tests')",
@@ -1952,22 +1951,6 @@ test "codemode helpers: fmt, signature and contract" {
             .text = "contract(\"read\"): give a tool or helper name",
         },
     });
-}
-
-test "codemode helpers: LSP discovery gives the model the complete signature" {
-    try expect_cases(&.{.{
-        .source = "return signature('lsp')",
-        .text = "lsp(args:{action:\"definition\" |" ++
-            " \"references\" | \"hover\" | \"symbols\" | " ++
-            "\"diagnostics\", column?:integer (1-based, without symbol), line?:integer " ++
-            "(1-based (default: symbol's line)), path?:string, query?:string (symbols: " ++
-            "project search), server?:string (when a result asks), symbol?:string}, " ++
-            "options?:{structured?:boolean}) -> string (default) | {text:string, " ++
-            "metadata?:{outcome?:string, count?:integer, task_id?:string|integer, " ++
-            "mail_id?:string|integer, reply_to?:string|integer, plan?:integer}, " ++
-            "navigation?:{items:{path:string, line:integer, column?:integer, name?:string," ++
-            " stale?:boolean}[], truncated:boolean}} (structured=true); errors raise.",
-    }});
 }
 
 test "codemode helpers: signature and contract name an unknown tool with the exact discovery text" {

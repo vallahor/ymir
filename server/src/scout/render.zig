@@ -764,7 +764,7 @@ fn render_query(
         try w.writeAll(q.note.message());
         try w.writeAll(".\n");
     }
-    // A semantic query with rows shown needs no account of the bounded language server lookup.
+    // A semantic query with rows shown needs no account of the bounded semantic lookup.
     const semantic_rows = (q.op == .definition or q.op == .references) and groups.items.len > 0;
     const ok = q.status == .ok or q.status == .no_match;
     if (!noted and !semantic_rows and (q.partial or !ok)) {

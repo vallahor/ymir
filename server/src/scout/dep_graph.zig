@@ -1,5 +1,5 @@
 //! Native Zig Module Dependency & Call Graph Virtual Tables (`imports`, `callers`).
-//! Zero LSP, zero external processes: extracts cross-language imports and call sites via
+//! Zero external processes: extracts cross-language imports and call sites via
 //! `syntax/universal.zig` (Tree-sitter + `line_finder` fallback), enforces strict path
 //! supports `where`/`select`/`group`/`agg`/`order`/`limit`
 //! for reverse dependencies, fan-in, fan-out, and module edges, and renders TOON 4.4 / `fx2`.

@@ -30,7 +30,6 @@ const HEAD_FAILURES_RO = prompts.HEAD_FAILURES_RO;
 const HEAD_FAILURES_LEAN = prompts.HEAD_FAILURES_LEAN;
 const HEAD_FAILURES_RO_LEAN = prompts.HEAD_FAILURES_RO_LEAN;
 pub const SCOUT_CLONE_HANDOFF = prompts.SCOUT_CLONE_HANDOFF;
-pub const LSP_LINE = prompts.LSP_LINE;
 pub const TS_LINE = prompts.TS_LINE;
 const HEAD_SEARCH = prompts.HEAD_SEARCH;
 const HEAD_SEARCH_RO = prompts.HEAD_SEARCH_RO;
@@ -79,8 +78,6 @@ pub const Options = struct {
     powershell: bool = false,
     /// The project's shell-to-codemode lines, in their order.
     project_lines: []const []const u8 = &.{},
-    /// An LSP server covers a project file type.
-    lsp: bool = false,
     /// A tree-sitter grammar covers a project file type.
     tree_sitter: bool = false,
     /// The run must file a report: a subagent only.
@@ -104,7 +101,7 @@ pub const Options = struct {
 };
 
 /// The codemode description, in `arena`. The order of the pieces: the preference head, the head
-/// (its LSP and tree-sitter lines when the project has them), the delegate lines (when eligible),
+/// (its tree-sitter line when the project has one), the delegate lines (when eligible),
 /// the role tail, the project lines, and the outcome lines.
 pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     assert(!options.report or options.form == .subagent);
@@ -140,7 +137,6 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     } else try out.appendSlice(arena, if (editable) HEAD_FAILURES else HEAD_FAILURES_RO);
     if (options.can_delegate()) try out.appendSlice(arena, SCOUT_CLONE_HANDOFF);
     try out.appendSlice(arena, ".\n");
-    if (options.lsp) try out.appendSlice(arena, LSP_LINE);
     if (options.tree_sitter) try out.appendSlice(arena, TS_LINE);
     if (editable) {
         switch (options.variant) {
@@ -391,7 +387,6 @@ test "reference: codemode payload failure contract" {
         "returns tool-specific data, not a universal wrapper",
         "symbol/outline/region read: {path,items=",
         "no top-level lines/text",
-        "LSP definition/references need a file path, not a folder",
         "A wrong field is named with the valid fields",
         "syntax errors run no code",
         "pcall catches the error, not its effects",
@@ -426,8 +421,6 @@ test "reference: codemode payload failure contract" {
             "counts, each failure with its code, leaks and cache notes. Fields " ++
             "(r.ok, r.passed, r.ran, r.cached, r.failed, r.failures, r.leaks, " ++
             "r.log) are for decisions in the script.",
-        "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnost" ++
-            "ics\", path?, symbol?, line?, column?, query?}",
         "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
             "lesson{topic, title?, symptom, cause, fix, cites?}",
         "long brackets [=[a\\.b]=]",
@@ -472,7 +465,7 @@ test "reference: codemode payload failure contract" {
     try testing.expect(std.mem.find(u8, head, "git commit/merge") == null);
 }
 
-/// The fixed project of the form tests: two project lines, a tree-sitter grammar, no LSP server.
+/// The fixed project of the form tests: two project lines, a tree-sitter grammar.
 const PROJECT_LINES = [_][]const u8{
     "zig build check -> check{}",
     \\rg PATTERN src -> grep{pattern="PATTERN",path="src"}
@@ -538,27 +531,23 @@ test "codemode description: tools-only and tooling flags toggle their clauses" {
     defer state.deinit();
     const arena = state.allocator();
 
-    const tools_only_lsp = try build(arena, .{
+    const tools_only = try build(arena, .{
         .form = .oracle,
         .tools_only = true,
-        .lsp = true,
     });
     try testing.expect(std.mem.startsWith(
         u8,
-        tools_only_lsp,
+        tools_only,
         PREFERENCE_HEAD ++ PREFERENCE_TAIL ++ "\n",
     ));
-    try testing.expect(std.mem.find(u8, tools_only_lsp, DIRECT_CLAUSE) == null);
-    try testing.expect(std.mem.find(u8, tools_only_lsp, LSP_LINE) != null);
-    try testing.expect(std.mem.find(u8, tools_only_lsp, TS_LINE) == null);
+    try testing.expect(std.mem.find(u8, tools_only, DIRECT_CLAUSE) == null);
+    try testing.expect(std.mem.find(u8, tools_only, TS_LINE) == null);
 
     const ts_only = try build(arena, .{ .form = .oracle, .tree_sitter = true });
     try testing.expect(std.mem.find(u8, ts_only, DIRECT_CLAUSE) != null);
-    try testing.expect(std.mem.find(u8, ts_only, LSP_LINE) == null);
     try testing.expect(std.mem.find(u8, ts_only, TS_LINE) != null);
 
     const neither = try build(arena, .{ .form = .oracle });
-    try testing.expect(std.mem.find(u8, neither, LSP_LINE) == null);
     try testing.expect(std.mem.find(u8, neither, TS_LINE) == null);
 }
 
@@ -953,14 +942,12 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
     const direct_main = try build(arena, .{
         .form = .main,
         .variant = .direct,
-        .lsp = true,
         .tree_sitter = true,
     });
     const direct_sub = try build(arena, .{
         .form = .subagent,
         .report = true,
         .variant = .direct,
-        .lsp = true,
         .tree_sitter = true,
     });
     const direct_orch = try build(arena, .{ .form = .orchestrator, .variant = .direct });
@@ -973,7 +960,6 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
     try testing.expect(((lean_main.len - direct_main.len) * 100) / lean_main.len >= 60);
 
     for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
-        try testing.expect(std.mem.find(u8, desc, "lsp{") == null);
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
         try testing.expect(std.mem.find(u8, desc, "tests{") == null);

@@ -19,7 +19,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fff = @import("fff.zig");
 const Stop = @import("stop.zig");
-const find_program = @import("../lsp/config.zig").find_program;
+const find_program = @import("../platform/paths.zig").find_program;
 const ignore_module = @import("ignore.zig");
 
 gpa: Allocator,

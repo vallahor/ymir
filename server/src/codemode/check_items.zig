@@ -1,5 +1,5 @@
 //! The diagnostics of a check report: each "path:line[:col]: [in KIND NAME[: SIGNATURE]] sev: msg"
-//! line is one item, and a section header ("lsp NAME: ..." or "NAME ...: N errors, ...") names
+//! line is one item, and a section header ("NAME ...: N errors, ...") names
 //! the source of the lines under it. Other lines are not items.
 const std = @import("std");
 const assert = std.debug.assert;
@@ -305,15 +305,8 @@ fn severity_of(s: []const u8) ?Severity {
     return .{ .severity = s[1..j], .message = s[j + 2 ..] };
 }
 
-/// The checker a section header names: "lsp NAME: ..." or "NAME ...: N errors, ...".
+/// The checker a section header names: "NAME ...: N errors, ...".
 fn source_of(l: []const u8) ?[]const u8 {
-    const lsp = "lsp ";
-    if (std.mem.startsWith(u8, l, lsp)) {
-        const e = word_end(l, lsp.len);
-        // A name of at least one byte, then the colon.
-        if (e < l.len and l[e] == ' ' and e - lsp.len >= 2 and
-            l[e - 1] == ':') return l[lsp.len .. e - 1];
-    }
     const e = word_end(l, 0);
     if (e == 0 or e >= l.len or l[e] != ' ') return null;
     const c = e + 1 + (std.mem.findScalar(u8, l[e + 1 ..], ':') orelse return null);
@@ -349,7 +342,7 @@ test "check_items: items, sources, symbols and the lines that are no item" {
         \\odin src/a: 2 errors, 0 warnings
         \\src/a.zig:12:5: [in proc foo: proc(x: int) -> (y: [2]int)] error: bad thing
         \\src/a.zig:13: [in proc bar] warning: other
-        \\lsp ruff: 1 errors, 0 warnings
+        \\ruff b.py: 1 errors, 0 warnings
         \\b.py:3:1: error: E1
         \\c.py:x: error: no
         \\ d:4: error: space start

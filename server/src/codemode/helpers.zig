@@ -2710,8 +2710,6 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
     } else {
         try report.appendSlice(arena, "{text:string, metadata?:{outcome?:string, count?:integer, " ++
             "task_id?:string|integer, mail_id?:string|integer, reply_to?:string|integer, plan?:integer}");
-        if (std.mem.eql(u8, tool.name, "lsp")) try report.appendSlice(arena, ", navigation?:{items:{path:string, line:integer, column?:integer, " ++
-            "name?:string, stale?:boolean}[], truncated:boolean}");
         try report.append(arena, '}');
     }
     try report.appendSlice(arena, " (structured=true); errors raise.");

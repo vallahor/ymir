@@ -318,8 +318,7 @@ fn refs_text(
         }) catch return error.OutOfMemory;
     }
     if (partial) out.writeAll(
-        "; partial search, not proof of absent references; use a configured LSP for " ++
-            "semantic navigation",
+        "; partial search, not proof of absent references",
     ) catch return error.OutOfMemory;
     for (0..@min(references.len, REF_LINES_MAX)) |index| {
         const row = references.get(index);

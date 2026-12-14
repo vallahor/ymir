@@ -7013,7 +7013,7 @@ const DEFERRED_KINDS = "Read the union of exact names and structural kinds withi
     "bounds fail explicitly. No bodies have been loaded.";
 const DEFERRED_REPOSITORY = "Search repository declarations with read{path=\".\", symbols=[...]}; this " ++
     "is a bounded search, not an index or a claim of completeness. Narrow missing, ambiguous " ++
-    "or unavailable results with LSP/text search, then read the exact file and declaration. " ++
+    "or unavailable results with text search, then read the exact file and declaration. " ++
     "No bodies have been loaded.";
 
 fn deferred_mention(arena: std.mem.Allocator, token: []const u8, plan: []const u8, args: []const u8) ![]const u8 {
@@ -7249,7 +7249,7 @@ test "agent core: eager mention exact source bounds reach the provider" {
     const too_large = "large source large.zig exceeds 1048576 byte read budget; source not supplied";
     try workspace.expect_prompt(arena, "Read @large.zig:first@", try eager_no_page(arena, "@large.zig:first@", too_large), "read ");
     const search = try arena.print("incomplete symbol search: cannot read candidate large.zig: " ++
-        "{s}; absence is not established; narrow the path or use LSP/text search", .{too_large});
+        "{s}; absence is not established; narrow the path or use text search", .{too_large});
     const repo = try eager_no_page(arena, "@:first@", search);
     const refused = try rejected_mention(arena, "@:first@", "repository search budget exhausted; source not supplied");
     try workspace.expect_prompt(arena, "@:first@ @:first@ @:first@", try std.mem.concat(arena, u8, &.{ repo, repo, refused }), "read read ");

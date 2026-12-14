@@ -13,7 +13,6 @@ const Io = std.Io;
 const language_of = @import("../scout/line_finder.zig").language_of;
 const grammars = @import("../syntax/grammars.zig");
 const languages = @import("../settings/languages.zig");
-const lsp_config = @import("../lsp/config.zig");
 const Store = @import("../syntax/installer.zig");
 const description = @import("description.zig");
 
@@ -37,27 +36,24 @@ pub const OPEN = "\n<code_tooling>\n";
 pub const CLOSE = "</code_tooling>\n";
 pub const NOTICE = "[ymir tooling] The code tooling changed; this list replaces the one in the " ++
     "system prompt.";
-pub const NOTICE_NONE = "[ymir tooling] The code tooling changed: no tree-sitter grammar or LSP " ++
-    "server covers this project's file types now; the code_tooling list in the system prompt no " ++
+pub const NOTICE_NONE = "[ymir tooling] The code tooling changed: no tree-sitter grammar " ++
+    "covers this project's file types now; the code_tooling list in the system prompt no " ++
     "longer holds.";
 
 /// A tool the list names.
 pub const Tool = enum {
     tree_sitter,
-    lsp,
 
     /// The line of the block, with the extensions the tool covers.
     fn line(tool: Tool) []const u8 {
         return switch (tool) {
             .tree_sitter => "Tree-sitter covers {s}: outline, symbols, callers, refs and region " ++
                 "work on these files.\n",
-            .lsp => "LSP covers {s}: use lsp definitions/references/symbols to navigate these " ++
-                "files.\n",
         };
     }
 };
 
-/// Which tool covers a file type now: the server's grammars and language servers, or a fake.
+/// Which tool covers a file type now: the server's grammars, or a fake.
 pub const Probe = struct {
     context: *anyopaque,
     covers: *const fn (context: *anyopaque, file_type: FileType, tool: Tool) bool,
@@ -84,18 +80,11 @@ fn covers_none(_: *anyopaque, _: FileType, _: Tool) bool {
 
 /// The probe of the running server: tree-sitter covers a language when a grammar with an outline
 /// query is present (built in, or installed in the store) for its files; a grammar that can be
-/// downloaded but is not installed does not count. LSP covers a type when the language table
-/// gives its first listed file a server that does not skip the file's folder and whose program
-/// is installed (on PATH or at its path). The probe starts no server.
+/// downloaded but is not installed does not count.
 pub const SystemProbe = struct {
     io: Io,
     /// The table of the session's settings; it outlives the probe.
     table: *const languages.Table,
-    /// The PATH the servers start with.
-    path_env: []const u8,
-    checks_files: lsp_config.ChecksFiles = lsp_config.NO_CHECKS,
-    /// Each answer's scratch memory, reset per call.
-    scratch: std.heap.ArenaAllocator,
     /// The grammar store: its user grammars cover their types too. Null: the built-in and
     /// pinned grammars only.
     store: ?*Store = null,
@@ -106,11 +95,12 @@ pub const SystemProbe = struct {
         table: *const languages.Table,
         path_env: []const u8,
     ) SystemProbe {
-        return .{ .io = io, .table = table, .path_env = path_env, .scratch = .init(gpa) };
+        _ = gpa;
+        _ = path_env;
+        return .{ .io = io, .table = table };
     }
 
     pub fn deinit(system: *SystemProbe) void {
-        system.scratch.deinit();
         system.* = undefined;
     }
 
@@ -130,41 +120,14 @@ pub const SystemProbe = struct {
                 const store = system.store orelse return false;
                 return store.has_installed(extension);
             },
-            .lsp => {
-                defer _ = system.scratch.reset(.retain_capacity);
-                // No memory for the probe: the tool counts as missing.
-                return system.server_installed(file_type.path) catch |err| switch (err) {
-                    error.OutOfMemory => false,
-                };
-            },
         };
-    }
-
-    /// Any server that reads `path` and does not skip its folder is installed: a tie between
-    /// servers still covers the type, since lsp{server=...} picks one.
-    fn server_installed(system: *SystemProbe, path: []const u8) Allocator.Error!bool {
-        const arena = system.scratch.allocator();
-        for (try lsp_config.candidates_with_checks(
-            arena,
-            system.io,
-            system.checks_files,
-            system.table,
-            path,
-        )) |candidate| {
-            if (lsp_config.skipped_folder(path, candidate.config.skip) != null) continue;
-            const program = candidate.config.command[0];
-            if (try lsp_config.find_program(arena, system.io, system.path_env, program) != null)
-                return true;
-        }
-        return false;
     }
 };
 
 pub const FileType = struct {
     /// ".zig": lower case, the dot included.
     extension: []const u8,
-    /// The first listed file of the type, relative to the workspace: the language server is
-    /// found by it.
+    /// The first listed file of the type, relative to the workspace.
     path: []const u8,
 };
 
@@ -308,7 +271,6 @@ pub fn section(arena: Allocator, types: []const FileType, probe: Probe) Allocato
 fn covers_in(text: []const u8, tool: Tool) bool {
     const head = switch (tool) {
         .tree_sitter => "\nTree-sitter covers ",
-        .lsp => "\nLSP covers ",
     };
     return std.mem.find(u8, text, head) != null;
 }
@@ -370,9 +332,6 @@ pub const Block = struct {
         if (covers_in(now, .tree_sitter) and std.mem.find(u8, sent, description.TS_LINE) == null) {
             try out.appendSlice(arena, std.mem.trimStart(u8, description.TS_LINE, " "));
         }
-        if (covers_in(now, .lsp) and std.mem.find(u8, sent, description.LSP_LINE) == null) {
-            try out.appendSlice(arena, std.mem.trimStart(u8, description.LSP_LINE, " "));
-        }
         return out.items;
     }
 };
@@ -384,7 +343,6 @@ const FakeProbe = struct {
         const language = language_of(file_type.path);
         return switch (tool) {
             .tree_sitter => language == .zig or language == .lua,
-            .lsp => language == .zig,
         };
     }
 };
@@ -416,18 +374,16 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     try testing.expectEqualStrings(OPEN ++
         "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these " ++
         "files.\n" ++
-        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
         CLOSE, text);
     try testing.expectEqualStrings("", try section(arena, types, .none));
-    try testing.expect(covers_any(types, probe, .lsp) and covers_any(types, probe, .tree_sitter));
-    try testing.expect(!covers_any(types[0..2], probe, .lsp));
+    try testing.expect(covers_any(types, probe, .tree_sitter));
     try testing.expect(!covers_any(types, .none, .tree_sitter));
 
     var block: Block = .{};
     defer block.deinit(testing.allocator);
     try block.set(testing.allocator, text);
     try block.adopt(testing.allocator);
-    const full = description.TS_LINE ++ description.LSP_LINE;
+    const full = description.TS_LINE;
     try testing.expectEqual(
         @as(?[]const u8, null),
         try block.notice(arena, testing.allocator, full),
@@ -450,38 +406,21 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     try block.set(testing.allocator, "");
     _ = try block.notice(arena, testing.allocator, "");
     try block.set(testing.allocator, text);
-    const lines = description.TS_LINE["  ".len..] ++ description.LSP_LINE["  ".len..];
+    const lines = description.TS_LINE["  ".len..];
     try testing.expectEqualStrings(
         try std.mem.concat(arena, u8, &.{ NOTICE, text, lines }),
         (try block.notice(arena, testing.allocator, "")).?,
-    );
-    try block.set(testing.allocator, "");
-    _ = try block.notice(arena, testing.allocator, "");
-    try block.set(testing.allocator, text);
-    try testing.expectEqualStrings(
-        try std.mem.concat(
-            arena,
-            u8,
-            &.{ NOTICE, text, std.mem.trimStart(u8, description.LSP_LINE, " ") },
-        ),
-        (try block.notice(arena, testing.allocator, description.TS_LINE)).?,
     );
     // The sent block stays until a fresh prefix adopts.
     try testing.expectEqualStrings(text, block.sent.items);
 }
 
 // reference: src/agent_core/tooling_test.odin:28
-test "tooling: the system probe fills the block when a grammar or a server covers a type" {
+test "tooling: the system probe fills the block when a grammar covers a type" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    // The test binary stands in for an installed language server of zig.
-    const program = try std.process.executablePathAlloc(testing.io, arena);
-    const layer = try arena.print(
-        "[{{\"id\":\"zig\",\"lsp\":{{\"id\":\"zls\",\"command\":[{f}]}}}}]",
-        .{std.json.fmt(program, .{})},
-    );
-    const table = try languages.merge(arena, &.{layer});
+    const table = try languages.merge(arena, &.{});
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
     const types = [_]FileType{
@@ -493,72 +432,15 @@ test "tooling: the system probe fills the block when a grammar or a server cover
         "Tree-sitter covers .js .ts .zig: outline, symbols, callers, refs and region work on " ++
         "these " ++
         "files.\n" ++
-        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
         CLOSE, try section(arena, &types, system.probe()));
 }
 
-// reference: src/checks/lsp_route_test.odin:14
-test "tooling: a missing server gives no LSP line; another installed server of the type does" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const arena = state.allocator();
-    const types = [_]FileType{.{ .extension = ".zig", .path = "a.zig" }};
-    const tree_sitter = "Tree-sitter covers .zig: outline, symbols, callers, refs and " ++
-        "region work on these files.\n";
-    const missing = try languages.merge(arena, &.{
-        \\[{"id":"zig","lsp":{"id":"zls","command":["ymir-no-such-language-server"]}}]
-    });
-    var without: SystemProbe = .init(testing.allocator, testing.io, &missing, "/usr/bin:/bin");
-    defer without.deinit();
-    try testing.expectEqualStrings(
-        OPEN ++ tree_sitter ++ CLOSE,
-        try section(arena, &types, without.probe()),
-    );
-    // The first server of .zig is missing; a second one is installed.
-    const program = try std.process.executablePathAlloc(testing.io, arena);
-    const second = try languages.merge(arena, &.{try arena.print(
-        \\[{{"id":"zig","lsp":{{"id":"zls","command":["ymir-no-such-language-server"]}}}},
-        \\ {{"id":"zig-other","extensions":[".zig"],"lsp":{{"id":"other","command":[{f}]}}}}]
-    , .{std.json.fmt(program, .{})})});
-    var with: SystemProbe = .init(testing.allocator, testing.io, &second, "/usr/bin:/bin");
-    defer with.deinit();
-    try testing.expectEqualStrings(OPEN ++ tree_sitter ++
-        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
-        CLOSE, try section(arena, &types, with.probe()));
-}
-
-// reference: src/checks/lsp_route_test.odin:14
-test "tooling: a server that skips the folder of the first file of a type gives no LSP line" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
-    const arena = state.allocator();
-    const program = try std.process.executablePathAlloc(testing.io, arena);
-    const table = try languages.merge(arena, &.{try arena.print(
-        \\[{{"id":"zig","lsp":{{"id":"zls","skip":["vendor"],"command":[{f}]}}}}]
-    , .{std.json.fmt(program, .{})})});
-    var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
-    defer system.deinit();
-    const tree_sitter = OPEN ++ "Tree-sitter covers .zig: outline, symbols, callers, refs and " ++
-        "region work on these files.\n";
-    const skipped = [_]FileType{
-        .{ .extension = ".zig", .path = "lib/vendor/a.zig" },
-    };
-    try testing.expectEqualStrings(
-        tree_sitter ++ CLOSE,
-        try section(arena, &skipped, system.probe()),
-    );
-    const read = [_]FileType{.{ .extension = ".zig", .path = "lib/a.zig" }};
-    try testing.expectEqualStrings(tree_sitter ++
-        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
-        CLOSE, try section(arena, &read, system.probe()));
-}
-
 // reference: src/agent_core/tooling_test.odin:28
-test "tooling: the system probe gives no block when no grammar and no server covers a type" {
+test "tooling: the system probe gives no block when no grammar covers a type" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    // No built-in shell outline or configured shell server.
+    // No built-in shell outline.
     const table = try languages.merge(arena, &.{});
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();

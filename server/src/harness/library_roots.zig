@@ -20,8 +20,8 @@ const LEARN_BYTES_MAX = 64 * 1024;
 const PATH_BYTES_MAX = confine.PATH_BYTES_MAX;
 const CONFIG_FILE = ".ymir/roots.json";
 const NONE = "no library roots here. Add one in .ymir/roots.json or ~/.ymir/roots.json as " ++
-    "{\"roots\": {\"NAME\": \"PATH\"}}; a folder outside the project that a bash command or a " ++
-    "language server result names is learned as one.";
+    "{\"roots\": {\"NAME\": \"PATH\"}}; a folder outside the project that a bash command " ++
+    "names is learned as one.";
 
 pub const ReadScope = @import("../scout/tree.zig").ReadScope;
 const Source = enum { config, builtin, build_file, learned };

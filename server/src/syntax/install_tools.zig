@@ -14,7 +14,6 @@ const installer = @import("installer.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
 const net = @import("../sandbox/net.zig");
-const lsp_config = @import("../lsp/config.zig");
 const Output = @import("../process/root.zig").Child.Output;
 const paths = @import("../platform/paths.zig");
 
@@ -122,7 +121,7 @@ fn fetch(
 }
 
 pub fn found(tools: *InstallTools, arena: Allocator, program: []const u8) Allocator.Error!bool {
-    return try lsp_config.find_program(arena, tools.io, tools.path_env, program) != null;
+    return try paths.find_program(arena, tools.io, tools.path_env, program) != null;
 }
 
 pub fn run(
@@ -438,7 +437,7 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
         .{ zig_folder, testing.environ.getAlloc(arena, "PATH") catch "" },
     );
     // skip: missing zig binary on PATH.
-    if (try lsp_config.find_program(arena, io, path_env, "zig") == null) return error.SkipZigTest;
+    if (try paths.find_program(arena, io, path_env, "zig") == null) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));

@@ -203,7 +203,6 @@ const BareTool = enum {
     edit,
     run,
     grep,
-    lsp,
     skill,
     ask_user,
 

@@ -8022,10 +8022,10 @@ test "runner: tool_call events carry started_ms, ended_ms, duration_ms and tool_
         .{ .tool_end = .{ .call_id = "c3", .output = "started" } },
         .{ .tool_start = .{
             .call_id = "c4",
-            .name = "lsp",
-            .args = "{\"action\":\"references\",\"symbol\":\"helper\",\"path\":\"a.zig\"}",
+            .name = "check",
+            .args = "{\"paths\":[\"a.zig\"]}",
         } },
-        .{ .tool_end = .{ .call_id = "c4", .output = "a.zig:4" } },
+        .{ .tool_end = .{ .call_id = "c4", .output = "ok" } },
     };
     var agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
     var runner = try open_script_agent(fixture, &agent);
@@ -8038,7 +8038,7 @@ test "runner: tool_call events carry started_ms, ended_ms, duration_ms and tool_
     try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Asked\""));
     try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Waited for\""));
     try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Started subagent\""));
-    try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"References of\""));
+    try testing.expectEqual(@as(usize, 2), count(wire, "\"tool_verb\":\"Checked\""));
     try testing.expectEqual(@as(usize, 8), count(wire, "\"started_ms\":1767323100000"));
     try testing.expectEqual(
         @as(usize, 4),

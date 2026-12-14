@@ -273,7 +273,6 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "find", .read },
     .{ "ls", .read },
     .{ "scout", .read },
-    .{ "lsp", .read },
     .{ "search", .read },
     .{ "write", .write },
     .{ "edit", .write },

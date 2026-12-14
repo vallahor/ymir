@@ -92,8 +92,8 @@ pub fn page(
         .coverage = if (cut) "explicit external inventory: entry cap reached; " ++
             "omitted entries " ++
             "unknown; this incomplete scan cannot be resumed by offset; narrow the scope; " ++
-            "no source contents or LSP" else "explicit external scope: shallow metadata only; " ++
-            "hidden entries and symlinks omitted; no file contents or LSP",
+            "no source contents" else "explicit external scope: shallow metadata only; " ++
+            "hidden entries and symlinks omitted; no file contents",
     };
     const start = @min(opts.offset, rows.items.len);
     const end = @min(rows.items.len, start + opts.limit);

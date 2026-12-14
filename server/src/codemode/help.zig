@@ -182,7 +182,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "check", "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = " ++
         "check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, " ++
         "col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the " ++
-        "enclosing definition of an error; source: the checker or language server); " ++
+        "enclosing definition of an error; source: the checker); " ++
         "diagnostics do not raise." },
 
     .{ "decision", "decision{what:string, why:string, evidence:string (commit sha, file:line, doc path, " ++
@@ -391,7 +391,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "over the byte bound gives partial_reason=file_bytes_max and files_unread.\n" ++
         "- Structured Files (zero shell-out, confined): json, jsonl, sections, zon, toml, " ++
         "csv, env (secret-masked). Scope via path= or files=/paths=.\n" ++
-        "- Dep & Call Graph (Tree-sitter, zero LSP): imports, callers (callee=). Passing " ++
+        "- Dep & Call Graph (Tree-sitter): imports, callers (callee=). Passing " ++
         "match/inside/not_inside/captures on imports routes to Repo/AST.\n" ++
         "- Git & Arch: commits, diff, hunks, blame (from_line/to_line), status, branches, " ++
         "git_coupled, git_churn, symbol_history (symbol=, window=, rev=, range=, base=).\n" ++

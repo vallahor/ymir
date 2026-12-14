@@ -262,7 +262,6 @@ const BareTool = enum {
     edit,
     run,
     grep,
-    lsp,
     skill,
     ask_user,
 
@@ -500,7 +499,6 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "git_data", "git_state" },
     .{ "git_op", "git_op" },
     .{ "replace_all", "replace_all" },
-    .{ "lsp", "lsp" },
     .{ "workflow", "workflow" },
 });
 
@@ -1390,7 +1388,6 @@ test "policy_prerun: bare globals hit policy checks and hard locks" {
     const source =
         \\read{path="/h/.ssh/k"}
         \\grep{pattern="secret", path="/h/.ssh"}
-        \\lsp{path="/h/.ssh/a.zig"}
         \\write{path="docs/a.md", content="x"}
         \\edit{path="docs/b.md", old="a", new="b"}
         \\skill{load="zig-lang"}
@@ -1400,7 +1397,7 @@ test "policy_prerun: bare globals hit policy checks and hard locks" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const calls = try literal_calls(arena.allocator(), &parser.ast);
-    try testing.expectEqual(@as(usize, 7), calls.len);
+    try testing.expectEqual(@as(usize, 6), calls.len);
     for (calls) |c| {
         try testing.expect(c.native);
     }
@@ -1413,8 +1410,8 @@ test "policy_prerun: bare globals hit policy checks and hard locks" {
     defer policy.deinit();
     const result =
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
-    // 3 floor hard-lock reads + 2 policy-denied writes; skill and ask_user stay allowed.
-    try testing.expectEqual(@as(usize, 5), result.refused.len);
+    // 2 floor hard-lock reads + 2 policy-denied writes; skill and ask_user stay allowed.
+    try testing.expectEqual(@as(usize, 4), result.refused.len);
     try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
     try testing.expect(std.mem.find(u8, result.text, "read{...} (/h/.ssh/k)") != null);
     try testing.expect(std.mem.find(u8, result.text, "docs are generated") != null);

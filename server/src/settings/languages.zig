@@ -1,5 +1,5 @@
 //! The language table: what the server knows per language (extensions and file names, project
-//! markers, comment syntax, lint and language server entries, test and check commands, tools,
+//! markers, comment syntax, lint entries, test and check commands, tools,
 //! skill words and the icon). The built-in list is `languages.json`; the `languages` value of each
 //! settings layer merges over it, lowest layer first. The table is part of a settings snapshot,
 //! so every load (runner start, a reload) builds it from the layers: a user language stays, and

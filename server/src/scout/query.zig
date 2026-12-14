@@ -101,9 +101,9 @@ pub const Bounds = struct {
     }
 };
 
-/// The semantic seam of scout: the definition or the references a language server resolves for
-/// one definition. The lsp tool gives one (lsp/tool.zig); without it, a references query is
-/// unavailable and a definition query keeps its syntax rows.
+/// The semantic seam of scout: the definition or the references resolved for
+/// one definition. Without one, a references query is unavailable and a definition
+/// query keeps its syntax rows.
 pub const Semantic = struct {
     context: *anyopaque,
     /// The relation of `name`, defined at `path`:`line` (1-based): the rows from `offset`, at
@@ -127,7 +127,7 @@ pub const SemanticQuestion = struct {
     name: []const u8,
     offset: u32,
     limit: u32,
-    /// The scan was cancelled: the seam does no language server IO.
+    /// The scan was cancelled: the seam does no IO.
     cancelled: bool = false,
     /// The time left before the scan's deadline; null: the scan has no deadline.
     deadline_ns: ?u64 = null,
@@ -153,10 +153,10 @@ pub const SemanticAnswer = struct {
     next: u32 = 0,
 };
 
-/// Language server questions one scout call asks at most; past it, a query's semantic budget
+/// Semantic questions one scout call asks at most; past it, a query's semantic budget
 /// is spent.
 const SEMANTIC_FILES_MAX: u32 = 2;
-/// The wait of one scout question to the language server, its start included.
+/// The wait of one scout semantic question.
 pub const SEMANTIC_WAIT_NS: u64 = std.time.ns_per_s;
 
 pub const View = enum { compact, full };
@@ -2272,7 +2272,7 @@ fn run_query(
     return r;
 }
 
-/// The language server's answer for the one definition a definition or references query found:
+/// The semantic seam's answer for the one definition a definition or references query found:
 /// its status and detail become the query's, and its rows are ranges of the definition's name.
 fn ask_semantic(scan: *Scan, q: Query, r: *QueryResult, sources: []Source) Allocator.Error!void {
     const arena = scan.arena;
@@ -2321,7 +2321,7 @@ fn ask_semantic(scan: *Scan, q: Query, r: *QueryResult, sources: []Source) Alloc
         .deadline_ns = scan.left_ns(),
     });
     r.status = answer.status;
-    r.coverage = .lsp;
+    r.coverage = .detail;
     r.detail = answer.detail;
     r.incomplete = false;
     var count: u32 = 0;

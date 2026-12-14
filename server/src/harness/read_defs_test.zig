@@ -403,8 +403,7 @@ test "read defs: a skeleton keeps a declaration and elides child bodies" {
     try testing.expectEqualStrings(
         "run · src/a.zig:3-5 · 3 lines [skeleton: children by declaration, bodies elided]\n" ++
             "     3\tpub fn run(a: u32) u32 {\n\t… body elided (4-5)\n" ++
-            "callees unavailable: outline queries do not provide call references; " ++
-            "use a configured LSP for semantic navigation\n",
+            "callees unavailable: outline queries do not provide call references\n",
         leaf.text,
     );
 }
@@ -576,8 +575,7 @@ test "read defs: callers=true covers top level, no call, caps, and partial searc
     );
     try testing.expect(std.mem.find(u8, partial.text, "caller search partial: 200 of 202 " ++
         "candidate files support call references; candidate/reference limits or missing call " ++
-        "captures can hide callers; outlines alone cannot prove callers absent; use a " ++
-        "configured LSP for semantic navigation\n") != null);
+        "captures can hide callers; outlines alone cannot prove callers absent\n") != null);
 }
 
 test "read defs: grep body uses ignoreCase, removes repeats and keeps outside matches" {
@@ -927,7 +925,7 @@ test "read defs: a file read over line-based guesses names its outline state" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const HINT_BASH = "bash has no pinned upstream outline; use LSP or text search; " ++
+    const HINT_BASH = "bash has no pinned upstream outline; use text search; " ++
         "line-based guesses do not establish symbol absence";
     const DETAILS_BASH = "{\"outline\":{\"state\":\"no_upstream_outline\",\"fallback\":false," ++
         "\"hint\":\"" ++ HINT_BASH ++ "\"}}";
@@ -987,8 +985,8 @@ test "read defs: a file read over line-based guesses names its outline state" {
     try testing.expect(toml.failed);
     try testing.expectEqualStrings(
         "symbol \"server\" not resolved by line-based guesses in conf.toml; absence is not " ++
-            "established; use LSP or text search\nhint: toml has no pinned upstream outline; " ++
-            "use LSP or text search; line-based guesses do not establish symbol absence\n",
+            "established; use text search\nhint: toml has no pinned upstream outline; " ++
+            "use text search; line-based guesses do not establish symbol absence\n",
         toml.text,
     );
     const tomls = try fixture.call(
@@ -1001,7 +999,7 @@ test "read defs: a file read over line-based guesses names its outline state" {
     // No pinned grammar at all.
     const plain = try fixture.call(files.read, "{\"path\":\"notes.txt\",\"outline\":true}", false);
     try testing.expect(std.mem.endsWith(u8, plain.text, "\nhint: no usable outline for this " ++
-        "file; use LSP or text search; line-based guesses do not establish symbol absence\n"));
+        "file; use text search; line-based guesses do not establish symbol absence\n"));
     try testing.expect(std.mem.find(u8, plain.details_json, "\"state\":\"unavailable\"") != null);
     // A file a grammar reads: a real miss, with no outline state.
     const real = try fixture.call(
@@ -1148,8 +1146,7 @@ test "read defs: a missing file's recovery search over the candidate limit is in
     const folder = try fixture.call(files.read, folder_args, false);
     try testing.expect(folder.failed);
     try testing.expectEqualStrings("incomplete symbol search: " ++ limit ++ "; absence is not " ++
-        "established; narrow the path or use LSP/text search", folder.text);
-    // At the limit the search is complete.
+        "established; narrow the path or use text search", folder.text);
     try fixture.put("lines/a.odin", references[0 .. 20 * 4999]);
     const complete = try fixture.call(files.read, lines_args, false);
     try testing.expect(!complete.failed);
@@ -1164,9 +1161,8 @@ test "read defs: a candidate with only line-based guesses leaves a symbol search
     try fixture.put("g/b.zig", "fn Target() void {}\n");
     try fixture.put("h/a.foo", "Target here\n");
     const guess = "only line-based guesses; symbol absence is not established; no usable " ++
-        "outline for this file; use LSP or text search; line-based guesses do not establish " ++
+        "outline for this file; use text search; line-based guesses do not establish " ++
         "symbol absence";
-    // Found in a parsed file: the answer, with a note in the text.
     const found = try fixture.call(files.read, "{\"path\":\"g\",\"symbol\":\"Target\"}", false);
     try testing.expect(!found.failed);
     try testing.expectEqualStrings("Target · g/b.zig:1-1 · 1 line\n" ++
@@ -1180,9 +1176,8 @@ test "read defs: a candidate with only line-based guesses leaves a symbol search
     // Not found: the search is incomplete, not a miss.
     const absent = try fixture.call(files.read, "{\"path\":\"h\",\"symbol\":\"Target\"}", false);
     try testing.expect(absent.failed);
-    try testing.expectEqualStrings("incomplete symbol search: candidate h/a.foo has " ++ guess ++
-        "; absence is not established; narrow the path or use LSP/text search", absent.text);
-    // A missing file's recovery search ends at the first guessed candidate.
+    try testing.expectEqualStrings("incomplete symbol search: candidate h/a.foo has " ++
+        guess ++ "; absence is not established; narrow the path or use text search", absent.text);
     const missing_args = "{\"path\":\"h/gone.zig\",\"symbol\":\"Target\"}";
     const missing = try fixture.call(files.read, missing_args, false);
     try testing.expect(missing.failed);
@@ -2217,8 +2212,7 @@ test "reference test_read_skeleton_callees" {
         "    def put(self, key):\n        self.get(key)\n");
     try fx.put("r.ts", "function clamp(n: number) {\n  return n\n}\n" ++
         "export function run(n: number) {\n  return clamp(n) + 'clamp'.length\n}\n");
-    const unavailable = "callees unavailable: outline queries do not provide call references; " ++
-        "use a configured LSP for semantic navigation\n";
+    const unavailable = "callees unavailable: outline queries do not provide call references\n";
     const elided = " [skeleton: children by declaration, bodies elided]\n";
     const Case = struct {
         args: []const u8,

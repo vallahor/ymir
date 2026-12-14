@@ -1,5 +1,5 @@
 //! The role of a grep match on its line: a definition, a call, a use, a comment, a string or a
-//! test. It is read from the line's text and the file's definitions, without a language server,
+//! test. It is read from the line's text and the file's definitions, from syntax alone,
 //! so it is a good guess, not an exact answer.
 
 const std = @import("std");

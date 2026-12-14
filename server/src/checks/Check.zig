@@ -8,8 +8,8 @@ const Allocator = std.mem.Allocator;
 const Clock = @import("../clock.zig").Clock;
 const guard_module = @import("../sandbox/guard.zig");
 const Child = @import("../process/child.zig");
-const lsp = @import("../lsp/tool.zig");
-const lsp_config = @import("../lsp/config.zig");
+const languages = @import("../settings/languages.zig");
+const platform_paths = @import("../platform/paths.zig");
 const seam = @import("../runner/agent.zig");
 const catalog = @import("../codemode/catalog.zig");
 const report = @import("report.zig");
@@ -34,9 +34,6 @@ const OUTPUT_BYTES_MAX = 1024 * 1024;
 const PATHS_MAX = 2048;
 const UNITS_AT_ONCE = 8;
 const DIR_ENTRIES_MAX = 8192;
-const LSP_FILES_MAX = 8;
-const LSP_WAIT_NS = 60 * std.time.ns_per_s;
-const LSP_NOT_CLEAN = "; not a clean result)";
 const SKIP_DIRS = std.StaticStringMap(void).initComptime(.{
     .{"vendor"}, .{"build"}, .{"node_modules"}, .{"dist"},  .{"target"},
     .{".git"},   .{".ymir"}, .{"__pycache__"},  .{".venv"},
@@ -50,7 +47,8 @@ path_env: []const u8,
 guard: guard_module.Guard,
 gate: seam.Gate,
 checks: *const @import("../codemode/checks_config.zig").Config,
-lsp_tool: *lsp.LspTool,
+table: *const languages.Table,
+finder: ?@import("../scout/finder.zig") = null,
 
 const Unit = struct {
     checker: u32,
@@ -141,7 +139,7 @@ pub fn checked(
         false,
         structured,
     );
-    const checkers = try config.load(arena, check.io, check.lsp_tool.table, check.checks.files);
+    const checkers = try config.load(arena, check.io, check.table, check.checks.files);
     const given: []const []const u8 = if (explicit) paths.items else &.{};
     const before = try format_note.snapshots(arena, check.io, check.path_env, checkers, cwd, given);
     const out = try check.check_paths(
@@ -236,7 +234,7 @@ fn select(
         if (kind == .directory) {
             if (checker.per != .dir or !check.has_match(file, checker)) continue;
         } else if (!checker.matches(file)) continue;
-        if (checker.available == null) checker.available = try lsp_config.find_program(
+        if (checker.available == null) checker.available = try platform_paths.find_program(
             arena,
             check.io,
             check.path_env,
@@ -312,7 +310,6 @@ fn run_units(
     }
     const user_file = if (check.checks.files.len > 0) check.checks.files[0] else "~/.ymir/checks.json";
     try report.skipped_files(arena, &writer, skipped, cwd, user_file);
-    if (completed) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state, began, stop);
     return result_with_count(
         arena,
         std.mem.trimEnd(u8, writer.items, &std.ascii.whitespace),
@@ -422,7 +419,7 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
             .seconds = completed.seconds,
             .single = batch.single,
             .io = check.io,
-            .finder = check.lsp_tool.client.options.fallback,
+            .finder = check.finder,
             .gate = check.gate,
         });
     }
@@ -763,66 +760,3 @@ fn exec_input(
 
 const INTERRUPTED = "interrupted (cancelled by the user or a steer)";
 const TIMED_OUT = "timed out (the check's time limit passed)";
-
-fn diagnose(
-    check: *const Check,
-    arena: Allocator,
-    writer: *std.ArrayList(u8),
-    skipped: []const []const u8,
-    cwd: []const u8,
-    outcome: *Outcome,
-    state: *report.State,
-    began: Io.Timestamp,
-    stop: Stop,
-) Failure!void {
-    var asked: u32 = 0;
-    var left: u32 = 0;
-    var unanswered = false;
-    var answered = false;
-    const started = Io.Timestamp.now(check.io, .awake);
-    const budget_ns = @min(remaining(check.io, began), LSP_WAIT_NS);
-    for (skipped) |file| {
-        if (check.file_kind(file) != .file) continue;
-        const shown = report.rel(file, cwd);
-        // As the reference route: a file no installed server takes, or a tie, gets no line.
-        const client = check.lsp_tool.client;
-        const server = try client.server_of(arena, check.lsp_tool.table, shown) orelse continue;
-        const elapsed = started.untilNow(check.io, .awake).nanoseconds;
-        const wait_ns = budget_ns -| @as(u64, @intCast(@max(0, elapsed)));
-        if (asked == LSP_FILES_MAX or wait_ns == 0 or stop.load(.acquire)) {
-            left += 1;
-            continue;
-        }
-        asked += 1;
-        const answer = try client.ask(arena, check.lsp_tool.table, .{
-            .kind = .diagnostics,
-            .path = shown,
-            .within_ns = wait_ns,
-        });
-        if (answer.diagnostics) |batch| {
-            try writer.print(arena, "{s}\n", .{answer.text});
-            if (batch.received) {
-                answered = true;
-                if (batch.total > 0 and (outcome.* == .clean or outcome.* == .unknown))
-                    outcome.* = .diagnostics;
-                state.diagnostics += batch.total;
-                state.bad = state.bad or batch.errors > 0;
-                continue;
-            }
-        } else {
-            const why = if (answer.reason.len > 0) answer.reason else std.mem.trim(u8, answer.text, &std.ascii.whitespace);
-            try writer.print(arena, "lsp {s}: no diagnostics of {s} ({s}{s}\n", .{
-                server, shown, why, LSP_NOT_CLEAN,
-            });
-        }
-        unanswered = true;
-    }
-    if (left > 0) {
-        unanswered = true;
-        try writer.print(arena, "lsp: {d} more {s} not asked ({d} at most, or the call stopped{s}\n", .{
-            left, if (left == 1) "file" else "files", LSP_FILES_MAX, LSP_NOT_CLEAN,
-        });
-    }
-    if (unanswered and outcome.* == .clean) outcome.* = .unknown;
-    if (answered and !unanswered and outcome.* == .unknown) outcome.* = .clean;
-}

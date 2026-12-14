@@ -135,7 +135,7 @@ fn scan_result(
         .library_roots = &.{},
     };
     if (try scan_packet.blocked(arena, source, roots)) |reason| return .{ .failure = reason };
-    return scan_packet.make(arena, &context, value, roots, options, null, null);
+    return scan_packet.make(arena, &context, value, roots, options);
 }
 
 fn repeat(arena: Allocator, byte: u8, len: usize) Allocator.Error![]const u8 {
@@ -393,7 +393,7 @@ fn expect_cancelled_inventory(
         .session = "",
         .library_roots = &.{},
     };
-    const stopped = try scan_packet.make(arena, &context, value, &.{"."}, .{}, null, null);
+    const stopped = try scan_packet.make(arena, &context, value, &.{"."}, .{});
     try expect(stopped == .failure);
     try expect(contains(stopped.failure, "cancelled"));
 }
@@ -449,7 +449,7 @@ test "scout scan query: complete misses and literal note" {
             .op = .symbols,
             .status = .no_match,
             .partial = true,
-            .coverage = .lsp,
+            .coverage = .detail,
             .detail = "syntax",
             .stop = .{ .deadline = true, .parses = true },
             .searched = 4,

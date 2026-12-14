@@ -143,16 +143,9 @@ fn clipped(text: []const u8) []const u8 {
 fn stable(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
-    var lsp = false;
     while (lines.index != null and lines.index.? < text.len) {
         const raw = lines.next().?;
         const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
-        if (std.mem.startsWith(u8, line, "[LSP ")) {
-            lsp = true;
-            continue;
-        }
-        if (lsp and std.mem.startsWith(u8, line, "  ")) continue;
-        lsp = false;
         if (std.mem.startsWith(u8, line, "[relation ")) continue;
         try out.appendSlice(arena, line);
         try out.append(arena, '\n');
@@ -168,20 +161,17 @@ test "reference scout: watch stability ignores relation and navigation rows" {
     const head = "[answer stage: scan]\n";
     const tail = "map.odin (2 lines) odin\n  2-2 struct Alpha\n[end of selected rows]\n";
     const confirmed = head ++
-        "[relation map.odin:2-2 -> map.odin:2-2; reference; LSP confirmed]\n" ++
-        "[LSP map.odin: confirmed; 1 symbol; lsp{}]\n" ++
-        "  [navigation confirmed: 1 edge]\n  map.odin:2-2 struct Alpha\n" ++ tail;
-    const timeout = head ++ "[LSP map.odin: timeout; navigation deadline reached; read{}]\n" ++
-        "  [navigation timeout: unknown]\n";
-    const timed_out = timeout ++ tail;
-    try std.testing.expectEqualStrings(try stable(arena, confirmed), try stable(arena, timed_out));
-    try std.testing.expectEqualStrings(try stable(arena, timed_out), head ++ tail);
-    const edited = timeout ++
-        "map.odin (2 lines) odin\n  2-2 struct Beta\n[end of selected rows]\n";
+        "[relation map.odin:2-2 -> map.odin:2-2; reference; confirmed]\n" ++ tail;
+    const plain = head ++ tail;
+    const edited = head ++ "map.odin (3 lines) odin\n  2-2 struct Beta\n[end of selected rows]\n";
+    try std.testing.expectEqualStrings(
+        try stable(arena, confirmed),
+        try stable(arena, plain),
+    );
     try std.testing.expect(!std.mem.eql(
         u8,
         try stable(arena, edited),
-        try stable(arena, timed_out),
+        try stable(arena, plain),
     ));
 }
 

@@ -694,7 +694,7 @@ fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query
     return run_seam(arena, files, request, bounds, null);
 }
 
-/// `run` with a language server seam.
+/// `run` with a semantic seam.
 fn run_seam(
     arena: Allocator,
     files: []const File,
@@ -988,10 +988,10 @@ test "scout query: a selected file with no definition finder is unavailable, not
     try testing.expect(std.mem.find(u8, out.text, "s (symbols): unavailable; partial\n") != null);
 }
 
-// The reference (a0301b53d, scout_query_semantic) answers references only through the language
-// server: without one, the query is unavailable with no text rows, and a definition keeps its
+// The reference (a0301b53d, scout_query_semantic) answers references only through a semantic
+// seam: without one, the query is unavailable with no text rows, and a definition keeps its
 // syntax rows.
-test "scout query: references without a language server seam are unavailable" {
+test "scout query: references without a semantic seam are unavailable" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -1012,7 +1012,6 @@ test "scout query: references without a language server seam are unavailable" {
     try testing.expect(std.mem.find(u8, out.text, "r (references): unavailable\n") != null);
     try testing.expect(std.mem.find(u8, out.text, "d (definition): ok") != null);
     try testing.expect(std.mem.find(u8, out.text, "Uses of") == null);
-    try testing.expect(std.mem.find(u8, out.text, "[LSP ") == null);
     const json = try packet_module.details(arena, &out.result.packet, "");
     try testing.expect(std.mem.find(
         u8,
@@ -1020,7 +1019,6 @@ test "scout query: references without a language server seam are unavailable" {
         "\"status\":\"unavailable\",\"coverage\":\"semantic references unavailable; " ++
             "use explicit occurrences for literal text coverage\"",
     ) != null);
-    try testing.expect(std.mem.find(u8, json, "\"lsp\"") == null);
     // Two definitions with one name are ambiguous.
     const twin = [_]File{
         .{ .path = "a.zig", .data = "fn same() void {}\n" },
@@ -1091,7 +1089,7 @@ test "scout query: a jsonl file has json definitions; the definition query is no
     try testing.expect(std.mem.find(u8, out.text, "Stopped:") == null);
 }
 
-/// A language server seam with fixed answers; it keeps the questions it was asked.
+/// A semantic seam with fixed answers; it keeps the questions it was asked.
 const FakeSemantic = struct {
     answers: []const query.SemanticAnswer,
     questions: [4]query.SemanticQuestion = undefined,
@@ -1115,9 +1113,9 @@ const FakeSemantic = struct {
     }
 };
 
-// The reference (a0301b53d, scout_query_semantic) asks the server at the name line, takes its
+// The reference (a0301b53d, scout_query_semantic) asks the seam at the name line, takes its
 // status and detail as the query's, adds its rows as ranges, and stops after 2 questions.
-test "scout query: definition and references take the language server's answer" {
+test "scout query: definition and references take the semantic seam's answer" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -1128,11 +1126,11 @@ test "scout query: definition and references take the language server's answer" 
                 "fn use() u32 {\n    return twice(3);\n}\n",
         },
     };
-    const missing = "lsp: no language server for a.zig; rejected targets 0";
+    const missing = "semantic: no provider for a.zig; rejected targets 0";
     var fake: FakeSemantic = .{ .answers = &.{
         .{
             .status = .confirmed,
-            .detail = "LSP-confirmed",
+            .detail = "semantic-confirmed",
             .rows = &.{.{ .path = "a.zig", .first = 7, .last = 7 }},
         },
         .{ .status = .unavailable, .detail = missing, .partial = true },
@@ -1152,7 +1150,7 @@ test "scout query: definition and references take the language server's answer" 
     const queries = out.result.packet.queries.items;
     try testing.expectEqual(packet_module.Status.confirmed, queries[0].status);
     try testing.expect(!queries[0].partial);
-    try testing.expectEqualStrings("LSP-confirmed", try queries[0].coverage_text(arena));
+    try testing.expectEqualStrings("semantic-confirmed", try queries[0].coverage_text(arena));
     const ranges = queries[0].groups.items[0].ranges.items;
     try testing.expectEqual(@as(usize, 1), ranges.len);
     try testing.expectEqual(@as(u32, 7), ranges[0].first);
@@ -1167,7 +1165,6 @@ test "scout query: definition and references take the language server's answer" 
     try testing.expect(
         std.mem.find(u8, out.text, "x (references): budget_exhausted; partial") != null,
     );
-    try testing.expect(std.mem.find(u8, out.text, "[LSP ") == null);
 }
 
 test "scout query: orient shows folders, files and the head of a readme; files match a path part" {
@@ -2015,14 +2012,10 @@ test "scout watch: refresh ignores CR and navigation changes but keeps delivered
     const file = "{\"path\":\"src/three\\r\\ntwo/readme.md\",\"watch\":true}";
     const baseline = try fixture.scout.call(arena, file, false);
     try testing.expect(!baseline.failed);
-    const settings: @import("../settings/languages.zig").Table = .{};
-    fixture.scout.inventory_settings = &settings;
     try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
     watches.folded();
     const current = try fixture.scout.refresh(arena, .none, &stop);
     try testing.expectEqual(1, current.len);
-    try testing.expect(std.mem.find(u8, current[0], "no configured language server") != null);
-    try testing.expect(std.mem.find(u8, baseline.text, "no native LSP callback") != null);
 }
 
 test "scout watch: deliver a notice at the inclusive recipe limit" {
@@ -2149,8 +2142,8 @@ test "scout watch: bound the recipes and ignore navigation changes" {
     try testing.expectEqual(0, watches.count);
     const request = try std.json.parseFromSliceLeaky(Value, arena, "{\"watch\":true}", .{});
     try testing.expectEqual(null, try tool.Watches.key(arena, spaces, request));
-    try watches.capture("key", "{}", false, "line\n[LSP active]\n  volatile\n[relation foo]");
-    try testing.expectEqual(null, try watches.changed(arena, 0, "line\n[LSP absent]\n  none\n"));
+    try watches.capture("key", "{}", false, "line\n[relation foo]");
+    try testing.expectEqual(null, try watches.changed(arena, 0, "line\n"));
     const large = try arena.alloc(u8, tool.Watches.BYTES_MAX + 3);
     @memset(large, 'x');
     try watches.capture("key", "{}", false, large);
@@ -2464,13 +2457,6 @@ test "scout inventory: trim the first rich row and reserve source for enrichment
     try testing.expect(item.get("symbols").?.array.items.len > 0);
     try testing.expect(item.get("symbols").?.array.items.len < 12);
     try testing.expect(item.get("more_symbols").?.integer > 0);
-    const settings: @import("../settings/languages.zig").Table = .{};
-    fixture.scout.inventory_settings = &settings;
-    fixture.scout.bounds.source_bytes_max = 1024;
-    files[0].data = "fn tiny() void {}\n";
-    const reserved = try fixture.scout.call(arena, args, false);
-    try testing.expect(!reserved.failed);
-    try testing.expect(std.mem.find(u8, reserved.text, "source size/budget limit;") != null);
 }
 
 test "scout inventory: reject malformed views and blank roots without read attempts" {
@@ -2558,15 +2544,11 @@ test "scout inventory: declarations cite measured source and stop before the nex
         .{ .path = "src/sub/t.txt", .data = "x\n" },
     });
     defer fixture.deinit();
-    const settings: @import("../settings/languages.zig").Table = .{};
-    fixture.scout.inventory_settings = &settings;
     const args = "{\"path\":\"src\",\"depth\":2,\"limit\":1}";
     const got = try fixture.scout.call(arena, args, true);
     try testing.expect(!got.failed);
     try expect_line(got.text, "readme.md markdown [grounded: declares section target at 1-1; " ++
         "documentation role inferred]");
-    const server = "[LSP readme.md: unavailable; no configured language server for this file; ";
-    try testing.expect(std.mem.find(u8, got.text, server) != null);
     try expect_line(got.text, "  1-1 section target");
     try expect_line(got.text, "  1-1 [source; implementation role inferred] # target");
     try expect_line(got.text, "  [next: read{path=\"src/readme.md\",lines={1,160}}]");
@@ -2716,7 +2698,7 @@ test "scout inventory: external page omits hidden bytes and checks the root" {
     try testing.expectEqualStrings("[answer stage: inventory]\n/outside: 0 files, 0 folders; " ++
         "0 lines in 0 measured text files (summarized subtrees excluded)\n" ++
         "[explicit external scope: shallow metadata only; hidden entries and symlinks omitted; " ++
-        "no file contents or LSP]\n[end of selected rows; narrow path/focus or " ++
+        "no file contents]\n[end of selected rows; narrow path/focus or " ++
         "read{path=...,outline=true} for precise detail]\n", packet.object.get("text").?.string);
     try testing.expectEqual(0, fixture.memory.reads);
     try testing.expectEqual(1, fixture.memory.dot_probes);
@@ -5049,7 +5031,7 @@ test "scout query: literal byte pre-filter skips unrelated files for named-symbo
     try expect_contains(sym_res.text, "needle_fn");
 
     // 3. references query pre-filters files and finds the unique definition without exhausting
-    //    the parse budget (reports semantic_unavailable only because fixture has no LSP).
+    //    the parse budget (reports semantic_unavailable because fixture has no semantic seam).
     const ref_res = try fixture.scout.call(
         arena,
         "{\"json\":true,\"path\":\"src\",\"queries\":[{\"id\":\"r\",\"op\":\"references\"," ++

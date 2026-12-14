@@ -3747,11 +3747,11 @@ fn batch_lane(native: *const Native, name: []const u8) BatchLane {
         .write => .write,
         .bash => .bash,
     };
-    // scout: the internal scout tool (scout/tool.zig); check and lsp: model_tools.Extra.
-    const Lane = enum { scout, check, lsp };
+    // scout: the internal scout tool (scout/tool.zig); check: model_tools.Extra.
+    const Lane = enum { scout, check };
     return switch (std.meta.stringToEnum(Lane, name) orelse return .bash) {
         .scout => .scout,
-        .check, .lsp => .bash,
+        .check => .bash,
     };
 }
 
@@ -6117,7 +6117,7 @@ test "reference: Responses rules see each call's own argument view" {
         &stream,
         &collect,
         "{\"type\":\"response.output_item.added\",\"output_index\":2," ++
-            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"lsp\"," ++
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"check\"," ++
             "\"arguments\":\"\"}}",
     );
     try reference_responses_frame(
@@ -6180,7 +6180,7 @@ test "reference: Responses rules see each call's own argument view" {
         &stream,
         &collect,
         "{\"type\":\"response.output_item.done\",\"output_index\":9," ++
-            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call_c\",\"name\":\"lsp\"," ++
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call_c\",\"name\":\"check\"," ++
             "\"arguments\":\"danger\"}}",
     );
     try testing.expectEqual(@as(?u8, 0), collect.rule);
@@ -6376,9 +6376,8 @@ test "reference: payload dynamic rows and usage" {
     try testing.expect(std.mem.find(u8, later, "\"name\":\"skill: web\",\"tokens\":") != null);
 }
 
-// reference: src/agent_core/tooling_test.odin:91
-// The real route: the session catalog lists the git files and checks the language servers of
-// the trusted tree's .ymir/checks.json; the test binary stands in for the installed server.
+// The real route: tooling changes mid-session emit one notice without rewriting the pinned prefix,
+// and a fold rewrite updates both the system prompt and codemode description.
 test "reference: tooling mid session" {
     const testing = std.testing;
     var project: OutputFixture = undefined;
@@ -6386,23 +6385,25 @@ test "reference: tooling mid session" {
     defer project.deinit();
     const arena = project.memory.allocator();
     const native = &project.native;
-    const io = testing.io;
-    const dir = project.fixture.dir;
-    const root = try dir.realPathFileAlloc(io, ".", arena);
-    try dir.writeFile(io, .{ .sub_path = "a.hs", .data = "main = 1\n" });
-    try dir.writeFile(io, .{ .sub_path = "b.hs", .data = "x = 2\n" });
-    for ([_][]const []const u8{
-        &.{ "git", "-C", root, "init", "-q" },
-        &.{ "git", "-C", root, "add", "a.hs", "b.hs" },
-    }) |argv| {
-        const run = try std.process.run(arena, io, .{ .argv = argv });
-        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
-    }
-    const checks = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
-    project.session.probe.checks_files = .{ checks, "" };
-    try native.set_tooling_block(try project.session.tooling_block(arena, root));
+
+    const FakeSource = struct {
+        covered: bool = false,
+        fn block(ctx: *anyopaque, a: Allocator) Allocator.Error![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.covered) return "";
+            return a.dupe(u8, tooling_module.OPEN ++
+                "Tree-sitter covers .hs: outline, symbols, callers, refs and region " ++
+                "work on these files.\n" ++
+                tooling_module.CLOSE);
+        }
+        fn source(self: *@This()) tooling_module.Source {
+            return .{ .context = self, .block = block };
+        }
+    };
+    var fake: FakeSource = .{};
+    try native.set_tooling_block("");
     try project.session.describe(.{ .form = .main });
-    native.set_tooling_source(project.session.tooling_source());
+    native.set_tooling_source(fake.source());
     try native.history.append_text(.user, "Synthetic task.");
     const prepare = struct {
         const Prepared = struct { system: []const u8, codemode: []const u8 };
@@ -6433,16 +6434,11 @@ test "reference: tooling mid session" {
     }.count;
     const first = try prepare(native, arena);
     try testing.expect(std.mem.find(u8, first.system, "<code_tooling>") == null);
-    const lsp_line = @import("../codemode/description.zig").LSP_LINE;
-    try testing.expect(std.mem.find(u8, first.codemode, lsp_line) == null);
+    const ts_line = @import("../codemode/description.zig").TS_LINE;
+    try testing.expect(std.mem.find(u8, first.codemode, ts_line) == null);
     try testing.expectEqual(0, notices(native));
 
-    try dir.createDirPath(io, ".ymir");
-    const program = try std.process.executablePathAlloc(io, arena);
-    try dir.writeFile(io, .{ .sub_path = ".ymir/checks.json", .data = try arena.print(
-        "{{\"servers\":[{{\"id\":\"fakels\",\"include\":[\"*.hs\"],\"command\":[{f}]}}]}}",
-        .{std.json.fmt(program, .{})},
-    ) });
+    fake.covered = true;
     project.clock.advance_ns(tooling_module.RECHECK_NS);
     const second = try prepare(native, arena);
     try testing.expectEqual(null, native.pin_why);
@@ -6454,22 +6450,19 @@ test "reference: tooling mid session" {
         if (block == .text and std.mem.startsWith(u8, block.text, "[ymir tooling]"))
             break block.text;
     } else "";
-    try testing.expect(std.mem.find(u8, text, "LSP covers .hs:") != null);
-    try testing.expect(std.mem.find(u8, text, "lsp{action=") != null);
-    try testing.expect(std.mem.find(u8, text, "Structure:") == null);
+    try testing.expect(std.mem.find(u8, text, "Tree-sitter covers .hs:") != null);
     _ = try prepare(native, arena);
     try testing.expectEqual(1, notices(native));
 
     native.rewrite = .fold;
     const folded = try prepare(native, arena);
     try testing.expectEqual(.rewrite, native.pin_why);
-    try testing.expect(std.mem.find(u8, folded.system, "LSP covers .hs:") != null);
-    try testing.expect(std.mem.find(u8, folded.codemode, lsp_line) != null);
+    try testing.expect(std.mem.find(u8, folded.system, "Tree-sitter covers .hs:") != null);
+    try testing.expect(std.mem.find(u8, folded.codemode, ts_line) != null);
     _ = try prepare(native, arena);
     try testing.expectEqual(1, notices(native));
 
-    // the server goes away: one notice that the list no longer holds
-    try dir.deleteFile(io, ".ymir/checks.json");
+    fake.covered = false;
     project.clock.advance_ns(tooling_module.RECHECK_NS);
     _ = try prepare(native, arena);
     try testing.expectEqual(2, notices(native));

@@ -10,7 +10,7 @@ const DefKind = Finder.DefKind;
 
 pub const Op = enum { orient, files, symbols, body, occurrences, references, definition };
 
-/// The last nine: the language server's answer to a definition or references query.
+/// The last nine: the semantic answer to a definition or references query.
 pub const Status = enum {
     ok,
     no_match,
@@ -37,8 +37,8 @@ pub const Coverage = enum {
     metadata,
     files,
     text,
-    /// The language server's detail (`QueryResult.detail`).
-    lsp,
+    /// A semantic detail (`QueryResult.detail`).
+    detail,
     semantic_unavailable,
     semantic_spent,
     unresolved,
@@ -55,7 +55,7 @@ pub const Coverage = enum {
                 "not executed; ancestor instructions outside roots are not read",
             .files => "bounded file metadata; pattern is a literal path substring, not a glob",
             .text => "text; literal line occurrences, not semantic references",
-            .none, .lsp, .missing_grammar => "",
+            .none, .detail, .missing_grammar => "",
             .semantic_unavailable => "semantic references unavailable; use explicit occurrences " ++
                 "for literal text coverage",
             .semantic_spent => "semantic fanout or deadline exhausted; narrow queries",
@@ -176,7 +176,7 @@ pub const QueryResult = struct {
     /// Files searched (shown for a stop and a complete no_match).
     searched: u32 = 0,
     note: Note = .none,
-    /// Coverage lsp: the language server's detail; missing_grammar: the install hint.
+    /// Coverage detail: the semantic detail; missing_grammar: the install hint.
     detail: []const u8 = "",
     /// Occurrences: hits counted and files with hits.
     hits: u32 = 0,
@@ -201,10 +201,10 @@ pub const QueryResult = struct {
         return &result.groups.items[result.groups.items.len - 1];
     }
 
-    /// The coverage text: the language server's detail, or the coverage message with the
+    /// The coverage text: the semantic detail, or the coverage message with the
     /// incomplete scan suffix.
     pub fn coverage_text(result: *const QueryResult, arena: Allocator) Allocator.Error![]const u8 {
-        if (result.coverage == .lsp) return result.detail;
+        if (result.coverage == .detail) return result.detail;
         const message = if (result.coverage == .missing_grammar)
             try arena.print("partial syntax coverage; {s}", .{result.detail})
         else
@@ -301,7 +301,7 @@ pub const Investigation = struct {
     }
 };
 
-/// Source bytes the reference keeps for two language server calls: two files of the file bound
+/// Source bytes reserved for semantic lookups: two files of the file bound
 /// and three 64 KiB configuration files each (a0301b53d `scout_query_usage`).
 pub const SEMANTIC_IO_RESERVED_BYTES: u32 = 2 * (2 * (256 * 1024 + 1) + 3 * (64 * 1024 + 1));
 

@@ -210,7 +210,6 @@ const Direct = enum {
     bash,
     find,
     ls,
-    lsp,
     msg,
     wait,
     subagent,
@@ -330,7 +329,7 @@ pub const Chain = struct {
         text: []const u8,
     ) Allocator.Error!void {
         switch (name) {
-            .edit, .write, .check, .grep, .read, .bash, .find, .ls, .lsp => {
+            .edit, .write, .check, .grep, .read, .bash, .find, .ls => {
                 chain.prev = name;
                 chain.set_key(string_of(args, "path"));
             },
@@ -378,7 +377,7 @@ pub const Chain = struct {
 /// A direct call that only reads: two in a row in two requests are a batch the model missed.
 fn read_only(name: Direct) bool {
     return switch (name) {
-        .read, .grep, .find, .ls, .lsp => true,
+        .read, .grep, .find, .ls => true,
         else => false,
     };
 }
@@ -739,11 +738,6 @@ test "codemode reference: each direct call pattern hints once" {
             .args = "{\"path\":\"src/a.odin\"}",
             .want = hint_text.get(.read_chain),
         },
-        .{
-            .name = "lsp",
-            .args = "{\"action\":\"symbols\",\"path\":\"src/a.odin\"}",
-            .want = "",
-        },
     };
     const fixture_5 = [_]ReferenceHintCall{
         .{
@@ -1066,17 +1060,6 @@ test "reference contract: pattern hints once per pattern" {
     try testing.expectEqualStrings(
         expected.get(.read_chain),
         try reference_hint(&chain4, arena, "read", "{\"path\":\"src/a.odin\"}", "ok", 1),
-    );
-    try testing.expectEqualStrings(
-        "",
-        try reference_hint(
-            &chain4,
-            arena,
-            "lsp",
-            "{\"action\":\"symbols\",\"path\":\"src/a.odin\"}",
-            "ok",
-            1,
-        ),
     );
     _ = try reference_hint(&chain5, arena, "read", "{\"path\":\"src/a.odin\"}", "ok", 1);
     _ = try reference_hint(&chain5, arena, "edit", "{\"path\":\"src/a.odin\"}", "ok", 1);

@@ -47,9 +47,8 @@ pub const State = struct {
             .{ id, count, if (count == 1) "folder" else "folders" },
         );
         if (state.missing.len == 0) return;
-        try writer.print(arena, "hint: \"{s}\" is not declared: lsp symbols query={s} or grep " ++
+        try writer.print(arena, "hint: \"{s}\" is not declared: query symbols or grep " ++
             "pattern={s} finds a renamed or moved declaration", .{
-            state.missing,
             state.missing,
             state.missing,
         });

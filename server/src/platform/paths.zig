@@ -355,6 +355,37 @@ pub fn display_path(gpa: std.mem.Allocator, os: Os, path: []const u8) Error![]u8
     return gpa.dupe(u8, path);
 }
 
+const PATH_DIRS_MAX: u32 = 256;
+
+/// Where `program` is: itself when it has a path separator, else the first PATH folder that
+/// holds it as a file; null: not installed. Package-local tools such as `node_modules/.bin/tsc`
+/// are found only when their directory is on PATH.
+pub fn find_program(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path_env: []const u8,
+    program: []const u8,
+) std.mem.Allocator.Error!?[]const u8 {
+    assert(program.len > 0);
+    if (std.mem.findScalar(u8, program, '/') != null or
+        std.mem.findScalar(u8, program, '\\') != null)
+    {
+        return if (is_file(io, program)) program else null;
+    }
+    var folders = std.mem.tokenizeScalar(u8, path_env, std.fs.path.delimiter);
+    var count: u32 = 0;
+    while (folders.next()) |folder| : (count += 1) {
+        if (count >= PATH_DIRS_MAX) break;
+        const candidate = try std.fs.path.join(arena, &.{ folder, program });
+        if (is_file(io, candidate)) return candidate;
+    }
+    return null;
+}
+
+fn is_file(io: std.Io, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind == .file;
+}
 const testing = std.testing;
 
 fn expect_normal(os: Os, expected: []const u8, path: []const u8) !void {
@@ -705,4 +736,24 @@ test "paths: test build refuses live project folder via FileSystemProbe" {
     const fake_root = try project_root(gpa, .native, live_cwd, fake_probe.probe());
     defer gpa.free(fake_root);
     try testing.expectEqualStrings(live_cwd, fake_root);
+}
+
+test "paths: a program is found by path and on PATH, a missing one is null" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try testing.expectEqualStrings(
+        "/bin/sh",
+        (try find_program(arena, testing.io, "", "/bin/sh")).?,
+    );
+    try testing.expectEqualStrings(
+        "/bin/sh",
+        (try find_program(arena, testing.io, "/nowhere:/bin", "sh")).?,
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try find_program(arena, testing.io, "/bin:/usr/bin", "ymir-no-such-program"),
+    );
 }

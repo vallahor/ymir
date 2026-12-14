@@ -2333,7 +2333,6 @@ const VerbTool = enum {
     checkpoint,
     rewind,
     check,
-    lsp,
 };
 
 const MsgAction = enum { call, reply, read, sent };
@@ -2349,7 +2348,6 @@ const SubagentVerbAction = enum {
     cleanup,
 };
 const ClaimAction = enum { release };
-const LspVerbAction = enum { definition, references, hover, symbols };
 
 /// The display verb for Ymir's own tools based on the tool name and its `action` argument.
 /// Empty for tools whose verb comes from their name alone.
@@ -2388,12 +2386,6 @@ pub fn tool_verb_of(arena: std.mem.Allocator, tool_name: []const u8, args_json: 
         .checkpoint => "Checkpoint",
         .rewind => "Rewound",
         .check => "Checked",
-        .lsp => if (std.meta.stringToEnum(LspVerbAction, action_text)) |action| switch (action) {
-            .definition => "Definition of",
-            .references => "References of",
-            .hover => "Looked up",
-            .symbols => "Symbols",
-        } else "Looked up",
     };
 }
 

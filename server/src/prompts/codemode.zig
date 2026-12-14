@@ -5,8 +5,8 @@ const std = @import("std");
 
 /// The preference head, first when the setting `codemode_preferred` is on (or absent).
 const PREFERENCE_START = "Prefer codemode over ";
-const PREFERENCE_END = " and single calls for 2+ reads, searches " ++
-    "or lsp calls, loops, output filtering and any ;, && or | chain. ";
+const PREFERENCE_END = " and single calls for 2+ reads or searches, " ++
+    "loops, output filtering and any ;, && or | chain. ";
 const BATCH_START =
     "Use one codemode script for reads, searches and lookups needed for the next decision, " ++
     "including follow-ups you can select in Lua; prefer it to ";
@@ -29,7 +29,7 @@ const HEAD_CALLS_PRE =
     "this is not a transaction and completed effects are not rolled back.\n" ++
     "Calls: call built-ins directly as bare globals (read{}, ";
 const HEAD_CALLS_POST =
-    "grep{}, query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
+    "grep{}, query{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
     "mcp.<server>.<tool>{}). IMPORTANT: {structured=true} as a second arg returns " ++
     "tool-specific fields, not a universal wrapper. Read returns {path,first,last,total," ++
     "lines}; symbol/outline/region read returns {path,items={{name,first,last,path?}}} (no " ++
@@ -48,7 +48,7 @@ const HEAD_CALLS_LEAN_PRE =
     "not rolled back).\n" ++
     "Calls: call built-ins as bare globals (read{}, ";
 const HEAD_CALLS_LEAN_POST =
-    "grep{}, query{}, lsp{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
+    "grep{}, query{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
     "mcp.<server>.<tool>{}). read{} and run{} return text-printable tables with fields " ++
     "(read: path,first,last,total,lines,text or items for symbol/outline/region; run: " ++
     "ok,exit,state,text,tail,ms,job). Wrong fields list valid ones. help(\"topic\"), " ++
@@ -63,7 +63,7 @@ pub const HEAD_CALLS_RO_LEAN = HEAD_CALLS_LEAN_PRE ++ HEAD_CALLS_LEAN_POST;
 pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited " ++
     "only when the code uses it.";
 /// The `order` piece: the explicit call order, in place of `ORDER_FROM`.
-pub const ORDER = ". Script order: reads (query, read, grep, lsp, git, pr, issue, db) " ++
+pub const ORDER = ". Script order: reads (query, read, grep, git, pr, issue, db) " ++
     "may start early; edits, run, checks, tests, http and MCP wait and stop after an error.";
 
 /// The head from the failures paragraph to the exploration lines.
@@ -201,11 +201,6 @@ pub const HEAD_FAILURES_RO_LEAN =
 /// Appended to the Query line only when the agent can delegate (`subagent.code`).
 pub const SCOUT_CLONE_HANDOFF =
     "; handoff: subagent.code{task=..., accept={\"<check>\"}, query={{clone=r.qid}}}";
-/// Only when an LSP server covers a project file type.
-pub const LSP_LINE =
-    "  lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", path?, " ++
-    "symbol?, line?, column?, query?}. LSP definition/references need a file path, not a " ++
-    "folder.\n";
 /// Only when a tree-sitter grammar covers a project file type.
 pub const TS_LINE =
     "  Structure: read{path=\"src/a.c\",outline=true|region={line=12}|symbols={\"A\",\"B\"}}; " ++
@@ -315,14 +310,14 @@ const LUA_BLOCK =
     "io/os/require/setmetatable.\n";
 const HELPERS_RW =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
-    "issue, http, help, recipe, continue, resume, lsp, pick, lines(path), stat, disk, " ++
+    "issue, http, help, recipe, continue, resume, pick, lines(path), stat, disk, " ++
     "disk_free, remove{caches?={\".zig-cache\",\"zig-out\"}, dir?} " ++
     "(build cache folders only, never other files), " ++
     "check, claim (parallel lanes only), search, stacks, wait_for, procs, changes, " ++
     "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 const HELPERS_RO =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, run, git, pr, " ++
-    "issue, http, help, recipe, continue, resume, lsp, pick, lines(path), stat, disk, " ++
+    "issue, http, help, recipe, continue, resume, pick, lines(path), stat, disk, " ++
     "disk_free, check, search, stacks, wait_for, procs, changes, " ++
     "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 pub const HEAD_SEARCH =
@@ -379,7 +374,7 @@ pub const HEAD_SEARCH_RO_LEAN =
     SEARCH_LEAN_PRE ++ "read" ++ SEARCH_LEAN_POST ++ COMBOS_LEAN_RO;
 /// The head with every optional line and the parallel-calls clause.
 pub const DESC_HEAD =
-    HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++ LSP_LINE ++
+    HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++
     TS_LINE ++ HEAD_SEARCH;
 
 /// Delegation block shared prefix for main and orchestrators.
@@ -519,7 +514,6 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "check", "local ok, report = check{paths={\"src/main.zig\"}}; text(report)" },
     .{ "tests", "local r = tests{names={\"my_test\"}}; text(r.text)" },
     .{ "steps", "text(steps{{name=\"check\", command=\"zig build check\"}})" },
-    .{ "lsp", "text(lsp{action=\"references\", path=\"src/main.zig\", symbol=\"main\"})" },
     .{ "pr", "text(pr.list{state=\"open\"})" },
     .{ "issue", "text(issue.list{state=\"open\"})" },
     .{ "http", "local r = http{url=\"https://api.example.com/status\"}; text(r.text)" },

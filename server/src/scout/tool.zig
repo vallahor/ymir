@@ -81,10 +81,8 @@ pub const Scout = struct {
     bounds: query.Bounds = .{},
     watches: ?*Watches = null,
     secrets: ?*secret_mask.Known = null,
-    /// The language server's references; null: syntax answers.
+    /// Semantic references seam; null: syntax answers.
     semantic: ?query.Semantic = null,
-    inventory_client: ?*@import("../lsp/client.zig").Client = null,
-    inventory_settings: ?*const @import("../settings/languages.zig").Table = null,
     read_scope: ?tree_module.ReadScope = null,
     watch_scope: ?tree_module.ReadScope = null,
     library_roots: ?*LibraryRoots = null,
@@ -235,8 +233,6 @@ pub const Scout = struct {
                 request,
                 cleaned,
                 opts,
-                if (full_policy) null else scout.inventory_settings,
-                if (full_policy) null else scout.inventory_client,
             )) {
                 .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
                 .ready => |ready| ready,
@@ -386,7 +382,7 @@ pub const Scout = struct {
             .tree = tree,
             .finder = scout.finder,
             .bounds = scout.effective_bounds(),
-            // A language server opens by pathname, outside the operation's pinned handles.
+            // A semantic provider opens by pathname, outside the operation's pinned handles.
             .semantic = if (full_policy) null else scout.semantic,
             .library_roots = library_roots,
             .store = scout.store,
@@ -1175,7 +1171,7 @@ test "ledger scout: render bound and status" {
     var ready: followup.Ready = .{ .result = .{ .packet = .{} }, .roots = &.{}, .json = false };
     const dispatch: LibraryRoots.Dispatch = .{ .request = .null };
     const packet = &ready.result.packet;
-    var query_result: packet_module.QueryResult = .{ .id = "q", .op = .body, .coverage = .lsp };
+    var query_result: packet_module.QueryResult = .{ .id = "q", .op = .body, .coverage = .detail };
     const group = try query_result.group(arena, "a.odin");
     const huge = try arena.alloc(u8, query.PACKET_BYTES_MAX);
     @memset(huge, 'x');
@@ -1192,7 +1188,7 @@ test "ledger scout: render bound and status" {
             .op = .symbols,
             .status = .unavailable,
             .partial = true,
-            .coverage = .lsp,
+            .coverage = .detail,
             .detail = "grammar unavailable; shared budget exhausted",
         },
         .{
@@ -1200,7 +1196,7 @@ test "ledger scout: render bound and status" {
             .op = .body,
             .status = .budget_exhausted,
             .partial = true,
-            .coverage = .lsp,
+            .coverage = .detail,
         },
     });
     const states = try scout.finish(arena, &dispatch, &ready, false);

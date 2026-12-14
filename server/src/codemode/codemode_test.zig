@@ -4611,13 +4611,6 @@ const Searches = struct {
             .effect = .read,
             .path_scoped = true,
         },
-        .{
-            .name = "lsp",
-            .description = "",
-            .schema_json = "{}",
-            .effect = .read,
-            .path_scoped = true,
-        },
     };
 
     fn catalog(searches: *Searches) catalog_module.Catalog {
@@ -7586,7 +7579,6 @@ test "codemode prefetch: may_have_prefetch_reads recognizes bare read globals" {
     try testing.expect(codemode.may_have_prefetch_reads("grep{pattern=\"foo\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("query{from=\"files\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("git{hunks=true}"));
-    try testing.expect(codemode.may_have_prefetch_reads("lsp{action=\"hover\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("pr{number=88}"));
     try testing.expect(codemode.may_have_prefetch_reads("issue{number=42}"));
     try testing.expect(codemode.may_have_prefetch_reads("read{path=\"src/a.zig\"}"));

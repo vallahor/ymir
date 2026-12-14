@@ -101,33 +101,10 @@ pub const Relation = struct {
     target_last: u32,
     target_column: u32,
     kind: enum { definition, references },
-    basis: []const u8 = "LSP confirmed",
-};
-pub const Status = enum {
-    cancelled,
-    unavailable,
-    busy,
-    timeout,
-    blocked,
-    startup,
-    @"error",
-    empty,
-    recovery,
-    confirmed,
-    skipped,
-};
-pub const Lsp = struct {
-    path: []const u8 = "",
-    status: Status,
-    detail: []const u8,
-    recovery: []const u8 = "",
-    definitions: ?[]const ServerSymbol = null,
-    relation_status: ?Status = null,
-    relation_detail: ?[]const u8 = null,
+    basis: []const u8 = "confirmed",
 };
 pub const Page = struct {
     retrieval: Retrieval = .{},
-    lsp: ?[]const Lsp = null,
     relations: ?[]const Relation = null,
     path: []const u8,
     depth: u8 = 0,
@@ -195,23 +172,6 @@ fn write_rows(arena: Allocator, w: *Writer, p: *const Page) (Allocator.Error || 
         try w.print("[relation {s}:{d}-{d} -> {s}:{d}-{d}; {t}; {s}]\n", .{
             e.path, e.line, e.last, e.target_path, e.target_line, e.target_last, e.kind, e.basis,
         });
-    };
-    if (p.lsp) |rows| for (rows) |row| {
-        try w.print(
-            "[LSP {s}: {t}; {s}; {s}]\n",
-            .{
-                row.path,
-                row.status,
-                row.detail,
-                row.recovery,
-            },
-        );
-        if (row.relation_status) |s| try w.print("  [navigation {t}: {s}]\n", .{
-            s, row.relation_detail orelse "",
-        });
-        if (row.definitions) |defs| for (defs) |d| {
-            try w.print("  {s}:{d}-{d} {s} {s}\n", .{ row.path, d.line, d.last, d.kind, d.name });
-        };
     };
     if (p.items.len == 0) for (p.next_calls) |call| try w.print("[next: {s}]\n", .{call});
     for (p.items) |row| try write_row(arena, w, row, p.mode);

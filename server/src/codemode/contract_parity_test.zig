@@ -26,7 +26,6 @@ const harness_catalog = @import("../harness/catalog.zig");
 const subagent_module = @import("../subagent/subagent.zig");
 const subagent_tools = @import("../subagent/tools.zig");
 const input_check = @import("../subagent/input_check.zig");
-const lsp_tool = @import("../lsp/tool.zig");
 const skill_session = @import("../runner/skill_session.zig");
 const prompt_hints = @import("../prompts/hints.zig");
 const prompt_guides = @import("../prompts/guides.zig");
@@ -67,7 +66,6 @@ const FullCatalog = struct {
         var list: std.ArrayList(catalog_module.Tool) = .empty;
         for (harness_catalog.TOOLS) |t| try list.append(arena, to_cm_tool(t));
         try list.appendSlice(arena, &subagent_tools.TOOLS);
-        try list.append(arena, lsp_tool.TOOL);
         try list.append(arena, skill_session.TOOL);
         try list.append(arena, check_tool.TOOL);
         try list.append(arena, git_state_tool.TOOL);
@@ -234,7 +232,6 @@ test "contract parity 2: description.zig matches runtime verbs, signatures, and 
     for (forms) |form| {
         const text = try description.build(arena, .{
             .form = form,
-            .lsp = true,
             .tree_sitter = true,
         });
         // Zero stale vault_secret or single-file old/new edit/resume references.
@@ -246,7 +243,6 @@ test "contract parity 2: description.zig matches runtime verbs, signatures, and 
 
     const main_text = try description.build(arena, .{
         .form = .main,
-        .lsp = true,
         .tree_sitter = true,
     });
 

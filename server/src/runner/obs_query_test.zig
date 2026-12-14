@@ -559,15 +559,15 @@ test "obs_query: procs supports deterministic provider, where, select, group, or
     try testing.expectEqual(@as(?i64, 2), cell_int(res_group.rows[0], "n"));
 }
 
-test "obs_query: diagnostics merges LSP and check items with severity ordering and grouping" {
+test "obs_query: diagnostics merges check items with severity ordering and grouping" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
 
-    const lsp_diags = [_]obs_query.DiagItem{
+    const extra_diags = [_]obs_query.DiagItem{
         .{
-            .source = .lsp,
+            .source = .check,
             .path = "src/b.zig",
             .line = 12,
             .col = 4,
@@ -576,7 +576,7 @@ test "obs_query: diagnostics merges LSP and check items with severity ordering a
             .message = "unused local variable",
         },
         .{
-            .source = .lsp,
+            .source = .check,
             .path = "src/a.zig",
             .line = 30,
             .col = 1,
@@ -604,7 +604,7 @@ test "obs_query: diagnostics merges LSP and check items with severity ordering a
         },
     };
     const ctx: obs_query.ObsContext = .{
-        .diagnostics = &lsp_diags,
+        .diagnostics = &extra_diags,
         .check_items = &ck_items,
     };
 
@@ -626,11 +626,11 @@ test "obs_query: diagnostics merges LSP and check items with severity ordering a
     try testing.expectEqualStrings("check", cell_str(res_all.rows[0], "source"));
     try testing.expectEqualStrings("src/a.zig", cell_str(res_all.rows[0], "path"));
     try testing.expectEqual(@as(?i64, 10), cell_int(res_all.rows[0], "line"));
-    // Row 1: src/a.zig:30 (lsp error)
+    // Row 1: src/a.zig:30 (check error)
     try testing.expectEqualStrings("error", cell_str(res_all.rows[1], "severity"));
-    try testing.expectEqualStrings("lsp", cell_str(res_all.rows[1], "source"));
+    try testing.expectEqualStrings("check", cell_str(res_all.rows[1], "source"));
     try testing.expectEqual(@as(?i64, 30), cell_int(res_all.rows[1], "line"));
-    // Row 2: src/b.zig:12 (lsp warning)
+    // Row 2: src/b.zig:12 (check warning)
     try testing.expectEqualStrings("warning", cell_str(res_all.rows[2], "severity"));
     // Row 3: src/c.zig:5 (check info)
     try testing.expectEqualStrings("info", cell_str(res_all.rows[3], "severity"));

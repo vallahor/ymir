@@ -60,7 +60,7 @@ const PLAN_KINDS = "Read the union of exact names and structural kinds within th
     "bounds fail explicitly. No bodies have been loaded.";
 const PLAN_REPO = "Search repository declarations with read{path=\".\", symbols=[...]}; this " ++
     "is a bounded search, not an index or a claim of completeness. Narrow missing, ambiguous " ++
-    "or unavailable results with LSP/text search, then read the exact file and declaration. " ++
+    "or unavailable results with text search, then read the exact file and declaration. " ++
     "No bodies have been loaded.";
 const PLAN_NONE = "Source not supplied; range and total bytes unavailable. Resolve the " ++
     "lookup/read/policy failure, then use bounded outline/location discovery to locate exact " ++

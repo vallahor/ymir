@@ -67,7 +67,6 @@ const TOOL_NAMES = [_][]const u8{
     "subagent_look",
     "claim",
     "check",
-    "lsp",
     "decisions",
     "proc_stack",
     "git_state",
@@ -90,7 +89,7 @@ const CHECK_TEXT =
     \\odin src/a: 2 errors, 0 warnings
     \\src/a.odin:12:5: [in proc foo: proc(x: int) -> (y: [2]int)] error: bad thing
     \\src/a.odin:13: [in proc bar] warning: other
-    \\lsp ruff: 1 errors, 0 warnings
+    \\ruff b.py: 1 errors, 0 warnings
     \\b.py:3:1: error: E1
     \\c.py:x: error: no
     \\ d:4: error: space start
@@ -638,7 +637,6 @@ fn answer(
         40,
         "built",
     );
-    if (eql(u8, name, "lsp") and has(args, "lspok")) return .{ .text = "3 references in 2 files" };
     if (eql(u8, name, "grep") and has(args, "near")) return .{ .text = "5:a\n6:b\r\n30:c\n" };
     // The grep tool gives its structured items in the details: the match rows, with the
     // definition that holds each one when expand=definition.

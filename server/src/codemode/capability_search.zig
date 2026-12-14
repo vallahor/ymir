@@ -189,15 +189,6 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         },
     },
     .{
-        .name = "lsp",
-        .kind = .builtin,
-        .summary = "Query language server definitions, references, hover, and diagnostics.",
-        .signature = "lsp{action, path?, symbol?, line?, column?}",
-        .example = "text(lsp{action=\"references\", path=\"src/a.zig\", symbol=\"init\"})",
-        .tags = &.{ "definition", "references", "hover", "diagnostics", "type" },
-        .args = &.{ "action", "path", "symbol", "line", "column", "query" },
-    },
-    .{
         .name = "check",
         .kind = .builtin,
         .summary = "Run fast compile and static diagnostics on edited paths.",

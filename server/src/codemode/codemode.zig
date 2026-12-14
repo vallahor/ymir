@@ -1398,7 +1398,6 @@ pub fn may_have_prefetch_reads(source: []const u8) bool {
         std.mem.find(u8, source, "grep(") != null or
         std.mem.find(u8, source, "query{") != null or
         std.mem.find(u8, source, "git{") != null or
-        std.mem.find(u8, source, "lsp{") != null or
         std.mem.find(u8, source, "pr{") != null or
         std.mem.find(u8, source, "issue{") != null;
 }
@@ -1590,16 +1589,16 @@ fn prerun_refusal(
 
 /// The tool order a script sees, as the model reads it.
 const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
-    .{ "read", 0 },          .{ "write", 1 },            .{ "edit", 2 },
-    .{ "bash", 3 },          .{ "grep", 4 },             .{ "find", 5 },
-    .{ "ls", 6 },            .{ "ask_user", 7 },         .{ "decisions", 9 },
-    .{ "codemode", 10 },     .{ "msg", 12 },             .{ "claim", 13 },
-    .{ "plan", 14 },         .{ "read_link", 15 },       .{ "agent", 16 },
-    .{ "checkpoint", 17 },   .{ "rewind", 18 },          .{ "check", 19 },
-    .{ "lsp", 20 },          .{ "skill", 21 },           .{ "test_run", 22 },
-    .{ "git_state", 23 },    .{ "code_outline", 24 },    .{ "search_index", 25 },
-    .{ "lesson_store", 26 }, .{ "proc_stack", 27 },      .{ "db_query", 29 },
-    .{ "coord", 30 },        .{ "reload_settings", 31 }, .{ "powershell", 3 },
+    .{ "read", 0 },             .{ "write", 1 },         .{ "edit", 2 },
+    .{ "bash", 3 },             .{ "grep", 4 },          .{ "find", 5 },
+    .{ "ls", 6 },               .{ "ask_user", 7 },      .{ "decisions", 9 },
+    .{ "codemode", 10 },        .{ "msg", 12 },          .{ "claim", 13 },
+    .{ "plan", 14 },            .{ "read_link", 15 },    .{ "agent", 16 },
+    .{ "checkpoint", 17 },      .{ "rewind", 18 },       .{ "check", 19 },
+    .{ "skill", 21 },           .{ "test_run", 22 },     .{ "git_state", 23 },
+    .{ "code_outline", 24 },    .{ "search_index", 25 }, .{ "lesson_store", 26 },
+    .{ "proc_stack", 27 },      .{ "db_query", 29 },     .{ "coord", 30 },
+    .{ "reload_settings", 31 }, .{ "powershell", 3 },
 });
 
 /// The tools a script sees: the listed ones, in SCRIPT_ORDER; a tool with no place there
@@ -14163,7 +14162,6 @@ fn is_builtin_catalog_tool(name: []const u8) bool {
         powershell,
         skill,
         wait,
-        lsp,
         codemode,
         reload_settings,
         ask_user,

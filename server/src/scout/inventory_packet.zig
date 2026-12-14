@@ -30,8 +30,6 @@ pub fn make(
     request: Value,
     roots: []const []const u8,
     options: controls.Options,
-    settings: ?*const @import("../settings/languages.zig").Table,
-    client: ?*@import("../lsp/client.zig").Client,
 ) Allocator.Error!Outcome {
     // Check before a filesystem cancellation can look like a missing root or an empty scan.
     ctx.io.checkCancel() catch |err| switch (err) {
@@ -65,38 +63,12 @@ pub fn make(
             names[selected],
             opts,
             &sources,
-            settings != null and opts.mode == .definitions,
+            false,
         );
     var page = switch (result) {
         .failure => |reason| return .{ .failure = reason },
         .page => |p| p,
     };
-    if (opts.mode == .definitions and !std.fs.path.isAbsolute(roots[selected])) {
-        try @import("inventory_navigation.zig").append(
-            arena,
-            ctx.tree,
-            &sources,
-            settings,
-            client,
-            &page,
-        );
-        try pages.render(arena, &page);
-        if (!try pages.fits(page, pages.FRAME_RESERVE)) {
-            if (page.lsp) |entries| {
-                const reduced = try arena.dupe(pages.Lsp, entries);
-                for (reduced) |*entry| {
-                    entry.definitions = null;
-                    entry.detail = "detail omitted by output bound; status retained";
-                    entry.recovery = "use lsp on this path for detail";
-                }
-                page.lsp = reduced;
-                try pages.render(arena, &page);
-            }
-            if (!try pages.fits(page, pages.FRAME_RESERVE)) return .{
-                .failure = "scout metadata exceeds output limit; narrow path/focus",
-            };
-        }
-    }
     const encoded = try std.json.Stringify.valueAlloc(arena, page, pages.ENCODE);
     if (!multi) return bounded(page.text, encoded, ctx.bounds.packet_bytes_max, opts.json);
     var value = try decode(arena, encoded);

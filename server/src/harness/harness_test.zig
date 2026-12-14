@@ -2029,9 +2029,9 @@ test "harness agent tools: direct read incomplete search and json miss results" 
         \\{"path":"h","symbol":"Target"}
     }, &fixture.no_stop);
     const hint = "incomplete symbol search: candidate h/a.foo has only line-based guesses; " ++
-        "symbol absence is not established; no usable outline for this file; use LSP or text " ++
+        "symbol absence is not established; no usable outline for this file; use text " ++
         "search; line-based guesses do not establish symbol absence; absence is not " ++
-        "established; narrow the path or use LSP/text search";
+        "established; narrow the path or use text search";
     try testing.expect(incomplete.is_error);
     try testing.expectEqualStrings(hint, incomplete.text);
     const details = "{\"hint\":\"" ++ hint ++ "\",\"incomplete\":true}";

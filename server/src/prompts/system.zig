@@ -26,7 +26,7 @@ const CLAIM = "- claim{}: reserves files before editing to prevent lane conflict
 const ROUTING_READ =
     "\nRouting:\n" ++
     "- When reading, searching, or inspecting AST/symbols/JSON -> use read{}, grep{}, " ++
-    "query{}, or lsp{} (not cat/rg/find/jq in run{}).\n";
+    "or query{} (not cat/rg/find/jq in run{}).\n";
 const ROUTING_EDIT =
     "- When editing or creating files -> use edit{} (single or multi-file via " ++
     "glob/paths/qid) or write{} (not sed/awk).\n";
