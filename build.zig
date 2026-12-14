@@ -222,7 +222,7 @@ pub fn build(b: *std.Build) void {
     for (modules) |module| module.addImport("state_db", state_db);
     link_sqlite(b, &.{sqlite}, target);
     for (modules) |module| module.addImport("sqlite", sqlite);
-    const syntax_rules = create_syntax_rules_module(b);
+    const syntax_rules = create_syntax_rules_module(b, optimize);
     if (target.query.isNative()) {
         link_tree_sitter(b, &.{ server, server_test, conformance_server, syntax_rules }, target);
     } else {
@@ -232,7 +232,7 @@ pub fn build(b: *std.Build) void {
     const ast_lint_mod = b.createModule(.{
         .root_source_file = b.path("tools/ast_lint.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "syntax_rules", .module = syntax_rules }},
     });
@@ -684,12 +684,14 @@ pub fn build(b: *std.Build) void {
         .dependOn(&merge_plan.step);
     // `zig build ast_lint -- [--root DIR] [--rules-dir DIR] [--quiet] [PATH...]`: evaluates
     // declarative `.ymir/rules/*.zon` AST rules across project files.
+    const ast_lint_install = b.addInstallArtifact(ast_lint_exe, .{});
     const ast_lint_run = b.addRunArtifact(ast_lint_exe);
     ast_lint_run.setCwd(b.path("."));
     ast_lint_run.addPassthruArgs();
     ast_lint_run.has_side_effects = true;
-    b.step("ast_lint", "Evaluate declarative .ymir/rules/*.zon AST rules")
-        .dependOn(&ast_lint_run.step);
+    const ast_lint_step = b.step("ast_lint", "Evaluate declarative .ymir/rules/*.zon AST rules");
+    ast_lint_step.dependOn(&ast_lint_install.step);
+    ast_lint_step.dependOn(&ast_lint_run.step);
 
     // `zig build branch_ledger -- [--repo PATH | --db PATH] [--now-ms MS] [--max-age-hours H]`:
     // prints the branch ledger rows of a project and fails when any merge_pending row is >= 24h.
@@ -1208,6 +1210,10 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     const run_step = b.step("run_gui", "Install and run ymir-gui from zig-out/bin");
     const cache_step = b.step("gui_cache_test", "Compare cached and full SDL frames");
     const headless_step = b.step("headless", "Run headless GUI scripts (SCRIPT... after --)");
+    const visual_review_step = b.step(
+        "visual_review",
+        "Capture GUI visual review PNGs to zig-out/visual-review/",
+    );
     const lint_step = b.step("ui_lint", "Check kit ownership and count old UI calls");
     const lint_test_step = b.step("ui_lint_test", "Test the UI lint rules");
     const drop_step = b.step("composer_drop_test", "Check a file drop on the composer");
@@ -1227,6 +1233,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             gui_step,
             run_step,
             headless_step,
+            visual_review_step,
             cache_step,
             lint_step,
             lint_test_step,
@@ -1788,6 +1795,23 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     headless.step.dependOn(&opt.install_server.step);
     headless.has_side_effects = true;
     headless_step.dependOn(&headless.step);
+
+    const visual_review_mod = tool_module(b, "visual_review");
+    add_client_check(opt, &b.addTest(.{ .root_module = visual_review_mod }).step);
+    const visual_review_exe = b.addExecutable(.{
+        .name = "visual_review",
+        .root_module = visual_review_mod,
+    });
+    const visual_review = b.addRunArtifact(visual_review_exe);
+    visual_review.stdio = .inherit;
+    visual_review.setCwd(b.path("."));
+    visual_review.addFileArg(.{
+        .relative = .{ .base = .install_bin, .sub_path = exe.out_filename },
+    });
+    visual_review.addPassthruArgs();
+    visual_review.step.dependOn(gui_step);
+    visual_review.has_side_effects = true;
+    visual_review_step.dependOn(&visual_review.step);
     return gui_step;
 }
 const GuiBench = struct {
@@ -2171,7 +2195,7 @@ fn tool_module(b: *std.Build, name: []const u8) *std.Build.Module {
 }
 
 /// Stages the minimal syntax rule engine sources under one module root for `tools/ast_lint.zig`.
-fn create_syntax_rules_module(b: *std.Build) *std.Build.Module {
+fn create_syntax_rules_module(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     const wf = b.addWriteFiles();
     _ = wf.addCopyFile(b.path("server/src/syntax/root.zig"), "syntax/root.zig");
     _ = wf.addCopyFile(b.path("server/src/syntax/ast_rules.zig"), "syntax/ast_rules.zig");
@@ -2186,7 +2210,7 @@ fn create_syntax_rules_module(b: *std.Build) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = entry,
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = optimize,
         .link_libc = true,
     });
 }
