@@ -593,18 +593,18 @@ pub const WORKFLOW_GUIDE =
 pub const DIRECT_INTRO =
     "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; " ++
     "emit via text()/print()/return).\n" ++
-    "Reads parallelize; effects run in order, stop on error, and do not roll back. " ++
+    "Reads parallelize; effects run in order, stop on error, never roll back. " ++
     "Minimize turns: 1 call per known edit, <=2 for multi-file.";
 
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
     "- Batch: read{paths={\"a\",\"b\"}} (<=400L) or " ++
     "grep{pattern=\"sym\",path=\"src\",body=true} (hits+defs).\n" ++
-    "- Insert (not replace): edit{path=p,line=N|\"N#tag\"," ++
+    "- Insert: edit{path=p,line=N|\"N#tag\"," ++
     "before|after=[=[...]=]}.\n" ++
     "- Edit+Verify: edit{path=p,edits={{lines={\"a#tag\",\"b#tag\"},replace=[=[...]=]}}," ++
-    "seen=true}; text(check{paths={p}}) -- #tag from read{} only (else N); " ++
-    "skip on docs.\n" ++
+    "seen=true}; text(check{paths={p}}) (#tag from read{} only, else N; " ++
+    "skip docs).\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\",steps={{find=\"old\"," ++
     "with=\"new\"}},expect=N}; text(tests{names={\"...\"}}).\n" ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
@@ -630,7 +630,8 @@ pub const DIRECT_CORE_EDIT =
     "- write{path,content}\n" ++
     "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
     "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, " ++
-    "add{paths?|all?}, commit{message}, push, branch, switch, restore, reset\n" ++
+    "add{paths?|all?}, commit{message}, push, branch, switch, " ++
+    "merge, cherry_pick, stash, restore, reset\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
@@ -659,7 +660,7 @@ pub const DIRECT_CORE_RO =
     "([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, db{name,sql|schema}, wait{seconds=N}; " ++
-    "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
+    "topics: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation: subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=} " ++
     "(managed worktree; pass query={{clone=r.qid}} or name target paths in task).\n" ++

@@ -428,7 +428,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "mail: id, at, sender, recipient, text, reply_to, read; sender, recipient -> runs\n" ++
         "messages (of=): n, at, role, tool, model, error, input, output\n" ++
         "settings/session_settings/kv: key, value\n" ++
-        "lessons: id, topic, title, symptom, cause, fix\n" ++
+        "lessons: id, topic, title, symptom, cause, fix, body, text\n" ++
         "plans: id, title, state; steps: plan, n, title, state, who, brief; criteria: plan, " ++
         "n, k, text, pass; entries: id, plan, n, kind, verdict, author, body; decisions: " ++
         "id, plan, n, what, why, evidence, result, author, created\n" ++

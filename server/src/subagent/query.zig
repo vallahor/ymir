@@ -484,7 +484,9 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .symptom, .kind = .text },
             .{ .name = .cause, .kind = .text },
             .{ .name = .fix, .kind = .text },
+            .{ .name = .body, .kind = .text },
             .{ .name = .paths, .kind = .text },
+            .{ .name = .text, .kind = .text },
             .{ .name = .created, .kind = .integer },
             .{ .name = .updated, .kind = .integer },
             .{ .name = .verified_commit, .kind = .text },
@@ -1092,6 +1094,18 @@ const Reference = struct {
                     "ELSE COALESCE(json_extract({s}, '$.role'), 'subagent') END",
                 .{ base, base, base, base, base, base },
             )
+        else if (ref.owner == .lessons and column.name == .text)
+            try arena.print(
+                "(COALESCE({s}.\"topic\", '') || ' ' || COALESCE({s}.\"title\", '') || ' ' || " ++
+                    "COALESCE({s}.\"symptom\", '') || ' ' || " ++
+                    "COALESCE({s}.\"cause\", '') || ' ' || " ++
+                    "COALESCE({s}.\"fix\", '') || ' ' || COALESCE({s}.\"body\", '') || ' ' || " ++
+                    "COALESCE({s}.\"paths\", ''))",
+                .{
+                    ref.alias, ref.alias, ref.alias, ref.alias,
+                    ref.alias, ref.alias, ref.alias,
+                },
+            )
         else if (column.not_null)
             try arena.print("({s} IS NOT NULL)", .{base})
         else if (column.path) |path|
@@ -1266,6 +1280,7 @@ const FieldAlias = enum {
     updated_at,
     state,
     title,
+    text,
 };
 
 fn alias_field(from: From, name: []const u8) ?Field {
@@ -1283,6 +1298,10 @@ fn alias_field(from: From, name: []const u8) ?Field {
         .commitments => switch (alias) {
             .state => .state_tag,
             .title => .text,
+            else => null,
+        },
+        .entries => switch (alias) {
+            .text => .body,
             else => null,
         },
         .steps => switch (alias) {
@@ -2635,7 +2654,8 @@ fn read(
             return read_sql(db, builder, empty, limit);
         }
         const empty_definition = switch (builder.from) {
-            .lessons => "id,topic,title,symptom,cause,fix,paths,created,updated,verified_commit",
+            .lessons => "id,topic,title,symptom,cause,fix,body,paths," ++
+                "created,updated,verified_commit",
             .branches => "run,branch,tip,ahead,disposition,by,at,bundle," ++
                 "verdict,verdict_run,verdict_text,reason",
             .reviews => "id,lane,reviewer,verdict,text,at",
@@ -5201,7 +5221,7 @@ test "query: safe field aliases and where list sugar" {
         \\  session TEXT NOT NULL DEFAULT '',
         \\  plan TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0);
         \\CREATE TABLE lesson (id INTEGER PRIMARY KEY, topic TEXT, title TEXT,
-        \\  symptom TEXT, cause TEXT, fix TEXT, paths TEXT DEFAULT '',
+        \\  symptom TEXT, cause TEXT, fix TEXT, body TEXT DEFAULT '', paths TEXT DEFAULT '',
         \\  created INTEGER, updated INTEGER, verified_commit TEXT DEFAULT '');
         \\CREATE TABLE commitment (id INTEGER PRIMARY KEY, text TEXT, kind TEXT,
         \\  source_tag TEXT, source_text TEXT DEFAULT '', source_id TEXT DEFAULT '',
@@ -5209,8 +5229,11 @@ test "query: safe field aliases and where list sugar" {
         \\INSERT INTO run(id, name, state, session, created, data) VALUES
         \\  ('yw_a', 'alpha', 'done', 's1', 100, '{"role":"subagent","agent":"subagent"}'),
         \\  ('yw_b', 'beta', 'running', 's1', 200, '{"role":"subagent","agent":"reviewer"}');
-        \\INSERT INTO lesson(id, topic, title, symptom, cause, fix, created, updated) VALUES
-        \\  (1, 'lua', 't1', 's', 'c', 'f', 10, 20);
+        \\INSERT INTO lesson(id, topic, title, symptom, cause, fix, body,
+        \\  paths, created, updated) VALUES
+        \\  (1, 'lua', 't1', 's', 'c', 'f', 'extra note', 'src/lua.zig', 10, 20),
+        \\  (2, 'git', 'Git flags', 'raw flag failed', 'missing parser',
+        \\   'use StaticStringMap', 'body-only-token', 'server/src/git/ops.zig', 30, 40);
         \\INSERT INTO commitment(id, text, kind, source_tag, state_tag, created, updated) VALUES
         \\  (7, 'ship cm3', 'bug', 'user', 'open', 11, 22);
     );
@@ -5221,12 +5244,15 @@ test "query: safe field aliases and where list sugar" {
         \\  session TEXT, cwd TEXT, created INTEGER, updated INTEGER);
         \\CREATE TABLE step (plan INTEGER, n INTEGER, title TEXT, summary TEXT, state INTEGER,
         \\  who TEXT, brief TEXT, updated INTEGER);
-        \\CREATE TABLE entry (id INTEGER, plan INTEGER, n INTEGER, author TEXT);
+        \\CREATE TABLE entry (id INTEGER, plan INTEGER, n INTEGER,
+        \\  body TEXT DEFAULT '', author TEXT);
         \\CREATE TABLE decision (id INTEGER, plan INTEGER, author TEXT);
         \\INSERT INTO plan(id, title, summary, state, session, cwd, created, updated) VALUES
         \\  (1, 'p1', '', 1, 's1', '/p', 1, 2);
         \\INSERT INTO step(plan, n, title, summary, state, who, brief, updated) VALUES
         \\  (1, 1, 's1', '', 1, 'yw_a', '', 55);
+        \\INSERT INTO entry(id, plan, n, body, author) VALUES
+        \\  (1, 1, 1, 'entry body hit', 'yw_a');
     );
     const caller: Caller = .{ .id = "s1", .session = "s1", .cwd = "/p" };
     const place = fixture.place(caller);
@@ -5245,18 +5271,55 @@ test "query: safe field aliases and where list sugar" {
     try testing.expect(std.mem.find(u8, runs_alias.details_json, "\"created_at\":200") != null);
     try testing.expect(std.mem.find(u8, runs_alias.details_json, "yw_a") == null);
 
-    // lessons: created_at -> created, updated_at -> updated
+    // lessons: created_at -> created, updated_at -> updated, plus computed text & body
     const lessons_alias = try run(place, arena, try std.json.parseFromSliceLeaky(
         Args,
         arena,
-        "{\"from\":\"lessons\",\"select\":[\"id\",\"created_at\",\"updated_at\"]," ++
-            "\"where\":{\"updated_at\":20}}",
+        "{\"from\":\"lessons\",\"select\":[\"id\",\"created_at\",\"updated_at\"," ++
+            "\"body\",\"text\"],\"where\":{\"updated_at\":20}}",
         .{},
     ));
     try testing.expect(!lessons_alias.failed);
     try testing.expect(std.mem.find(u8, lessons_alias.details_json, "\"created_at\":10") != null);
     try testing.expect(std.mem.find(u8, lessons_alias.details_json, "\"updated_at\":20") != null);
+    try testing.expect(
+        std.mem.find(u8, lessons_alias.details_json, "\"body\":\"extra note\"") != null,
+    );
+    try testing.expect(std.mem.find(u8, lessons_alias.details_json, "src/lua.zig") != null);
 
+    // lessons: where={text={contains=...}} and icontains match across all text fields
+    const lessons_text = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"lessons\",\"where\":{\"text\":{\"contains\":\"body-only-token\"}}}",
+        .{},
+    ));
+    try testing.expect(!lessons_text.failed);
+    try testing.expect(std.mem.find(u8, lessons_text.details_json, "\"id\":2") != null);
+    try testing.expect(std.mem.find(u8, lessons_text.details_json, "\"id\":1") == null);
+
+    const lessons_itext = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"lessons\",\"where\":{\"text\":{\"icontains\":\"STATICSTRINGMAP\"}}}",
+        .{},
+    ));
+    try testing.expect(!lessons_itext.failed);
+    try testing.expect(std.mem.find(u8, lessons_itext.details_json, "\"id\":2") != null);
+    try testing.expect(std.mem.find(u8, lessons_itext.details_json, "\"id\":1") == null);
+
+    // entries: text -> body alias
+    const entries_text = try run(place, arena, try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"from\":\"entries\",\"select\":[\"id\",\"text\"]," ++
+            "\"where\":{\"text\":{\"contains\":\"body hit\"}}}",
+        .{},
+    ));
+    try testing.expect(!entries_text.failed);
+    try testing.expect(
+        std.mem.find(u8, entries_text.details_json, "\"text\":\"entry body hit\"") != null,
+    );
     // commitments: state -> state_tag, title -> text
     const comm_alias = try run(place, arena, try std.json.parseFromSliceLeaky(
         Args,

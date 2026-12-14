@@ -187,6 +187,7 @@ const SafeFieldAlias = enum {
     to,
     head,
     summary,
+    text,
     created_at,
     updated_at,
 };
@@ -213,8 +214,13 @@ fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
             .updated_at => "updated",
             else => col,
         },
-        .decisions, .entries => switch (alias) {
+        .decisions => switch (alias) {
             .created_at => "created",
+            else => col,
+        },
+        .entries => switch (alias) {
+            .created_at => "created",
+            .text => "body",
             else => col,
         },
         .steps, .sessions => switch (alias) {
@@ -239,6 +245,7 @@ fn resolve_generic_alias(
         .to => "recipient",
         .head => "branch",
         .summary => "answer",
+        .text => "body",
         .created_at => "created",
         .updated_at => "updated",
     };
