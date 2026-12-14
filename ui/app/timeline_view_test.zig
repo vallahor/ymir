@@ -8950,3 +8950,210 @@ test "timeline_view: lazy hard reset preserves scrolled-away row anchor" {
     try testing.expect(view.away);
     try testing.expectEqual(anchored_row, view.line_at(view.last_first).row);
 }
+
+test "message link: parse_message_link and jump_to_entry_id" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = timeline_view.parse_message_link("ymir://session/s_abc#entry_42") orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqualStrings("s_abc", parsed.session);
+    try testing.expectEqualStrings("entry_42", parsed.entry);
+    try testing.expectEqual(
+        @as(?timeline_view.MessageLink, null),
+        timeline_view.parse_message_link("ymir://message/entry_42"),
+    );
+    try testing.expectEqual(
+        @as(?timeline_view.MessageLink, null),
+        timeline_view.parse_message_link("ymir://session/s_abc"),
+    );
+
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s_abc","status":"idle","last_seq":1},"items":[
+        \\ {"id":"m_1","kind":"user_message","status":"completed","data":{"text":"hello"}},
+        \\ {"id":"m_2","kind":"agent_message","status":"completed","data":{"text":"world"}}
+        \\]}
+    , .{ .ignore_unknown_fields = true });
+    try timeline.load(arena, snap);
+
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    try testing.expect(timeline_view.jump_to_entry_id(&view, &timeline, "m_2"));
+    try testing.expectEqual(@as(?u32, 1), view.goto_target);
+    view.goto_target = null;
+    try testing.expect(timeline_view.jump_to_entry_id(&view, &timeline, "row-0"));
+    try testing.expectEqual(@as(?u32, 0), view.goto_target);
+    try testing.expect(!timeline_view.jump_to_entry_id(&view, &timeline, "missing"));
+}
+
+test "option-held timestamps: debounced by 400ms and cancelled by key chord" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 760, .height = 420 }, 1));
+    defer t.deinit();
+
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const snap = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":1,"session":{"id":"s_link_test","status":"idle","last_seq":1},"items":[
+        \\ {"id":"u_1","kind":"user_message","status":"completed","data":{"text":"hello"}},
+        \\ {"id":"a_1","kind":"agent_message","status":"completed","data":{"text":"reply"}}
+        \\]}
+    , .{ .ignore_unknown_fields = true });
+    try timeline.load(arena, snap);
+
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const Screen = struct {
+        view: *timeline_view.View,
+        timeline: *const Timeline,
+        pub fn run(self: *@This(), c: *Context) !void {
+            try timeline_view.draw(self.view, gpa, self.timeline, c, .{
+                .lines = 20,
+                .focused = true,
+                .open = true,
+                .width = 760,
+                .session = "s_link_test",
+                .tz_offset_s = 0,
+            });
+        }
+    };
+    var screen: Screen = .{ .view = &view, .timeline = &timeline };
+
+    // Alt pressed at t=1000: not shown at t=1100 (< 400 ms).
+    ctx.mods = .{ .alt = true };
+    t.clock_ms = 1000;
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(!timeline_view.alt_times_shown(&view, 1000));
+
+    t.clock_ms = 1100;
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(!timeline_view.alt_times_shown(&view, 1100));
+
+    // Held continuously until t=1450 (>= 400 ms): timestamps shown.
+    t.clock_ms = 1450;
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(timeline_view.alt_times_shown(&view, 1450));
+
+    // Pressing another key while Alt is held cancels timestamp reveal (Option+key chord).
+    try t.push(.{ .key = .{ .code = .left, .mods = .{ .alt = true } } });
+    t.clock_ms = 1500;
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expect(!timeline_view.alt_times_shown(&view, 1500));
+
+    // Releasing Alt resets state cleanly.
+    ctx.mods = .none;
+    t.clock_ms = 1600;
+    _ = try ymui.renderer.run_frame(ctx, &t, &screen);
+    try testing.expectEqual(@as(?u64, null), view.alt_held_since_ms);
+    try testing.expect(!view.alt_cancelled);
+}
+
+test "output box: boundary scroll chaining propagates to outer timeline and bars do not overlap" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 700, .height = 380 }, 1));
+    defer t.deinit();
+
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(gpa);
+    try json.appendSlice(
+        gpa,
+        "{\"snapshot_seq\":1,\"session\":{\"id\":\"s_out\",\"status\":\"idle\",\"last_seq\":1}," ++
+            "\"items\":[",
+    );
+    for (0..12) |i| {
+        var buf: [256]u8 = undefined;
+        const item = std.mem.print(
+            &buf,
+            "{{\"id\":\"u_{d}\",\"kind\":\"user_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"earlier {d}\"}}}}," ++
+                "{{\"id\":\"a_{d}\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":\"answer\"}}}},",
+            .{ i, i, i },
+        ) catch unreachable;
+        try json.appendSlice(gpa, item);
+    }
+    try json.appendSlice(
+        gpa,
+        "{\"id\":\"t_1\",\"kind\":\"tool_call\",\"status\":\"failed\"," ++
+            "\"data\":{\"tool\":\"read\",\"args\":{\"path\":\"src/wide.zig\"},\"output\":\"",
+    );
+    const wide: [140]u8 = @splat('x');
+    for (0..30) |i| {
+        var prefix: [16]u8 = undefined;
+        const p = std.mem.print(&prefix, "L{d}: ", .{i}) catch unreachable;
+        try json.appendSlice(gpa, p);
+        try json.appendSlice(gpa, &wide);
+        try json.appendSlice(gpa, "\\n");
+    }
+    try json.appendSlice(gpa, "\"}}]}");
+    const snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena,
+        json.items,
+        .{ .ignore_unknown_fields = true },
+    );
+    try timeline.load(arena, snap);
+    const tool_idx: u32 = timeline.row_count() - 1;
+
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    view.set_open(tool_idx, true);
+
+    const Screen = struct {
+        view: *timeline_view.View,
+        timeline: *const Timeline,
+        pub fn run(self: *@This(), c: *Context) !void {
+            try timeline_view.draw(self.view, gpa, self.timeline, c, .{
+                .lines = 18,
+                .focused = true,
+                .open = true,
+                .width = 700,
+                .wrap_lines = false,
+            });
+        }
+    };
+    var screen: Screen = .{ .view = &view, .timeline = &timeline };
+    _ = try t.settle(ctx, &screen);
+
+    // Hover the output box so both bars draw and verify they do not overlap.
+    const out_id = ctx.find_tag("tool_output") orelse return error.MissingOutputBox;
+    const out_box = ctx.box_of(out_id) orelse return error.MissingOutputBox;
+    try t.push(.{ .motion = .{ .position = out_box.center() } });
+    _ = try t.settle(ctx, &screen);
+    if (ctx.find_tag("output_vbar")) |v_id| {
+        if (ctx.find_tag("output_hbar")) |h_id| {
+            const vb = ctx.box_of(v_id).?;
+            const hb = ctx.box_of(h_id).?;
+            const overlaps = vb.x < hb.x + hb.width and vb.x + vb.width > hb.x and
+                vb.y < hb.y + hb.height and vb.y + vb.height > hb.y;
+            try testing.expect(!overlaps);
+        }
+    }
+
+    // At the inner output box's top boundary (scrolled all the way up), scrolling further up
+    // must propagate to the outer timeline instead of trapping the wheel event.
+    view.output_scrolls.getPtr(tool_idx).?.back = view.output_scrolls.get(tool_idx).?.hidden;
+    view.output_scrolls.getPtr(tool_idx).?.back_px =
+        @as(f32, @floatFromInt(view.output_scrolls.get(tool_idx).?.hidden)) *
+        view.output_scrolls.get(tool_idx).?.pitch;
+    _ = try t.settle(ctx, &screen);
+    const outer_before = view.last_first;
+    try t.push(.{ .wheel = .{ .position = out_box.center(), .delta = .{ .x = 0, .y = -3 } } });
+    _ = try t.settle(ctx, &screen);
+    try testing.expect(view.last_first < outer_before);
+}

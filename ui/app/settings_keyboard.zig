@@ -104,13 +104,12 @@ pub fn draw_with_options(
 }
 
 fn keycap(ctx: *Context, key: ymui.id.Key, keys: []const u8) Error!void {
-    const pixel = ctx.metrics.unit == .pixel;
     var tree = ymui.elements.open(ctx);
     defer tree.close();
-    try tree.lower(ctx, ymui.elements.div().key(key.number).tag("settings_keycap")
-        .h(if (pixel) .{ .fixed = ctx.metrics.control_height(.compact) } else .fit).px(.sm)
-        .justify_center().items_center().bg(.input).rounded(.chip).border(.hairline)
-        .child(ymui.elements.text(keys).text_role(.mono).whitespace_nowrap()));
+    try tree.lower(
+        ctx,
+        ymui.components.KeyHint.new(keys).key(key.number).tag("settings_keycap"),
+    );
 }
 
 /// A shortcut as this system writes it: macOS keeps the glyphs.

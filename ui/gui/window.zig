@@ -197,6 +197,7 @@ pub const Renderer = struct {
     motion_all: bool = true,
     motion_mods: ymui.event.Modifiers = .none,
     expose_pending: bool = false,
+    dictation_key_released: bool = false,
     wait_events: u32 = 0,
     /// The content is under a transparent title bar (`titlebar.zig`). SDL's hit test then
     /// keeps a pointer to this renderer, which stays in place from `init` to `deinit`.
@@ -601,6 +602,12 @@ pub const Renderer = struct {
 
     pub fn atlas_use(r: *const Renderer) frame_stats.AtlasUse {
         return frame_stats.atlas_use(&r.atlas);
+    }
+
+    pub fn take_dictation_key_release(r: *Renderer) bool {
+        const released = r.dictation_key_released;
+        r.dictation_key_released = false;
+        return released;
     }
 
     pub fn now_ms(r: *const Renderer) u64 {
@@ -1557,6 +1564,22 @@ pub const Renderer = struct {
                 return false;
             },
             else => {},
+        }
+        if (sdl_event.type == c.SDL_EVENT_KEY_UP) {
+            switch (sdl_event.key.key) {
+                c.SDLK_D,
+                c.SDLK_LSHIFT,
+                c.SDLK_RSHIFT,
+                c.SDLK_LGUI,
+                c.SDLK_RGUI,
+                c.SDLK_LCTRL,
+                c.SDLK_RCTRL,
+                => {
+                    r.dictation_key_released = true;
+                    return true;
+                },
+                else => {},
+            }
         }
         if (sdl_event.type == c.SDL_EVENT_MOUSE_MOTION or
             sdl_event.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN or

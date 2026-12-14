@@ -112,6 +112,19 @@ pub const Menu = struct {
         return false;
     }
 
+    pub const Action = enum(u8) { none, attach, dictate };
+
+    pub const Options = struct {
+        can_find_files: bool = false,
+        can_attach: bool = false,
+        can_dictate: bool = false,
+    };
+
+    pub const EditorResult = struct {
+        field: TextField.Result,
+        action: Action = .none,
+    };
+
     pub fn draw(
         menu: *Menu,
         ctx: *ymui.Context,
@@ -121,7 +134,10 @@ pub const Menu = struct {
     ) ymui.context.Error!TextField.Result {
         const buffer = field.target orelse unreachable; // `value` sets the target.
         const result = try field.show(ctx, src);
-        return menu.finish(ctx, buffer, field.look, result, can_find_files);
+        const out = try menu.finish(ctx, buffer, field.look, result, .{
+            .can_find_files = can_find_files,
+        });
+        return out.field;
     }
 
     pub fn draw_editor(
@@ -129,11 +145,11 @@ pub const Menu = struct {
         ctx: *ymui.Context,
         src: std.lang.SourceLocation,
         editor: ymui.Editor,
-        can_find_files: bool,
-    ) ymui.context.Error!TextField.Result {
+        options: Options,
+    ) ymui.context.Error!EditorResult {
         const buffer = editor.target orelse unreachable; // `value` sets the target.
         const result = try editor.show(ctx, src);
-        return menu.finish(ctx, buffer, editor.look, result, can_find_files);
+        return menu.finish(ctx, buffer, editor.look, result, options);
     }
 
     fn finish(
@@ -142,12 +158,13 @@ pub const Menu = struct {
         buffer: *TextField.TextBuffer,
         look: TextField.FieldOptions,
         initial: TextField.Result,
-        can_find_files: bool,
-    ) ymui.context.Error!TextField.Result {
+        options: Options,
+    ) ymui.context.Error!EditorResult {
         var result = initial;
+        var action: Action = .none;
         menu.field = result.id;
         if (!result.focused) menu.edit.close();
-        if (!menu.edit.open) return result;
+        if (!menu.edit.open) return .{ .field = result };
         const start = @min(result.anchor, result.caret);
         const end = @max(result.anchor, result.caret);
         const enabled: std.enums.EnumSet(Row) = .init(.{
@@ -155,8 +172,10 @@ pub const Menu = struct {
             .copy = start != end,
             .paste = ctx.clipboard.available(),
             .select_all = buffer.len > 0,
+            .attach = options.can_attach,
             .clear = buffer.len > 0,
-            .mention = can_find_files,
+            .mention = options.can_find_files,
+            .dictate = options.can_dictate,
         });
         if (try draw_menu(&menu.edit, ctx, "field_menu", menu.prompt, enabled)) |row| {
             switch (row) {
@@ -172,11 +191,12 @@ pub const Menu = struct {
                 .mention => try result.apply(ctx, buffer, look, .{
                     .replace_selection = mention_prefix(buffer.text(), start),
                 }),
-                .attach, .dictate => unreachable, // Disabled until a service can do the work.
+                .attach => action = .attach,
+                .dictate => action = .dictate,
             }
             ctx.focus = result.id;
         }
-        return result;
+        return .{ .field = result, .action = action };
     }
 };
 

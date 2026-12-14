@@ -906,6 +906,7 @@ fn draw_lines(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         files.lines.items,
         g,
         &files.active_line,
+        hbar_box,
     );
     if (files.body.sideways != 0) {
         bar.clamp_offset(bar.offset + files.body.sideways * 2 * ctx.metrics.line);
@@ -1655,4 +1656,49 @@ test "files vbar: source lines and clip stay clear of the vertical scrollbar" {
         else => {},
     };
     try testing.expect(saw_code);
+}
+
+test "files view: vertical scrollbar drag and gutter press do not start text selection" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 320, .height = 220 }, 1));
+    defer t.deinit();
+
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{"tall.txt"});
+    try testing.expect(files.open(.{ .path = "tall.txt" }));
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    for (0..80) |i| {
+        var line: [32]u8 = undefined;
+        const text = std.mem.print(&line, "line {d} content\n", .{i + 1}) catch unreachable;
+        try buf.appendSlice(gpa, text);
+    }
+    try files.receive_source(gpa, buf.items, buf.items.len, &.{});
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw(gpa, c, 320, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+
+    const vbar = ctx.box_of(ctx.find_tag("file_vbar") orelse return error.MissingVbar).?;
+    const press_pt: ymui.metrics.Point = .{ .x = vbar.x + vbar.width * 0.5, .y = vbar.y + 4 };
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = press_pt } });
+    _ = try t.settle(ctx, &screen);
+    try testing.expectEqual(@as(?@TypeOf(files.body.selection.?), null), files.body.selection);
+
+    const drag_pt: ymui.metrics.Point = .{ .x = vbar.x - 40, .y = vbar.y + vbar.height * 0.6 };
+    try t.push(.{ .motion = .{ .button = .left, .position = drag_pt } });
+    _ = try t.settle(ctx, &screen);
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = drag_pt } });
+    _ = try t.settle(ctx, &screen);
+
+    try testing.expect(files.body.first > 0);
+    try testing.expectEqual(@as(?@TypeOf(files.body.selection.?), null), files.body.selection);
 }

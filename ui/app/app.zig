@@ -780,6 +780,8 @@ pub const App = struct {
     end_session: EndSession = .{},
     /// The session that the End session dialog chose, for the `end_session` intent.
     end_taken: ?EndSession.Taken = null,
+    /// Pending session ID requested by "Export as Markdown" in the sidebar context menu.
+    session_export_pending: ?session_views.Id = null,
     /// Optional `before_item` id carried by `Intent.fork_session` for per-message Fork here.
     fork_before_item_bytes: [96]u8 = undefined,
     fork_before_item_len: u8 = 0,
@@ -842,6 +844,12 @@ pub const App = struct {
         len: u16 = 0,
         bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
         shown: bool = false,
+        first_row: u32 = 0,
+        scroll_x: f32 = 0,
+        active_line: ?u32 = null,
+        find_shown: bool = false,
+        find_query_len: u32 = 0,
+        find_query: [@import("diff_find.zig").QUERY_BYTES_MAX]u8 = undefined,
     };
 
     const DiffPut = struct {
@@ -2806,14 +2814,33 @@ pub const App = struct {
         @memcpy(keep.bytes[0..path.len], path);
         keep.len = @intCast(path.len);
         keep.shown = app.diff.file_shown;
+        keep.first_row = app.files.body.first;
+        keep.scroll_x = app.files.scroll_x;
+        keep.active_line = app.files.active_line;
+        keep.find_shown = app.files.find.shown;
+        const qlen = @min(app.files.find.len, keep.find_query.len);
+        keep.find_query_len = qlen;
+        @memcpy(keep.find_query[0..qlen], app.files.find.query[0..qlen]);
     }
 
     /// The view's file tab comes back; its source loads again when the tab shows.
     fn load_file_keep(app: *App, keep: *const FileKeep) void {
-        app.files.open_len = 0;
+        app.files.close();
+        app.files.scroll_x = 0;
+        app.files.active_line = null;
         app.diff.file_shown = false;
         if (keep.len == 0) return;
-        if (app.files.open(.{ .path = keep.bytes[0..keep.len] })) app.diff.file_shown = keep.shown;
+        if (app.files.open(.{ .path = keep.bytes[0..keep.len] })) {
+            app.diff.file_shown = keep.shown;
+            app.files.body.first = keep.first_row;
+            app.files.scroll_x = keep.scroll_x;
+            app.files.active_line = keep.active_line;
+            app.files.find.shown = keep.find_shown;
+            const qlen = @min(keep.find_query_len, app.files.find.query.len);
+            app.files.find.len = qlen;
+            @memcpy(app.files.find.query[0..qlen], keep.find_query[0..qlen]);
+            app.files.find.synced = false;
+        }
     }
 
     /// The view the diff panel belongs to: the active subagent tab's, else the session's.
@@ -3390,6 +3417,124 @@ pub const App = struct {
                 toasts_file.ERROR_MS);
         }
         return true;
+    }
+
+    pub fn request_session_export(app: *App, id: []const u8) void {
+        if (id.len == 0) return;
+        app.session_export_pending = .of(id);
+    }
+
+    pub fn take_session_export(app: *App) ?session_views.Id {
+        const pending = app.session_export_pending orelse return null;
+        app.session_export_pending = null;
+        return pending;
+    }
+
+    /// Perform a pending session Markdown export and emit a result toast.
+    pub fn perform_session_export(
+        app: *App,
+        io: std.Io,
+        home_dir: ?[]const u8,
+        fallback_dir: []const u8,
+        headless: bool,
+    ) bool {
+        const sid = app.take_session_export() orelse return false;
+        const id = sid.text();
+        const now = app.toasts.live_ms orelse 0;
+        const saved = app.export_session_markdown(
+            io,
+            id,
+            home_dir,
+            fallback_dir,
+            headless,
+        ) catch null;
+        if (saved) |path| {
+            defer app.gpa.free(path);
+            var buf: [toasts_file.PATH_BYTES_MAX]u8 = undefined;
+            const msg = std.mem.print(&buf, "Exported to {s}", .{path}) catch path;
+            app.toasts.push(.success, msg, now +| toasts_file.ERROR_MS);
+        } else {
+            app.toasts.push(.failure, "Could not export session", now +| toasts_file.ERROR_MS);
+        }
+        return true;
+    }
+
+    fn export_session_markdown(
+        app: *const App,
+        io: std.Io,
+        id: []const u8,
+        home_dir: ?[]const u8,
+        fallback_dir: []const u8,
+        headless: bool,
+    ) Allocator.Error!?[]u8 {
+        var target_dir: []const u8 = fallback_dir;
+        var downloads_buf: ?[]u8 = null;
+        defer if (downloads_buf) |buf| app.gpa.free(buf);
+        if (!headless) {
+            if (home_dir) |home| {
+                if (home.len > 0) {
+                    const candidate = try app.gpa.print("{s}/Downloads", .{home});
+                    downloads_buf = candidate;
+                    if (std.Io.Dir.cwd().openDir(io, candidate, .{})) |opened| {
+                        var dir = opened;
+                        dir.close(io);
+                        target_dir = candidate;
+                    } else |_| {}
+                }
+            }
+        }
+        if (target_dir.len == 0) return null;
+
+        var safe_buf: [256]u8 = undefined;
+        const safe_len = @min(id.len, safe_buf.len);
+        for (id[0..safe_len], 0..) |ch, i| {
+            safe_buf[i] = if (ch == '/' or ch == '\\' or ch == 0) '_' else ch;
+        }
+        const safe_id = safe_buf[0..safe_len];
+        const path = try app.gpa.print("{s}/ymir-session-{s}.md", .{ target_dir, safe_id });
+        errdefer app.gpa.free(path);
+
+        var out: std.Io.Writer.Allocating = .init(app.gpa);
+        defer out.deinit();
+        const title: []const u8 = if (app.find_session(id)) |idx|
+            if (app.session_title(idx).len > 0) app.session_title(idx) else id
+        else
+            id;
+        out.writer.print(
+            "# {s}\n\nSession: `{s}`\n\n",
+            .{ title, id },
+        ) catch return error.OutOfMemory;
+        const tl: ?*const Timeline = if (app.current()) |cur|
+            if (std.mem.eql(u8, cur, id))
+                &app.timeline
+            else if (app.warm_sessions.peek(id)) |entry|
+                &entry.timeline
+            else
+                null
+        else if (app.warm_sessions.peek(id)) |entry|
+            &entry.timeline
+        else
+            null;
+        if (tl) |t| {
+            timeline_view.write_turn_markdown(
+                t,
+                0,
+                t.row_count(),
+                &out.writer,
+            ) catch return error.OutOfMemory;
+            if (t.row_count() > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
+        }
+
+        var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch {
+            app.gpa.free(path);
+            return null;
+        };
+        defer file.close(io);
+        file.writeStreamingAll(io, out.written()) catch {
+            app.gpa.free(path);
+            return null;
+        };
+        return path;
     }
 
     /// Snapshot facts of the active subagent tab for the subagent plan popup.
@@ -8455,6 +8600,17 @@ pub const App = struct {
                 if (app.is_current(index) and !app.btw_active()) continue;
                 app.ask(.{ .open = index });
                 app.focus = .composer;
+                continue;
+            }
+            const cmd_shift = key.mods.eql(.{ .super = true, .shift = true }) or
+                key.mods.eql(.{ .ctrl = true, .shift = true });
+            if (cmd_shift and key.code == .codepoint and
+                (key.codepoint == 'd' or key.codepoint == 'D'))
+            {
+                ctx.handle(event, @src());
+                if (key.action == .press and !blocked and ctx.metrics.unit == .pixel) {
+                    if (app.composer.dictation_key_down(ctx.now_ms)) ctx.refresh(@src());
+                }
                 continue;
             }
             // A subagent accepts session jumps, not keys for Main's draft or timeline.

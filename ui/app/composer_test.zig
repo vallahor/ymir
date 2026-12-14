@@ -3425,3 +3425,124 @@ test "composer: Tab and Shift+Tab indent and outdent Markdown lists in one undo 
     try testing.expectEqualStrings("plain paragraph", app.composer.text());
     try testing.expect(app.focus != .composer);
 }
+
+test "dictation shortcut: Cmd+Shift+D tap, hold-to-talk, and Cmd+D isolation" {
+    var screen: Screen = undefined;
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    const right_before = app.panels.shown(.right);
+    // 1. Tap (< 400 ms): starts recording, release keeps recording.
+    screen.t.clock_ms = 1000;
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'd',
+        .mods = .{ .super = true, .shift = true },
+        .action = .press,
+    } });
+    try screen.settle();
+    try testing.expect(app.composer.mic_clicked);
+    try testing.expect(app.composer.mic_key_down_ms >= 1000);
+    const first_down_ms = app.composer.mic_key_down_ms;
+    try testing.expectEqual(right_before, app.panels.shown(.right));
+    app.composer.mic_clicked = false;
+    app.composer.voice = .recording;
+
+    // Auto-repeat while held must not stop recording or toggle right panel.
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'd',
+        .mods = .{ .super = true, .shift = true },
+        .action = .repeat,
+    } });
+    try screen.settle();
+    try testing.expect(!app.composer.mic_clicked);
+    try testing.expectEqual(right_before, app.panels.shown(.right));
+
+    // Short release (< 400 ms) keeps recording (tap-to-toggle).
+    try testing.expect(!app.composer.dictation_key_up(first_down_ms + 250));
+    try testing.expect(!app.composer.mic_clicked);
+    try testing.expectEqual(@as(u64, 0), app.composer.mic_key_down_ms);
+
+    // 2. Second tap while recording stops recording.
+    screen.t.clock_ms = 2000;
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'd',
+        .mods = .{ .super = true, .shift = true },
+        .action = .press,
+    } });
+    try screen.settle();
+    try testing.expect(app.composer.mic_clicked);
+    app.composer.mic_clicked = false;
+    app.composer.voice = .idle;
+
+    // 3. Hold (>= 400 ms): starts recording on press, stops on release (push-to-talk).
+    screen.t.clock_ms = 3000;
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'd',
+        .mods = .{ .super = true, .shift = true },
+        .action = .press,
+    } });
+    try screen.settle();
+    try testing.expect(app.composer.mic_clicked);
+    const hold_down_ms = app.composer.mic_key_down_ms;
+    app.composer.mic_clicked = false;
+    app.composer.voice = .recording;
+
+    try testing.expect(app.composer.dictation_key_up(hold_down_ms + 400));
+    try testing.expect(app.composer.mic_clicked);
+    try testing.expectEqual(@as(u64, 0), app.composer.mic_key_down_ms);
+    // 4. Plain Cmd+D still toggles right panel.
+    app.composer.mic_clicked = false;
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'd',
+        .mods = .{ .super = true },
+        .action = .press,
+    } });
+    try screen.settle();
+    try testing.expect(!app.composer.mic_clicked);
+    try testing.expectEqual(!right_before, app.panels.shown(.right));
+}
+
+test "session export: perform_session_export writes markdown file and pushes toast" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_exp_1");
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s_exp_1","status":"idle","last_seq":1},"items":[
+        \\ {"id":"u1","kind":"user_message","status":"completed","data":{"text":"Export me"}},
+        \\ {"id":"a1","kind":"agent_message","status":"completed","data":{"text":"Exported reply"}}
+        \\]}
+    ;
+    const snap = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena,
+        json,
+        .{ .ignore_unknown_fields = true },
+    );
+    try app.timeline.load(arena, snap);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    app.request_session_export("s_exp_1");
+    try testing.expect(app.perform_session_export(io, null, dir_path, true));
+    try testing.expectEqual(@as(usize, 1), app.toasts.count);
+    try testing.expectEqual(.success, app.toasts.items()[0].kind);
+
+    const file_path = try std.fmt.allocPrint(gpa, "{s}/ymir-session-s_exp_1.md", .{dir_path});
+    defer gpa.free(file_path);
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, file_path, gpa, .limited(64 * 1024));
+    defer gpa.free(content);
+    try testing.expect(std.mem.find(u8, content, "Export me") != null);
+    try testing.expect(std.mem.find(u8, content, "Exported reply") != null);
+}

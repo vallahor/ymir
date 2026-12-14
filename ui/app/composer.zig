@@ -237,6 +237,7 @@ pub const Composer = struct {
     voice_level_gen: u32 = 0,
     mic_clicked: bool = false,
     mic_cancel_clicked: bool = false,
+    mic_key_down_ms: u64 = 0,
     pick_files: bool = false,
     dialog_open: bool = false,
     in_flight: Images.AttachmentList = .empty,
@@ -295,6 +296,42 @@ pub const Composer = struct {
     /// The frame lines of the last frame's layout: a change moves the box, and the next frame
     /// places the caret in the new box.
     height_drawn: f32 = 0,
+
+    pub const MIC_HOLD_MS: u64 = 400;
+
+    /// `Cmd+Shift+D` press (non-repeat): starts recording from idle and records hold start time,
+    /// or stops an active recording.
+    pub fn dictation_key_down(composer: *Composer, now_ms: u64) bool {
+        switch (composer.voice) {
+            .idle => {
+                composer.mic_clicked = true;
+                composer.mic_key_down_ms = @max(now_ms, 1);
+                return true;
+            },
+            .recording => {
+                composer.mic_clicked = true;
+                composer.mic_key_down_ms = 0;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Release of `D` or a modifier while `mic_key_down_ms != 0`: stops recording if held
+    /// >= `MIC_HOLD_MS` (push-to-talk), otherwise keeps recording (tap-to-toggle).
+    pub fn dictation_key_up(composer: *Composer, now_ms: u64) bool {
+        if (composer.mic_key_down_ms == 0) return false;
+        const down_ms = composer.mic_key_down_ms;
+        composer.mic_key_down_ms = 0;
+        if (composer.voice == .recording and now_ms >= down_ms and
+            now_ms - down_ms >= MIC_HOLD_MS)
+        {
+            composer.mic_clicked = true;
+            return true;
+        }
+        return false;
+    }
+
     pub fn deinit(composer: *Composer, gpa: Allocator) void {
         composer.stash.deinit(gpa);
         composer.history.deinit(gpa);
@@ -2195,12 +2232,17 @@ pub const Composer = struct {
             base_editor.placeholder(ghost).placeholder_focused(true)
         else
             base_editor;
-        const input = try composer.field_menu.draw_editor(
+        const menu_result = try composer.field_menu.draw_editor(
             ctx,
             @src(),
             editor,
-            options.can_find_files,
+            .{
+                .can_find_files = options.can_find_files,
+                .can_attach = pixels,
+                .can_dictate = pixels and composer.voice != .off and composer.voice != .decoding,
+            },
         );
+        const input = menu_result.field;
         if (composer.len > 0 and ghost.len > 0) {
             var ghost_tree = elements.open(ctx);
             defer ghost_tree.close();
@@ -2220,7 +2262,7 @@ pub const Composer = struct {
         if (paste_chip.failed) |err| return err;
         if (chip_hook_ctx.failed) |err| return err;
         composer.len = buffer.len;
-        const action = try footer.draw(
+        var action = try footer.draw(
             ctx,
             options.status,
             options.width,
@@ -2236,6 +2278,13 @@ pub const Composer = struct {
                 .level_gen = composer.voice_level_gen,
             },
         );
+        if (action == .none) {
+            action = switch (menu_result.action) {
+                .none => .none,
+                .attach => .pick_files,
+                .dictate => .mic,
+            };
+        }
         card.end(ctx);
         composer.caret_to = buffer.caret_to;
         composer.anchor_to = buffer.anchor_to;

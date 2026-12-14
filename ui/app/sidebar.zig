@@ -5145,6 +5145,10 @@ fn draw_ctx_menu(app: *App, ctx: *Context) Error!void {
                 ctx.refresh(@src());
             }
         },
+        .export_session => {
+            app.request_session_export(target_path);
+            ctx.refresh(@src());
+        },
         else => {},
     }
 }
