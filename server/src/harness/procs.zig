@@ -166,6 +166,11 @@ pub const WAIT_NS_MAX: u64 = (3600 + 60) * std.time.ns_per_s;
 const GRACE_NS: u64 = 500 * std.time.ns_per_ms;
 /// After the shell's exit, its output is read for at most this long.
 const DRAIN_NS: u64 = 200 * std.time.ns_per_ms;
+/// After a fresh shell leader exits with an open `eof_group`, wait at most this long
+/// with no new bytes before closing leaked descriptors and ending the orphaned group.
+const EOF_DRAIN_IDLE_NS: u64 = 2 * std.time.ns_per_s;
+/// Hard upper bound on post-exit `eof_group` draining even if a descendant keeps writing.
+const EOF_DRAIN_MAX_NS: u64 = 5 * std.time.ns_per_s;
 /// A command write to a warm shell gives up after this.
 const SEND_TIMEOUT_S = 5;
 const SEND_ATTEMPTS_MAX: u32 = 2;
@@ -993,6 +998,7 @@ const Slot = struct {
     fds: std.EnumArray(Channel, Fd) = .initFill(-1),
     timer: ?TimerId = null,
     draining: bool = false,
+    eof_drain_deadline_ns: u64 = 0,
     /// stdout; with `Streams.merged` also stderr.
     output: Output = .{},
     /// stderr of a `Streams.split` command.
@@ -2392,19 +2398,25 @@ fn dispatch(procs: *Procs, ev: Event) void {
                 }
             }
         }
-        if (slot.child_live and slot.child.end != null and slot.has_channels() and
-            !slot.draining and slot.eof_group == null)
-        {
+        if (slot.child_live and slot.child.end != null and slot.has_channels() and !slot.draining) {
             procs.cancel_timer(index);
             slot.draining = true;
-            slot.timer = timer_or_null(procs.loop.timer_after(DRAIN_NS, token(index, PART_TIMER)));
-            if (slot.timer == null) procs.close_channels(index);
+            const drain_ns = if (!IS_WINDOWS and slot.eof_group != null) blk: {
+                slot.eof_drain_deadline_ns = procs.clock.monotonic_ns() + EOF_DRAIN_MAX_NS;
+                break :blk EOF_DRAIN_IDLE_NS;
+            } else DRAIN_NS;
+            slot.timer = timer_or_null(procs.loop.timer_after(drain_ns, token(index, PART_TIMER)));
+            if (slot.timer == null) {
+                if (!IS_WINDOWS and slot.eof_group != null) procs.end_eof_group(slot);
+                procs.close_channels(index);
+            }
         }
     } else if (part >= PART_CHANNEL and part < PART_CHANNEL + std.enums.values(Channel).len) {
         procs.read_channel(index, @fromBackingInt(@as(u8, @intCast(part - PART_CHANNEL))));
     } else if (part == PART_TIMER) {
         slot.timer = null;
         if (slot.draining) {
+            if (!IS_WINDOWS and slot.eof_group != null) procs.end_eof_group(slot);
             procs.close_channels(index);
         } else if (!IS_WINDOWS and slot.eof_group != null) {
             slot.stop = .timeout;
@@ -2676,6 +2688,7 @@ fn start_shell(procs: *Procs, index: usize) void {
     slot.report_inherited_sandbox = false;
     slot.sandboxed = false;
     slot.draining = false;
+    slot.eof_drain_deadline_ns = 0;
     slot.failed = null;
     slot.started_ns = procs.clock.monotonic_ns();
     slot.pool_keep = false;
@@ -2962,10 +2975,30 @@ fn read_channel(procs: *Procs, index: usize, channel: Channel) void {
     const fd = slot.fds.get(channel);
     if (fd < 0) return;
     var buffer: [READ_CHUNK]u8 = undefined;
+    var read_any = false;
+    defer if (read_any and !IS_WINDOWS and slot.draining and slot.eof_group != null and
+        slot.has_channels())
+    {
+        const now = procs.clock.monotonic_ns();
+        if (now < slot.eof_drain_deadline_ns) {
+            const next_ns = @min(EOF_DRAIN_IDLE_NS, slot.eof_drain_deadline_ns - now);
+            procs.cancel_timer(index);
+            slot.timer = timer_or_null(procs.loop.timer_after(next_ns, token(index, PART_TIMER)));
+            if (slot.timer == null) {
+                procs.end_eof_group(slot);
+                procs.close_channels(index);
+            }
+        } else {
+            procs.cancel_timer(index);
+            procs.end_eof_group(slot);
+            procs.close_channels(index);
+        }
+    };
     var reads: u32 = 0;
     while (reads < 64) : (reads += 1) {
         const n = std.c.read(fd, &buffer, buffer.len);
         if (n > 0) {
+            read_any = true;
             procs.mutex.lockUncancelable(procs.io);
             if (slot.pooled) {
                 slot.pool_feed(procs, channel, buffer[0..@intCast(n)]);
@@ -3131,6 +3164,7 @@ fn release(procs: *Procs, index: usize) void {
     }
     slot.failed = null;
     slot.draining = false;
+    slot.eof_drain_deadline_ns = 0;
     slot.pool_keep = false;
     slot.pool_reset();
 }

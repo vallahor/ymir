@@ -2222,3 +2222,53 @@ test "harness procs: 9th background job auto-reaps finished job and preserves re
         fixture.procs.retire(s);
     }
 }
+
+test "harness procs: fresh shell with leaked stdout descendant finishes without timeout" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try start_plain(&fixture, true);
+    defer fixture.deinit();
+    try fixture.wait_warm(1);
+
+    var held: [Procs.SLOTS_MAX]Procs.SlotId = undefined;
+    var count: u32 = 0;
+    defer for (held[0..count]) |id| fixture.procs.cancel(id, .interrupt);
+    for (&held) |*id| {
+        id.* = try fixture.procs.submit(.{
+            .command = "sleep 40",
+            .streams = .split,
+            .keep_group = true,
+        });
+        count += 1;
+    }
+
+    const started_ns = fixture.procs.clock.monotonic_ns();
+    const result = try fixture.run(.{
+        .command = "echo done-ok; sleep 30 & echo $! > child.pid; exit 0",
+        .timeout_ns = 30 * std.time.ns_per_s,
+        .streams = .split,
+        .keep_group = true,
+    });
+    const elapsed_ns = fixture.procs.clock.monotonic_ns() - started_ns;
+
+    const arena = fixture.arena_state.allocator();
+    for (held) |id| fixture.procs.cancel(id, .interrupt);
+    for (held) |id| {
+        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
+        _ = try fixture.procs.take(id, arena);
+    }
+    count = 0;
+
+    try testing.expect(result.fresh);
+    try testing.expectEqual(Procs.Stop.none, result.stop);
+    try testing.expectEqual(Child.End{ .exited = 0 }, result.end);
+    try testing.expect(std.mem.find(u8, result.output, "done-ok") != null);
+    try testing.expect(elapsed_ns < 5 * std.time.ns_per_s);
+
+    var pid_buf: [32]u8 = undefined;
+    const pid_text = try fixture.tmp.dir.readFile(testing.io, "root/child.pid", &pid_buf);
+    const child_pid = try std.fmt.parseInt(u32, std.mem.trim(u8, pid_text, " \r\n"), 10);
+    try testing.expect(try ends_soon(&fixture, child_pid));
+}

@@ -13,8 +13,10 @@ pub const EXIT_KILLED: i64 = 128 + 9;
 pub const EXIT_UNKNOWN: i64 = -1;
 /// The shell's exit for a command it did not find.
 const EXIT_NOT_FOUND: i64 = 127;
-/// The limit of a command with no timeout given.
+/// The limit of a command with no timeout given when promotion is off.
 pub const TIMEOUT_S_DEFAULT: u32 = 120;
+/// The foreground slice before a command with no timeout promotes to a background job.
+pub const PROMOTE_S_DEFAULT: u32 = 45;
 /// Past the sleeps of a command with no timeout (`plain_sleeps`): room for what else it runs.
 pub const SLEEP_ROOM_S: f64 = 60;
 /// The most changed files the `[changed: ...]` line names.
@@ -216,7 +218,7 @@ pub fn write_trailer(writer: *std.Io.Writer, facts: Facts) std.Io.Writer.Error!v
             try writer.print("hint: no timeout was given, so the default of {d} s applied; " ++
                 "rerun with timeout=N (seconds) for a longer command, or with " ++
                 "background=true to get a job id at once and read its state later with " ++
-                "job=ID.\n", .{TIMEOUT_S_DEFAULT});
+                "job=ID.\n", .{facts.limit_s});
         } else if (waits(facts.command)) {
             try writer.writeAll("hint: a command that waits (a sleep, a poll loop): rerun it " ++
                 "with background=true to get a job id at once, do other work, and read its " ++

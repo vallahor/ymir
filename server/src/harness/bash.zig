@@ -27,6 +27,7 @@ const Result = catalog.Result;
 const Args = files.Args;
 
 pub const TIMEOUT_S_DEFAULT: u32 = bash_facts.TIMEOUT_S_DEFAULT;
+pub const PROMOTE_S_DEFAULT: u32 = bash_facts.PROMOTE_S_DEFAULT;
 pub const TIMEOUT_S_MAX: u32 = 3600;
 /// The longest wait on a job in one call: stays under the 5-minute prompt cache lifetime.
 pub const WAIT_S_MAX: u32 = 270;
@@ -558,13 +559,15 @@ const Limit = struct {
     /// No timeout was given: the default applies.
     default: bool = false,
 
-    fn of(args: Args, command: []const u8, allow_sleep_bump: bool) Limit {
+    fn of(args: Args, command: []const u8, promote_on_limit: bool) Limit {
         // A limit that is not a number above 0 is no limit given: the default applies.
         const given = args.number("timeout") orelse 0;
         var limit: Limit = .{ .seconds = given, .default = !(given > 0) };
-        if (limit.default) limit.seconds = TIMEOUT_S_DEFAULT;
+        if (limit.default) {
+            limit.seconds = if (promote_on_limit) PROMOTE_S_DEFAULT else TIMEOUT_S_DEFAULT;
+        }
         // `sleep 150; echo x` with no timeout: the wait it asks for and room for the rest.
-        if (allow_sleep_bump) {
+        if (!promote_on_limit) {
             const sleeps = bash_facts.plain_sleeps(command);
             if (limit.default and sleeps >= limit.seconds) limit = .{
                 .seconds = sleeps + bash_facts.SLEEP_ROOM_S,
@@ -1224,7 +1227,7 @@ pub fn run(
             call_id,
             command,
             unavailable,
-            .of(args, command, true),
+            .of(args, command, false),
             want,
             "",
             presentation,
@@ -1256,9 +1259,9 @@ pub fn run(
     if (std.mem.trim(u8, command, " \t\r\n\x0b\x0c").len == 0)
         return files.fail(arena, "command is empty", .{});
     const background = args.boolean("background");
-    const shell_result = reuse.harness.prompt_variant == .shell_result and presentation != .user;
-    const promote_on_limit = shell_result and !background and reuse.options.bash_purpose == .tool;
-    const limit: Limit = .of(args, command, !promote_on_limit);
+    const promote_on_limit = presentation != .user and !background and
+        reuse.options.bash_purpose == .tool;
+    const limit: Limit = .of(args, command, promote_on_limit);
     if (command.len > Procs.COMMAND_MAX)
         return files.fail(arena, "the command is longer than {d} bytes", .{Procs.COMMAND_MAX});
     if (std.mem.findScalar(u8, command, 0) != null)
@@ -1750,8 +1753,8 @@ fn job_line_count(read: ?JobRead, peek: Procs.Peek) u64 {
     return peek.newlines + @intFromBool(!last_nl);
 }
 
-/// Result of a foreground command without `timeout` that reached the default limit under
-/// `shell_result` and continues as a background job of the same session.
+/// Result of a foreground command without `timeout` that reached the default foreground
+/// slice and continues as a background job of the same session.
 fn promoted_job_result(
     arena: std.mem.Allocator,
     io: std.Io,

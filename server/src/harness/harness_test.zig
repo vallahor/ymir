@@ -4908,7 +4908,7 @@ test "bash: a foreground command past the default limit goes on as a job" {
     defer go.signal();
 
     step_clock.arm(&ready, &.{
-        .{ .at_ns = 120 * std.time.ns_per_s },
+        .{ .at_ns = 45 * std.time.ns_per_s },
     });
     const fg = fixture.bash(
         \\{"command":"printf 'step 1\\nstep 2\\n[112/340] kit: Menu scroll\\n' >&2; printf 'r' > ready; read _ < go; printf 'all done\\n'"}
@@ -4917,7 +4917,7 @@ test "bash: a foreground command past the default limit goes on as a job" {
     errdefer std.debug.print("fg:\n{s}\ndetails:\n{s}\n", .{ fg.text, fg.details_json });
     try testing.expect(!fg.failed);
     try testing.expectEqualStrings(
-        "running after 120 s: job b1, 3 lines, last: [112/340] kit: Menu scroll\n",
+        "running after 45 s: job b1, 3 lines, last: [112/340] kit: Menu scroll\n",
         fg.text,
     );
     try testing.expectEqualStrings("b1", try background_detail(arena, fg, "job"));
@@ -4941,7 +4941,7 @@ test "bash: a foreground command past the default limit goes on as a job" {
     try testing.expect(std.mem.startsWith(u8, ended.text, "b1 exit 0, 180 s\n"));
     try testing.expect(std.mem.find(u8, ended.text, "all done") != null);
 
-    // Under reference, a foreground command past the default limit is still killed.
+    // Under reference, a foreground command past the default limit also promotes to a job.
     fixture.harness.prompt_variant = .reference;
     var ready2 = try FifoGate.create_in(arena, fixture.root, "ready2", true);
     defer ready2.close();
@@ -4951,17 +4951,88 @@ test "bash: a foreground command past the default limit goes on as a job" {
 
     step_clock.set_s(0);
     step_clock.arm(&ready2, &.{
-        .{ .at_ns = 120 * std.time.ns_per_s },
+        .{ .at_ns = 45 * std.time.ns_per_s },
     });
     const ref_fg = fixture.bash(
         \\{"command":"printf 'r' > ready2; read _ < go2"}
     );
     step_clock.disarm();
     errdefer std.debug.print("ref_fg:\n{s}\n", .{ref_fg.text});
-    try testing.expect(ref_fg.failed);
-    try testing.expect(std.mem.find(u8, ref_fg.text, "timed out after 120 s") != null);
+    try testing.expect(!ref_fg.failed);
+    try testing.expectEqualStrings("running after 45 s: job b2, 0 lines\n", ref_fg.text);
+    try testing.expectEqualStrings("b2", try background_detail(arena, ref_fg, "job"));
+    try testing.expectEqualStrings("running", try background_detail(arena, ref_fg, "state"));
+    go2.signal();
+    const ref_ended = fixture.bash(
+        \\{"job":"b2","wait":5}
+    );
+    try testing.expect(!ref_ended.failed);
 }
 
+test "bash: default-timeout foreground command promotes to a job under direct variant" {
+    try skip_windows();
+    var step_clock: StepClock = .{};
+    var fixture: Fixture = undefined;
+    try fixture.init_with_clock(step_clock.clock());
+    defer fixture.deinit();
+    fixture.harness.prompt_variant = .direct;
+    const arena = fixture.arena_state.allocator();
+
+    var ready = try FifoGate.create_in(arena, fixture.root, "ready", true);
+    defer ready.close();
+    var go = try FifoGate.create_in(arena, fixture.root, "go", false);
+    defer go.close();
+    defer go.signal();
+
+    step_clock.arm(&ready, &.{
+        .{ .at_ns = 45 * std.time.ns_per_s },
+    });
+    const fg = fixture.bash(
+        "{\"command\":\"printf 'step 1\\n[5/10] compiling\\n'; " ++
+            "printf 'r' > ready; read _ < go; printf 'all done\\n'\"}",
+    );
+    step_clock.disarm();
+    errdefer std.debug.print("fg:\n{s}\ndetails:\n{s}\n", .{ fg.text, fg.details_json });
+    try testing.expect(!fg.failed);
+    try testing.expectEqualStrings(
+        "running after 45 s: job b1, 2 lines, last: [5/10] compiling\n",
+        fg.text,
+    );
+    try testing.expectEqualStrings("b1", try background_detail(arena, fg, "job"));
+    try testing.expectEqualStrings("running", try background_detail(arena, fg, "state"));
+
+    step_clock.arm(null, &.{
+        .{ .at_ns = 60 * std.time.ns_per_s, .signal_gate = &go },
+    });
+    defer step_clock.disarm();
+    const ended = fixture.bash(
+        \\{"job":"b1","wait":60}
+    );
+    errdefer std.debug.print("ended:\n{s}\n", .{ended.text});
+    try testing.expect(!ended.failed);
+    try testing.expectEqualStrings("ended", try background_detail(arena, ended, "state"));
+    try testing.expect(std.mem.find(u8, ended.text, "all done") != null);
+
+    // Explicit timeout=N still hard-kills under direct variant.
+    var ready2 = try FifoGate.create_in(arena, fixture.root, "ready2", true);
+    defer ready2.close();
+    var go2 = try FifoGate.create_in(arena, fixture.root, "go2", false);
+    defer go2.close();
+    defer go2.signal();
+
+    step_clock.set_s(0);
+    step_clock.arm(&ready2, &.{
+        .{ .at_ns = 10 * std.time.ns_per_s },
+    });
+    const timed = fixture.bash(
+        \\{"command":"printf 'r' > ready2; read _ < go2","timeout":10}
+    );
+    step_clock.disarm();
+    errdefer std.debug.print("timed:\n{s}\n", .{timed.text});
+    try testing.expect(timed.failed);
+    try testing.expect(std.mem.find(u8, timed.text, "timed out after 10 s") != null);
+    try testing.expect(std.mem.find(u8, timed.text, "running after ") == null);
+}
 test "bash: timeout=N still ends the command" {
     try skip_windows();
     var step_clock: StepClock = .{};
