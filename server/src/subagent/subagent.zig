@@ -80,8 +80,8 @@ const COMMON_PROPS =
     "\"name\":{\"description\":\"short name (or specialist profile name for specialist)\"," ++
     "\"type\":\"string\"}," ++
     "\"label\":{\"description\":\"optional display label\",\"type\":\"string\"}," ++
-    "\"effort\":{\"enum\":[\"adaptive\",\"off\",\"minimal\",\"low\",\"medium\",\"high\"," ++
-    "\"xhigh\"],\"type\":\"string\"}," ++
+    "\"step\":{\"description\":\"plan step number\",\"type\":\"integer\"}," ++
+    "\"model\":{\"description\":\"provider/id[:thinking]\",\"type\":\"string\"}," ++
     "\"worktree\":{\"type\":\"boolean\"}," ++
     "\"group\":{\"type\":\"string\"}," ++
     "\"query_skip\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192}," ++
