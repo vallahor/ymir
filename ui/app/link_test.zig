@@ -5562,7 +5562,7 @@ test "link: worktree list dispatches once in flight and does not starve open_sid
     try testing.expectEqual(.idle, app.start_worktree.list_state);
 }
 
-test "link: submit while runner is cold does not block UI, queues follow-up, and diff starts before catalog" {
+test "link: cold submit does not block UI, queues follow-up, diff starts before catalog" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -5639,7 +5639,8 @@ test "link: submit while runner is cold does not block UI, queues follow-up, and
     const turn_id = app.pending_turn_start.?.request_id;
     const reply_line = try std.fmt.allocPrint(
         arena,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"item\":\"u_1\",\"queued\":false,\"seq\":1}}}}\n",
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
+            "\"result\":{{\"item\":\"u_1\",\"queued\":false,\"seq\":1}}}}\n",
         .{turn_id},
     );
     try writer.interface.writeAll(reply_line);

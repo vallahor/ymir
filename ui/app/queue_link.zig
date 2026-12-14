@@ -164,16 +164,23 @@ pub fn finish_turn_start(
             return true;
         }
         if (q) |local_q| {
-            local_q.hold.kind = if (pts.from_composer and err == error.Timeout) .draft_send else .send;
+            local_q.hold.kind = if (pts.from_composer and err == error.Timeout)
+                .draft_send
+            else
+                .send;
             local_q.hold.bytes.clearRetainingCapacity();
-            local_q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch {};
+            local_q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch |oom| switch (oom) {
+                error.OutOfMemory => {},
+            };
             if (local_q.hold.bytes.capacity >= body.len) {
                 local_q.hold.bytes.appendSliceAssumeCapacity(body);
             }
             if (pts.local_key != .none) {
                 if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
             }
-            if (pts.from_composer and err == error.Timeout and is_current and app.composer.text().len == 0) {
+            const restore_draft = pts.from_composer and err == error.Timeout and
+                is_current and app.composer.text().len == 0;
+            if (restore_draft) {
                 app.composer.set_text(body);
             }
         }
@@ -220,7 +227,9 @@ pub fn freeze_pending_turn_start(app: *App) void {
         const body = pts.raw_text.items;
         q.hold.kind = .send;
         q.hold.bytes.clearRetainingCapacity();
-        q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch {};
+        q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch |oom| switch (oom) {
+            error.OutOfMemory => {},
+        };
         if (q.hold.bytes.capacity >= body.len) {
             q.hold.bytes.appendSliceAssumeCapacity(body);
         }

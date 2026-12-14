@@ -1573,7 +1573,15 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
             const project_index = session_project(h, session, params, known) orelse
                 return reply_error(h, ref, id, .not_found, "no such session");
             const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
-            return vcs_ops.submit(h, ref, id, vcs_op_kind(known_index).?, project_index, session, raw);
+            return vcs_ops.submit(
+                h,
+                ref,
+                id,
+                vcs_op_kind(known_index).?,
+                project_index,
+                session,
+                raw,
+            );
         },
         else => {},
     };

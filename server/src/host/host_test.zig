@@ -7802,7 +7802,7 @@ test "host: x-ymir/session/reload reloads idle runner and guards busy runner" {
     try testing.expectEqual(@as(u8, 0), code);
 }
 
-test "host: vcs/status, vcs/diff, fs/exists and grammars/status serve idle session without starting a runner" {
+test "host: vcs/status, vcs/diff, fs/exists, grammars/status serve idle without runner" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -7828,8 +7828,10 @@ test "host: vcs/status, vcs/diff, fs/exists and grammars/status serve idle sessi
         const res = try safe_root.run_git(arena, io, .{ .args = args, .home = base });
         try testing.expect(res.term.success());
     }
-    try write_test_file(io, try paths.join(arena, .native, &.{ root_dir, ".gitignore" }), ".ymir/\n");
-    try write_test_file(io, try paths.join(arena, .native, &.{ root_dir, "hello.zig" }), "const x = 1;\n");
+    const gi_path = try paths.join(arena, .native, &.{ root_dir, ".gitignore" });
+    try write_test_file(io, gi_path, ".ymir/\n");
+    const hello_path = try paths.join(arena, .native, &.{ root_dir, "hello.zig" });
+    try write_test_file(io, hello_path, "const x = 1;\n");
     {
         const res = try safe_root.run_git(arena, io, .{
             .args = &.{ "-C", root_dir, "add", ".gitignore", "hello.zig" },
@@ -7842,7 +7844,7 @@ test "host: vcs/status, vcs/diff, fs/exists and grammars/status serve idle sessi
         });
         try testing.expect(res2.term.success());
     }
-    try write_test_file(io, try paths.join(arena, .native, &.{ root_dir, "hello.zig" }), "const x = 2;\n");
+    try write_test_file(io, hello_path, "const x = 2;\n");
 
     const db_file = try session_module.db_path(arena, root_dir, "s_vcs");
     {

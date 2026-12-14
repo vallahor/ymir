@@ -295,7 +295,7 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
     {
         _ = try link.drain_async(&app, &client, arena, project);
         if (client.has_async(.grammars_status) or client.has_async(.grammar_offer_read)) {
-            io.sleep(.fromMilliseconds(10), .awake) catch {};
+            try io.sleep(.fromMilliseconds(10), .awake);
         }
     }
     _ = try t.settle(ctx, &app);

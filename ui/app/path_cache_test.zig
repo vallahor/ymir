@@ -123,7 +123,7 @@ test "path cache: the link asks the host in one batch and keeps its answers" {
     while (client.has_async(.fs_exists) and tries < 200) : (tries += 1) {
         _ = try link.drain_async(&app, &client, arena, .{ .id = project_id });
         if (client.has_async(.fs_exists)) {
-            io.sleep(.fromMilliseconds(10), .awake) catch {};
+            try io.sleep(.fromMilliseconds(10), .awake);
         }
     }
     try testing.expect(!client.has_async(.fs_exists));

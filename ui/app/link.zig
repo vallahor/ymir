@@ -4537,7 +4537,12 @@ pub fn paths_exist(
     if (batch.len == 0) return;
     if (!client.serves(.@"x-ymir/fs/exists")) return app.paths.refuse_asked();
     const params: wire.Params(.@"x-ymir/fs/exists") = .{ .session = session, .paths = batch };
-    _ = client.begin_async(.fs_exists, .@"x-ymir/fs/exists", params, .{ .tag = session }) catch |err| switch (err) {
+    _ = client.begin_async(
+        .fs_exists,
+        .@"x-ymir/fs/exists",
+        params,
+        .{ .tag = session },
+    ) catch |err| switch (err) {
         error.Backlog => return app.paths.refuse_asked(),
         else => |other| return other,
     };
@@ -6502,7 +6507,11 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                 changed = true;
             },
             .fs_exists => {
-                const found = client.take_async(arena, view.id, .@"x-ymir/fs/exists") catch |err| switch (err) {
+                const found = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/fs/exists",
+                ) catch |err| switch (err) {
                     error.Remote, error.Timeout => {
                         if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
                             app.paths.refuse_asked();
@@ -6519,7 +6528,11 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
             },
             .grammars_status => {
                 const reason: grammar_card_file.Reason = @fromBackingInt(@intCast(view.aux_u8));
-                const census = client.take_async(arena, view.id, .@"x-ymir/grammars/status") catch |err| switch (err) {
+                const census = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/grammars/status",
+                ) catch |err| switch (err) {
                     error.Remote => {
                         if (reason == .asked) app.composer.refused(&client.last_error);
                         changed = true;
@@ -6540,13 +6553,20 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                             .@"settings/read",
                             .{ .session = cur, .keys = &keys },
                             .{ .tag = cur },
-                        ) catch {};
+                        ) catch |err| switch (err) {
+                            error.Backlog => {},
+                            else => |other| return other,
+                        };
                     }
                     changed = true;
                 };
             },
             .grammar_offer_read => {
-                const read = client.take_async(arena, view.id, .@"settings/read") catch |err| switch (err) {
+                const read = client.take_async(
+                    arena,
+                    view.id,
+                    .@"settings/read",
+                ) catch |err| switch (err) {
                     error.Remote, error.Timeout => continue,
                     else => return err,
                 };

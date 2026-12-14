@@ -203,7 +203,10 @@ fn execute(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
     };
 }
 
-fn encode_result(arena: std.mem.Allocator, value: anytype) (error{OutOfMemory} || codec.EncodeError)!Reply {
+fn encode_result(
+    arena: std.mem.Allocator,
+    value: anytype,
+) (error{OutOfMemory} || codec.EncodeError)!Reply {
     var out: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&out.writer, value);
     return .{ .result = out.written() };
@@ -288,7 +291,11 @@ fn execute_vcs_diff(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
         ) catch return .{ .err = .{ .kind = .internal, .message = "Git diff failed." } };
         const tree = switch (resolved) {
             .ok => |t| t,
-            .invalid_subagent => return try path_error(arena, "subagent", "expected a subagent run id"),
+            .invalid_subagent => return try path_error(
+                arena,
+                "subagent",
+                "expected a subagent run id",
+            ),
             .not_found => return .{ .err = .{ .kind = .not_found, .message = "no such subagent" } },
             .outside => return .{ .err = .{
                 .kind = .forbidden,
@@ -364,7 +371,10 @@ fn project_relative(root: []const u8, path: []const u8) ?[]const u8 {
 fn execute_fs_exists(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
     const arena = job.arena.allocator();
     const params = codec.decode(protocol.XFsExistsParams, arena, job.raw_params, null) catch {
-        return .{ .err = .{ .kind = .invalid_params, .message = "invalid x-ymir/fs/exists params" } };
+        return .{ .err = .{
+            .kind = .invalid_params,
+            .message = "invalid x-ymir/fs/exists params",
+        } };
     };
     if (params.paths.len > FS_EXISTS_PATHS_MAX) {
         return try path_error(arena, "paths", "paths: at most 256");
@@ -413,7 +423,14 @@ fn execute_fs_exists(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply 
         const relative = project_relative(job.root, path) orelse continue;
         confine.check_text(relative) catch continue;
         const abs = try std.fs.path.resolveAlloc(arena, &.{ job.root, relative });
-        if (!try policy_check.allows_read_in(arena, &policy, abs, resolver, &read_roots, grants)) continue;
+        if (!try policy_check.allows_read_in(
+            arena,
+            &policy,
+            abs,
+            resolver,
+            &read_roots,
+            grants,
+        )) continue;
         const kind = confine.kind_of(job.io, file_root, relative) catch continue;
         if (kind != .file) continue;
         answer.exists = true;
@@ -461,7 +478,10 @@ const NoopGrammarTools = struct {
 fn execute_grammars_status(job: *Job) (error{OutOfMemory} || codec.EncodeError)!Reply {
     const arena = job.arena.allocator();
     _ = codec.decode(protocol.SessionParams, arena, job.raw_params, null) catch {
-        return .{ .err = .{ .kind = .invalid_params, .message = "invalid x-ymir/grammars/status params" } };
+        return .{ .err = .{
+            .kind = .invalid_params,
+            .message = "invalid x-ymir/grammars/status params",
+        } };
     };
 
     var grammar_store: GrammarStore = undefined;
