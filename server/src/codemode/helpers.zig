@@ -1860,6 +1860,38 @@ fn text_of(ev: *Eval, v: Value) Allocator.Error![]const u8 {
     return ev.arena.dupe(u8, value.as_str(&ev.o, v));
 }
 
+/// Converts an unambiguous Lua scalar (string, integer, finite float, boolean) to a string.
+/// Rejects nil, NaN/Inf, tables, functions, threads, and pending handles by returning null.
+pub fn lua_scalar_to_str(ev: *Eval, v: Value) Allocator.Error!?[]const u8 {
+    return switch (v.kind) {
+        .string => value.as_str(&ev.o, v),
+        .bool => if (v.u.b) "true" else "false",
+        .int => blk: {
+            var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+            break :blk try ev.arena.dupe(u8, value.int_text(&buf, v.u.i));
+        },
+        .float => blk: {
+            if (!std.math.isFinite(v.u.f)) break :blk null;
+            var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+            break :blk try ev.arena.dupe(u8, value.fmt_float(&buf, v.u.f));
+        },
+        else => null,
+    };
+}
+
+/// Extracts an exact i64 from a Lua integer or an exact integral finite float (e.g. 4/2 == 2.0).
+pub fn lua_exact_int(v: Value) ?i64 {
+    return switch (v.kind) {
+        .int => v.u.i,
+        .float => blk: {
+            const f = v.u.f;
+            if (!std.math.isFinite(f) or @trunc(f) != f) break :blk null;
+            break :blk value.float_int(f);
+        },
+        else => null,
+    };
+}
+
 /// s as one shell word.
 fn quote(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -4706,8 +4738,8 @@ fn parse_steps_env(c: Call, list_t: TableId) LuaFailure!ParsedStepsEnv {
                 .{k},
             );
         }
-        if (next.v.kind != .string) return c.failf("steps: env.{s} must be a string", .{k});
-        const v = value.as_str(&ev.o, next.v);
+        const v = (try lua_scalar_to_str(ev, next.v)) orelse
+            return c.failf("steps: env.{s} must be a string, number, or boolean", .{k});
         if (std.mem.eql(u8, k, "PATH")) path_override = v;
         try entries.append(ev.arena, .{ .key = k, .val = v });
     }

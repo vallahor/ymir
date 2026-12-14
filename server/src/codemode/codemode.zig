@@ -6532,15 +6532,17 @@ fn compose_run_command(ev: *Eval, command: []const u8, t: TableId) LuaFailure![]
                     .{k},
                 ));
             }
-            if (next.v.kind != .string) {
-                return eval.throw(ev, try ev.arena.print("run: env.{s} must be a string", .{k}));
-            }
-            try env_entries.append(ev.arena, .{ .key = k, .val = value.as_str(&ev.o, next.v) });
+            const val_str = (try lua_scalar_to_str(ev, next.v)) orelse {
+                return eval.throw(
+                    ev,
+                    try ev.arena.print("run: env.{s} must be a string, number, or boolean", .{k}),
+                );
+            };
+            try env_entries.append(ev.arena, .{ .key = k, .val = val_str });
         }
     }
     return try steps_lane.compose_bash_command(ev.arena, command, dir_opt, env_entries.items);
 }
-
 /// The arguments as one JSON object, without the codemode fields (expect, always).
 fn call_args(
     ev: *Eval,
@@ -8728,6 +8730,9 @@ fn json_value_to_lua(ev: *Eval, jv: std.json.Value) LuaFailure!Value {
     return json.decode(ev, try value.str_copy(&ev.o, ev.arena, encoded));
 }
 
+const lua_scalar_to_str = helpers.lua_scalar_to_str;
+const lua_exact_int = helpers.lua_exact_int;
+
 fn lua_string_list(ev: *Eval, tbl: TableId) LuaFailure![]const []const u8 {
     const len: usize = @intCast(@max(@as(i64, 0), value.raw_len(&ev.o, tbl)));
     var list: std.ArrayList([]const u8) = .empty;
@@ -8739,6 +8744,33 @@ fn lua_string_list(ev: *Eval, tbl: TableId) LuaFailure![]const []const u8 {
         try list.append(ev.arena, value.as_str(&ev.o, item));
     }
     return list.items;
+}
+
+fn lua_scalar_list(ev: *Eval, tbl: TableId) LuaFailure![]const []const u8 {
+    const len: usize = @intCast(@max(@as(i64, 0), value.raw_len(&ev.o, tbl)));
+    var list: std.ArrayList([]const u8) = .empty;
+    for (1..len + 1) |idx| {
+        const item = value.raw_get(&ev.o, tbl, value.int_value(@intCast(idx)));
+        const s = (try lua_scalar_to_str(ev, item)) orelse {
+            return eval.throw_at_caller(ev, "expected a list of strings, numbers, or booleans");
+        };
+        try list.append(ev.arena, s);
+    }
+    return list.items;
+}
+
+fn looks_like_qid(s: []const u8) bool {
+    if (s.len < 4) return false;
+    if (s[0] != 's' and s[0] != 'q') return false;
+    var i: usize = 1;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+    if (i == 1 or i >= s.len or s[i] != '-') return false;
+    const rest = s[i + 1 ..];
+    if (rest.len == 0) return false;
+    for (rest) |c| {
+        if (c == '/' or c == '\\' or c == '.') return false;
+    }
+    return true;
 }
 
 fn is_structured_call(ev: *Eval, args: []const Value) bool {
@@ -9823,8 +9855,19 @@ fn execute_unified_read(
 
     const paths_v = value.raw_get_str(&ev.o, tbl, "paths");
     if (paths_v.kind == .string) {
-        // Ergonomic composition: read{paths=r.qid} resolves the VirtualHandleStore qid.
-        req.qid = value.as_str(&ev.o, paths_v);
+        const s = value.as_str(&ev.o, paths_v);
+        const in_store = if (runner.handle_store_const()) |store| store.get(s) != null else false;
+        const is_handle = in_store or looks_like_qid(s);
+        if (is_handle) {
+            // Ergonomic composition: read{paths=r.qid} resolves the VirtualHandleStore qid.
+            req.qid = s;
+        } else if (req.path == null) {
+            req.path = s;
+        } else {
+            const single = try ev.arena.alloc([]const u8, 1);
+            single[0] = s;
+            req.paths = single;
+        }
     } else if (paths_v.kind == .table) {
         req.paths = try lua_string_list(ev, paths_v.u.t);
     }
@@ -9833,9 +9876,13 @@ fn execute_unified_read(
     if (qid_v.kind == .string) req.qid = value.as_str(&ev.o, qid_v);
 
     const off_v = value.raw_get_str(&ev.o, tbl, "offset");
-    if (off_v.kind == .int and off_v.u.i > 0) req.offset = @intCast(off_v.u.i);
+    if (lua_exact_int(off_v)) |n| if (n > 0) {
+        req.offset = @intCast(n);
+    };
     const lim_v = value.raw_get_str(&ev.o, tbl, "limit");
-    if (lim_v.kind == .int and lim_v.u.i > 0) req.limit = @intCast(lim_v.u.i);
+    if (lua_exact_int(lim_v)) |n| if (n > 0) {
+        req.limit = @intCast(n);
+    };
 
     req.whole = value.truthy(value.raw_get_str(&ev.o, tbl, "whole")) or
         value.truthy(value.raw_get_str(&ev.o, tbl, "full"));
@@ -9843,10 +9890,25 @@ fn execute_unified_read(
     switch (lines_v.kind) {
         .nil => {},
         .bool => req.lines = lines_v.u.b,
+        .int, .float => {
+            const line_i = lua_exact_int(lines_v) orelse return eval.throw_at_caller(
+                ev,
+                "read: lines must be true, a positive integer, {start, end}, " ++
+                    "or {{start, end}, ...}",
+            );
+            if (line_i < 1 or line_i > std.math.maxInt(u32)) return eval.throw_at_caller(
+                ev,
+                "read: line range bounds must be positive integers with start <= end",
+            );
+            const out = try ev.arena.alloc(unified_read.LineRange, 1);
+            const u: u32 = @intCast(line_i);
+            out[0] = .{ .first = u, .last = u };
+            req.ranges = out;
+        },
         .table => req.ranges = try parse_line_ranges(ev, lines_v.u.t),
         else => return eval.throw_at_caller(
             ev,
-            "read: lines must be true, {start, end}, or {{start, end}, ...}",
+            "read: lines must be true, a positive integer, {start, end}, or {{start, end}, ...}",
         ),
     }
     req.json = value.truthy(value.raw_get_str(&ev.o, tbl, "json"));
@@ -9856,11 +9918,24 @@ fn execute_unified_read(
     const sym_v = value.raw_get_str(&ev.o, tbl, "symbol");
     if (sym_v.kind == .string) req.symbol = value.as_str(&ev.o, sym_v);
     const syms_v = value.raw_get_str(&ev.o, tbl, "symbols");
-    if (syms_v.kind == .table) req.symbols = try lua_string_list(ev, syms_v.u.t);
+    if (syms_v.kind == .table) {
+        req.symbols = try lua_string_list(ev, syms_v.u.t);
+    } else if (syms_v.kind == .string) {
+        if (req.symbol == null) {
+            req.symbol = value.as_str(&ev.o, syms_v);
+        } else {
+            const single = try ev.arena.alloc([]const u8, 1);
+            single[0] = value.as_str(&ev.o, syms_v);
+            req.symbols = single;
+        }
+    }
+    if (sym_v.kind == .table and req.symbols.len == 0) {
+        req.symbols = try lua_string_list(ev, sym_v.u.t);
+    }
 
     const reg_v = value.raw_get_str(&ev.o, tbl, "region");
-    if (reg_v.kind == .int and reg_v.u.i > 0) {
-        req.region = .{ .line = @intCast(reg_v.u.i) };
+    if (lua_exact_int(reg_v)) |n| {
+        if (n > 0) req.region = .{ .line = @intCast(n) };
     } else if (reg_v.kind == .table) {
         const RegionKey = enum { line, context };
         var rkey = NIL;
@@ -9877,22 +9952,38 @@ fn execute_unified_read(
             }
         }
         const line_v = value.raw_get_str(&ev.o, reg_v.u.t, "line");
-        if (line_v.kind != .int or line_v.u.i <= 0) {
+        const line_i = lua_exact_int(line_v) orelse {
+            return eval.throw_at_caller(ev, "read: region.line must be a positive integer");
+        };
+        if (line_i <= 0) {
             return eval.throw_at_caller(ev, "read: region.line must be a positive integer");
         }
         const ctx_v = value.raw_get_str(&ev.o, reg_v.u.t, "context");
-        if (ctx_v.kind != .nil and (ctx_v.kind != .int or ctx_v.u.i < 0)) {
-            return eval.throw_at_caller(ev, "read: region.context must be a non-negative integer");
+        var ctx_val: u32 = 0;
+        if (ctx_v.kind != .nil) {
+            const ctx_i = lua_exact_int(ctx_v) orelse {
+                return eval.throw_at_caller(
+                    ev,
+                    "read: region.context must be a non-negative integer",
+                );
+            };
+            if (ctx_i < 0) {
+                return eval.throw_at_caller(
+                    ev,
+                    "read: region.context must be a non-negative integer",
+                );
+            }
+            ctx_val = @intCast(ctx_i);
         }
         req.region = .{
-            .line = @intCast(line_v.u.i),
-            .context = if (ctx_v.kind == .int) @intCast(ctx_v.u.i) else 0,
+            .line = @intCast(line_i),
+            .context = ctx_val,
         };
     }
 
     const tail_v = value.raw_get_str(&ev.o, tbl, "tail");
-    if (tail_v.kind == .int and tail_v.u.i > 0) {
-        req.tail = @intCast(tail_v.u.i);
+    if (lua_exact_int(tail_v)) |n| {
+        if (n > 0) req.tail = @intCast(n);
     } else if (tail_v.kind == .bool and tail_v.u.b) {
         req.tail = 20;
     }
@@ -9901,8 +9992,9 @@ fn execute_unified_read(
     if (match_v.kind == .string) req.match = value.as_str(&ev.o, match_v);
     req.match_regex = value.truthy(value.raw_get_str(&ev.o, tbl, "match_regex"));
     const max_b_v = value.raw_get_str(&ev.o, tbl, "max_bytes");
-    if (max_b_v.kind == .int and max_b_v.u.i > 0) req.max_bytes = @intCast(max_b_v.u.i);
-
+    if (lua_exact_int(max_b_v)) |n| if (n > 0) {
+        req.max_bytes = @intCast(n);
+    };
     // Enforce PolicyGate on every target path (including qid-resolved paths) before reading.
     var gate_paths: std.ArrayList([]const u8) = .empty;
     if (req.path) |p| try gate_paths.append(ev.arena, p);
@@ -10182,20 +10274,32 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
 
 fn parse_one_line_range(ev: *Eval, tbl: TableId) LuaFailure!unified_read.LineRange {
     const n = value.raw_len(&ev.o, tbl);
-    if (n != 2) {
-        return eval.throw_at_caller(ev, "read: each line range must be {start, end}");
+    if (n != 1 and n != 2) {
+        return eval.throw_at_caller(ev, "read: each line range must be {start, end} or {line}");
     }
-    const a = value.raw_get(&ev.o, tbl, value.int_value(1));
-    const b = value.raw_get(&ev.o, tbl, value.int_value(2));
-    if (a.kind != .int or b.kind != .int or a.u.i < 1 or b.u.i < a.u.i or
-        b.u.i > std.math.maxInt(u32))
-    {
+    const a_v = value.raw_get(&ev.o, tbl, value.int_value(1));
+    const a = lua_exact_int(a_v) orelse {
+        return eval.throw_at_caller(
+            ev,
+            "read: line range bounds must be positive integers with start <= end",
+        );
+    };
+    const b: i64 = if (n == 1) a else blk: {
+        const b_v = value.raw_get(&ev.o, tbl, value.int_value(2));
+        break :blk lua_exact_int(b_v) orelse {
+            return eval.throw_at_caller(
+                ev,
+                "read: line range bounds must be positive integers with start <= end",
+            );
+        };
+    };
+    if (a < 1 or b < a or b > std.math.maxInt(u32)) {
         return eval.throw_at_caller(
             ev,
             "read: line range bounds must be positive integers with start <= end",
         );
     }
-    return .{ .first = @intCast(a.u.i), .last = @intCast(b.u.i) };
+    return .{ .first = @intCast(a), .last = @intCast(b) };
 }
 
 fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.LineRange {
@@ -10207,7 +10311,7 @@ fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.Li
         );
     }
     const first = value.raw_get(&ev.o, tbl, value.int_value(1));
-    if (first.kind == .int) {
+    if (lua_exact_int(first) != null) {
         const out = try ev.arena.alloc(unified_read.LineRange, 1);
         out[0] = try parse_one_line_range(ev, tbl);
         return out;
@@ -10221,7 +10325,10 @@ fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.Li
         while (i <= n) : (i += 1) {
             const item = value.raw_get(&ev.o, tbl, value.int_value(i));
             if (item.kind != .table) {
-                return eval.throw_at_caller(ev, "read: each line range must be {start, end}");
+                return eval.throw_at_caller(
+                    ev,
+                    "read: each line range must be {start, end} or {line}",
+                );
             }
             out[@intCast(i - 1)] = try parse_one_line_range(ev, item.u.t);
         }
@@ -10229,7 +10336,7 @@ fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.Li
     }
     return eval.throw_at_caller(
         ev,
-        "read: lines must be true, {start, end}, or {{start, end}, ...}",
+        "read: lines must be true, a positive integer, {start, end}, or {{start, end}, ...}",
     );
 }
 
@@ -10634,26 +10741,43 @@ fn prepare_single_file_edit(
         var last: u32 = 0;
         if (has_lines) {
             const lv = value.raw_get_str(&ev.o, it, "lines");
-            if (lv.kind != .table) {
-                return eval.throw_at_caller(ev, "edit: lines must be {start, end}");
+            if (lv.kind == .table) {
+                const r = try parse_one_line_range(ev, lv.u.t);
+                first = r.first;
+                last = r.last;
+            } else if (lua_exact_int(lv)) |line_i| {
+                if (line_i < 1 or line_i > std.math.maxInt(u32)) {
+                    return eval.throw_at_caller(
+                        ev,
+                        "edit: lines must be a positive integer or {start, end}",
+                    );
+                }
+                first = @intCast(line_i);
+                last = first;
+            } else {
+                return eval.throw_at_caller(
+                    ev,
+                    "edit: lines must be a positive integer or {start, end}",
+                );
             }
-            const r = try parse_one_line_range(ev, lv.u.t);
-            first = r.first;
-            last = r.last;
         } else {
             const lv = value.raw_get_str(&ev.o, it, "line");
-            if (lv.kind != .int or lv.u.i < 1 or lv.u.i > std.math.maxInt(u32)) {
+            const line_i = lua_exact_int(lv) orelse {
+                return eval.throw_at_caller(ev, "edit: line must be a positive integer");
+            };
+            if (line_i < 1 or line_i > std.math.maxInt(u32)) {
                 return eval.throw_at_caller(ev, "edit: line must be a positive integer");
             }
-            first = @intCast(lv.u.i);
+            first = @intCast(line_i);
             if (has_last) {
                 const ev_last = value.raw_get_str(&ev.o, it, "last");
-                if (ev_last.kind != .int or ev_last.u.i < lv.u.i or
-                    ev_last.u.i > std.math.maxInt(u32))
-                {
+                const last_i = lua_exact_int(ev_last) orelse {
+                    return eval.throw_at_caller(ev, "edit: last must be an integer >= line");
+                };
+                if (last_i < line_i or last_i > std.math.maxInt(u32)) {
                     return eval.throw_at_caller(ev, "edit: last must be an integer >= line");
                 }
-                last = @intCast(ev_last.u.i);
+                last = @intCast(last_i);
             } else {
                 last = first;
             }
@@ -11747,7 +11871,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         if (c1.kind == .string) cmd_opt = value.as_str(&ev.o, c1);
         if (c2.kind == .string) cmd_opt = value.as_str(&ev.o, c2);
         if (av.kind == .table) {
-            const list = try lua_string_list(ev, av.u.t);
+            const list = try lua_scalar_list(ev, av.u.t);
             if (list.len == 0) {
                 return eval.throw_at_caller(ev, "run: argv must be a non-empty list of strings");
             }
@@ -12316,15 +12440,23 @@ fn lua_kv_table(ev: *Eval, tbl: TableId) LuaFailure![]const http_egress.KeyValue
     while (value.table_next(&ev.o, tbl, key)) |next| {
         if (next.k.kind == .nil) break;
         key = next.k;
-        if (next.k.kind != .string or next.v.kind != .string) {
+        if (next.k.kind != .string) {
             return eval.throw_at_caller(
                 ev,
-                "http: headers and query maps must have string keys and string values",
+                "http: headers and query maps must have string keys and " ++
+                    "string/number/boolean values",
             );
         }
+        const val_str = (try lua_scalar_to_str(ev, next.v)) orelse {
+            return eval.throw_at_caller(
+                ev,
+                "http: headers and query maps must have string keys and " ++
+                    "string/number/boolean values",
+            );
+        };
         try out.append(ev.arena, .{
             .name = value.as_str(&ev.o, next.k),
-            .value = value.as_str(&ev.o, next.v),
+            .value = val_str,
         });
     }
     return out.items;
@@ -12386,14 +12518,19 @@ fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
     const runner = runner_of(ev);
     const gpa = runner.gpa orelse ev.arena;
     const given = lib.arg(args, 0);
-    if (given.kind != .table) {
+    const tbl: TableId = if (given.kind == .string) blk: {
+        const t = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_val(ev, t, "url", given);
+        break :blk t;
+    } else if (given.kind == .table)
+        given.u.t
+    else
         return eval.throw_at_caller(
             ev,
-            "Error: http{}: expected a table.\n" ++
-                "Next step: call http{method=\"GET\", url=\"https://...\"}.",
+            "Error: http{}: expected a table or URL string.\n" ++
+                "Next step: call http{method=\"GET\", url=\"https://...\"} " ++
+                "or http(\"https://...\").",
         );
-    }
-    const tbl = given.u.t;
     const HTTP_FIELDS = [_][]const u8{
         "method",
         "url",
@@ -12466,17 +12603,16 @@ fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
     const bindings = try lua_credential_bindings(ev, creds_v);
 
     const timeout_v = value.raw_get_str(&ev.o, tbl, "timeout_ms");
-    const timeout_ms: u32 = if (timeout_v.kind == .int and timeout_v.u.i >= 0)
-        @intCast(@min(timeout_v.u.i, std.math.maxInt(u32)))
+    const timeout_ms: u32 = if (lua_exact_int(timeout_v)) |n|
+        if (n >= 0) @intCast(@min(n, std.math.maxInt(u32))) else http_egress.DEFAULT_TIMEOUT_MS
     else
         http_egress.DEFAULT_TIMEOUT_MS;
 
     const max_resp_v = value.raw_get_str(&ev.o, tbl, "max_response_bytes");
-    const max_response_bytes: usize = if (max_resp_v.kind == .int and max_resp_v.u.i >= 0)
-        @intCast(max_resp_v.u.i)
+    const max_response_bytes: usize = if (lua_exact_int(max_resp_v)) |n|
+        if (n >= 0) @intCast(n) else http_egress.DEFAULT_MAX_RESPONSE_BYTES
     else
         http_egress.DEFAULT_MAX_RESPONSE_BYTES;
-
     var parsed_outcome = try http_egress.parse_request(gpa, .{
         .method = method_str,
         .url = url_str,

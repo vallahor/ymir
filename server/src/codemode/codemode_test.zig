@@ -8150,9 +8150,8 @@ test "codemode read: lines ranges accept single and multiple ranges and keep off
         "read{path='lines.txt', lines={}}",
         "read{path='lines.txt', lines={0, 2}}",
         "read{path='lines.txt', lines={5, 2}}",
-        "read{path='lines.txt', lines={2}}",
+        "read{path='lines.txt', lines={1, 2, 3}}",
         "read{path='lines.txt', lines={{1, 2}, {4, 3}}}",
-        "read{path='lines.txt', lines={1, 2}, offset=1}",
         "read{path='lines.txt', lines={1, 2}, limit=3}",
     }) |bad| {
         const res = try tree.run(bad);
@@ -10595,4 +10594,320 @@ test "codemode pending MCP: live async mcp.Servers integration" {
         try testing.expect(system.clock().monotonic_ns() - t0 < 2 * std.time.ns_per_s);
         try expect_has(res.text, "timeout-live-ok");
     }
+}
+
+test "codemode permissive args: http scalar query/headers, url shorthand, and exact-int limits" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const vault_path = try std.fs.path.join(gpa, &.{ root, "vault.bin" });
+    defer gpa.free(vault_path);
+    var vault_store = try stage2a_vault.VaultStore.open(gpa, io, vault_path);
+    defer vault_store.deinit(gpa);
+    const allowed = [_]stage2a_vault.HostRule{
+        .{ .host = "api.example.com", .port = 443, .allow_http = false },
+    };
+    const placements = stage2a_vault.PlacementSet.initMany(&.{ .headers_only, .query });
+    _ = try vault_store.put(gpa, .{
+        .credential_id = "perm_http",
+        .purpose = .egress_secret,
+        .owner_kind = .project,
+        .owner_id = "proj_perm",
+        .secret = "sk_perm_test_123",
+        .allowed_hosts = &allowed,
+        .allowed_placements = placements,
+        .now_ms = 1_000,
+    });
+    var handle_table = stage2a_vault.HandleTable.init();
+    defer handle_table.deinit(gpa);
+    const handle = try handle_table.mint(gpa, io, .{
+        .run_id = "run_perm_http",
+        .credential_id = "perm_http",
+        .created_at_ms = 1_000,
+    });
+
+    const MockTransport = struct {
+        calls: u32 = 0,
+        saw_query: bool = false,
+        saw_shorthand: bool = false,
+        first_timeout_ms: u32 = 0,
+        first_max_bytes: usize = 0,
+        first_url_buf: [256]u8 = undefined,
+        first_url_len: usize = 0,
+        fn send(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            prepared: *const stage2a_http_egress.PreparedHttpEgress,
+        ) codemode.HttpTransportError!stage2a_http_egress.RawHttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            const url = prepared.outbound_url.slice();
+            if (self.calls == 1) {
+                const n = @min(url.len, self.first_url_buf.len);
+                @memcpy(self.first_url_buf[0..n], url[0..n]);
+                self.first_url_len = n;
+                self.first_timeout_ms = prepared.timeout_ms;
+                self.first_max_bytes = prepared.max_response_bytes;
+                if (std.mem.indexOf(u8, url, "per_page=10") != null and
+                    std.mem.indexOf(u8, url, "draft=false") != null and
+                    std.mem.indexOf(u8, url, "ratio=1.5") != null)
+                {
+                    self.saw_query = true;
+                }
+            }
+            if (std.mem.eql(u8, url, "https://api.example.com/bare")) {
+                self.saw_shorthand = true;
+            }
+            const hdrs = &[_]stage2a_http_egress.KeyValue{};
+            const chunks = &[_][]const u8{"{\"ok\":true}"};
+            return .{ .status = 200, .headers = hdrs, .body_chunks = chunks };
+        }
+    };
+    var mock_tr: MockTransport = .{};
+    const pub_ip = [_]std.Io.net.IpAddress{
+        .{ .ip4 = .{ .bytes = .{ 93, 184, 216, 34 }, .port = 443 } },
+    };
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const script = try std.fmt.allocPrint(
+        arena,
+        \\local r1 = http{{
+        \\  url = "https://api.example.com/items",
+        \\  query = {{ per_page = 10, draft = false, ratio = 1.5 }},
+        \\  headers = {{ ["X-Retry"] = 3 }},
+        \\  auth = {{
+        \\    handle = "{s}", placement = "header",
+        \\    target = "Authorization", value_prefix = "Bearer ",
+        \\  }},
+        \\  timeout_ms = 10000 / 2,
+        \\  max_response_bytes = 8192 / 2,
+        \\}}
+        \\assert(r1.ok and r1.status == 200)
+        \\local r2 = http("https://api.example.com/bare")
+        \\assert(r2.ok and r2.status == 200)
+        \\local ok_tbl, err_tbl = pcall(function()
+        \\  return http{{ url = "https://api.example.com/x", query = {{ bad = {{1, 2}} }} }}
+        \\end)
+        \\assert(not ok_tbl and tostring(err_tbl):find("string/number/boolean", 1, true))
+        \\local ok_fn = pcall(function()
+        \\  return http{{
+        \\    url = "https://api.example.com/x",
+        \\    headers = {{ ["X-Fn"] = function() end }},
+        \\  }}
+        \\end)
+        \\assert(not ok_fn, "function header value must error")
+        \\local ok_nan = pcall(function()
+        \\  return http{{ url = "https://api.example.com/x", query = {{ n = 0/0 }} }}
+        \\end)
+        \\assert(not ok_nan, "NaN query value must error")
+        \\local ok_key = pcall(function()
+        \\  return http{{ url = "https://api.example.com/x", query = {{ [1] = "v" }} }}
+        \\end)
+        \\assert(not ok_key, "non-string query key must error")
+        \\return "http-permissive-ok"
+    ,
+        .{handle.slice()},
+    );
+
+    const res = try codemode.run(gpa, arena, disk.catalog(), script, .{
+        .stop = &stop,
+        .io = io,
+        .root = root,
+        .http_egress = .{
+            .vault_store = &vault_store,
+            .handle_table = &handle_table,
+            .calling_run_id = "run_perm_http",
+            .resolved_ips = &pub_ip,
+            .transport = .{ .context = &mock_tr, .send = MockTransport.send },
+        },
+    });
+    errdefer std.debug.print(
+        "http perm err: {s} url={s}\n",
+        .{ res.text, mock_tr.first_url_buf[0..mock_tr.first_url_len] },
+    );
+    try testing.expect(!res.failed);
+    try expect_has(res.text, "http-permissive-ok");
+    try testing.expectEqual(@as(u32, 2), mock_tr.calls);
+    try testing.expect(mock_tr.saw_query);
+    try testing.expect(mock_tr.saw_shorthand);
+    try testing.expectEqual(@as(u32, 5000), mock_tr.first_timeout_ms);
+    try testing.expectEqual(@as(usize, 4096), mock_tr.first_max_bytes);
+}
+
+test "codemode permissive args: run env/argv scalars and steps env scalars" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const script =
+        \\local r1 = run{ cmd = "echo hi", env = { PORT = 8080, DEBUG = true, RATIO = 1.5 } }
+        \\assert(r1.ok)
+        \\local r2 = run{ argv = { "echo", 42, true, 1.5 } }
+        \\assert(r2.ok)
+        \\local ok_bad_env = pcall(function()
+        \\  return run{ cmd = "echo hi", env = { BAD = {1} } }
+        \\end)
+        \\assert(not ok_bad_env, "table env value must error")
+        \\local ok_bad_argv = pcall(function()
+        \\  return run{ argv = { "echo", {} } }
+        \\end)
+        \\assert(not ok_bad_argv, "table argv item must error")
+        \\local s = steps{
+        \\  env = { PORT = 8080, DEBUG = true },
+        \\  { name = "ping", cmd = "echo step" },
+        \\}
+        \\assert(s.ok)
+        \\return "run-permissive-ok"
+    ;
+
+    const res = try codemode.run(gpa, arena, disk.catalog(), script, .{
+        .stop = &stop,
+        .io = io,
+        .root = root,
+    });
+    errdefer std.debug.print("run perm err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try expect_has(res.text, "run-permissive-ok");
+
+    var saw_env = false;
+    var saw_argv = false;
+    for (disk.calls.items) |call_str| {
+        if (std.mem.indexOf(u8, call_str, "PORT='8080'") != null and
+            std.mem.indexOf(u8, call_str, "DEBUG='true'") != null and
+            std.mem.indexOf(u8, call_str, "RATIO='1.5'") != null)
+        {
+            saw_env = true;
+        }
+        if (std.mem.indexOf(u8, call_str, "42") != null and
+            std.mem.indexOf(u8, call_str, "true") != null and
+            std.mem.indexOf(u8, call_str, "1.5") != null)
+        {
+            saw_argv = true;
+        }
+    }
+    try testing.expect(saw_env);
+    try testing.expect(saw_argv);
+}
+
+test "codemode permissive args: read/edit line forms, paths vs qid, symbols, and safety" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sample.zig",
+        .data = "const a = 1;\nfn foo() void {}\nconst c = 3;\nconst d = 4;\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var disk: Stage2aDiskCatalog = .{ .gpa = gpa, .io = io, .root = root };
+    defer disk.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const script =
+        \\local p = "sample.zig"
+        \\-- read: lines=N, lines={N}, lines={1, 4/2}, exact-int offset/limit/tail/region
+        \\local r_n = read{ path = p, lines = 2 }
+        \\assert(tostring(r_n):find("fn foo", 1, true), "lines=2: " .. tostring(r_n))
+        \\local r_t1 = read{ path = p, lines = {2} }
+        \\assert(tostring(r_t1):find("fn foo", 1, true), "lines={2}")
+        \\local r_div = read{ path = p, lines = {1, 4 / 2} }
+        \\local div_s = tostring(r_div)
+        \\assert(div_s:find("const a", 1, true) and div_s:find("fn foo", 1, true))
+        \\local r_off = read{ path = p, offset = 4 / 2, limit = 2 / 2 }
+        \\assert(tostring(r_off):find("fn foo", 1, true))
+        \\local r_reg = read{ path = p, region = { line = 4 / 2, context = 2 / 2 } }
+        \\
+        \\-- read: paths=single_file_path vs paths=qid
+        \\local r_p = read{ paths = p, lines = {1, 1} }
+        \\assert(tostring(r_p):find("const a", 1, true), "paths=file: " .. tostring(r_p))
+        \\local g = grep{ pattern = "fn foo", path = p }
+        \\local r_qid = read{ paths = g.qid }
+        \\assert(tostring(r_qid):find("fn foo", 1, true), "paths=qid")
+        \\local ok_bad_qid = pcall(function()
+        \\  return read{ paths = "q999-zz" }
+        \\end)
+        \\assert(not ok_bad_qid, "unknown qid must still fail as handle")
+        \\
+        \\-- read: symbols="foo" and symbol={"foo"}
+        \\local r_sym1 = read{ path = p, symbols = "foo" }
+        \\-- edit: lines=1, lines={3}, line=4/2
+        \\edit{ path = p, lines = 1, replace = "const a = 10;" }
+        \\edit{ path = p, lines = {3}, replace = "const c = 30;" }
+        \\edit{ path = p, line = 4 / 2, replace = "fn foo() u8 { return 1; }" }
+        \\-- Safety invariant: edit without replace/before/after must still fail cleanly
+        \\local ok_e = pcall(function() return edit{ path = p, lines = {1, 1} } end)
+        \\assert(not ok_e, "edit without replace/before/after must fail")
+        \\return "read-edit-permissive-ok"
+    ;
+
+    const res = try codemode.run(gpa, arena, disk.catalog(), script, .{
+        .stop = &stop,
+        .io = io,
+        .root = root,
+    });
+    errdefer std.debug.print("read-edit perm err: {s}\n", .{res.text});
+    try testing.expect(!res.failed);
+    try expect_has(res.text, "read-edit-permissive-ok");
+
+    var saw_edit_1 = false;
+    var saw_edit_2 = false;
+    var saw_edit_3 = false;
+    for (disk.calls.items) |call_str| {
+        if (std.mem.indexOf(u8, call_str, "const a = 10;") != null) saw_edit_1 = true;
+        if (std.mem.indexOf(u8, call_str, "fn foo() u8 { return 1; }") != null) saw_edit_2 = true;
+        if (std.mem.indexOf(u8, call_str, "const c = 30;") != null) saw_edit_3 = true;
+    }
+    try testing.expect(saw_edit_1);
+    try testing.expect(saw_edit_2);
+    try testing.expect(saw_edit_3);
+
+    // Safety invariant: write{path=p} (missing content) must fail cleanly under strict schema
+    // and never coerce nil/missing content to "".
+    const strict_write = [_]Tool{.{
+        .name = "write",
+        .description = "Write file",
+        .schema_json = "{\"properties\":{\"path\":{\"type\":\"string\"}," ++
+            "\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
+        .effect = .write,
+        .strict = true,
+    }};
+    var strict_run: Run = .init();
+    defer strict_run.deinit();
+    strict_run.fake.tools = &strict_write;
+    try strict_run.go(
+        \\local ok_w = pcall(function() return write{ path = "sample.zig" } end)
+        \\assert(not ok_w, "write without content must fail")
+        \\return "write-safety-ok"
+    , .{ .stop = &stop });
+    try expect_has(strict_run.result.text, "write-safety-ok");
 }
