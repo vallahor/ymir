@@ -2666,7 +2666,8 @@ test "kit: Markdown Document code fence code_hbar drag scrolls horizontally with
     defer screen.doc.deinit(gpa);
     try screen.doc.set_source(
         gpa,
-        "```zig\nconst very_long_identifier_name_that_exceeds_viewport_width_by_a_lot = 1234567890;\n```\n",
+        "```zig\nconst very_long_identifier_name_that_exceeds_viewport_width = " ++
+            "1234567890;\n```\n",
         &.{},
     );
     _ = try t.settle(ctx, &screen);
@@ -2690,7 +2691,7 @@ test "kit: Markdown Document code fence code_hbar drag scrolls horizontally with
     try expect(screen.doc.selection.anchor == null);
 }
 
-test "kit: Markdown Document tables render header inline code, raised header fill, and table_hbar scroll" {
+test "kit: Markdown Document tables render header code, fill, and hbar scroll" {
     const TableScreen = struct {
         doc: Markdown.Document = .{},
         pub fn run(s: *@This(), ctx: *Context) Error!void {
@@ -2715,7 +2716,8 @@ test "kit: Markdown Document tables render header inline code, raised header fil
     defer screen.doc.deinit(gpa);
     try screen.doc.set_source(
         gpa,
-        "| `HeaderCode` | ColTwo | ColThree | ColFour | ColFive | ColSix | ColSeven | ColEight |\n" ++
+        "| `HeaderCode` | ColTwo | ColThree | ColFour | " ++
+            "ColFive | ColSix | ColSeven | ColEight |\n" ++
             "|---|---|---|---|---|---|---|---|\n" ++
             "| val1 | val2 | val3 | val4 | val5 | val6 | val7 | val8 |\n",
         &.{},

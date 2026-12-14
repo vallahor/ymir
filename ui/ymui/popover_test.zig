@@ -156,7 +156,7 @@ test "ymui popover: hover delays open and close and cancels close over the card"
     try expect(!screen.open);
 }
 
-test "ymui popover: scrollable option draws popover_vbar, scrolls with wheel, and chains at boundary" {
+test "ymui popover: scrollable option draws vbar, scrolls, and chains" {
     const ScrollScreen = struct {
         open: bool = true,
         outer_wheel_hits: u32 = 0,

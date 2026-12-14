@@ -546,7 +546,8 @@ fn open_popover_body(
             .can_down = state.scroll_y < limit,
         });
         if (outer_box) |box| {
-            try scroll.VerticalBar.draw(ctx, try ctx.make_id(BODY_VBAR_SRC, .none), "popover_vbar", box, vbar);
+            const draw_id = try ctx.make_id(BODY_VBAR_SRC, .none);
+            try scroll.VerticalBar.draw(ctx, draw_id, "popover_vbar", box, vbar);
         }
     }
     try element_file.box_open(ctx, try ctx.make_id(BODY_CONTENT_SRC, .none), .{

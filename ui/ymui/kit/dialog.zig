@@ -637,7 +637,8 @@ fn modal_begin(
         slot.body_open = true;
         slot.body_scrolled = true;
         slot.body_clip_id = clip_id;
-        slot.body_pad = @floatFromInt(ctx.metrics.space(options.padding) + ctx.metrics.border(.thin));
+        const pad_px = ctx.metrics.space(options.padding) + ctx.metrics.border(.thin);
+        slot.body_pad = @floatFromInt(pad_px);
     }
     if (!state.was_open) ctx.focus = options.initial_focus orelse card;
     if (ctx.focus == .none) ctx.focus = card;
@@ -933,7 +934,8 @@ fn open_dialog_body(
             .can_down = state.scroll_y < limit,
         });
         if (outer_box) |box| {
-            try scroll.VerticalBar.draw(ctx, try ctx.make_id(BODY_VBAR_SRC, .none), "dialog_vbar", box, vbar);
+            const draw_id = try ctx.make_id(BODY_VBAR_SRC, .none);
+            try scroll.VerticalBar.draw(ctx, draw_id, "dialog_vbar", box, vbar);
         }
     }
     try element.box_open(ctx, try ctx.make_id(BODY_CONTENT_SRC, .none), .{
@@ -946,7 +948,10 @@ fn open_dialog_body(
 }
 
 fn modal_end_body(ctx: *Context) void {
-    const order = (ctx.store.find(ModalOrder, .{ .id = .none, .slot = 2 }) catch null) orelse return;
+    const order = (ctx.store.find(
+        ModalOrder,
+        .{ .id = .none, .slot = 2 },
+    ) catch null) orelse return;
     if (order.open_len == 0) return;
     const top = (ctx.store.find(OpenModal, .{
         .id = .none,

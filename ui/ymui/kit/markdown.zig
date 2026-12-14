@@ -3153,7 +3153,10 @@ pub const Document = struct {
         var view_target: ?context.Target = null;
         var view_hovered = false;
         var table_bar_id: Id = .none;
-        var table_scroll: markdown.CodeScroll = .{ .view_width = width, .content_width = grid.total };
+        var table_scroll: markdown.CodeScroll = .{
+            .view_width = width,
+            .content_width = grid.total,
+        };
         var copy_anchor: Id = .none;
         if (scrollable) {
             const view_id = try ctx.make_id(@src(), .{ .number = first });
