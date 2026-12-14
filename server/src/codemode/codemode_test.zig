@@ -11627,3 +11627,37 @@ test "codemode read: batch lines expose item.text and jsonl exposes both rows an
     try testing.expect(!jl.is_error);
     try expect_has(jl.text, "rows=2 items=2 v=2");
 }
+
+test "codemode edit and read: plain numeric string lines work and invalid #tag explains rule" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "lines.txt", .data = "one\ntwo\nthree\n" });
+
+    // read{} accepts numeric strings and N#tag strings in lines=.
+    const rd = try tree.run(
+        \\text(read{path="lines.txt", lines={"2","3"}})
+    );
+    try testing.expect(!rd.is_error);
+    try expect_has(rd.text, "two");
+    try expect_has(rd.text, "three");
+
+    // edit{} accepts plain numeric strings like lines={"2","2"} and line="2".
+    const ok_str = try tree.run(
+        \\text(edit{path="lines.txt", lines={"2","2"}, replace="TWO"})
+    );
+    try testing.expect(!ok_str.is_error);
+    const ok_ins = try tree.run(
+        \\text(edit{path="lines.txt", line="3", after="four"})
+    );
+    try testing.expect(!ok_ins.is_error);
+
+    // Invalid non-hex tag like "1#ref" gives a crisp actionable error.
+    const bad_tag = try tree.run(
+        \\edit{path="lines.txt", lines={"1#ref","1#ref"}, replace="ONE"}
+    );
+    try testing.expect(bad_tag.is_error);
+    try expect_has(bad_tag.text, "2 hex chars from read{}");
+}

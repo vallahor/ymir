@@ -9984,18 +9984,13 @@ fn execute_unified_read(
     switch (lines_v.kind) {
         .nil => {},
         .bool => req.lines = lines_v.u.b,
-        .int, .float => {
-            const line_i = lua_exact_int(lines_v) orelse return eval.throw_at_caller(
+        .int, .float, .string => {
+            const u = parse_read_line_num(ev, lines_v) orelse return eval.throw_at_caller(
                 ev,
                 "read: lines must be true, a positive integer, {start, end}, " ++
                     "or {{start, end}, ...}",
             );
-            if (line_i < 1 or line_i > std.math.maxInt(u32)) return eval.throw_at_caller(
-                ev,
-                "read: line range bounds must be positive integers with start <= end",
-            );
             const out = try ev.arena.alloc(unified_read.LineRange, 1);
-            const u: u32 = @intCast(line_i);
             out[0] = .{ .first = u, .last = u };
             req.ranges = out;
         },
@@ -10028,8 +10023,8 @@ fn execute_unified_read(
     }
 
     const reg_v = value.raw_get_str(&ev.o, tbl, "region");
-    if (lua_exact_int(reg_v)) |n| {
-        if (n > 0) req.region = .{ .line = @intCast(n) };
+    if (parse_read_line_num(ev, reg_v)) |u| {
+        req.region = .{ .line = u };
     } else if (reg_v.kind == .table) {
         const RegionKey = enum { line, context };
         var rkey = NIL;
@@ -10046,12 +10041,9 @@ fn execute_unified_read(
             }
         }
         const line_v = value.raw_get_str(&ev.o, reg_v.u.t, "line");
-        const line_i = lua_exact_int(line_v) orelse {
+        const line_u = parse_read_line_num(ev, line_v) orelse {
             return eval.throw_at_caller(ev, "read: region.line must be a positive integer");
         };
-        if (line_i <= 0) {
-            return eval.throw_at_caller(ev, "read: region.line must be a positive integer");
-        }
         const ctx_v = value.raw_get_str(&ev.o, reg_v.u.t, "context");
         var ctx_val: u32 = 0;
         if (ctx_v.kind != .nil) {
@@ -10070,7 +10062,7 @@ fn execute_unified_read(
             ctx_val = @intCast(ctx_i);
         }
         req.region = .{
-            .line = @intCast(line_i),
+            .line = line_u,
             .context = ctx_val,
         };
     }
@@ -10388,34 +10380,50 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
     return helpers.text_result(ev, out);
 }
 
+fn parse_read_line_num(ev: *Eval, v: Value) ?u32 {
+    if (lua_exact_int(v)) |n| {
+        if (n < 1 or n > std.math.maxInt(u32)) return null;
+        return @intCast(n);
+    }
+    if (v.kind == .string) {
+        const s = std.mem.trim(u8, value.as_str(&ev.o, v), " \t\r\n");
+        const num_s = if (std.mem.findAny(u8, s, "#:")) |sep| s[0..sep] else s;
+        if (num_s.len == 0) return null;
+        const u = std.fmt.parseInt(u32, num_s, 10) catch return null;
+        if (u < 1) return null;
+        return u;
+    }
+    return null;
+}
+
 fn parse_one_line_range(ev: *Eval, tbl: TableId) LuaFailure!unified_read.LineRange {
     const n = value.raw_len(&ev.o, tbl);
     if (n != 1 and n != 2) {
         return eval.throw_at_caller(ev, "read: each line range must be {start, end} or {line}");
     }
     const a_v = value.raw_get(&ev.o, tbl, value.int_value(1));
-    const a = lua_exact_int(a_v) orelse {
+    const a = parse_read_line_num(ev, a_v) orelse {
         return eval.throw_at_caller(
             ev,
             "read: line range bounds must be positive integers with start <= end",
         );
     };
-    const b: i64 = if (n == 1) a else blk: {
+    const b: u32 = if (n == 1) a else blk: {
         const b_v = value.raw_get(&ev.o, tbl, value.int_value(2));
-        break :blk lua_exact_int(b_v) orelse {
+        break :blk parse_read_line_num(ev, b_v) orelse {
             return eval.throw_at_caller(
                 ev,
                 "read: line range bounds must be positive integers with start <= end",
             );
         };
     };
-    if (a < 1 or b < a or b > std.math.maxInt(u32)) {
+    if (b < a) {
         return eval.throw_at_caller(
             ev,
             "read: line range bounds must be positive integers with start <= end",
         );
     }
-    return .{ .first = @intCast(a), .last = @intCast(b) };
+    return .{ .first = a, .last = b };
 }
 
 fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.LineRange {
@@ -10427,7 +10435,7 @@ fn parse_line_ranges(ev: *Eval, tbl: TableId) LuaFailure![]const unified_read.Li
         );
     }
     const first = value.raw_get(&ev.o, tbl, value.int_value(1));
-    if (lua_exact_int(first) != null) {
+    if (parse_read_line_num(ev, first) != null) {
         const out = try ev.arena.alloc(unified_read.LineRange, 1);
         out[0] = try parse_one_line_range(ev, tbl);
         return out;
@@ -10582,22 +10590,30 @@ fn parse_edit_line_ref(
     }
     if (v.kind == .string) {
         const s = std.mem.trim(u8, value.as_str(&ev.o, v), " \t\r\n");
-        const sep = std.mem.findAny(u8, s, "#:") orelse return eval.throw_at_caller(ev, err_msg);
-        const num_s = s[0..sep];
-        const tag_s = s[sep + 1 ..];
-        if (num_s.len == 0 or tag_s.len != 2 or
-            !std.ascii.isHex(tag_s[0]) or !std.ascii.isHex(tag_s[1]))
-        {
-            return eval.throw_at_caller(ev, err_msg);
+        if (std.mem.findAny(u8, s, "#:")) |sep| {
+            const num_s = s[0..sep];
+            const tag_s = s[sep + 1 ..];
+            if (num_s.len == 0) return eval.throw_at_caller(ev, err_msg);
+            const line_u = std.fmt.parseInt(u32, num_s, 10) catch
+                return eval.throw_at_caller(ev, err_msg);
+            if (line_u < 1) return eval.throw_at_caller(ev, err_msg);
+            if (tag_s.len != 2 or !std.ascii.isHex(tag_s[0]) or !std.ascii.isHex(tag_s[1])) {
+                return eval.throw_at_caller(
+                    ev,
+                    "edit: invalid line tag in \"N#tag\" (tags are 2 hex chars from read{}; " ++
+                        "use plain line integer N when you do not have a read{} tag)",
+                );
+            }
+            return .{
+                .line = line_u,
+                .tag = .{ std.ascii.toLower(tag_s[0]), std.ascii.toLower(tag_s[1]) },
+                .from_string = true,
+            };
         }
-        const line_u = std.fmt.parseInt(u32, num_s, 10) catch
+        const line_u = std.fmt.parseInt(u32, s, 10) catch
             return eval.throw_at_caller(ev, err_msg);
         if (line_u < 1) return eval.throw_at_caller(ev, err_msg);
-        return .{
-            .line = line_u,
-            .tag = .{ std.ascii.toLower(tag_s[0]), std.ascii.toLower(tag_s[1]) },
-            .from_string = true,
-        };
+        return .{ .line = line_u, .tag = null, .from_string = true };
     }
     return eval.throw_at_caller(ev, err_msg);
 }

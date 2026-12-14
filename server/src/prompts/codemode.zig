@@ -598,11 +598,11 @@ pub const DIRECT_INTRO =
 
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
-    "- Locate+Read: local g = grep{pattern=\"sym\", path=\"src\"}; " ++
-    "text(read{paths=g.qid}) -- or query{from=\"files\", where={path={contains=\"name\"}}}.\n" ++
-    "- Insert (never replace to insert): edit{path=p, line=\"N#tag\", before|after=[=[...]=]}.\n" ++
-    "- Replace+Verify: edit{path=p, lines={\"a#tag\",\"b#tag\"}, replace=[=[...]=], " ++
-    "seen=true}; text(check{paths={p}}) -- tags from read{} prevent off-by-1; " ++
+    "- Batch reads: read{paths={\"a\",\"b\"}} (whole <=400L) or " ++
+    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs).\n" ++
+    "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", before|after=[=[...]=]}.\n" ++
+    "- Edit+Verify: edit{path=p, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=[...]=]}}, " ++
+    "seen=true}; text(check{paths={p}}) -- 2-hex #tag from read{} only (else N); " ++
     "skip check on docs.\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
     "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
@@ -610,10 +610,9 @@ pub const DIRECT_PATTERNS_EDIT =
 
 pub const DIRECT_PATTERNS_RO =
     "\nRecipes (1 call):\n" ++
-    "- Locate+Read: local g = grep{pattern=\"sym\", path=\"src\"}; " ++
-    "text(read{paths=g.qid}) -- or query{from=\"files\", where={path={contains=\"name\"}}}.\n" ++
-    "- Batch Read+Filter: local r = read{paths={\"a.zig\",\"b.zig\"}}; filter in Lua and " ++
-    "emit concise text().\n" ++
+    "- Batch reads: read{paths={\"a\",\"b\"}} (whole <=400L) or " ++
+    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs).\n" ++
+    "- Filter in Lua: local g = grep{pattern=\"sym\", path=\"src\"}; text(read{paths=g.qid}).\n" ++
     "- Recover a stopped read script: resume{run=\"rN\"}.";
 
 pub const DIRECT_CORE_EDIT =
@@ -624,8 +623,8 @@ pub const DIRECT_CORE_EDIT =
     "{rows,paths,qid,total,text}\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
     "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
-    "- edit (no mix): edit{path, lines={\"a#tag\",\"b#tag\"}|line=\"N#tag\", " ++
-    "replace|before|after, edits?, seen?, force?} OR bulk " ++
+    "- edit (no mix): edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
+    "replace|before|after, edits?, seen?, force?} OR " ++
     "edit{path|glob|paths|qid, steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
     "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++
