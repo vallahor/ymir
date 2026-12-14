@@ -12763,7 +12763,7 @@ fn setup_http(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "http", value.table_value(http_tbl));
 }
 
-/// `http.<verb>{...}` or `http.<verb>("https://...", {body=...})`: defaults `method` and runs `http`.
+/// `http.<verb>{...}` or `http.<verb>("https://...", {body=...})`: sets default `method`.
 fn lua_http_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const target = vals[0].u.func;

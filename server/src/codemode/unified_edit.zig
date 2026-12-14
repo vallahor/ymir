@@ -234,8 +234,9 @@ fn classify_in_tree(tree: *const ts.Tree, offset: usize) ?Kind {
 
 /// All canonical named fields accepted by single-file positional or multi-file bulk `edit{}`.
 pub const REQUEST_FIELDS = [_][]const u8{
-    "mode", "path",  "file", "lines", "line", "last",  "replace", "before", "after",  "edits",
-    "glob", "paths", "qid",  "find",  "with", "regex", "kinds",   "steps",  "expect", "dry",
+    "mode", "path", "file",  "lines", "line", "last", "replace", "before", "after", "edits",
+    "seen", "glob", "paths", "qid",   "find", "with", "regex",   "kinds",  "steps", "expect",
+    "dry",
 };
 
 const TopField = enum {

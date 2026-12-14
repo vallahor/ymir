@@ -450,7 +450,8 @@ fn call_problem(
                 const gval = value.raw_get_str(reach.objects, reach.globals, gname);
                 switch (gval.kind) {
                     .function => return try arena.print(
-                        "[string \"codemode\"]:{d}: attempt to index a function value (global '{s}')",
+                        "[string \"codemode\"]:{d}: " ++
+                            "attempt to index a function value (global '{s}')",
                         .{ node.line, gname },
                     ),
                     .table => {
@@ -469,7 +470,8 @@ fn call_problem(
                                 );
                             }
                             return try arena.print(
-                                "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')",
+                                "[string \"codemode\"]:{d}: " ++
+                                    "attempt to call a nil value (field '{s}')",
                                 .{ node.line, field },
                             );
                         }
@@ -859,7 +861,7 @@ test "codemode name_check: known-wrong alias field reads on single-return locals
     ));
 }
 
-test "codemode name_check: pre-run catches function indexing, non-callable tables, and missing fields" {
+test "codemode name_check: function indexing, non-callable tables, and missing fields" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -871,7 +873,11 @@ test "codemode name_check: pre-run catches function indexing, non-callable table
     const globals = try value.new_table(&objects, arena, 0, .none);
     const dummy_fn = value.func_value(try objects.new_native(arena, .{
         .builtin = struct {
-            fn f(_: *value.Eval, _: []const value.Value, _: value.FuncId) value.Error![]const value.Value {
+            fn f(
+                _: *value.Eval,
+                _: []const value.Value,
+                _: value.FuncId,
+            ) value.Error![]const value.Value {
                 return &.{};
             }
         }.f,
@@ -895,12 +901,16 @@ test "codemode name_check: pre-run catches function indexing, non-callable table
     // Indexing a built-in function fails pre-run.
     try testing.expect(try parser.parse("read.file{path='a.zig'}", .{}));
     const e1 = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
-    try testing.expect(std.mem.find(u8, e1, "attempt to index a function value (global 'read')") != null);
+    try testing.expect(
+        std.mem.find(u8, e1, "attempt to index a function value (global 'read')") != null,
+    );
 
     // Calling a non-callable namespace table fails pre-run.
     try testing.expect(try parser.parse("workflow{name='x'}", .{}));
     const e2 = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
-    try testing.expect(std.mem.find(u8, e2, "attempt to call a table value (global 'workflow')") != null);
+    try testing.expect(
+        std.mem.find(u8, e2, "attempt to call a table value (global 'workflow')") != null,
+    );
 
     // Calling a missing field on a namespace table fails pre-run with available fields.
     try testing.expect(try parser.parse("workflow.bogus{}", .{}));
@@ -910,9 +920,17 @@ test "codemode name_check: pre-run catches function indexing, non-callable table
 
     // Callable table (`db{}` and `db.query{}`) and valid verb (`workflow.start{}`) pass.
     try testing.expect(try parser.parse("db{}; db.query{}; workflow.start{}", .{}));
-    try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &objects, globals, &.{}));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check(arena, &parser.ast, &objects, globals, &.{}),
+    );
 
     // Script-mutated table field (`workflow.custom = ...; workflow.custom()`) is not refused.
-    try testing.expect(try parser.parse("workflow.custom = function() end; workflow.custom()", .{}));
-    try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &objects, globals, &.{}));
+    try testing.expect(
+        try parser.parse("workflow.custom = function() end; workflow.custom()", .{}),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check(arena, &parser.ast, &objects, globals, &.{}),
+    );
 }

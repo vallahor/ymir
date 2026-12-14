@@ -947,10 +947,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.code", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "accept",     "fix",      "issue",   "pr",
-                "query",    "query_skip", "name",     "model",   "effort",
-                "worktree", "lessons",    "step",     "plan",    "brief",
-                "group",    "policy",     "metadata", "request", "strategy",
+                "task",     "accept",     "fix",         "issue",    "pr",
+                "query",    "query_skip", "name",        "label",    "model",
+                "effort",   "worktree",   "lessons",     "step",     "plan",
+                "brief",    "group",      "policy",      "metadata", "request",
+                "strategy", "handoff",    "base_branch", "from",
             },
             .required = &.{ "task", "accept" },
         },
@@ -958,10 +959,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.fix", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "accept",     "issue",    "pr",      "fix",
-                "query",    "query_skip", "name",     "model",   "effort",
-                "worktree", "lessons",    "step",     "plan",    "brief",
-                "group",    "policy",     "metadata", "request", "strategy",
+                "task",     "accept",     "issue",       "pr",       "fix",
+                "query",    "query_skip", "name",        "label",    "model",
+                "effort",   "worktree",   "lessons",     "step",     "plan",
+                "brief",    "group",      "policy",      "metadata", "request",
+                "strategy", "handoff",    "base_branch", "from",
             },
             .required = &.{ "task", "accept" },
         },
@@ -969,10 +971,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.investigate", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",       "issue",   "pr",       "fix",     "query",
-                "query_skip", "name",    "model",    "effort",  "inline",
-                "worktree",   "lessons", "step",     "plan",    "brief",
-                "group",      "policy",  "metadata", "request", "strategy",
+                "task",       "issue",    "pr",          "fix",      "query",
+                "query_skip", "name",     "label",       "model",    "effort",
+                "inline",     "worktree", "lessons",     "step",     "plan",
+                "brief",      "group",    "policy",      "metadata", "request",
+                "strategy",   "handoff",  "base_branch", "from",
             },
             .required = &.{"task"},
         },
@@ -980,10 +983,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.design", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "query",    "query_skip", "name",     "model",
-                "effort",   "worktree", "lessons",    "step",     "plan",
-                "brief",    "group",    "policy",     "metadata", "request",
-                "strategy",
+                "task",    "query",    "query_skip", "name",        "label",
+                "model",   "effort",   "worktree",   "lessons",     "step",
+                "plan",    "brief",    "group",      "policy",      "metadata",
+                "request", "strategy", "handoff",    "base_branch", "from",
             },
             .required = &.{"task"},
         },
@@ -991,10 +994,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.docs", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",    "accept",   "query",    "query_skip", "name",
-                "model",   "effort",   "worktree", "lessons",    "step",
-                "plan",    "brief",    "group",    "policy",     "metadata",
-                "request", "strategy",
+                "task",     "accept",  "query",    "query_skip", "name",
+                "label",    "model",   "effort",   "worktree",   "lessons",
+                "step",     "plan",    "brief",    "group",      "policy",
+                "metadata", "request", "strategy", "handoff",    "base_branch",
+                "from",
             },
             .required = &.{ "task", "accept" },
         },
@@ -1002,10 +1006,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.review", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "task",     "of",         "pr",       "issue",   "fix",
-                "query",    "query_skip", "name",     "model",   "effort",
-                "worktree", "lessons",    "step",     "plan",    "brief",
-                "group",    "policy",     "metadata", "request", "strategy",
+                "task",     "of",         "pr",          "issue",    "fix",
+                "query",    "query_skip", "name",        "label",    "model",
+                "effort",   "worktree",   "lessons",     "step",     "plan",
+                "brief",    "group",      "policy",      "metadata", "request",
+                "strategy", "handoff",    "base_branch", "from",
             },
             .required = &.{ "task", "of" },
         },
@@ -1013,10 +1018,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.eval", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "of",         "task",     "goal",  "accept", "checks",   "query",
-                "query_skip", "name",     "model", "effort", "worktree", "lessons",
-                "step",       "plan",     "brief", "group",  "policy",   "metadata",
-                "request",    "strategy",
+                "of",       "task",       "goal",        "accept",   "checks",
+                "query",    "query_skip", "name",        "label",    "model",
+                "effort",   "worktree",   "lessons",     "step",     "plan",
+                "brief",    "group",      "policy",      "metadata", "request",
+                "strategy", "handoff",    "base_branch", "from",
             },
             .required = &.{"of"},
         },
@@ -1024,25 +1030,31 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.summarize", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "of",    "task",   "audience", "scope",   "since",    "name",
-                "model", "effort", "lessons",  "step",    "plan",     "brief",
-                "group", "policy", "metadata", "request", "strategy",
+                "of",       "task",    "audience", "scope",   "since",
+                "name",     "label",   "model",    "effort",  "lessons",
+                "step",     "plan",    "brief",    "group",   "policy",
+                "metadata", "request", "strategy", "handoff", "base_branch",
+                "from",
             },
             .required = &.{"of"},
         },
         .{
             .fields = &.{
-                "scope", "task",   "audience", "of",      "since",    "name",
-                "model", "effort", "lessons",  "step",    "plan",     "brief",
-                "group", "policy", "metadata", "request", "strategy",
+                "scope",    "task",    "audience", "of",      "since",
+                "name",     "label",   "model",    "effort",  "lessons",
+                "step",     "plan",    "brief",    "group",   "policy",
+                "metadata", "request", "strategy", "handoff", "base_branch",
+                "from",
             },
             .required = &.{"scope"},
         },
         .{
             .fields = &.{
-                "task",  "of",     "audience", "scope",   "since",    "name",
-                "model", "effort", "lessons",  "step",    "plan",     "brief",
-                "group", "policy", "metadata", "request", "strategy",
+                "task",     "of",      "audience", "scope",   "since",
+                "name",     "label",   "model",    "effort",  "lessons",
+                "step",     "plan",    "brief",    "group",   "policy",
+                "metadata", "request", "strategy", "handoff", "base_branch",
+                "from",
             },
             .required = &.{"task"},
         },
@@ -1050,10 +1062,11 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "subagent.specialist", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "name",    "task",     "specialist", "query",   "query_skip",
-                "model",   "effort",   "worktree",   "lessons", "step",
-                "plan",    "brief",    "group",      "policy",  "metadata",
-                "request", "strategy",
+                "name",       "label",   "task",     "specialist", "query",
+                "query_skip", "model",   "effort",   "worktree",   "lessons",
+                "step",       "plan",    "brief",    "group",      "policy",
+                "metadata",   "request", "strategy", "handoff",    "base_branch",
+                "from",
             },
             .required = &.{ "name", "task" },
         },
@@ -1112,7 +1125,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "wait", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "ids", "mail", "seconds", "call", "timeout", "for", "arg" },
+            .fields = &.{ "ids", "mail", "seconds", "call", "timeout", "for", "arg", "job" },
             .required = &.{},
         },
     } } },

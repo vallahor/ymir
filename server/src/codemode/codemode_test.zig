@@ -11271,7 +11271,9 @@ test "codemode callable namespaces: db.query/schema, http verbs, and built-in fu
         }
     };
     var mock_http: MockHttp = .{};
-    const pub_ip = [_]std.Io.net.IpAddress{.{ .ip4 = .{ .bytes = .{ 93, 184, 216, 34 }, .port = 443 } }};
+    const pub_ip = [_]std.Io.net.IpAddress{
+        .{ .ip4 = .{ .bytes = .{ 93, 184, 216, 34 }, .port = 443 } },
+    };
     var r2: Run = .init();
     defer r2.deinit();
     var opts2 = r2.opts();
@@ -11294,7 +11296,7 @@ test "codemode callable namespaces: db.query/schema, http verbs, and built-in fu
     try testing.expect(!r2.result.failed);
     try testing.expect(mock_http.saw_get and mock_http.saw_post);
 
-    // 3. Indexing a built-in function fails pre-run with built-in-function hint, never iterator hint.
+    // 3. Indexing a built-in function fails pre-run with built-in-function hint.
     var r3: Run = .init();
     defer r3.deinit();
     try r3.go("return read.file{path='a.zig'}", r3.opts());
