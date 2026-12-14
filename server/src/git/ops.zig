@@ -2139,7 +2139,7 @@ fn populate_success(
 ) Allocator.Error!void {
     switch (plan.verb) {
         .status => try parse_status(arena, res),
-        .diff => try parse_diff(arena, in.hunks, in.names_only and !in.hunks, res),
+        .diff => try parse_diff(arena, in.hunks, in.names_only and !in.hunks, in.stat, res),
         .log => try parse_log(arena, plan.limit, res),
         .show => try parse_show(arena, plan.from_line, in, res),
         .blame => try parse_blame(arena, in.path, res),
@@ -2339,6 +2339,7 @@ fn parse_diff(
     arena: Allocator,
     with_hunks: bool,
     names_only: bool,
+    stat_only: bool,
     res: *OpResult,
 ) Allocator.Error!void {
     if (names_only) {
@@ -2412,6 +2413,8 @@ fn parse_diff(
         try buf.append(arena, '\n');
         const cap = @min(patch.len, 64 * 1024);
         try buf.appendSlice(arena, std.mem.trimEnd(u8, patch[0..cap], "\n"));
+    } else if (!with_hunks and !stat_only and items.items.len > 0) {
+        try buf.appendSlice(arena, "\n(stat only; pass hunks=true for patch)");
     }
     res.text = buf.items;
 }
