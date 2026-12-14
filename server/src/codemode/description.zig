@@ -927,10 +927,29 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
             "auto-converts bool/num/table/nil (never ++/+/tostring)",
         ) != null);
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
+        try testing.expect(std.mem.find(u8, desc, "paths:{items={{path,content,text}}}") != null);
+        try testing.expect(std.mem.find(u8, desc, "\"backlog\"|\"lessons\"") != null);
+        try testing.expect(std.mem.find(u8, desc, "wait->str|nil,why; skill->str") != null);
+        try testing.expect(std.mem.find(u8, desc, "local m,why=wait{mail=true}") != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "[==[") != null);
         try testing.expect(std.mem.find(u8, desc, "MUST") == null);
         try testing.expect(std.mem.find(u8, desc, "CRITICAL") == null);
     }
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "{task,accept={...},query|query_skip}",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "Child completions arrive as pushed mail",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_orch,
+        "{task,accept={...},query|query_skip}",
+    ) != null);
 }

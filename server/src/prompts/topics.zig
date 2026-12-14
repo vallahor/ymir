@@ -150,7 +150,7 @@ pub fn card(topic: Topic) Card {
             \\Limits & rules:
             \\  - Use workflow.start for multi-step/fan-out; use subagent.<verb>{} for one slice.
             \\  - File path must stay inside the workspace (64 KiB cap).
-            \\  - Completion arrives as pushed mail: wait{mail=true} (never poll in a loop).
+            \\  - Completion arrives as pushed mail (no polling; in-script: local m, why = wait{mail=true} -> str | nil, why).
             \\Recipe:
             \\  local w = workflow.start{name="code_review", args={base="main"}}
             \\  text(w.text)
@@ -162,7 +162,7 @@ pub fn card(topic: Topic) Card {
             .summary = "Isolated worktree lanes with query cloning, review/eval, and mail.",
             .body =
             \\Signature:
-            \\  subagent.code|fix|investigate|design|docs{task, query?|query_skip?, accept?,
+            \\  subagent.code|fix|investigate|design|docs{task, accept={...}, query|query_skip,
             \\    name?, model?, effort?, worktree?, request?}
             \\  subagent.fix{issue="#42"|pr="#88", task?, accept?}
             \\  subagent.review|eval{of="<run_id>", task?, accept?}
@@ -171,7 +171,7 @@ pub fn card(topic: Topic) Card {
             \\Rules:
             \\  - Use verb subcalls only (never bare subagent{}).
             \\  - Pass query={{clone=r.qid}} or name target paths in task so children are grounded.
-            \\  - Never poll children; wait for pushed mail via wait{mail=true}.
+            \\  - Never poll children; completions arrive as pushed mail (in-script: local m, why = wait{mail=true} -> str | nil, why).
             \\Recipe:
             \\  local s = subagent.code{task="fix src/foo.zig", query={{clone=g.qid}},
             \\    accept={"zig build check"}}; text(s.text)
