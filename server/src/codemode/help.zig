@@ -563,7 +563,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "\"decide\", plan?:integer} -> {plan?, text}: creates or updates a live session plan " ++
         "(persisted in planner.db and re-injected across folds)." },
     .{ "skill", "skill{load?:string | drop?:string | select?:string | deselect?:string} -> " ++
-        "text: loads, drops, selects, or deselects one named skill per call." },
+        "string: call bare as skill{load=\"name\"} (auto-outputs status & injects skill text " ++
+        "when not already loaded; warns if already loaded; raises on missing/unreadable file; " ++
+        "no text() or .ok needed)." },
     .{ "console", "console.log(...) | .info(...) | .warn(...) | .error(...) | .debug(...) " ++
         "-> nothing: prints values joined by a space." },
     .{ "json", "json.encode(v) -> string; json.decode(s) -> value; json.array(t?) -> t; " ++
