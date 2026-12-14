@@ -599,14 +599,14 @@ pub const DIRECT_INTRO =
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
     "- Batch: read{paths={\"a\",\"b\"}} (<=400L) or " ++
-    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs).\n" ++
-    "- Insert (not replace): edit{path=p, line=N|\"N#tag\", " ++
+    "grep{pattern=\"sym\",path=\"src\",body=true} (hits+defs).\n" ++
+    "- Insert (not replace): edit{path=p,line=N|\"N#tag\"," ++
     "before|after=[=[...]=]}.\n" ++
-    "- Edit+Verify: edit{path=p, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=[...]=]}}, " ++
+    "- Edit+Verify: edit{path=p,edits={{lines={\"a#tag\",\"b#tag\"},replace=[=[...]=]}}," ++
     "seen=true}; text(check{paths={p}}) -- #tag from read{} only (else N); " ++
     "skip on docs.\n" ++
-    "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
-    "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
+    "- Multi-file: edit{glob=\"src/**/*.zig\",steps={{find=\"old\"," ++
+    "with=\"new\"}},expect=N}; text(tests{names={\"...\"}}).\n" ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
 
 pub const DIRECT_PATTERNS_RO =
@@ -635,9 +635,9 @@ pub const DIRECT_CORE_EDIT =
     "{ok,passed,failed,text}\n" ++
     "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
-    "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
+    "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
+    "([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
     "- read{path|paths|qid,lines?={a,b},tail?,json?|jsonl?,symbol?|symbols?,outline?} -> " ++
@@ -652,9 +652,9 @@ pub const DIRECT_CORE_RO =
     "{ok,passed,failed,text}\n" ++
     "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
-    "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
+    "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
+    "([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, db{name,sql|schema}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";

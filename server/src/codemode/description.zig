@@ -921,7 +921,7 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
         try testing.expect(
             std.mem.find(u8, desc, "no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep") != null,
         );
-        try testing.expect(std.mem.find(u8, desc, "never tostring()") != null);
+        try testing.expect(std.mem.find(u8, desc, "auto-converts bool/num/table/nil (never ++/+/tostring)") != null);
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);

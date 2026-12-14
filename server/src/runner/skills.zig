@@ -305,8 +305,8 @@ const PROMPT_HEAD =
     "only an explicit client Remove or user-requested deselect revokes it. Paths in a " ++
     "skill are relative to its folder.\n<available_skills>\n";
 const PROMPT_HEAD_DIRECT =
-    "\n\n<skills>\nInstalled skill catalog (not auto-loaded). Load a skill via " ++
-    "skill{load=\"name\"} only when asked by the user or project instructions.\n" ++
+    "\n\n<skills>\nInstalled skill catalog (not auto-loaded). Call bare skill{load=\"name\"} " ++
+    "only when asked (auto-outputs status & injects text; returns string).\n" ++
     "<available_skills>\n";
 const DESCRIPTION_BYTES_MAX = 150;
 

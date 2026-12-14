@@ -923,7 +923,37 @@ test "codemode: the skill global calls the skill tool when the catalog has it" {
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings("skill {\"load\":\"zig-lang\"}", r.fake.calls.items[0]);
-    try testing.expectEqualStrings("function", r.result.text);
+    try testing.expectEqualStrings("function\nskill {\"load\":\"zig-lang\"}", r.result.text);
+}
+
+test "codemode: bare skill{} auto-outputs status without duplicating explicit text()" {
+    var r: Run = .init();
+    defer r.deinit();
+    const catalog = Fake.TOOLS ++ [_]Tool{
+        .{ .name = "skill", .description = "", .schema_json = "{}", .effect = .read },
+    };
+    r.fake.tools = &catalog;
+    const expected_status = "skill {\"load\":\"zig-lang\"}";
+
+    // Bare call with no text()/print()/return auto-outputs the status line instead of "(no output)".
+    try r.go("skill{load='zig-lang'}", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(expected_status, r.result.text);
+
+    // Explicit text(skill{...}) still returns the string and does not duplicate the line.
+    try r.go("text(skill{load='zig-lang'})", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(expected_status, r.result.text);
+
+    // Explicit unrelated output gets the skill status appended on a new line.
+    try r.go("skill{load='zig-lang'} text('done')", r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("done\n" ++ expected_status, r.result.text);
+
+    // A failing bare skill{...} surfaces the failure cleanly.
+    try r.go("skill{load='missing', fail=true}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "skill") != null);
 }
 
 test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {

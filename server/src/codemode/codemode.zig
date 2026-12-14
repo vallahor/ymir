@@ -892,6 +892,9 @@ const Runner = struct {
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
+    /// Status lines returned by successful `skill{...}` calls: appended to the output if not
+    /// already present.
+    skill_notes: std.ArrayList([]const u8) = .empty,
     /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
     /// A wait for subagents ended for mail: the script's later waits raise, so the mail is not
@@ -4138,6 +4141,9 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         try record_bash_verification(ev.arena, runner, args_json, result);
     }
     const out = try give_result(ev, runner, target, result, form);
+    if (std.mem.eql(u8, tool.name, "skill") and !result.failed and result.text.len > 0) {
+        try runner.skill_notes.append(runner.arena, try runner.arena.dupe(u8, result.text));
+    }
     if (discarded_write and !result.failed) {
         const call = runner.calls.items[runner.calls.items.len - 1 ..];
         call[0].discarded_write = true;
@@ -6220,6 +6226,19 @@ fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
     if (empty) return runner.filed;
     if (std.mem.find(u8, text, runner.filed[REPORT_FILED.len..]) != null) return text;
     return std.mem.concat(runner.arena, u8, &.{ text, "\n", runner.filed });
+}
+
+/// `text` with each successful `skill{...}` status line that is not already present: replaces
+/// empty or "(no output)" with the first note, otherwise appends on a new line.
+fn skill_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
+    if (runner.skill_notes.items.len == 0) return text;
+    var out = text;
+    for (runner.skill_notes.items) |note| {
+        if (std.mem.find(u8, out, note) != null) continue;
+        const empty = out.len == 0 or std.mem.eql(u8, out, "(no output)");
+        out = if (empty) note else try std.mem.concat(runner.arena, u8, &.{ out, "\n", note });
+    }
+    return out;
 }
 
 /// Waits read mail or one subagent at a time. Keep each tool result in the call summary.
@@ -8334,6 +8353,7 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
     text = try mail_note(runner, text);
     text = try report_note(runner, text);
+    text = try skill_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);
     if (runner.explore_block.len > 0) {

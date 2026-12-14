@@ -293,7 +293,11 @@ fn load(
         ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const prefix = if (by == .user) "" else "skill: ";
-            return failure(try arena.print("{s}cannot read the skill {s}", .{ prefix, name }));
+            const reason = if (err == error.FileNotFound) "file not found" else @errorName(err);
+            return failure(try arena.print(
+                "{s}cannot read the skill {s} ({s}): not loaded",
+                .{ prefix, name, reason },
+            ));
         };
         const full = try skills.load_text(arena, name, path, file);
         break :read if (state.dropped) try capped(arena, full, path) else full;
