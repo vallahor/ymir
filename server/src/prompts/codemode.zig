@@ -333,7 +333,7 @@ const SEARCH_LEAN_PRE =
 const SEARCH_LEAN_POST =
     " via paths=r.qid; context/expand/body return text, no qid). " ++
     "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / " ++
-    "git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, pull, fetch, " ++
+    "git.<verb>{dir?, flags?, ...} (status, diff, log, show, add, commit, push, pull, fetch, " ++
     "switch, branch, stash, restore, reset; git.log{limit=N}, signature(\"git\")); " ++
     "db{name=\"session\"|\"project\"|\"ymir\", " ++
     "schema=true|sql=...} (raw SQLite; call schema=true before writing SQL, never guess " ++
@@ -618,39 +618,39 @@ pub const DIRECT_PATTERNS_RO =
 
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
-    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
+    "- read{path|paths|qid,lines?={a,b},tail?,json?|jsonl?,symbol?|symbols?,outline?} -> " ++
     "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
-    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
+    "- grep{pattern|patterns,path?,glob?,regex?=true,context?,body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\",path?,where?," ++
     "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
-    "- edit (no mix): edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
-    "replace|before|after, edits?, seen?, force?} OR " ++
-    "edit{path|glob|paths|qid, steps={{find,with,regex?}}, expect=N}\n" ++
-    "- write{path, content}\n" ++
-    "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++
-    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, " ++
+    "- edit (no mix): edit{path,lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\"," ++
+    "replace|before|after,edits?,seen?,force?} OR " ++
+    "edit{path|glob|paths|qid,steps={{find,with,regex?}},expect=N}\n" ++
+    "- write{path,content}\n" ++
+    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
+    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, " ++
     "add{paths?|all?}, commit{message}, push, branch, switch, restore, reset\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
-    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
+    "- read{path|paths|qid,lines?={a,b},tail?,json?|jsonl?,symbol?|symbols?,outline?} -> " ++
     "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
-    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
+    "- grep{pattern|patterns,path?,glob?,regex?=true,context?,body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\",path?,where?," ++
     "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
-    "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++
-    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, branch\n" ++
+    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
+    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, branch\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++

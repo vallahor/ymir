@@ -823,7 +823,7 @@ test "codemode description: lean shrinks rendered bytes by 45-52% while keeping 
         "seen=\"lint\"|true",
         "only lines before earlier edits keep original numbers",
         "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?}",
-        "git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, pull, fetch",
+        "git.<verb>{dir?, flags?, ...} (status, diff, log, show, add, commit, push, pull, fetch",
         "MUST: use codemode built-ins and Lua 5.4 instead of shelling out in run{}",
         "not git in run{}",
         "Ymir: sessions, runs, events, messages, mail, plans, steps, backlog, decisions (of=)",
@@ -908,6 +908,7 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
     for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
+        try testing.expect(std.mem.find(u8, desc, "git.<verb>{dir?, flags?}:") != null);
         try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
         try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
         try testing.expect(

@@ -229,36 +229,44 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "diff --check, hunks (staged=true: index-only git diff --cached; hunks=true: patches; " ++
         "paths={\"src/a.c\"} scopes it). show=\"REV:PATH\" (from?:integer, symbols?:boolean); " ++
         "blame={path, from?, to?}|{path, symbol}; history={path, symbol, n?}.\n" ++
-        "Typed native verbs (all return {ok, exit, action, sha?, branch?, changed?, conflicts?, " ++
-        "items?, stdout, stderr, text}; policy-gated, no shell):\n" ++
-        "  Read: git.status{paths?}, git.diff{staged?, stat?, names?, hunks?, context?, " ++
-        "base?, rev?, range?, paths?}, " ++
-        "git.log{base?, rev?, range?, limit?, files?, grep?, author?, " ++
-        "since?, until?, stat?, paths?}, " ++
-        "git.show{spec?|rev?, path?, from?, stat?}, git.blame{path, from?, to?}, " ++
-        "git.rev_parse{ref?, short?, verify?, abbrev_ref?, top_level?}, " ++
-        "git.branches{all?, remotes?, limit?}, git.tags{pattern?, limit?}, " ++
-        "git.stashes{limit?}.\n" ++
-        "  Write: git.add{paths?|all?|update?}, " ++
-        "git.commit{message?, all?, amend?, allow_empty?, no_edit?, paths?}, " ++
+        "Typed native verbs (all accept dir?:string and flags?:string|string[] — closed " ++
+        "per-verb allowlist of boolean/mode CLI flags like {\"-A\"}, {\"--cached\",\"--stat\"}, " ++
+        "{\"-r\",\"-f\"}, {\"--hard\"}, policy-gated identically to typed fields; value-taking " ++
+        "flags use named fields; all return {ok, exit, action, sha?, branch?, changed?, " ++
+        "conflicts?, items?, stdout, stderr, text}; no shell):\n" ++
+        "  Read: git.status{paths?, untracked?=\"normal\"|\"all\"|\"no\", ignored?, flags?}, " ++
+        "git.diff{staged?, stat?, names?, hunks?, context?, ignore_space?, base?, rev?, " ++
+        "range?, paths?, flags?}, " ++
+        "git.log{base?, rev?, range?, limit?, files?, grep?, author?, since?, until?, " ++
+        "stat?, no_merges?, first_parent?, all?, pickaxe?, paths?, flags?}, " ++
+        "git.show{spec?|rev?, path?, paths?, from?, stat?, names?, hunks?, flags?}, " ++
+        "git.blame{path, from?, to?, rev?, ignore_space?, flags?}, " ++
+        "git.rev_parse{ref?, short?, verify?, abbrev_ref?, top_level?, flags?}, " ++
+        "git.branches{all?, remotes?, limit?, flags?}, git.tags{pattern?, limit?, flags?}, " ++
+        "git.stashes{limit?, flags?}.\n" ++
+        "  Write: git.add{paths?|all?|update?, flags?}, " ++
+        "git.commit{message?, all?, amend?, allow_empty?, no_edit?, no_verify?, paths?, " ++
+        "flags?}, " ++
         "git.cherry_pick{rev?|revs?, mode?=\"pick\"|\"abort\"|\"continue\"|\"skip\", " ++
-        "no_commit?}, git.merge{ref?, mode?=\"default\"|\"ff_only\"|\"no_ff\"|\"squash\"|" ++
-        "\"abort\"|\"continue\", ff_only?, message?}, " ++
-        "git.rebase{onto?, mode?=\"start\"|\"abort\"|\"continue\"|\"skip\", autostash?}, " ++
-        "git.switch{branch, create?, start_point?, detach?, force?}, " ++
+        "no_commit?, flags?}, git.merge{ref?, mode?=\"default\"|\"ff_only\"|\"no_ff\"|" ++
+        "\"squash\"|\"abort\"|\"continue\", ff_only?, message?, flags?}, " ++
+        "git.rebase{onto?, mode?=\"start\"|\"abort\"|\"continue\"|\"skip\", autostash?, " ++
+        "flags?}, " ++
+        "git.switch{branch, create?, start_point?, detach?, force?, flags?}, " ++
         "git.branch{action?=\"list\"|\"create\"|\"delete\"|\"rename\", " ++
-        "name?, new_name?, start_point?, all?, remotes?, limit?, force?}, " ++
+        "name?, new_name?, start_point?, all?, remotes?, limit?, force?, flags?}, " ++
         "git.tag{action?=\"list\"|\"create\"|\"delete\", name?, target?, message?, " ++
-        "pattern?, limit?, force?}, " ++
+        "pattern?, limit?, force?, flags?}, " ++
         "git.stash{action?=\"list\"|\"push\"|\"pop\"|\"apply\"|\"drop\"|\"show\", " ++
-        "message?, index?, paths?, include_untracked?, limit?}, " ++
-        "git.restore{paths, staged?, worktree?, source?}, " ++
-        "git.reset{mode?=\"mixed\"|\"soft\"|\"hard\"|\"merge\"|\"keep\", ref?, paths?}, " ++
-        "git.fetch{remote?, refspec?, prune?, tags?, all?}, " ++
-        "git.pull{remote?, branch?, rebase?, ff_only?}, " ++
+        "message?, index?, paths?, include_untracked?, keep_index?, staged?, limit?, flags?}, " ++
+        "git.restore{paths, staged?, worktree?, source?, flags?}, " ++
+        "git.reset{mode?=\"mixed\"|\"soft\"|\"hard\"|\"merge\"|\"keep\", ref?, paths?, flags?}, " ++
+        "git.fetch{remote?, refspec?, prune?, tags?, all?, flags?}, " ++
+        "git.pull{remote?, branch?, rebase?, ff_only?, flags?}, " ++
         "git.push{remote?, refspec?, mode?=\"normal\"|\"force_with_lease\"|\"tags\"|" ++
-        "\"delete\", set_upstream?}, " ++
-        "git.rm{paths, cached?, recursive?, force?}, git.mv{source, destination, force?}. " ++
+        "\"delete\", set_upstream?, flags?}, " ++
+        "git.rm{paths, cached?, recursive?, force?, flags?}, " ++
+        "git.mv{source, destination, force?, flags?}. " ++
         "Use signature(\"git.<verb>\") for full verb fields." },
     .{ "search", "search{query:string (q=, text=), in?:\"lessons\"|\"plans\"|\"reports\" or a list (all), " ++
         "limit?:integer (8; k=, n=)} -> {items={{source, path, line, title, snippet, " ++
