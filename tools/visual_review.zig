@@ -30,7 +30,7 @@ const TOFU_FIXTURE_JSON =
     \\      {"id": "i_1", "kind": "user_message", "status": "completed",
     \\        "data": {"text": "Main | \u2b21 test \u2318 \ud55c\uad6d\uc5b4 \u10d0"}},
     \\      {"id": "i_2", "kind": "agent_message", "status": "completed",
-    \\        "data": {"text": "Fallback: \u2b21 \u2318 \u2192\u2190 \u2211\u221e\u2248\nBox: \u250c\u2500\u2510 \u2514\u2500\u2518\nScripts: \ud55c\uad6d\uc5b4 \u65e5\u672c\u8a9e \u10d0\u10d1\u10d2"}}
+    \\        "data": {"text": "Fallback: \u2b21 \u2318 \u2192\u2190 \u2211\u221e \u250c\u2500\u2510 \u65e5\u672c\u8a9e"}}
     \\    ]
     \\  },
     \\  "diff": {"head": "main", "base": "main", "files": [
