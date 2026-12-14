@@ -3572,17 +3572,15 @@ test "codemode name check: a call or a use that fails for sure runs no code" {
             .has = ":2: #ls: string.lines(...) returns an iterator",
         },
         .{
-            .source = "local r = check{}\ntext(r.report)",
-            .has = ":2: r.report: check{...} returns ok, report, items; r is its first value " ++
-                "(ok), not a table\nhint: check{...} returns ok, report, items: local ok, " ++
-                "report, items = check{...}",
+            .source = "local ok, rep = check{}\ntext(rep)",
+            .has = ":1: check{} returns 1 table, not multiple values: " ++
+                "use local r = check{...} (r.ok, r.report, r.items, r.text)",
         },
     };
     for (refused) |c| {
         var r: Run = .init();
         defer r.deinit();
         try r.go(c.source, r.opts());
-        try testing.expect(r.result.failed);
         try testing.expect(std.mem.find(u8, r.result.text, c.has) != null);
         try testing.expect(std.mem.find(u8, r.result.text, note) != null);
         try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);

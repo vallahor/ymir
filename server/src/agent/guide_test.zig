@@ -1112,7 +1112,7 @@ test "guide: failed check that stopped a kept run keeps the line's head; the res
     );
     try testing.expect(std.mem.endsWith(u8, texts[0], "\nresume{run=\"r1\", code=[[do\nlocal m " ++
         "= mark{}\nedit{path=\"src/a.zig\", lines={2, 2}, replace=[=[<the " ++
-        "fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
+        "fix>]=]}\nlocal c = check{paths={\"src\"}}\nif not c.ok then text(c); " ++
         "text(read{path=\"src/a.zig\", lines={1, 11}}); revert(m); return " ++
         "end\nend]]}"));
 }
@@ -1610,11 +1610,10 @@ test "guide: C1 at a failed compile check, once per check; the same place again 
     try testing.expectEqualStrings("The verification failed at src/a.odin:3 after the edits of " ++
         "src/a.odin. " ++ GC_C1 ++ "\nlocal p = \"src/a.odin\"\nlocal m = mark{}\n" ++
         "edit{path=p, lines={3, 3}, replace=[=[<the fix>]=]}\n" ++
-        "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
+        "local c = check{paths={\"src\"}}\nif not c.ok then text(c); " ++
         "text(read{path=p, lines={1, 11}}); revert(m) return end\n" ++
         "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
         "if not r.ok then text(r) end" ++ GC_WHY, line);
-    // C1 shown for this check; a check gets no C4.
     line = try gc_batch(&guide, arena, context, &.{ GC_EDIT, try gc_check(arena, 7) });
     try testing.expect(has(line, "fix from this output") and !has(line, GC_C1) and
         !has(line, GC_C4));
@@ -1661,7 +1660,7 @@ test "guide: C1 fills one positional edits entry per failing line of the file th
         "edit{path=p, edits={\n" ++
         "  {lines={3, 3}, replace=[=[<the fix>]=]},\n" ++
         "  {lines={9, 9}, replace=[=[<the fix>]=]}}}\n" ++
-        "local ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
+        "local c = check{paths={\"src\"}}\nif not c.ok then text(c); " ++
         "text(read{path=p, lines={1, 14}}); revert(m) return end\n" ++
         "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
         "if not r.ok then text(r) end" ++ GC_WHY, line);
@@ -1847,8 +1846,8 @@ test "guide: C1 in a kept run's resume line; the guide line is its head alone; r
             "it before s3). If the fix changes only the lines the check names:"));
         try testing.expect(has(texts[0], "\nresume{run=\"r2\", code=[[do\nlocal m = mark{}\n" ++
             "edit{path=\"src/a.odin\", lines={3, 3}, " ++
-            "replace=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\n" ++
-            "if not ok then text(rep); text(read{path=\"src/a.odin\", lines={1, " ++
+            "replace=[=[<the fix>]=]}\nlocal c = check{paths={\"src\"}}\n" ++
+            "if not c.ok then text(c); text(read{path=\"src/a.odin\", lines={1, " ++
             "11}}); revert(m); return end\nend]]}\nnot_run[2]"));
         try testing.expect(!has(texts[0], "Repeat s2"));
     }

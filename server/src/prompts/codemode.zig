@@ -77,8 +77,8 @@ const HEAD_FAILURES_TOP =
     "CRITICAL: never replay writes that already ran. MUST: after a stopped script, patch it " ++
     "with resume{run=\"rN\", ...}; after a paused wait, send continue{run=\"rN\"} alone.\n" ++
     "Output: IMPORTANT: nothing prints unless you text(...)/print(...) it or return it. " ++
-    "IMPORTANT: local ok, report, items = check{paths?={...}} returns 3 values, not a " ++
-    "table: emit report, not only ok. Keep failures, completeness flags and log paths. " ++
+    "check{paths?={...}} -> {ok, report, items, text}: emit r.text, not only r.ok. " ++
+    "Keep failures, completeness flags and log paths. " ++
     "Process structured data in Lua; a truncated preview is not complete JSON; never repeat " ++
     "effects to recover output.\n\n";
 /// The mental model and the first-choice tool per intent (edit roles).
@@ -97,7 +97,7 @@ const WHEN_RO =
     "When -> tool (why):\n" ++
     WHEN_READS ++
     "  history of a line or symbol -> query{from=\"blame\"|\"symbol_history\"|\"git_churn\"}\n" ++
-    "  verify a claim -> local ok, report = check{paths={p}}, or tests{names={...}}\n";
+    "  verify a claim -> local r = check{paths={p}}; text(r), or tests{names={...}}\n";
 const WHEN_READS =
     "  you know the files -> read{paths={...}} whole, in one script (one round trip)\n" ++
     "  you know a name -> query{from=\"symbols\"|\"refs\"|\"callers\"} (AST rows, no noise)\n" ++
@@ -149,7 +149,7 @@ const HEAD_FAILURES_LEAN_TOP =
     "CRITICAL: never replay writes that already ran. MUST: patch a stopped script with " ++
     "resume{run=\"rN\", ...}; resume a paused wait with continue{run=\"rN\"} alone.\n" ++
     "Output: text()/print()/return prints; a silent script echoes the last call. " ++
-    "local ok, report, items = check{paths?={...}} returns 3 values: emit report, not only ok. " ++
+    "check{paths?={...}} -> {ok,report,items,text}: emit r.text, not only r.ok. " ++
     "Keep failures/logs; never repeat effects for output.\n\n";
 const WHEN_LEAN_READS =
     "  known files -> read{paths={...}} whole in one script (400 lines/file; read{path} 800)\n" ++
@@ -171,7 +171,7 @@ const WHEN_LEAN_RO =
     WHEN_LEAN_READS ++
     "  git / history -> git{} / git.<verb>{}, query{from=\"blame\"|\"commits\"} " ++
     "(not git in run{})\n" ++
-    "  verify -> local ok, report = check{paths={p}}; tests{names={...}}\n";
+    "  verify -> local r = check{paths={p}}; text(r); tests{names={...}}\n";
 const FILES_LEAN_READ =
     "  Files: MUST: batch every read the next step needs in one script; use lines={a,b} " ++
     "only past 800 lines. read{path, lines?, whole?, json?, jsonl?, tail?, match?, region?, " ++
@@ -250,14 +250,14 @@ const SEARCH_POST =
 const COMBOS_WRITE_1 =
     "Explore+edit+check: local q=query{from=\"symbols\",path=\"src\",where={name=\"foo\"}}; " ++
     "local p=q.rows[1].path; text(read{path=p,symbol=\"foo\"}); " ++
-    "edit{path=p,lines={a,b},replace=\"...\"}; local ok,r=check{paths={p}}; text(r)\n" ++
+    "edit{path=p,lines={a,b},replace=\"...\"}; text(check{paths={p}})\n" ++
     "Edit and check: local p=\"src/a.c\"; " ++
     "edit{path=p,edits={{lines={10,30},replace=\"...\"}," ++
-    "{line=50,after=\"...\"}}}; local ok,report=check{paths={p}}; text(report); " ++
-    "if not ok then return end; text(run{cmd=\"<test>\"})\n" ++
+    "{line=50,after=\"...\"}}}; local c=check{paths={p}}; text(c); " ++
+    "if not c.ok then return end; text(run{cmd=\"<test>\"})\n" ++
     "Multi-file edit+check: edit{path=\"src/a.c\",lines={1,5},replace=\"...\"}; " ++
     "edit{path=\"src/b.c\",line=10,after=\"...\"}; " ++
-    "local ok,report=check{paths={\"src/a.c\",\"src/b.c\"}}; text(report)\n";
+    "text(check{paths={\"src/a.c\",\"src/b.c\"}})\n";
 const COMBOS_MID =
     "Small projection: local r=query{from=\"refs\",path=\"src\",where={name=\"main\"}}; " ++
     "text(pick(r,{\"path\",\"line\"}))\n";
@@ -352,7 +352,7 @@ const SEARCH_LEAN_POST =
 const COMBOS_LEAN_RW =
     "Batch read + edit + check: text(read{paths={\"src/a.c\",\"src/b.c\"}}); " ++
     "edit{path=\"src/a.c\",lines={10,14},replace=\"...\"}; " ++
-    "local ok,report=check{paths={\"src/a.c\"}}; text(report)\n" ++
+    "text(check{paths={\"src/a.c\"}})\n" ++
     "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
     "text(read{paths=g.qid})\n" ++
     "Multi-file refactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold\\b]=]," ++
@@ -399,7 +399,7 @@ pub const DELEGATE_ORCHESTRATOR =
 pub const TAIL =
     "\n" ++
     "Coordination (implicit run/plan/step): " ++
-    "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|summarize{of=}|" ++
+    "subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=}|summarize{of=}|" ++
     "specialist{name=} -> {run,role,text}; " ++
     "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
     "workflow.start|resume|patch (signature(\"workflow\")).\n" ++
@@ -417,7 +417,7 @@ pub const MAIN_RESTRICTED_TAIL =
 pub const ORCHESTRATOR_TAIL =
     "\n" ++
     "Coordination (implicit run/plan/step/parent): " ++
-    "subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|summarize{of=}|" ++
+    "subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=}|summarize{of=}|" ++
     "specialist{name=} -> {run,role,text}; " ++
     "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
     "workflow.run|resume|patch (signature(\"workflow\")).\n" ++
@@ -495,7 +495,7 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "stat", "local s = stat{path=\"src/main.zig\"}; text(s.text)" },
     .{ "disk_free", "local d = disk_free{}; text(d.text)" },
     .{ "git", "text(git{paths={\"src/main.zig\"}, hunks=true})" },
-    .{ "check", "local ok, report = check{paths={\"src/main.zig\"}}; text(report)" },
+    .{ "check", "local r = check{paths={\"src/main.zig\"}}; text(r)" },
     .{ "tests", "local r = tests{names={\"my_test\"}}; text(r.text)" },
     .{ "steps", "text(steps{{name=\"check\", command=\"zig build check\"}})" },
     .{ "http", "local r = http{url=\"https://api.example.com/status\"}; text(r.text)" },
@@ -599,7 +599,7 @@ pub const DIRECT_PATTERNS_EDIT =
     "replace=\"...\"}; -- or edits={{lines={a,b}, replace=\"...\"}, ...}.\n" ++
     "- Confident Edit+Verify (lines already in context, or fresh from check{}/lint/compiler " ++
     "error -> pass seen=true, do not re-read): edit{path=p, lines={a,b}, replace=\"...\", " ++
-    "seen=true}; local ok, rep = check{paths={p}}; text(rep) -- skip check{} on docs/copy.\n" ++
+    "seen=true}; local r = check{paths={p}}; text(r) -- skip check{} on docs/copy.\n" ++
     "- Multi-file Replace+Test: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
     "with=\"new\"}}, expect=N}; local r = run{cmd=\"...\", expect=\"any\"}; text(r.tail).\n" ++
     "- Recover stopped script without replaying writes: resume{run=\"rN\", ...}.";
@@ -626,8 +626,8 @@ pub const DIRECT_CORE_EDIT =
     "- write{path, content}\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, branch, switch, " ++
     "restore, reset)\n" ++
-    "- local ok, rep, items = check{paths?={...}}\n" ++
-    "- local r = run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "- check{paths?={...}} -> {ok,report,items,text} (text-printable)\n" ++
+    "- run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/tests only; Lua uses .. and [=[...]=])";
 
 pub const DIRECT_CORE_RO =
@@ -639,8 +639,8 @@ pub const DIRECT_CORE_RO =
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
     "limit?} -> {rows,count,qid,text} (files column is path, not name)\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, branch)\n" ++
-    "- local ok, rep, items = check{paths?={...}}\n" ++
-    "- local r = run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "- check{paths?={...}} -> {ok,report,items,text} (text-printable)\n" ++
+    "- run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/tests only; Lua uses .. and [=[...]=])";
 
 pub const DIRECT_JIT =
@@ -648,7 +648,7 @@ pub const DIRECT_JIT =
     "expect, db, lessons).";
 
 pub const DIRECT_DELEGATE_MAIN =
-    "\nDelegation: subagent.code|fix|investigate|design|docs|review{of=}|eval{of=} " ++
+    "\nDelegation: subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=} " ++
     "(managed worktree; pass query={{clone=r.qid}} or name target paths in task).\n" ++
     "Multi-step/fan-out: workflow.start{name|code, args?}. Ask user only on costly " ++
     "ambiguity: ask_user{question=\"...\"}.\n" ++
@@ -659,7 +659,7 @@ pub const DIRECT_MAIN_RESTRICTED =
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\nDelegation: run children via workflow.run{name|code, args?} using subagent.<verb>{} " ++
-    "(pass query={{clone=r.qid}} or name paths in task; reviews go to subagent.review{of=}).\n" ++
+    "(pass query={{clone=r.qid}} or name paths in task; reviews go to subagent.review{of?=}).\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
     "wait{mail=true}.\n" ++
     "End work with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++

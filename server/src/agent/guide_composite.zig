@@ -183,8 +183,8 @@ fn c1(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
 fn write_c1(w: *Writer, state: *const State, fill: Fill) Writer.Error!void {
     try w.print("{s}\nlocal p = ", .{TEXT.get(.c1)});
     try quote(w, fill.path);
-    try w.print("\nlocal m = mark{{}}\nedit{{path=p, {s}}}\nlocal ok, rep = {s}\nif not " ++
-        "ok then text(rep); text(read{{path=p, lines={s}}}); revert(m) " ++
+    try w.print("\nlocal m = mark{{}}\nedit{{path=p, {s}}}\nlocal c = {s}\nif not " ++
+        "c.ok then text(c); text(read{{path=p, lines={s}}}); revert(m) " ++
         "return end\nlocal r = {s}\nif not r.ok then text(r) end", .{
         fill.edit,
         state.verify_call,
@@ -378,7 +378,7 @@ fn write_resume_code(w: *Writer, state: *const State, fill: Fill) Writer.Error!v
     try w.writeAll("local m = mark{}\nedit{path=");
     try quote(w, fill.path);
     try w.print(
-        ", {s}}}\nlocal ok, rep = {s}\nif not ok then text(rep); text(read{{path=",
+        ", {s}}}\nlocal c = {s}\nif not c.ok then text(c); text(read{{path=",
         .{ fill.edit, state.verify_call },
     );
     try quote(w, fill.path);
@@ -628,7 +628,7 @@ test "guide composite: C1 fills the failing lines of a failed check, once, and n
     try testing.expectEqualStrings(comptime TEXT.get(.c1) ++ "\nlocal p = \"src/a.zig\"\nlocal " ++
         "m = mark{}\nedit{path=p, edits={\n  {lines={2, 2}, " ++
         "replace=[=[<the fix>]=]},\n  {lines={3, 3}, replace=[=[<the " ++
-        "fix>]=]}}}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); " ++
+        "fix>]=]}}}\nlocal c = check{paths={\"src\"}}\nif not c.ok then text(c); " ++
         "text(read{path=p, lines={1, 11}}); revert(m) return end\nlocal r = " ++
         "steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r) end", text);
     try testing.expectEqualStrings(
@@ -772,7 +772,7 @@ test "guide composite: a failed check that stopped a kept run gets C1 in its res
     try testing.expectEqualStrings("other", texts[0]);
     try testing.expectEqualStrings("head\n" ++ RESUME_LINE ++ "\nresume{run=\"r1\", " ++
         "code=[[do\nlocal m = mark{}\nedit{path=\"src/a.zig\", lines={2, 2}, " ++
-        "replace=[=[<the fix>]=]}\nlocal ok, rep = check{}\nif not ok then text(rep); " ++
+        "replace=[=[<the fix>]=]}\nlocal c = check{}\nif not c.ok then text(c); " ++
         "text(read{path=\"src/a.zig\", lines={1, 11}}); revert(m); return " ++
         "end\nend]]}\ntail", texts[1]);
     // C1 is shown for this check now.

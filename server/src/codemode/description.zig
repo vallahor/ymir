@@ -394,9 +394,8 @@ test "reference: codemode payload failure contract" {
             "but admission/refusal still raises",
         "check/tests/headless can return diagnostics/test failures without " ++
             "raising: inspect results before dependent actions",
-        "local ok, report, items = check{paths?={...}} returns 3 values (NOT a table): " ++
-            "emit report, not only ok",
-        "Positional edits use inclusive line numbers from read{};",
+        "check{paths?={...}} -> {ok, report, items, text}: " ++
+            "emit r.text, not only r.ok",
         "catch independent read-only misses with pcall; never replay earlier " ++
             "writes",
         "read{path, lines?={a,b}|{{a,b}}, offset?, limit?, whole?, json?, jsonl?, " ++
@@ -838,9 +837,8 @@ test "codemode description: lean shrinks rendered bytes by 45-52% while keeping 
         "continue{run=\"rN\"}",
         "a silent script echoes the last call",
         "read{path, symbol=\"name\"|symbols={...}}",
-        "local ok, report, items = check{paths?={...}} returns 3 values",
-        "emit report, not only ok",
-        "query={{clone=r.qid}}",
+        "check{paths?={...}} -> {ok,report,items,text}",
+        "emit r.text, not only r.ok",
         "workflow.start{",
         "help(\"query\")",
         "signature(\"git\")",

@@ -2912,12 +2912,13 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     } else if (is_table(ev, t) and at(ev, t.u.t, 1).kind != .nil) {
         const why = "check: every argument needs a name, as in {path=\"a\", lines={1, 10}}; " ++
             "a value without name= was given";
-        return lib.ret3(
-            ev,
-            value.FALSE,
-            try value.str_copy(&ev.o, ev.arena, why),
-            value.table_value(try new_list(ev)),
-        );
+        const why_val = try value.str_copy(&ev.o, ev.arena, why);
+        const err_tbl = try new_table(ev);
+        try put(ev, err_tbl, "ok", value.FALSE);
+        try put(ev, err_tbl, "report", why_val);
+        try put(ev, err_tbl, "text", why_val);
+        try put(ev, err_tbl, "items", value.table_value(try new_list(ev)));
+        return lib.ret1(ev, text_result(ev, err_tbl));
     }
     if (is_table(ev, t)) {
         const named = try c.named(t);
@@ -2974,7 +2975,12 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         .exit = if (ok) 0 else 1,
         .ran = true,
     });
-    return lib.ret3(ev, bool_value(ok), report_value, items);
+    const out = try new_table(ev);
+    try put(ev, out, "ok", bool_value(ok));
+    try put(ev, out, "report", report_value);
+    try put(ev, out, "text", report_value);
+    try put(ev, out, "items", items);
+    return lib.ret1(ev, text_result(ev, out));
 }
 
 /// The items of a check report as a list of tables.

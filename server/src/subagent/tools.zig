@@ -1531,11 +1531,12 @@ fn start_with_options(
             .failed = true,
         };
     }
-    const target: ?Run = if (args.of.len != 0)
+    const workspace_review = task_kind == .review and is_workspace_review_of(args.of);
+    const target: ?Run = if (args.of.len != 0 and !workspace_review)
         try db_module.run_get(coordinator.db, arena, args.of)
     else
         null;
-    if (args.of.len != 0) {
+    if (args.of.len != 0 and !workspace_review) {
         if (target) |of_run| {
             const of_verb: input_check.StartVerb = start_verb orelse .review;
             if (!try coordinator.of_in_caller_tree(arena, args.of)) {
@@ -1716,7 +1717,7 @@ fn start_with_options(
         built.task
     else if (sum_built) |built|
         built.task
-    else if (args.of.len != 0)
+    else if (args.of.len != 0 and !workspace_review)
         try coordinator.reviewer_task(
             arena,
             effective_task,
@@ -1989,6 +1990,26 @@ fn eval_string_list(
         if (trimmed.len > 0) try out.append(arena, trimmed);
     }
     return .{ .items = out.items };
+}
+
+const WorkspaceReviewTarget = enum {
+    diff,
+    worktree,
+    workspace,
+    uncommitted,
+    changes,
+    head,
+    @"uncommitted changes",
+    @"working tree",
+    @"local changes",
+};
+
+fn is_workspace_review_of(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len > 32) return false;
+    var buf: [32]u8 = undefined;
+    for (trimmed, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+    return std.meta.stringToEnum(WorkspaceReviewTarget, buf[0..trimmed.len]) != null;
 }
 
 fn is_accept_heading(line: []const u8) ?[]const u8 {

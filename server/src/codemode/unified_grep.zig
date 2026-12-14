@@ -444,7 +444,7 @@ pub fn execute(
     const max_rows = resolve_max_rows(mode, req.max);
     const out_budget = resolve_output_budget(ctx);
 
-    // Pre-validate regex before walking so an invalid explicit regex fails fast even on empty trees.
+    // Pre-validate regex before walking so an invalid explicit regex fails fast on empty trees.
     // When `regex` was omitted (implicit default), fall back to literal matching with a note.
     const scratch_gpa = ctx.scratch_gpa orelse arena;
     var regex_cache: regex.Cache = .init(scratch_gpa);
@@ -467,7 +467,12 @@ pub fn execute(
         }
     } else if (mode != .files and effective_req.regex) {
         const ic = resolve_ignore_case(effective_req.case, effective_req.pattern.?);
-        validate_regex(scratch_gpa, effective_req.pattern.?, ic, &regex_cache) catch |err| switch (err) {
+        validate_regex(
+            scratch_gpa,
+            effective_req.pattern.?,
+            ic,
+            &regex_cache,
+        ) catch |err| switch (err) {
             error.InvalidRegex => if (!effective_req.regex_explicit) {
                 effective_req.regex = false;
                 regex_fallback = true;
@@ -2741,7 +2746,9 @@ test "unified_grep: implicit invalid regex falls back to literal; explicit regex
     try testing.expect(!implicit.regex_explicit);
     const res = try execute(arena, &ctx, implicit);
     try testing.expectEqual(@as(u32, 1), res.total);
-    try testing.expect(std.mem.startsWith(u8, res.text, "note: invalid regex, searched literally\n"));
+    try testing.expect(
+        std.mem.startsWith(u8, res.text, "note: invalid regex, searched literally\n"),
+    );
 
     // Explicit regex=true still fails with InvalidRegex.
     const explicit = try parse_request_json(arena, "{\"pattern\":\"apply_api(\",\"regex\":true}");

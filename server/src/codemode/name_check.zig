@@ -6,7 +6,7 @@
 //!     engine refuses;
 //!   - `local x = lines(...)` (or string.lines, string.gmatch, re.gmatch), then `#x` or `x[i]`:
 //!     x is an iterator, not a table;
-//!   - `local x = check{...}`, then `x.field`: x is the first value.
+//!   - multi-return unpacking or known-wrong field aliases on single-return built-ins.
 //! A script that makes globals at run time (_G, _ENV, load) gets no global-name check. Calls
 //! under pcall and xpcall are skipped, as is a local assigned again.
 const std = @import("std");
@@ -158,33 +158,13 @@ pub const PRE_CHECK_NOTE = "no code ran: the check before the run found it";
 /// The calls that return an iterator (a function), not a table.
 const Maker = enum { lines, @"string.lines", @"string.gmatch", @"re.gmatch" };
 
-/// The helpers whose first value is a boolean or a number, with the names of their values.
-const Helper = enum {
-    check,
-
-    const ResultField = enum {
-        ok,
-        report,
-        items,
-
-        fn binding(field: ResultField) []const u8 {
-            return @tagName(field);
-        }
-    };
-
-    fn values(helper: Helper) []const ResultField {
-        return switch (helper) {
-            .check => &.{ .ok, .report, .items },
-        };
-    }
-};
-
 /// Built-in bare globals that return a single value (table or string), not multiple values.
 const SingleReturn = enum {
     run,
     read,
     grep,
     query,
+    check,
     tests,
     git,
     edit,
@@ -215,6 +195,7 @@ const SingleReturn = enum {
             .read => "r.path, r.first, r.last, r.total, r.lines, r.text|items",
             .grep => "r.rows, r.paths, r.qid, r.total, r.text",
             .query => "r.rows, r.count, r.more, r.qid, r.text",
+            .check => "r.ok, r.report, r.items, r.text",
             .tests => "r.ok, r.passed, r.ran, r.cached, r.failed, " ++
                 "r.failures, r.leaks, r.log, r.text",
             else => null,
@@ -239,6 +220,10 @@ const SingleReturn = enum {
                 enum { results, items, files, data, total },
                 field,
             ) != null) "{rows, count, more, qid, text}" else null,
+            .check => if (std.meta.stringToEnum(
+                enum { output, stdout, stderr, errors, diagnostics },
+                field,
+            ) != null) "{ok, report, items, text}" else null,
             .tests => if (std.meta.stringToEnum(
                 enum { output, stdout, report, tail },
                 field,
@@ -547,12 +532,6 @@ fn local_use(
     if (callee.kind == .global) {
         const name = tree.name_text(callee.name);
         if (defined.has(name)) return null;
-        if (std.meta.stringToEnum(Helper, name)) |helper| return helper_use(
-            arena,
-            tree,
-            variable,
-            helper,
-        );
         if (std.meta.stringToEnum(SingleReturn, name)) |builtin| {
             if (try field_alias_use(arena, tree, variable, builtin, protected)) |problem| {
                 return problem;
@@ -719,63 +698,6 @@ fn iterator_use(
     return null;
 }
 
-/// The first `x.field` of a helper's first value.
-fn helper_use(
-    arena: Allocator,
-    tree: *const Ast,
-    variable: u32,
-    helper: Helper,
-) Allocator.Error!?[]const u8 {
-    const x = tree.name_text(tree.vars.items[variable].name);
-    const kinds = tree.nodes.items(.kind);
-    for (kinds, 0..) |kind, index| {
-        const node = tree.full(@intCast(index));
-        if (kind != .index or !reads(tree, node.a, variable) or node.v == 0) continue;
-        const result_fields = helper.values();
-        // check's run-time hint: report is text, not a table
-        var hint: []const u8 = switch (helper) {
-            .check => try hint_module.hint_for(
-                arena,
-                tree.source,
-                "attempt to index a boolean value",
-                &.{},
-            ),
-        };
-        if (hint.len == 0) {
-            // a value named text would hide the text() function: the fix names it out
-            var names: std.ArrayList(u8) = .empty;
-            for (result_fields, 0..) |name, i| {
-                if (i > 0) try names.appendSlice(arena, ", ");
-                try names.appendSlice(arena, name.binding());
-            }
-            const last = result_fields[result_fields.len - 1];
-            const format =
-                "take the values apart: local {s} = {t}{{...}}; then use them by name (text({s})).";
-            hint = try arena.print(format, .{ names.items, helper, last.binding() });
-        }
-        var field_names: [std.enums.values(Helper.ResultField).len][]const u8 = undefined;
-        for (result_fields, field_names[0..result_fields.len]) |field, *name| {
-            name.* = @tagName(field);
-        }
-        const values = field_names[0..result_fields.len];
-        return try arena.print(
-            "[string \"codemode\"]:{d}: {s}.{s}: {t}{{...}} returns {s}; {s} is its first value " ++
-                "({s}), not a table\nhint: {s}",
-            .{
-                node.line,
-                x,
-                tree.str_text(@intCast(node.v)),
-                helper,
-                try std.mem.join(arena, ", ", values),
-                x,
-                values[0],
-                hint,
-            },
-        );
-    }
-    return null;
-}
-
 const testing = std.testing;
 const Parser = @import("../lua/parser.zig");
 
@@ -815,12 +737,16 @@ test "codemode name_check: multi-return unpacking of single-return built-ins" {
     try testing.expect(std.mem.find(u8, r4, "help() returns 1 string") != null);
     const r5 = (try test_check_source(arena, &parser, "local a, b = subagent.list{}")).?;
     try testing.expect(std.mem.find(u8, r5, "subagent.list{} returns 1 table") != null);
+    const r6 = (try test_check_source(arena, &parser, "local ok, rep = check{}")).?;
+    try testing.expect(
+        std.mem.find(u8, r6, "check{} returns 1 table, not multiple values") != null,
+    );
 
-    // Allowed: single target, multi-return check{}, pcall, and shadowed globals.
+    // Allowed: single target, pcall, and shadowed globals.
     try testing.expectEqual(@as(?[]const u8, null), try test_check_source(
         arena,
         &parser,
-        "local r = run{cmd='x'} local ok, rep = check{} local ok2, res = pcall(run, {cmd='x'})",
+        "local r = run{cmd='x'} local c = check{} local ok2, res = pcall(run, {cmd='x'})",
     ));
     try testing.expectEqual(@as(?[]const u8, null), try test_check_source(
         arena,
@@ -861,6 +787,11 @@ test "codemode name_check: known-wrong alias field reads on single-return locals
         u8,
         (try test_check_source(arena, &parser, "local t = tests{}; text(t.output)")).?,
         "t.output: tests{} result has no field 'output'",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try test_check_source(arena, &parser, "local c = check{}; text(c.stdout)")).?,
+        "c.stdout: check{} result has no field 'stdout'",
     ) != null);
 
     // Allowed: valid fields, method calls, reassigned locals, pcall-protected reads.

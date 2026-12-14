@@ -1465,9 +1465,8 @@ test "codemode hint: a field of check's boolean" {
         "local r = check{paths={'a'}}\ntext(r.text)",
         "[string \"codemode\"]:2: attempt to index a boolean value (local 'r')",
         &.{},
-        "check{...} returns ok, report, items: local ok, report, items = check{...}; " ++
-            "text(report); text(items). report is text, not a table; tests{...} returns one " ++
-            "table with ok, text, failures and leaks.",
+        "check{...} returns one table {ok, report, items, text}: local r = check{...}; " ++
+            "text(r); if not r.ok then ... end.",
     );
 }
 
@@ -1486,15 +1485,14 @@ test "codemode hint: a boolean joined to text" {
         "local ok = check{paths={'a'}}\ntext('x: ' .. ok)",
         "[string \"codemode\"]:2: attempt to concatenate a boolean value (local 'ok')",
         &.{},
-        "a boolean joins text with .. (\"ok=\" .. ok); this error means a nil: a call that " ++
-            "returns ok first (local ok, out = check{...}) gives the text second.",
+        "a boolean joins text with .. (\"ok=\" .. ok); this error means a nil: check the " ++
+            "table fields (r.text / r.report) instead of unpacking multiple values.",
     );
 }
 
 fn global_msg(comptime name: []const u8) []const u8 {
     return "[string \"codemode\"]:1: attempt to call a nil value (global '" ++ name ++ "')";
 }
-
 test "codemode hint: an unknown global of other languages" {
     try expect_hint(
         "append(t, 1)",

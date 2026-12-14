@@ -118,14 +118,13 @@ pub const codemode = struct {
             "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.",
         .for_in_table = "a for-in loop takes an iterator, not a table: for _, v in " ++
             "ipairs(list) do (a list) or for k, v in pairs(t) do (keys).",
-        .check_returns_tuple = "check{...} returns ok, report, items: local ok, report, " ++
-            "items = check{...}; text(report); text(items). report is text, not a table; " ++
-            "tests{...} returns one table with ok, text, failures and leaks.",
+        .check_returns_tuple = "check{...} returns one table {ok, report, items, text}: " ++
+            "local r = check{...}; text(r); if not r.ok then ... end.",
         .string_lines_single_value = "string.lines(s) gives one value per line: for l in " ++
             "string.lines(s) do ... end (count lines with your own n = n + 1).",
         .concat_boolean = "a boolean joins text with .. (\"ok=\" .. ok); this error means " ++
-            "a nil: a call that returns ok first (local ok, out = check{...}) gives the " ++
-            "text second.",
+            "a nil: check the table fields (r.text / r.report) instead of unpacking " ++
+            "multiple values.",
     });
     pub const SPLIT_HINT =
         "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or " ++

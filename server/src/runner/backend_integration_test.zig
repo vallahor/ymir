@@ -1276,7 +1276,7 @@ test "backend_integration: subagent pushed mail delivers as steer on claude-code
         _ = try driver.agent().steer(.{ .text = "[ymir disk] 14.0 GiB free" });
 
         // Zero session/cancel sent, zero child restarts; all notices queued for turn_end
-        // without triggering `steer_pending()` (which reserves wait interruption for urgent steers).
+        // without triggering `steer_pending()` (reserved for urgent wait interrupts).
         try testing.expectEqual(lines_before, fake_child.written.items.len);
         try testing.expectEqual(starts_before, fake_child.start_count);
         try testing.expectEqual(@as(usize, 3), driver.session.steer_queue_len());

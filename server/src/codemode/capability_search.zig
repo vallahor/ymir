@@ -191,10 +191,9 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "check",
         .kind = .builtin,
         .summary = "Run fast compile and static diagnostics on edited paths.",
-        .signature = "check{paths?} -> ok, report, items",
-        .example = "local ok, report, items = check{paths={\"src/a.zig\"}}; text(report)",
+        .signature = "check{paths?} -> {ok, report, items, text}",
+        .example = "local r = check{paths={\"src/a.zig\"}}; text(r)",
         .tags = &.{ "compile", "lint", "diagnostics", "typecheck", "verify" },
-        .args = &.{"paths"},
     },
     .{
         .name = "tests",

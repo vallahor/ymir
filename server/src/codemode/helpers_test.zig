@@ -1289,7 +1289,7 @@ test "codemode helpers: a clean check after a change ends with the check pass li
         .checks = .{ .io = testing.io },
         .outcome_changed = &changed,
     };
-    const check = "local ok, rep = check{paths={'p.txt'}}; assert(ok, rep); text(rep)";
+    const check = "local r = check{paths={'p.txt'}}; assert(r.ok, r.report); text(r)";
     const line = "\nPassed after the last change: this check does not need to run again. " ++
         "A compile check is not the tests.";
     // No change in the session yet: no line.
@@ -1313,7 +1313,7 @@ test "codemode helpers: a clean check after a change ends with the check pass li
     const quiet = try codemode.run(testing.allocator, arena, fake.catalog(), check, off);
     try testing.expectEqualStrings("ok", quiet.text);
     // A failed check gets the source around the place it names; without the ctx piece, none.
-    const failing = "local ok, rep = check{paths={'src/a.txt'}}; assert(not ok); text(rep)";
+    const failing = "local r = check{paths={'src/a.txt'}}; assert(not r.ok); text(r)";
     const failed = try codemode.run(testing.allocator, arena, fake.catalog(), failing, options);
     try testing.expect(std.mem.startsWith(u8, failed.text, "src/a.txt:12:3: error: bad thing"));
     try testing.expect(
@@ -1348,7 +1348,7 @@ test "codemode helpers: a failed check finds its source through a linked or uncl
     };
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena, .tools = &WRITE_TOOLS };
-    const failing = "local ok, rep = check{paths={'src/a.txt'}}; assert(not ok); text(rep)";
+    const failing = "local r = check{paths={'src/a.txt'}}; assert(not r.ok); text(r)";
     for (roots) |root| {
         errdefer std.debug.print("root: {s}\n", .{root});
         const options: codemode.Options = .{
@@ -1367,7 +1367,7 @@ test "codemode helpers: a failed check finds its source through a linked or uncl
 test "codemode helpers: a bash that changes the tree, in git or not, gives the check pass line" {
     const line = "\nPassed after the last change: this check does not need to run again. " ++
         "A compile check is not the tests.";
-    const check = " local ok, rep = check{paths={'p.txt'}}; assert(ok, rep); text(rep)";
+    const check = " local r = check{paths={'p.txt'}}; assert(r.ok, r.report); text(r)";
     for ([_]bool{ true, false }) |in_git| {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
@@ -2032,38 +2032,38 @@ test "codemode helpers: check runs the check tool, the others say they are not a
                 "test_run {\"action\":\"command\",\"kind\":\"headless\"}\n",
         },
         .{
-            .source = "local ok, t, items = check{paths={'a.zig'}} " ++
-                "return tostring(ok)..' '..t..' '..#items",
-            .text = CHECK_MISS ++ "false 1 error 1",
+            .source = "local r = check{paths={'a.zig'}} " ++
+                "return tostring(r.ok)..' '..r.report..' '..#r.items",
+            .text = "false 1 error 1",
             .calls = "check {\"paths\":[\"a.zig\"]}\n",
         },
         .{
-            .source = "local ok = check('a.zig') return tostring(ok)",
-            .text = CHECK_MISS ++ "false",
+            .source = "local r = check('a.zig') return tostring(r.ok)",
+            .text = "false",
             .calls = "check {\"paths\":[\"a.zig\"]}\n",
         },
         .{
-            .source = "local ok = check{path='a.zig'} return tostring(ok)",
-            .text = CHECK_MISS ++ "false",
+            .source = "local r = check{path='a.zig'} return tostring(r.ok)",
+            .text = "false",
             .calls = "check {\"paths\":[\"a.zig\"]}\n",
         },
         .{
-            .source = "local ok = check{path={'a.zig', 'b.zig'}} return tostring(ok)",
-            .text = CHECK_MISS ++ "false",
+            .source = "local r = check{path={'a.zig', 'b.zig'}} return tostring(r.ok)",
+            .text = "false",
             .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
         },
         .{
-            .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)",
-            .text = CHECK_MISS ++ "false",
+            .source = "local r = check{'a.zig', 'b.zig'} return tostring(r.ok)",
+            .text = "false",
             .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
         },
         .{
-            .source = "return select(2, check(5))",
+            .source = "return check(5).report",
             .text = CHECK_MISS ++ "check 5",
             .calls = "check 5\n",
         },
         .{
-            .source = "return select(2, check(true))",
+            .source = "return check(true).report",
             .text = CHECK_MISS ++ "check true",
             .calls = "check true\n",
         },

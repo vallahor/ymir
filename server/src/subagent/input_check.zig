@@ -51,8 +51,8 @@ pub const StartVerb = enum {
                 @tagName(tag) ++ "{task, accept, query|query_skip}",
             inline .investigate, .design => |tag| "subagent." ++ @tagName(tag) ++
                 "{task, query|query_skip}",
-            inline .review, .eval => |tag| "subagent." ++ @tagName(tag) ++
-                "{task, of, query|query_skip}",
+            .review => "subagent.review{task, of?, query|query_skip}",
+            .eval => "subagent.eval{task, of, query|query_skip}",
             inline .integrate, .rework => |tag| "subagent." ++ @tagName(tag) ++
                 "{task, of, accept, query|query_skip}",
             .summarize => "subagent.summarize{task|of, audience?, scope?}",
@@ -77,8 +77,8 @@ pub const StartVerb = enum {
 
     fn requires_of(verb: StartVerb) bool {
         return switch (verb) {
-            .review, .eval, .integrate, .rework => true,
-            .summarize, .code, .fix, .investigate, .design, .docs, .specialist => false,
+            .eval, .integrate, .rework => true,
+            .review, .summarize, .code, .fix, .investigate, .design, .docs, .specialist => false,
             .repro, .bench, .cleanup => false,
         };
     }
@@ -572,7 +572,7 @@ test "input_check: refusal_text gives one exact text per refusal" {
         "subagent.review: of is required: of=\"<child_id>\" reviews a finished child run. " ++
             "To review main-checkout changes without a child, use " ++
             "subagent.investigate{task=...}. " ++
-            "Form: subagent.review{task, of, query|query_skip}.",
+            "Form: subagent.review{task, of?, query|query_skip}.",
         .{ .refusal = .missing_field, .verb = .review, .field = "of", .allowed = "\"<run id>\"" },
     );
     try expect_text(
@@ -635,6 +635,7 @@ test "input_check: valid inputs pass for each verb shape" {
     );
     try fixture.expect_ok(.investigate, "{\"task\":\"t\",\"query\":[{\"clone\":\"q1-aa\"}]}");
     try fixture.expect_ok(.review, "{\"task\":\"t\",\"of\":\"yw_1\",\"query_skip\":\"diff\"}");
+    try fixture.expect_ok(.review, "{\"task\":\"t\",\"query_skip\":\"uncommitted diff\"}");
     try fixture.expect_ok(
         .summarize,
         "{\"of\":\"yw_1\",\"audience\":\"user\",\"scope\":\"project\"}",
@@ -772,12 +773,6 @@ test "input_check: missing_field refuses a missing of and a missing specialist n
     var fixture: Fixture = .init();
     defer fixture.deinit();
     try fixture.expect_refusal(
-        .review,
-        "{\"task\":\"t\",\"query_skip\":\"k\"}",
-        .missing_field,
-        "of",
-    );
-    try fixture.expect_refusal(
         .eval,
         "{\"task\":\"t\",\"of\":\" \",\"query_skip\":\"k\"}",
         .missing_field,
@@ -793,7 +788,7 @@ test "input_check: missing_field refuses a missing of and a missing specialist n
         .missing_field,
         "name",
     );
-    const detail = (try fixture.check(.review, "{\"task\":\"t\"}", .{})).?;
+    const detail = (try fixture.check(.eval, "{\"task\":\"t\"}", .{})).?;
     try testing.expectEqualStrings("\"<run id>\"", detail.allowed);
     try fixture.expect_ok(.integrate, "{\"task\":\"t\",\"of\":\"y\",\"accept\":[\"c\"]," ++
         "\"query_skip\":\"k\"}");

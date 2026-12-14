@@ -153,8 +153,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "page without saving the cursor. When cut=true, call changes{} again to continue." },
     .{ "claim", "claim{paths:string[], priority?:integer} -> true; a busy path raises its \"busy: " ++
         "...\" line, so the edit after it never runs." },
-    .{ "check", "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = " ++
-        "check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, " ++
+    .{ "check", "check{paths?:string[]} -> {ok, report, items, text} (text-printable): " ++
+        "ok:boolean (true when clean), report/text:string, items:{path, line, " ++
         "col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the " ++
         "enclosing definition of an error; source: the checker); " ++
         "diagnostics do not raise." },
@@ -1218,7 +1218,8 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "check",
         \\[
-        \\    {"mode":"values","shape":"values","values":[{"name":"ok","type":"boolean"},{"name":"report","type":"string"},{"item":{"optional":["col","symbol","symbol_kind","signature","source"],"required":["path","line","severity","message"]},"name":"items","type":"table[]"}],"when":"always"}
+        \\    {"mode":"data","optional":[],"required":["ok","report","items","text"],
+        \\     "shape":"table","when":"always"}
         \\]
     },
     .{
