@@ -866,6 +866,7 @@ pub const Agent = struct {
         compact: ?*const fn (
             context: *anyopaque,
             arena: std.mem.Allocator,
+            instructions: []const u8,
         ) error{OutOfMemory}!Compact = null,
     };
 
@@ -914,8 +915,16 @@ pub const Agent = struct {
     }
 
     pub fn compact(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}!Compact {
+        return agent.compact_with(arena, "");
+    }
+
+    pub fn compact_with(
+        agent: Agent,
+        arena: std.mem.Allocator,
+        instructions: []const u8,
+    ) error{OutOfMemory}!Compact {
         const compact_fn = agent.vtable.compact orelse return .none;
-        return compact_fn(agent.context, arena);
+        return compact_fn(agent.context, arena, instructions);
     }
 
     pub fn stats(agent: Agent) Stats {

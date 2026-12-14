@@ -96,8 +96,14 @@ pub const Side = enum {
 /// Why a fork was not written: a refusal before any file, or a failed step.
 pub const ForkError = store.OpenError || oracle_seed.WriteError || std.Io.Writer.Error ||
     std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError ||
-    error{ NoSource, TargetExists, FolderExists, BadPathName, SettingsCopyFailed };
-
+    error{
+        NoSource,
+        TargetExists,
+        FolderExists,
+        BadPathName,
+        SettingsCopyFailed,
+        BeforeItemNotFound,
+    };
 /// The end of a fork job on the pool.
 pub const ForkOutcome = union(enum) { written, failed: ForkError };
 
@@ -124,6 +130,8 @@ pub const ForkJob = struct {
     cwd: []const u8 = "",
     /// The request's title; empty: the parent's.
     title: []const u8 = "",
+    /// Empty: whole history; non-empty: truncate at the earliest event of this item.
+    before_item: []const u8 = "",
     dir: []const u8 = "",
     from: [:0]const u8 = "",
     to: [:0]const u8 = "",
@@ -662,11 +670,11 @@ fn publish(h: *Host, job: *SnapshotJob) void {
 
 // Forks.
 
-/// session/fork {session, root?, side?, seed?, cwd?, title?}: a new session from the history of
-/// `session` (fork, btw), or for side oracle one whose history is the capture with id `seed`
-/// (main's current one), written off the loop before its runner starts. `before_item` "" is the
-/// whole history, as no `before_item`; another
-/// value and `through_turn` are not served yet.
+/// session/fork {session, root?, side?, seed?, before_item?, cwd?, title?}: a new session from
+/// the history of `session` (fork, btw), or for side oracle one whose history is the capture with
+/// id `seed` (main's current one), written off the loop before its runner starts. `before_item`
+/// "" is the whole history, as no `before_item`; a non-empty `before_item` truncates the forked
+/// history before that item. `through_turn` is not served yet.
 pub fn fork(
     h: *Host,
     ref: Ref,
@@ -685,18 +693,22 @@ pub fn fork(
         host.reply_error(h, ref, id, .invalid_params, "seed: only and always with side oracle");
         return;
     }
-    if (members_module.find(params, "before_item")) |member| {
-        const empty = member.kind == .string and std.mem.eql(u8, member.value, "\"\"");
-        if (!empty) {
-            host.reply_error(h, ref, id, .invalid_params, "before_item: not served yet");
+    const before_item: []const u8 = if (members_module.find(params, "before_item")) |member| blk: {
+        if (member.kind == .null) break :blk "";
+        if (member.kind != .string) {
+            host.reply_error(h, ref, id, .invalid_params, "before_item: expected a string");
             return;
         }
+        break :blk host.string_member(h, params, "before_item") orelse "";
+    } else "";
+    if (side == .oracle and before_item.len > 0) {
+        host.reply_error(h, ref, id, .invalid_params, "before_item: not valid with side oracle");
+        return;
     }
     if (members_module.find(params, "through_turn") != null) {
         host.reply_error(h, ref, id, .invalid_params, "through_turn: not served yet");
         return;
     }
-    // The parent in the named project, else in any the host knows; the fork goes to the
     // named one.
     const from_index = host.session_project(
         h,
@@ -729,6 +741,7 @@ pub fn fork(
         .from_index = from_index,
         .cwd = host.work_dir(h, params, h.projects.items[index].root),
         .title = host.string_member(h, params, "title") orelse "",
+        .before_item = before_item,
         .generation = capture.generation,
         .row = capture.row,
     });
@@ -744,10 +757,11 @@ const ForkOrder = struct {
     cwd: []const u8,
     /// Empty: the parent's title.
     title: []const u8,
+    /// Empty: whole history.
+    before_item: []const u8 = "",
     generation: u32 = 0,
     row: i64 = 0,
 };
-
 /// Starts the fork job of `order`.
 fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
     const side = order.side;
@@ -773,7 +787,18 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
     defer h.gpa.free(to);
     const dir = std.fs.path.dirname(to) orelse return;
     const cwd = order.cwd;
-    const parts = [_][]const u8{ id, parent, session, seed, cwd, order.title, dir, from, to };
+    const parts = [_][]const u8{
+        id,
+        parent,
+        session,
+        seed,
+        cwd,
+        order.title,
+        order.before_item,
+        dir,
+        from,
+        to,
+    };
     var size: usize = 2;
     for (parts) |part| size += part.len;
     const buffer = h.gpa.alloc(u8, size) catch return;
@@ -784,7 +809,7 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
         views[position] = buffer[at..][0..part.len];
         at += part.len;
         // `from` and `to` end with a zero byte.
-        if (position >= 7) {
+        if (position >= 8) {
             buffer[at] = 0;
             at += 1;
         }
@@ -806,9 +831,10 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
         .seed = views[3],
         .cwd = views[4],
         .title = views[5],
-        .dir = views[6],
-        .from = buffer[views[7].ptr - buffer.ptr ..][0..views[7].len :0],
-        .to = buffer[views[8].ptr - buffer.ptr ..][0..views[8].len :0],
+        .before_item = views[6],
+        .dir = views[7],
+        .from = buffer[views[8].ptr - buffer.ptr ..][0..views[8].len :0],
+        .to = buffer[views[9].ptr - buffer.ptr ..][0..views[9].len :0],
         .now_ms = h.now_ms(),
     };
     const job_slot: u32 = @intCast((@intFromPtr(job) - @intFromPtr(&h.forks[0])) /
@@ -839,10 +865,18 @@ fn fork_done(h: *Host, index: u32) void {
             // its cancelation armed, so its own delete fails.
             if (job.dir_made) drop_dir(h.io, job.dir);
             std.log.debug("host: the fork {s} was not written: {t}", .{ job.session, err });
-            if (live)
-                host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
+            if (live) {
+                if (err == error.BeforeItemNotFound) {
+                    host.reply_error(
+                        h,
+                        job.client,
+                        job.id,
+                        .not_found,
+                        "before_item: no such item",
+                    );
+                } else {}
+            }
             free_fork(h, job);
-            return;
         },
     }
     if (fork_launch_allowed(h, index)) {
@@ -955,6 +989,62 @@ fn fork_write(job: *ForkJob) ForkError!void {
     if (job.side == .oracle) try store.ensure(db, schema.in_place.agent_message, &refusal);
     try db.begin_immediate();
     errdefer db.rollback();
+    if (job.side != .oracle and job.before_item.len > 0) {
+        var cutoff_seq: ?i64 = null;
+        var cutoff_at: i64 = 0;
+        {
+            var find = try db.prepare(
+                "SELECT seq, at FROM event WHERE item = ? ORDER BY seq ASC LIMIT 1",
+            );
+            defer find.finalize();
+            try find.bind_text(1, job.before_item);
+            if (try find.step()) {
+                cutoff_seq = find.column_int(0);
+                cutoff_at = find.column_int(1);
+            }
+        }
+        if (cutoff_seq == null) {
+            var find_item = try db.prepare("SELECT seq FROM item WHERE id = ?");
+            defer find_item.finalize();
+            try find_item.bind_text(1, job.before_item);
+            if (try find_item.step()) {
+                cutoff_seq = find_item.column_int(0);
+            }
+        }
+        const seq = cutoff_seq orelse return error.BeforeItemNotFound;
+        {
+            var del_ev = try db.prepare("DELETE FROM event WHERE seq >= ?");
+            defer del_ev.finalize();
+            try del_ev.bind_int(1, seq);
+            _ = try del_ev.step();
+        }
+        {
+            var del_it = try db.prepare("DELETE FROM item WHERE seq >= ?");
+            defer del_it.finalize();
+            try del_it.bind_int(1, seq);
+            _ = try del_it.step();
+        }
+        if (cutoff_at > 0) {
+            var has_agent_msg = false;
+            {
+                var check_tbl = try db.prepare(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_message'",
+                );
+                defer check_tbl.finalize();
+                has_agent_msg = try check_tbl.step();
+            }
+            if (has_agent_msg) {
+                var del_am = try db.prepare("DELETE FROM agent_message WHERE at >= ?");
+                defer del_am.finalize();
+                try del_am.bind_int(1, cutoff_at);
+                _ = try del_am.step();
+            }
+            var del_pe = try db.prepare("DELETE FROM policy_event WHERE at >= ?");
+            defer del_pe.finalize();
+            try del_pe.bind_int(1, cutoff_at);
+            _ = try del_pe.step();
+        }
+    }
     {
         var insert = try db.prepare("INSERT OR IGNORE INTO meta (k, id, created) VALUES (0, ?, ?)");
         defer insert.finalize();
@@ -964,11 +1054,12 @@ fn fork_write(job: *ForkJob) ForkError!void {
     }
     {
         var update = try db.prepare("UPDATE meta SET id = ?, parent = ?, created = ?, fork_seq " ++
-            "= (SELECT COALESCE(MAX(seq), 0) FROM event), fork_item = '' WHERE k = 0");
+            "= (SELECT COALESCE(MAX(seq), 0) FROM event), fork_item = ? WHERE k = 0");
         defer update.finalize();
         try update.bind_text(1, job.session);
         try update.bind_text(2, job.parent);
         try update.bind_int(3, job.now_ms);
+        try update.bind_text(4, job.before_item);
         _ = try update.step();
     }
     try db.exec("DELETE FROM queue; DELETE FROM inbox; DELETE FROM peer;");

@@ -2164,6 +2164,91 @@ fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height:
     }
 }
 
+fn layout_model_picker(lines: *Lines, app: *App, height: u16) !void {
+    const picker = &app.model_picker;
+    try lines.put("Models", lines.s_bold(), false);
+    if (picker.filter().len > 0) {
+        try lines.put("  /", lines.s_dim(), false);
+        try lines.put(picker.filter(), lines.s_normal(), false);
+    }
+    try lines.newline();
+    try lines.put("Type to filter  Enter: select  Esc: close", lines.s_dim(), false);
+    try lines.newline();
+
+    const page = height -| 2;
+    app.page_rows = @max(1, page);
+    const count = picker.visible_count();
+    if (count == 0) {
+        const empty_msg = if (picker.filter().len > 0) "No matching models" else "No models";
+        try lines.put(empty_msg, lines.s_dim(), false);
+        try lines.newline();
+        return;
+    }
+    const first = picker.selected -| (page -| 1);
+    const current = app.status.model();
+    for (first..@min(count, first + page)) |index| {
+        const model = picker.visible_model(app.models, @intCast(index)) orelse continue;
+        const chosen = index == picker.selected;
+        const style: Style = if (chosen) lines.s_bold() else lines.s_normal();
+        const meta_style: Style = if (chosen) lines.s_bold() else lines.s_dim();
+        var full_buf: [256]u8 = undefined;
+        const full = std.mem.print(
+            &full_buf,
+            "{s}/{s}",
+            .{ model.provider, model.id },
+        ) catch model.id;
+        try lines.put(if (chosen) "> " else "  ", style, false);
+        try lines.put(full, style, false);
+        if (std.mem.eql(u8, full, current)) {
+            try lines.put(" *", .{ .fg = lines.palette.accent }, false);
+        }
+        if (model.name.len > 0 and !std.mem.eql(u8, model.name, model.id)) {
+            try lines.put("  ", meta_style, false);
+            try lines.put(model.name, meta_style, false);
+        }
+        try lines.newline();
+    }
+}
+
+fn layout_fork_picker(lines: *Lines, app: *App, height: u16) !void {
+    const picker = &app.fork_picker;
+    try lines.put("Fork from message", lines.s_bold(), false);
+    try lines.newline();
+    try lines.put(
+        "Enter: fork before message  j/k or Up/Down: move  Esc: close",
+        lines.s_dim(),
+        false,
+    );
+    try lines.newline();
+
+    const page = height -| 2;
+    app.page_rows = @max(1, page);
+    const count: u32 = @intCast(picker.entries.items.len);
+    if (count == 0) {
+        try lines.put("No user messages", lines.s_dim(), false);
+        try lines.newline();
+        return;
+    }
+    const first = picker.selected -| (page -| 1);
+    for (first..@min(count, first + page)) |index| {
+        const entry = picker.entries.items[index];
+        const chosen = index == picker.selected;
+        const style: Style = if (chosen) lines.s_bold() else lines.s_normal();
+        const meta_style: Style = if (chosen) lines.s_bold() else lines.s_dim();
+        var idx_buf: [24]u8 = undefined;
+        const label = std.mem.print(&idx_buf, "#{d} ", .{entry.turn_index}) catch "# ";
+        try lines.put(if (chosen) "> " else "  ", style, false);
+        try lines.put(label, meta_style, false);
+        // Show first line preview of the user message.
+        const first_line = if (std.mem.findScalar(u8, entry.text, '\n')) |nl|
+            entry.text[0..nl]
+        else
+            entry.text;
+        try lines.put(first_line, style, false);
+        try lines.newline();
+    }
+}
+
 fn put_right_aligned(lines: *Lines, text: []const u8, width: u16, style: Style) !void {
     const used = lines.measure(text);
     if (used < width) {
@@ -2281,7 +2366,7 @@ fn layout_command_popup(
     const dim_bg: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
     if (total == 0) {
         const none: []const u8 = switch (cmd.listing) {
-            .commands, .mode_values => "  No matching commands",
+            .commands, .mode_values, .theme_values => "  No matching commands",
             .files => "  No matching files",
             .symbols => "  No matching definitions",
         };
@@ -2605,7 +2690,6 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     var chips_buf: [128]u8 = undefined;
     var cw: Writer = .fixed(&chips_buf);
     buf_write(&cw, mode_text);
-    if (app.tools_mode() == .all) buf_write(&cw, "  tools:all");
     if (app.busy) buf_write(&cw, "  running");
     const chips_width = lines.measure(cw.buffered());
     const left_cap: u16 = if (full_width > chips_width + 4)
@@ -2644,13 +2728,15 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
         try lines.put(mode_text, .{
             .fg = if (is_full_mode) lines.palette.warning else lines.palette.muted,
             .bg = bg,
+            .mods = .{ .bold = is_full_mode },
         }, false);
-        if (app.tools_mode() == .all) {
-            try lines.put("tools:all", .{ .fg = lines.palette.warning, .bg = bg }, false);
-        }
         if (app.busy) {
-            const run_s: Style = .{ .fg = lines.palette.tool, .bg = bg, .mods = .{ .bold = true } };
             try lines.put("  ", .{ .bg = bg }, false);
+            const run_s: Style = .{
+                .fg = lines.palette.accent,
+                .bg = bg,
+                .mods = .{ .bold = true },
+            };
             try lines.put("running", run_s, false);
         }
     }
@@ -2804,7 +2890,8 @@ pub fn draw(
     var cmd_lines = Lines.init(arena, width, method, depth, pal);
     var popup_rows: u16 = 0;
     const overlay_open = app.setting != null or app.status.usage.shown or
-        app.resume_picker.open or app.help_overlay.open or app.subagents.open;
+        app.resume_picker.open or app.model_picker.open or app.fork_picker.open or
+        app.help_overlay.open or app.subagents.open;
     const card = if (overlay_open) null else app.open_request();
     var card_cursor: ?Position = null;
     if (card) |head| {
@@ -2865,6 +2952,14 @@ pub fn draw(
     } else if (app.resume_picker.open) {
         chat.width = width;
         try layout_resume(&chat, app, text_rows, now_s);
+        paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+    } else if (app.model_picker.open) {
+        chat.width = width;
+        try layout_model_picker(&chat, app, text_rows);
+        paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+    } else if (app.fork_picker.open) {
+        chat.width = width;
+        try layout_fork_picker(&chat, app, text_rows);
         paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else if (app.setting) |setting| {
         try layout_settings(&chat, app, setting, text_rows);

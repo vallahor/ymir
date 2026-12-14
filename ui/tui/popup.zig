@@ -627,11 +627,14 @@ pub const Command = enum {
     help,
     resume_session,
     new,
+    fork,
+    clone,
     settings,
     compact,
     name,
     session,
     mode,
+    theme,
     @"export",
     copy,
     undo,
@@ -639,7 +642,6 @@ pub const Command = enum {
     logout,
     hotkeys,
     quit,
-
     /// What a command takes after its name.
     pub const Argument = enum { none, required, optional };
 
@@ -663,6 +665,16 @@ pub const Command = enum {
             .description = "Start a new session",
             .method = .@"session/create",
         },
+        .fork = .{
+            .name = "/fork",
+            .description = "Fork session from an earlier user message",
+            .method = .@"session/fork",
+        },
+        .clone = .{
+            .name = "/clone",
+            .description = "Clone the full session",
+            .method = .@"session/fork",
+        },
         .settings = .{
             .name = "/settings",
             .description = "Change model, effort, and access mode",
@@ -670,8 +682,9 @@ pub const Command = enum {
         },
         .compact = .{
             .name = "/compact",
-            .description = "Compact conversation context",
+            .description = "Compact conversation context [instructions]",
             .method = .@"context/compact",
+            .argument = .optional,
         },
         .name = .{
             .name = "/name",
@@ -688,6 +701,11 @@ pub const Command = enum {
             .name = "/mode",
             .description = "Set the access mode: /mode <mode>",
             .method = .@"settings/write",
+            .argument = .optional,
+        },
+        .theme = .{
+            .name = "/theme",
+            .description = "Switch TUI theme: /theme [targino|terminal]",
             .argument = .optional,
         },
         .@"export" = .{
@@ -752,7 +770,7 @@ pub const CommandPopup = struct {
 
     /// What the popup lists: the commands, the values of `/mode`, or the paths and the
     /// definitions that the host finds for an `@` mention.
-    pub const Listing = enum(u8) { commands, mode_values, files, symbols };
+    pub const Listing = enum(u8) { commands, mode_values, theme_values, files, symbols };
 
     /// A find call the mention in the editor needs.
     pub const Find = struct {
@@ -772,6 +790,20 @@ pub const CommandPopup = struct {
             .command = .mode,
         };
         break :entries list;
+    };
+    const THEME_ENTRIES = [_]Entry{
+        .{
+            .name = "/theme targino",
+            .description = "Targino dark palette (default)",
+            .source = .argument,
+            .command = .theme,
+        },
+        .{
+            .name = "/theme terminal",
+            .description = "Inherited ANSI-16 palette",
+            .source = .argument,
+            .command = .theme,
+        },
     };
 
     pub const Entry = struct {
@@ -870,6 +902,7 @@ pub const CommandPopup = struct {
         return switch (popup.listing) {
             .commands => @intCast(popup.builtin_count + popup.remote.items.len),
             .mode_values => MODE_ENTRIES.len,
+            .theme_values => THEME_ENTRIES.len,
             .files, .symbols => @intCast(popup.found.items.len),
         };
     }
@@ -878,12 +911,12 @@ pub const CommandPopup = struct {
         switch (popup.listing) {
             .commands => {},
             .mode_values => return &MODE_ENTRIES[index],
+            .theme_values => return &THEME_ENTRIES[index],
             .files, .symbols => return &popup.found.items[index],
         }
         if (index < popup.builtin_count) return &popup.builtins[index];
         return &popup.remote.items[index - popup.builtin_count];
     }
-
     /// True when an `@` mention query does not start with `-` (guarding against CLI flags
     /// like `@-foo` or `@path:-f` being misparsed by underlying search/filter paths).
     pub fn is_safe_mention_query(query_text: []const u8) bool {
@@ -900,7 +933,7 @@ pub const CommandPopup = struct {
     pub fn find_wanted(popup: *const CommandPopup) ?Find {
         if (!popup.open) return null;
         switch (popup.listing) {
-            .commands, .mode_values => return null,
+            .commands, .mode_values, .theme_values => return null,
             .files, .symbols => {},
         }
         const mention = popup.query();
@@ -1046,11 +1079,15 @@ pub const CommandPopup = struct {
         }
         const end = std.mem.findAny(u8, editor_text, " \t\r\n") orelse
             return .{ .commands, editor_text[1..], 0 };
-        if (Command.parse(editor_text[0..end]) != .mode) return null;
+        const cmd = Command.parse(editor_text[0..end]) orelse return null;
         if (editor_text[end] != ' ') return null;
         const word = editor_text[end + 1 ..];
         if (std.mem.findAny(u8, word, " \t\r\n") != null) return null;
-        return .{ .mode_values, word, @intCast(end + 1) };
+        return switch (cmd) {
+            .mode => .{ .mode_values, word, @intCast(end + 1) },
+            .theme => .{ .theme_values, word, @intCast(end + 1) },
+            else => null,
+        };
     }
 
     pub fn sync_editor(popup: *CommandPopup, editor_text: []const u8) Allocator.Error!void {
@@ -1331,12 +1368,40 @@ pub const HelpOverlay = struct {
             .keys = "/resume",
             .description = "Browse and resume a previous session",
         },
+        .{ .group = .overlays, .keys = "Ctrl+L", .description = "Fuzzy model selector" },
+        .{
+            .group = .overlays,
+            .keys = "Ctrl+P / Shift+Ctrl+P",
+            .description = "Cycle next / previous model",
+        },
+        .{ .group = .overlays, .keys = "Shift+Tab", .description = "Cycle thinking effort" },
+        .{
+            .group = .overlays,
+            .keys = "Ctrl+O",
+            .description = "Expand or collapse tool outputs",
+        },
+        .{
+            .group = .overlays,
+            .keys = "Ctrl+T",
+            .description = "Expand or collapse thinking blocks",
+        },
+        .{ .group = .overlays, .keys = "Ctrl+X", .description = "Copy last assistant reply" },
         .{ .group = .overlays, .keys = "F3", .description = "Toggle provider usage panel" },
         .{ .group = .overlays, .keys = "Ctrl+S", .description = "Show subagents" },
         .{ .group = .session, .keys = "/new", .description = "Start a new session" },
-        .{ .group = .session, .keys = "/compact", .description = "Compact conversation context" },
+        .{ .group = .session, .keys = "/fork", .description = "Fork from an earlier user message" },
+        .{ .group = .session, .keys = "/clone", .description = "Clone the full session" },
+        .{
+            .group = .session,
+            .keys = "/compact [text]",
+            .description = "Compact conversation context",
+        },
+        .{
+            .group = .session,
+            .keys = "/theme [name]",
+            .description = "Switch TUI theme (targino, terminal)",
+        },
         .{ .group = .session, .keys = "/quit", .description = "Exit ymir" },
-        .{ .group = .session, .keys = "Ctrl+C", .description = "Clear prompt; exit when empty" },
         .{ .group = .session, .keys = "Ctrl+D", .description = "Exit when prompt is empty" },
         .{ .group = .session, .keys = "Ctrl+Z", .description = "Suspend ymir" },
     };
@@ -1393,12 +1458,322 @@ pub const HelpOverlay = struct {
     }
 };
 
+/// Interactive fuzzy model selector overlay (`Ctrl+L`).
+pub const ModelPicker = struct {
+    pub const FILTER_BYTES_MAX: u32 = 128;
+
+    pub const Action = union(enum) {
+        none,
+        close,
+        select: u32,
+    };
+
+    pub const Match = struct {
+        index: u32,
+        score: i32,
+    };
+
+    open: bool = false,
+    filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
+    filter_len: u16 = 0,
+    selected: u32 = 0,
+    matches: std.ArrayList(Match) = .empty,
+
+    pub fn deinit(picker: *ModelPicker, gpa: Allocator) void {
+        picker.matches.deinit(gpa);
+    }
+
+    pub fn close(picker: *ModelPicker) void {
+        picker.open = false;
+        picker.filter_len = 0;
+        picker.selected = 0;
+    }
+
+    pub fn filter(picker: *const ModelPicker) []const u8 {
+        return picker.filter_bytes[0..picker.filter_len];
+    }
+
+    pub fn open_with(
+        picker: *ModelPicker,
+        gpa: Allocator,
+        models: []const wire.ModelInfo,
+        current: []const u8,
+    ) Allocator.Error!void {
+        picker.open = true;
+        picker.filter_len = 0;
+        picker.selected = 0;
+        try picker.rebuild(gpa, models);
+        var buf: [256]u8 = undefined;
+        for (picker.matches.items, 0..) |m, idx| {
+            const model = models[m.index];
+            const full = std.mem.print(
+                &buf,
+                "{s}/{s}",
+                .{ model.provider, model.id },
+            ) catch continue;
+            if (std.mem.eql(u8, full, current)) {
+                picker.selected = @intCast(idx);
+                break;
+            }
+        }
+    }
+
+    pub fn visible_count(picker: *const ModelPicker) u32 {
+        return @intCast(picker.matches.items.len);
+    }
+
+    pub fn visible_model(
+        picker: *const ModelPicker,
+        models: []const wire.ModelInfo,
+        index: u32,
+    ) ?wire.ModelInfo {
+        if (index >= picker.matches.items.len) return null;
+        const model_idx = picker.matches.items[index].index;
+        if (model_idx >= models.len) return null;
+        return models[model_idx];
+    }
+
+    pub fn handle_key(
+        picker: *ModelPicker,
+        gpa: Allocator,
+        models: []const wire.ModelInfo,
+        key: event.Key,
+        typed: []const u8,
+        page_rows: u32,
+    ) Allocator.Error!Action {
+        const page = @max(1, page_rows);
+        const count = picker.visible_count();
+        switch (key.code) {
+            .escape => {
+                picker.close();
+                return .close;
+            },
+            .enter => {
+                if (picker.selected < picker.matches.items.len) {
+                    const idx = picker.matches.items[picker.selected].index;
+                    picker.close();
+                    return .{ .select = idx };
+                }
+                return .none;
+            },
+            .up => picker.selected -|= 1,
+            .down => if (count > 0) {
+                picker.selected = @min(picker.selected + 1, count - 1);
+            },
+            .page_up => picker.selected -|= page,
+            .page_down => if (count > 0) {
+                picker.selected = @min(picker.selected +| page, count - 1);
+            },
+            .home => picker.selected = 0,
+            .end => if (count > 0) {
+                picker.selected = count - 1;
+            },
+            .backspace => {
+                if (picker.filter_len > 0) {
+                    picker.filter_len -= 1;
+                    try picker.rebuild(gpa, models);
+                }
+            },
+            .codepoint => {
+                if (key.mods.ctrl and !key.mods.alt and !key.mods.super) {
+                    if (key.codepoint == 'u') {
+                        picker.filter_len = 0;
+                        try picker.rebuild(gpa, models);
+                    } else if (key.codepoint == 'p') {
+                        picker.selected -|= 1;
+                    } else if (key.codepoint == 'n' and count > 0) {
+                        picker.selected = @min(picker.selected + 1, count - 1);
+                    }
+                    return .none;
+                }
+                if (!key.mods.ctrl and !key.mods.alt and !key.mods.super and typed.len > 0) {
+                    const room = picker.filter_bytes.len - picker.filter_len;
+                    const take = @min(room, typed.len);
+                    if (take > 0) {
+                        @memcpy(picker.filter_bytes[picker.filter_len..][0..take], typed[0..take]);
+                        picker.filter_len += @intCast(take);
+                        try picker.rebuild(gpa, models);
+                    }
+                }
+            },
+            else => {},
+        }
+        return .none;
+    }
+
+    fn rebuild(
+        picker: *ModelPicker,
+        gpa: Allocator,
+        models: []const wire.ModelInfo,
+    ) Allocator.Error!void {
+        picker.matches.clearRetainingCapacity();
+        const q = picker.filter();
+        var full_buf: [256]u8 = undefined;
+        for (models, 0..) |model, idx| {
+            if (q.len == 0) {
+                try picker.matches.append(gpa, .{ .index = @intCast(idx), .score = 0 });
+                continue;
+            }
+            const full = std.mem.print(
+                &full_buf,
+                "{s}/{s}",
+                .{ model.provider, model.id },
+            ) catch model.id;
+            const s1 = score_text(full, q);
+            const s2 = score_text(model.name, q);
+            const best: ?i32 = if (s1 != null and s2 != null)
+                @max(s1.?, s2.?)
+            else
+                s1 orelse s2;
+            if (best) |score| {
+                try picker.matches.append(gpa, .{ .index = @intCast(idx), .score = score });
+            }
+        }
+        if (q.len > 0) {
+            std.mem.sort(Match, picker.matches.items, {}, struct {
+                fn less_than(_: void, a: Match, b: Match) bool {
+                    if (a.score != b.score) return a.score > b.score;
+                    return a.index < b.index;
+                }
+            }.less_than);
+        }
+        picker.selected = 0;
+    }
+
+    fn score_text(candidate: []const u8, q: []const u8) ?i32 {
+        if (q.len == 0) return 0;
+        const len_penalty: i32 = @intCast(@min(candidate.len, 256));
+        if (std.ascii.eqlIgnoreCase(candidate, q)) return 10_000;
+        if (starts_with_ascii_ci(candidate, q)) return 5_000 - len_penalty;
+        if (find_ascii_ci(candidate, q)) |pos| {
+            return 3_000 - @as(i32, @intCast(@min(pos, 200))) * 10 - len_penalty;
+        }
+        return subsequence_score(candidate, q);
+    }
+};
+
+/// Interactive picker over user messages for `/fork`.
+pub const ForkPicker = struct {
+    pub const Entry = struct {
+        item_id: []const u8,
+        text: []const u8,
+        turn_index: u32,
+    };
+
+    pub const Action = union(enum) {
+        none,
+        close,
+        fork: Entry,
+    };
+
+    arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(Entry) = .empty,
+    open: bool = false,
+    selected: u32 = 0,
+
+    pub fn init(gpa: Allocator) ForkPicker {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(picker: *ForkPicker) void {
+        picker.entries.deinit(picker.arena.child_allocator);
+        picker.arena.deinit();
+    }
+
+    pub fn close(picker: *ForkPicker) void {
+        picker.open = false;
+        picker.selected = 0;
+    }
+
+    pub fn open_from_timeline(
+        picker: *ForkPicker,
+        timeline: *const client_file.timeline.Timeline,
+    ) Allocator.Error!void {
+        const gpa = picker.arena.child_allocator;
+        picker.entries.clearRetainingCapacity();
+        _ = picker.arena.reset(.retain_capacity);
+        const alloc = picker.arena.allocator();
+
+        // Count user messages first so each entry carries its 1-based user turn index.
+        var total_user: u32 = 0;
+        const count = timeline.row_count();
+        for (0..count) |i| {
+            const row = timeline.row(@intCast(i));
+            if (row.kind == .user_message and row.id.len > 0) total_user += 1;
+        }
+        // Populate newest first.
+        var turn_num = total_user;
+        var idx = count;
+        while (idx > 0) {
+            idx -= 1;
+            const row = timeline.row(idx);
+            if (row.kind != .user_message or row.id.len == 0) continue;
+            try picker.entries.append(gpa, .{
+                .item_id = try alloc.dupe(u8, row.id),
+                .text = try alloc.dupe(u8, row.body),
+                .turn_index = turn_num,
+            });
+            turn_num -= 1;
+        }
+        picker.selected = 0;
+        picker.open = picker.entries.items.len > 0;
+    }
+
+    pub fn handle_key(picker: *ForkPicker, key: event.Key, page_rows: u32) Action {
+        const page = @max(1, page_rows);
+        const count: u32 = @intCast(picker.entries.items.len);
+        switch (key.code) {
+            .escape => {
+                picker.close();
+                return .close;
+            },
+            .enter => {
+                if (picker.selected < picker.entries.items.len) {
+                    const entry = picker.entries.items[picker.selected];
+                    picker.close();
+                    return .{ .fork = entry };
+                }
+                return .none;
+            },
+            .up => picker.selected -|= 1,
+            .down => if (count > 0) {
+                picker.selected = @min(picker.selected + 1, count - 1);
+            },
+            .page_up => picker.selected -|= page,
+            .page_down => if (count > 0) {
+                picker.selected = @min(picker.selected +| page, count - 1);
+            },
+            .home => picker.selected = 0,
+            .end => if (count > 0) {
+                picker.selected = count - 1;
+            },
+            .codepoint => {
+                const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
+                if (!plain) return .none;
+                switch (key.codepoint) {
+                    'q', 'Q' => {
+                        picker.close();
+                        return .close;
+                    },
+                    'k' => picker.selected -|= 1,
+                    'j' => if (count > 0) {
+                        picker.selected = @min(picker.selected + 1, count - 1);
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+        return .none;
+    }
+};
+
 test "tui u1: command popup merges builtins, server commands, skills, and fuzzy ranks" {
     var cmd = CommandPopup.init(testing.allocator);
     defer cmd.deinit();
     // A host with no method for the built-ins: only the ones that need none show.
     cmd.set_served(.empty);
-    try testing.expectEqual(@as(u32, 4), cmd.total_count());
+    try testing.expectEqual(@as(u32, 5), cmd.total_count());
     cmd.set_served(.initMany(&.{ .@"project/sessions", .@"session/create", .@"model/list" }));
 
     try cmd.set_remote(.{
@@ -1411,18 +1786,18 @@ test "tui u1: command popup merges builtins, server commands, skills, and fuzzy 
             .{ .name = "zig-lang", .description = "Zig 0.17.1 guidance", .on = false },
         },
     });
-    // 7 builtins + 2 unique server commands + 1 skill = 10 total.
-    try testing.expectEqual(@as(u32, 10), cmd.total_count());
+    // 8 builtins + 2 unique server commands + 1 skill = 11 total.
+    try testing.expectEqual(@as(u32, 11), cmd.total_count());
 
     try cmd.sync_editor("/");
     try testing.expect(cmd.open);
-    try testing.expectEqual(@as(u32, 10), cmd.match_count());
+    try testing.expectEqual(@as(u32, 11), cmd.match_count());
     try testing.expectEqualStrings("/help", cmd.selected_entry().?.name);
 
     // Move down past visible window (8 rows) scrolls window smoothly.
-    for (0..9) |_| cmd.move_down();
-    try testing.expectEqual(@as(u32, 9), cmd.selected);
-    try testing.expectEqual(@as(u32, 2), cmd.scroll);
+    for (0..10) |_| cmd.move_down();
+    try testing.expectEqual(@as(u32, 10), cmd.selected);
+    try testing.expectEqual(@as(u32, 3), cmd.scroll);
     try testing.expectEqualStrings("/skill:zig-lang", cmd.selected_entry().?.name);
 
     // Fuzzy query "he" ranks /help first.

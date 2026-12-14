@@ -1505,7 +1505,7 @@ fn wait_for_text_absent_event(
     return error.TextStillSeen;
 }
 
-test "tui u1: 80x24 hint line, / fuzzy popup, /help overlay, and tools:all badge" {
+test "tui u1: 80x24 hint line, / fuzzy popup, and /help overlay" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const io = testing.io;
@@ -1550,36 +1550,34 @@ test "tui u1: 80x24 hint line, / fuzzy popup, /help overlay, and tools:all badge
     );
     try exchange(peer, arena, .@"session/read", try empty_read_json(arena, "s_u1", "U1"));
 
-    // Verify settings/read requests tools_mode and respond with tools_mode = "all".
+    // Verify settings/read requests thinking, mode, and theme (no stale tools_mode).
     const settings_req = try request(peer, arena, .@"settings/read");
     const keys = settings_req.params.object.get("keys").?.array.items;
-    var asked_tools_mode = false;
+    var asked_theme = false;
     for (keys) |item| {
-        if (std.mem.eql(u8, item.string, "tools_mode")) asked_tools_mode = true;
+        if (std.mem.eql(u8, item.string, "theme")) asked_theme = true;
+        try testing.expect(!std.mem.eql(u8, item.string, "tools_mode"));
     }
-    try testing.expect(asked_tools_mode);
+    try testing.expect(asked_theme);
     try respond(
         peer,
         settings_req.id,
         "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
             "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
-            "{\"key\":\"mode\",\"value\":\"ask\"}," ++
-            "{\"key\":\"tools_mode\",\"value\":\"all\"}]}",
+            "{\"key\":\"mode\",\"value\":\"ask\"}]}",
     );
 
     // Hydrate server commands + skills via commands/list.
     try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
 
-    // Idle screen shows both the persistent key hint line and tools:all badge.
+    // Idle screen shows the persistent key hint line.
     try wait_for_text_event(&screen, &stream, &pty, &tui, U1_HINT_LINE);
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "tools:all");
 
     // Typing / opens the fuzzy popup with built-ins, server commands, and scroll indicator.
     try write_all(pty.master, "/");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Show key bindings");
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 16");
-
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 17");
     // Typing "he" fuzzy-filters to /help; Enter opens the keymap overlay.
     try write_all(pty.master, "he");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "/quit");
@@ -1607,13 +1605,8 @@ test "tui u1: 80x24 hint line, / fuzzy popup, /help overlay, and tools:all badge
     try write_all(pty.master, "/relo\t");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "> /reload_settings");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "read settings and skills again");
-    // Clear editor (16 backspaces) and verify live settings.updated clears tools:all badge.
+    // Clear editor (16 backspaces).
     try write_all(pty.master, "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f");
-    try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
-        "\"session\":\"s_u1\",\"seq\":2,\"type\":\"settings.updated\"," ++
-        "\"data\":{\"key\":\"tools_mode\",\"value\":\"codemode\",\"scope\":\"session\"}}}\n");
-    try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "tools:all");
-
     try write_all(pty.master, "/quit\r");
     try wait_end_event(&screen, &stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
@@ -1669,19 +1662,12 @@ test "tui u1: 120x40 / fuzzy popup, skill entry, and ? keymap overlay" {
         .@"settings/read",
         "{\"settings\":[{\"key\":\"model\",\"value\":\"fake/alpha\"}," ++
             "{\"key\":\"thinking\",\"value\":\"medium\"}," ++
-            "{\"key\":\"mode\",\"value\":\"ask\"}," ++
-            "{\"key\":\"tools_mode\",\"value\":\"codemode\"}]}",
+            "{\"key\":\"mode\",\"value\":\"ask\"}]}",
     );
     try exchange(peer, arena, .@"commands/list", U1_COMMANDS_LIST);
 
-    // Default codemode hides tools:all badge; hint line is shown on idle.
+    // Hint line is shown on idle.
     try wait_for_text_event(&screen, &stream, &pty, &tui, U1_HINT_LINE);
-    {
-        const idle_text = try screen.terminal.plainString(gpa);
-        defer gpa.free(idle_text);
-        try testing.expect(std.mem.find(u8, idle_text, "tools:all") == null);
-    }
-
     // Typing /zig fuzzy-matches /skill:zig-lang with its description; Esc dismisses popup.
     try write_all(pty.master, "/zig");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "/skill:zig-lang");
@@ -3609,10 +3595,10 @@ test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill"
     const arena = rig.arena_state.allocator();
     const master = rig.pty.master;
 
-    // The popup lists the built-ins the host serves: 10 of 15, with 5 server commands and
-    // 1 skill. No `/compact`, `/export`, `/undo`, `/login` or `/logout` on this host.
+    // The popup lists the built-ins the host serves: 11 of 18, with 5 server commands and
+    // 1 skill. No `/fork`, `/clone`, `/compact`, `/export`, `/undo`, `/login` or `/logout`.
     try write_all(master, "/");
-    try rig.wait_for("1-8 of 16");
+    try rig.wait_for("1-8 of 17");
     try write_all(master, "na");
     try expect_prompt(&rig, "/na");
     try rig.wait_gone("/help");

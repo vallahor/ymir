@@ -637,6 +637,12 @@ pub const MutateParams = struct {
     client_request_id: ?[]const u8 = null,
 };
 
+pub const CompactParams = struct {
+    session: []const u8,
+    instructions: ?[]const u8 = null,
+    client_request_id: ?[]const u8 = null,
+};
+
 pub const QueueResult = struct {
     queue: []const QueueEntry = &.{},
 };
@@ -1717,7 +1723,8 @@ pub fn Params(comptime method: Method) type {
         .@"turn/interrupt" => TurnInterruptParams,
         .@"queue/list" => SessionParams,
         .@"queue/cancel" => QueueCancelParams,
-        .@"queue/clear", .@"context/compact" => MutateParams,
+        .@"queue/clear" => MutateParams,
+        .@"context/compact" => CompactParams,
         .@"command/exec" => CommandExecParams,
         .@"command/interrupt" => CommandInterruptParams,
         .@"request/respond" => RespondParams,

@@ -21,7 +21,7 @@ pub const Error = client_file.timeline.Error || client_file.client.Error || erro
 
 pub const PROMPT_BYTES_MAX = Editor.BYTES_MAX;
 /// The settings the footer shows.
-const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "tools_mode", "theme" };
+const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "theme" };
 /// The session that the launch opens: until it loads, its failure ends the program.
 pub const StartState = enum { opening, open, failed };
 
@@ -50,7 +50,6 @@ const LoadStep = enum {
 const COMMAND_ITEM_BYTES_MAX = 128;
 const MODE = status_file.MODE_SETTING;
 const EFFORT = status_file.THINKING_SETTING;
-const TOOLS_MODE = status_file.setting_index("tools_mode").?;
 const usage_format = client_file.usage_format;
 const BRANCH_BYTES_MAX = 128;
 const MODE_NAMES = status_file.SETTINGS[MODE].values;
@@ -83,7 +82,6 @@ pub const StartOutcome = union(enum) {
     ambiguous_model: struct { query: []const u8, matches: model_match.Ambiguous },
 };
 
-pub const ToolsMode = enum(u8) { all, codemode };
 const Command = popup.Command;
 pub const Setting = enum { model, effort, mode };
 const setting_names: std.EnumArray(Setting, []const u8) = .init(.{
@@ -195,9 +193,10 @@ recall_index: ?u32 = null,
 setting: ?Setting = null,
 choice: u32 = 0,
 resume_picker: popup.ResumePicker,
+model_picker: popup.ModelPicker = .{},
+fork_picker: popup.ForkPicker,
 command_popup: popup.CommandPopup,
 help_overlay: popup.HelpOverlay = .{},
-/// Ctrl+S: the runs of the session and the transcript of one of them.
 subagents: Subagents,
 page_offset: u32 = 0,
 page_rows: u32 = 1,
@@ -239,6 +238,7 @@ pub fn init(
         .timeline = .init(gpa),
         .models_arena = .init(gpa),
         .resume_picker = .init(gpa),
+        .fork_picker = .init(gpa),
         .command_popup = .init(gpa),
         .subagents = .init(gpa),
         .queue_arena = .init(gpa),
@@ -255,8 +255,9 @@ pub fn deinit(app: *App) void {
     app.command_popup.deinit();
     app.subagents.deinit();
     app.resume_picker.deinit();
+    app.model_picker.deinit(app.gpa);
+    app.fork_picker.deinit();
     app.models_arena.deinit();
-    app.queue_arena.deinit();
     app.pastes.deinit(app.gpa);
     app.timeline.deinit();
     app.* = undefined;
@@ -323,10 +324,6 @@ pub fn workflow_text(app: *const App) []const u8 {
     return app.workflow_bytes[0..app.workflow_len];
 }
 
-pub fn tools_mode(app: *const App) ToolsMode {
-    const name = app.status.value_name(TOOLS_MODE) orelse return .codemode;
-    return std.meta.stringToEnum(ToolsMode, name) orelse .codemode;
-}
 pub fn is_full_mode(app: *const App) bool {
     return app.status.current[MODE] == @backingInt(status_file.Mode.full);
 }
@@ -627,9 +624,10 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.draft = .{};
         app.setting = null;
         app.resume_picker.close();
+        app.model_picker.close();
+        app.fork_picker.close();
         app.help_overlay.close();
         app.subagents.reset();
-        app.command_popup.clear_remote();
         app.command_popup.set_served(client.served);
         app.tools_expanded = false;
         app.thinking_shown = false;
@@ -737,7 +735,7 @@ fn find_mentions(app: *App, client: *Client) Error!void {
     if (app.session_len == 0) return;
     const find = app.command_popup.find_wanted() orelse return;
     switch (find.listing) {
-        .commands, .mode_values => unreachable,
+        .commands, .mode_values, .theme_values => unreachable,
         .files => {
             if (!client.serves(.@"x-ymir/files/find")) return;
             if (app.loading.get(.files_find)) |id| client.cancel_async_id(id);
@@ -1279,13 +1277,19 @@ fn typed_command(prompt: []const u8) ?Typed {
     return .{ .command = command, .argument = argument };
 }
 
-/// A `!cmd` shell command prompt.
-fn shell_command(prompt: []const u8) ?[]const u8 {
+const ShellCommand = struct {
+    command: []const u8,
+    exclude: bool,
+};
+
+/// A `!cmd` (in context) or `!!cmd` (excluded from context) shell command prompt.
+fn shell_command(prompt: []const u8) ?ShellCommand {
     if (prompt.len == 0 or prompt[0] != '!') return null;
-    if (prompt.len > 1 and prompt[1] == '!') return null;
-    const command = std.mem.trim(u8, prompt[1..], " \t\r\n");
+    const exclude = prompt.len > 1 and prompt[1] == '!';
+    const rest = if (exclude) prompt[2..] else prompt[1..];
+    const command = std.mem.trim(u8, rest, " \t\r\n");
     if (command.len == 0) return null;
-    return command;
+    return .{ .command = command, .exclude = exclude };
 }
 
 /// Sends the prompt or runs its command; while a turn runs, `mode` says when the prompt goes.
@@ -1297,12 +1301,12 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
     if (typed_command(trimmed)) |typed| {
         outcome = try app.run_command(client, arena, typed.command, typed.argument);
         if (outcome == .quit) return .quit;
-    } else if (if (client.serves(.@"command/exec")) shell_command(trimmed) else null) |command| {
+    } else if (if (client.serves(.@"command/exec")) shell_command(trimmed) else null) |shell| {
         if (app.session_len == 0) try app.create(client, arena);
         const started = try client.call(arena, .@"command/exec", .{
             .session = app.session(),
-            .command = command,
-            .exclude = false,
+            .command = shell.command,
+            .exclude = shell.exclude,
         });
         app.command_item_len = 0;
         if (started.item.len <= COMMAND_ITEM_BYTES_MAX) {
@@ -1371,12 +1375,15 @@ fn run_command(
         .help, .hotkeys => app.open_help(),
         .quit => return .quit,
         .new => try app.create(client, arena),
+        .fork => try app.open_fork(),
+        .clone => try app.clone_session(client, arena),
         .resume_session => try app.open_resume(client, arena),
         .settings => try app.open_settings(client, arena),
-        .compact => try app.compact(client, arena),
+        .compact => try app.compact(client, arena, argument),
         .name => try app.rename(client, arena, argument),
         .session => try app.show_session(client, arena),
         .mode => try app.set_mode(client, arena, argument),
+        .theme => try app.set_theme(client, arena, argument),
         .@"export" => try app.export_session(client, arena),
         .copy => return app.copy_reply(),
         .undo => try app.undo_files(client, arena),
@@ -1520,13 +1527,217 @@ fn copy_reply(app: *App) InputOutcome {
     return .copy_reply;
 }
 
-fn compact(app: *App, client: *Client, arena: Allocator) Error!void {
+fn compact(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    instructions: []const u8,
+) Error!void {
     if (app.session_len == 0) {
         app.set_notice("No session to compact");
         return;
     }
-    _ = try client.call(arena, .@"context/compact", .{ .session = app.session() });
+    _ = try client.call(arena, .@"context/compact", .{
+        .session = app.session(),
+        .instructions = if (instructions.len > 0) instructions else null,
+    });
     try app.refresh_stats(client, arena);
+}
+
+fn set_theme(app: *App, client: *Client, arena: Allocator, name: []const u8) Error!void {
+    const next_preset: theme.Preset = if (name.len == 0)
+        switch (app.theme_preset) {
+            .targino => .terminal,
+            .terminal => .targino,
+        }
+    else
+        std.meta.stringToEnum(theme.Preset, name) orelse {
+            var note: [NOTICE_BYTES_MAX]u8 = undefined;
+            app.set_notice(std.mem.print(&note, "No theme {s}: targino or terminal", .{name}) catch
+                "No such theme");
+            return;
+        };
+    app.theme_preset = next_preset;
+    const preset_name = @tagName(next_preset);
+    if (app.session_len > 0 and client.serves(.@"settings/write")) {
+        _ = try client.call(arena, .@"settings/write", .{
+            .session = app.session(),
+            .scope = .session,
+            .key = "theme",
+            .value = .{ .string = preset_name },
+        });
+    }
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "Theme: {s}", .{preset_name}) catch "Theme updated");
+}
+
+fn open_fork(app: *App) Error!void {
+    if (app.session_len == 0) {
+        app.set_notice("No session to fork");
+        return;
+    }
+    app.setting = null;
+    app.status.usage.shown = false;
+    app.resume_picker.close();
+    app.model_picker.close();
+    app.help_overlay.close();
+    app.subagents.close();
+    app.command_popup.close();
+    try app.fork_picker.open_from_timeline(&app.timeline);
+    if (!app.fork_picker.open) {
+        app.set_notice("No user messages to fork from");
+    }
+}
+
+fn fork_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Error!void {
+    switch (app.fork_picker.handle_key(key, app.page_rows)) {
+        .none, .close => {},
+        .fork => |entry| {
+            const item_id = try arena.dupe(u8, entry.item_id);
+            const saved_text = try arena.dupe(u8, entry.text);
+            const forked = client.call(arena, .@"session/fork", .{
+                .session = app.session(),
+                .before_item = item_id,
+            }) catch |err| switch (err) {
+                error.Remote => return app.report(client, err),
+                else => |rest| return rest,
+            };
+            try app.open(client, forked.session.id);
+            if (saved_text.len > 0 and saved_text.len <= PROMPT_BYTES_MAX) {
+                _ = app.editor.prefill(saved_text);
+                try app.command_popup.sync_editor(app.editor.text());
+            }
+            app.set_notice("Forked session");
+        },
+    }
+}
+
+fn clone_session(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.session_len == 0) {
+        app.set_notice("No session to clone");
+        return;
+    }
+    const forked = client.call(arena, .@"session/fork", .{
+        .session = app.session(),
+    }) catch |err| switch (err) {
+        error.Remote => return app.report(client, err),
+        else => |rest| return rest,
+    };
+    try app.open(client, forked.session.id);
+    app.set_notice("Cloned session");
+}
+
+fn open_model_picker(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"model/list")) {
+        app.set_notice("This host does not support model selection");
+        return;
+    }
+    app.setting = null;
+    app.status.usage.shown = false;
+    app.resume_picker.close();
+    app.fork_picker.close();
+    app.help_overlay.close();
+    app.subagents.close();
+    app.command_popup.close();
+    if (app.session_len == 0) try app.create(client, arena);
+    app.models = &.{};
+    _ = app.models_arena.reset(.retain_capacity);
+    const list = try client.call(app.models_arena.allocator(), .@"model/list", .{
+        .session = app.session(),
+    });
+    app.models = list.models[0..@min(list.models.len, MODELS_MAX)];
+    try app.model_picker.open_with(app.gpa, app.models, app.status.model());
+}
+
+fn model_picker_input(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    key: event.Key,
+    events: *const event.EventList,
+) Error!void {
+    const typed = if (key.text.len > 0) events.text(key.text) else "";
+    switch (try app.model_picker.handle_key(app.gpa, app.models, key, typed, app.page_rows)) {
+        .none, .close => {},
+        .select => |index| {
+            if (index >= app.models.len) return;
+            var buf: [256]u8 = undefined;
+            const model = app.models[index];
+            const full = std.mem.print(&buf, "{s}/{s}", .{ model.provider, model.id }) catch return;
+            try app.write_setting(client, arena, .model, full);
+            var note: [NOTICE_BYTES_MAX]u8 = undefined;
+            app.set_notice(std.mem.print(&note, "Model: {s}", .{full}) catch "Model updated");
+        },
+    }
+}
+
+fn cycle_model(app: *App, client: *Client, arena: Allocator, reverse: bool) Error!void {
+    if (!client.serves(.@"model/list") or !client.serves(.@"settings/write")) {
+        app.set_notice("This host does not support model cycling");
+        return;
+    }
+    if (app.session_len == 0) try app.create(client, arena);
+    if (app.models.len == 0) {
+        _ = app.models_arena.reset(.retain_capacity);
+        const list = try client.call(app.models_arena.allocator(), .@"model/list", .{
+            .session = app.session(),
+        });
+        app.models = list.models[0..@min(list.models.len, MODELS_MAX)];
+    }
+    if (app.models.len == 0) {
+        app.set_notice("No models available");
+        return;
+    }
+    const current = app.status.model();
+    var buf: [256]u8 = undefined;
+    var cur_idx: ?usize = null;
+    for (app.models, 0..) |model, idx| {
+        const full = std.mem.print(&buf, "{s}/{s}", .{ model.provider, model.id }) catch continue;
+        if (std.mem.eql(u8, full, current)) {
+            cur_idx = idx;
+            break;
+        }
+    }
+    const next_idx: usize = if (cur_idx) |idx|
+        if (reverse)
+            (if (idx == 0) app.models.len - 1 else idx - 1)
+        else
+            (idx + 1) % app.models.len
+    else if (reverse)
+        app.models.len - 1
+    else
+        0;
+    const chosen = app.models[next_idx];
+    const full = std.mem.print(&buf, "{s}/{s}", .{ chosen.provider, chosen.id }) catch return;
+    try app.write_setting(client, arena, .model, full);
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "Model: {s}", .{full}) catch "Model updated");
+}
+
+fn cycle_thinking(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"settings/write")) {
+        app.set_notice("This host does not support changing thinking effort");
+        return;
+    }
+    if (app.session_len == 0) try app.create(client, arena);
+    const current = app.setting_value(.effort);
+    var options = app.status.thinking_options().iterator();
+    var first: ?[]const u8 = null;
+    var found_current = false;
+    var next_value: ?[]const u8 = null;
+    while (options.next()) |option| {
+        const name = EFFORT_NAMES[@backingInt(option)];
+        if (first == null) first = name;
+        if (found_current) {
+            next_value = name;
+            break;
+        }
+        if (std.mem.eql(u8, name, current)) found_current = true;
+    }
+    const chosen = next_value orelse first orelse return;
+    try app.write_setting(client, arena, .effort, chosen);
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(&note, "Thinking: {s}", .{chosen}) catch "Thinking updated");
 }
 
 /// The draft stays available when the user goes down past the newest recalled prompt.
@@ -1662,7 +1873,8 @@ pub fn input(
                     .approval, .select, .confirm => {},
                 }
             } else if (app.setting == null and !app.status.usage.shown and
-                !app.resume_picker.open and !app.help_overlay.open and !app.subagents.open)
+                !app.resume_picker.open and !app.model_picker.open and !app.fork_picker.open and
+                !app.help_overlay.open and !app.subagents.open)
             {
                 try app.insert_paste(events.text(paste.text));
                 try app.command_popup.sync_editor(app.editor.text());
@@ -1683,6 +1895,7 @@ pub fn input(
     }
     const usage = &app.status.usage;
     if (key.code == .f3 and app.setting == null and !app.resume_picker.open and
+        !app.model_picker.open and !app.fork_picker.open and
         !app.help_overlay.open and !app.subagents.open and usage.available())
     {
         if (key.action == .press) usage.shown = !usage.shown;
@@ -1703,9 +1916,16 @@ pub fn input(
     if (app.resume_picker.open) {
         return .of_quit(try app.resume_input(client, arena, key, events));
     }
+    if (app.model_picker.open) {
+        try app.model_picker_input(client, arena, key, events);
+        return .stay;
+    }
+    if (app.fork_picker.open) {
+        try app.fork_input(client, arena, key);
+        return .stay;
+    }
     if (app.setting) |setting| {
         if (key.code == .escape) {
-            app.setting = null;
             return .stay;
         }
         try app.settings_input(client, arena, setting, key);
@@ -1775,6 +1995,30 @@ pub fn input(
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) try app.open_subagents(client, arena);
+        return .stay;
+    }
+    if (key.code == .codepoint and (key.codepoint == 'l' or key.codepoint == 'L') and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super)
+    {
+        if (key.action == .press) try app.open_model_picker(client, arena);
+        return .stay;
+    }
+    if (key.code == .codepoint and (key.codepoint == 'p' or key.codepoint == 'P') and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super)
+    {
+        if (key.action == .press) try app.cycle_model(client, arena, key.mods.shift);
+        return .stay;
+    }
+    if (key.code == .codepoint and (key.codepoint == 'x' or key.codepoint == 'X') and
+        key.mods.ctrl and !key.mods.alt and !key.mods.super)
+    {
+        if (key.action == .press) return app.copy_reply();
+        return .stay;
+    }
+    if (key.code == .tab and key.mods.shift and
+        !key.mods.ctrl and !key.mods.alt and !key.mods.super)
+    {
+        if (key.action == .press) try app.cycle_thinking(client, arena);
         return .stay;
     }
     if (key.code == .escape) {
@@ -1859,6 +2103,8 @@ fn open_help(app: *App) void {
     app.setting = null;
     app.status.usage.shown = false;
     app.resume_picker.close();
+    app.model_picker.close();
+    app.fork_picker.close();
     app.command_popup.close();
     app.help_overlay.show();
 }
@@ -1874,9 +2120,10 @@ fn open_subagents(app: *App, client: *Client, arena: Allocator) Error!void {
     app.status.usage.shown = false;
     app.help_overlay.close();
     app.resume_picker.close();
+    app.model_picker.close();
+    app.fork_picker.close();
     app.command_popup.close();
     app.subagents.show();
-    if (app.session_len == 0 or !client.serves(.@"subagents/list")) return;
     const result = client.call(arena, .@"subagents/list", .{ .session = app.session() }) catch |err|
         switch (err) {
             error.Remote => return app.report(client, err),
@@ -1911,6 +2158,8 @@ fn open_resume(app: *App, client: *Client, arena: Allocator) Error!void {
     app.setting = null;
     app.status.usage.shown = false;
     app.help_overlay.close();
+    app.model_picker.close();
+    app.fork_picker.close();
     app.command_popup.close();
     app.resume_picker.reset_open();
     if (!client.serves(.@"project/sessions")) {
@@ -2030,6 +2279,8 @@ fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
 
 fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     app.help_overlay.close();
+    app.model_picker.close();
+    app.fork_picker.close();
     app.command_popup.close();
     if (app.session_len == 0) try app.create(client, arena);
     try app.read_settings(client, arena);

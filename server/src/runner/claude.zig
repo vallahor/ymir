@@ -411,8 +411,9 @@ pub const BackendAgent = struct {
     fn forward_compact(
         context: *anyopaque,
         arena: std.mem.Allocator,
+        instructions: []const u8,
     ) std.mem.Allocator.Error!agent_module.Compact {
-        return from(context).current().compact(arena);
+        return from(context).current().compact_with(arena, instructions);
     }
 
     /// The runner gives the model at the start of each turn.

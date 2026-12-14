@@ -1804,6 +1804,13 @@ pub const MutateParams = struct {
     client_request_id: ?[]const u8 = null,
 };
 
+/// The params of `context/compact`: the session and optional focus instructions.
+pub const CompactParams = struct {
+    session: []const u8,
+    instructions: ?[]const u8 = null,
+    client_request_id: ?[]const u8 = null,
+};
+
 pub const QueueClearResult = struct {
     withdrawn: []const QueueEntry = &.{},
     seq: i64,

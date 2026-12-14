@@ -1667,6 +1667,7 @@ fn vt_selected(context: *anyopaque) []const u8 {
 fn vt_compact(
     context: *anyopaque,
     _: Allocator,
+    _: []const u8,
 ) Allocator.Error!agent_module.Compact {
     const self = from(context);
     {

@@ -221,6 +221,8 @@ fold_keep: std.atomic.Value(u64),
 fold_notice: std.atomic.Value(u64),
 fold_noticed: bool = false,
 compact_requested: std.atomic.Value(bool) = .init(false),
+/// Focus instructions for a deferred compact requested while a turn is running (under `mutex`).
+compact_instructions: []u8 = &.{},
 /// Highest untriaged `said` id of the last failed threshold keeper pass (avoids retry spins).
 keeper_failed_max_id: i64 = 0,
 /// Outcome of the most recent keeper triage pass, if any ran.
@@ -837,6 +839,7 @@ pub fn deinit(native: *Native) void {
     native.policy_known.deinit(native.gpa);
     native.tooling.deinit(native.gpa);
     native.payload_arena.deinit();
+    if (native.compact_instructions.len > 0) native.gpa.free(native.compact_instructions);
     native.request_arena.deinit();
     native.* = undefined;
 }
@@ -861,9 +864,22 @@ const vtable: seam.Agent.VTable = .{
     .compact = vt_compact,
 };
 
-fn vt_compact(context: *anyopaque, arena: Allocator) Allocator.Error!seam.Compact {
+fn vt_compact(
+    context: *anyopaque,
+    arena: Allocator,
+    instructions: []const u8,
+) Allocator.Error!seam.Compact {
     const native = from(context);
     if (native.running) {
+        native.lock();
+        defer native.unlock();
+        if (native.compact_instructions.len > 0) {
+            native.gpa.free(native.compact_instructions);
+            native.compact_instructions = &.{};
+        }
+        if (instructions.len > 0) {
+            native.compact_instructions = try native.gpa.dupe(u8, instructions);
+        }
         native.compact_requested.store(true, .release);
         return .none;
     }
@@ -880,7 +896,7 @@ fn vt_compact(context: *anyopaque, arena: Allocator) Allocator.Error!seam.Compac
         },
     };
     var failure: ?[]const u8 = null;
-    const result = try native.fold_run(arena, .forced, &failure);
+    const result = try native.fold_run(arena, .forced, instructions, &failure);
     if (failure) |reason| return .{ .failed = reason };
     return if (result) |compaction| .{ .changed = compaction } else .none;
 }
@@ -3377,14 +3393,20 @@ fn run_keeper(
 // Folds
 
 fn fold_if_due(native: *Native) TurnError!void {
-    const reason: FoldRequest = if (native.compact_requested.swap(false, .acq_rel))
-        .forced
-    else
-        .threshold;
+    const forced = native.compact_requested.swap(false, .acq_rel);
+    const reason: FoldRequest = if (forced) .forced else .threshold;
+    var deferred_instructions: []u8 = &.{};
+    if (forced) {
+        native.lock();
+        deferred_instructions = native.compact_instructions;
+        native.compact_instructions = &.{};
+        native.unlock();
+    }
+    defer if (deferred_instructions.len > 0) native.gpa.free(deferred_instructions);
     var memory: std.heap.ArenaAllocator = .init(native.gpa);
     defer memory.deinit();
     var failure: ?[]const u8 = null;
-    const result = try native.fold_run(memory.allocator(), reason, &failure);
+    const result = try native.fold_run(memory.allocator(), reason, deferred_instructions, &failure);
     if (failure) |text| {
         try native.push_text(.failure, text);
         return error.FoldFailed;
@@ -3454,6 +3476,7 @@ fn fold_run(
     native: *Native,
     arena: Allocator,
     reason: FoldRequest,
+    instructions: []const u8,
     failure: *?[]const u8,
 ) Allocator.Error!?seam.Compaction {
     const at = native.fold_at.load(.acquire);
@@ -3536,7 +3559,7 @@ fn fold_run(
         },
     } else "";
     const digest = try fold.codemode_digest(arena, span, prior.prev);
-    const ask = try fold.request_text(arena, span, prior.rest, before.text);
+    const ask = try fold.request_text(arena, span, prior.rest, before.text, instructions);
     const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
     const sent: types.Request = .{
         .model = native.config.model,

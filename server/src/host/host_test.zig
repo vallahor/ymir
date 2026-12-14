@@ -2792,6 +2792,164 @@ test "host: session/create and session/fork apply their title: the index row lis
     try testing.expectEqual(@as(u8, 0), code);
 }
 
+test "host: session/fork before_item truncates history and returns not_found" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const store = @import("../store/store.zig");
+    const schema = @import("../store/schema.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yfb_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.debug("fork before_item test cleanup: {t}", .{err});
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    try ready.wait(testing.io);
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [1024]u8 = undefined;
+    var params: [512]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const id_key = "\"session\":\"";
+
+    const created = try send_request(&client, &line, 2, "session/create", try std.mem.print(
+        &params,
+        "{{\"project\":\"{s}\"}}",
+        .{&resolved.id},
+    ));
+    const id_start = (std.mem.find(u8, created, id_key) orelse return error.NoSession) + id_key.len;
+    var parent_buf: [18]u8 = undefined;
+    @memcpy(&parent_buf, created[id_start..][0..18]);
+    const parent: []const u8 = &parent_buf;
+    try testing.expect(starts_reach(&stub, 1));
+    const parent_runner = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(parent_runner);
+
+    // Seed parent session.db with 4 events/items and 2 agent_message rows.
+    const parent_db_path = try session_module.db_path(gpa, root, parent);
+    defer gpa.free(parent_db_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(parent_db_path).?);
+    const parent_z = try gpa.dupeSentinel(u8, parent_db_path, 0);
+    defer gpa.free(parent_z);
+    {
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.session, parent_z, .read_write, &refusal);
+        defer db.close();
+        try store.ensure(db, schema.in_place.agent_message, &refusal);
+        try db.exec(
+            "INSERT OR REPLACE INTO meta (k, id, created) VALUES (0, 'parent', 1000);" ++
+                "INSERT INTO event (seq, type, turn, item, author, at, data) VALUES " ++
+                "(1, 'item.completed', 't1', 'it_1', 'local', 1000, '{}')," ++
+                "(2, 'item.completed', 't1', 'it_2', 'agent', 2000, '{}')," ++
+                "(3, 'item.started', 't2', 'it_3', 'local', 3000, '{}')," ++
+                "(4, 'item.completed', 't2', 'it_3', 'local', 3100, '{}');" ++
+                "INSERT INTO item (id, seq, kind, data) VALUES " ++
+                "('it_1', 1, 'user_message', '{}')," ++
+                "('it_2', 2, 'agent_message', '{}')," ++
+                "('it_3', 3, 'user_message', '{}');" ++
+                "INSERT INTO agent_message (at, data) VALUES " ++
+                "(1000, '{\"role\":\"user\"}'), (3000, '{\"role\":\"user\"}');",
+        );
+    }
+
+    // Missing before_item returns not_found.
+    const missing = try send_request(&client, &line, 3, "session/fork", try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\",\"before_item\":\"it_missing\"}}",
+        .{parent},
+    ));
+    try testing.expect(std.mem.find(u8, missing, "\"error\"") != null);
+    try testing.expect(std.mem.find(u8, missing, "not_found") != null or
+        std.mem.find(u8, missing, "-32004") != null);
+
+    // Valid before_item truncates events/items/agent_message at >= seq 3 and sets meta.
+    const forked = try send_request(&client, &line, 4, "session/fork", try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\",\"before_item\":\"it_3\"}}",
+        .{parent},
+    ));
+    const f_start = (std.mem.find(u8, forked, id_key) orelse return error.NoSession) + id_key.len;
+    var fork_buf: [18]u8 = undefined;
+    @memcpy(&fork_buf, forked[f_start..][0..18]);
+    const fork_id: []const u8 = &fork_buf;
+    try testing.expect(starts_reach(&stub, 2));
+    const fork_runner = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(fork_runner);
+
+    const fork_db_path = try session_module.db_path(gpa, root, fork_id);
+    defer gpa.free(fork_db_path);
+    const fork_z = try gpa.dupeSentinel(u8, fork_db_path, 0);
+    defer gpa.free(fork_z);
+    {
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.session, fork_z, .read_only, &refusal);
+        defer db.close();
+        var ev_cnt = try db.prepare("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM event");
+        defer ev_cnt.finalize();
+        try testing.expect(try ev_cnt.step());
+        try testing.expectEqual(@as(i64, 2), ev_cnt.column_int(0));
+        try testing.expectEqual(@as(i64, 2), ev_cnt.column_int(1));
+
+        var it_cnt = try db.prepare("SELECT COUNT(*) FROM item");
+        defer it_cnt.finalize();
+        try testing.expect(try it_cnt.step());
+        try testing.expectEqual(@as(i64, 2), it_cnt.column_int(0));
+
+        var am_cnt = try db.prepare("SELECT COUNT(*) FROM agent_message");
+        defer am_cnt.finalize();
+        try testing.expect(try am_cnt.step());
+        try testing.expectEqual(@as(i64, 1), am_cnt.column_int(0));
+
+        var meta = try db.prepare("SELECT parent, fork_seq, fork_item FROM meta WHERE k = 0");
+        defer meta.finalize();
+        try testing.expect(try meta.step());
+        try testing.expectEqualStrings(parent, meta.column_text(0));
+        try testing.expectEqual(@as(i64, 2), meta.column_int(1));
+        try testing.expectEqualStrings("it_3", meta.column_text(2));
+    }
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
 test "host: session/fork copies the parent's session settings (model, thinking, mode, tools_mode)" {
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;

@@ -3279,7 +3279,11 @@ const ScriptCallsAgent = struct {
         .compact = compact,
     };
 
-    fn compact(context: *anyopaque, _: std.mem.Allocator) error{OutOfMemory}!agent_seam.Compact {
+    fn compact(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        _: []const u8,
+    ) error{OutOfMemory}!agent_seam.Compact {
         return of(context).compact_result;
     }
 

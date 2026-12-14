@@ -5443,8 +5443,9 @@ fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
 }
 
 fn context_compact(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
-    const compacted = runner.agent.compact(arena) catch |err| switch (err) {
+    const params = try runner.params_of(protocol.CompactParams, arena, message) orelse return;
+    const instructions = std.mem.trim(u8, params.instructions orelse "", " \t\r\n");
+    const compacted = runner.agent.compact_with(arena, instructions) catch |err| switch (err) {
         error.OutOfMemory => return runner.reply_kind(message.id, .internal, "out of memory"),
     };
     switch (compacted) {
@@ -5457,8 +5458,13 @@ fn context_compact(runner: *Runner, arena: std.mem.Allocator, message: envelope.
 
 /// `/compact` (the app's Compress): the fold of `context/compact`, now when idle, else before
 /// the next request; no turn and no user item.
-fn compact_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const compacted = runner.agent.compact(arena) catch |err| switch (err) {
+fn compact_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    instructions: []const u8,
+) !void {
+    const compacted = runner.agent.compact_with(arena, instructions) catch |err| switch (err) {
         error.OutOfMemory => return runner.reply_kind(message.id, .internal, "out of memory"),
     };
     switch (compacted) {
@@ -5629,7 +5635,15 @@ fn turn_start(
         if (std.mem.eql(u8, input.text, COMPACT_COMMAND) or
             std.mem.eql(u8, input.text, FOLD_COMMAND))
         {
-            return runner.compact_command(arena, message);
+            return runner.compact_command(arena, message, "");
+        }
+        if (std.mem.startsWith(u8, input.text, COMPACT_COMMAND ++ " ")) {
+            const extra = std.mem.trim(u8, input.text[COMPACT_COMMAND.len + 1 ..], " \t\r\n");
+            return runner.compact_command(arena, message, extra);
+        }
+        if (std.mem.startsWith(u8, input.text, FOLD_COMMAND ++ " ")) {
+            const extra = std.mem.trim(u8, input.text[FOLD_COMMAND.len + 1 ..], " \t\r\n");
+            return runner.compact_command(arena, message, extra);
         }
         if (std.mem.startsWith(u8, input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{

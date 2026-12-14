@@ -607,9 +607,10 @@ pub fn request_text(
     span: []const Message,
     previous: []const u8,
     before: []const u8,
+    instructions: []const u8,
 ) Allocator.Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
-    write_request(&out.writer, span, previous, before) catch return error.OutOfMemory;
+    write_request(&out.writer, span, previous, before, instructions) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -618,6 +619,7 @@ fn write_request(
     span: []const Message,
     previous: []const u8,
     before: []const u8,
+    instructions: []const u8,
 ) Writer.Error!void {
     if (previous.len > 0) {
         try w.print("<previous-summary>\n{s}\n</previous-summary>\n\n", .{previous});
@@ -626,6 +628,9 @@ fn write_request(
     try render(w, span, .summary);
     try w.writeAll("</conversation>\n\n" ++ SUMMARY_PROMPT);
     if (before.len > 0) try w.print("\n\n{s}", .{before});
+    if (instructions.len > 0) {
+        try w.print("\n\nAdditional focus instructions:\n{s}", .{instructions});
+    }
 }
 
 // The codemode digest. A fold note ends with the codemode work of the folded span: the scripts
@@ -1317,7 +1322,7 @@ test "fold request frames the previous note and puts the instructions after the 
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const text = try request_text(arena, &.{}, "prior", "");
+    const text = try request_text(arena, &.{}, "prior", "", "");
     try testing.expectEqualStrings(
         "<previous-summary>\nprior\n</previous-summary>\n\n" ++
             "<conversation>\n</conversation>\n\n" ++ @embedFile("testdata/fold_prompt.txt"),
@@ -1325,7 +1330,12 @@ test "fold request frames the previous note and puts the instructions after the 
     );
     try testing.expectEqualStrings(
         "<conversation>\n</conversation>\n\n" ++ @embedFile("testdata/fold_prompt.txt"),
-        try request_text(arena, &.{}, "", ""),
+        try request_text(arena, &.{}, "", "", ""),
+    );
+    try testing.expectEqualStrings(
+        "<conversation>\n</conversation>\n\n" ++ @embedFile("testdata/fold_prompt.txt") ++
+            "\n\nAdditional focus instructions:\nkeep error codes",
+        try request_text(arena, &.{}, "", "", "keep error codes"),
     );
 }
 
