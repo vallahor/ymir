@@ -935,7 +935,7 @@ test "codemode: bare skill{} auto-outputs status without duplicating explicit te
     r.fake.tools = &catalog;
     const expected_status = "skill {\"load\":\"zig-lang\"}";
 
-    // Bare call with no text()/print()/return auto-outputs the status line instead of "(no output)".
+    // Bare call with no text()/print()/return auto-outputs status instead of "(no output)".
     try r.go("skill{load='zig-lang'}", r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(expected_status, r.result.text);

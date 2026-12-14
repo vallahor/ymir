@@ -635,7 +635,8 @@ pub const DIRECT_CORE_EDIT =
     "{ok,passed,failed,text}\n" ++
     "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
-    "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); non-nil text/tail/rows/paths/lines/items " ++
+    "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); " ++
+    "non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
@@ -652,7 +653,8 @@ pub const DIRECT_CORE_RO =
     "{ok,passed,failed,text}\n" ++
     "- run{cmd,timeout?,background?,expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl)\n" ++
-    "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); non-nil text/tail/rows/paths/lines/items " ++
+    "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); " ++
+    "non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
