@@ -286,8 +286,9 @@ pub const Alias = enum {
     ff_only,
     skip,
     branch,
-    pub const Field = enum { limit, rev, ref, mode, dir, paths, onto, source };
-
+    patch,
+    full,
+    pub const Field = enum { limit, rev, ref, mode, dir, paths, onto, source, hunks };
     pub const Target = union(enum) {
         /// The field takes the value of the alias: `n=5` is `limit=5`.
         value: Field,
@@ -349,6 +350,10 @@ pub const Alias = enum {
             },
             .branch => switch (verb) {
                 .merge => .{ .value = .ref },
+                else => null,
+            },
+            .patch, .full => switch (verb) {
+                .diff => .{ .value = .hunks },
                 else => null,
             },
         };

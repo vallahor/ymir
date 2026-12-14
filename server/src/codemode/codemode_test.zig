@@ -10911,3 +10911,60 @@ test "codemode permissive args: read/edit line forms, paths vs qid, symbols, and
     , .{ .stop = &stop });
     try expect_has(strict_run.result.text, "write-safety-ok");
 }
+
+test "codemode edit: same-line steps preserves read history; line shift invalidates" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const initial =
+        "line 1\n" ++
+        "local x = old_name\n" ++
+        "line 3\n" ++
+        "return old_name\n" ++
+        "line 5\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample.lua", .data = initial });
+
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Read, run same-line steps replace, then follow up with positional before= on line 2.
+    const same_line_res = try run_session_cm(arena, session.tools(), &stop,
+        \\read{ path = "sample.lua", lines = {1, 5} }
+        \\edit{ path = "sample.lua", steps = {{ find = "old_name", with = "new_name" }},
+        \\      expect = 2 }
+        \\edit{ path = "sample.lua", line = 2, before = "-- inserted" }
+        \\return "same-line-steps-ok"
+    );
+    errdefer std.debug.print("same_line_res: {s}\n", .{same_line_res.text});
+    try testing.expect(!same_line_res.is_error);
+    try expect_has(same_line_res.text, "same-line-steps-ok");
+
+    const after_same = try tmp.dir.readFileAlloc(io, "sample.lua", arena, .limited(4096));
+    try testing.expectEqualStrings(
+        "line 1\n-- inserted\nlocal x = new_name\nline 3\nreturn new_name\nline 5\n",
+        after_same,
+    );
+
+    // 2. Re-read, run line-shifting steps replace, then positional edit must fail.
+    const shifted_res = try run_session_cm(arena, session.tools(), &stop,
+        \\read{ path = "sample.lua", lines = {1, 6} }
+        \\edit{ path = "sample.lua", steps = {{ find = "line 3", with = "line 3a\nline 3b" }},
+        \\      expect = 1 }
+        \\edit{ path = "sample.lua", line = 6, replace = "line 5 edited" }
+        \\return "should-not-reach"
+    );
+    try testing.expect(shifted_res.is_error);
+    try expect_has(shifted_res.text, "changed since last read");
+}

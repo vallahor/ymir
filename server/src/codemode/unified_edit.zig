@@ -92,11 +92,23 @@ pub const UnifiedEditResult = struct {
     text: []const u8 = "",
 };
 
+pub const WrittenFile = struct {
+    path: []const u8,
+    before_bytes: []const u8,
+    after_bytes: []const u8,
+    line_shifted: bool,
+};
+
+pub const EditOutcome = struct {
+    outcome: Outcome,
+    written_files: []const WrittenFile = &.{},
+};
+
 const ExecResult = struct {
     result: UnifiedEditResult,
     read_error: bool = false,
+    written_files: []const WrittenFile = &.{},
 };
-
 const ParseResult = union(enum) {
     ok: EditPlan,
     err: []const u8,
@@ -1176,19 +1188,39 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
         }
     }
 
+    var written_files: []WrittenFile = &.{};
+    if (!plan.dry and changed_paths.len > 0) {
+        const pattern_shifts = plan.is_regex or
+            std.mem.count(u8, plan.find, "\n") != std.mem.count(u8, plan.repl, "\n");
+        written_files = try arena.alloc(WrittenFile, changed.items.len);
+        for (changed.items, contents.items, written_files) |f, after_bytes, *wf| {
+            const shifted = pattern_shifts or
+                std.mem.count(u8, f.disk_content, "\n") != std.mem.count(u8, after_bytes, "\n");
+            wf.* = .{
+                .path = f.path,
+                .before_bytes = f.disk_content,
+                .after_bytes = after_bytes,
+                .line_shifted = shifted,
+            };
+        }
+    }
+
     const text = if (plan.dry)
         try std.mem.concat(arena, u8, &.{ "dry run: ", w.items })
     else
         w.items;
-    return .{ .result = .{
-        .ok = true,
-        .mode = .replace,
-        .files_changed = @intCast(changed_paths.len),
-        .edits_applied = total,
-        .changed_paths = changed_paths,
-        .written = !plan.dry and changed_paths.len > 0,
-        .text = text,
-    } };
+    return .{
+        .result = .{
+            .ok = true,
+            .mode = .replace,
+            .files_changed = @intCast(changed_paths.len),
+            .edits_applied = total,
+            .changed_paths = changed_paths,
+            .written = !plan.dry and changed_paths.len > 0,
+            .text = text,
+        },
+        .written_files = written_files,
+    };
 }
 
 // ---- Multi-step bulk refactor execution
@@ -1201,6 +1233,7 @@ const StepFile = struct {
     line: u32,
     preview: []const u8,
     disk_content: []const u8,
+    line_shifted: bool,
 };
 fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResult {
     const targets = switch (try resolve_targets(arena, files, plan.target)) {
@@ -1270,9 +1303,9 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         var inserted: u32 = 0;
         var deleted: u32 = 0;
         var had = false;
+        var step_shifted = false;
         var inserts: std.ArrayList(Insert) = .empty;
         @memset(per, 0);
-
         for (plan.steps, 0..) |step, i| {
             if (step.find.len > 0) {
                 var classifier: ?SyntaxClassifier = null;
@@ -1307,6 +1340,11 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
                     } };
                 }
                 if (res.count > 0) {
+                    if (step.is_regex or
+                        std.mem.count(u8, step.find, "\n") != std.mem.count(u8, step.repl, "\n"))
+                    {
+                        step_shifted = true;
+                    }
                     s = res.out;
                     replaced += res.count;
                     per[i] += res.count;
@@ -1419,6 +1457,8 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             diff_at += 1;
         }
         const shown = file_helpers.preview_of(original, @min(diff_at, original.len));
+        const file_shifted = step_shifted or inserted > 0 or deleted > 0 or
+            std.mem.count(u8, original, "\n") != std.mem.count(u8, s, "\n");
         try changed.append(arena, .{
             .path = path,
             .replaced = replaced,
@@ -1427,6 +1467,7 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             .line = shown.line,
             .preview = shown.text,
             .disk_content = original,
+            .line_shifted = file_shifted,
         });
         try contents.append(arena, s);
         try writes.append(arena, !std.mem.eql(u8, s, original));
@@ -1549,6 +1590,21 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         }
     }
 
+    var written_files: []WrittenFile = &.{};
+    if (!plan.dry and write_names.items.len > 0) {
+        var wf_list: std.ArrayList(WrittenFile) = .empty;
+        for (changed.items, contents.items, writes.items) |f, content, do_write| {
+            if (!do_write) continue;
+            try wf_list.append(arena, .{
+                .path = f.path,
+                .before_bytes = f.disk_content,
+                .after_bytes = content,
+                .line_shifted = f.line_shifted,
+            });
+        }
+        written_files = wf_list.items;
+    }
+
     const changed_paths = try arena.alloc([]const u8, changed.items.len);
     for (changed.items, changed_paths) |f, *out_path| out_path.* = f.path;
 
@@ -1556,15 +1612,18 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         try std.mem.concat(arena, u8, &.{ "dry run: ", w.items })
     else
         w.items;
-    return .{ .result = .{
-        .ok = true,
-        .mode = .steps,
-        .files_changed = @intCast(changed_paths.len),
-        .edits_applied = edits_applied,
-        .changed_paths = changed_paths,
-        .written = !plan.dry and write_names.items.len > 0,
-        .text = text,
-    } };
+    return .{
+        .result = .{
+            .ok = true,
+            .mode = .steps,
+            .files_changed = @intCast(changed_paths.len),
+            .edits_applied = edits_applied,
+            .changed_paths = changed_paths,
+            .written = !plan.dry and write_names.items.len > 0,
+            .text = text,
+        },
+        .written_files = written_files,
+    };
 }
 
 // ---- Public entry points
@@ -1592,7 +1651,7 @@ pub fn edit_structured(
 /// Unified `edit{...}` helper entry point compatible with codemode's `file_helper` runner.
 /// Returns `Outcome` with `details_json` encoding `UnifiedEditResult`:
 /// `{ok, mode, files_changed, edits_applied, changed_paths, written, text}`.
-pub fn edit(arena: Allocator, files: Files, args: JsonValue) Failure!Outcome {
+pub fn edit_with_writes(arena: Allocator, files: Files, args: JsonValue) Failure!EditOutcome {
     const exec = try exec_args(arena, files, args);
     const details = try std.json.Stringify.valueAlloc(
         arena,
@@ -1600,9 +1659,16 @@ pub fn edit(arena: Allocator, files: Files, args: JsonValue) Failure!Outcome {
         .{ .emit_null_optional_fields = false },
     );
     return .{
-        .failed = !exec.result.ok,
-        .read_error = exec.read_error,
-        .text = exec.result.text,
-        .details_json = details,
+        .outcome = .{
+            .failed = !exec.result.ok,
+            .read_error = exec.read_error,
+            .text = exec.result.text,
+            .details_json = details,
+        },
+        .written_files = exec.written_files,
     };
+}
+
+pub fn edit(arena: Allocator, files: Files, args: JsonValue) Failure!Outcome {
+    return (try edit_with_writes(arena, files, args)).outcome;
 }

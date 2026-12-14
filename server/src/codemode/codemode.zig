@@ -4741,9 +4741,9 @@ fn record_nested(
         .builtin => |kind| kind == .write,
         else => false,
     };
-    if (is_write and !result.failed) {
+    if (is_write and !result.failed and !runner.internal_write) {
         try invalidate_read_path(runner, call.path);
-        if (!runner.internal_write and write_is_whole_content(runner.arena, args_json)) {
+        if (write_is_whole_content(runner.arena, args_json)) {
             try record_whole_write_read(runner, call.path);
         }
     }
@@ -11283,57 +11283,145 @@ fn execute_unified_edit(
     var scratch_arena: std.heap.ArenaAllocator = .init(backing);
     defer scratch_arena.deinit();
     var link: Link = .{ .ev = ev, .runner = runner };
-    const outcome = try unified_edit.edit(scratch_arena.allocator(), link.unified_files(), parsed);
+    const edit_out = try unified_edit.edit_with_writes(
+        scratch_arena.allocator(),
+        link.unified_files(),
+        parsed,
+    );
+    const outcome = edit_out.outcome;
     if (outcome.failed) {
+        invalidate_all_reads(runner);
         return eval.throw_at_caller(ev, try ev.arena.dupe(u8, outcome.text));
     }
-    try invalidate_unified_edit_reads(runner, scratch_arena.allocator(), outcome.details_json);
+    try update_unified_edit_reads(
+        runner,
+        scratch_arena.allocator(),
+        outcome.details_json,
+        edit_out.written_files,
+    );
     const details_str = try value.str_copy(&ev.o, ev.arena, outcome.details_json);
     const result = try json.decode(ev, details_str);
     if (result.kind != .table) return lib.ret1(ev, result);
     return lib.ret1(ev, helpers.text_result(ev, result.u.t));
 }
 
-fn invalidate_unified_edit_reads(
+fn compute_same_line_hunks(
+    scratch: Allocator,
+    before_bytes: []const u8,
+    after_lines: []const []const u8,
+) Allocator.Error!?[]const unified_read.LineHunk {
+    var before_lines: std.ArrayList([]const u8) = .empty;
+    if (before_bytes.len > 0) {
+        const trimmed = if (before_bytes[before_bytes.len - 1] == '\n')
+            before_bytes[0 .. before_bytes.len - 1]
+        else
+            before_bytes;
+        var it = std.mem.splitScalar(u8, trimmed, '\n');
+        while (it.next()) |line| {
+            const clean = if (line.len > 0 and line[line.len - 1] == '\r')
+                line[0 .. line.len - 1]
+            else
+                line;
+            try before_lines.append(scratch, clean);
+        }
+    }
+    if (before_lines.items.len != after_lines.len) return null;
+    var hunks: std.ArrayList(unified_read.LineHunk) = .empty;
+    var i: usize = 0;
+    while (i < after_lines.len) {
+        if (std.mem.eql(u8, before_lines.items[i], after_lines[i])) {
+            i += 1;
+            continue;
+        }
+        const start: u32 = @intCast(i + 1);
+        var count: u32 = 0;
+        while (i < after_lines.len and !std.mem.eql(u8, before_lines.items[i], after_lines[i])) {
+            i += 1;
+            count += 1;
+        }
+        try hunks.append(scratch, .{
+            .old_start = start,
+            .old_count = count,
+            .new_count = count,
+        });
+    }
+    return hunks.items;
+}
+
+fn update_unified_edit_reads(
     runner: *Runner,
     scratch: Allocator,
     details_json: []const u8,
+    written_files: []const unified_edit.WrittenFile,
 ) Allocator.Error!void {
-    const parsed = std.json.parseFromSliceLeaky(
-        std.json.Value,
-        scratch,
-        details_json,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            invalidate_all_reads(runner);
-            return;
-        },
-    };
-    if (parsed != .object) {
-        invalidate_all_reads(runner);
-        return;
-    }
-    if (parsed.object.get("written")) |written| {
-        if (written == .bool and !written.bool) return;
-    }
-    const paths_val = parsed.object.get("changed_paths") orelse {
-        invalidate_all_reads(runner);
-        return;
-    };
-    if (paths_val != .array) {
-        invalidate_all_reads(runner);
-        return;
-    }
-    for (paths_val.array.items) |item| {
-        if (item != .string) {
-            invalidate_all_reads(runner);
-            return;
+    if (written_files.len == 0) {
+        const parsed = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            scratch,
+            details_json,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                invalidate_all_reads(runner);
+                return;
+            },
+        };
+        if (parsed == .object) {
+            if (parsed.object.get("written")) |written| {
+                if (written == .bool and !written.bool) return;
+            }
         }
+        return;
     }
-    for (paths_val.array.items) |item| {
-        try invalidate_read_path(runner, item.string);
+    const store = runner.options.session_store orelse return;
+    const store_gpa = runner.options.store_allocator orelse {
+        for (written_files) |wf| try invalidate_read_path(runner, wf.path);
+        return;
+    };
+    const io = runner.options.io orelse {
+        for (written_files) |wf| try invalidate_read_path(runner, wf.path);
+        return;
+    };
+    if (runner.options.root.len == 0) {
+        for (written_files) |wf| try invalidate_read_path(runner, wf.path);
+        return;
+    }
+
+    for (written_files) |wf| {
+        if (wf.line_shifted) {
+            try invalidate_read_path(runner, wf.path);
+            continue;
+        }
+        const after_id = (try unified_read.load_file_identity(
+            scratch,
+            io,
+            runner.options.root,
+            wf.path,
+        )) orelse {
+            try invalidate_read_path(runner, wf.path);
+            continue;
+        };
+        const hunks = (try compute_same_line_hunks(
+            scratch,
+            wf.before_bytes,
+            after_id.lines,
+        )) orelse {
+            try invalidate_read_path(runner, wf.path);
+            continue;
+        };
+        store.mutex.lockUncancelable(io);
+        defer store.mutex.unlock(io);
+        if (store.read_history.has_file_state(after_id.canonical_path)) {
+            try store.read_history.record_tool_edit(
+                store_gpa,
+                after_id.canonical_path,
+                wf.before_bytes,
+                after_id.bytes,
+                after_id.mtime_ns,
+                hunks,
+            );
+        }
     }
 }
 

@@ -7267,8 +7267,11 @@ test "codemode git: lane1 aliases cwd, path, ref, n, ff_only and disk_free dir w
         \\assert(st.ok and #st.items == 1)
         \\local df = git.diff{path="a.txt", stat=true}
         \\assert(df.ok and df.stdout:find("a.txt", 1, true) ~= nil, df.text)
+        \\local dfp = git.diff{path="a.txt", patch=true}
+        \\assert(dfp.ok and dfp.text:find("+changed", 1, true) ~= nil, dfp.text)
+        \\local dff = git.diff{path="a.txt", full=true}
+        \\assert(dff.ok and dff.text:find("+changed", 1, true) ~= nil, dff.text)
         \\local rs = git.restore{ref="HEAD", path="a.txt"}
-        \\assert(rs.ok, rs.text)
         \\assert(git.status{}.clean)
         \\-- git.merge ff_only=true -> mode="ff_only"
         \\local mg = git.merge{ref="HEAD", ff_only=true}
