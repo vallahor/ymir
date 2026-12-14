@@ -77,6 +77,13 @@ pub fn hint_for(
             }
         }
     }
+    if (has(msg, "near '+'")) {
+        if (syntax_line(code, msg)) |named| {
+            if (has(named.text, "++")) {
+                return prompts.STATIC.get(.syntax_plus_plus);
+            }
+        }
+    }
     if (has(msg, "syntax error near") or has(msg, "expected near") or
         has(msg, "unexpected symbol near"))
     {

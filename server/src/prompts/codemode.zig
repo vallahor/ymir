@@ -601,12 +601,12 @@ pub const DIRECT_PATTERNS_EDIT =
     "- Locate+Read: local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "text(read{paths=g.qid}) -- or query{from=\"files\", where={path={contains=\"name\"}}}.\n" ++
     "- Read+Edit: local r = read{path=p}; edit{path=p, lines={a,b}, " ++
-    "replace=\"...\"}; -- or edits={{lines={a,b}, replace=\"...\"}, ...}.\n" ++
-    "- Edit+Verify (lines in context/check/lint -> seen=true): edit{path=p, lines={a,b}, " ++
-    "replace=\"...\", seen=true}; local r = check{paths={p}}; text(r) -- skip on docs/copy.\n" ++
-    "- Multi-file Replace+Test: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
-    "with=\"new\"}}, expect=N}; local r = tests{names={\"...\"}}; text(r).\n" ++
-    "- Recover stopped script (applied writes stay): resume{run=\"rN\", ...}.";
+    "replace=[=[...]=]}; -- or edits={{lines={a,b}, replace=[=[...]=]}, ...}.\n" ++
+    "- Edit+Verify (fresh lines -> seen=true): edit{path=p, lines={a,b}, " ++
+    "replace=[=[...]=], seen=true}; text(check{paths={p}}) -- skip on docs/copy.\n" ++
+    "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
+    "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
+    "- Recover (writes stay): resume{run=\"rN\", ...}.";
 
 pub const DIRECT_PATTERNS_RO =
     "\nRecipes (1 call):\n" ++
@@ -635,10 +635,10 @@ pub const DIRECT_CORE_EDIT =
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/project scripts ONLY; logic in Lua, no " ++
     "git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
-    "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
-    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); " ++
-    "[=[...]=] ([==[...]==] if text has ]=]/[=[; avoid [[...]] on ]]).";
-
+    "Lua: always use .. to join (never ++/+ on strings, never tostring()); non-nil " ++
+    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`). " ++
+    "Always use raw [=[...]=] for multiline/code/regex (no escapes; equal =s; " ++
+    "[==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?, symbol?|symbols?, outline?} -> " ++
@@ -653,9 +653,10 @@ pub const DIRECT_CORE_RO =
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/project scripts ONLY; logic in Lua, no " ++
     "git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
-    "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
-    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); " ++
-    "[=[...]=] ([==[...]==] if text has ]=]/[=[; avoid [[...]] on ]]).";
+    "Lua: always use .. to join (never ++/+ on strings, never tostring()); non-nil " ++
+    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`). " ++
+    "Always use raw [=[...]=] for multiline/code/regex (no escapes; equal =s; " ++
+    "[==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";

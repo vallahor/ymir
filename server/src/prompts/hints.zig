@@ -12,6 +12,7 @@ pub const codemode = struct {
         plan_unsupported_field,
         text_result_lines,
         syntax_slash_comment,
+        syntax_plus_plus,
         syntax_js_decl,
         syntax_python_def,
         syntax_import,
@@ -61,6 +62,9 @@ pub const codemode = struct {
             "(with symbol= its .items give first and last).",
         .syntax_slash_comment = "Error: Lua syntax error (// comment).\n" ++
             "Next step: replace // with -- for line comments in Lua.",
+        .syntax_plus_plus = "Error: Lua syntax error (++ is not a Lua operator).\n" ++
+            "Next step: use .. to join strings (or raw [=[...]=] for multi-line text), " ++
+            "and i += 1 to increment.",
         .syntax_js_decl = "Error: Lua syntax error (const/let/var declaration).\n" ++
             "Next step: declare variables with local x = ... in Lua.",
         .syntax_python_def = "Error: Lua syntax error (Python def).\n" ++
