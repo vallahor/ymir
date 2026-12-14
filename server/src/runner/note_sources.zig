@@ -412,6 +412,8 @@ fn fold_plan(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
         "SELECT plan, n FROM step WHERE who = ?1 AND state IN (0, 1, 4) " ++
             "ORDER BY updated DESC LIMIT 1",
     ) catch return "";
+    defer stmt.finalize();
+    stmt.bind_text(1, me) catch return "";
     if (stmt.step() catch false) {
         const plan_id = stmt.column_int(0);
         const step_n: u32 = @intCast(@max(stmt.column_int(1), 0));
