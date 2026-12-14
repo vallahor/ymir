@@ -590,7 +590,8 @@ pub const WORKFLOW_GUIDE =
 /// Direct variant (`PromptVariant.direct`): compact intro, fill-in-the-blank turn-saving
 /// recipes, Core 7 signatures, 1-line JIT discovery pointer, and compact role tails.
 pub const DIRECT_INTRO =
-    "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; emit via text()/print()/return).\n" ++
+    "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; " ++
+    "emit via text()/print()/return).\n" ++
     "Reads parallelize; effects run in order, stop on error, and do not roll back. " ++
     "Minimize turns: 1 call per known edit, <=2 for multi-file.";
 

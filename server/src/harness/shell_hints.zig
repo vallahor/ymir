@@ -445,7 +445,23 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
                 .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) },
             );
         },
-        .less, .wc, .awk, .echo, .git, .find, .fd, .rg, .jq, .stat, .df, .ls, .ps, .pgrep, .sleep, .other => return "",
+        .less,
+        .wc,
+        .awk,
+        .echo,
+        .git,
+        .find,
+        .fd,
+        .rg,
+        .jq,
+        .stat,
+        .df,
+        .ls,
+        .ps,
+        .pgrep,
+        .sleep,
+        .other,
+        => return "",
     }
 }
 
@@ -591,6 +607,11 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
     }
 }
 
+const HEAD_TAIL_VALUE_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "-n", {} },
+    .{ "-c", {} },
+});
+
 fn has_read_file_arg(cmd: ShellCommand, w: []const []const u8, seg: []const u8) bool {
     if (std.mem.find(u8, seg, "<<") != null) return false;
     switch (cmd) {
@@ -604,9 +625,7 @@ fn has_read_file_arg(cmd: ShellCommand, w: []const []const u8, seg: []const u8) 
             var i: usize = 1;
             while (i < w.len) : (i += 1) {
                 const arg = w[i];
-                if ((std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "-c")) and
-                    i + 1 < w.len)
-                {
+                if (HEAD_TAIL_VALUE_FLAGS.has(arg) and i + 1 < w.len) {
                     i += 1;
                     continue;
                 }
@@ -615,7 +634,7 @@ fn has_read_file_arg(cmd: ShellCommand, w: []const []const u8, seg: []const u8) 
             return false;
         },
         .sed => {
-            return w.len >= 4 and std.mem.eql(u8, w[1], "-n") and
+            return w.len >= 4 and SED_FLAGS.get(w[1]) == .quiet and
                 std.mem.endsWith(u8, w[2], "p") and !std.mem.startsWith(u8, w[3], "-");
         },
         else => return false,
@@ -880,7 +899,20 @@ pub fn habit_of(
                             }
                         }
                     },
-                    .echo, .git, .find, .fd, .rg, .jq, .stat, .df, .ls, .ps, .pgrep, .sleep, .other => {},
+                    .echo,
+                    .git,
+                    .find,
+                    .fd,
+                    .rg,
+                    .jq,
+                    .stat,
+                    .df,
+                    .ls,
+                    .ps,
+                    .pgrep,
+                    .sleep,
+                    .other,
+                    => {},
                 }
             }
             if (habit == .log_file) continue;
@@ -1377,8 +1409,14 @@ test "shell hints: find, fd, rg, jq, stat and df name their native call once per
         @as(?NativeRead, null),
         try native_read_of(arena, "sed -i 's/a/b/' notes.txt"),
     );
-    try testing.expectEqual(@as(?NativeRead, .read), try native_read_of(arena, "sed -n 1,20p run.sh"));
-    try testing.expectEqual(@as(?NativeRead, .read), try native_read_of(arena, "tail -n 10 app.log"));
+    try testing.expectEqual(
+        @as(?NativeRead, .read),
+        try native_read_of(arena, "sed -n 1,20p run.sh"),
+    );
+    try testing.expectEqual(
+        @as(?NativeRead, .read),
+        try native_read_of(arena, "tail -n 10 app.log"),
+    );
     try testing.expectEqual(@as(?NativeRead, .procs), try native_read_of(arena, "pgrep ymir"));
     // A word after the command is no command.
     try testing.expectEqual(
