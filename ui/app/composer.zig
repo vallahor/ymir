@@ -311,7 +311,8 @@ pub const Composer = struct {
 
     /// Shifts a new 0..100 audio level into the recording meter ring.
     pub fn push_voice_level(composer: *Composer, level: u8) void {
-        std.mem.copyForwards(u8, composer.voice_levels[0 .. composer.voice_levels.len - 1], composer.voice_levels[1..]);
+        const tail = composer.voice_levels.len - 1;
+        std.mem.copyForwards(u8, composer.voice_levels[0..tail], composer.voice_levels[1..]);
         composer.voice_levels[composer.voice_levels.len - 1] = @min(level, 100);
         composer.voice_level_gen +%= 1;
     }

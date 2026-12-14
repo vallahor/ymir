@@ -256,7 +256,8 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
             .on_click(cx.listener_with(pick, @backingInt(Action.mic_cancel)))
             .child(elements.text("×").text_role(.small).whitespace_nowrap());
         _ = pill.child(cancel_btn);
-        _ = row.child(div().w_full().items_center().justify_center().overflow_x_hidden().child(pill));
+        _ = row.child(div().w_full().items_center().justify_center()
+            .overflow_x_hidden().child(pill));
     } else if (footer.voice.state == .decoding) {
         var pill = div().tag("voice_status").flex_row().items_center()
             .px(if (pixels) .text_pad else .none).py(if (pixels) .xs else .none)
@@ -264,7 +265,8 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         if (pixels) pill = pill.border_1().border_color(.border);
         _ = pill.child(elements.text("Transcribing…")
             .text_role(.small).text_color(.strong).whitespace_nowrap());
-        _ = row.child(div().w_full().items_center().justify_center().overflow_x_hidden().child(pill));
+        _ = row.child(div().w_full().items_center().justify_center()
+            .overflow_x_hidden().child(pill));
     } else if (pixels and (footer.recalled or submission == .queue)) {
         // The hint can shrink to nothing. It must not push either chip or the send target.
         const queue_hint = "Enter queues · ⌘Enter steers";
@@ -286,7 +288,8 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     var mic_el = glyph(.mic, .mic, d, mic_tip)
         .text_color(if (footer.voice.state == .recording) .danger else .muted)
         .rounded(if (pixels) .group else .pill).hover(HOVER).hover_when_disabled()
-        .disabled(footer.voice.state == .off or footer.voice.state == .permission or footer.voice.state == .decoding)
+        .disabled(footer.voice.state == .off or footer.voice.state == .permission or
+            footer.voice.state == .decoding)
         .on_click(cx.listener_with(pick, @backingInt(Action.mic)));
     if (pixels and footer.voice.state == .recording) mic_el = mic_el.bg(.raised);
     _ = row.child(mic_el);

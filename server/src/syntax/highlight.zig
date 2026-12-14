@@ -1596,7 +1596,9 @@ fn data_has_key(json: []const u8, wanted: []const u8) bool {
             if (i >= json.len or json[i] != '{') return false;
             i += 1;
             while (i < json.len) {
-                while (i < json.len and (std.ascii.isWhitespace(json[i]) or json[i] == ',')) : (i += 1) {}
+                while (i < json.len and
+                    (std.ascii.isWhitespace(json[i]) or json[i] == ',')) : (i += 1)
+                {}
                 if (i >= json.len or json[i] == '}') return false;
                 if (json[i] != '"') return false;
                 const d_start = i + 1;

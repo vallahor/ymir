@@ -604,7 +604,7 @@ test "Settings text controls: save a changed profile in the pinned state folder"
     try testing.expectEqualStrings("Balanced 2", config.profiles.items[copy].name);
 }
 
-test "view keep: diff wrap, split, whitespace, hide_tests, and tree persist per session across restart" {
+test "view keep: diff toggles persist per session across restart" {
     var f = try Fixture.init();
     defer f.deinit();
     {

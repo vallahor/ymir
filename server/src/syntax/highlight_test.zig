@@ -921,19 +921,24 @@ test "syntax highlight: enrich_item_json fast-path skips already-enriched and no
     var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
     defer highlighter.deinit();
 
-    const user_json = "{\"id\":\"i1\",\"kind\":\"user_message\",\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\"}}";
+    const user_json =
+        "{\"id\":\"i1\",\"kind\":\"user_message\",\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\"}}";
     const user_out = try highlight.enrich_item_json(&highlighter, arena, user_json);
     try testing.expectEqual(user_json.ptr, user_out.ptr);
 
-    const plain_agent = "{\"id\":\"i2\",\"kind\":\"agent_message\",\"data\":{\"text\":\"plain answer\"}}";
+    const plain_agent =
+        "{\"id\":\"i2\",\"kind\":\"agent_message\",\"data\":{\"text\":\"plain answer\"}}";
     const plain_out = try highlight.enrich_item_json(&highlighter, arena, plain_agent);
     try testing.expectEqual(plain_agent.ptr, plain_out.ptr);
 
-    const already_hl = "{\"id\":\"i3\",\"kind\":\"agent_message\",\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\",\"x-ymir/highlight\":[]}}";
+    const already_hl =
+        "{\"id\":\"i3\",\"kind\":\"agent_message\"," ++
+        "\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\",\"x-ymir/highlight\":[]}}";
     const already_out = try highlight.enrich_item_json(&highlighter, arena, already_hl);
     try testing.expectEqual(already_hl.ptr, already_out.ptr);
 
-    const fenced_agent = "{\"id\":\"i4\",\"kind\":\"agent_message\",\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\"}}";
+    const fenced_agent =
+        "{\"id\":\"i4\",\"kind\":\"agent_message\",\"data\":{\"text\":\"```zig\\nconst x = 1;\\n```\"}}";
     const enriched = try highlight.enrich_item_json(&highlighter, arena, fenced_agent);
     try testing.expect(std.mem.find(u8, enriched, "\"x-ymir/highlight\"") != null);
 }

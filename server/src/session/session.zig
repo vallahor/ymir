@@ -642,8 +642,10 @@ fn snapshot(
     {
         const count: u32 = if (request.full) SNAPSHOT_FULL_ITEMS else SNAPSHOT_ITEMS;
         const limit_bytes: i64 = if (request.full) SNAPSHOT_FULL_BYTES else SNAPSHOT_BYTES;
-        var statement = try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)), kind FROM item " ++
-            "WHERE seq <= ? ORDER BY seq DESC LIMIT ?");
+        var statement = try db.prepare(
+            "SELECT data, seq, length(CAST(data AS BLOB)), kind FROM item " ++
+                "WHERE seq <= ? ORDER BY seq DESC LIMIT ?",
+        );
         defer statement.finalize();
         try statement.bind_int(1, seq);
         try statement.bind_int(2, count + 1);
@@ -660,7 +662,8 @@ fn snapshot(
             }
             if (data_bytes > limit_bytes) return .limit;
             const raw_data = try arena.dupe(u8, statement.column_text(0));
-            const may_enrich = if (std.meta.stringToEnum(protocol.ItemKind, statement.column_text(3))) |kind|
+            const row_kind = statement.column_text(3);
+            const may_enrich = if (std.meta.stringToEnum(protocol.ItemKind, row_kind)) |kind|
                 switch (kind) {
                     .agent_message, .tool_call => true,
                     else => false,
@@ -816,7 +819,8 @@ pub fn read_items(
         }
         if (data_bytes > SNAPSHOT_FULL_BYTES) return null;
         const raw_data = try arena.dupe(u8, statement.column_text(0));
-        const may_enrich = if (std.meta.stringToEnum(protocol.ItemKind, statement.column_text(3))) |kind|
+        const row_kind = statement.column_text(3);
+        const may_enrich = if (std.meta.stringToEnum(protocol.ItemKind, row_kind)) |kind|
             switch (kind) {
                 .agent_message, .tool_call => true,
                 else => false,
