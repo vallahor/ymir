@@ -1148,7 +1148,7 @@ test "settings window: page edits keep boolean number text model theme and choic
         .{ .provider = "fake", .id = "backup", .name = "Backup", .context_window = 1000 },
         .{ .provider = "fake", .id = "primary", .name = "Primary", .context_window = 1000 },
     } }, &.{
-        .{ .key = "codemode_preferred", .type = .boolean, .scopes = &.{.project} },
+        .{ .key = "auto_download", .type = .boolean, .scopes = &.{.project} },
         // A key that Settings does not know by name shows under Host settings.
         .{ .key = "retry_limit", .type = .integer, .scopes = &.{.global} },
         .{ .key = "fallback", .type = .string, .scopes = &.{.global} },
@@ -1157,13 +1157,14 @@ test "settings window: page edits keep boolean number text model theme and choic
         .{ .key = "mode", .type = .string, .scopes = &.{.session} },
     });
     try s.settle();
-    try s.click("general");
-    try s.click("codemode_preferred");
+    try s.nav("advanced");
+    try s.scroll_to("auto_download");
+    try s.click("auto_download");
     const toggle = try s.take_write();
     try testing.expectEqual(.project, toggle.scope);
     try testing.expect(toggle.value.bool);
     // A model select lists "None" or "Last used" first, then the session's models.
-    try s.click("models");
+    try s.nav("models");
     try s.click("fallback");
     try testing.expect(s.shows("\"Backup · fake\"") and s.shows("\"None\""));
     try s.press(.down);
@@ -1177,14 +1178,14 @@ test "settings window: page edits keep boolean number text model theme and choic
     try s.press(.down);
     try s.press(.enter);
     try testing.expectEqualStrings("fake/primary", (try s.take_write()).value.string);
-    try s.click("appearance");
+    try s.nav("appearance");
     try s.click("theme");
     try s.press(.down);
     try s.press(.enter);
     const theme = try s.take_write();
     try testing.expectEqualStrings("theme", theme.key);
     try testing.expectEqual(.global, theme.scope);
-    try s.click("security");
+    try s.nav("security");
     try s.click("mode");
     try s.press(.down);
     try s.press(.enter);
@@ -1304,9 +1305,9 @@ test "settings window: Models lists the session's models; picks and resets write
 }
 
 // reference: src/gui/app_settings_models.odin:19 (page_models: the no-list note at :27, the rows
-// at :51-79, prices_settings at :80 before page_tools_mode at :81; the reopen toggle at :70);
+// at :51-79, prices_settings at :80; the reopen toggle at :70);
 // texts: src/i18n/i18n.odin:2051 and :2061-2091
-test "settings models: reference titles, notes, reopen toggle and the prices before the tools" {
+test "settings models: reference titles, notes, reopen toggle, prices, and hidden tools mode" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -1331,21 +1332,22 @@ test "settings models: reference titles, notes, reopen toggle and the prices bef
             "default model ",
         "What a session runs when its model is not available here (its provider is not " ++
             "signed in, or the model is gone) ",
-        "What the model gets: every tool and codemode, or codemode alone (every tool stays " ++
-            "callable in its scripts). A change applies from the next request; the model's " ++
-            "prompt cache is written again once ",
-        "Adds a row for the model with the other mode ",
     }) |text| try testing.expect(try s.shows_wrapped(text));
+    // Obsolete tools_mode and per-model codemode overrides stay hidden even when in the schema.
+    try testing.expect(!s.has("tools_mode"));
+    try testing.expect(!s.has("model_tools_mode"));
+    try testing.expect(!s.has("model_tools_add"));
+    try testing.expect(!s.shows("All tools"));
+    try testing.expect(!s.shows("Codemode only"));
+    try testing.expect(!s.shows("Tools for another model"));
     try testing.expect(!try s.shows_wrapped(
         "The lists are the models of the session on screen: open a session to fill them.",
     ));
-    // The prices row comes after the fallback row and before the tools rows.
+    // The prices row comes after the fallback row.
     const frame: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 1400, .height = 2400 };
     const fallback = try s.text_rect("Fallback model", frame);
     const prices = try s.text_rect("Model prices", frame);
-    const tools = try s.text_rect("Tools", frame);
-    try testing.expect(fallback.y < prices.y and prices.y < tools.y);
-    // The reopen row is a toggle of the client's settings.
+    try testing.expect(fallback.y < prices.y);
     try testing.expect(!s.app.client_settings.reopen_default);
     try s.click("model_reopen");
     try testing.expect(s.app.client_settings.reopen_default);
@@ -1435,10 +1437,9 @@ test "settings security: reference titles, notes and labels; sandbox off hides n
     try testing.expect(try s.shows_wrapped("No questions, except the hard locks"));
 }
 
-// reference: src/gui/app_settings.odin:400-418 (page_general: Agent, Start at, Prefer codemode,
-// Streamed codemode) and src/gui/app_search.odin:129 (Search with); texts:
-// src/i18n/i18n.odin:1961-1962 (set_driver) and :2036-2037 (srch_tool)
-test "settings general: no Agent row; codemode and search rows stay" {
+// reference: src/gui/app_settings.odin:400-418 (page_general: Start at) and
+// src/gui/app_search.odin:129 (Search with); texts: src/i18n/i18n.odin:2036-2037 (srch_tool)
+test "settings general: no Agent row; obsolete codemode rows stay hidden while search stays" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -1465,6 +1466,10 @@ test "settings general: no Agent row; codemode and search rows stay" {
     });
     try s.settle();
     try testing.expect(!s.has("driver"));
+    try testing.expect(!s.has("codemode_preferred"));
+    try testing.expect(!s.has("codemode_stream"));
+    try testing.expect(!s.shows("Prefer codemode"));
+    try testing.expect(!s.shows("Streamed codemode"));
     const rows_box = try s.rect("settings_rows");
     for (s.ctx.commands.items) |cmd| {
         if (cmd.z != ymui.layer.Layer.modal.z() or cmd.kind != .text) continue;
@@ -1475,18 +1480,12 @@ test "settings general: no Agent row; codemode and search rows stay" {
     }
     for ([_][]const u8{
         "\"Start at\"",
-        "\"Prefer codemode\"",
-        "\"Streamed codemode\"",
         "\"Search with\"",
     }) |text| try testing.expect(s.shows(text));
     try testing.expect(try s.shows_wrapped("The working folder of a session opened on a " ++
         "folder: the launch folder (or the DIR given), or its git root. The project root " ++
         "(.ymir, AGENTS.md, settings) is the git root either way. Applies the next time ymir " ++
         "starts"));
-    try testing.expect(try s.shows_wrapped("Prefer safe multi-step tool flows in codemode. " ++
-        "Direct tools remain available. Custom workflow and safety controls take precedence."));
-    try testing.expect(try s.shows_wrapped("Run a codemode script's finished statements while " ++
-        "the model still writes it (native engine). Applies from the next answer."));
     try testing.expect(try s.shows_wrapped("What ymir's agent greps and finds with first. When " ++
         "it cannot run here, the next one answers (fff, then ripgrep, then ymir's built-in " ++
         "search, which always runs). Each gives the same results. Applies to sessions started " ++
@@ -2310,7 +2309,7 @@ test "settings sandbox: layers, shared narrowing, command parse, summary, and gr
 
 // reference: src/gui/app_settings_checks.odin:14 (page_checks); :20 (page_checks.cmd);
 // :21 (page_checks.flag).
-test "settings code checks: checkers, formatters, servers, missing note, toggles, errors" {
+test "settings code checks: checkers, formatters, missing note, toggles, errors" {
     const CodeChecks = @import("CodeChecks.zig");
 
     // join_cmd
@@ -2320,7 +2319,7 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
         CodeChecks.join_cmd(&cmd_buf, &.{ "odin", "check", "{dir}", "-vet", "-no-entry-point" }),
     );
 
-    // Layer merging: defaults -> user -> project (project wins)
+    // Layer merging: defaults -> user -> project (project wins); legacy servers key is ignored.
     var cc: CodeChecks = .{};
     defer cc.deinit();
     try cc.load_from_texts(
@@ -2336,8 +2335,9 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
     try testing.expect(odin_checker != null);
     try testing.expect(odin_checker.?.enabled);
     try testing.expect(odin_checker.?.format_on);
+    try testing.expectEqual(@as(usize, 0), cc.servers.len);
 
-    // Opens without requiring a main session and renders all sections & rows
+    // Opens without requiring a main session and renders checkers and formatters only (no LSP).
     var s: Screen = undefined;
     try s.workspace();
     defer s.deinit();
@@ -2347,12 +2347,12 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
 
     try testing.expect(s.has("checks_note"));
     try testing.expect(s.has("checks_head"));
-    try testing.expect(s.has("servers_head"));
+    try testing.expect(!s.has("servers_head"));
     try testing.expect(s.shows("Checkers"));
-    try testing.expect(s.shows("Language servers"));
+    try testing.expect(!s.shows("Language servers"));
     try testing.expect(s.shows("odin check {dir} -vet -no-entry-point"));
     try testing.expect(s.shows("Format odin files"));
-    try testing.expect(s.shows("ols (lsp)"));
+    try testing.expect(!s.shows("ols (lsp)"));
 
     // S7: switches stay disabled until checks.json finishes loading.
     try testing.expect(s.app.code_checks.loading);
@@ -2390,16 +2390,6 @@ test "settings code checks: checkers, formatters, servers, missing note, toggles
     try testing.expectEqual(CodeChecks.FlagKey.enabled, chk_toggle.?.key);
     try testing.expect(!chk_toggle.?.value);
     try testing.expect(!s.has("ck_fmt_odin"));
-
-    // Toggling language server queues servers/enabled=false
-    try s.scroll_to("ck_srv_ols");
-    try s.click("ck_srv_ols");
-    const srv_toggle = s.app.code_checks.take_pending_toggle();
-    try testing.expect(srv_toggle != null);
-    try testing.expectEqual(CodeChecks.Kind.servers, srv_toggle.?.kind);
-    try testing.expectEqualStrings("ols", srv_toggle.?.id());
-    try testing.expectEqual(CodeChecks.FlagKey.enabled, srv_toggle.?.key);
-    try testing.expect(!srv_toggle.?.value);
 }
 
 test "settings code checks: switches align and format rows sit below their checks" {
@@ -2412,7 +2402,6 @@ test "settings code checks: switches align and format rows sit below their check
         "ck_on_rust",
         "ck_on_typescript",
         "ck_fmt_go",
-        "ck_srv_gopls",
     };
     const formatted = [_]struct { id: []const u8, fmt_title: []const u8 }{
         .{ .id = "odin", .fmt_title = "Format odin files" },
@@ -2562,21 +2551,23 @@ test "settings window: subagent tab opens Settings from gear, shortcut and palet
     try testing.expect(s.has("settings_window"));
     try testing.expectEqual(.palette_load, s.app.take_intent());
     try s.app.palette.fill(gpa, .{}, .{}, &.{
-        .{ .key = "codemode_preferred", .type = .boolean, .scopes = &.{.project} },
+        .{ .key = "search", .type = .string, .scopes = &.{.project} },
+        .{ .key = "auto_download", .type = .boolean, .scopes = &.{.project} },
     });
     try s.settle();
     try expect_settings_modal_over_subagent(&s);
-    try s.click("codemode_preferred");
+    try s.nav("advanced");
+    try s.scroll_to("auto_download");
+    try s.click("auto_download");
     const toggle = try s.take_write();
-    try testing.expectEqualStrings("codemode_preferred", toggle.key);
+    try testing.expectEqualStrings("auto_download", toggle.key);
     try testing.expect(toggle.value.bool);
-    try s.click("appearance");
+    try s.nav("appearance");
     try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
     try s.click("settings_close");
     try testing.expect(!s.has("settings_window"));
     try testing.expectEqual(@as(?u32, 0), s.app.active_subagent_tab());
     try testing.expect(s.has("subagent_bar"));
-
     // 2. Shortcut (Cmd+, / Ctrl+,) opens Settings, takes clicks, and closes back to subagent tab.
     const mac = @import("builtin").os.tag == .macos;
     const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
@@ -2584,7 +2575,7 @@ test "settings window: subagent tab opens Settings from gear, shortcut and palet
     try s.renderer.push(.{ .key = comma });
     try s.settle();
     try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
-    try s.click("general");
+    try s.nav("general");
     try expect_settings_modal_over_subagent(&s);
     try s.renderer.push(.{ .key = comma });
     try s.settle();
@@ -2601,7 +2592,7 @@ test "settings window: subagent tab opens Settings from gear, shortcut and palet
     try s.settle();
     try s.press(.enter);
     try expect_settings_modal_over_subagent(&s);
-    try s.click("subagents");
+    try s.nav("subagents");
     try testing.expectEqual(.subagents, s.app.settings_window.schema_page);
     try s.press(.escape);
     try testing.expect(!s.has("settings_window"));

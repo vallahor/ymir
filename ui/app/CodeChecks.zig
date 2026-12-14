@@ -1,4 +1,4 @@
-//! Settings -> Code checks: checkers, formatters, and language servers from built-in defaults
+//! Settings -> Code checks: checkers and formatters from built-in defaults
 //! merged with ~/.ymir/checks.json and <project>/.ymir/checks.json.
 const CodeChecks = @This();
 const std = @import("std");
@@ -75,12 +75,6 @@ const DefaultChecker = struct {
     run: []const []const u8,
     format: []const []const u8 = &.{},
 };
-
-const DefaultServer = struct {
-    id: []const u8,
-    command: []const []const u8,
-};
-
 const DEFAULT_CHECKS = [_]DefaultChecker{
     .{
         .id = "go",
@@ -112,17 +106,6 @@ const DEFAULT_CHECKS = [_]DefaultChecker{
         .format = &.{ "clang-format", "--assume-filename={file}" },
     },
 };
-
-const DEFAULT_SERVERS = [_]DefaultServer{
-    .{ .id = "gopls", .command = &.{"gopls"} },
-    .{ .id = "rust-analyzer", .command = &.{"rust-analyzer"} },
-    .{ .id = "typescript", .command = &.{ "typescript-language-server", "--stdio" } },
-    .{ .id = "pyright", .command = &.{ "pyright-langserver", "--stdio" } },
-    .{ .id = "ols", .command = &.{"ols"} },
-    .{ .id = "clangd", .command = &.{ "clangd", "--background-index" } },
-    .{ .id = "sourcekit-lsp", .command = &.{"sourcekit-lsp"} },
-};
-
 arena: ?std.heap.ArenaAllocator = null,
 checks: []Checker = &.{},
 servers: []Server = &.{},
@@ -229,7 +212,6 @@ pub fn load_from_texts(
     const arena = self.arena.?.allocator();
 
     var check_list: std.ArrayList(Checker) = .empty;
-    var server_list: std.ArrayList(Server) = .empty;
 
     for (DEFAULT_CHECKS) |def| {
         try check_list.append(arena, .{
@@ -241,20 +223,12 @@ pub fn load_from_texts(
             .found = true,
         });
     }
-    for (DEFAULT_SERVERS) |def| {
-        try server_list.append(arena, .{
-            .id = def.id,
-            .enabled = true,
-            .command = def.command,
-            .found = true,
-        });
-    }
 
-    if (user_json) |text| try apply_json(arena, &check_list, &server_list, text);
-    if (project_json) |text| try apply_json(arena, &check_list, &server_list, text);
+    if (user_json) |text| try apply_json(arena, &check_list, text);
+    if (project_json) |text| try apply_json(arena, &check_list, text);
 
     self.checks = check_list.items;
-    self.servers = server_list.items;
+    self.servers = &.{};
     self.loaded = true;
     self.loading = false;
 }
@@ -270,9 +244,8 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
     var note_buf: [PATH_BYTES_MAX * 2 + 256]u8 = undefined;
     const note = std.mem.print(
         &note_buf,
-        "What the agent's check tool runs to validate code without tests or a model, and the " ++
-            "language servers of its lsp tool (definitions, references, symbols). Defaults, " ++
-            "then {s}, then {s} (the project's wins).",
+        "What the agent's check tool runs to validate and format code without tests or a model. " ++
+            "Defaults, then {s}, then {s} (the project's wins).",
         .{ self.user_path(), self.project_path() },
     ) catch "Defaults, then user checks.json, then project checks.json (the project's wins).";
     _ = try ymui.label(ctx, @src(), note, .{
@@ -363,42 +336,6 @@ pub fn draw(self: *CodeChecks, ctx: *Context, gpa: Allocator) Error!void {
             }
         }
     }
-
-    try SectionHeader.new("Language servers").tag("servers_head").show(ctx, @src());
-    for (self.servers, 0..) |*srv, idx| {
-        var cmd_buf: [CMD_BYTES_MAX]u8 = undefined;
-        const cmd_text = join_cmd(&cmd_buf, srv.command);
-        var desc_buf: [CMD_BYTES_MAX + 128]u8 = undefined;
-        const desc = if (srv.command.len > 0 and !srv.found)
-            std.mem.print(
-                &desc_buf,
-                "{s} · not installed: {s}",
-                .{ cmd_text, srv.command[0] },
-            ) catch cmd_text
-        else
-            cmd_text;
-
-        var title_buf: [ID_BYTES_MAX + 16]u8 = undefined;
-        const title = std.mem.print(&title_buf, "{s} (lsp)", .{srv.id}) catch srv.id;
-        const key_num: u64 = 10_000 + @as(u64, @intCast(idx));
-        _ = try SettingsRow.new(title)
-            .key(.{ .number = key_num })
-            .description(desc)
-            .begin(ctx, @src());
-        defer SettingsRow.end(ctx);
-        var tag_buf: [ID_BYTES_MAX + 16]u8 = undefined;
-        const tag = std.mem.print(&tag_buf, "ck_srv_{s}", .{srv.id}) catch "ck_srv";
-        var on = if (self.loading) false else srv.enabled;
-        if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
-            .key = .{ .number = key_num },
-            .tag = tag,
-            .disabled = self.loading,
-        })) {
-            srv.enabled = on;
-            self.queue_toggle(.servers, srv.id, .enabled, on);
-            ctx.refresh(@src());
-        }
-    }
 }
 
 fn queue_toggle(
@@ -422,7 +359,6 @@ fn queue_toggle(
 fn apply_json(
     arena: Allocator,
     check_list: *std.ArrayList(Checker),
-    server_list: *std.ArrayList(Server),
     text: []const u8,
 ) Allocator.Error!void {
     const parsed = std.json.parseFromSlice(
@@ -461,25 +397,6 @@ fn apply_json(
             }
         }
     }
-
-    if (root.get("servers")) |servers_val| {
-        if (servers_val == .array) {
-            for (servers_val.array.items) |item| {
-                if (item != .object) continue;
-                const obj = item.object;
-                const id_val = obj.get("id") orelse continue;
-                if (id_val != .string or id_val.string.len == 0) continue;
-                const target = try find_or_add_server(arena, server_list, id_val.string) orelse
-                    break;
-                if (obj.get("enabled")) |v| {
-                    if (v == .bool) target.enabled = v.bool;
-                }
-                if (obj.get("command")) |v| {
-                    if (v == .array) target.command = try dupe_strings(arena, v.array.items);
-                }
-            }
-        }
-    }
 }
 
 fn find_or_add_checker(
@@ -494,20 +411,6 @@ fn find_or_add_checker(
     try list.append(arena, .{ .id = try arena.dupe(u8, id), .enabled = true });
     return &list.items[list.items.len - 1];
 }
-
-fn find_or_add_server(
-    arena: Allocator,
-    list: *std.ArrayList(Server),
-    id: []const u8,
-) Allocator.Error!?*Server {
-    for (list.items) |*item| {
-        if (std.mem.eql(u8, item.id, id)) return item;
-    }
-    if (list.items.len >= ITEMS_MAX) return null;
-    try list.append(arena, .{ .id = try arena.dupe(u8, id), .enabled = true });
-    return &list.items[list.items.len - 1];
-}
-
 fn dupe_strings(
     arena: Allocator,
     items: []const std.json.Value,

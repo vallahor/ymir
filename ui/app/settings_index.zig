@@ -112,13 +112,11 @@ pub const ABOUT_ICON: ymui.command.Icon = .info;
 
 /// The sections in page order: a page shows its sections in this order.
 const Section = enum(u8) {
-    invocation,
     defaults,
     reasoning,
     files,
     colors,
     inference,
-    model_tools,
     permissions,
     libraries,
     grammars,
@@ -126,8 +124,8 @@ const Section = enum(u8) {
 
     fn page(section: Section) Page {
         return switch (section) {
-            .defaults, .reasoning, .invocation, .files => .general,
-            .inference, .model_tools => .models,
+            .defaults, .reasoning, .files => .general,
+            .inference => .models,
             .permissions => .security,
             .libraries => .projects,
             .colors => .appearance,
@@ -138,13 +136,11 @@ const Section = enum(u8) {
     fn title(section: Section) []const u8 {
         return switch (section) {
             .defaults => "Session defaults",
-            .model_tools => "Model capabilities",
             .libraries => "Project libraries",
             .grammars => "Language grammars",
             .inference => "Model selection",
             .reasoning => "Reasoning",
             .permissions => "Permissions",
-            .invocation => "Tool calls",
             .files => "Search",
             .colors => "Colors",
             .host => "Host settings",
@@ -155,10 +151,20 @@ const Section = enum(u8) {
 /// A key of the schema that Settings knows by name; the order is the order of the rows in a
 /// section. `other` is a key the server added later: it shows under Host settings.
 const HiddenKey = enum { sandbox, sandbox_level, sandbox_net, sandbox_bash };
+const SettingsHiddenKey = enum {
+    tools_mode,
+    tools_mode_models,
+    codemode_preferred,
+    codemode_stream,
+};
 
 /// Returns true for retired host setting keys that no longer appear in Settings or palette.
 pub fn is_hidden_key(key: []const u8) bool {
     return std.meta.stringToEnum(HiddenKey, key) != null;
+}
+
+fn is_hidden_in_settings(key: []const u8) bool {
+    return is_hidden_key(key) or std.meta.stringToEnum(SettingsHiddenKey, key) != null;
 }
 
 pub const Field = enum {
@@ -167,9 +173,6 @@ pub const Field = enum {
     thinking,
     effort_escalate,
     mode,
-    tools_mode,
-    codemode_preferred,
-    codemode_stream,
     search,
     theme,
     session_start,
@@ -186,8 +189,6 @@ pub const Field = enum {
             .mode => .permissions,
             .session_start => .defaults,
             .roots_file => .libraries,
-            .tools_mode => .model_tools,
-            .codemode_preferred, .codemode_stream => .invocation,
             .search => .files,
             .auto_download, .grammar_offer => .grammars,
             .theme => .colors,
@@ -201,9 +202,6 @@ pub const Field = enum {
             .thinking => "Thinking", // src/i18n/i18n.odin:2064 (set_thinking)
             .effort_escalate => "Increase effort after a failure",
             .mode => "Approval mode",
-            .tools_mode => "Tools",
-            .codemode_preferred => "Prefer codemode",
-            .codemode_stream => "Streamed codemode", // src/gui/app_settings.odin:415
             .search => "Search with",
             .session_start => "Starting folder",
             .roots_file => "Library roots file",
@@ -229,14 +227,6 @@ pub const Field = enum {
                 "effort level up: on where the prompt cache keeps, force always, off never.",
             .mode => "What asks: read-only denies writes, ask asks for every action that is " ++
                 "not a read inside the workspace, auto and full allow all.",
-            .tools_mode => "What the model gets: every tool and codemode, or codemode alone " ++
-                "(every tool stays callable in its scripts). A change applies from the next " ++
-                "request; the model's prompt cache is written again once",
-            // src/gui/app_settings.odin:409 and :413
-            .codemode_preferred => "Prefer safe multi-step tool flows in codemode. Direct " ++
-                "tools remain available. Custom workflow and safety controls take precedence.",
-            .codemode_stream => "Run a codemode script's finished statements while the model " ++
-                "still writes it (native engine). Applies from the next answer.",
             // src/i18n/i18n.odin:2037 (srch_tool_note)
             .search => "What ymir's agent greps and finds with first. When it cannot run " ++
                 "here, the next one answers (fff, then ripgrep, then ymir's built-in search, " ++
@@ -268,7 +258,7 @@ pub const Catalog = struct {
         var catalog: Catalog = .{};
         var sections: std.EnumSet(Section) = .empty;
         for (schema.slice(), 0..) |*entry, index| {
-            if (is_hidden_key(entry.key())) {
+            if (is_hidden_in_settings(entry.key())) {
                 catalog.fields[index] = .hidden;
                 continue;
             }
@@ -417,7 +407,6 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
     .{ .page = .advanced, .title = "Advanced", .key = "" },
     .{ .page = null, .title = "About", .key = "" },
     .{ .page = .general, .title = "Start at", .key = "row:Start at" },
-    .{ .page = .general, .title = "Prefer codemode", .key = "row:Prefer codemode" },
     .{ .page = .general, .title = "Search with", .key = "row:Search with" },
     .{ .page = .general, .title = "Thinking", .key = "row:Thinking" },
     .{ .page = .providers, .title = "Connected", .key = "Connected" },
@@ -433,7 +422,6 @@ pub const STATIC_ENTRIES = [_]StaticEntry{
         .key = "row:Reopen a session on its own model",
     },
     .{ .page = .models, .title = "Fallback model", .key = "row:Fallback model" },
-    .{ .page = .models, .title = "Tools", .key = "row:Tools" },
     .{ .page = .models, .title = "Model prices", .key = "row:Model prices" },
     .{ .page = .security, .title = "Approval mode", .key = "row:Approval mode" },
     .{ .page = .code_checks, .title = "Checks", .key = "row:Checks" },
