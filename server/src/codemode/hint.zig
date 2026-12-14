@@ -3024,7 +3024,11 @@ test "codemode hint: non-table helper indexing and planner db queries give targe
         "local s = skill{load=\"zig-lang\"}\ntext(s.text)",
         "[string \"codemode\"]:2: attempt to index a string value (local 's')",
     );
-    try testing.expect(std.mem.find(u8, h_skill, "skill{load=...} returns a status string") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        h_skill,
+        "skill{load=...} returns a status string",
+    ) != null);
 
     const h_dec = try hint(
         arena,
