@@ -56,8 +56,9 @@ pub const codemode = struct {
             "No owner field: use who where supported. Entries do not close steps; the host " ++
             "closes a step from the child's typed done{} result.",
         .text_result_lines = "a text result's .lines is the string method (for l in r:lines() " ++
-            "do); line data takes a plain structured read: read({path=..., lines={a,b}}, " ++
-            "{structured=true}).lines (with symbol= its items give first and last).",
+            "do); read{path=..., lines={a,b}} returns a structured table directly with " ++
+            ".lines, .first, .last, .total, and .text " ++
+            "(with symbol= its .items give first and last).",
         .syntax_slash_comment = "Error: Lua syntax error (// comment).\n" ++
             "Next step: replace // with -- for line comments in Lua.",
         .syntax_js_decl = "Error: Lua syntax error (const/let/var declaration).\n" ++
@@ -92,8 +93,8 @@ pub const codemode = struct {
             "not a table: collect it first " ++
             "(local t = {}; for l in lines(p) do t[#t + 1] = l end), then #t and t[i] work.",
         .tool_call_limit = "a script has a tool call limit: do many files in one call " ++
-            "(grep{} over a folder, edit{find=..., with=..., glob=...}, one run{} with a " ++
-            "loop), or split the list over scripts with store(key, value) and load(key).",
+            "(grep{} over a folder, edit{glob=..., steps={{find=..., with=...}}}, one run{} " ++
+            "with a loop), or split the list over scripts with store(key, value) and load(key).",
         .return_last_statement = "return must be the last statement of its block: emit a value " ++
             "with text(v) and go on, or move the return to the end of the script.",
         .long_brackets_for_code = "text that holds quotes, backslashes " ++
@@ -105,17 +106,16 @@ pub const codemode = struct {
         .read_exit_facts_line = "that path is the \"[exit 0 · N ms]\" line that ends run{} " ++
             "text: list files with grep{path=\"dir\", glob=\"*.ext\"} or skip lines " ++
             "that start with \"[exit\".",
-        .run_nonzero_exit = "a non-zero exit is an " ++
-            "error: use run({cmd=...}, {structured=true}) to inspect r.ok and r.exit, or " ++
-            "run{cmd=..., expect=\"any\"}.",
+        .run_nonzero_exit = "a non-zero exit is an error under expect=\"ok\": " ++
+            "use run{cmd=..., expect=\"any\"} and inspect r.ok, r.exit, r.text, or r.tail.",
         .outcome_stop = "an unchecked call failed under expect=\"ok\" (default): inspect " ++
             "r.ok/r.exit/r.state/r.tail or pass expect=\"any\" when a non-zero exit is " ++
             "handled by the script.",
         .no_io_os_require = "io, os and require do not exist: use read{}, write{} or run{}.",
-        .read_structured_default = "read{} returns text by default; pass {structured=true} as " ++
-            "the second argument. Plain read has lines of strings, not {line,text} objects; " ++
-            "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
-            "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.",
+        .read_structured_default = "read{} returns a structured table " ++
+            "{path, first, last, total, lines, text} (or {items} for symbol/outline/region); " ++
+            "use r.text or text(r) for text output, and r.lines (list of strings, not " ++
+            "{line,text} objects) for line data. grep{} returns {rows, paths, qid, total, text}.",
         .for_in_table = "a for-in loop takes an iterator, not a table: for _, v in " ++
             "ipairs(list) do (a list) or for k, v in pairs(t) do (keys).",
         .check_returns_tuple = "check{...} returns one table {ok, report, items, text}: " ++

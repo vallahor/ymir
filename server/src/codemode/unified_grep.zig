@@ -19,6 +19,8 @@ const regex = @import("../regex/regex.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const repo_query = @import("../scout/repo_query.zig");
+const harness_files = @import("../harness/files.zig");
+const missing_path = @import("../harness/missing.zig");
 const read_defs = @import("../harness/read_defs.zig");
 const hit_role = @import("../harness/hit_role.zig");
 const model_text = @import("../harness/model_text.zig");
@@ -362,6 +364,80 @@ fn parse_u32(v: JsonValue, min_val: u32, max_val: u32) GrepError!u32 {
     return @intCast(v.integer);
 }
 
+const LastErrorDetail = struct {
+    valid: bool = false,
+    err: GrepError = error.MissingPath,
+    target_len: usize = 0,
+    target_buf: [256]u8 = undefined,
+    detail_len: usize = 0,
+    detail_buf: [4096]u8 = undefined,
+
+    fn clear(self: *LastErrorDetail) void {
+        self.valid = false;
+        self.target_len = 0;
+        self.detail_len = 0;
+    }
+
+    fn set(self: *LastErrorDetail, err: GrepError, target: []const u8, detail: []const u8) void {
+        if (detail.len == 0) {
+            self.clear();
+            return;
+        }
+        self.valid = true;
+        self.err = err;
+        const tlen = @min(target.len, self.target_buf.len);
+        @memcpy(self.target_buf[0..tlen], target[0..tlen]);
+        self.target_len = tlen;
+        const dlen = @min(detail.len, self.detail_buf.len);
+        @memcpy(self.detail_buf[0..dlen], detail[0..dlen]);
+        self.detail_len = dlen;
+    }
+
+    fn take(self: *LastErrorDetail, err: GrepError, target: []const u8) ?[]const u8 {
+        if (!self.valid or self.err != err) return null;
+        const tlen = @min(target.len, self.target_buf.len);
+        if (self.target_len != tlen) return null;
+        if (!std.mem.eql(u8, self.target_buf[0..tlen], target[0..tlen])) return null;
+        self.valid = false;
+        return self.detail_buf[0..self.detail_len];
+    }
+};
+
+threadlocal var last_error_detail: LastErrorDetail = .{};
+
+fn compute_missing_hint(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    raw_path: []const u8,
+) Allocator.Error![]const u8 {
+    if (root_path.len == 0 or raw_path.len == 0) return "";
+    if (std.mem.findScalar(u8, raw_path, 0) != null) return "";
+    const files_ctx: harness_files.Context = .{
+        .io = io,
+        .root = root_path,
+    };
+    const full = try harness_files.resolve(arena, &files_ctx, raw_path);
+    const raw_hint = try missing_path.hint(arena, &files_ctx, full);
+    if (raw_hint.len == 0) return "";
+    const root_prefix = try std.mem.concat(arena, u8, &.{ root_path, "/" });
+    return std.mem.replaceOwned(u8, arena, raw_hint, root_prefix, "");
+}
+
+/// Formats an actionable `Error:` / `Next step:` message with workspace-aware `missing.zig` hints.
+pub fn format_error_with_context(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    err: GrepError,
+    target_path: []const u8,
+) Allocator.Error![]const u8 {
+    if (err == error.MissingPath and !last_error_detail.valid) {
+        const hint = try compute_missing_hint(arena, ctx.io, ctx.root_path, target_path);
+        last_error_detail.set(error.MissingPath, target_path, hint);
+    }
+    return format_error(arena, err, target_path);
+}
+
 /// Formats an actionable `Error:` / `Next step:` message for a `GrepError` without leaking roots.
 pub fn format_error(
     arena: Allocator,
@@ -369,12 +445,15 @@ pub fn format_error(
     target_path: []const u8,
 ) Allocator.Error![]const u8 {
     return switch (err) {
-        error.MissingPath => std.fmt.allocPrint(
-            arena,
-            "Error: path not found: {s}\n" ++
-                "Next step: run grep{{}} with no pattern to list workspace files.",
-            .{target_path},
-        ),
+        error.MissingPath => blk: {
+            const hint = last_error_detail.take(error.MissingPath, target_path) orelse "";
+            break :blk std.fmt.allocPrint(
+                arena,
+                "Error: path not found: {s}{s}\n" ++
+                    "Next step: run grep{{}} with no pattern to list workspace files.",
+                .{ target_path, hint },
+            );
+        },
         error.InvalidEnum => std.fmt.allocPrint(
             arena,
             "Error: invalid enum value in grep request.\n" ++
@@ -422,8 +501,8 @@ pub fn execute(
     req: GrepRequest,
 ) GrepError!GrepResult {
     assert(ctx.root_path.len > 0);
+    last_error_detail.clear();
     try check_limits(ctx);
-
     if (req.patterns.len > 0) {
         if (req.pattern) |p| if (p.len > 0) return error.InvalidRequest;
         if (req.patterns.len > PATTERNS_MAX) return error.InvalidRequest;
@@ -552,7 +631,11 @@ fn collect_candidates_single(
     if (std.mem.findScalar(u8, raw_path, 0) != null) return error.MissingPath;
     const norm_base = normalize_base_path(raw_path);
     const opened = confine.open_entry_path(ctx.io, root_dir, norm_base) catch |err| switch (err) {
-        error.Missing, error.NulByte => return error.MissingPath,
+        error.Missing, error.NulByte => {
+            const hint = try compute_missing_hint(arena, ctx.io, ctx.root_path, raw_path);
+            last_error_detail.set(error.MissingPath, raw_path, hint);
+            return error.MissingPath;
+        },
         error.Canceled => return error.Canceled,
         else => return error.IoError,
     };
@@ -2754,4 +2837,29 @@ test "unified_grep: implicit invalid regex falls back to literal; explicit regex
     const explicit = try parse_request_json(arena, "{\"pattern\":\"apply_api(\",\"regex\":true}");
     try testing.expect(explicit.regex_explicit);
     try testing.expectError(error.InvalidRegex, execute(arena, &ctx, explicit));
+}
+
+test "unified_grep: missing path surfaces missing.zig hints without leaking root" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/router.zig",
+        .data = "pub fn route() void {}\n",
+    });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root_abs };
+
+    try testing.expectError(
+        error.MissingPath,
+        execute(arena, &ctx, .{ .path = "src/roter.zig", .pattern = "route" }),
+    );
+    const err_text = try format_error(arena, error.MissingPath, "src/roter.zig");
+    try testing.expect(std.mem.find(u8, err_text, "Nearest folder that exists: src") != null);
+    try testing.expect(std.mem.find(u8, err_text, "Close names there: router.zig") != null);
+    try testing.expect(std.mem.find(u8, err_text, root_abs) == null);
 }

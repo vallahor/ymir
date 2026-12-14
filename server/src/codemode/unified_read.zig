@@ -13,6 +13,8 @@ const confine = @import("../search/confine.zig");
 const regex = @import("../regex/regex.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
+const files = @import("../harness/files.zig");
+const missing_path = @import("../harness/missing.zig");
 const model_text = @import("../harness/model_text.zig");
 const read_defs = @import("../harness/read_defs.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
@@ -1032,6 +1034,7 @@ pub const ReadError = Allocator.Error || error{
     InvalidEnum,
     UnknownHandle,
     MissingFile,
+    IsDir,
     BinaryFile,
     FileTooLarge,
     InvalidJson,
@@ -1381,28 +1384,43 @@ pub fn format_error(
             .{target},
         ),
         error.MissingFile => blk: {
+            const hint = last_error_detail.take(error.MissingFile, target) orelse "";
             const parent = std.fs.path.dirname(target) orelse "";
             if (parent.len > 0) {
                 break :blk std.fmt.allocPrint(
                     arena,
-                    "Error: file not found: {s}\n" ++
-                        "Next step: run grep{{path=\"{s}\"}} to list matching files.",
-                    .{ target, parent },
+                    "Error: file not found: {s}{s}\n" ++
+                        "Next step: run query{{from=\"files\", path=\"{s}\", depth=1}} " ++
+                        "to list matching files.",
+                    .{ target, hint, parent },
                 );
             }
             break :blk std.fmt.allocPrint(
                 arena,
-                "Error: file not found: {s}\n" ++
-                    "Next step: run grep{{}} to list files in the workspace.",
+                "Error: file not found: {s}{s}\n" ++
+                    "Next step: run query{{from=\"files\", depth=1}} " ++
+                    "to list files in the workspace.",
+                .{ target, hint },
+            );
+        },
+        error.IsDir => std.fmt.allocPrint(
+            arena,
+            "Error: path is a directory, not a file: {s}\n" ++
+                "Next step: run query{{from=\"files\", path=\"{s}\", depth=1}} " ++
+                "to list its entries.",
+            .{ target, target },
+        ),
+        error.BinaryFile => blk: {
+            if (last_error_detail.take(error.BinaryFile, target)) |detail| {
+                break :blk arena.dupe(u8, detail);
+            }
+            break :blk std.fmt.allocPrint(
+                arena,
+                "Error: binary file cannot be read as text: {s}\n" ++
+                    "Next step: inspect metadata or target a text file instead.",
                 .{target},
             );
         },
-        error.BinaryFile => std.fmt.allocPrint(
-            arena,
-            "Error: binary file cannot be read as text: {s}\n" ++
-                "Next step: inspect metadata or target a text file instead.",
-            .{target},
-        ),
         error.FileTooLarge => std.fmt.allocPrint(
             arena,
             "Error: file exceeds read byte cap: {s}\n" ++
@@ -1437,6 +1455,154 @@ pub fn format_error(
     };
 }
 
+const LastErrorDetail = struct {
+    valid: bool = false,
+    err: ReadError = error.MissingFile,
+    target_len: usize = 0,
+    target_buf: [256]u8 = undefined,
+    detail_len: usize = 0,
+    detail_buf: [4096]u8 = undefined,
+
+    fn clear(self: *LastErrorDetail) void {
+        self.valid = false;
+        self.target_len = 0;
+        self.detail_len = 0;
+    }
+
+    fn set(self: *LastErrorDetail, err: ReadError, target: []const u8, detail: []const u8) void {
+        if (detail.len == 0) {
+            self.clear();
+            return;
+        }
+        self.valid = true;
+        self.err = err;
+        const tlen = @min(target.len, self.target_buf.len);
+        @memcpy(self.target_buf[0..tlen], target[0..tlen]);
+        self.target_len = tlen;
+        const dlen = @min(detail.len, self.detail_buf.len);
+        @memcpy(self.detail_buf[0..dlen], detail[0..dlen]);
+        self.detail_len = dlen;
+    }
+
+    fn take(self: *LastErrorDetail, err: ReadError, target: []const u8) ?[]const u8 {
+        if (!self.valid or self.err != err) return null;
+        const tlen = @min(target.len, self.target_buf.len);
+        if (self.target_len != tlen) return null;
+        if (!std.mem.eql(u8, self.target_buf[0..tlen], target[0..tlen])) return null;
+        self.valid = false;
+        return self.detail_buf[0..self.detail_len];
+    }
+};
+
+threadlocal var last_error_detail: LastErrorDetail = .{};
+fn strip_root_prefix(
+    arena: Allocator,
+    text: []const u8,
+    root_path: []const u8,
+) Allocator.Error![]const u8 {
+    if (text.len == 0 or root_path.len == 0) return text;
+    const root_prefix = try std.mem.concat(arena, u8, &.{ root_path, "/" });
+    return std.mem.replaceOwned(u8, arena, text, root_prefix, "");
+}
+
+fn compute_missing_hint(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    raw_path: []const u8,
+) Allocator.Error![]const u8 {
+    if (root_path.len == 0 or raw_path.len == 0) return "";
+    const files_ctx: files.Context = .{
+        .io = io,
+        .root = root_path,
+    };
+    const full = try files.resolve(arena, &files_ctx, raw_path);
+    const raw_hint = try missing_path.hint(arena, &files_ctx, full);
+    if (raw_hint.len == 0) return "";
+    return strip_root_prefix(arena, raw_hint, root_path);
+}
+fn detect_image_subtype(path: []const u8, bytes: []const u8, has_nul: bool) ?[]const u8 {
+    if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return "png";
+    if (bytes.len >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF)
+        return "jpeg";
+    if (bytes.len >= 6 and
+        (std.mem.eql(u8, bytes[0..6], "GIF87a") or std.mem.eql(u8, bytes[0..6], "GIF89a")))
+        return "gif";
+    if (bytes.len >= 12 and
+        std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP"))
+        return "webp";
+    if (!has_nul) return null;
+    const ext = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(ext, ".png")) return "png";
+    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg"))
+        return "jpeg";
+    if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "webp";
+    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "gif";
+    return null;
+}
+
+fn try_recover_symbol(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    req: ReadRequest,
+    raw_path: []const u8,
+) Allocator.Error!?ReadResult {
+    if (ctx.root_path.len == 0 or raw_path.len == 0) return null;
+    confine.check_text(raw_path) catch return null;
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(arena, "path", .{ .string = raw_path });
+    if (req.symbol) |sym| {
+        if (sym.len > 0) try obj.put(arena, "symbol", .{ .string = sym });
+    } else if (req.symbols.len > 0) {
+        var arr: std.json.Array = .init(arena);
+        for (req.symbols) |sym| {
+            if (sym.len > 0) try arr.append(.{ .string = sym });
+        }
+        if (arr.items.len == 0) return null;
+        try obj.put(arena, "symbols", .{ .array = arr });
+    } else {
+        return null;
+    }
+    const files_ctx: files.Context = .{
+        .io = ctx.io,
+        .root = ctx.root_path,
+        .finder = ctx.finder,
+    };
+    const res = try read_defs.read(arena, &files_ctx, .{ .object = obj }, false);
+    if (res.failed or res.text.len == 0) return null;
+    const text = try strip_root_prefix(arena, res.text, ctx.root_path);
+    const display_path = clean_display_path(raw_path);
+    const entries = try arena.alloc(ReadEntry, 1);
+    entries[0] = .{
+        .path = display_path,
+        .first = 0,
+        .last = 0,
+        .total = 0,
+        .truncated = false,
+        .payload = .{ .text = text },
+    };
+    return .{
+        .mode = .symbol,
+        .entries = entries,
+        .truncated = false,
+        .text = text,
+    };
+}
+
+/// Formats an actionable error message with workspace-aware `missing.zig` hints when available.
+pub fn format_error_with_context(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    err: ReadError,
+    target: []const u8,
+) Allocator.Error![]const u8 {
+    if (err == error.MissingFile and !last_error_detail.valid) {
+        const hint = try compute_missing_hint(arena, ctx.io, ctx.root_path, target);
+        last_error_detail.set(error.MissingFile, target, hint);
+    }
+    return format_error(arena, err, target);
+}
+
 /// Executes a unified or batch `read{}` request under strict workspace confinement.
 pub fn execute(
     arena: Allocator,
@@ -1444,6 +1610,7 @@ pub fn execute(
     req: ReadRequest,
 ) ReadError!ReadResult {
     assert(ctx.root_path.len > 0);
+    last_error_detail.clear();
     const mode = try req.resolve_mode();
     const budget = resolve_output_budget(ctx, req.max_bytes);
 
@@ -1457,7 +1624,15 @@ pub fn execute(
     }
 
     const raw_path = req.path.?;
-    const loaded = try load_file(arena, ctx, root_dir, raw_path);
+    const loaded = load_file(arena, ctx, root_dir, raw_path) catch |err| {
+        if (err == error.MissingFile and mode == .symbol) {
+            if (try try_recover_symbol(arena, ctx, req, raw_path)) |recovered| {
+                last_error_detail.clear();
+                return recovered;
+            }
+        }
+        return err;
+    };
     return switch (mode) {
         .slice => run_slice(arena, loaded, req, budget),
         .whole => run_whole(arena, loaded, budget),
@@ -1499,7 +1674,13 @@ fn load_file(
 ) ReadError!LoadedFile {
     if (raw_path.len == 0) return error.MissingFile;
     const display_path = clean_display_path(raw_path);
-    const bytes = try read_file_at(arena, ctx.io, root_dir, raw_path);
+    const bytes = read_file_at(arena, ctx.io, root_dir, raw_path) catch |err| {
+        if (err == error.MissingFile) {
+            const hint = try compute_missing_hint(arena, ctx.io, ctx.root_path, raw_path);
+            last_error_detail.set(error.MissingFile, raw_path, hint);
+        }
+        return err;
+    };
     const lines = try line_finder.split_lines(arena, bytes);
     return .{ .display_path = display_path, .bytes = bytes, .lines = lines };
 }
@@ -1516,9 +1697,17 @@ fn read_file_at(
     base_dir: Io.Dir,
     path: []const u8,
 ) ReadError![]const u8 {
-    var file = confine.open_regular_path(io, base_dir, path) catch |err| switch (err) {
+    const opened = confine.open_entry_path(io, base_dir, path) catch |err| switch (err) {
         error.Missing, error.NulByte => return error.MissingFile,
         else => return error.IoError,
+    };
+    var file = switch (opened) {
+        .file => |f| f,
+        .folder => |d| {
+            var dir = d;
+            dir.close(io);
+            return error.IsDir;
+        },
     };
     defer file.close(io);
 
@@ -1535,7 +1724,18 @@ fn read_file_at(
         };
 
     const probe = bytes[0..@min(bytes.len, BINARY_PROBE_BYTES)];
-    if (std.mem.findScalar(u8, probe, 0) != null) return error.BinaryFile;
+    const has_nul = std.mem.findScalar(u8, probe, 0) != null;
+    if (detect_image_subtype(path, bytes, has_nul)) |subtype| {
+        const display_path = clean_display_path(path);
+        const detail = try std.fmt.allocPrint(
+            arena,
+            "{s} is an image (image/{s}, {d} bytes)",
+            .{ display_path, subtype, st.size },
+        );
+        last_error_detail.set(error.BinaryFile, path, detail);
+        return error.BinaryFile;
+    }
+    if (has_nul) return error.BinaryFile;
     return bytes;
 }
 
@@ -3227,4 +3427,73 @@ test "unified_read: full alias is accepted without altering canonical REQUEST_FI
     try testing.expect(!is_alias("whole"));
     try testing.expect(!is_alias("bogus"));
     try testing.expectEqual(REQUEST_FIELDS.len + REQUEST_ALIASES.len, ACCEPTED_FIELDS.len);
+}
+test "unified_read: missing file surfaces missing.zig hints and recovers moved symbol" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws(".git/HEAD", "ref: refs/heads/main\n");
+    try fx.write_ws(
+        "src/alpha.zig",
+        "pub fn moved_helper(x: u32) u32 {\n    return x + 42;\n}\n",
+    );
+
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var c = fx.ctx();
+    c.finder = trees.finder();
+
+    try testing.expectError(error.MissingFile, execute(arena, &c, .{ .path = "src/alpa.zig" }));
+    const err_text = try format_error(arena, error.MissingFile, "src/alpa.zig");
+    try testing.expect(std.mem.find(u8, err_text, "Nearest folder that exists: src") != null);
+    try testing.expect(std.mem.find(u8, err_text, "Close names there: alpha.zig") != null);
+    try testing.expect(std.mem.find(u8, err_text, fx.root_path) == null);
+
+    // Missing file with symbol= recovers moved definition via read_defs.recover.
+    const rec = try execute(arena, &c, .{
+        .path = "src/old_location.zig",
+        .symbol = "moved_helper",
+    });
+    try testing.expectEqual(ReadMode.symbol, rec.mode);
+    try testing.expect(std.mem.find(u8, rec.text, "moved_helper") != null);
+    try testing.expect(std.mem.find(u8, rec.text, "alpha.zig") != null);
+    try testing.expect(std.mem.find(u8, rec.text, fx.root_path) == null);
+}
+
+test "unified_read: directory returns IsDir with query guidance; images report mime and size" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("src/sub/item.zig", "pub const x = 1;\n");
+    try fx.write_ws("pic.png", "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR");
+    try fx.write_ws("photo.jpg", "\xff\xd8\xff\xe0\x00\x10JFIF");
+    try fx.write_ws("anim.webp", "RIFF\x00\x00\x00\x00WEBP");
+    try fx.write_ws("icon.gif", "GIF89a\x01\x00");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    try testing.expectError(error.IsDir, execute(arena, &c, .{ .path = "src/sub" }));
+    const dir_err = try format_error(arena, error.IsDir, "src/sub");
+    try testing.expect(
+        std.mem.find(u8, dir_err, "query{from=\"files\", path=\"src/sub\", depth=1}") != null,
+    );
+
+    const Cases = [_]struct { path: []const u8, want: []const u8 }{
+        .{ .path = "pic.png", .want = "pic.png is an image (image/png, 16 bytes)" },
+        .{ .path = "photo.jpg", .want = "photo.jpg is an image (image/jpeg, 10 bytes)" },
+        .{ .path = "anim.webp", .want = "anim.webp is an image (image/webp, 12 bytes)" },
+        .{ .path = "icon.gif", .want = "icon.gif is an image (image/gif, 8 bytes)" },
+    };
+    for (Cases) |tc| {
+        try testing.expectError(error.BinaryFile, execute(arena, &c, .{ .path = tc.path }));
+        const img_err = try format_error(arena, error.BinaryFile, tc.path);
+        try testing.expectEqualStrings(tc.want, img_err);
+    }
 }

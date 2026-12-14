@@ -1094,8 +1094,8 @@ test "codemode hint: a failed bash names the exit and the log; a long string clo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "a non-zero exit is an error: use run({cmd=...}, {structured=true}) to inspect r.ok " ++
-            "and r.exit, or run{cmd=..., expect=\"any\"}.",
+        "a non-zero exit is an error under expect=\"ok\": " ++
+            "use run{cmd=..., expect=\"any\"} and inspect r.ok, r.exit, r.text, or r.tail.",
         try hint(arena, "run{cmd='false'}", "out\n[exit 1 · 2 ms]"),
     );
     try testing.expectEqualStrings(
@@ -1198,9 +1198,10 @@ test "codemode hint: .lines of a text result" {
         "for l in string.lines(r.lines) do end",
         "bad argument #1 to 'lines' (string.lines: a string is required)",
         &.{},
-        "a text result's .lines is the string method (for l in r:lines() do); line data takes a " ++
-            "plain structured read: read({path=..., lines={a,b}}, " ++
-            "{structured=true}).lines (with symbol= its items give first and last).",
+        "a text result's .lines is the string method (for l in r:lines() do); " ++
+            "read{path=..., lines={a,b}} returns a structured table directly with " ++
+            ".lines, .first, .last, .total, and .text " ++
+            "(with symbol= its .items give first and last).",
     );
 }
 
@@ -1357,7 +1358,7 @@ test "codemode hint: the tool call limit" {
         "tool call limit (65536)",
         &.{},
         "a script has a tool call limit: do many files in one call (grep{} over a folder, " ++
-            "edit{find=..., with=..., glob=...}, one run{} with a loop), or split " ++
+            "edit{glob=..., steps={{find=..., with=...}}}, one run{} with a loop), or split " ++
             "the list over scripts with store(key, value) and load(key).",
     );
 }
@@ -1427,10 +1428,10 @@ test "codemode hint: lines or items of a text result" {
         "text(read{path='a'}.lines[1])",
         "[string \"codemode\"]:1: attempt to index a function value (field 'lines')",
         &.{},
-        "read{} returns text by default; pass {structured=true} as the second " ++
-            "argument. Plain read has lines of strings, not {line,text} objects; " ++
-            "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
-            "kinds+body add item.text. grep{} returns {rows, paths, qid, text}.",
+        "read{} returns a structured table " ++
+            "{path, first, last, total, lines, text} (or {items} for symbol/outline/region); " ++
+            "use r.text or text(r) for text output, and r.lines (list of strings, not " ++
+            "{line,text} objects) for line data. grep{} returns {rows, paths, qid, total, text}.",
     );
 }
 
@@ -1562,7 +1563,9 @@ test "reference contract: codemode audit hints" {
         "tool call limit (65536)",
         &.{},
     );
-    try testing.expect(std.mem.find(u8, limit, "edit{find=..., with=..., glob=...}") != null);
+    try testing.expect(
+        std.mem.find(u8, limit, "edit{glob=..., steps={{find=..., with=...}}}") != null,
+    );
     try testing.expect(std.mem.find(u8, limit, "store(key, value)") != null);
     for ([_][]const u8{ "dbg", "report" }) |name| {
         const source = try arena.print("{s}(1)", .{name});

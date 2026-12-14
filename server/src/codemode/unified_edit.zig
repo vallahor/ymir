@@ -10,8 +10,8 @@ const languages = @import("../settings/languages.zig");
 const grammars = @import("../syntax/grammars.zig");
 const ts = @import("../syntax/ts.zig");
 const file_helpers = @import("file_helpers.zig");
+const edit_match = @import("../harness/edit_match.zig");
 const model_text = @import("../harness/model_text.zig");
-
 const Failure = file_helpers.Failure;
 const Files = file_helpers.Files;
 const Kind = file_helpers.Kind;
@@ -1029,6 +1029,22 @@ const ReplaceFile = struct {
     disk_content: []const u8,
 };
 
+fn format_miss_context(
+    arena: Allocator,
+    path: []const u8,
+    original: []const u8,
+    find: []const u8,
+    repl: []const u8,
+    number: usize,
+) Allocator.Error![]const u8 {
+    const exact_span = edit_match.exact_indent_span(original, find);
+    const msg = try edit_match.missing(arena, original, find, repl, number, path, path, .{
+        .exact_span = exact_span,
+        .offer_retry = false,
+    });
+    return std.mem.concat(arena, u8, &.{ msg, "\n" });
+}
+
 fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecResult {
     const targets = switch (try resolve_targets(arena, files, plan.target)) {
         .ok => |paths| paths,
@@ -1112,9 +1128,9 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
             .count = res.count,
             .line = shown.line,
             .preview = shown.text,
-            .disk_content = read.content,
+            .disk_content = if (!plan.dry or changed.items.len == 0) read.content else "",
         });
-        try contents.append(arena, res.out);
+        if (!plan.dry) try contents.append(arena, res.out);
         total += res.count;
     }
 
@@ -1127,18 +1143,28 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
 
     if (plan.expect) |want| {
         if (want != total) {
-            const ctx: DiskWindow = if (changed.items.len > 0)
-                try format_disk_context(
+            const ctx_text: []const u8 = if (changed.items.len > 0)
+                (try format_disk_context(
                     arena,
                     changed.items[0].path,
                     changed.items[0].disk_content,
                     changed.items[0].line,
                     changed.items[0].line,
-                )
+                )).text
             else if (targets.len == 1 and first_disk_content.len > 0)
-                try format_disk_context(arena, first_disk_path, first_disk_content, 1, 1)
+                if (!plan.is_regex and plan.find.len > 0)
+                    try format_miss_context(
+                        arena,
+                        first_disk_path,
+                        first_disk_content,
+                        plan.find,
+                        plan.repl,
+                        1,
+                    )
+                else
+                    (try format_disk_context(arena, first_disk_path, first_disk_content, 1, 1)).text
             else
-                .{};
+                "";
             return .{ .result = .{
                 .ok = false,
                 .mode = .replace,
@@ -1147,12 +1173,24 @@ fn exec_replace(arena: Allocator, files: Files, plan: ReplacePlan) Failure!ExecR
                         "No file was written.\n{s}" ++
                         "Next step: inspect the matches above and " ++
                         "adjust the pattern, target scope, or expect count.",
-                    .{ want, w.items, ctx.text },
+                    .{ want, w.items, ctx_text },
                 ),
             } };
         }
+    } else if (total == 0 and targets.len == 1 and first_disk_content.len > 0 and
+        !plan.is_regex and plan.find.len > 0)
+    {
+        const miss_ctx = try format_miss_context(
+            arena,
+            first_disk_path,
+            first_disk_content,
+            plan.find,
+            plan.repl,
+            1,
+        );
+        try w.append(arena, '\n');
+        try w.appendSlice(arena, std.mem.trimEnd(u8, miss_ctx, "\n"));
     }
-
     const changed_paths = try arena.alloc([]const u8, changed.items.len);
     for (changed.items, changed_paths) |f, *out_path| out_path.* = f.path;
 
@@ -1466,11 +1504,13 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
             .deleted = deleted,
             .line = shown.line,
             .preview = shown.text,
-            .disk_content = original,
+            .disk_content = if (!plan.dry or changed.items.len == 0) original else "",
             .line_shifted = file_shifted,
         });
-        try contents.append(arena, s);
-        try writes.append(arena, !std.mem.eql(u8, s, original));
+        if (!plan.dry) {
+            try contents.append(arena, s);
+            try writes.append(arena, !std.mem.eql(u8, s, original));
+        }
         total_replaced += replaced;
     }
 
@@ -1481,7 +1521,6 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         deleted_all += f.deleted;
     }
     const edits_applied = total_replaced + inserted_all + deleted_all;
-
     var w: std.ArrayList(u8) = .empty;
     try w.print(
         arena,
@@ -1520,23 +1559,56 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
         );
     }
 
+    var first_missed_find: ?usize = null;
+    for (counts, plan.steps, 0..) |n, step, idx| {
+        if (n == 0 and step.find.len > 0 and !step.is_regex) {
+            first_missed_find = idx;
+            break;
+        }
+    }
+
     if (plan.expect) |want| {
         const actual = if (has_find) total_replaced else edits_applied;
         if (want != actual) {
-            const ctx: DiskWindow = if (first_missing_disk.len > 0)
-                try format_disk_context(arena, first_missing_path, first_missing_disk, 1, 1)
-            else if (changed.items.len > 0)
-                try format_disk_context(
+            const ctx_text: []const u8 = if (first_missing_disk.len > 0)
+                (try format_disk_context(arena, first_missing_path, first_missing_disk, 1, 1)).text
+            else if (changed.items.len > 0) blk: {
+                const disk_ctx = try format_disk_context(
                     arena,
                     changed.items[0].path,
                     changed.items[0].disk_content,
                     changed.items[0].line,
                     changed.items[0].line,
-                )
-            else if (targets.len == 1 and first_disk_content.len > 0)
-                try format_disk_context(arena, first_disk_path, first_disk_content, 1, 1)
+                );
+                if (targets.len == 1 and first_disk_content.len > 0) {
+                    if (first_missed_find) |miss_idx| {
+                        const miss_step = plan.steps[miss_idx];
+                        const miss_ctx = try format_miss_context(
+                            arena,
+                            first_disk_path,
+                            first_disk_content,
+                            miss_step.find,
+                            miss_step.repl,
+                            miss_idx + 1,
+                        );
+                        break :blk try std.mem.concat(arena, u8, &.{ disk_ctx.text, miss_ctx });
+                    }
+                }
+                break :blk disk_ctx.text;
+            } else if (targets.len == 1 and first_disk_content.len > 0)
+                if (first_missed_find) |miss_idx|
+                    try format_miss_context(
+                        arena,
+                        first_disk_path,
+                        first_disk_content,
+                        plan.steps[miss_idx].find,
+                        plan.steps[miss_idx].repl,
+                        miss_idx + 1,
+                    )
+                else
+                    (try format_disk_context(arena, first_disk_path, first_disk_content, 1, 1)).text
             else
-                .{};
+                "";
             return .{ .result = .{
                 .ok = false,
                 .mode = .steps,
@@ -1544,20 +1616,35 @@ fn exec_steps(arena: Allocator, files: Files, plan: StepsPlan) Failure!ExecResul
                     "Error: edit{{}}: expected {d} changes, found {s}\nNo file was written.\n{s}" ++
                         "Next step: inspect the step counts above and adjust the steps, target " ++
                         "scope, or expect count.",
-                    .{ want, w.items, ctx.text },
+                    .{ want, w.items, ctx_text },
                 ),
             } };
+        }
+    } else if (targets.len == 1 and first_disk_content.len > 0) {
+        if (first_missed_find) |miss_idx| {
+            const miss_step = plan.steps[miss_idx];
+            const miss_ctx = try format_miss_context(
+                arena,
+                first_disk_path,
+                first_disk_content,
+                miss_step.find,
+                miss_step.repl,
+                miss_idx + 1,
+            );
+            try w.append(arena, '\n');
+            try w.appendSlice(arena, std.mem.trimEnd(u8, miss_ctx, "\n"));
         }
     }
 
     var write_names: std.ArrayList([]const u8) = .empty;
     var write_texts: std.ArrayList([]const u8) = .empty;
-    for (changed.items, contents.items, writes.items) |f, content, do_write| {
-        if (!do_write) continue;
-        try write_names.append(arena, f.path);
-        try write_texts.append(arena, content);
+    if (!plan.dry) {
+        for (changed.items, contents.items, writes.items) |f, content, do_write| {
+            if (!do_write) continue;
+            try write_names.append(arena, f.path);
+            try write_texts.append(arena, content);
+        }
     }
-
     if (!plan.dry and write_names.items.len > 0) {
         const why = try files.claim_batch(arena, write_names.items);
         if (why.len > 0) {
@@ -1671,4 +1758,153 @@ pub fn edit_with_writes(arena: Allocator, files: Files, args: JsonValue) Failure
 
 pub fn edit(arena: Allocator, files: Files, args: JsonValue) Failure!Outcome {
     return (try edit_with_writes(arena, files, args)).outcome;
+}
+
+const testing = std.testing;
+
+const MockFiles = struct {
+    entries: []const Entry,
+    write_calls: usize = 0,
+
+    const Entry = struct {
+        path: []const u8,
+        content: []const u8,
+    };
+
+    fn as_files(self: *MockFiles) Files {
+        return .{
+            .context = self,
+            .vtable = &.{
+                .read = mock_read,
+                .find = mock_find,
+                .write = mock_write,
+            },
+        };
+    }
+
+    fn mock_read(ctx: *anyopaque, _: Allocator, path: []const u8) Failure!file_helpers.Read {
+        const self: *MockFiles = @ptrCast(@alignCast(ctx));
+        for (self.entries) |e| {
+            if (std.mem.eql(u8, e.path, path)) return .{ .content = e.content };
+        }
+        return .{ .err = "not found" };
+    }
+    fn mock_find(
+        ctx: *anyopaque,
+        arena: Allocator,
+        _: []const u8,
+        _: u32,
+    ) Failure!file_helpers.Found {
+        const self: *MockFiles = @ptrCast(@alignCast(ctx));
+        const paths = try arena.alloc([]const u8, self.entries.len);
+        for (self.entries, paths) |e, *out| out.* = e.path;
+        return .{ .paths = paths };
+    }
+
+    fn mock_write(
+        ctx: *anyopaque,
+        _: Allocator,
+        _: []const u8,
+        _: []const u8,
+    ) Failure![]const u8 {
+        const self: *MockFiles = @ptrCast(@alignCast(ctx));
+        self.write_calls += 1;
+        return "";
+    }
+};
+
+test "unified_edit: replace and steps surface edit_match near-match diagnostics on miss" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const body =
+        \\// header line 1
+        \\// header line 2
+        \\// header line 3
+        \\// header line 4
+        \\// header line 5
+        \\// header line 6
+        \\// header line 7
+        \\// header line 8
+        \\pub fn compute(a: u32, b: u32) u32 {
+        \\    const total = a + b;
+        \\    return total;
+        \\}
+        \\
+    ;
+    var mock: MockFiles = .{ .entries = &.{.{ .path = "src/calc.zig", .content = body }} };
+    const f = mock.as_files();
+
+    // Expect failure on single-file replace surfaces indentation-ignored near match, not line 1.
+    // Expect failure on single-file replace surfaces indentation-ignored near match, not line 1.
+    const rep_json =
+        "{\"path\":\"src/calc.zig\",\"find\":\"        const total = a + b;\"," ++
+        "\"with\":\"    const sum = a + b;\",\"expect\":1}";
+    const rep_args = try std.json.parseFromSliceLeaky(JsonValue, arena, rep_json, .{});
+    const rep_res = try edit_structured(arena, f, rep_args);
+    try testing.expect(!rep_res.ok);
+    try testing.expect(std.mem.find(u8, rep_res.text, "old not found in src/calc.zig") != null);
+    try testing.expect(std.mem.find(u8, rep_res.text, "const total = a + b;") != null);
+    try testing.expect(std.mem.find(u8, rep_res.text, "10") != null);
+
+    // Single-file replace miss without expect still attaches edit_match diagnostics.
+    const rep_miss_json =
+        "{\"path\":\"src/calc.zig\",\"find\":\"        const total = a + b;\"," ++
+        "\"with\":\"    const sum = a + b;\"}";
+    const rep_miss_args = try std.json.parseFromSliceLeaky(JsonValue, arena, rep_miss_json, .{});
+    const rep_miss = try edit_structured(arena, f, rep_miss_args);
+    try testing.expect(rep_miss.ok);
+    try testing.expectEqual(@as(u32, 0), rep_miss.edits_applied);
+    try testing.expect(std.mem.find(u8, rep_miss.text, "old not found in src/calc.zig") != null);
+
+    // Expect failure on single-file steps surfaces edit_match near-match diagnostics.
+    const step_json =
+        "{\"path\":\"src/calc.zig\",\"steps\":[{\"find\":\"        const total = a + b;\"," ++
+        "\"with\":\"    const sum = a + b;\"}],\"expect\":1}";
+    const step_args = try std.json.parseFromSliceLeaky(JsonValue, arena, step_json, .{});
+    const step_res = try edit_structured(arena, f, step_args);
+    try testing.expect(!step_res.ok);
+    try testing.expect(std.mem.find(u8, step_res.text, "old not found in src/calc.zig") != null);
+    try testing.expect(std.mem.find(u8, step_res.text, "const total = a + b;") != null);
+    try testing.expectEqual(@as(usize, 0), mock.write_calls);
+}
+
+test "unified_edit: dry=true reports counts without writing or retaining written_files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var mock: MockFiles = .{ .entries = &.{
+        .{ .path = "src/a.zig", .content = "const old_name = 1;\n" },
+        .{ .path = "src/b.zig", .content = "const old_name = 2;\n" },
+    } };
+    const f = mock.as_files();
+
+    const rep_args = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        \\{"glob":"src/*.zig","find":"old_name","with":"new_name","dry":true}
+    ,
+        .{},
+    );
+    const rep_out = try edit_with_writes(arena, f, rep_args);
+    try testing.expect(!rep_out.outcome.failed);
+    try testing.expectEqual(@as(usize, 0), rep_out.written_files.len);
+    const rep_prefix = "dry run: 2 replacements in 2 files";
+    try testing.expect(std.mem.startsWith(u8, rep_out.outcome.text, rep_prefix));
+
+    const step_args = try std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        \\{"glob":"src/*.zig","steps":[{"find":"old_name","with":"new_name"}],"dry":true}
+    ,
+        .{},
+    );
+    const step_out = try edit_with_writes(arena, f, step_args);
+    try testing.expect(!step_out.outcome.failed);
+    try testing.expectEqual(@as(usize, 0), step_out.written_files.len);
+    const step_prefix = "dry run: 2 replacements, 0 inserts and 0 deleted lines in 2 files";
+    try testing.expect(std.mem.startsWith(u8, step_out.outcome.text, step_prefix));
+    try testing.expectEqual(@as(usize, 0), mock.write_calls);
 }
