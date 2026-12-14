@@ -718,7 +718,6 @@ fn owner_helper_call(
         .me, .parent, .siblings => coordination.runs_of(arena, helper),
         .done => coordination.done(arena, helper, args_json, stop),
         .deliver => coordination.deliver(arena, args_json, stop),
-        .decide => coordination.decide(arena, args_json),
         .ask_user => coordination.ask_user(arena, args_json, stop),
         .backlog => coordination.backlog_call(arena, args_json),
         .branch => coordination.branch_call(arena, args_json),
@@ -8699,7 +8698,7 @@ fn decide(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(DecideArgs, arena, args_json) catch |err|
-        return bad_args(arena, .decide, err);
+        return bad_args(arena, .decision, err);
     const by_id = args.id != 0;
     var problems: std.ArrayList([]const u8) = .empty;
     if (by_id) {

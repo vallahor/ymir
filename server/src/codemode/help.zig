@@ -554,37 +554,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{ok, status, headers, body, json?, truncated?, redacted?, text}: vault-backed HTTPS " ++
         "with response redaction." },
     .{ "help", "help(query:string, opts?:{kind?:string, limit?:integer}) -> string: live " ++
-        "search over built-ins, MCP tools, recipes, plugins, glossary, and rules." },
-    .{ "recipe", "recipe.list{} | recipe.save{name, description, body, inputs?} | " ++
-        "recipe.load{name} | recipe.run{name, args?|inputs?} -> text/table: saved Lua macros." },
-    .{ "recipe.list", "recipe.list{} -> {items, text}: lists saved project recipes." },
-    .{ "recipe.save", "recipe.save{name:string, description:string, body:string, " ++
-        "inputs?:table[]} -> {name, path, text}: saves a project recipe." },
-    .{ "recipe.load", "recipe.load{name:string} -> {name, description, inputs, body, text}: " ++
-        "loads a saved recipe definition." },
-    .{ "recipe.run", "recipe.run{name:string, args?:table, inputs?:table} -> any: runs a " ++
-        "saved recipe with args." },
+        "search over built-ins, MCP tools, plugins, glossary, and rules." },
     .{ "continue", "continue{run:string} -> resumes a paused wait script with locals intact " ++
         "(must be the sole statement in the script)." },
     .{ "resume", "resume{run:string, edit?, lines?|line?, replace?|before?|after?} -> " ++
         "result: patches a failed kept script and runs it on; writes that already ran are " ++
         "not run again." },
-    .{ "mark", "mark{paths?:string[]} -> mark_id:string: snapshots file hashes for revert()." },
-    .{ "revert", "revert(mark_id:string) | revert{mark_id, always?:boolean} -> {reverted, " ++
-        "text}: restores files changed since mark_id in reverse order." },
-    .{ "pr", "pr{number?:integer, pr?:integer, query?:string, state?:string, limit?:integer, " ++
-        "page?:integer, repo?:string} | pr.<verb>{...} -> {ok, ..., text}: read, search, " ++
-        "review, and manage GitHub pull requests (verbs: get, list, search, create, edit, " ++
-        "close, reopen, merge, diff, files, checks, comments, comment, review_comments, " ++
-        "reply, edit_comment, review; call signature(\"pr.<verb>\"))." },
-    .{ "issue", "issue{number?:integer, issue?:integer, query?:string, state?:string, " ++
-        "labels?:string[], limit?:integer, page?:integer, repo?:string} | issue.<verb>{...} " ++
-        "-> {ok, ..., text}: read, search, and manage GitHub issues (verbs: get, list, " ++
-        "search, create, edit, close, reopen, comments, comment, edit_comment; call " ++
-        "signature(\"issue.<verb>\"))." },
-    .{ "decide", "decide{what:string, why:string, evidence:string, result?:string, " ++
-        "step?:integer, plan?:integer} | decide{id:integer, result:string, plan?:integer} -> " ++
-        "{plan, decision, text}: records or resolves a decision." },
     .{ "backlog", "backlog{add?:string, kind?:\"task\"|\"question\", id?:integer, " ++
         "done?:string, blocked?:string, state?:string, answer?:string} -> {id, state, text}: " ++
         "adds or updates a session backlog item." },
@@ -693,22 +668,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{"run"},
             .required = &.{"run"},
-        },
-    } } },
-    .{ "decide", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "id", "result", "plan" },
-            .required = &.{ "id", "result" },
-        },
-        .{
-            .fields = &.{ "what", "why", "evidence", "result", "step", "plan" },
-            .required = &.{ "what", "why", "evidence" },
-        },
-    } } },
-    .{ "decisions", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "query", "limit", "id", "offset" },
-            .required = &.{},
         },
     } } },
     .{ "decision", Arguments{ .variants = &.{
@@ -843,24 +802,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{"url"},
         },
     } } },
-    .{ "issue", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "number", "issue", "query", "state", "labels", "limit", "page", "repo" },
-            .required = &.{},
-        },
-    } } },
-    .{ "mark", Arguments{ .variants = &.{
-        .{
-            .fields = &.{"paths"},
-            .required = &.{},
-        },
-    } } },
-    .{ "pr", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "number", "pr", "query", "state", "limit", "page", "repo" },
-            .required = &.{},
-        },
-    } } },
     .{ "read", Arguments{ .variants = &.{
         .{
             .fields = &.{
@@ -870,33 +811,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "body",      "skeleton", "callees", "callers",
             },
             .required = &.{},
-        },
-    } } },
-    .{ "recipe", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "name", "description", "body", "inputs", "args" },
-            .required = &.{},
-        },
-    } } },
-    .{ "recipe.list", Arguments{ .variants = &.{
-        .{ .fields = &.{}, .required = &.{} },
-    } } },
-    .{ "recipe.save", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "name", "description", "body", "inputs" },
-            .required = &.{ "name", "description", "body" },
-        },
-    } } },
-    .{ "recipe.load", Arguments{ .variants = &.{
-        .{
-            .fields = &.{"name"},
-            .required = &.{"name"},
-        },
-    } } },
-    .{ "recipe.run", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "name", "args", "inputs" },
-            .required = &.{"name"},
         },
     } } },
     .{ "request", Arguments{ .variants = &.{
@@ -919,12 +833,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "run", "code" },
             .required = &.{ "run", "code" },
-        },
-    } } },
-    .{ "revert", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "mark", "always" },
-            .required = &.{},
         },
     } } },
     .{ "skill", Arguments{ .variants = &.{
@@ -1513,57 +1421,12 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
     },
     .{
-        "pr",
-        "[{\"mode\":\"data\",\"optional\":[\"number\",\"title\",\"state\",\"url\",\"items\"," ++
-            "\"files\",\"checks\",\"comments\",\"diff\",\"sha\",\"merged\"]," ++
-            "\"required\":[\"ok\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "issue",
-        "[{\"mode\":\"data\",\"optional\":[\"number\",\"title\",\"state\",\"url\",\"items\"," ++
-            "\"labels\",\"comments\"],\"required\":[\"ok\",\"text\"]," ++
-            "\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "recipe",
-        "[{\"mode\":\"data\",\"optional\":[\"items\",\"name\",\"path\",\"body\"]," ++
-            "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "recipe.list",
-        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"items\",\"text\"]," ++
-            "\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "recipe.save",
-        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"name\",\"path\",\"text\"]," ++
-            "\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "recipe.load",
-        "[{\"mode\":\"data\",\"optional\":[\"inputs\"],\"required\":[\"name\"," ++
-            "\"description\",\"body\",\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
-    },
-    .{
-        "recipe.run",
-        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
-    },
-    .{
         "continue",
         "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
     },
     .{
         "resume",
         "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
-    },
-    .{
-        "mark",
-        "[{\"mode\":\"text\",\"shape\":\"string\",\"when\":\"always\"}]",
-    },
-    .{
-        "revert",
-        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"reverted\",\"text\"]," ++
-            "\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{
         "transcript",
@@ -1670,11 +1533,6 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "[{\"mode\":\"values\",\"shape\":\"values\",\"values\":[" ++
             "{\"name\":\"rows\",\"type\":\"table[]\"},{\"name\":\"text\",\"type\":\"string\"}]," ++
             "\"when\":\"always\"}]",
-    },
-    .{
-        "decide",
-        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"plan\",\"decision\",\"text\"]," ++
-            "\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{
         "backlog",

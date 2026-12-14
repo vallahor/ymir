@@ -43,9 +43,6 @@ const unified_grep = @import("unified_grep.zig");
 const unified_read = @import("unified_read.zig");
 const run_dispatch = @import("run_dispatch.zig");
 const capability_search = @import("capability_search.zig");
-const forge_helpers = @import("forge_helpers.zig");
-const forge_github = @import("../subagent/forge_github.zig");
-const recipes = @import("recipes.zig");
 const http_egress = @import("http_egress.zig");
 const wait_loop = @import("wait_loop.zig");
 const query_session = @import("../runner/query_session.zig");
@@ -62,7 +59,6 @@ pub const normalized_key_eql = name_check.normalized_key_eql;
 pub const resolve_normalized_name = name_check.resolve_normalized_name;
 pub const NameMatch = name_check.NameMatch;
 const executed = @import("executed.zig");
-const Revert = @import("revert.zig");
 const hint_module = @import("hint.zig");
 const loop_brake = @import("loop_brake.zig");
 const discovery = @import("discovery.zig");
@@ -132,17 +128,6 @@ pub const HttpTransport = struct {
 };
 
 /// Vault-backed egress configuration for codemode `http{}`.
-/// Optional GitHub forge overrides for bare `pr{}` / `issue{}`; production resolves repo
-/// from git origin and token from environment.
-pub const ForgeOptions = struct {
-    fetcher: ?forge_github.HttpFetcher = null,
-    repo_override: ?forge_github.RepoRef = null,
-    token_override: ?[]const u8 = null,
-    /// Optional explicit write override (`false` denies mutating forge actions immediately;
-    /// `null` delegates to the session's policy gate).
-    allow_write: ?bool = null,
-};
-
 pub const HttpEgressOptions = struct {
     vault_store: ?*vault.VaultStore = null,
     handle_table: ?*const vault.HandleTable = null,
@@ -382,8 +367,8 @@ pub const Options = struct {
     /// Parent tool call ID for retained edit records; empty in a stand-alone run.
     parent_call_id: []const u8 = "",
     /// The outcome pieces on (`YMIR_OUTCOME`): without `expect` an unread failure stops
-    /// nothing; without `trace` no trace; without `revert` and `composite` no mark{} and
-    /// revert(m). The kept run of `resume` is the caller's: it gives no `kept`.
+    /// nothing; without `trace` no trace. The kept run of `resume` is the caller's: it gives
+    /// no `kept`.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     /// Null keeps the caller's catalog text (there is no session preference).
     bash_preferred: ?bool = null,
@@ -402,8 +387,6 @@ pub const Options = struct {
     virtual_handles: ?*query_session.VirtualHandleStore = null,
     /// Optional vault-backed HTTP egress configuration for bare `http{}`.
     http_egress: ?HttpEgressOptions = null,
-    /// Optional GitHub forge overrides for bare `pr{}` / `issue{}` (`ForgeOptions`).
-    forge_env: ?ForgeOptions = null,
     /// Optional auto-rewait policy for waiting codemode blocks (`wait_loop.zig`).
     wait_policy: ?wait_loop.WaitPolicy = null,
     /// Optional keepwarm state probe for visible wait progress lines and threshold notices.
@@ -908,10 +891,6 @@ const Runner = struct {
     /// A wait for subagents ended for mail: the script's later waits raise, so the mail is not
     /// delayed by a wait loop.
     wait_interrupted: bool = false,
-    /// The file changes the script can undo (mark, revert).
-    revert: ?Revert,
-    /// The change of the last call when it was an edit or write; null: another call.
-    last_change: ?u32 = null,
     /// The line of the call whose unread outcome stopped the run (statement_gate); 0: none.
     gate_line: i32 = 0,
     /// The stop at `gate_line` is a failed statement, not an outcome miss.
@@ -1591,10 +1570,9 @@ fn prerun_refusal(
 const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
     .{ "read", 0 },             .{ "write", 1 },         .{ "edit", 2 },
     .{ "bash", 3 },             .{ "grep", 4 },          .{ "find", 5 },
-    .{ "ls", 6 },               .{ "ask_user", 7 },      .{ "decisions", 9 },
-    .{ "codemode", 10 },        .{ "msg", 12 },          .{ "claim", 13 },
-    .{ "plan", 14 },            .{ "read_link", 15 },    .{ "agent", 16 },
-    .{ "checkpoint", 17 },      .{ "rewind", 18 },       .{ "check", 19 },
+    .{ "ls", 6 },               .{ "ask_user", 7 },      .{ "codemode", 10 },
+    .{ "msg", 12 },             .{ "claim", 13 },        .{ "plan", 14 },
+    .{ "read_link", 15 },       .{ "agent", 16 },        .{ "check", 19 },
     .{ "skill", 21 },           .{ "test_run", 22 },     .{ "git_state", 23 },
     .{ "code_outline", 24 },    .{ "search_index", 25 }, .{ "lesson_store", 26 },
     .{ "proc_stack", 27 },      .{ "db_query", 29 },     .{ "coord", 30 },
@@ -1736,7 +1714,6 @@ fn run_parsed(
         .clock = .start(run_opts),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
         .top_spans = parser.ast.top_spans.items,
-        .revert = revert_of(gpa, options),
     };
     defer runner.deinit_local_handles();
     defer drain_prefetched(gpa, catalog, runner.local_prefetched);
@@ -1868,7 +1845,6 @@ fn resume_run(
         .clock = .start(options),
         .statements = try failure_module.statements(arena, &parser.ast, catalog),
         .top_spans = parser.ast.top_spans.items,
-        .revert = revert_of(gpa, options),
     };
     defer runner.deinit_local_handles();
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
@@ -1900,7 +1876,6 @@ fn resume_run(
     );
     runner.read_call_num = begin_read_call(options);
     helpers.bind_discovery(&k.ev, discovery_link(options));
-    rebind_forge_host(&k.ev, &runner);
     const resumed = engine.resume_tree(
         &k.ev,
         host,
@@ -2083,11 +2058,6 @@ fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Erro
     return null;
 }
 
-fn revert_of(gpa: Allocator, options: Options) ?Revert {
-    if (!outcome_pieces.revert_on(options.outcome)) return null;
-    return .{ .gpa = gpa, .files = options.files };
-}
-
 fn trace_of(options: Options) ?Trace {
     if (!options.outcome.contains(.trace)) return null;
     const files = options.files orelse return null;
@@ -2180,7 +2150,6 @@ pub fn stream_run(
             .tools = try run_tools(arena, catalog, options.bash_preferred),
             .trace = trace_of(options),
             .clock = .start(options),
-            .revert = revert_of(gpa, options),
             .streamed = true,
         },
         .hold = hold,
@@ -2685,89 +2654,6 @@ pub fn git_op_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     return gate_check(ev, "git_op", args_json);
 }
 
-fn forge_action_command(forge_action: forge_github.ForgeAction) ?[]const u8 {
-    return switch (forge_action) {
-        .get_issue,
-        .list_issues,
-        .search_issues,
-        .list_issue_comments,
-        .get_pr,
-        .list_prs,
-        .search_prs,
-        .pr_diff,
-        .pr_files,
-        .pr_checks,
-        .pr_comments,
-        .pr_review_comments,
-        => null,
-        .create_issue => "gh issue create",
-        .edit_issue => "gh issue edit",
-        .close_issue => "gh issue close",
-        .reopen_issue => "gh issue reopen",
-        .comment_issue => "gh issue comment",
-        .edit_issue_comment => "gh issue edit-comment",
-        .create_pr => "gh pr create",
-        .edit_pr => "gh pr edit",
-        .close_pr => "gh pr close",
-        .reopen_pr => "gh pr reopen",
-        .merge_pr => "gh pr merge",
-        .comment_pr => "gh pr comment",
-        .reply_pr_review_comment => "gh pr reply",
-        .edit_pr_review_comment => "gh pr edit-comment",
-        .review_pr => "gh pr review",
-    };
-}
-
-fn allow_forge_write(ctx: *anyopaque, forge_action: forge_github.ForgeAction) bool {
-    const ev: *Eval = @ptrCast(@alignCast(ctx));
-    const runner = runner_of(ev);
-    if (runner.options.forge_env) |env| {
-        if (env.allow_write) |allowed| {
-            if (!allowed) return false;
-        }
-    }
-    if (runner.options.gate == null) return true;
-    const cmd = forge_action_command(forge_action) orelse return true;
-    const args_json = std.json.Stringify.valueAlloc(
-        ev.arena,
-        .{ .command = cmd },
-        .{},
-    ) catch return false;
-    const refused = gate_check(ev, "bash", args_json) catch return false;
-    return refused == null;
-}
-
-fn make_forge_host(ev: *Eval, runner: *Runner) forge_helpers.ForgeHost {
-    const env = runner.options.forge_env orelse ForgeOptions{};
-    return .{
-        .allocator = ev.arena,
-        .io = runner.options.io,
-        .cwd = runner.options.root,
-        .fetcher = env.fetcher,
-        .repo_override = env.repo_override,
-        .token_override = env.token_override,
-        .allow_write = allow_forge_write,
-        .ctx = ev,
-    };
-}
-
-fn rebind_forge_host(ev: *Eval, runner: *Runner) void {
-    const names = [_][]const u8{ "pr", "issue" };
-    for (names) |name| {
-        const tbl = value.raw_get_str(&ev.o, ev.globals, name);
-        if (tbl.kind != .table) continue;
-        const mt = ev.o.tables.items(.mt)[@backingInt(tbl.u.t)];
-        if (mt == .none) continue;
-        const call_val = value.raw_get_str(&ev.o, mt, "__call");
-        if (call_val.kind != .function) continue;
-        const native_idx = ev.o.native_index(@backingInt(call_val.u.func));
-        const raw = ev.o.natives.items(.state)[native_idx] orelse continue;
-        const host: *forge_helpers.ForgeHost = @ptrCast(@alignCast(raw));
-        host.* = make_forge_host(ev, runner);
-        return;
-    }
-}
-
 /// Enforces effect ordering before a mutating git.<verb> executes: drains pending parallel read
 /// handles, refuses after an earlier read error, checks stop/calls_max, and marks state_changed.
 /// Returns the index into `runner.calls` for `finish_git_effect`.
@@ -2849,9 +2735,7 @@ fn coordination_refusal(
             try coord_args(ev.arena, helper, args_json),
         },
         .decision => .{ "plan", try fields_after(ev.arena, "\"action\":\"decide\"", args_json) },
-        .subagent, .agent, .done, .deliver, .decide => .{
-            @tagName(helper), args_json,
-        },
+        .subagent, .agent, .done, .deliver => .{ @tagName(helper), args_json },
         else => return null,
     };
     // Time spent waiting for permission is not script execution time.
@@ -3003,15 +2887,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     if (has_shell) try lib.set_fn(ev, ev.globals, "run", lua_run);
     try lib.set_fn(ev, ev.globals, "http", lua_http);
     try lib.set_fn(ev, ev.globals, "help", lua_help);
-    try setup_recipe(ev);
-    const forge_host = try ev.arena.create(forge_helpers.ForgeHost);
-    forge_host.* = make_forge_host(ev, runner);
-    try forge_helpers.mount_forge_globals(ev, forge_host, ev.globals);
     try lib.set_fn(ev, ev.globals, "outcome", lua_outcome);
-    if (outcome_pieces.revert_on(runner.options.outcome)) {
-        try lib.set_fn(ev, ev.globals, "mark", lua_mark);
-        try lib.set_fn(ev, ev.globals, "revert", lua_revert);
-    }
     for (helpers.COORDINATION) |helper| {
         if (runner.catalog.find(@tagName(helper))) |t| {
             if (t.nested_refusal != null) continue;
@@ -3520,7 +3396,7 @@ fn entry_helpers(ev: *Eval) LuaFailure!void {
         }
     }
     if (enabled) {
-        const Extra = enum { mark, revert, http, pr, issue, recipe };
+        const Extra = enum { http };
         for (std.enums.values(Extra)) |extra| try bind_entry(ev, @tagName(extra));
     }
 }
@@ -4141,14 +4017,10 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     {
         try record_bash_verification(ev.arena, runner, args_json, result);
     }
-    const change = runner.last_change;
     const out = try give_result(ev, runner, target, result, form);
     if (discarded_write and !result.failed) {
         const call = runner.calls.items[runner.calls.items.len - 1 ..];
         call[0].discarded_write = true;
-    }
-    if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
-        if (change) |change_index| try attach_revert(ev, out[0], change_index);
     }
     if (!form.structured) try remember_text(ev, runner, index, fields, args_json, out);
     return out;
@@ -4374,7 +4246,6 @@ const NestedCall = struct {
     /// A bash call that a helper runs for its own query (git, stacks): its trace row hides
     /// when it changed nothing, and the guide's record does not keep it, so it is no verification.
     helper_query: bool,
-    change: ?u32,
     untimed_from: i64,
     /// Runner.hop_overran before the call: an untimed call's wait does not set it.
     hop_overran_before: bool,
@@ -4500,10 +4371,6 @@ fn begin_nested(
     runner.gate_refused = false;
     const untimed_from = runner.clock.untimed_mark();
     const path = try call_path(runner.arena, args_json);
-    const change = if (runner.revert) |*rv|
-        try rv.before(runner.arena, target, path, effect == .read)
-    else
-        null;
     const number = runner.observed + 1;
     if (runner.options.parent_call_id.len > 0 and target == .builtin) {
         try runner.retained_patches.start(ev.arena, number, target.builtin, args_json);
@@ -4574,7 +4441,6 @@ fn begin_nested(
                 .git_query => true,
                 .tool, .test_runner, .spec_test, .refs_scan => false,
             },
-        .change = change,
         .untimed_from = untimed_from,
         .hop_overran_before = runner.hop_overran,
         .op_slot = op_slot,
@@ -4820,8 +4686,6 @@ fn record_nested(
         runner.job_result_peak,
         runner.handle_result_bytes + result.text.len + result.details_json.len,
     );
-    if (runner.revert) |*rv| try rv.after(runner.arena, call.change);
-    runner.last_change = call.change;
     if (target.is_patch() and !result.failed) {
         runner.tree_dirty = true;
         if (runner.options.outcome.contains(.pass)) {
@@ -5478,190 +5342,6 @@ const Link = struct {
         return if (result.failed) result.text else "";
     }
 };
-
-// ---- mark and revert
-
-/// e:revert() of a structured edit or write result: the method reads its change.
-fn attach_revert(ev: *Eval, result: Value, index: u32) LuaFailure!void {
-    if (result.kind != .table) return;
-    const mt = ev.o.tables.items(.mt)[@backingInt(result.u.t)];
-    if (mt == .none) return;
-    const f = try lib.builtin(ev, "revert", lua_revert_change);
-    const vals = try ev.arena.alloc(Value, 1);
-    vals[0] = value.int_value(index);
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-    try value.raw_set_str(&ev.o, ev.arena, mt, "__revert", f);
-}
-
-/// mark{paths?}: a point in the script; paths: files and folders kept too, so a bash or MCP
-/// change inside them can be undone.
-fn lua_mark(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
-    const runner = runner_of(ev);
-    var paths: std.ArrayList([]const u8) = .empty;
-    const a = lib.arg(args, 0);
-    if (a.kind == .table) {
-        var key = NIL;
-        // Each step takes the next key of the table: bounded by its size.
-        while (value.table_next(&ev.o, a.u.t, key)) |next| {
-            if (next.k.kind == .nil) break;
-            key = next.k;
-            if (next.k.kind != .string or !std.mem.eql(
-                u8,
-                value.as_str(&ev.o, next.k),
-                "paths",
-            )) return eval.throw_at_caller(ev, Revert.MARK_USAGE);
-            if (next.v.kind == .string) try paths.append(ev.arena, value.as_str(&ev.o, next.v));
-            if (next.v.kind != .table) continue;
-            const n = value.raw_len(&ev.o, next.v.u.t);
-            var i: i64 = 1;
-            while (i <= n) : (i += 1) {
-                const path = value.raw_get(&ev.o, next.v.u.t, value.int_value(i));
-                if (path.kind == .string) try paths.append(ev.arena, value.as_str(&ev.o, path));
-            }
-        }
-    } else if (a.kind != .nil) return eval.throw_at_caller(ev, Revert.MARK_USAGE);
-    if (runner.revert.?.marks.items.len >= Revert.MARKS_MAX) {
-        return eval.throw_at_caller(ev, try ev.arena.print(
-            "mark: at most {d} marks in one run",
-            .{Revert.MARKS_MAX},
-        ));
-    }
-    const m = try runner.revert.?.mark(runner.arena, paths.items);
-    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
-    try value.raw_set_str(&ev.o, ev.arena, t, "mark", value.int_value(m.number));
-    try value.raw_set_str(&ev.o, ev.arena, t, "files", value.int_value(m.files));
-    var over: []const u8 = "";
-    if (m.over.len > 0) over = try ev.arena.print(
-        "; not kept (over {d} bytes or no folder): {s}",
-        .{ Revert.BUDGET, try std.mem.join(ev.arena, ", ", m.over) },
-    );
-    const text = try ev.arena.print("mark {d}: {d} files kept{s}", .{ m.number, m.files, over });
-    try value.raw_set_str(&ev.o, ev.arena, t, "text", try value.str_copy(&ev.o, ev.arena, text));
-    return lib.ret1(ev, helpers.text_result(ev, t));
-}
-
-/// revert(m) or revert{m, always=true}: every change since the mark, the last first; the
-/// mark's files as they were.
-fn lua_revert(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
-    const runner = runner_of(ev);
-    var a = lib.arg(args, 0);
-    if (a.kind == .table and value.raw_get_str(
-        &ev.o,
-        a.u.t,
-        "mark",
-    ).kind == .nil) a = value.raw_get(&ev.o, a.u.t, value.int_value(1));
-    const id = if (a.kind == .table) value.raw_get_str(&ev.o, a.u.t, "mark") else NIL;
-    if (id.kind != .int or id.u.i < 1 or id.u.i > runner.revert.?.marks.items.len)
-        return eval.throw_at_caller(ev, Revert.REVERT_USAGE);
-    const got = try runner.revert.?.mark_targets(runner.arena, @intCast(id.u.i));
-    var undone: Revert.Report = .{ .outside = got.outside };
-    try run_revert(ev, runner, "revert", got.targets, &undone);
-    invalidate_all_reads(runner);
-    return revert_value(ev, runner, &undone);
-}
-
-/// e:revert(): the one change of a structured edit or write result; a second call reverts
-/// nothing.
-fn lua_revert_change(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = args;
-    const runner = runner_of(ev);
-    const index: u32 = @intCast(
-        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
-    );
-    var undone: Revert.Report = .{};
-    if (runner.revert.?.change_target(index)) |target| {
-        const label = try runner.arena.print("revert {s}", .{runner.revert.?.shown(target.path)});
-        try run_revert(ev, runner, label, &.{target}, &undone);
-        try invalidate_read_path(runner, target.path);
-    }
-    return revert_value(ev, runner, &undone);
-}
-
-/// Restores the targets: with a trace, one row call named `label`, its restores not named.
-fn run_revert(
-    ev: *Eval,
-    runner: *Runner,
-    label: []const u8,
-    targets: []const Revert.Target,
-    undone: *Revert.Report,
-) LuaFailure!void {
-    try refuse_after_read_error(ev, runner);
-    var traced: ?u32 = null;
-    if (runner.trace) |*t| {
-        traced = try t.label_start(runner.arena, at_of(ev), label);
-        t.inner += 1;
-    }
-    var link: Link = .{ .ev = ev, .runner = runner };
-    const restore: Revert.Restore = .{ .context = &link, .put = restore_put };
-    runner.revert.?.apply(runner.arena, targets, restore, undone) catch |e| {
-        if (runner.trace) |*t| t.inner -= 1;
-        return e;
-    };
-    if (runner.trace) |*t| {
-        t.inner -= 1;
-        if (traced) |i| t.entry_end(i, !undone.ok());
-    }
-}
-
-/// A restore: a write of the content before, or a bash rm of a file the script created.
-fn restore_put(context: *anyopaque, path: []const u8, content: ?[]const u8) LuaFailure![]const u8 {
-    const link: *Link = @ptrCast(@alignCast(context));
-    const arena = link.ev.arena;
-    if (content) |bytes| return Link.write(link, arena, path, bytes);
-    const quoted = try std.mem.replaceOwned(u8, arena, path, "'", "'\\''");
-    const command = try arena.print("rm -f -- '{s}'", .{quoted});
-    const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
-    const result = try nested_call(
-        link.ev,
-        link.runner,
-        .{ .builtin = .bash },
-        args,
-        false,
-        link.effect_of(.bash),
-        .ok,
-    );
-    return if (result.failed) result.text else "";
-}
-
-/// A revert's result: the lists of files by outcome, ok, and its text.
-fn revert_value(ev: *Eval, runner: *Runner, undone: *const Revert.Report) LuaFailure![]const Value {
-    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
-    const lists = [_]struct { key: []const u8, paths: []const []const u8 }{
-        .{ .key = "reverted", .paths = undone.reverted.items },
-        .{ .key = "removed", .paths = undone.removed.items },
-        .{ .key = "conflicts", .paths = undone.conflicts.items },
-        .{ .key = "not_revertible", .paths = undone.not_revertible.items },
-    };
-    for (lists) |list| {
-        const array = try value.new_table(&ev.o, ev.arena, 0, .array);
-        for (list.paths, 1..) |path, i| try value.raw_set(
-            &ev.o,
-            ev.arena,
-            array,
-            value.int_value(@intCast(i)),
-            try value.str_copy(&ev.o, ev.arena, path),
-        );
-        try value.raw_set_str(&ev.o, ev.arena, t, list.key, value.table_value(array));
-    }
-    if (undone.outside.len > 0) try value.raw_set_str(
-        &ev.o,
-        ev.arena,
-        t,
-        "outside",
-        try value.str_copy(&ev.o, ev.arena, undone.outside),
-    );
-    try value.raw_set_str(&ev.o, ev.arena, t, "ok", value.bool_value(undone.ok()));
-    try value.raw_set_str(
-        &ev.o,
-        ev.arena,
-        t,
-        "text",
-        try value.str_copy(&ev.o, ev.arena, try undone.text(runner.arena)),
-    );
-    return lib.ret1(ev, helpers.text_result(ev, t));
-}
 
 /// The runner lookup is local. Record its failed command request in the summary only.
 fn helper_tool_error(ev: *Eval, source: helpers.ToolErrorSource, text: []const u8) LuaFailure {
@@ -7956,10 +7636,6 @@ fn outcome_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const mt = ev.o.tables.items(.mt)[@backingInt(t.u.t)];
     const outcome = value.raw_get_str(&ev.o, mt, "__outcome");
     if (outcome.kind != .table) return lib.ret1(ev, NIL);
-    if (k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, k), "revert")) {
-        const method = value.raw_get_str(&ev.o, mt, "__revert");
-        if (method.kind == .function) return lib.ret1(ev, method);
-    }
     mark_read(runner_of(ev), t.u.t, k, ev);
     const got = value.raw_get(&ev.o, outcome.u.t, k);
     if (got.kind != .nil) return lib.ret1(ev, got);
@@ -8281,9 +7957,6 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     var edited: std.ArrayList([]const u8) = .empty;
     for (calls) |call| {
         if (call.failed or call.path.len == 0 or !std.mem.eql(u8, call.name, "edit")) continue;
-        if (runner.revert) |*rv| {
-            if (rv.reverted.contains(call.path)) continue;
-        }
         for (edited.items) |path| {
             if (std.mem.eql(u8, path, call.path)) break;
         } else try edited.append(runner.arena, call.path);
@@ -8987,7 +8660,6 @@ test "codemode: admitted owner timeout blocks later effects" {
         .options = .{ .stop = &cancelled, .io = io },
         .tools = AdmissionFixture.list(&jobs),
         .clock = .{ .io = io, .deadline = Clock.now_ms(io) + 60_000 },
-        .revert = null,
     };
     runner.options.coordination = .{ .context = &runner, .call = Owner.call };
     var ev: Eval = undefined;
@@ -10828,7 +10500,7 @@ fn format_unshown_note(
     w.print(
         "note: lines {d}-{d} of {s} were not previously read in this session " ++
             "(pass seen=\"lint\"|true when lines come from check/lint/diff; verify the {s} " ++
-            "below; undo with edit{{}} or revert):",
+            "below; undo with edit{{}}):",
         .{ first, last, id.display_path, kind_desc },
     ) catch return error.OutOfMemory;
     const cap_last = @min(last, first + 19);
@@ -14174,10 +13846,7 @@ fn is_builtin_catalog_tool(name: []const u8) bool {
         msg,
         changes,
         claim,
-        decisions,
         commitment,
-        checkpoint,
-        rewind,
     };
     return std.meta.stringToEnum(BuiltinName, name) != null or
         capability_search.has_builtin(name);
@@ -14213,7 +13882,7 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
             opts.kind = capability_search.parse_capability_kind(value.as_str(&ev.o, kv)) catch {
                 return eval.throw_at_caller(
                     ev,
-                    "help: unknown kind (valid: builtin, mcp, plugin, recipe)",
+                    "help: unknown kind (valid: builtin, mcp, plugin)",
                 );
             };
         }
@@ -14272,51 +13941,6 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
         }
     }
 
-    // 3. Workspace recipes from `.ymir/recipes/*.lua`.
-    var loaded_recipes: []recipes.RecipeMeta = &.{};
-    defer if (loaded_recipes.len > 0) recipes.free_recipe_list(gpa, loaded_recipes);
-    if (runner.options.root.len > 0 and runner.options.io != null) {
-        const io = runner.options.io.?;
-        if (std.Io.Dir.cwd().openDir(io, runner.options.root, .{})) |root_dir| {
-            var dir = root_dir;
-            defer dir.close(io);
-            if (recipes.list_recipes(gpa, io, dir)) |list| {
-                loaded_recipes = list;
-                for (list) |meta| {
-                    var tag_list: std.ArrayList([]const u8) = .empty;
-                    try tag_list.append(ev.arena, "recipe");
-                    try tag_list.append(ev.arena, meta.name);
-                    var arg_names: std.ArrayList([]const u8) = .empty;
-                    for (meta.inputs) |inp| {
-                        try tag_list.append(ev.arena, inp.name);
-                        try arg_names.append(ev.arena, inp.name);
-                    }
-                    const sig = try ev.arena.print(
-                        "recipe.run{{name=\"{s}\", args={{...}}}}",
-                        .{meta.name},
-                    );
-                    const ex = try ev.arena.print(
-                        "recipe.run{{name=\"{s}\", args={{}}}}",
-                        .{meta.name},
-                    );
-                    const sum = if (meta.description.len > 0)
-                        meta.description
-                    else
-                        "Workspace Lua recipe";
-                    try catalog.append(ev.arena, .{
-                        .name = meta.name,
-                        .kind = .recipe,
-                        .summary = sum,
-                        .signature = sig,
-                        .example = ex,
-                        .tags = tag_list.items,
-                        .args = arg_names.items,
-                    });
-                }
-            } else |_| {}
-        } else |_| {}
-    }
-
     const rendered = capability_search.format_help(
         gpa,
         catalog.items,
@@ -14337,424 +13961,12 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
     }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, rendered));
 }
-fn setup_recipe(ev: *Eval) LuaFailure!void {
-    const tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
-    try lib.set_fn(ev, tbl, "list", lua_recipe_list);
-    try lib.set_fn(ev, tbl, "save", lua_recipe_save);
-    try lib.set_fn(ev, tbl, "load", lua_recipe_load);
-    try lib.set_fn(ev, tbl, "run", lua_recipe_run);
-    try set_val(ev, ev.globals, "recipe", value.table_value(tbl));
-}
-
-const RecipeRoot = struct { io: std.Io, dir: std.Io.Dir };
-
-fn open_recipe_root(ev: *Eval, runner: *const Runner) LuaFailure!RecipeRoot {
-    const io = runner.options.io orelse {
-        return eval.throw_at_caller(ev, "recipe: no file IO in this run");
-    };
-    if (runner.options.root.len == 0) {
-        return eval.throw_at_caller(ev, "recipe: workspace root is unavailable");
-    }
-    const dir = std.Io.Dir.cwd().openDir(io, runner.options.root, .{}) catch {
-        return eval.throw_at_caller(ev, "recipe: cannot open workspace root");
-    };
-    return .{ .io = io, .dir = dir };
-}
-
-fn recipe_inputs_to_lua(ev: *Eval, inputs: []const recipes.InputSpec) LuaFailure!Value {
-    const arr = try value.new_table(&ev.o, ev.arena, 0, .array);
-    for (inputs, 0..) |inp, idx| {
-        const it = try value.new_table(&ev.o, ev.arena, 0, .object);
-        try set_str(ev, it, "name", inp.name);
-        try set_str(ev, it, "type", @tagName(inp.kind));
-        try set_val(ev, it, "required", value.bool_value(inp.required));
-        if (inp.default_text) |d| try set_str(ev, it, "default", d);
-        if (inp.description.len > 0) try set_str(ev, it, "description", inp.description);
-        try set_idx(ev, arr, idx + 1, value.table_value(it));
-    }
-    return value.table_value(arr);
-}
-
-fn lua_recipe_list(ev: *Eval, _: []const Value, _: FuncId) LuaFailure![]const Value {
-    const runner = runner_of(ev);
-    const gpa = runner.gpa orelse ev.arena;
-    var root = try open_recipe_root(ev, runner);
-    defer root.dir.close(root.io);
-
-    const list = recipes.list_recipes(gpa, root.io, root.dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return eval.throw_at_caller(
-            ev,
-            try ev.arena.print("Error: recipe.list: failed ({s}).", .{@errorName(err)}),
-        ),
-    };
-    defer recipes.free_recipe_list(gpa, list);
-
-    const arr = try value.new_table(&ev.o, ev.arena, 0, .array);
-    var summary: std.ArrayList(u8) = .empty;
-    for (list, 0..) |meta, idx| {
-        const rt = try value.new_table(&ev.o, ev.arena, 0, .object);
-        try set_str(ev, rt, "name", meta.name);
-        try set_str(ev, rt, "description", meta.description);
-        try set_str(ev, rt, "path", meta.source_path);
-        try set_val(ev, rt, "inputs", try recipe_inputs_to_lua(ev, meta.inputs));
-        try set_idx(ev, arr, idx + 1, value.table_value(rt));
-        if (idx > 0) try summary.append(ev.arena, '\n');
-        try summary.print(ev.arena, "- {s}: {s}", .{ meta.name, meta.description });
-    }
-    if (list.len == 0) try summary.appendSlice(ev.arena, "(no recipes)");
-
-    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
-    try set_val(ev, out, "recipes", value.table_value(arr));
-    try set_val(ev, out, "count", value.int_value(@intCast(list.len)));
-    try set_str(ev, out, "text", summary.items);
-    return lib.ret1(ev, helpers.text_result(ev, out));
-}
-
-fn lua_recipe_save(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
-    try eval.check_tainted_args(ev, args);
-    const runner = runner_of(ev);
-    const gpa = runner.gpa orelse ev.arena;
-    const given = lib.arg(args, 0);
-    if (given.kind != .table) {
-        return eval.throw_at_caller(
-            ev,
-            "recipe.save: expected table {name, description?, inputs?, body}",
-        );
-    }
-    const tbl = given.u.t;
-    const name_v = value.raw_get_str(&ev.o, tbl, "name");
-    const body_v = blk: {
-        const b = value.raw_get_str(&ev.o, tbl, "body");
-        if (b.kind != .nil) break :blk b;
-        break :blk value.raw_get_str(&ev.o, tbl, "code");
-    };
-    if (name_v.kind != .string or body_v.kind != .string) {
-        return eval.throw_at_caller(ev, "recipe.save: requires string `name` and string `body`");
-    }
-    const name = value.as_str(&ev.o, name_v);
-    const body = value.as_str(&ev.o, body_v);
-    const desc_v = value.raw_get_str(&ev.o, tbl, "description");
-    const desc = if (desc_v.kind == .string) value.as_str(&ev.o, desc_v) else "";
-
-    var specs: std.ArrayList(recipes.InputSpec) = .empty;
-    const inputs_v = value.raw_get_str(&ev.o, tbl, "inputs");
-    if (inputs_v.kind == .table) {
-        const len: usize = @intCast(@max(@as(i64, 0), value.raw_len(&ev.o, inputs_v.u.t)));
-        for (1..len + 1) |idx| {
-            const item = value.raw_get(&ev.o, inputs_v.u.t, value.int_value(@intCast(idx)));
-            if (item.kind != .table) {
-                return eval.throw_at_caller(ev, "recipe.save: each input spec must be a table");
-            }
-            const iname_v = value.raw_get_str(&ev.o, item.u.t, "name");
-            const itype_v = blk: {
-                const t1 = value.raw_get_str(&ev.o, item.u.t, "type");
-                if (t1.kind != .nil) break :blk t1;
-                break :blk value.raw_get_str(&ev.o, item.u.t, "kind");
-            };
-            if (iname_v.kind != .string or itype_v.kind != .string) {
-                return eval.throw_at_caller(
-                    ev,
-                    "recipe.save: input spec requires string `name` and `type`",
-                );
-            }
-            const kind = recipes.parse_input_type(value.as_str(&ev.o, itype_v)) catch {
-                return eval.throw_at_caller(
-                    ev,
-                    "recipe.save: unknown input type (valid: string, integer, number, " ++
-                        "boolean, array, table)",
-                );
-            };
-            const req_v = value.raw_get_str(&ev.o, item.u.t, "required");
-            const def_v = value.raw_get_str(&ev.o, item.u.t, "default");
-            const idesc_v = value.raw_get_str(&ev.o, item.u.t, "description");
-            const required = if (req_v.kind == .bool) req_v.u.b else (def_v.kind == .nil);
-            try specs.append(ev.arena, .{
-                .name = value.as_str(&ev.o, iname_v),
-                .kind = kind,
-                .required = required,
-                .default_text = if (def_v.kind == .string) value.as_str(&ev.o, def_v) else null,
-                .description = if (idesc_v.kind == .string) value.as_str(&ev.o, idesc_v) else "",
-            });
-        }
-    }
-
-    // Validate name & enforce PolicyGate on `.ymir/recipes/<name>.lua` before writing.
-    const rel_path = recipes.recipe_rel_path(gpa, name) catch {
-        return eval.throw_at_caller(
-            ev,
-            "Error: recipe.save: invalid recipe name (use lowercase letters, digits, '_' or '-').",
-        );
-    };
-    defer gpa.free(rel_path);
-    const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .path = rel_path }, .{});
-    if (try gate_check(ev, "write", gate_json)) |why| return eval.throw(ev, why);
-
-    var root = try open_recipe_root(ev, runner);
-    defer root.dir.close(root.io);
-
-    var saved = recipes.save_recipe(gpa, root.io, root.dir, .{
-        .name = name,
-        .description = desc,
-        .inputs = specs.items,
-        .body = body,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return eval.throw_at_caller(
-            ev,
-            try ev.arena.print("Error: recipe.save({s}): {s}", .{ name, @errorName(err) }),
-        ),
-    };
-    defer saved.deinit(gpa);
-
-    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
-    try set_val(ev, out, "ok", value.bool_value(true));
-    try set_str(ev, out, "name", saved.name);
-    try set_str(ev, out, "path", saved.source_path);
-    try set_str(ev, out, "description", saved.description);
-    const line = try ev.arena.print(
-        "Saved recipe '{s}' to {s}",
-        .{ saved.name, saved.source_path },
-    );
-    try set_str(ev, out, "text", line);
-    return lib.ret1(ev, helpers.text_result(ev, out));
-}
-
-fn lua_recipe_load(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
-    const runner = runner_of(ev);
-    const gpa = runner.gpa orelse ev.arena;
-    const given = lib.arg(args, 0);
-    const name: []const u8 = if (given.kind == .string)
-        value.as_str(&ev.o, given)
-    else if (given.kind == .table) blk: {
-        const nv = value.raw_get_str(&ev.o, given.u.t, "name");
-        if (nv.kind != .string) {
-            return eval.throw_at_caller(ev, "recipe.load: requires string `name`");
-        }
-        break :blk value.as_str(&ev.o, nv);
-    } else return eval.throw_at_caller(
-        ev,
-        "recipe.load: pass recipe.load{name=\"...\"} or recipe.load(\"...\")",
-    );
-
-    var root = try open_recipe_root(ev, runner);
-    defer root.dir.close(root.io);
-
-    var meta = recipes.load_recipe(gpa, root.io, root.dir, name) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.RecipeNotFound => return eval.throw_at_caller(
-            ev,
-            try ev.arena.print(
-                "Error: recipe '{s}' not found.\n" ++
-                    "Next step: call recipe.list{{}} to view saved recipes.",
-                .{name},
-            ),
-        ),
-        else => return eval.throw_at_caller(
-            ev,
-            try ev.arena.print("Error: recipe.load({s}): {s}", .{ name, @errorName(err) }),
-        ),
-    };
-    defer meta.deinit(gpa);
-
-    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
-    try set_str(ev, out, "name", meta.name);
-    try set_str(ev, out, "description", meta.description);
-    try set_str(ev, out, "path", meta.source_path);
-    try set_str(ev, out, "body", meta.body);
-    try set_val(ev, out, "inputs", try recipe_inputs_to_lua(ev, meta.inputs));
-    const line = try ev.arena.print(
-        "{s}: {s} ({s})",
-        .{ meta.name, meta.description, meta.source_path },
-    );
-    try set_str(ev, out, "text", line);
-    return lib.ret1(ev, helpers.text_result(ev, out));
-}
-
-fn lua_recipe_args_to_inputs(ev: *Eval, args_tbl: TableId) LuaFailure![]const recipes.NamedInput {
-    var out: std.ArrayList(recipes.NamedInput) = .empty;
-    var key = NIL;
-    while (value.table_next(&ev.o, args_tbl, key)) |next| {
-        if (next.k.kind == .nil) break;
-        key = next.k;
-        if (next.k.kind != .string) {
-            return eval.throw_at_caller(ev, "recipe.run: args keys must be strings");
-        }
-        const k = value.as_str(&ev.o, next.k);
-        const iv: recipes.InputValue = switch (next.v.kind) {
-            .string => .{ .string = value.as_str(&ev.o, next.v) },
-            .int => .{ .integer = next.v.u.i },
-            .float => .{ .number = next.v.u.f },
-            .bool => .{ .boolean = next.v.u.b },
-            .table => blk: {
-                if (!json.is_object(&ev.o, next.v.u.t) and value.raw_len(&ev.o, next.v.u.t) > 0) {
-                    const list = try lua_string_list(ev, next.v.u.t);
-                    break :blk .{ .array = list };
-                }
-                var entries: std.ArrayList(recipes.TableEntry) = .empty;
-                var tk = NIL;
-                while (value.table_next(&ev.o, next.v.u.t, tk)) |tn| {
-                    if (tn.k.kind == .nil) break;
-                    tk = tn.k;
-                    if (tn.k.kind == .string and tn.v.kind == .string) {
-                        try entries.append(ev.arena, .{
-                            .key = value.as_str(&ev.o, tn.k),
-                            .value = value.as_str(&ev.o, tn.v),
-                        });
-                    }
-                }
-                break :blk .{ .table = entries.items };
-            },
-            else => return eval.throw_at_caller(
-                ev,
-                try ev.arena.print("recipe.run: unsupported argument value for '{s}'", .{k}),
-            ),
-        };
-        try out.append(ev.arena, .{ .name = k, .value = iv });
-    }
-    return out.items;
-}
-
-fn recipe_default_value(ev: *Eval, kind: recipes.InputType, def: []const u8) LuaFailure!Value {
-    const BoolLiteral = enum { true, false };
-    return switch (kind) {
-        .integer => if (std.fmt.parseInt(i64, def, 10)) |n|
-            value.int_value(n)
-        else |_|
-            try value.str_copy(&ev.o, ev.arena, def),
-        .number => if (std.fmt.parseFloat(f64, def)) |f|
-            value.float_value(f)
-        else |_|
-            try value.str_copy(&ev.o, ev.arena, def),
-        .boolean => value.bool_value(std.meta.stringToEnum(BoolLiteral, def) == .true),
-        else => try value.str_copy(&ev.o, ev.arena, def),
-    };
-}
-
-fn lua_recipe_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
-    const runner = runner_of(ev);
-    const gpa = runner.gpa orelse ev.arena;
-    const given = lib.arg(args, 0);
-    if (given.kind != .table) {
-        return eval.throw_at_caller(ev, "recipe.run: pass recipe.run{name=\"...\", args?={...}}");
-    }
-    const RECIPE_RUN_FIELDS = [_][]const u8{ "name", "args", "inputs" };
-    var problems: std.ArrayList([]const u8) = .empty;
-    try tool_fields.unknown_fields(ev, given.u.t, &RECIPE_RUN_FIELDS, &problems);
-    if (problems.items.len > 0) {
-        return eval.throw_at_caller(
-            ev,
-            try tool_fields.refusal(
-                ev.arena,
-                "recipe.run",
-                problems.items,
-                &.{ "name", "args" },
-            ),
-        );
-    }
-    const name_v = value.raw_get_str(&ev.o, given.u.t, "name");
-    if (name_v.kind != .string) {
-        return eval.throw_at_caller(ev, "recipe.run: missing required string `name`");
-    }
-    const name = value.as_str(&ev.o, name_v);
-    const raw_args = value.raw_get_str(&ev.o, given.u.t, "args");
-    const raw_inputs = value.raw_get_str(&ev.o, given.u.t, "inputs");
-    if (raw_args.kind != .nil and raw_inputs.kind != .nil) {
-        return eval.throw_at_caller(ev, "recipe.run: pass either `args` or `inputs`, not both");
-    }
-    const args_v = if (raw_args.kind != .nil) raw_args else raw_inputs;
-    if (args_v.kind != .nil and args_v.kind != .table) {
-        return eval.throw_at_caller(ev, "recipe.run: `args` must be a table");
-    }
-
-    var root = try open_recipe_root(ev, runner);
-    defer root.dir.close(root.io);
-
-    var meta = recipes.load_recipe(gpa, root.io, root.dir, name) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.RecipeNotFound => return eval.throw_at_caller(
-            ev,
-            try ev.arena.print(
-                "Error: recipe '{s}' not found.\n" ++
-                    "Next step: call recipe.list{{}} to view saved recipes.",
-                .{name},
-            ),
-        ),
-        else => return eval.throw_at_caller(
-            ev,
-            try ev.arena.print("Error: recipe.run({s}): {s}", .{ name, @errorName(err) }),
-        ),
-    };
-    defer meta.deinit(gpa);
-
-    // Strictly validate declared @input schema BEFORE loading or executing any recipe Lua.
-    const supplied: []const recipes.NamedInput = if (args_v.kind == .table)
-        try lua_recipe_args_to_inputs(ev, args_v.u.t)
-    else
-        &.{};
-    var validation = recipes.validate_inputs(gpa, &meta, supplied) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.TooManySuppliedInputs => return eval.throw_at_caller(
-            ev,
-            "Error: recipe.run: too many supplied arguments.",
-        ),
-    };
-    defer validation.deinit(gpa);
-    if (!validation.ok) {
-        return eval.throw_at_caller(ev, try ev.arena.dupe(u8, validation.error_text));
-    }
-
-    // Build isolated child environment with `args` bound and `__index = ev.globals`.
-    const env_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
-    const env_mt = try value.new_table(&ev.o, ev.arena, 0, .none);
-    try set_val(ev, env_mt, "__index", value.table_value(ev.globals));
-    ev.o.tables.items(.mt)[@backingInt(env_tbl)] = env_mt;
-
-    const bound_args = try value.new_table(&ev.o, ev.arena, 0, .object);
-    if (args_v.kind == .table) {
-        var key = NIL;
-        while (value.table_next(&ev.o, args_v.u.t, key)) |next| {
-            if (next.k.kind == .nil) break;
-            key = next.k;
-            try value.raw_set(&ev.o, ev.arena, bound_args, next.k, next.v);
-        }
-    }
-    for (meta.inputs) |inp| {
-        if (value.raw_get_str(&ev.o, bound_args, inp.name).kind == .nil) {
-            if (inp.default_text) |def| {
-                try set_val(ev, bound_args, inp.name, try recipe_default_value(ev, inp.kind, def));
-            }
-        }
-    }
-    try set_val(ev, env_tbl, "args", value.table_value(bound_args));
-
-    const load_fn = value.raw_get_str(&ev.o, ev.globals, "load");
-    if (load_fn.kind != .function) return eval.throw(ev, "recipe.run: Lua load is unavailable");
-    const chunk_name = try ev.arena.print("=recipe:{s}", .{meta.name});
-    const loaded = try eval.call_value(ev, load_fn, &.{
-        try value.str_copy(&ev.o, ev.arena, meta.body),
-        try value.str_copy(&ev.o, ev.arena, chunk_name),
-        try value.str_copy(&ev.o, ev.arena, "t"),
-        value.table_value(env_tbl),
-    });
-    if (loaded.len == 0 or loaded[0].kind != .function) {
-        const msg = if (loaded.len > 1 and loaded[1].kind == .string)
-            value.as_str(&ev.o, loaded[1])
-        else
-            "recipe failed to compile";
-        return eval.throw_at_caller(ev, msg);
-    }
-    return eval.call_function(ev, loaded[0].u.func, &.{value.table_value(bound_args)});
-}
-
 test {
     _ = @import("unified_edit.zig");
     _ = @import("unified_grep.zig");
     _ = @import("unified_read.zig");
     _ = @import("run_dispatch.zig");
     _ = @import("capability_search.zig");
-    _ = forge_helpers;
-    _ = @import("recipes.zig");
     _ = @import("http_egress.zig");
     _ = @import("wait_loop.zig");
 }
@@ -14788,7 +14000,6 @@ test "reference contract: expired or cancelled calls admit no jobs" {
                 .expired_deadline => now - 1000,
                 .cancelled => now + 60_000,
             } },
-            .revert = null,
         };
         var ev: Eval = undefined;
         try ev.init(arena, .{ .ctx = &runner, .vtable = &HOST_VTABLE });

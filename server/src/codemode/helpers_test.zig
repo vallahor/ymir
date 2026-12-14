@@ -2493,7 +2493,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "decision",
         "done",
         "deliver",
-        "decide",
         "backlog",
         "branch",
         "request",

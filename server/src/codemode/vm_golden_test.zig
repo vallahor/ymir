@@ -67,7 +67,6 @@ const TOOL_NAMES = [_][]const u8{
     "subagent_look",
     "claim",
     "check",
-    "decisions",
     "proc_stack",
     "git_state",
     "code_outline",

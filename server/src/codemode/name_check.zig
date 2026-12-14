@@ -179,6 +179,77 @@ const Helper = enum {
     }
 };
 
+/// Built-in bare globals that return a single value (table or string), not multiple values.
+const SingleReturn = enum {
+    run,
+    read,
+    grep,
+    query,
+    tests,
+    git,
+    edit,
+    write,
+    http,
+    db,
+    transcript,
+    help,
+    signature,
+    contract,
+    skill,
+    lessons,
+    lesson,
+    ask_user,
+    msg,
+    wait,
+
+    fn is_string(self: SingleReturn) bool {
+        return switch (self) {
+            .help, .signature => true,
+            else => false,
+        };
+    }
+
+    fn fields_hint(self: SingleReturn) ?[]const u8 {
+        return switch (self) {
+            .run => "r.ok, r.exit, r.state, r.text, r.tail, r.ms, r.job",
+            .read => "r.path, r.first, r.last, r.total, r.lines, r.text|items",
+            .grep => "r.rows, r.paths, r.qid, r.total, r.text",
+            .query => "r.rows, r.count, r.more, r.qid, r.text",
+            .tests => "r.ok, r.passed, r.ran, r.cached, r.failed, " ++
+                "r.failures, r.leaks, r.log, r.text",
+            else => null,
+        };
+    }
+
+    fn wrong_field_hint(self: SingleReturn, field: []const u8) ?[]const u8 {
+        return switch (self) {
+            .run => if (std.meta.stringToEnum(
+                enum { stdout, stderr, output, code, status, report },
+                field,
+            ) != null) "{ok, exit, state, text, tail, ms, job}" else null,
+            .read => if (std.meta.stringToEnum(
+                enum { body, output, stdout },
+                field,
+            ) != null) "{path, first, last, total, lines, text|items|content|data}" else null,
+            .grep => if (std.meta.stringToEnum(
+                enum { matches, hits, files, results, output },
+                field,
+            ) != null) "{rows, paths, qid, total, text}" else null,
+            .query => if (std.meta.stringToEnum(
+                enum { results, items, files, data, total },
+                field,
+            ) != null) "{rows, count, more, qid, text}" else null,
+            .tests => if (std.meta.stringToEnum(
+                enum { output, stdout, report, tail },
+                field,
+            ) != null) "{ok, passed, ran, cached, failed, failures, leaks, log, text}" else null,
+            else => null,
+        };
+    }
+};
+
+/// Namespaced built-in tables whose verb calls (`<ns>.<verb>{...}`) return a single table.
+const SingleReturnNs = enum { git, subagent, workflow };
 /// The names that make globals at run time.
 const RuntimeName = enum { _G, _ENV, load };
 
@@ -244,7 +315,8 @@ pub fn check_names(
                 &defined,
                 .{ .objects = objects, .globals = globals, .tool_names = tool_names },
             ),
-            .local_decl => try local_use(arena, tree, id, &defined),
+            .local_decl => try local_use(arena, tree, id, &defined, protected),
+            .assign => try assign_use(arena, tree, id, &defined),
             else => null,
         };
         if (problem) |text| return text;
@@ -456,11 +528,15 @@ fn local_use(
     tree: *const Ast,
     id: NodeId,
     defined: *const Defined,
+    protected: []const bool,
 ) Allocator.Error!?[]const u8 {
     const node = tree.full(id);
     assert(node.kind == .local_decl);
     const vars = tree.span_ids(node.vars);
     const values = tree.span_ids(node.list);
+    if (vars.len > 1 and values.len == 1) {
+        return multi_return_problem(arena, tree, node.line, values[0], defined);
+    }
     if (vars.len != 1 or values.len != 1) return null;
     const variable = vars[0];
     const declared = tree.vars.items[variable];
@@ -477,6 +553,11 @@ fn local_use(
             variable,
             helper,
         );
+        if (std.meta.stringToEnum(SingleReturn, name)) |builtin| {
+            if (try field_alias_use(arena, tree, variable, builtin, protected)) |problem| {
+                return problem;
+            }
+        }
         // string.lines and the gmatch forms are fields of a library, not globals
         return switch (std.meta.stringToEnum(Maker, name) orelse return null) {
             .lines => |maker| iterator_use(arena, tree, variable, maker),
@@ -498,6 +579,99 @@ fn local_use(
         .lines => null,
         else => |maker| iterator_use(arena, tree, variable, maker),
     };
+}
+
+/// `a, b = <single-return builtin>{...}`: unpacking 2+ targets from a 1-value call.
+fn assign_use(
+    arena: Allocator,
+    tree: *const Ast,
+    id: NodeId,
+    defined: *const Defined,
+) Allocator.Error!?[]const u8 {
+    const node = tree.full(id);
+    assert(node.kind == .assign);
+    const targets = tree.span_ids(node.list2);
+    const values = tree.span_ids(node.list);
+    if (targets.len > 1 and values.len == 1) {
+        return multi_return_problem(arena, tree, node.line, values[0], defined);
+    }
+    return null;
+}
+
+/// Refuses unpacking multiple values from a single call to a known single-return built-in.
+fn multi_return_problem(
+    arena: Allocator,
+    tree: *const Ast,
+    line: i32,
+    rhs: NodeId,
+    defined: *const Defined,
+) Allocator.Error!?[]const u8 {
+    const call = tree.full(rhs);
+    if (call.kind != .call) return null;
+    const callee = tree.full(call.a);
+    if (callee.kind == .global) {
+        const name = tree.name_text(callee.name);
+        if (defined.has(name)) return null;
+        const builtin = std.meta.stringToEnum(SingleReturn, name) orelse return null;
+        if (builtin.is_string()) {
+            return try arena.print(
+                "[string \"codemode\"]:{d}: {s}() returns 1 string, not multiple values: " ++
+                    "use local s = {s}(...)",
+                .{ line, name, name },
+            );
+        }
+        if (builtin.fields_hint()) |fields| {
+            return try arena.print(
+                "[string \"codemode\"]:{d}: {s}{{}} returns 1 table, not multiple values: " ++
+                    "use local r = {s}{{...}} ({s})",
+                .{ line, name, name, fields },
+            );
+        }
+        return try arena.print(
+            "[string \"codemode\"]:{d}: {s}{{}} returns 1 table, not multiple values: " ++
+                "use local r = {s}{{...}}",
+            .{ line, name, name },
+        );
+    }
+    if (callee.kind == .index and callee.v != 0) {
+        const table = tree.full(callee.a);
+        if (table.kind != .global) return null;
+        const ns = tree.name_text(table.name);
+        if (defined.has(ns)) return null;
+        if (std.meta.stringToEnum(SingleReturnNs, ns) == null) return null;
+        const verb = tree.str_text(@intCast(callee.v));
+        return try arena.print(
+            "[string \"codemode\"]:{d}: {s}.{s}{{}} returns 1 table, not multiple values: " ++
+                "use local r = {s}.{s}{{...}}",
+            .{ line, ns, verb, ns, verb },
+        );
+    }
+    return null;
+}
+
+/// First known-wrong alias field read (`r.stdout`, `r.content`, ...) on a single-return result.
+fn field_alias_use(
+    arena: Allocator,
+    tree: *const Ast,
+    variable: u32,
+    builtin: SingleReturn,
+    protected: []const bool,
+) Allocator.Error!?[]const u8 {
+    const x = tree.name_text(tree.vars.items[variable].name);
+    const kinds = tree.nodes.items(.kind);
+    for (kinds, 0..) |kind, index| {
+        if (protected[index]) continue;
+        if (kind != .index) continue;
+        const node = tree.full(@intCast(index));
+        if (!reads(tree, node.a, variable) or node.v == 0) continue;
+        const field = tree.str_text(@intCast(node.v));
+        const hint = builtin.wrong_field_hint(field) orelse continue;
+        return try arena.print(
+            "[string \"codemode\"]:{d}: {s}.{s}: {t}{{}} result has no field '{s}' (fields: {s})",
+            .{ node.line, x, field, builtin, field, hint },
+        );
+    }
+    return null;
 }
 
 /// True when `id` reads the local `variable`.
@@ -600,4 +774,101 @@ fn helper_use(
         );
     }
     return null;
+}
+
+const testing = std.testing;
+const Parser = @import("../lua/parser.zig");
+
+fn test_check_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]const u8 {
+    try testing.expect(try parser.parse(source, .{}));
+    var objects = try value.Objects.init(arena);
+    const globals = try value.new_table(&objects, arena, 0, .none);
+    const dummy = value.bool_value(true);
+    for ([_][]const u8{
+        "run",       "read",     "grep",     "query",    "tests",      "git",
+        "edit",      "write",    "http",     "db",       "transcript", "help",
+        "signature", "contract", "skill",    "lessons",  "lesson",     "ask_user",
+        "msg",       "wait",     "subagent", "workflow", "check",      "pcall",
+        "xpcall",    "text",     "f",
+    }) |name| {
+        try value.raw_set_str(&objects, arena, globals, name, dummy);
+    }
+    return check(arena, &parser.ast, &objects, globals, &.{});
+}
+
+test "codemode name_check: multi-return unpacking of single-return built-ins" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    // Rejected: local_decl and assign unpacking single-return built-ins.
+    const r1 = (try test_check_source(arena, &parser, "local ok, rep = run{cmd='x'}")).?;
+    try testing.expect(std.mem.find(u8, r1, "run{} returns 1 table, not multiple values") != null);
+    const r2 = (try test_check_source(arena, &parser, "local a, b; a, b = run{cmd='x'}")).?;
+    try testing.expect(std.mem.find(u8, r2, "run{} returns 1 table, not multiple values") != null);
+    const r3 = (try test_check_source(arena, &parser, "local a, b = git.status{}")).?;
+    try testing.expect(std.mem.find(u8, r3, "git.status{} returns 1 table") != null);
+    const r4 = (try test_check_source(arena, &parser, "local a, b = help('run')")).?;
+    try testing.expect(std.mem.find(u8, r4, "help() returns 1 string") != null);
+    const r5 = (try test_check_source(arena, &parser, "local a, b = subagent.list{}")).?;
+    try testing.expect(std.mem.find(u8, r5, "subagent.list{} returns 1 table") != null);
+
+    // Allowed: single target, multi-return check{}, pcall, and shadowed globals.
+    try testing.expectEqual(@as(?[]const u8, null), try test_check_source(
+        arena,
+        &parser,
+        "local r = run{cmd='x'} local ok, rep = check{} local ok2, res = pcall(run, {cmd='x'})",
+    ));
+    try testing.expectEqual(@as(?[]const u8, null), try test_check_source(
+        arena,
+        &parser,
+        "run = f; local a, b = run{}",
+    ));
+}
+
+test "codemode name_check: known-wrong alias field reads on single-return locals" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    try testing.expect(std.mem.find(
+        u8,
+        (try test_check_source(arena, &parser, "local r = run{cmd='x'}; text(r.stdout)")).?,
+        "r.stdout: run{} result has no field 'stdout'",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try test_check_source(arena, &parser, "local r = read{path='a'}; text(r.body)")).?,
+        "r.body: read{} result has no field 'body'",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try test_check_source(arena, &parser, "local g = grep{pattern='x'}; text(g.matches)")).?,
+        "g.matches: grep{} result has no field 'matches'",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try test_check_source(arena, &parser, "local q = query{from='files'}; text(q.results)")).?,
+        "q.results: query{} result has no field 'results'",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try test_check_source(arena, &parser, "local t = tests{}; text(t.output)")).?,
+        "t.output: tests{} result has no field 'output'",
+    ) != null);
+
+    // Allowed: valid fields, method calls, reassigned locals, pcall-protected reads.
+    try testing.expectEqual(@as(?[]const u8, null), try test_check_source(
+        arena,
+        &parser,
+        "local r = run{cmd='x'}; text(r.tail); local _ = r:match('x'); " ++
+            "local r2 = run{cmd='x'}; r2 = {}; text(r2.stdout); " ++
+            "local r3 = read{path='a'}; pcall(function() return r3.body end)",
+    ));
 }

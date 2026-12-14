@@ -1,6 +1,6 @@
-//! Fuzzy capability search (`help("...")`) across codemode built-ins, MCP tools, plugins,
-//! and reusable recipes. Ranks candidates by query intent with bounded top-K output and
-//! compact copy-paste Lua snippets without any `tools.` prefix.
+//! Fuzzy capability search (`help("...")`) across codemode built-ins, MCP tools, and plugins.
+//! Ranks candidates by query intent with bounded top-K output and compact copy-paste Lua snippets
+//! without any `tools.` prefix.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -30,14 +30,13 @@ pub const CapabilityKind = enum(u8) {
     builtin,
     mcp,
     plugin,
-    recipe,
 };
 
 pub const ParseKindError = error{
     UnknownCapabilityKind,
 };
 
-/// Parses a closed-set `CapabilityKind` string (`builtin`, `mcp`, `plugin`, `recipe`).
+/// Parses a closed-set `CapabilityKind` string (`builtin`, `mcp`, `plugin`).
 pub fn parse_capability_kind(raw: []const u8) ParseKindError!CapabilityKind {
     return std.meta.stringToEnum(CapabilityKind, raw) orelse error.UnknownCapabilityKind;
 }
@@ -221,19 +220,9 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         },
     },
     .{
-        .name = "recipe",
-        .kind = .builtin,
-        .summary = "Save, list, load, and run reusable .ymir/recipes/*.lua scripts.",
-        .signature = "recipe.run{name, args?} | recipe.list{} | recipe.load{name} | " ++
-            "recipe.save{name, description, body, inputs?}",
-        .example = "text(recipe.run{name=\"release_notes\", args={tag=\"v1.2\"}})",
-        .tags = &.{ "macro", "workflow", "script", "reusable", "automation", "template" },
-        .args = &.{ "name", "args", "inputs", "body", "description" },
-    },
-    .{
         .name = "help",
         .kind = .builtin,
-        .summary = "Fuzzy capability finder across built-ins, MCP tools, plugins, and recipes.",
+        .summary = "Fuzzy capability finder across built-ins, MCP tools, and plugins.",
         .signature = "help(query?, opts?)",
         .example = "text(help(\"staged diff\"))",
         .tags = &.{ "discover", "docs", "search", "capabilities", "signature", "usage" },
@@ -249,45 +238,6 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .tags = &.{ "shell", "command", "build", "exec", "run", "script", "process", "job" },
         .args = &.{
             "cmd", "argv", "cwd", "dir", "env", "timeout", "background", "job", "wait", "kill",
-        },
-    },
-    .{
-        .name = "pr",
-        .kind = .builtin,
-        .summary = "Read, search, review, and manage GitHub pull requests " ++
-            "(get, list, search, create, edit, close, reopen, merge, diff, files, " ++
-            "checks, comments, comment, review_comments, reply, edit_comment, review).",
-        .signature = "pr{number|pr|query|state?} | " ++
-            "pr.<verb>{number?, title?, head?, base?, body?, method?, comment_id?, event?, repo?}",
-        .example = "local p = pr{number=88}; pr.reply{number=88, comment_id=501, body=\"Fixed\"}",
-        .tags = &.{
-            "github", "pull_request", "pull",  "forge", "review",   "merge",
-            "diff",   "checks",       "reply", "files", "comments", "create",
-            "close",  "reopen",
-        },
-        .args = &.{
-            "number", "pr",   "query", "state",  "title",    "head",
-            "base",   "body", "draft", "method", "ref",      "comment_id",
-            "event",  "repo", "limit", "page",   "comments",
-        },
-    },
-    .{
-        .name = "issue",
-        .kind = .builtin,
-        .summary = "Read, search, and manage GitHub issues " ++
-            "(get, list, search, create, edit, close, reopen, comments, comment, edit_comment).",
-        .signature = "issue{number|issue|query|state?} | " ++
-            "issue.<verb>{number?, title?, body?, labels?, assignees?, " ++
-            "state_reason?, comment_id?, repo?}",
-        .example = "local i = issue{number=42}; issue.create{title=\"Bug\", labels={\"bug\"}}",
-        .tags = &.{
-            "github", "bug",  "ticket", "forge",  "comments", "labels",
-            "create", "edit", "close",  "reopen",
-        },
-        .args = &.{
-            "number", "issue",     "query",        "state",      "labels", "title",
-            "body",   "assignees", "state_reason", "comment_id", "limit",  "page",
-            "repo",
         },
     },
     .{
@@ -463,15 +413,6 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
     },
     .{
-        .name = "decide",
-        .kind = .builtin,
-        .summary = "Record or resolve a decision and return structured {plan, decision, text}.",
-        .signature = "decide{what, why, evidence, result?, step?, plan?} | decide{id, result}",
-        .example = "local d = decide{what=\"use enum\", why=\"strict\", evidence=\"src/a.zig:10\"}",
-        .tags = &.{ "decision", "decide", "record", "rationale", "plan" },
-        .args = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
-    },
-    .{
         .name = "request",
         .kind = .builtin,
         .summary = "Create or update a project backlog request row.",
@@ -480,15 +421,6 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .example = "request{id=1, state=\"done\", decision=\"d_1\"}",
         .tags = &.{ "request", "backlog", "queue", "decision", "plan" },
         .args = &.{ "text", "kind", "id", "state", "run", "rank", "done", "blocked", "decision" },
-    },
-    .{
-        .name = "decisions",
-        .kind = .builtin,
-        .summary = "Search recorded user decisions and prior answers.",
-        .signature = "decisions{query?, limit?, id?, offset?}",
-        .example = "text(decisions{query=\"default\"})",
-        .tags = &.{ "decisions", "user", "answers", "policy", "history" },
-        .args = &.{ "query", "limit", "id", "offset" },
     },
     .{
         .name = "ask_user",
@@ -627,38 +559,18 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{"pid"},
     },
     .{
-        .name = "mark",
-        .kind = .builtin,
-        .summary = "Snapshot file hashes before edits so revert() can undo changes.",
-        .signature = "mark{paths?}",
-        .example = "local m = mark{paths={\"src/a.zig\"}}",
-        .tags = &.{ "mark", "snapshot", "undo", "checkpoint", "revert" },
-        .args = &.{"paths"},
-    },
-    .{
-        .name = "revert",
-        .kind = .builtin,
-        .summary = "Restore files changed since a mark() snapshot in reverse order.",
-        .signature = "revert(mark_id) | revert{mark_id, always?}",
-        .example = "revert(m)",
-        .tags = &.{ "revert", "undo", "restore", "mark", "rollback" },
-        .args = &.{ "mark", "always" },
-    },
-    .{
         .name = "glossary",
         .kind = .builtin,
         .summary = "Ymir core terms: script (Lua turn), qid (virtual result handle), " ++
             "lane (subagent worktree), check{} (fast compile/lint) vs run{} (shell exec), " ++
-            "help() (fuzzy finder), recipe (saved Lua macro), continue{run=\"rN\"} " ++
-            "(resume kept wait), claim{} (file lock).",
+            "help() (fuzzy finder), continue{run=\"rN\"} (resume kept wait), claim{} (file lock).",
         .signature = "help(\"glossary\")",
         .example = "text(help(\"glossary\")) -- script, qid, lane, check{}, run{}, help(), " ++
-            "recipe, continue{run=\"r1\"}, claim{}",
+            "continue{run=\"r1\"}, claim{}",
         .tags = &.{
-            "terms", "concepts", "definitions", "script", "qid",      "lane",
-            "check", "run",      "help",        "recipe", "continue", "claim",
+            "terms", "concepts", "definitions", "script",   "qid",   "lane",
+            "check", "run",      "help",        "continue", "claim",
         },
-        .args = &.{},
     },
     .{
         .name = "rules",
@@ -669,7 +581,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "privacy/safety -> no secrets, real handles, or home paths.",
         .signature = "help(\"rules\")",
         .example = "text(help(\"rules\")) -- When X -> use Y: read->read{}, search->grep{}, " ++
-            "git->git{}, PR->pr{}, verify->check{}",
+            "git->git{}, verify->check{}",
         .tags = &.{
             "guardrails", "routing", "policy", "workflow",    "safety",
             "privacy",    "minimal", "verify", "conventions",
@@ -976,7 +888,6 @@ fn score_suggestion(
 fn kind_rank(kind: CapabilityKind) u8 {
     return switch (kind) {
         .builtin => 0,
-        .recipe => 1,
         .plugin => 2,
         .mcp => 3,
     };
@@ -1209,7 +1120,7 @@ pub fn format_category_index(
     errdefer out.deinit(gpa);
 
     try out.appendSlice(gpa, "Capabilities by category:\n");
-    const all_kinds = [_]CapabilityKind{ .builtin, .mcp, .plugin, .recipe };
+    const all_kinds = [_]CapabilityKind{ .builtin, .mcp, .plugin };
     var any_printed = false;
 
     for (all_kinds) |k| {
@@ -1306,8 +1217,8 @@ pub fn format_help(
 
 const testing = std.testing;
 
-fn test_catalog() [BUILTIN_CAPABILITIES.len + 3]CapabilityEntry {
-    var all: [BUILTIN_CAPABILITIES.len + 3]CapabilityEntry = undefined;
+fn test_catalog() [BUILTIN_CAPABILITIES.len + 2]CapabilityEntry {
+    var all: [BUILTIN_CAPABILITIES.len + 2]CapabilityEntry = undefined;
     @memcpy(all[0..BUILTIN_CAPABILITIES.len], &BUILTIN_CAPABILITIES);
     all[BUILTIN_CAPABILITIES.len] = .{
         .name = "github.create_pr",
@@ -1320,15 +1231,6 @@ fn test_catalog() [BUILTIN_CAPABILITIES.len + 3]CapabilityEntry {
         .args = &.{ "repo", "title", "head", "base" },
     };
     all[BUILTIN_CAPABILITIES.len + 1] = .{
-        .name = "gh_pr_summary",
-        .kind = .recipe,
-        .summary = "Summarize open GitHub PR checks and review comments.",
-        .signature = "recipe{name=\"gh_pr_summary\", inputs={pr=42}}",
-        .example = "recipe{name=\"gh_pr_summary\", inputs={pr=42}}",
-        .tags = &.{ "github", "pr", "pull_request", "summary" },
-        .args = &.{"pr"},
-    };
-    all[BUILTIN_CAPABILITIES.len + 2] = .{
         .name = "lint_plugin",
         .kind = .plugin,
         .summary = "Run project custom style lint checks via plugin.",
@@ -1376,21 +1278,20 @@ test "capability_search: multi-word intent matches staged diff, replace regex, g
         try testing.expectEqualStrings("edit", cat[res.matches[0].index].name);
     }
 
-    // "github pr" -> built-in pr ranks first alongside MCP/recipe entries
+    // "github pr" -> MCP github.create_pr matches
     {
         var res = try search_capabilities(gpa, &cat, "github pr", .{});
         defer res.deinit(gpa);
-        try testing.expect(res.matches.len >= 2);
-        try testing.expectEqualStrings("pr", cat[res.matches[0].index].name);
+        try testing.expect(res.matches.len >= 1);
     }
 }
 
-test "capability_search: kind filter isolates mcp and recipe entries and enforces top-K cap" {
+test "capability_search: kind filter isolates mcp and plugin entries and enforces top-K cap" {
     const gpa = testing.allocator;
     const cat = test_catalog();
 
     try testing.expectEqual(CapabilityKind.mcp, try parse_capability_kind("mcp"));
-    try testing.expectEqual(CapabilityKind.recipe, try parse_capability_kind("recipe"));
+    try testing.expectEqual(CapabilityKind.plugin, try parse_capability_kind("plugin"));
     try testing.expectError(error.UnknownCapabilityKind, parse_capability_kind("unknown"));
 
     // Filter to MCP only.
@@ -1401,14 +1302,13 @@ test "capability_search: kind filter isolates mcp and recipe entries and enforce
         try testing.expectEqualStrings("github.create_pr", cat[res.matches[0].index].name);
     }
 
-    // Filter to recipe only.
+    // Filter to plugin only.
     {
-        var res = try search_capabilities(gpa, &cat, "github pr", .{ .kind = .recipe });
+        var res = try search_capabilities(gpa, &cat, "lint", .{ .kind = .plugin });
         defer res.deinit(gpa);
         try testing.expectEqual(@as(usize, 1), res.matches.len);
-        try testing.expectEqualStrings("gh_pr_summary", cat[res.matches[0].index].name);
+        try testing.expectEqualStrings("lint_plugin", cat[res.matches[0].index].name);
     }
-
     // Limit clamps to MAX_TOP_K (10) even when caller asks for more.
     {
         var res = try search_capabilities(gpa, &cat, "src", .{ .limit = 50 });
@@ -1427,7 +1327,7 @@ test "capability_search: empty query returns concise category index" {
     try testing.expect(std.mem.indexOf(u8, index_text, "Capabilities by category:") != null);
     try testing.expect(std.mem.indexOf(u8, index_text, "- builtin (") != null);
     try testing.expect(std.mem.indexOf(u8, index_text, "- mcp (1): github.create_pr") != null);
-    try testing.expect(std.mem.indexOf(u8, index_text, "- recipe (1): gh_pr_summary") != null);
+    try testing.expect(std.mem.indexOf(u8, index_text, "- plugin (1): lint_plugin") != null);
     try testing.expect(std.mem.indexOf(u8, index_text, "Next step:") != null);
 }
 
@@ -1448,7 +1348,7 @@ test "capability_search: strips tools. prefix and enforces 500-char entry cap an
 
     // Canonicalize strips tools. prefix from plugin snippet.
     const cat = test_catalog();
-    const plugin_entry = cat[BUILTIN_CAPABILITIES.len + 2];
+    const plugin_entry = cat[BUILTIN_CAPABILITIES.len + 1];
     const rendered_plugin = try format_entry(gpa, plugin_entry);
     defer gpa.free(rendered_plugin);
     try testing.expect(std.mem.indexOf(u8, rendered_plugin, "tools.") == null);
@@ -1479,7 +1379,7 @@ test "capability_search: strips tools. prefix and enforces 500-char entry cap an
     );
 }
 
-test "capability_search: built-in pr, issue, subagent.fix, glossary, rules" {
+test "capability_search: built-in subagent.fix, glossary, rules" {
     const gpa = testing.allocator;
 
     // Every built-in entry fits unclipped inside MAX_ENTRY_CHARS with zero `tools.` prefixes.
@@ -1495,36 +1395,6 @@ test "capability_search: built-in pr, issue, subagent.fix, glossary, rules" {
         const idx = try format_help(gpa, &BUILTIN_CAPABILITIES, "", .{});
         defer gpa.free(idx);
         try testing.expect(std.mem.indexOf(u8, idx, "tools.") == null);
-    }
-
-    // pr entry lists all 17 verbs.
-    {
-        const out = try format_help(gpa, &BUILTIN_CAPABILITIES, "pr", .{ .limit = 1 });
-        defer gpa.free(out);
-        try testing.expect(std.mem.indexOf(u8, out, "pr [builtin]") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
-        for ([_][]const u8{
-            "get",          "list",     "search",  "create",          "edit",
-            "close",        "reopen",   "merge",   "diff",            "files",
-            "checks",       "comments", "comment", "review_comments", "reply",
-            "edit_comment", "review",
-        }) |verb| {
-            try testing.expect(std.mem.indexOf(u8, out, verb) != null);
-        }
-    }
-
-    // issue entry lists all 10 verbs.
-    {
-        const out = try format_help(gpa, &BUILTIN_CAPABILITIES, "issue", .{ .limit = 1 });
-        defer gpa.free(out);
-        try testing.expect(std.mem.indexOf(u8, out, "issue [builtin]") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
-        for ([_][]const u8{
-            "get",   "list",   "search",   "create",  "edit",
-            "close", "reopen", "comments", "comment", "edit_comment",
-        }) |verb| {
-            try testing.expect(std.mem.indexOf(u8, out, verb) != null);
-        }
     }
 
     // subagent.fix / subagent.code GitHub hydration entry matches both names.
@@ -1544,7 +1414,7 @@ test "capability_search: built-in pr, issue, subagent.fix, glossary, rules" {
         try testing.expect(std.mem.indexOf(u8, out, "glossary [builtin]") != null);
         try testing.expect(std.mem.indexOf(u8, out, "tools.") == null);
         for ([_][]const u8{
-            "script",               "qid",     "lane", "check{}", "run{}", "help()", "recipe",
+            "script",               "qid",     "lane", "check{}", "run{}", "help()",
             "continue{run=\"rN\"}", "claim{}",
         }) |term| {
             try testing.expect(std.mem.indexOf(u8, out, term) != null);

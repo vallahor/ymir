@@ -93,5 +93,4 @@ test {
     _ = @import("forge_github.zig");
     _ = @import("forge_ref.zig");
     _ = @import("completeness.zig");
-    _ = @import("../codemode/forge_helpers.zig");
 }

@@ -28,7 +28,6 @@ const build_gate = @import("../harness/build_gate.zig");
 const platform_paths = @import("../platform/paths.zig");
 const red_green_mod = @import("../subagent/red_green.zig");
 const git_ops = @import("../git/ops.zig");
-const forge_helpers = @import("forge_helpers.zig");
 const query_sql = @import("../runner/query_sql.zig");
 const os_tag = @import("builtin").os.tag;
 
@@ -87,8 +86,6 @@ pub const Helper = enum {
     decision,
     done,
     deliver,
-    decide,
-    decisions,
     ask_user,
     backlog,
     branch,
@@ -113,7 +110,6 @@ pub const COORDINATION = [_]Helper{
     .decision,
     .done,
     .deliver,
-    .decide,
     .backlog,
     .branch,
     .request,
@@ -488,16 +484,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
             "dirty, no_changes, at, line, red_green, kind, result}",
     },
-    .decide = .{
-        .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
-        .usage = "decide{what, why, evidence, result?, step?} or decide{id, result}",
-        .returns = "{plan, decision, text}",
-    },
-    .decisions = .{
-        .fields = &.{ "query", "limit", "id", "offset" },
-        .usage = "decisions{query?, limit?} or decisions{id, offset?}",
-        .returns = "the user's earlier answers as text",
-    },
     .ask_user = .{
         .fields = &.{"questions"},
         .usage = "ask_user{questions={{question, options or kind}}}",
@@ -830,8 +816,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .decision = null,
     .done = null,
     .deliver = null,
-    .decide = null,
-    .decisions = null,
     .ask_user = null,
     .backlog = null,
     .branch = null,
@@ -2535,16 +2519,6 @@ fn session_example(
             return verb.example_call();
         }
     }
-    if (std.mem.startsWith(u8, name, "pr.")) {
-        if (std.meta.stringToEnum(forge_helpers.PrVerb, name["pr.".len..])) |verb| {
-            return verb.example();
-        }
-    }
-    if (std.mem.startsWith(u8, name, "issue.")) {
-        if (std.meta.stringToEnum(forge_helpers.IssueVerb, name["issue.".len..])) |verb| {
-            return verb.example();
-        }
-    }
     if (help.EXAMPLES.get(name)) |ex| return ex;
     const tool = discovery_tool(context.catalog, name) orelse return null;
     if (tool.nested_refusal != null) return null;
@@ -2661,20 +2635,6 @@ pub fn signature(
         try report.appendSlice(arena, verb.signature_line());
         try report.print(arena, help.DATA_POINTER, .{lookup_name});
         return .{ .text = report.items };
-    } else if (std.mem.startsWith(u8, lookup_name, "pr.")) {
-        const verb = std.meta.stringToEnum(forge_helpers.PrVerb, lookup_name["pr.".len..]) orelse
-            return .{ .missing = try unknown_tool_text(arena, lookup_name) };
-        try report.appendSlice(arena, verb.signature_line());
-        try report.print(arena, help.DATA_POINTER, .{lookup_name});
-        return .{ .text = report.items };
-    } else if (std.mem.startsWith(u8, lookup_name, "issue.")) {
-        const verb = std.meta.stringToEnum(
-            forge_helpers.IssueVerb,
-            lookup_name["issue.".len..],
-        ) orelse return .{ .missing = try unknown_tool_text(arena, lookup_name) };
-        try report.appendSlice(arena, verb.signature_line());
-        try report.print(arena, help.DATA_POINTER, .{lookup_name});
-        return .{ .text = report.items };
     } else if (discovery_tool(tools, lookup_name)) |tool| {
         try tool_signature(arena, tool, &report);
     } else return .{ .missing = try unknown_tool_text(arena, lookup_name) };
@@ -2714,7 +2674,7 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
     }
     try report.appendSlice(arena, " (structured=true); errors raise.");
     // Only coordination tools add their description; a native tool's form is the call alone.
-    const ToolInfo = enum { subagent, msg, plan, claim, read_link, decisions };
+    const ToolInfo = enum { subagent, msg, plan, claim, read_link };
     if (std.meta.stringToEnum(ToolInfo, tool.name)) |info| {
         try report.print(arena, "\n{s}", .{tool.description});
         if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
@@ -2743,15 +2703,7 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         std.meta.stringToEnum(git_ops.Verb, name["git.".len..])
     else
         null;
-    const pr_verb: ?forge_helpers.PrVerb = if (std.mem.startsWith(u8, name, "pr."))
-        std.meta.stringToEnum(forge_helpers.PrVerb, name["pr.".len..])
-    else
-        null;
-    const issue_verb: ?forge_helpers.IssueVerb = if (std.mem.startsWith(u8, name, "issue."))
-        std.meta.stringToEnum(forge_helpers.IssueVerb, name["issue.".len..])
-    else
-        null;
-    const has_ns_verb = git_verb != null or pr_verb != null or issue_verb != null;
+    const has_ns_verb = git_verb != null;
     const helper_args = if (!unified_tool_available(c.context.catalog, name))
         null
     else
@@ -2774,18 +2726,6 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     } else if (git_verb) |verb| {
         const variant = [_]help.Variant{.{ .fields = verb.allowed_fields(), .required = &.{} }};
         try helper_arguments(ev, data, name, .{ .variants = &variant }, &report);
-    } else if (pr_verb) |verb| {
-        const variant = [_]help.Variant{.{
-            .fields = verb.allowed_fields(),
-            .required = verb.required_fields(),
-        }};
-        try helper_arguments(ev, data, name, .{ .variants = &variant }, &report);
-    } else if (issue_verb) |verb| {
-        const variant = [_]help.Variant{.{
-            .fields = verb.allowed_fields(),
-            .required = verb.required_fields(),
-        }};
-        try helper_arguments(ev, data, name, .{ .variants = &variant }, &report);
     } else {
         const has_schema = if (tool) |t| try tool_arguments(ev, data, name, t, args_of != null, &report) else false;
         if (!has_schema) {
@@ -2798,10 +2738,6 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             "\"required\":[\"ok\",\"exit\",\"action\",\"text\"]," ++
             "\"optional\":[\"sha\",\"branch\",\"changed\",\"conflicts\"," ++
             "\"stdout\",\"stderr\"]}]"
-    else if (pr_verb != null)
-        forge_helpers.PR_RETURNS_JSON
-    else if (issue_verb != null)
-        forge_helpers.ISSUE_RETURNS_JSON
     else
         help.RETURNS.get(name);
     const returns_json = own_returns orelse if (is_helper) help.UNKNOWN_RETURNS_JSON else help.TOOL_RETURNS_JSON;

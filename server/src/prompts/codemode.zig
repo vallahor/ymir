@@ -29,13 +29,13 @@ const HEAD_CALLS_PRE =
     "this is not a transaction and completed effects are not rolled back.\n" ++
     "Calls: call built-ins directly as bare globals (read{}, ";
 const HEAD_CALLS_POST =
-    "grep{}, query{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
+    "grep{}, query{}, git{}, run{}, http{}, help(), continue{}, " ++
     "mcp.<server>.<tool>{}). IMPORTANT: {structured=true} as a second arg returns " ++
     "tool-specific fields, not a universal wrapper. Read returns {path,first,last,total," ++
     "lines}; symbol/outline/region read returns {path,items={{name,first,last,path?}}} (no " ++
     "top-level lines/text). A wrong field is named with the valid fields. help(\"topic\"), " ++
     "signature(name), contract(name): live search over built-ins, connected " ++
-    "mcp.<server>.<tool>{}, recipes, glossary, and rules.\n" ++
+    "mcp.<server>.<tool>{}, glossary, and rules.\n" ++
     "  tests{packages?, names?, seconds?} -> r; text(r.text) prints the counts, each failure " ++
     "with its code, leaks and cache notes. Fields (r.ok, r.passed, r.ran, r.cached, r.failed, " ++
     "r.failures, r.leaks, r.log) are for decisions in the script.\n" ++
@@ -48,7 +48,7 @@ const HEAD_CALLS_LEAN_PRE =
     "not rolled back).\n" ++
     "Calls: call built-ins as bare globals (read{}, ";
 const HEAD_CALLS_LEAN_POST =
-    "grep{}, query{}, git{}, pr{}, issue{}, run{}, http{}, help(), recipe, continue{}, " ++
+    "grep{}, query{}, git{}, run{}, http{}, help(), continue{}, " ++
     "mcp.<server>.<tool>{}). read{} and run{} return text-printable tables with fields " ++
     "(read: path,first,last,total,lines,text or items for symbol/outline/region; run: " ++
     "ok,exit,state,text,tail,ms,job). Wrong fields list valid ones. help(\"topic\"), " ++
@@ -63,7 +63,7 @@ pub const HEAD_CALLS_RO_LEAN = HEAD_CALLS_LEAN_PRE ++ HEAD_CALLS_LEAN_POST;
 pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited " ++
     "only when the code uses it.";
 /// The `order` piece: the explicit call order, in place of `ORDER_FROM`.
-pub const ORDER = ". Script order: reads (query, read, grep, git, pr, issue, db) " ++
+pub const ORDER = ". Script order: reads (query, read, grep, git, db) " ++
     "may start early; edits, run, checks, tests, http and MCP wait and stop after an error.";
 
 /// The head from the failures paragraph to the exploration lines.
@@ -162,8 +162,8 @@ const WHEN_LEAN_RW =
     "  edit read lines -> edit{path, lines={a,b}, replace=...} | line=N, before|after=... | " ++
     "edits={{lines={a,b}, replace=...}, ...}\n" ++
     "  multi-file edit -> edit{glob|paths|qid, steps={...}, expect=N}; write{path, content}\n" ++
-    "  git / GitHub -> git{} / git.<verb>{} (add, commit, push, status, diff, log, ...), " ++
-    "pr{}, issue{} (not git/gh in run{})\n" ++
+    "  git -> git{} / git.<verb>{} (add, commit, push, status, diff, log, ...) " ++
+    "(not git in run{})\n" ++
     "  verify -> check{paths={p}} while editing; narrow tests{} once at end (skip docs/copy)\n" ++
     "  stopped script -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
 const WHEN_LEAN_RO =
@@ -222,10 +222,6 @@ const SEARCH_POST =
     "git.status|diff|log|show|blame|branches|tags|stashes|add|commit|switch|branch|tag|stash|" ++
     "merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv -> " ++
     "{ok,exit,action,sha?,branch?,changed?,conflicts?,text} (signature(\"git\")). " ++
-    "pr{} / pr.<verb>{} (get,list,search,create,edit,close,reopen,merge,diff,files,checks," ++
-    "comments,comment,review_comments,reply,edit_comment,review; signature(\"pr.<verb>\")); " ++
-    "issue{} / issue.<verb>{} (get,list,search,create,edit,close,reopen,comments,comment," ++
-    "edit_comment; signature(\"issue.<verb>\")). " ++
     "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
     "lesson{topic, title?, symptom, cause, fix, cites?}; " ++
     "skill{load|select|drop|deselect=\"name\"}.\n" ++
@@ -234,7 +230,7 @@ const SEARCH_POST =
     "{structured=true} -> {ok,exit,text,tail,spill,ms,timed_out,job,state}). " ++
     "http{method?, url, headers?, body?, auth?, credential_bindings?} (vault-backed HTTPS " ++
     "with response redaction). mcp.<server>.<tool>{...} calls MCP endpoints. help(\"...\") " ++
-    "searches built-ins, MCP tools, recipes, glossary, and rules; recipe.list|save|load|run. " ++
+    "searches built-ins, MCP tools, glossary, and rules. " ++
     "continue{run=\"rN\"} (sole statement) resumes paused wait scripts with locals intact; " ++
     "resume{run=\"rN\", edit?, lines?|line?, replace?|before?|after?} patches failed kept " ++
     "scripts.\n\n" ++
@@ -309,15 +305,15 @@ const LUA_BLOCK =
     "  Syntax: ipairs/pairs, #t, local a,b=f(); field inside call: text(f(x).text). No " ++
     "io/os/require/setmetatable.\n";
 const HELPERS_RW =
-    "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, pr, " ++
-    "issue, http, help, recipe, continue, resume, pick, lines(path), stat, disk, " ++
+    "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, " ++
+    "http, help, continue, resume, pick, lines(path), stat, disk, " ++
     "disk_free, remove{caches?={\".zig-cache\",\"zig-out\"}, dir?} " ++
     "(build cache folders only, never other files), " ++
     "check, claim (parallel lanes only), search, stacks, wait_for, procs, changes, " ++
     "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 const HELPERS_RO =
-    "Helpers (\"-> a, b\": multi-return): query, grep, read, run, git, pr, " ++
-    "issue, http, help, recipe, continue, resume, pick, lines(path), stat, disk, " ++
+    "Helpers (\"-> a, b\": multi-return): query, grep, read, run, git, " ++
+    "http, help, continue, resume, pick, lines(path), stat, disk, " ++
     "disk_free, check, search, stacks, wait_for, procs, changes, " ++
     "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
 pub const HEAD_SEARCH =
@@ -335,8 +331,7 @@ const SEARCH_LEAN_POST =
     " via paths=r.qid; context/expand/body return text, no qid). " ++
     "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / " ++
     "git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, pull, fetch, " ++
-    "switch, branch, stash, restore, reset; git.log{limit=N}), pr.<verb>{}, " ++
-    "issue.<verb>{} (signature(\"git\"|\"pr\"|\"issue\")); " ++
+    "switch, branch, stash, restore, reset; git.log{limit=N}, signature(\"git\")); " ++
     "db{name=\"session\"|\"project\"|\"ymir\", " ++
     "schema=true|sql=...} (raw SQLite; call schema=true before writing SQL, never guess " ++
     "table/column names; prefer query{} for Ymir state); " ++
@@ -344,8 +339,8 @@ const SEARCH_LEAN_POST =
     "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
     "{ok,exit,state,text,tail,ms,job} stays ONLY for builds, tests, and project scripts; " ++
     "MUST: use codemode built-ins and Lua 5.4 instead of shelling out in run{} " ++
-    "(read{}/grep{}/query{}/edit{}/git{}/git.<verb>{}/pr{}/issue{}, never " ++
-    "cat/sed/rg/find/ls/jq/git/gh or inline python/node/ruby/perl, blocked). " ++
+    "(read{}/grep{}/query{}/edit{}/git{}/git.<verb>{}, never " ++
+    "cat/sed/rg/find/ls/jq/git or inline python/node/ruby/perl, blocked). " ++
     "http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
     "lines?|line?, replace?}. " ++
     "Lua: .. joins numbers/booleans directly (never tostring(x); nil in .. gives [err#N]); " ++
@@ -413,14 +408,14 @@ pub const TAIL =
     "msg{to=\"<child_id>\",text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.orchestrator{goal,accept},
     ++ " agent.oracle{question,handoff}, agent.summarize{of}, agent.status{}, " ++
-    "decisions, ask_user; checkpoint/rewind act after script.";
+    "ask_user.";
 /// Tail for main sessions without subagent delegation in their catalog.
 pub const MAIN_RESTRICTED_TAIL =
     "\n" ++
     "Coordination (implicit run/plan/step): plan{step=N,state=?,brief=?}; plan{}. " ++
     "wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; decisions, ask_user;
-    ++ " checkpoint/rewind act after script.";
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
+    ;
 /// Tail for orchestrator sessions (`workflow.run`, `msg{to?=parent}`, `done{}` once; no `deliver`).
 pub const ORCHESTRATOR_TAIL =
     "\n" ++
@@ -433,8 +428,7 @@ pub const ORCHESTRATOR_TAIL =
     "host fills checks, red_green, git, not_checked).\n" ++
     "msg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
     \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.oracle{question,handoff},
-    ++ " agent.summarize{of}, agent.status{}, decisions, ask_user; " ++
-    "checkpoint/rewind act after script.";
+    ++ " agent.summarize{of}, agent.status{}, ask_user.";
 /// The single `done{}` clause included in subagent descriptions when `options.report == true`.
 pub const REPORT_HELPER =
     "MUST end work with done{status=\"pass\", summary=\"...\"} " ++
@@ -445,21 +439,21 @@ pub const SUBAGENT_TAIL_REPORT =
     "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
     REPORT_HELPER ++ " " ++
     "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; decisions, ask_user;
-    ++ " checkpoint/rewind act after script.";
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
+    ;
 /// Tail for subagents when `options.report == false`.
 pub const SUBAGENT_TAIL =
     "\n" ++
     "Coordination (implicit run/plan/step/parent): plan{step=N,state=?,brief=?}; plan{}. " ++
     "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; decisions, ask_user;
-    ++ " checkpoint/rewind act after script.";
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
+    ;
 /// Tail for read-only oracle sessions (never `done{}`, never write tools).
 pub const ORACLE_TAIL =
     "\n" ++
     "Coordination (implicit run/plan/step/parent): " ++
     "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; decisions, ask_user.
+    \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
     ;
 /// The head of the project's own lines (`.ymir/notes.json`, key `codemode`).
 pub const PROJECT_HEAD = "\nShell to codemode in this project:";
@@ -473,16 +467,9 @@ pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default
     "expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its value. A " ++
     "call with always=true runs even after a stop (a restore).";
 
-pub const REVERT = "Undo: local e=edit({...},{structured=true}) ... e:revert(); or local " ++
-    "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
-    "Hash-checked: a file changed by someone else is a conflict; created files are removed; " ++
-    "no git needed. A restore after a failure: revert{m, always=true}.";
 pub const EXPECT_LEAN =
     "Outcomes: expect=\"ok\"|\"fail\"|\"any\" and always=true control error stops " ++
     "(help(\"expect\")).";
-pub const REVERT_LEAN =
-    "Undo: e:revert() or local m=mark{} ... revert(m) / revert{m, always=true} " ++
-    "(help(\"revert\")).";
 
 pub const TPL = "One call: verify, and in the same script read the failing lines if it fails: " ++
     "local r=tests{...}; if not r.ok then <read the failure ranges with lines={a,b}> end";
@@ -514,11 +501,8 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "check", "local ok, report = check{paths={\"src/main.zig\"}}; text(report)" },
     .{ "tests", "local r = tests{names={\"my_test\"}}; text(r.text)" },
     .{ "steps", "text(steps{{name=\"check\", command=\"zig build check\"}})" },
-    .{ "pr", "text(pr.list{state=\"open\"})" },
-    .{ "issue", "text(issue.list{state=\"open\"})" },
     .{ "http", "local r = http{url=\"https://api.example.com/status\"}; text(r.text)" },
     .{ "help", "text(help(\"git\"))" },
-    .{ "recipe", "text(recipe.list{})" },
     .{ "continue", "continue{run=\"r1\"}" },
     .{ "resume", "resume{run=\"r1\", edit=1, lines={10, 12}, replace=\"new line\"}" },
     .{ "pick", "text(pick(r, {\"path\", \"line\"}))" },

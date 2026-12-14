@@ -19,8 +19,7 @@ const QID_READ =
 const GLOSSARY_MID =
     "- check{} vs run{}: check{} runs fast compile/type checks; run{} runs builds, tests, or " ++
     "project scripts.\n" ++
-    "- help(\"...\") & recipe: help(\"topic\") searches built-ins, mcp.<server>.<tool>{}, " ++
-    "and recipes; recipe saves/runs reusable scripts.\n" ++
+    "- help(\"...\"): help(\"topic\") searches built-ins and mcp.<server>.<tool>{}.\n" ++
     "- continue{run=\"rN\"}: resumes a paused wait script with locals intact.\n";
 const CLAIM = "- claim{}: reserves files before editing to prevent lane conflicts.\n";
 const ROUTING_READ =
@@ -31,8 +30,7 @@ const ROUTING_EDIT =
     "- When editing or creating files -> use edit{} (single or multi-file via " ++
     "glob/paths/qid) or write{} (not sed/awk).\n";
 const ROUTING_REST =
-    "- When using Git or GitHub issues/PRs -> use git{} / git.<verb>{}, pr{}, or issue{} " ++
-    "(not git/gh in run{}).\n" ++
+    "- When using Git -> use git{} / git.<verb>{} (not git in run{}).\n" ++
     "- When calling external tools or vault HTTP -> use mcp.<server>.<tool>{} or http{}; " ++
     "call help(\"topic\") when unsure.\n" ++
     "- When running builds, tests, or project scripts -> use run{cmd=...} or " ++
@@ -88,11 +86,11 @@ pub const PROMPT_HEAD_READ = GLOSSARY_TOP ++ QID_READ ++ GLOSSARY_MID ++
     RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
 const GUARDRAILS_HEAD = "Guardrails:\n";
 const GUARD_TOOLING_LEAN =
-    "- MUST: use codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}, " ++
-    "pr{}, issue{}) + Lua; not git/gh/cat/sed/rg/jq in run{}.\n";
+    "- MUST: use codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}) " ++
+    "+ Lua; not git/cat/sed/rg/jq in run{}.\n";
 const GUARD_TOOLING_READ_LEAN =
-    "- MUST: use codemode built-ins (read{}, grep{}, query{}, git.<verb>{}, " ++
-    "pr{}, issue{}) + Lua; not git/gh/cat/sed/rg/jq in run{}.\n";
+    "- MUST: use codemode built-ins (read{}, grep{}, query{}, git.<verb>{}) " ++
+    "+ Lua; not git/cat/sed/rg/jq in run{}.\n";
 /// Lean heads (`PromptVariant.lean`): omit GLOSSARY_* and ROUTING_* (keeping a 1-line tooling
 /// guardrail; full routing details live in the codemode tool description), keeping Guardrails.
 pub const PROMPT_HEAD_LEAN = GUARDRAILS_HEAD ++ GUARD_TOOLING_LEAN ++ GUARD_EDIT ++

@@ -2382,26 +2382,6 @@ test "reference contracts: live test reports" {
     const result = try project.run("contract", code, false);
     try reference_success(result, "conforms");
 }
-// reference: src/agent_core/guide_test.odin:680
-test "ledger tools: default revert without a revert bit" {
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    try project.write("a.txt", "one\n");
-    try project.start();
-    defer project.session.deinit();
-    try testing.expect(!outcome_pieces.DEFAULT.contains(.revert));
-    try testing.expect(outcome_pieces.revert_on(outcome_pieces.DEFAULT));
-    const code = "local e = edit({path='a.txt', old='one', new='two'}, " ++
-        "{structured=true}); e:revert(); local m = mark{}; " ++
-        "edit{path='a.txt', old='one', new='three'}; revert(m)";
-    const result = try project.run("c1", code, false);
-    errdefer std.debug.print("Revert result: {s}\n", .{result.text});
-    try testing.expectEqualStrings("one\n", try project.read("a.txt"));
-    const without = outcome_pieces.DEFAULT.differenceWith(.initOne(.composite));
-    try testing.expect(!outcome_pieces.revert_on(without));
-}
-
 fn ledger_lua_coordination(
     project: *ReferenceProject,
     coordination: *Coordination,
@@ -2417,32 +2397,6 @@ fn ledger_lua_coordination(
         .ymir_db = try arena.printSentinel("{s}/ymir.db", .{root}, 0),
         .caller = .{ .id = id, .session = session, .cwd = root, .role = role },
     });
-}
-
-// reference: src/agent_core/lua_owner_test.odin:147
-test "ledger Lua owner: decisions returns the direct call text" {
-    var project: ReferenceProject = undefined;
-    try project.init(.auto);
-    defer project.deinit();
-    var coordination: Coordination = undefined;
-    try ledger_lua_coordination(&project, &coordination, .main, "sup:s1", "s1");
-    defer coordination.deinit();
-    try project.start_with(.{ .session = "s1" }, null, &coordination);
-    defer project.session.deinit();
-    const arena = project.memory.allocator();
-    const want = try coordination.coordinator.call(arena, .decisions, "{\"query\":\"db\"}");
-    try testing.expect(!want.failed);
-    const script = "return decisions{query=\"db\"}";
-    // Compare the script's result without the agent's workspace trace footer.
-    const got = try codemode_module.run(
-        testing.allocator,
-        arena,
-        project.session.codemode.catalog,
-        script,
-        .{ .stop = &project.stop, .coordination = coordination.helpers() },
-    );
-    try testing.expect(!got.failed);
-    try testing.expectEqualStrings(want.text, got.text);
 }
 
 const ledger_ask_script = "return ask_user{questions={{question=\"Which db?\"," ++

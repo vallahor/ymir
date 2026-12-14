@@ -20,7 +20,6 @@ const section = @import("section.zig");
 const Document = @import("../wire/document.zig");
 const subagent_module = @import("../subagent/subagent.zig");
 const git_ops = @import("../git/ops.zig");
-const forge_helpers = @import("../codemode/forge_helpers.zig");
 const codemode_catalog = @import("../codemode/catalog.zig");
 const Policy = check_module.Policy;
 
@@ -144,13 +143,6 @@ pub fn literal_calls_from(
             try parsed.object.put(arena, "verb", .{ .string = verb.name() });
             args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
         }
-        if (callee.injected_command) |cmd| {
-            args_json = try std.json.Stringify.valueAlloc(
-                arena,
-                .{ .command = cmd },
-                .{},
-            );
-        }
         try out.append(arena, .{
             .name = callee.name,
             .native = callee.native,
@@ -174,85 +166,11 @@ pub const Callee = struct {
     injected_agent_action: ?subagent_module.AgentAction = null,
     /// `git.<verb>`: the typed git verb sent to `git_op` policy check.
     injected_git_verb: ?git_ops.Verb = null,
-    /// `pr.<verb>` / `issue.<verb>`: synthetic exec command checked against `bash` policy.
-    injected_command: ?[]const u8 = null,
     /// Emit `{}` when arguments are non-literal so destructive defaults fail closed.
     fail_closed_args: bool = false,
 };
 
-const TableKind = enum { subagent, agent, workflow, git, pr, issue };
-
-fn pr_policy_command(verb: forge_helpers.PrVerb) ?[]const u8 {
-    return switch (verb) {
-        .get,
-        .list,
-        .search,
-        .diff,
-        .files,
-        .checks,
-        .comments,
-        .review_comments,
-        => null,
-        .create => "gh pr create",
-        .edit => "gh pr edit",
-        .close => "gh pr close",
-        .reopen => "gh pr reopen",
-        .merge => "gh pr merge",
-        .comment => "gh pr comment",
-        .reply => "gh pr reply",
-        .edit_comment => "gh pr edit-comment",
-        .review => "gh pr review",
-    };
-}
-
-fn pr_display_name(verb: forge_helpers.PrVerb) []const u8 {
-    return switch (verb) {
-        .get => "pr.get",
-        .list => "pr.list",
-        .search => "pr.search",
-        .create => "pr.create",
-        .edit => "pr.edit",
-        .close => "pr.close",
-        .reopen => "pr.reopen",
-        .merge => "pr.merge",
-        .diff => "pr.diff",
-        .files => "pr.files",
-        .checks => "pr.checks",
-        .comments => "pr.comments",
-        .comment => "pr.comment",
-        .review_comments => "pr.review_comments",
-        .reply => "pr.reply",
-        .edit_comment => "pr.edit_comment",
-        .review => "pr.review",
-    };
-}
-
-fn issue_policy_command(verb: forge_helpers.IssueVerb) ?[]const u8 {
-    return switch (verb) {
-        .get, .list, .search, .comments => null,
-        .create => "gh issue create",
-        .edit => "gh issue edit",
-        .close => "gh issue close",
-        .reopen => "gh issue reopen",
-        .comment => "gh issue comment",
-        .edit_comment => "gh issue edit-comment",
-    };
-}
-
-fn issue_display_name(verb: forge_helpers.IssueVerb) []const u8 {
-    return switch (verb) {
-        .get => "issue.get",
-        .list => "issue.list",
-        .search => "issue.search",
-        .create => "issue.create",
-        .edit => "issue.edit",
-        .close => "issue.close",
-        .reopen => "issue.reopen",
-        .comments => "issue.comments",
-        .comment => "issue.comment",
-        .edit_comment => "issue.edit_comment",
-    };
-}
+const TableKind = enum { subagent, agent, workflow, git };
 const WorkflowVerb = @import("../workflow/root.zig").WorkflowAction;
 
 /// Native catalog tools callable as bare top-level globals (`read{...}`, `run{...}`).
@@ -350,30 +268,6 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                         .native = false,
                         .injected_git_verb = verb,
                         .fail_closed_args = verb.might_mutate(),
-                    };
-                },
-                .pr => blk: {
-                    const verb = std.meta.stringToEnum(forge_helpers.PrVerb, field) orelse
-                        return null;
-                    const cmd = pr_policy_command(verb) orelse return null;
-                    break :blk .{
-                        .name = "bash",
-                        .native = true,
-                        .display_name = pr_display_name(verb),
-                        .injected_command = cmd,
-                        .fail_closed_args = true,
-                    };
-                },
-                .issue => blk: {
-                    const verb = std.meta.stringToEnum(forge_helpers.IssueVerb, field) orelse
-                        return null;
-                    const cmd = issue_policy_command(verb) orelse return null;
-                    break :blk .{
-                        .name = "bash",
-                        .native = true,
-                        .display_name = issue_display_name(verb),
-                        .injected_command = cmd,
-                        .fail_closed_args = true,
                     };
                 },
             };
@@ -494,7 +388,6 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "agent", "agent" },
     .{ "done", "done" },
     .{ "decision", "decision" },
-    .{ "decide", "decide" },
     .{ "git", "git_state" },
     .{ "git_data", "git_state" },
     .{ "git_op", "git_op" },
@@ -1553,90 +1446,4 @@ test "policy_prerun: git.<verb> denies blocked mutations before the script runs"
     try testing.expectEqualStrings("git_op", result.refused[0].call.tool);
     try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
     try testing.expect(std.mem.find(u8, result.text, "deny git commit") != null);
-}
-
-test "policy_prerun: pr and issue reads pass while blocked forge mutations refuse before run" {
-    var policy = try Policy.load(
-        testing.allocator,
-        &.{"{\"rules\":[{\"deny\":\"exec gh pr merge*\"},{\"deny\":\"exec gh issue close*\"}]}"},
-        .{ .workspace = "/tmp/project" },
-    );
-    defer policy.deinit();
-
-    var parser: Parser = undefined;
-    parser.init(testing.allocator);
-    defer parser.deinit();
-
-    // Read-only direct and sub-verb calls plus allowed mutations pass cleanly.
-    {
-        const source =
-            \\local p = pr{number=88}
-            \\local d = pr.diff{number=88}
-            \\local i = issue{number=42}
-            \\local c = issue.comments{number=42}
-            \\pr.reply{number=88, comment_id=501, body="Fixed"}
-            \\issue.create{title="Bug"}
-        ;
-        try testing.expect(try parser.parse(source, .{}));
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        const calls = try literal_calls(arena.allocator(), &parser.ast);
-        const result = try prerun(
-            arena.allocator(),
-            testing.io,
-            &policy,
-            calls,
-            .main,
-            .{},
-            .{},
-            .{},
-            "c1",
-            null,
-        );
-        try testing.expectEqual(@as(usize, 0), result.refused.len);
-        try testing.expectEqualStrings("", result.text);
-    }
-
-    // Blocked forge mutations refuse before the script runs.
-    {
-        const source =
-            \\pr.merge{number=88, method="squash"}
-            \\issue.close{number=42}
-        ;
-        try testing.expect(try parser.parse(source, .{}));
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        const calls = try literal_calls(arena.allocator(), &parser.ast);
-        const result = try prerun(
-            arena.allocator(),
-            testing.io,
-            &policy,
-            calls,
-            .main,
-            .{},
-            .{},
-            .{},
-            "c2",
-            null,
-        );
-        try testing.expectEqual(@as(usize, 2), result.refused.len);
-        try testing.expect(std.mem.startsWith(u8, result.text, REFUSED));
-        try testing.expect(std.mem.find(u8, result.text, "pr.merge{...}") != null);
-        try testing.expect(std.mem.find(u8, result.text, "issue.close{...}") != null);
-    }
-
-    // Shadowed locals skip forge prerun checks.
-    {
-        const source =
-            \\local pr = { merge = function(t) return t end }
-            \\local issue = { close = function(t) return t end }
-            \\pr.merge{number=88}
-            \\issue.close{number=42}
-        ;
-        try testing.expect(try parser.parse(source, .{}));
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        const calls = try literal_calls(arena.allocator(), &parser.ast);
-        try testing.expectEqual(@as(usize, 0), calls.len);
-    }
 }

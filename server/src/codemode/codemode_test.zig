@@ -7,8 +7,6 @@ const catalog_module = @import("catalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const Trace = @import("trace.zig");
-const Revert = @import("revert.zig");
-const forge_github = @import("../subagent/forge_github.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -4055,7 +4053,7 @@ fn expect_has(text: []const u8, part: []const u8) !void {
     }
 }
 
-test "codemode: without the outcome pieces an unread failure does not stop, no trace and no mark" {
+test "codemode: without the outcome pieces an unread failure does not stop and no trace" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var disk: Disk = .{ .gpa = testing.allocator };
@@ -4065,7 +4063,7 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
         \\edit{path="a.txt", line=1, replace="two"}
         \\run({command="fail"}, {structured=true})
         \\write{path="b.txt", content="new"}
-        \\return tostring(mark)
+        \\return "done"
     ;
     var stop: std.atomic.Value(bool) = .init(false);
     const arena = arena_state.allocator();
@@ -4083,18 +4081,9 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
         .outcome = .empty,
     });
     try testing.expectEqualStrings("new", disk.files.get("b.txt").?);
-    try expect_has(off.text, "nil");
+    try expect_has(off.text, "done");
     try testing.expect(std.mem.find(u8, off.text, "trace[") == null);
     try testing.expect(std.mem.find(u8, off.text, "net: ") == null);
-    const try_revert = "local ok, why = pcall(function() revert{} end); return why";
-    const missing = try codemode.run(testing.allocator, arena, disk.catalog(), try_revert, .{
-        .stop = &stop,
-        .outcome = .empty,
-    });
-    try testing.expectEqualStrings(
-        "[string \"codemode\"]:1: attempt to call a nil value (global 'revert')",
-        missing.text,
-    );
 }
 
 test "codemode trace: a helper's failed call is a failure of its row; the script's expect marks only its own calls" {
@@ -4146,147 +4135,6 @@ test "codemode trace: a helper's own call without file or process effect gets no
         "trace[2]{line,call,outcome,effect:raw}:\n  2,run,expected fail,-\n" ++
             "  3,proc_stack,expected fail,-\n",
     );
-}
-
-test "codemode revert: e:revert() restores the file one edit changed; a second call reverts nothing" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var disk: Disk = .{ .gpa = testing.allocator };
-    defer disk.deinit();
-    try disk.put("a.txt", "one\n");
-    const result = try disk.go(arena_state.allocator(),
-        \\local e = edit({path="a.txt", line=1, replace="two"}, {structured=true})
-        \\local first = e:revert()
-        \\return first.text .. " | " .. e:revert().text
-    , true);
-    try testing.expectEqualStrings("one\n", disk.files.get("a.txt").?);
-    try expect_has(result.text, "reverted: a.txt | nothing to revert");
-}
-
-test "codemode revert: revert(m) undoes each change since the mark, the last first, and removes a created file" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var disk: Disk = .{ .gpa = testing.allocator };
-    defer disk.deinit();
-    try disk.put("a.txt", "one\n");
-    const result = try disk.go(arena_state.allocator(),
-        \\edit{path="a.txt", line=1, replace="two"}
-        \\local m = mark{}
-        \\edit{path="a.txt", line=1, replace="three"}
-        \\edit{path="a.txt", line=1, replace="four"}
-        \\write{path="b.txt", content="new"}
-        \\return revert(m).text
-    , true);
-    try testing.expectEqualStrings("two\n", disk.files.get("a.txt").?);
-    try testing.expect(!disk.files.contains("b.txt"));
-    try expect_has(result.text, "reverted: a.txt; removed: b.txt");
-}
-
-test "codemode revert: a file changed since the script's change is a conflict and stays" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var disk: Disk = .{ .gpa = testing.allocator };
-    defer disk.deinit();
-    try disk.put("a.txt", "one\n");
-    const result = try disk.go(arena_state.allocator(),
-        \\local m = mark{}
-        \\edit{path="a.txt", line=1, replace="two"}
-        \\run{command="put a.txt other"}
-        \\local r = revert(m)
-        \\return tostring(r.ok) .. " " .. r.text
-    , true);
-    try testing.expectEqualStrings("other", disk.files.get("a.txt").?);
-    try expect_has(
-        result.text,
-        "false conflict (changed since this script's change; left as it is): a.txt (1 bash call " ++
-            "since the mark: only files under its paths are known)",
-    );
-}
-
-test "codemode revert: mark{paths} keeps a folder, so a bash change inside it is undone" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var disk: Disk = .{ .gpa = testing.allocator };
-    defer disk.deinit();
-    try disk.put("d/x.txt", "x");
-    const result = try disk.go(arena_state.allocator(),
-        \\local m = mark{paths={"d"}}
-        \\run{command="put d/x.txt changed"}
-        \\run{command="put d/new.txt made"}
-        \\return m.text .. " | " .. revert(m).text
-    , true);
-    try testing.expectEqualStrings("x", disk.files.get("d/x.txt").?);
-    try testing.expect(!disk.files.contains("d/new.txt"));
-    try expect_has(
-        result.text,
-        "mark 1: 1 files kept | reverted: d/x.txt; removed: d/new.txt (2 bash calls since the " ++
-            "mark: only files under its paths are known)",
-    );
-}
-
-test "codemode revert: a file past the budget, or a run without a workspace, is not revertible" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var disk: Disk = .{ .gpa = testing.allocator };
-    defer disk.deinit();
-    const big = try testing.allocator.alloc(u8, Revert.BUDGET + 1);
-    defer testing.allocator.free(big);
-    @memset(big, 'z');
-    try disk.put("big.txt", big);
-    try disk.put("a.txt", "one\n");
-    const script =
-        \\local m = mark{}
-        \\write{path="big.txt", content="y"}
-        \\write{path="a.txt", content="y"}
-        \\return revert(m).text
-    ;
-    const over = try disk.go(arena_state.allocator(), script, true);
-    try expect_has(over.text, "reverted: a.txt; not revertible (no snapshot): big.txt");
-    const blind = try disk.go(arena_state.allocator(), script, false);
-    try expect_has(blind.text, "not revertible (no snapshot): a.txt, big.txt");
-}
-
-test "codemode revert: mark takes only paths, revert only a mark" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var disk: Disk = .{ .gpa = testing.allocator };
-    defer disk.deinit();
-    const bad_mark = try disk.go(arena_state.allocator(), "mark{path='a.txt'}", true);
-    try expect_has(bad_mark.text, Revert.MARK_USAGE);
-    const bad_revert = try disk.go(arena_state.allocator(), "revert({})", true);
-    try expect_has(bad_revert.text, Revert.REVERT_USAGE);
-}
-
-test "codemode revert: the restore of revert{m, always=true} runs after a failure the script did not read" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var disk: Disk = .{ .gpa = testing.allocator };
-    defer disk.deinit();
-    try disk.put("a.txt", "one\n");
-    _ = try disk.go(arena_state.allocator(),
-        \\local m = mark{}
-        \\write{path="a.txt", content="new"}
-        \\local b = run({command="fail"}, {structured=true})
-        \\revert{m, always=true}
-    , true);
-    try testing.expectEqualStrings("one\n", disk.files.get("a.txt").?);
-}
-
-test "codemode revert: a reverted edit is no edit in place in the failure summary" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var disk: Disk = .{ .gpa = testing.allocator };
-    defer disk.deinit();
-    try disk.put("a.txt", "one\n");
-    try disk.put("b.txt", "one\n");
-    const result = try disk.go(arena_state.allocator(),
-        \\edit{path="b.txt", line=1, replace="two"}
-        \\local m = mark{}
-        \\edit{path="a.txt", line=1, replace="two"}
-        \\revert(m)
-        \\error("stop")
-    , true);
-    try expect_has(result.text, "edits in place: b.txt (applied");
 }
 
 // ---- resume
@@ -6933,7 +6781,7 @@ test "codemode stage2a: bare run native fast-path, argv quoting, shell fallback,
     try testing.expect(std.mem.indexOf(u8, denied.text, "policy blocked run") != null);
 }
 
-test "codemode stage2a: help capability search, mcp namespace, and recipes with schema validation" {
+test "codemode stage2a: help capability search and mcp namespace" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -6967,51 +6815,7 @@ test "codemode stage2a: help capability search, mcp namespace, and recipes with 
     try testing.expect(std.mem.indexOf(u8, mcp_res.text, "mcp:mcp__demo__echo") != null);
     try testing.expect(std.mem.indexOf(u8, mcp_res.text, "mcp:mcp__my-srv__ping") != null);
 
-    // 2. recipe.save + list + load + run (happy + schema rejection before execution).
-    const recipe_res = try codemode.run(
-        gpa,
-        arena,
-        disk.catalog(),
-        \\local saved = recipe.save{
-        \\  name="deploy_check",
-        \\  description="Check deploy target readiness",
-        \\  inputs={
-        \\    {name="env", type="string", required=true, description="Target env"},
-        \\    {name="retries", type="integer", required=false, default="2"},
-        \\  },
-        \\  body=[[
-        \\    _G.__recipe_ran = (_G.__recipe_ran or 0) + 1
-        \\    return args.env .. ":" .. tostring(args.retries)
-        \\  ]]
-        \\}
-        \\assert(saved.ok and saved.name == "deploy_check")
-        \\local listed = recipe.list{}
-        \\assert(listed.count == 1 and listed.recipes[1].name == "deploy_check")
-        \\local loaded = recipe.load{name="deploy_check"}
-        \\assert(loaded.name == "deploy_check")
-        \\local ok1 = recipe.run{name="deploy_check", args={env="prod"}}
-        \\assert(ok1 == "prod:2", "expected default retry applied")
-        \\local ok2 = recipe.run{name="deploy_check", args={env="staging", retries=5}}
-        \\assert(ok2 == "staging:5")
-        \\local ran_before = _G.__recipe_ran
-        \\local b1_ok, b1_err = pcall(function()
-        \\  return recipe.run{name="deploy_check", args={}}
-        \\end)
-        \\assert(not b1_ok and tostring(b1_err):find("env", 1, true))
-        \\local b2_ok, b2_err = pcall(function()
-        \\  return recipe.run{name="deploy_check", args={env="prod", retries="oops"}}
-        \\end)
-        \\assert(not b2_ok and tostring(b2_err):find("retries", 1, true))
-        \\assert(_G.__recipe_ran == ran_before, "recipe must not run on schema fail")
-        \\return ok1 .. "|" .. ok2
-    ,
-        .{ .stop = &stop, .io = io, .root = root },
-    );
-    errdefer std.debug.print("recipe err: {s}\n", .{recipe_res.text});
-    try testing.expect(!recipe_res.failed);
-    try testing.expectEqualStrings("prod:2|staging:5", recipe_res.text);
-
-    // 3. help(): empty index, "staged diff", "mcp", and dynamic workspace recipe discovery.
+    // 2. help(): empty index, "staged diff", "mcp", and concat with contract/signature/help.
     const help_res = try codemode.run(
         gpa,
         arena,
@@ -7019,13 +6823,14 @@ test "codemode stage2a: help capability search, mcp namespace, and recipes with 
         \\local idx = help()
         \\assert(idx:find("Capabilities by category:", 1, true))
         \\assert(idx:find("builtin", 1, true) and idx:find("mcp", 1, true))
-        \\assert(idx:find("recipe", 1, true))
         \\local diff_h = help("staged diff")
         \\assert(diff_h:find("git", 1, true))
         \\local mcp_h = help("mcp")
         \\assert(mcp_h:find("mcp.demo.echo", 1, true))
-        \\local rec_h = help("deploy_check")
-        \\assert(rec_h:find("deploy_check", 1, true))
+        \\local c_cat = "c: " .. contract("read") .. " | " .. signature("read")
+        \\local h_cat = c_cat .. " | " .. help("read")
+        \\assert(h_cat:find("read", 1, true))
+        \\assert(c_cat:find("read", 1, true))
         \\return "help-ok"
     ,
         .{ .stop = &stop, .io = io, .root = root },
@@ -7335,252 +7140,11 @@ test "codemode stage2a: wait_loop auto-rewait status indicators and continue{run
     }
 }
 
-const ForgeMockRoute = struct {
-    method: forge_github.HttpMethod,
-    url_suffix: []const u8,
-    response: forge_github.HttpResponse,
-};
-
-const ForgeMockFetcher = struct {
-    routes: []const ForgeMockRoute,
-    calls: u32 = 0,
-
-    fn fetcher(self: *ForgeMockFetcher) forge_github.HttpFetcher {
-        return .{ .context = self, .send_fn = send };
-    }
-
-    fn send(
-        context: *anyopaque,
-        _: std.mem.Allocator,
-        request: forge_github.HttpRequest,
-        _: ?*const forge_github.Token,
-    ) std.mem.Allocator.Error!forge_github.HttpResponse {
-        const self: *ForgeMockFetcher = @ptrCast(@alignCast(context));
-        self.calls += 1;
-        for (self.routes) |route| {
-            if (route.method == request.method and
-                std.mem.endsWith(u8, request.url, route.url_suffix))
-            {
-                return route.response;
-            }
-        }
-        return .{ .status = 404, .body = "{\"message\":\"Not Found\"}" };
-    }
-};
-
-const FORGE_TEST_PR_88_JSON =
-    "{\"number\":88,\"title\":\"Fix scroll jitter\",\"state\":\"open\",\"draft\":false," ++
-    "\"body\":\"Clamp scroll offset\",\"user\":{\"login\":\"alice\"}," ++
-    "\"head\":{\"ref\":\"fix/scroll\",\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}," ++
-    "\"base\":{\"ref\":\"main\"},\"labels\":[{\"name\":\"bug\"}]," ++
-    "\"html_url\":\"https://github.com/acme/widget/pull/88\"}";
-
-const FORGE_TEST_REPLY_JSON =
-    "{\"id\":502,\"in_reply_to_id\":501,\"user\":{\"login\":\"bob\"}," ++
-    "\"path\":\"src/main.zig\",\"line\":10,\"body\":\"fixed\"}";
-
-const FORGE_TEST_ISSUE_42_JSON =
-    "{\"number\":42,\"title\":\"bug\",\"state\":\"open\"," ++
-    "\"body\":\"Details\",\"user\":{\"login\":\"alice\"}," ++
-    "\"labels\":[{\"name\":\"bug\"}]," ++
-    "\"html_url\":\"https://github.com/acme/widget/issues/42\"}";
-
-test "codemode forge: pr{}, pr.reply{}, issue.create{}, and help() run end to end offline" {
-    const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var fake: Fake = .{ .gpa = gpa };
-    defer fake.deinit();
-    var stop: std.atomic.Value(bool) = .init(false);
-
-    var mock: ForgeMockFetcher = .{
-        .routes = &.{
-            .{
-                .method = .GET,
-                .url_suffix = "/repos/acme/widget/pulls/88",
-                .response = .{ .status = 200, .body = FORGE_TEST_PR_88_JSON },
-            },
-            .{
-                .method = .POST,
-                .url_suffix = "/repos/acme/widget/pulls/88/comments/501/replies",
-                .response = .{ .status = 201, .body = FORGE_TEST_REPLY_JSON },
-            },
-            .{
-                .method = .POST,
-                .url_suffix = "/repos/acme/widget/issues",
-                .response = .{ .status = 201, .body = FORGE_TEST_ISSUE_42_JSON },
-            },
-        },
-    };
-
-    const script =
-        \\local p = pr{number=88}
-        \\assert(p.number == 88 and p.title == "Fix scroll jitter")
-        \\local rep = pr.reply{number=88, comment_id=501, body="fixed"}
-        \\assert(rep.id == 502 and rep.body == "fixed")
-        \\local iss = issue.create{title="bug"}
-        \\assert(iss.number == 42 and iss.title == "bug")
-        \\local h_pr = help("pr")
-        \\assert(h_pr:find("pr [builtin]", 1, true) and not h_pr:find("tools.", 1, true))
-        \\local h_issue = help("issue")
-        \\assert(h_issue:find("issue [builtin]", 1, true) and not h_issue:find("tools.", 1, true))
-        \\local h_glossary = help("glossary")
-        \\assert(h_glossary:find("glossary [builtin]", 1, true) and h_glossary:find("qid", 1, true))
-        \\assert(not h_glossary:find("tools.", 1, true))
-        \\local h_rules = help("rules")
-        \\assert(h_rules:find("rules [builtin]", 1, true))
-        \\assert(h_rules:find("When X -> use Y", 1, true))
-        \\assert(not h_rules:find("tools.", 1, true))
-        \\return p.title .. "|" .. rep.body .. "|" .. tostring(iss.number)
-    ;
-
-    const res = try codemode.run(gpa, arena, fake.catalog(), script, .{
-        .stop = &stop,
-        .forge_env = .{
-            .fetcher = mock.fetcher(),
-            .repo_override = .{ .owner = "acme", .name = "widget" },
-            .token_override = "test-token",
-        },
-    });
-    errdefer std.debug.print("forge e2e err: {s}\n", .{res.text});
-    try testing.expect(!res.failed);
-    try testing.expectEqualStrings("Fix scroll jitter|fixed|42", res.text);
-    try testing.expectEqual(@as(u32, 3), mock.calls);
-}
-
-test "codemode forge: denied write policy blocks mutations without fetcher" {
-    const gpa = testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var fake: Fake = .{ .gpa = gpa };
-    defer fake.deinit();
-    var stop: std.atomic.Value(bool) = .init(false);
-
-    const DenyGate = struct {
-        arena: std.mem.Allocator,
-        checks: u32 = 0,
-        last_tool: []const u8 = "",
-        last_args: []const u8 = "",
-
-        fn check(
-            ctx: *anyopaque,
-            _: std.mem.Allocator,
-            name: []const u8,
-            args_json: []const u8,
-            _: u32,
-        ) std.mem.Allocator.Error!codemode.GateCheck {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.checks += 1;
-            self.last_tool = try self.arena.dupe(u8, name);
-            self.last_args = try self.arena.dupe(u8, args_json);
-            return .{ .refused = "denied by read-only policy" };
-        }
-    };
-
-    // 1. Session Gate denying writes blocks pr.merge and issue.close without touching fetcher,
-    // while read-only pr{number=88} still succeeds.
-    {
-        var mock: ForgeMockFetcher = .{
-            .routes = &.{
-                .{
-                    .method = .GET,
-                    .url_suffix = "/repos/acme/widget/pulls/88",
-                    .response = .{ .status = 200, .body = FORGE_TEST_PR_88_JSON },
-                },
-            },
-        };
-        var gate_ctx: DenyGate = .{ .arena = arena };
-        const opts: codemode.Options = .{
-            .stop = &stop,
-            .gate = .{ .context = &gate_ctx, .check = DenyGate.check },
-            .forge_env = .{
-                .fetcher = mock.fetcher(),
-                .repo_override = .{ .owner = "acme", .name = "widget" },
-                .token_override = "test-token",
-            },
-        };
-
-        const merge_res = try codemode.run(
-            gpa,
-            arena,
-            fake.catalog(),
-            "pr.merge{number=88, method=\"squash\"}",
-            opts,
-        );
-        try testing.expect(merge_res.failed);
-        try testing.expect(
-            std.mem.indexOf(u8, merge_res.text, "not permitted by policy") != null,
-        );
-        try testing.expectEqual(@as(u32, 0), mock.calls);
-        try testing.expectEqual(@as(u32, 1), gate_ctx.checks);
-        try testing.expectEqualStrings("bash", gate_ctx.last_tool);
-        try testing.expect(std.mem.indexOf(u8, gate_ctx.last_args, "gh pr merge") != null);
-
-        const close_res = try codemode.run(
-            gpa,
-            arena,
-            fake.catalog(),
-            "issue.close{number=42}",
-            opts,
-        );
-        try testing.expect(close_res.failed);
-        try testing.expect(
-            std.mem.indexOf(u8, close_res.text, "not permitted by policy") != null,
-        );
-        try testing.expectEqual(@as(u32, 0), mock.calls);
-        try testing.expectEqual(@as(u32, 2), gate_ctx.checks);
-        try testing.expect(std.mem.indexOf(u8, gate_ctx.last_args, "gh issue close") != null);
-
-        // Read-only query still works without triggering write gate.
-        const get_res = try codemode.run(
-            gpa,
-            arena,
-            fake.catalog(),
-            "local p = pr{number=88}; return p.title",
-            opts,
-        );
-        try testing.expect(!get_res.failed);
-        try testing.expectEqualStrings("Fix scroll jitter", get_res.text);
-        try testing.expectEqual(@as(u32, 1), mock.calls);
-        try testing.expectEqual(@as(u32, 2), gate_ctx.checks);
-    }
-
-    // 2. Explicit forge_env.allow_write = false also rejects writes without touching fetcher.
-    {
-        var mock: ForgeMockFetcher = .{ .routes = &.{} };
-        const opts: codemode.Options = .{
-            .stop = &stop,
-            .forge_env = .{
-                .fetcher = mock.fetcher(),
-                .repo_override = .{ .owner = "acme", .name = "widget" },
-                .token_override = "test-token",
-                .allow_write = false,
-            },
-        };
-        const res = try codemode.run(
-            gpa,
-            arena,
-            fake.catalog(),
-            "issue.close{number=42}",
-            opts,
-        );
-        try testing.expect(res.failed);
-        try testing.expect(std.mem.indexOf(u8, res.text, "not permitted by policy") != null);
-        try testing.expectEqual(@as(u32, 0), mock.calls);
-    }
-}
-
 test "codemode prefetch: may_have_prefetch_reads recognizes bare read globals" {
     try testing.expect(codemode.may_have_prefetch_reads("read{path=\"src/a.zig\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("grep{pattern=\"foo\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("query{from=\"files\"}"));
     try testing.expect(codemode.may_have_prefetch_reads("git{hunks=true}"));
-    try testing.expect(codemode.may_have_prefetch_reads("pr{number=88}"));
-    try testing.expect(codemode.may_have_prefetch_reads("issue{number=42}"));
     try testing.expect(codemode.may_have_prefetch_reads("read{path=\"src/a.zig\"}"));
     try testing.expect(!codemode.may_have_prefetch_reads("local x = 1 + 2; return x"));
 }
@@ -8805,14 +8369,6 @@ test "codemode write: append adds to EOF and creates a missing file" {
     try testing.expect(std.mem.find(u8, r2.text, "Created sub/new.txt") != null);
     try tree.expect_text("hello\n", "text(read{path='sub/new.txt', whole=true})");
 
-    // Structured write with append produces patch and revert works
-    const r3 = try tree.run(
-        "local w=write({path='notes.txt', append='third\\n'},{structured=true}); " ++
-            "w:revert(); text(read{path='notes.txt', whole=true})",
-    );
-    try testing.expect(!r3.is_error);
-    try testing.expect(std.mem.startsWith(u8, r3.text, "first\nsecond\n"));
-
     // Invalid combinations fail cleanly
     for ([_][]const u8{
         "write{path='notes.txt'}",
@@ -9522,7 +9078,7 @@ test "codemode edit: unified edit separates string expect from count and takes a
     try expect_has(fail_res.text, "fail-ok");
 }
 
-test "codemode expect: http, recipe, and namespaces honor expect/always and check keys" {
+test "codemode expect: http and namespaces honor expect/always and check keys" {
     var tree: GrepTree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -9535,24 +9091,6 @@ test "codemode expect: http, recipe, and namespaces honor expect/always and chec
     );
     try testing.expect(!http_res.is_error);
     try expect_has(http_res.text, "http-ok");
-
-    // V-12 / D-03: recipe.run takes `inputs`, rejects unknown keys, and honors expect="any".
-    const recipe_res = try tree.run(
-        \\local saved = recipe.save{
-        \\  name="greet",
-        \\  description="say hi",
-        \\  inputs={{name="who", type="string", required=true}},
-        \\  body="return 'hi ' .. args.who",
-        \\  expect="ok",
-        \\}
-        \\local ran = recipe.run{name="greet", inputs={who="world"}, always=true}
-        \\assert(tostring(ran):find("hi world", 1, true) ~= nil, tostring(ran))
-        \\local bad = recipe.run{name="greet", bogus=1, expect="any"}
-        \\assert(tostring(bad):find("unknown field bogus", 1, true) ~= nil, tostring(bad))
-        \\return "recipe-ok"
-    );
-    try testing.expect(!recipe_res.is_error);
-    try expect_has(recipe_res.text, "recipe-ok");
 
     // D-03: subagent.*, agent.*, workflow.* honor expect="any" and always=true.
     const ns_res = try tree.run(

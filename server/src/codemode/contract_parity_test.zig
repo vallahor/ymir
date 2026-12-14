@@ -1,7 +1,7 @@
 //! Permanent mechanical parity tests locking codemode's model-visible surface
 //! (`description.zig`, `help.zig`, `capability_search.zig`, `hint.zig`, `static_check.zig`)
 //! against the live Lua/Zig runtime (`codemode.zig`, `helpers.zig`, `git/ops.zig`,
-//! `forge_helpers.zig`, `unified_*.zig`, `subagent/input_check.zig`, `query_sql.zig`).
+//! `unified_*.zig`, `subagent/input_check.zig`, `query_sql.zig`).
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -19,7 +19,6 @@ const resume_mod = @import("resume.zig");
 const unified_read = @import("unified_read.zig");
 const unified_edit = @import("unified_edit.zig");
 const unified_grep = @import("unified_grep.zig");
-const forge_helpers = @import("forge_helpers.zig");
 const git_report = @import("git_report.zig");
 const git_ops = @import("../git/ops.zig");
 const harness_catalog = @import("../harness/catalog.zig");
@@ -160,7 +159,7 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  contract=true, outcome=true, store=true, load=true, me=true, parent=true,
         \\  siblings=true, re=true, json=true, console=true, subagent=true, agent=true,
         \\}
-        \\local namespaces = { "git", "pr", "issue", "subagent", "agent", "workflow", "recipe" }
+        \\local namespaces = { "git", "subagent", "agent", "workflow" }
         \\local checked = 0
         \\local fails = {}
         \\local function verify(name, allow_unknown_args)
@@ -267,16 +266,6 @@ test "contract parity 2: description.zig matches runtime verbs, signatures, and 
         errdefer std.debug.print("git verb missing from description.zig: {s}\n", .{name});
         try testing.expect(std.mem.find(u8, main_text, name) != null);
     }
-    for (std.enums.values(forge_helpers.PrVerb)) |v| {
-        const name = @tagName(v);
-        errdefer std.debug.print("pr verb missing from description.zig: {s}\n", .{name});
-        try testing.expect(std.mem.find(u8, main_text, name) != null);
-    }
-    for (std.enums.values(forge_helpers.IssueVerb)) |v| {
-        const name = @tagName(v);
-        errdefer std.debug.print("issue verb missing from description.zig: {s}\n", .{name});
-        try testing.expect(std.mem.find(u8, main_text, name) != null);
-    }
     for (std.enums.values(subagent_module.Verb)) |v| {
         const name = @tagName(v);
         errdefer std.debug.print("subagent verb missing from description.zig: {s}\n", .{name});
@@ -291,9 +280,6 @@ test "contract parity 2: description.zig matches runtime verbs, signatures, and 
         const name = @tagName(v);
         errdefer std.debug.print("workflow verb missing from description.zig: {s}\n", .{name});
         try testing.expect(std.mem.find(u8, main_text, name) != null);
-    }
-    for ([_][]const u8{"recipe.list|save|load|run"}) |r| {
-        try testing.expect(std.mem.find(u8, main_text, r) != null);
     }
 
     // Concrete Lua examples shown in description.zig must parse and pass static_check.
@@ -559,12 +545,11 @@ test "contract parity 6: callable globals and namespace verbs accept expect=any 
         \\  text=true, print=true, fmt=true, pick=true, lines=true, signature=true,
         \\  contract=true, help=true, outcome=true, store=true, load=true,
         \\  me=true, parent=true, siblings=true, re=true, json=true, console=true,
-        \\  -- standalone whole-script forms & mark/revert/stat/disk_free/non-table tools
+        \\  -- standalone whole-script forms & stat/disk_free/non-table tools
         \\  continue=true, resume=true, bash=true, find=true, git_state=true,
         \\  -- side-effectful/wait helpers tested via pcall safely without blocking
         \\  wait=true, wait_for=true, gate=true, steps=true, tests=true, headless=true,
         \\  procs=true, stacks=true, remove=true, disk=true, disk_free=true, stat=true,
-        \\  mark=true, revert=true,
         \\}
         \\local checked = 0
         \\local function probe(name, fn_val)
@@ -576,7 +561,7 @@ test "contract parity 6: callable globals and namespace verbs accept expect=any 
         \\  assert(s:find("unknown field \"always\"", 1, true) == nil, name .. " rejected always: " .. s)
         \\  checked = checked + 1
         \\end
-        \\local namespaces = { "git", "pr", "issue", "subagent", "agent", "workflow", "recipe" }
+        \\local namespaces = { "git", "subagent", "agent", "workflow" }
         \\for _, ns in ipairs(namespaces) do
         \\  local tbl = _G[ns]
         \\  for k, v in pairs(tbl) do

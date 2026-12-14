@@ -103,6 +103,5 @@ pub fn compact_ref(arena: Allocator, kind: Lookup, name: []const u8) Allocator.E
 
 test {
     _ = @import("capability_search.zig");
-    _ = @import("recipes.zig");
     _ = @import("http_egress.zig");
 }

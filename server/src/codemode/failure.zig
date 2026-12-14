@@ -45,7 +45,6 @@ const READS: std.EnumSet(Helper) = .initMany(
         .subagent_status,
         .db,
         .transcript,
-        .decisions,
     },
 );
 
@@ -419,10 +418,10 @@ const Walk = struct {
                 if (callee.a != 0) return .write;
                 const name = ast.name_text(callee.name);
                 if (PURE_GLOBALS.has(name)) return .none;
-                const Builtin = enum { read, grep, load, help, write, edit, run, revert };
+                const Builtin = enum { read, grep, load, help, write, edit, run };
                 if (std.meta.stringToEnum(Builtin, name)) |builtin| return switch (builtin) {
                     .read, .grep, .load, .help => .read,
-                    .write, .edit, .run, .revert => .write,
+                    .write, .edit, .run => .write,
                 };
                 if (std.meta.stringToEnum(Helper, name)) |helper| {
                     if (trace_module.ENTRIES.contains(helper)) return .write;
@@ -781,9 +780,8 @@ const SITE_TEXT_KEPT: usize = 97;
 
 /// Bare globals and helpers that make one call each: a site of their own name.
 const ONE_CALL = std.StaticStringMap(void).initComptime(.{
-    .{"read"},  .{"write"},    .{"edit"},      .{"grep"}, .{"run"},
-    .{"query"}, .{"git"},      .{"skill"},     .{"http"}, .{"pr"},
-    .{"issue"}, .{"ask_user"}, .{"decisions"},
+    .{"read"},  .{"write"}, .{"edit"},  .{"grep"}, .{"run"},
+    .{"query"}, .{"git"},   .{"skill"}, .{"http"}, .{"ask_user"},
 });
 /// The words after which the order of the calls cannot be told from the source: a branch, a
 /// loop, a function, or a helper that makes many calls.

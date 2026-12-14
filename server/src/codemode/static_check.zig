@@ -14,7 +14,6 @@ const ast_module = @import("../lua/ast.zig");
 const Ast = ast_module.Ast;
 const NodeId = ast_module.NodeId;
 const helpers = @import("helpers.zig");
-const forge_helpers = @import("forge_helpers.zig");
 const git_ops = @import("../git/ops.zig");
 const unified_read = @import("unified_read.zig");
 const tool_fields = @import("tool_fields.zig");
@@ -273,17 +272,6 @@ fn call_problems(
     if (callee.kind != .global) return;
     const name = tree.name_text(callee.name);
     if (defined.has(name)) return;
-    if (std.meta.stringToEnum(ForgeGlobal, name)) |forge_global| {
-        return check_forge_direct_call(
-            arena,
-            tree,
-            node,
-            line,
-            forge_global,
-            positions,
-            problems,
-        );
-    }
     if (helpers.helper_of(name)) |helper| {
         if (try literal_fields(arena, tree, node)) |fields| {
             if ((helper == .plan or helper == .msg) and has_field(fields, "action")) {
@@ -875,24 +863,6 @@ fn wrong_type(want: SchemaType, got: LiteralType) bool {
     };
 }
 
-const ForgeGlobal = enum { pr, issue };
-
-fn pr_allowed_fields(verb: forge_helpers.PrVerb) []const []const u8 {
-    return verb.allowed_fields();
-}
-
-fn issue_allowed_fields(verb: forge_helpers.IssueVerb) []const []const u8 {
-    return verb.allowed_fields();
-}
-
-const PR_DIRECT_UNION_FIELDS = [_][]const u8{
-    "number", "pr", "query", "state", "limit", "page", "repo",
-};
-
-const ISSUE_DIRECT_UNION_FIELDS = [_][]const u8{
-    "number", "issue", "query", "state", "labels", "limit", "page", "repo",
-};
-
 const SubagentManageVerb = enum {
     list,
     status,
@@ -913,7 +883,7 @@ const SubagentManageVerb = enum {
     }
 };
 
-const NamespaceGlobal = enum { pr, issue, subagent, git };
+const NamespaceGlobal = enum { subagent, git };
 
 fn check_namespace_verb_call(
     arena: Allocator,
@@ -960,146 +930,8 @@ fn check_namespace_verb_call(
             );
             return;
         },
-        .pr, .issue => {},
     }
-
-    const forge_global: ForgeGlobal = switch (ns) {
-        .pr => .pr,
-        .issue => .issue,
-        else => unreachable,
-    };
-    const allowed: []const []const u8 = switch (forge_global) {
-        .pr => blk: {
-            const verb = std.meta.stringToEnum(forge_helpers.PrVerb, verb_name) orelse {
-                const prefix = try positions.prefix(arena, line, display);
-                var valid_verbs: [std.enums.values(forge_helpers.PrVerb).len][]const u8 = undefined;
-                for (std.enums.values(forge_helpers.PrVerb), 0..) |v, i| valid_verbs[i] = v.name();
-                try problems.append(arena, try arena.print(
-                    "{s}pr: unknown verb {s}; verbs: {s}",
-                    .{ prefix, verb_name, try std.mem.join(arena, ", ", &valid_verbs) },
-                ));
-                return;
-            };
-            break :blk pr_allowed_fields(verb);
-        },
-        .issue => blk: {
-            const verb = std.meta.stringToEnum(forge_helpers.IssueVerb, verb_name) orelse {
-                const prefix = try positions.prefix(arena, line, display);
-                var valid_verbs: [std.enums.values(forge_helpers.IssueVerb).len][]const u8 =
-                    undefined;
-                for (std.enums.values(forge_helpers.IssueVerb), 0..) |v, i| {
-                    valid_verbs[i] = v.name();
-                }
-                try problems.append(arena, try arena.print(
-                    "{s}issue: unknown verb {s}; verbs: {s}",
-                    .{ prefix, verb_name, try std.mem.join(arena, ", ", &valid_verbs) },
-                ));
-                return;
-            };
-            break :blk issue_allowed_fields(verb);
-        },
-    };
-    const fields = try literal_fields(arena, tree, call) orelse return;
-    try check_forge_fields(arena, display, fields, allowed, line, positions, problems);
 }
-
-fn check_forge_direct_call(
-    arena: Allocator,
-    tree: *const Ast,
-    call: ast_module.Full,
-    line: u32,
-    forge_global: ForgeGlobal,
-    positions: *Positions,
-    problems: *std.ArrayList([]const u8),
-) Allocator.Error!void {
-    const fields = try literal_fields(arena, tree, call) orelse return;
-    const alt_key: []const u8 = switch (forge_global) {
-        .pr => "pr",
-        .issue => "issue",
-    };
-    const Discriminator = enum { number, pr, issue, query };
-    const kinds = tree.nodes.items(.kind);
-    var lit_id = false;
-    var lit_query = false;
-    var any_disc = false;
-    for (fields) |field| {
-        const disc = std.meta.stringToEnum(Discriminator, field.key) orelse continue;
-        const is_id = switch (disc) {
-            .number => true,
-            .pr => forge_global == .pr,
-            .issue => forge_global == .issue,
-            .query => false,
-        };
-        const is_query = disc == .query;
-        if (!is_id and !is_query) continue;
-        any_disc = true;
-        if (literal_type(kinds[field.value]) != null) {
-            if (is_id) lit_id = true;
-            if (is_query) lit_query = true;
-        }
-    }
-    const name = @tagName(forge_global);
-    if (lit_id and lit_query) {
-        const prefix = try positions.prefix(arena, line, name);
-        try problems.append(arena, try arena.print(
-            "{s}{s}: pass either number/{s} or query, not both",
-            .{ prefix, name, alt_key },
-        ));
-        return;
-    }
-    const allowed: []const []const u8 = switch (forge_global) {
-        .pr => if (lit_id)
-            pr_allowed_fields(.get)
-        else if (lit_query)
-            pr_allowed_fields(.search)
-        else if (any_disc)
-            &PR_DIRECT_UNION_FIELDS
-        else
-            pr_allowed_fields(.list),
-        .issue => if (lit_id)
-            issue_allowed_fields(.get)
-        else if (lit_query)
-            issue_allowed_fields(.search)
-        else if (any_disc)
-            &ISSUE_DIRECT_UNION_FIELDS
-        else
-            issue_allowed_fields(.list),
-    };
-    try check_forge_fields(arena, name, fields, allowed, line, positions, problems);
-}
-
-fn check_forge_fields(
-    arena: Allocator,
-    display: []const u8,
-    fields: []const Field,
-    allowed: []const []const u8,
-    line: u32,
-    positions: *Positions,
-    problems: *std.ArrayList([]const u8),
-) Allocator.Error!void {
-    var unknown: std.ArrayList([]const u8) = .empty;
-    for (fields) |field| {
-        if (tool_fields.is_option(field.key)) continue;
-        if (!contains(allowed, field.key)) try unknown.append(arena, field.key);
-    }
-    if (unknown.items.len == 0) return;
-    std.mem.sort([]const u8, unknown.items, {}, text_less);
-    var parts: std.ArrayList([]const u8) = .empty;
-    for (unknown.items) |k| {
-        try parts.append(arena, try std.mem.concat(arena, u8, &.{ "unknown field ", k }));
-    }
-    const prefix = try positions.prefix(arena, line, display);
-    try problems.append(arena, try arena.print(
-        "{s}{s}: {s}; fields: {s}",
-        .{
-            prefix,
-            display,
-            try std.mem.join(arena, "; ", parts.items),
-            try std.mem.join(arena, ", ", allowed),
-        },
-    ));
-}
-
 fn check_git_verb_fields(
     arena: Allocator,
     tree: *const Ast,
@@ -1521,87 +1353,6 @@ test "codemode static check: bare globals validate required fields, types, and o
     );
 }
 
-test "codemode static check: pr and issue direct and sub-verb calls" {
-    var parser: Parser = undefined;
-    parser.init(testing.allocator);
-    defer parser.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    // Valid direct and sub-verb calls pass without false positives.
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        try check_source(
-            arena,
-            &parser,
-            "pr() pr{} pr{number=88} pr{pr='#88', repo='acme/widget'} " ++
-                "pr{query='scroll', state='open'} pr{state='open', limit=10} " ++
-                "pr.create{title='Fix', head='feat', base='main'} " ++
-                "pr.reply{number=88, comment_id=501, body='Fixed'} " ++
-                "pr.merge{number=88, method='squash'} " ++
-                "issue() issue{} issue{number=42} issue{query='crash', limit=5} " ++
-                "issue.create{title='Bug', labels={'bug'}} " ++
-                "issue.edit{number=42, state_reason='completed'} " ++
-                "issue.close{number=42}",
-        ),
-    );
-
-    // Unknown verbs are refused cleanly.
-    try testing.expect(std.mem.indexOf(
-        u8,
-        (try check_source(arena, &parser, "pr.approve{number=88}")).?,
-        "pr: unknown verb approve; verbs: ",
-    ) != null);
-    try testing.expect(std.mem.indexOf(
-        u8,
-        (try check_source(arena, &parser, "issue.merge{number=42}")).?,
-        "issue: unknown verb merge; verbs: ",
-    ) != null);
-
-    // Unknown fields on direct and sub-verb calls are caught cleanly.
-    try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: pr: unknown field bogus; fields: number, pr, repo",
-        (try check_source(arena, &parser, "pr{number=88, bogus=1}")).?,
-    );
-    try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: pr.reply: unknown field extra; " ++
-            "fields: number, pr, comment_id, body, repo",
-        (try check_source(
-            arena,
-            &parser,
-            "pr.reply{number=88, comment_id=1, body='ok', extra=true}",
-        )).?,
-    );
-    try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: issue.create: unknown field bogus; " ++
-            "fields: title, body, labels, assignees, repo",
-        (try check_source(arena, &parser, "issue.create{title='Bug', bogus=1}")).?,
-    );
-
-    // Conflicting number + query on direct pr{} / issue{} is rejected.
-    try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: pr: pass either number/pr or query, not both",
-        (try check_source(arena, &parser, "pr{number=88, query='scroll'}")).?,
-    );
-    try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: issue: pass either number/issue or query, not both",
-        (try check_source(arena, &parser, "issue{issue='#42', query='crash'}")).?,
-    );
-
-    // Local shadowing and pcall skip forge static checks.
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        try check_source(
-            arena,
-            &parser,
-            "local pr = { approve = function(t) return t end } pr.approve{bogus=1} " ++
-                "local issue = function(t) return t end issue{bogus=1} " ++
-                "pcall(function() pr.bogus{x=1} end)",
-        ),
-    );
-}
-
 test "codemode static check: lane1 region table, grep/read parity, and revived aliases" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1654,19 +1405,15 @@ test "codemode static check: lane1 region table, grep/read parity, and revived a
     try testing.expect(std.meta.stringToEnum(BareGrepField, "body") != null);
     try testing.expect(std.meta.stringToEnum(BareGrepField, "literal") != null);
 
-    // D-03 / V-04: pr/issue aliases and expect/always options pass static_check.
+    // V-04: expect/always options pass static_check.
     try testing.expectEqual(
         @as(?[]const u8, null),
         try check_source(
             arena,
             &parser,
-            "pr.diff{pr=42, expect='any', always=true} " ++
-                "pr.checks{pr=42} " ++
-                "issue.comment{issue=7, body='ok', expect='any'} " ++
-                "procs{match='zig', always=true}",
+            "procs{match='zig', always=true}",
         ),
     );
-
     // V-01..V-10: all revived runtime aliases pass static_check.
     try testing.expectEqual(
         @as(?[]const u8, null),

@@ -191,7 +191,7 @@ pub fn classify_ops(ops: []const NestedOp) PayloadKind {
             .mcp => return .code,
             .native => |kind| switch (kind) {
                 .test_run => saw_raw = true,
-                .git_state, .skill, .checkpoint, .rewind => return .code,
+                .git_state, .skill => return .code,
             },
             .helper, .subagent, .other => return .code,
         }
