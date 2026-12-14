@@ -8,6 +8,7 @@
 //! is `cut`), and the bytes before `from` are look-behind only.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -136,6 +137,24 @@ const OPEN_OTHERS = [_]Open{
 const ENV_WORDS = [_][]const u8{ "TOKEN", "SECRET", "KEY", "PASSWORD" };
 /// The most lines of an env file that are read; the lines after it give no values.
 pub const ENV_LINES_MAX: usize = 4096;
+/// Header line marking a DPAPI-protected env file written on Windows.
+pub const ENV_FILE_PROTECTED_HEADER = "# ymir-env-dpapi-v1\n";
+const ENV_FILE_PROTECTED_HEADER_CRLF = "# ymir-env-dpapi-v1\r\n";
+
+/// Storage representation of a secret env file.
+pub const EnvStorage = enum {
+    plain,
+    dpapi_v1,
+};
+
+pub const EnvFileError = error{
+    OutOfMemory,
+    FileSystem,
+    AccessDenied,
+    InvalidFormat,
+    ProtectionFailed,
+    UnsupportedProtection,
+};
 /// The most bytes of a granted secret file that gives tokens; a larger file gives none.
 pub const GRANTED_FILE_MAX: usize = 64 << 10;
 /// The fewest bytes of a granted secret file's token.
@@ -298,10 +317,48 @@ pub const Known = struct {
         }
     }
 
-    /// The variables of ymir's env file `text` as `of_environ` picks them. A line is
-    /// `NAME=value`, with an optional `export ` before it and one pair of quotes around the
-    /// value; a blank line, a `#` comment or a line with no `=` gives nothing.
+    /// The variables of ymir's env file `text` as `of_environ` picks them. Transparently
+    /// decodes DPAPI-protected env files on Windows. A plain line is `NAME=value`, with an
+    /// optional `export ` before it and one pair of quotes around the value; a blank line, a `#`
+    /// comment or a line with no `=` gives nothing.
     pub fn add_env_text(known: *Known, gpa: Allocator, text: []const u8) Allocator.Error!void {
+        switch (detect_env_storage(text)) {
+            .plain => try known.add_env_lines(gpa, text),
+            .dpapi_v1 => {
+                const plain = unprotect_env_bytes(gpa, text) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidFormat,
+                    error.ProtectionFailed,
+                    error.UnsupportedProtection,
+                    => return,
+                };
+                defer {
+                    std.crypto.secureZero(u8, plain);
+                    gpa.free(plain);
+                }
+                try known.add_env_lines(gpa, plain);
+            },
+        }
+    }
+
+    /// Reads an env file from `path` (transparently decrypting protected Windows files), loads
+    /// its secret entries, and wipes the decrypted buffer before returning.
+    pub fn add_env_file(
+        known: *Known,
+        gpa: Allocator,
+        io: std.Io,
+        path: []const u8,
+        max_bytes: usize,
+    ) EnvFileError!void {
+        const plain = try read_env_file(gpa, io, path, max_bytes);
+        defer {
+            std.crypto.secureZero(u8, plain);
+            gpa.free(plain);
+        }
+        try known.add_env_lines(gpa, plain);
+    }
+
+    fn add_env_lines(known: *Known, gpa: Allocator, text: []const u8) Allocator.Error!void {
         var lines = std.mem.splitScalar(u8, text, '\n');
         var count: usize = 0;
         while (lines.next()) |line| : (count += 1) {
@@ -375,6 +432,385 @@ pub fn env_entry(line: []const u8) ?EnvEntry {
         value = value[1 .. value.len - 1];
     return .{ .name = key, .value = value };
 }
+
+var env_tmp_seq: std.atomic.Value(u64) = .init(0);
+
+/// Detects whether raw env-file bytes are plain text or DPAPI-protected.
+pub fn detect_env_storage(bytes: []const u8) EnvStorage {
+    if (std.mem.startsWith(u8, bytes, ENV_FILE_PROTECTED_HEADER) or
+        std.mem.startsWith(u8, bytes, ENV_FILE_PROTECTED_HEADER_CRLF))
+    {
+        return .dpapi_v1;
+    }
+    return .plain;
+}
+
+/// Formats `ciphertext` into the versioned protected env-file envelope.
+pub fn encode_protected_envelope(
+    allocator: Allocator,
+    ciphertext: []const u8,
+) Allocator.Error![]u8 {
+    const encoded_len = std.base64.standard.Encoder.calcSize(ciphertext.len);
+    const out = try allocator.alloc(u8, ENV_FILE_PROTECTED_HEADER.len + encoded_len + 1);
+    @memcpy(out[0..ENV_FILE_PROTECTED_HEADER.len], ENV_FILE_PROTECTED_HEADER);
+    _ = std.base64.standard.Encoder.encode(
+        out[ENV_FILE_PROTECTED_HEADER.len..][0..encoded_len],
+        ciphertext,
+    );
+    out[out.len - 1] = '\n';
+    return out;
+}
+
+/// Extracts raw ciphertext bytes from a versioned protected env-file envelope.
+pub fn decode_protected_envelope(
+    allocator: Allocator,
+    raw: []const u8,
+) (Allocator.Error || error{InvalidFormat})![]u8 {
+    const body_raw = if (std.mem.startsWith(u8, raw, ENV_FILE_PROTECTED_HEADER))
+        raw[ENV_FILE_PROTECTED_HEADER.len..]
+    else if (std.mem.startsWith(u8, raw, ENV_FILE_PROTECTED_HEADER_CRLF))
+        raw[ENV_FILE_PROTECTED_HEADER_CRLF.len..]
+    else
+        return error.InvalidFormat;
+    const body = std.mem.trim(u8, body_raw, " \t\r\n");
+    if (body.len == 0) return error.InvalidFormat;
+    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(body) catch
+        return error.InvalidFormat;
+    const out = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(out);
+    std.base64.standard.Decoder.decode(out, body) catch return error.InvalidFormat;
+    return out;
+}
+
+/// Encodes `plaintext` for on-disk env storage: DPAPI-encrypted envelope on Windows, plain copy
+/// on POSIX (where file permissions enforce `0o600` owner-only access).
+pub fn protect_env_bytes(
+    allocator: Allocator,
+    plaintext: []const u8,
+) (Allocator.Error || error{ProtectionFailed})![]u8 {
+    if (builtin.os.tag == .windows) {
+        const cipher = try win_env.dpapi_protect(allocator, plaintext);
+        defer {
+            std.crypto.secureZero(u8, cipher);
+            allocator.free(cipher);
+        }
+        return encode_protected_envelope(allocator, cipher);
+    }
+    return allocator.dupe(u8, plaintext);
+}
+
+/// Decodes raw env-file bytes back to plaintext, transparently handling plain and protected forms.
+pub fn unprotect_env_bytes(
+    allocator: Allocator,
+    raw: []const u8,
+) (Allocator.Error || error{ InvalidFormat, ProtectionFailed, UnsupportedProtection })![]u8 {
+    switch (detect_env_storage(raw)) {
+        .plain => return allocator.dupe(u8, raw),
+        .dpapi_v1 => {
+            const cipher = try decode_protected_envelope(allocator, raw);
+            defer {
+                std.crypto.secureZero(u8, cipher);
+                allocator.free(cipher);
+            }
+            if (builtin.os.tag == .windows) {
+                return win_env.dpapi_unprotect(allocator, cipher);
+            }
+            return error.UnsupportedProtection;
+        },
+    }
+}
+
+/// Writes a secret env file atomically with platform-hardened storage:
+/// - Windows: DPAPI current-user encryption plus a protected user-only DACL
+///   (`D:P(A;;FA;;;<user SID>)`) on the created file before atomic replacement.
+/// - POSIX: exclusive temporary file created with mode `0o600` and renamed atomically.
+pub fn write_env_file(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    plaintext: []const u8,
+) EnvFileError!void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |folder| {
+        if (folder.len > 0) cwd.createDirPath(io, folder) catch return error.FileSystem;
+    }
+    const payload = protect_env_bytes(allocator, plaintext) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ProtectionFailed => return error.ProtectionFailed,
+    };
+    defer {
+        std.crypto.secureZero(u8, payload);
+        allocator.free(payload);
+    }
+    const folder = std.fs.path.dirname(path) orelse ".";
+    const now = std.Io.Timestamp.now(io, .real).nanoseconds;
+    const seq = env_tmp_seq.fetchAdd(1, .monotonic);
+    const tmp_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/.ymir-secret-env-{d}-{d}-{d}.tmp",
+        .{ folder, env_process_id(), now, seq },
+    );
+    defer allocator.free(tmp_path);
+
+    if (builtin.os.tag == .windows) {
+        try win_env.write_private_atomic(io, tmp_path, path, payload);
+        return;
+    }
+
+    const file = cwd.createFile(io, tmp_path, .{
+        .exclusive = true,
+        .permissions = .fromMode(0o600),
+    }) catch |err| return switch (err) {
+        error.AccessDenied => error.AccessDenied,
+        else => error.FileSystem,
+    };
+    errdefer cwd.deleteFile(io, tmp_path) catch |err| std.log.warn(
+        "secret_mask: failed to remove temporary env file: {t}",
+        .{err},
+    );
+    {
+        defer file.close(io);
+        file.writeStreamingAll(io, payload) catch return error.FileSystem;
+    }
+    cwd.rename(tmp_path, cwd, path, io) catch |err| return switch (err) {
+        error.AccessDenied => error.AccessDenied,
+        else => error.FileSystem,
+    };
+}
+
+/// Reads an env file up to `max_bytes` and transparently returns its plaintext contents.
+pub fn read_env_file(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    max_bytes: usize,
+) EnvFileError![]u8 {
+    const raw = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        allocator,
+        .limited(max_bytes),
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AccessDenied => error.AccessDenied,
+        else => error.FileSystem,
+    };
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    return unprotect_env_bytes(allocator, raw);
+}
+
+fn env_process_id() u32 {
+    if (builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
+    return @intCast(std.c.getpid());
+}
+
+const win_env = if (builtin.os.tag == .windows) struct {
+    const win32 = @import("../loop/win32.zig");
+    const named_pipe = @import("../loop/named_pipe.zig");
+
+    const PATH_UNITS_MAX: usize = 32767;
+    const CRYPTPROTECT_UI_FORBIDDEN: win32.DWORD = 0x1;
+    const CREATE_NEW: win32.DWORD = 1;
+    const FILE_ATTRIBUTE_NORMAL: win32.DWORD = 0x80;
+    const MOVEFILE_REPLACE_EXISTING: win32.DWORD = 0x1;
+
+    const DataBlob = extern struct {
+        cbData: win32.DWORD,
+        pbData: ?[*]u8,
+    };
+
+    extern "crypt32" fn CryptProtectData(
+        pDataIn: *const DataBlob,
+        szDataDescr: ?[*:0]const win32.WCHAR,
+        pOptionalEntropy: ?*const DataBlob,
+        pvReserved: ?*anyopaque,
+        pPromptStruct: ?*anyopaque,
+        dwFlags: win32.DWORD,
+        pDataOut: *DataBlob,
+    ) callconv(.winapi) win32.BOOL;
+
+    extern "crypt32" fn CryptUnprotectData(
+        pDataIn: *const DataBlob,
+        ppszDataDescr: ?*?[*:0]win32.WCHAR,
+        pOptionalEntropy: ?*const DataBlob,
+        pvReserved: ?*anyopaque,
+        pPromptStruct: ?*anyopaque,
+        dwFlags: win32.DWORD,
+        pDataOut: *DataBlob,
+    ) callconv(.winapi) win32.BOOL;
+
+    extern "kernel32" fn MoveFileExW(
+        lpExistingFileName: [*:0]const win32.WCHAR,
+        lpNewFileName: [*:0]const win32.WCHAR,
+        dwFlags: win32.DWORD,
+    ) callconv(.winapi) win32.BOOL;
+
+    fn dpapi_protect(
+        allocator: Allocator,
+        plaintext: []const u8,
+    ) (Allocator.Error || error{ProtectionFailed})![]u8 {
+        if (plaintext.len > std.math.maxInt(win32.DWORD)) return error.ProtectionFailed;
+        var empty: [1]u8 = .{0};
+        const in_blob: DataBlob = .{
+            .cbData = @intCast(plaintext.len),
+            .pbData = if (plaintext.len == 0) &empty else @constCast(plaintext.ptr),
+        };
+        var out_blob: DataBlob = .{ .cbData = 0, .pbData = null };
+        if (CryptProtectData(
+            &in_blob,
+            null,
+            null,
+            null,
+            null,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &out_blob,
+        ) == 0) {
+            return error.ProtectionFailed;
+        }
+        const raw_ptr = out_blob.pbData orelse return error.ProtectionFailed;
+        const raw = raw_ptr[0..out_blob.cbData];
+        defer {
+            std.crypto.secureZero(u8, raw);
+            _ = win32.LocalFree(raw_ptr);
+        }
+        return allocator.dupe(u8, raw);
+    }
+
+    fn dpapi_unprotect(
+        allocator: Allocator,
+        ciphertext: []const u8,
+    ) (Allocator.Error || error{ProtectionFailed})![]u8 {
+        if (ciphertext.len == 0 or ciphertext.len > std.math.maxInt(win32.DWORD)) {
+            return error.ProtectionFailed;
+        }
+        const in_blob: DataBlob = .{
+            .cbData = @intCast(ciphertext.len),
+            .pbData = @constCast(ciphertext.ptr),
+        };
+        var out_blob: DataBlob = .{ .cbData = 0, .pbData = null };
+        if (CryptUnprotectData(
+            &in_blob,
+            null,
+            null,
+            null,
+            null,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &out_blob,
+        ) == 0) {
+            return error.ProtectionFailed;
+        }
+        const raw_ptr = out_blob.pbData orelse return error.ProtectionFailed;
+        const raw = raw_ptr[0..out_blob.cbData];
+        defer {
+            std.crypto.secureZero(u8, raw);
+            _ = win32.LocalFree(raw_ptr);
+        }
+        return allocator.dupe(u8, raw);
+    }
+
+    fn to_wide(buf: *[PATH_UNITS_MAX + 1]u16, path: []const u8) error{FileSystem}![:0]const u16 {
+        if (path.len > PATH_UNITS_MAX) return error.FileSystem;
+        const units = std.unicode.wtf8ToWtf16Le(buf[0..PATH_UNITS_MAX], path) catch
+            return error.FileSystem;
+        buf[units] = 0;
+        return buf[0..units :0];
+    }
+
+    fn write_private_atomic(
+        io: std.Io,
+        tmp_path: []const u8,
+        dest_path: []const u8,
+        payload: []const u8,
+    ) EnvFileError!void {
+        var user: named_pipe.TokenUser = .{};
+        named_pipe.process_user(win32.GetCurrentProcess(), &user) catch
+            return error.ProtectionFailed;
+        var sid_text: ?[*:0]u16 = null;
+        if (win32.ConvertSidToStringSidW(user.sid(), &sid_text) == 0) {
+            return error.ProtectionFailed;
+        }
+        defer _ = win32.LocalFree(sid_text);
+        const sid = std.mem.span(sid_text.?);
+        if (sid.len > named_pipe.SID_TEXT_MAX) return error.ProtectionFailed;
+        const prefix = std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;;FA;;;");
+        var sddl: [prefix.len + named_pipe.SID_TEXT_MAX + 2]u16 = undefined;
+        @memcpy(sddl[0..prefix.len], prefix);
+        @memcpy(sddl[prefix.len..][0..sid.len], sid);
+        sddl[prefix.len + sid.len] = ')';
+        sddl[prefix.len + sid.len + 1] = 0;
+
+        var descriptor: ?*anyopaque = null;
+        if (win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl[0 .. prefix.len + sid.len + 1 :0],
+            win32.SDDL_REVISION_1,
+            &descriptor,
+            null,
+        ) == 0) {
+            return error.ProtectionFailed;
+        }
+        defer _ = win32.LocalFree(descriptor);
+
+        var attributes: win32.SECURITY_ATTRIBUTES = .{
+            .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES),
+            .lpSecurityDescriptor = descriptor,
+            .bInheritHandle = 0,
+        };
+        var tmp_wide_buf: [PATH_UNITS_MAX + 1]u16 = undefined;
+        const tmp_wide = try to_wide(&tmp_wide_buf, tmp_path);
+        var dest_wide_buf: [PATH_UNITS_MAX + 1]u16 = undefined;
+        const dest_wide = try to_wide(&dest_wide_buf, dest_path);
+
+        const handle = win32.CreateFileW(
+            tmp_wide.ptr,
+            win32.GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        if (handle == win32.INVALID_HANDLE_VALUE) {
+            return if (win32.GetLastError() == win32.ERROR_ACCESS_DENIED)
+                error.AccessDenied
+            else
+                error.FileSystem;
+        }
+        errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch |err| std.log.warn(
+            "secret_mask: failed to remove temporary env file: {t}",
+            .{err},
+        );
+        {
+            defer _ = win32.CloseHandle(handle);
+            var offset: usize = 0;
+            while (offset < payload.len) {
+                const chunk: win32.DWORD = @intCast(@min(
+                    payload.len - offset,
+                    std.math.maxInt(win32.DWORD),
+                ));
+                var written: win32.DWORD = 0;
+                if (win32.WriteFile(
+                    handle,
+                    payload[offset..].ptr,
+                    chunk,
+                    &written,
+                    null,
+                ) == 0 or written == 0) {
+                    return error.FileSystem;
+                }
+                offset += written;
+            }
+        }
+        if (MoveFileExW(tmp_wide.ptr, dest_wide.ptr, MOVEFILE_REPLACE_EXISTING) == 0) {
+            return if (win32.GetLastError() == win32.ERROR_ACCESS_DENIED)
+                error.AccessDenied
+            else
+                error.FileSystem;
+        }
+    }
+} else struct {};
 
 /// A granted secret file's token worth masking (see `Known.add_file_tokens`).
 fn granted_token(token: []const u8) bool {
@@ -1540,4 +1976,124 @@ test "secret mask: a result's text is masked once; the masked text has nothing l
     const again = try mask(arena, masked.text, null);
     try testing.expectEqual(0, again.count);
     try testing.expectEqual(masked.text.ptr, again.text.ptr);
+}
+
+test "secret mask: protected env envelope round-trips and rejects malformed payloads" {
+    const gpa = testing.allocator;
+    const raw_cipher = "opaque\x00cipher\xffbytes";
+    const env = try encode_protected_envelope(gpa, raw_cipher);
+    defer gpa.free(env);
+    try testing.expectEqual(EnvStorage.dpapi_v1, detect_env_storage(env));
+    try testing.expectEqual(EnvStorage.plain, detect_env_storage("API_KEY=plain123456\n"));
+
+    const decoded = try decode_protected_envelope(gpa, env);
+    defer gpa.free(decoded);
+    try testing.expectEqualStrings(raw_cipher, decoded);
+
+    // CRLF header variant is also detected and decoded cleanly.
+    const crlf = try std.mem.replaceOwned(u8, gpa, env, "\n", "\r\n");
+    defer gpa.free(crlf);
+    try testing.expectEqual(EnvStorage.dpapi_v1, detect_env_storage(crlf));
+    const decoded_crlf = try decode_protected_envelope(gpa, crlf);
+    defer gpa.free(decoded_crlf);
+    try testing.expectEqualStrings(raw_cipher, decoded_crlf);
+
+    // Reject missing header, empty body, and corrupt base64.
+    try testing.expectError(error.InvalidFormat, decode_protected_envelope(gpa, "API_KEY=abc\n"));
+    try testing.expectError(
+        error.InvalidFormat,
+        decode_protected_envelope(gpa, ENV_FILE_PROTECTED_HEADER ++ "\n"),
+    );
+    try testing.expectError(
+        error.InvalidFormat,
+        decode_protected_envelope(gpa, ENV_FILE_PROTECTED_HEADER ++ "not!valid!b64\n"),
+    );
+}
+
+test "secret mask: hardened env file round-trips masking and enforces platform protection" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const path = try std.fs.path.join(gpa, &.{ base, "sub", "env" });
+    defer gpa.free(path);
+
+    const secret_val = "win_hardened_tok_987654";
+    const content = "# provider secrets\nexport API_TOKEN=\"" ++ secret_val ++
+        "\"\nPLAIN_NAME=visible9999\n";
+    try write_env_file(gpa, io, path, content);
+
+    // Round-trip read returns exact plaintext.
+    const roundtrip = try read_env_file(gpa, io, path, 64 << 10);
+    defer gpa.free(roundtrip);
+    try testing.expectEqualStrings(content, roundtrip);
+
+    // Loading directly via add_env_file masks secret values and leaves non-secrets alone.
+    var known: Known = .{};
+    defer known.deinit(gpa);
+    try known.add_env_file(gpa, io, path, 64 << 10);
+    known.sort();
+    try expect_masked(
+        "[secret: api_token] visible9999\n[ymir: 1 secret masked]",
+        secret_val ++ " visible9999",
+        &known,
+    );
+
+    // Raw on-disk file checks: platform-specific protection and transparent add_env_text.
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 10));
+    defer gpa.free(on_disk);
+    if (builtin.os.tag == .windows) {
+        try testing.expectEqual(EnvStorage.dpapi_v1, detect_env_storage(on_disk));
+        try testing.expect(std.mem.find(u8, on_disk, secret_val) == null);
+        // Transparent read-back through add_env_text (used by runner secret refresh).
+        var from_raw: Known = .{};
+        defer from_raw.deinit(gpa);
+        try from_raw.add_env_text(gpa, on_disk);
+        from_raw.sort();
+        try expect_masked(
+            "[secret: api_token]\n[ymir: 1 secret masked]",
+            secret_val,
+            &from_raw,
+        );
+        // File ACL matches owner-only protected DACL policy.
+        const folder = std.fs.path.dirname(path).?;
+        try @import("../store/private_windows.zig").check_existing(folder, path);
+    } else {
+        try testing.expectEqual(EnvStorage.plain, detect_env_storage(on_disk));
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+        try testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+        // by add_env_text.
+        const foreign = try encode_protected_envelope(gpa, "dpapi-ciphertext");
+        defer gpa.free(foreign);
+        try testing.expectError(
+            error.UnsupportedProtection,
+            unprotect_env_bytes(gpa, foreign),
+        );
+        var ignored: Known = .{};
+        defer ignored.deinit(gpa);
+        try ignored.add_env_text(gpa, foreign);
+        try testing.expectEqual(@as(usize, 0), ignored.items.items.len);
+    }
+
+    // Overwrite atomically leaves no temporary files behind and keeps protection intact.
+    const updated = "DB_PASSWORD=rotated_pw_2468\n";
+    try write_env_file(gpa, io, path, updated);
+    const after = try read_env_file(gpa, io, path, 64 << 10);
+    defer gpa.free(after);
+    try testing.expectEqualStrings(updated, after);
+    if (builtin.os.tag != .windows) {
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+        try testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    }
+    var sub_dir = try tmp.dir.openDir(io, "sub", .{ .iterate = true });
+    defer sub_dir.close(io);
+    var it = sub_dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |entry| {
+        try testing.expect(!std.mem.startsWith(u8, entry.name, ".ymir-secret-env-"));
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), count);
 }

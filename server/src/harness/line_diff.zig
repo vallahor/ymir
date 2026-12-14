@@ -546,3 +546,54 @@ test "line diff: the compare budget stops the search with the coarse script" {
     try testing.expect(small.compares <= budget);
     try testing.expectEqual(2001, small.ops.len);
 }
+
+test "line diff: real-size input hitting COMPARES_MAX falls back cleanly without OOM or hang" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `new` is a pure alternating 0/1 sequence while `old` flips phase every `block_len` (100)
+    // lines. Every Myers diagonal walks a full 100-line equal snake at every step d, so the
+    // search deterministically exhausts COMPARES_MAX (4,000,000) around d = 280 (well below
+    // EDITS_MAX = 1000) on a compact 30,000-line input.
+    const blocks: usize = 300;
+    const block_len: usize = 100;
+    const total_lines: usize = blocks * block_len;
+    var old: std.ArrayList(u8) = .empty;
+    var new: std.ArrayList(u8) = .empty;
+    try old.ensureTotalCapacity(arena, total_lines * 2 + 6);
+    try new.ensureTotalCapacity(arena, total_lines * 2 + 6);
+    for (0..blocks) |blk| {
+        for (0..block_len) |t| {
+            try old.appendSlice(arena, if ((blk + t) % 2 == 0) "0\n" else "1\n");
+            try new.appendSlice(arena, if (t % 2 == 0) "0\n" else "1\n");
+        }
+    }
+    try old.appendSlice(arena, "a_end\n");
+    try new.appendSlice(arena, "b_end\n");
+
+    const searched = try script_of(arena, old.items, new.items, COMPARES_MAX);
+    try testing.expect(searched.coarse);
+    try testing.expectEqual(COMPARES_MAX, searched.compares);
+    // Block 0 matches identically (common head = 100); trailing sentinels prevent a common tail.
+    const head: usize = block_len;
+    const middle_lines = (total_lines + 1) - head;
+    try testing.expectEqual(head + middle_lines * 2, searched.ops.len);
+    for (searched.ops[0..head]) |op| try testing.expectEqual(OpKind.equal, op.kind);
+    for (searched.ops[head .. head + middle_lines]) |op| {
+        try testing.expectEqual(OpKind.delete, op.kind);
+    }
+    for (searched.ops[head + middle_lines ..]) |op| {
+        try testing.expectEqual(OpKind.insert, op.kind);
+    }
+
+    const a_lines = (try split_lines(arena, old.items)).?;
+    const b_lines = (try split_lines(arena, new.items)).?;
+    try testing.expectEqual(@as(?[]const Op, null), try edits(arena, a_lines, b_lines));
+
+    const made = (try patch(arena, old.items, new.items)).?;
+    try testing.expect(made.coarse);
+    try testing.expect(made.text.len <= PATCH_BYTES_MAX);
+    try testing.expect(std.mem.startsWith(u8, made.text, "@@ -98,"));
+    try testing.expect(std.mem.find(u8, made.text, "\\ patch cut: ") != null);
+}

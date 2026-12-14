@@ -314,6 +314,8 @@ pub const Entry = struct {
     long_checks: u32 = 0,
     long_next_ms: i64 = 0,
     long_notice_sent: bool = false,
+    /// The run ended and its end notice still waits for `.told` confirmation.
+    end_notice_pending: bool = false,
     child_history: enum { unknown, none, some } = .unknown,
     /// The last model call the runner reported.
     last_call: run_module.Usage = .{},
@@ -527,6 +529,8 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             if (run.state == .sleeping and run.wait_kind == .paused) return;
             if (run.state == .running) try out.add(.{ .kill = p.run });
             run.state = .sleeping;
+            run.held = .none;
+            run.held_max = 0;
             run.wait_kind = .paused;
             run.pause_cause = p.cause;
             run.wait_any_child = false;
@@ -583,6 +587,8 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     const text = if (r.text.len == 0) RETRY_TEXT else r.text;
                     try run.set(actor.gpa, "resume_text", text);
                     run.resume_task = r.text.len != 0;
+                    run.held = .none;
+                    run.held_max = 0;
                     run.wait_kind = .none;
                     run.pause_cause = .manual;
                     run.wait_any_child = false;
@@ -590,6 +596,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     run.told = false;
                     run.released = false;
                     run.cleanup_asks = 0;
+                    actor.entries.items[r.run].end_notice_pending = false;
                     try run.set(actor.gpa, "report_git", "");
                     try run.set(actor.gpa, "report_red_green", "");
                     actor.requeue(r.run);
@@ -624,8 +631,14 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         },
         .typed_wake => |ready| try actor.wake_typed(ready, out),
         .told => |t| {
-            const run = actor.get(t.run);
+            const entry = &actor.entries.items[t.run];
+            const run = &entry.run;
             run.told = true;
+            run.held = .none;
+            run.held_max = 0;
+            run.wait_kind = .none;
+            run.wait_until = 0;
+            entry.end_notice_pending = false;
             try out.add(.{ .persist = t.run });
             try actor.wake_parent(t.run, out);
         },
@@ -716,6 +729,28 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         try actor.stalls(now_ms, out);
         try actor.long_calls(now_ms, out);
         try actor.idle_alarms(now_ms, out);
+        try actor.retry_end_notices(out);
+    }
+}
+
+/// Retries end notices whose earlier delivery or told mark did not complete before `.told`.
+fn retry_end_notices(actor: *Actor, out: *Effects) Error!void {
+    for (actor.entries.items, 0..) |*entry, i| {
+        if (entry.gone or !entry.end_notice_pending) continue;
+        const run = &entry.run;
+        if (!run.state.terminal() or run.told or run.retry_at != 0) {
+            entry.end_notice_pending = false;
+            continue;
+        }
+        const index: u32 = @intCast(i);
+        var queued = false;
+        for (out.slice()) |effect| {
+            if (effect == .end_notice and effect.end_notice == index) {
+                queued = true;
+                break;
+            }
+        }
+        if (!queued) try out.add(.{ .end_notice = index });
     }
 }
 
@@ -1073,6 +1108,8 @@ fn limit(
             }
             if (run.state == .running) try out.add(.{ .kill = index });
             run.state = .sleeping;
+            run.held = .none;
+            run.held_max = 0;
             run.wait_kind = .limit;
             run.wait_any_child = false;
             run.wait_until = now_ms + actor.config.limit_recheck_ms;
@@ -1103,6 +1140,8 @@ fn limit_clear(actor: *Actor, index: u32) error{OutOfMemory}!void {
     const run = actor.get(index);
     assert(run.state == .queued);
     assert(run.wait_kind == .limit);
+    run.held = .none;
+    run.held_max = 0;
     run.wait_kind = .none;
     run.wait_any_child = false;
     run.wait_until = 0;
@@ -1259,6 +1298,8 @@ fn fail(
             run.state = .failed;
             run.cause = cause;
             run.ended_ms = now_ms;
+            run.held = .none;
+            run.held_max = 0;
             run.wait_kind = .none;
             run.wait_any_child = false;
             run.wait_until = 0;
@@ -1338,16 +1379,22 @@ fn end(
     out: *Effects,
 ) Error!void {
     assert(state.terminal());
-    const run = actor.get(index);
+    const entry = &actor.entries.items[index];
+    const run = &entry.run;
     run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
     run.retry_at = 0;
     run.state = state;
     run.cause = cause;
     run.ended_ms = now_ms;
+    run.held = .none;
+    run.held_max = 0;
     run.wait_kind = .none;
     run.pause_cause = .manual;
     run.wait_any_child = false;
+    run.wait_until = 0;
+    try run.set(actor.gpa, "wait_arg", "");
     run.told = false;
+    entry.end_notice_pending = true;
     if (message.len != 0) try run.set(actor.gpa, "error", message);
     // Each end writes its resume note head; a fresh subagent's brief shows it before any resume.
     const note = try resume_note.head(actor.gpa, state, cause, run.@"error");
@@ -2960,4 +3007,92 @@ test "subagents actor: C11 done{}, live children auto-sleep, workflow and consul
     try testing.expectEqual(EndCause.done, f.actor.get(cons).cause);
     try testing.expect(!f.actor.get(cons).no_done_nudged);
     try testing.expect(!f.has(.{ .nudge_notice = cons }));
+}
+
+test "subagents actor: H22 ending a held run clears hold state atomically and told keeps it clear" {
+    var f = Fixture.init(.{ .slots_max = 1, .session_slots_max = 1 });
+    defer f.deinit();
+
+    // 1. Slot-held queued run cancelled: hold state clears atomically with persist + end_notice.
+    _ = try f.admit("yw_busy", "sup:s1", .{});
+    const slot_held = try f.admit("yw_slot_held", "sup:s1", .{});
+    try testing.expectEqual(State.queued, f.state(slot_held));
+    try testing.expectEqual(run_module.Held.global, f.actor.get(slot_held).held);
+    try testing.expectEqual(@as(u32, 1), f.actor.get(slot_held).held_max);
+
+    try f.send(.{ .cancel = .{ .run = slot_held, .reason = "cancelled while held" } });
+    try testing.expectEqual(State.cancelled, f.state(slot_held));
+    try testing.expectEqual(run_module.Held.none, f.actor.get(slot_held).held);
+    try testing.expectEqual(@as(u32, 0), f.actor.get(slot_held).held_max);
+    try testing.expectEqual(WaitKind.none, f.actor.get(slot_held).wait_kind);
+    try testing.expectEqual(@as(i64, 0), f.actor.get(slot_held).wait_until);
+    try testing.expect(f.has(.{ .persist = slot_held }));
+    try testing.expect(f.has(.{ .end_notice = slot_held }));
+    try testing.expect(f.actor.entries.items[slot_held].end_notice_pending);
+
+    try f.send(.{ .told = .{ .run = slot_held } });
+    try testing.expect(f.actor.get(slot_held).told);
+    try testing.expectEqual(run_module.Held.none, f.actor.get(slot_held).held);
+    try testing.expectEqual(@as(u32, 0), f.actor.get(slot_held).held_max);
+    try testing.expect(!f.actor.entries.items[slot_held].end_notice_pending);
+    try testing.expect(f.has(.{ .persist = slot_held }));
+
+    // 2. Limit-held queued run stopped: wait_kind/wait_until/held clear atomically.
+    // 2. Limit-held queued run stopped: wait_kind/wait_until/held clear atomically.
+    var limited: Run = .{
+        .wait_kind = .limit,
+        .held = .session,
+        .held_max = 1,
+    };
+    errdefer limited.deinit(testing.allocator);
+    try limited.set(testing.allocator, "id", "yw_limit_held");
+    try limited.set(testing.allocator, "parent", "sup:s1");
+    try f.send(.{ .admit = limited });
+    const lim = f.actor.find("yw_limit_held").?;
+    try testing.expectEqual(WaitKind.limit, f.actor.get(lim).wait_kind);
+    try testing.expect(f.actor.get(lim).wait_until > 0);
+
+    try f.send(.{ .limit = .{ .run = lim, .act = .stop, .reason = "budget" } });
+    try testing.expectEqual(State.cancelled, f.state(lim));
+    try testing.expectEqual(run_module.Held.none, f.actor.get(lim).held);
+    try testing.expectEqual(@as(u32, 0), f.actor.get(lim).held_max);
+    try testing.expectEqual(WaitKind.none, f.actor.get(lim).wait_kind);
+    try testing.expectEqual(@as(i64, 0), f.actor.get(lim).wait_until);
+    try testing.expect(f.has(.{ .end_notice = lim }));
+}
+
+test "subagents actor: H22 tick retries stranded end_notice until told arrives" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+
+    const parent = try f.admit("yw_p", "sup:s1", .{});
+    const child = try f.admit("yw_c", "yw_p", .{});
+    try f.send(.{ .turn_ended = .{
+        .run = parent,
+        .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_c" } },
+    } });
+    try testing.expectEqual(State.sleeping, f.state(parent));
+
+    // Child completes, emitting end_notice, but delivery/told fails so `.told` never arrives.
+    f.actor.get(child).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = child, .end = .{ .done = "done" } } });
+    try testing.expect(f.has(.{ .end_notice = child }));
+    try testing.expect(!f.actor.get(child).told);
+    try testing.expect(f.actor.entries.items[child].end_notice_pending);
+    try testing.expectEqual(State.sleeping, f.state(parent));
+    // Next tick retries end_notice instead of stranding it until restart.
+    f.now_ms += 1_000;
+    try f.send(.tick);
+    try testing.expect(f.has(.{ .end_notice = child }));
+    try testing.expect(f.actor.entries.items[child].end_notice_pending);
+
+    // Once told succeeds, parent wakes and later ticks emit no duplicate end_notice.
+    try f.send(.{ .told = .{ .run = child } });
+    try testing.expect(f.actor.get(child).told);
+    try testing.expect(!f.actor.entries.items[child].end_notice_pending);
+    try testing.expectEqual(State.running, f.state(parent));
+
+    f.now_ms += 1_000;
+    try f.send(.tick);
+    try testing.expect(!f.has(.{ .end_notice = child }));
 }

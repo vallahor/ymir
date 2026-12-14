@@ -174,6 +174,7 @@ pub fn stop(h: *Host) void {
     for (h.subagents) |*project| {
         if (!project.open) continue;
         project.scheduler.pause_for_host_stop();
+        flush_unsaved(project);
     }
     for (h.subagent_procs) |*proc| proc_free(h, proc);
     for (h.subagents) |*project| close(h, project);
@@ -181,6 +182,39 @@ pub fn stop(h: *Host) void {
         h.bell_watch.stop(bell, h.loop);
         bell.close(h.io);
         h.bell = null;
+    }
+}
+
+/// Flushes unsaved or dirty run rows (including terminal unheld/told state whose earlier write
+/// failed) before close so a restart never reloads stale held or untold state.
+fn flush_unsaved(project: *Project) void {
+    for (project.scheduler.actor.entries.items, 0..) |*entry, i| {
+        if (entry.gone) continue;
+        if (!entry.unsaved and !entry.dirty and entry.answer_unsaved == null) continue;
+        project.scheduler.persist(@intCast(i)) catch |err| std.log.warn(
+            "subagents: run {s} was not flushed on host stop: {t}",
+            .{ entry.run.id, err },
+        );
+    }
+}
+
+/// Clears stale hold fields on any recovered terminal run so a restarted host never keeps an
+/// ended run marked as held.
+fn reconcile_recovered(project: *Project) void {
+    for (project.scheduler.actor.entries.items, 0..) |*entry, i| {
+        if (entry.gone) continue;
+        const run = &entry.run;
+        if (!run.state.terminal() or run.retry_at != 0) continue;
+        if (run.held == .none and run.held_max == 0 and
+            run.wait_kind == .none and run.wait_until == 0) continue;
+        run.held = .none;
+        run.held_max = 0;
+        run.wait_kind = .none;
+        run.wait_until = 0;
+        project.scheduler.persist(@intCast(i)) catch |err| std.log.warn(
+            "subagents: recovered terminal run {s} was not cleared of hold state: {t}",
+            .{ run.id, err },
+        );
     }
 }
 
@@ -281,7 +315,9 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
     reap_standalone_claims(project);
     // Keep all recorded roots until startup has tried each one.
     if (mode != .recover) record_open_roots(h);
-    if (project.scheduler.recover()) |_| {} else |err| std.log.warn(
+    if (project.scheduler.recover()) |_| {
+        reconcile_recovered(project);
+    } else |err| std.log.warn(
         "subagents: the live runs were not recovered: {t}",
         .{err},
     );
@@ -2368,4 +2404,247 @@ test "subagent delete receiver: git refuses worktree/branch; status keeps deleti
         "worktree: none (worktree=false), works in \n" ++
         "branch: (deleted) · base main · merged into base: unknown\n" ++
         "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
+}
+
+const H22Host = struct {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const POOL_TOKEN = host.token(.pool_signal, 0, 0, 0);
+    const NOOP_RUNNERS: Scheduler.Runners.VTable = .{ .spawn = noop_spawn, .kill = noop_kill };
+
+    clock: @import("../clock.zig").FakeClock = .{ .wall = 10_000 },
+    project: [1]Project = .{.{}},
+    h: Host = undefined,
+    loop: host.Loop = undefined,
+    pool: host.Pool = undefined,
+
+    fn no_start(_: *anyopaque, _: host.StartRequest) ?host.Started {
+        return null;
+    }
+
+    fn noop_spawn(_: *anyopaque, _: *const Run) void {}
+    fn noop_kill(_: *anyopaque, _: *const Run) void {}
+
+    fn init(self: *H22Host, root: []const u8, mode: Open) !void {
+        self.loop = try host.Loop.init(gpa, io, self.clock.clock(), .{});
+        errdefer self.loop.deinit();
+        self.pool = try host.Pool.init(gpa, io, &self.loop, POOL_TOKEN, .{
+            .threads = 1,
+            .jobs_max = 4,
+        });
+        errdefer self.pool.deinit();
+        self.h = .{
+            .gpa = gpa,
+            .io = io,
+            .loop = &self.loop,
+            .pool = &self.pool,
+            .config = .{
+                .listen_dir = "",
+                .starter = .{ .context = self, .vtable = &.{ .start = no_start } },
+                .build = "",
+                .clock = self.clock.clock(),
+            },
+            .subagents = &self.project,
+            .out = .init(gpa),
+            .arena = .init(gpa),
+        };
+        errdefer self.deinit_host();
+        try self.h.projects.append(gpa, .{ .root = root, .id = "h22" });
+        start(&self.h);
+        try testing.expect(open(&self.h, 0, mode));
+        self.project[0].scheduler.options.runners = .{ .context = self, .vtable = &NOOP_RUNNERS };
+    }
+
+    fn deinit_host(self: *H22Host) void {
+        self.pool.deinit();
+        stop(&self.h);
+        self.h.projects.deinit(gpa);
+        self.h.out.deinit();
+        self.h.arena.deinit();
+    }
+
+    fn deinit(self: *H22Host) void {
+        self.deinit_host();
+        self.loop.deinit();
+    }
+
+    fn new_run(id: []const u8, parent: []const u8) !Run {
+        return .{
+            .id = try gpa.dupe(u8, id),
+            .parent = try gpa.dupe(u8, parent),
+            .name = try gpa.dupe(u8, "worker"),
+            .task = try gpa.dupe(u8, "task"),
+            .restart = .temporary,
+        };
+    }
+};
+
+test "subagent H22: ended held run persists unheld told state across host restart" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    {
+        var first: H22Host = .{};
+        try first.init(root, .create);
+        defer first.deinit();
+        const s = &first.project[0].scheduler;
+        limits_put(first.project[0].db, .{ .global = 1, .session = 1 }, false);
+        _ = try s.start(try H22Host.new_run("yw_busy", "sup:s1"));
+        var held_run = try H22Host.new_run("yw_held", "sup:s1");
+        try held_run.set(gpa, "wt_path", "/tmp/h22-wt");
+        const held_idx = try s.start(held_run);
+        try testing.expectEqual(run_module.State.queued, s.actor.get(held_idx).state);
+        try testing.expectEqual(run_module.Held.global, s.actor.get(held_idx).held);
+
+        // Cancel the held run: notice goes out and unheld + told state persists atomically.
+        try s.send(.{ .cancel = .{ .run = held_idx, .reason = "skip hold" } });
+        try testing.expectEqual(run_module.State.cancelled, s.actor.get(held_idx).state);
+        try testing.expect(s.actor.get(held_idx).told);
+        try testing.expectEqual(run_module.Held.none, s.actor.get(held_idx).held);
+        try testing.expectEqual(@as(u32, 0), s.actor.get(held_idx).held_max);
+        try testing.expectEqual(run_module.WaitKind.none, s.actor.get(held_idx).wait_kind);
+
+        // Also seed a legacy stale row on disk with terminal state + held fields to verify
+        // restart reconciliation clears it cleanly.
+        var stale: Run = .{
+            .id = "yw_stale_held",
+            .parent = "sup:s1",
+            .state = .done,
+            .cleanup = .waiting,
+            .held = .session,
+            .held_max = 2,
+            .wait_kind = .limit,
+            .wait_until = 99_999,
+            .told = true,
+        };
+        try db_module.run_put(first.project[0].db, gpa, &stale, "s1", null);
+    }
+
+    // Restart the host against the same project.db: recover reloads cleanup=.waiting rows.
+    var restarted: H22Host = .{};
+    try restarted.init(root, .existing);
+    defer restarted.deinit();
+    const s2 = &restarted.project[0].scheduler;
+
+    for ([_][]const u8{ "yw_held", "yw_stale_held" }) |id| {
+        const idx = s2.actor.find(id) orelse return error.MissingRecoveredRun;
+        const mem = s2.actor.get(idx);
+        try testing.expect(mem.state.terminal());
+        try testing.expect(mem.told);
+        try testing.expectEqual(run_module.Held.none, mem.held);
+        try testing.expectEqual(@as(u32, 0), mem.held_max);
+        try testing.expectEqual(run_module.WaitKind.none, mem.wait_kind);
+        try testing.expectEqual(@as(i64, 0), mem.wait_until);
+
+        var disk = (try db_module.run_get(restarted.project[0].db, gpa, id)) orelse
+            return error.MissingPersistedRun;
+        defer disk.deinit(gpa);
+        try testing.expect(disk.told);
+        try testing.expectEqual(run_module.Held.none, disk.held);
+        try testing.expectEqual(@as(u32, 0), disk.held_max);
+        try testing.expectEqual(run_module.WaitKind.none, disk.wait_kind);
+        try testing.expectEqual(@as(i64, 0), disk.wait_until);
+    }
+}
+
+test "subagent H22: failed told mark and failed notice delivery recover on slice and stop" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    // Case 1: told mark and row update fail on end, then host stop flushes unheld/told state
+    // before restart so the next host never reloads it as untold/running.
+    {
+        var first: H22Host = .{};
+        try first.init(root, .create);
+        defer first.deinit();
+        const s = &first.project[0].scheduler;
+        var run_a = try H22Host.new_run("yw_told_fail", "sup:s1");
+        try run_a.set(gpa, "wt_path", "/tmp/h22-told");
+        run_a.report = .pass;
+        const a = try s.start(run_a);
+
+        try first.project[0].db.exec(
+            "CREATE TRIGGER h22_block_told BEFORE UPDATE ON run " ++
+                "WHEN NEW.state <> 'running' OR json_extract(NEW.data, '$.told') = 1 " ++
+                "BEGIN SELECT RAISE(ABORT, 'told_fail'); END",
+        );
+        s.send_end(.{ .turn_ended = .{ .run = a, .end = .{ .done = "finished" } } });
+        try testing.expectEqual(run_module.State.done, s.actor.get(a).state);
+        try testing.expect(s.actor.get(a).told);
+        try testing.expect(s.actor.entries.items[a].unsaved);
+        try testing.expectEqual(
+            @as(u32, 1),
+            try db_module.mail_unread(first.project[0].db, "sup:s1"),
+        );
+
+        // DB recovers before host stop: stop() flushes the unsaved told+unheld row.
+        try first.project[0].db.exec("DROP TRIGGER h22_block_told");
+    }
+
+    // Restart and verify Case 1 persisted told=true with no duplicate notice, then test Case 2.
+    var second: H22Host = .{};
+    try second.init(root, .existing);
+    defer second.deinit();
+    const db = second.project[0].db;
+    const s2 = &second.project[0].scheduler;
+
+    var disk_a = (try db_module.run_get(db, gpa, "yw_told_fail")) orelse
+        return error.MissingPersistedRun;
+    defer disk_a.deinit(gpa);
+    try testing.expectEqual(run_module.State.done, disk_a.state);
+    try testing.expect(disk_a.told);
+    try testing.expectEqual(run_module.Held.none, disk_a.held);
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(db, "sup:s1"));
+
+    // Case 2: notice delivery itself fails (mail write blocked), so told is not set yet;
+    // the next on_slice retries cleanly instead of stranding the notice until restart.
+    const parent = try s2.start(try H22Host.new_run("yw_parent", "sup:s1"));
+    var child_run = try H22Host.new_run("yw_child", "yw_parent");
+    child_run.report = .pass;
+    const child = try s2.start(child_run);
+    try s2.send(.{ .turn_ended = .{
+        .run = parent,
+        .end = .{ .wait = .{ .kind = .subagent, .arg = "yw_child" } },
+    } });
+    try testing.expectEqual(run_module.State.sleeping, s2.actor.get(parent).state);
+    try db.exec(
+        "CREATE TRIGGER h22_block_mail BEFORE INSERT ON mail " ++
+            "BEGIN SELECT RAISE(ABORT, 'mail_fail'); END",
+    );
+    s2.send_end(.{ .turn_ended = .{ .run = child, .end = .{ .done = "child done" } } });
+    try testing.expectEqual(run_module.State.done, s2.actor.get(child).state);
+    try testing.expect(!s2.actor.get(child).told);
+    try testing.expect(s2.actor.entries.items[child].end_notice_pending);
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(db, "yw_parent"));
+    try testing.expectEqual(run_module.State.sleeping, s2.actor.get(parent).state);
+
+    // DB recovers: the next host slice delivers the stranded notice, marks told, and wakes parent.
+    try db.exec("DROP TRIGGER h22_block_mail");
+    second.clock.wall += 500;
+    on_slice(&second.h);
+    try testing.expect(s2.actor.get(child).told);
+    try testing.expect(!s2.actor.entries.items[child].end_notice_pending);
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(db, "yw_parent"));
+    try testing.expectEqual(run_module.State.running, s2.actor.get(parent).state);
+
+    var disk_c = (try db_module.run_get(db, gpa, "yw_child")) orelse
+        return error.MissingPersistedRun;
+    defer disk_c.deinit(gpa);
+    try testing.expect(disk_c.told);
+    try testing.expectEqual(run_module.Held.none, disk_c.held);
+
+    // Another slice sends no duplicate notice.
+    second.clock.wall += 500;
+    on_slice(&second.h);
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(db, "yw_parent"));
 }
