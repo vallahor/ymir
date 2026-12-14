@@ -2479,9 +2479,9 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         // Valid requests reach the binding, not the missing-field checks.
         const helper = helpers.helper_of(name).?;
         const args = switch (helper) {
+            .db => "{schema=true}",
             .query => "{from='runs'}",
             .decision => "{what='x',why='x',evidence='x'}",
-            .done => "{status='pass'}",
             .workflow => "{code='return 1'}",
             else => "{}",
         };
