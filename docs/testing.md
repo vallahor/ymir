@@ -21,6 +21,16 @@ Add a long-lived test when it protects behavior that can break silently:
 - **Bug fixes:** one regression test that fails before the fix and passes after.
 - **New observable behavior** that no existing test exercises.
 
+## Run tests sparingly
+
+- **Never run tests on every codemode call or between intermediate edits.** Iterate
+  with `check{}` or `zig build check` (type check only).
+- **Run affected tests at most once after the final edit**, using the narrowest
+  `-Dfilter` from `zig build verify_table -Dbase=<base>`.
+- **Skip test runs for docs, comments, and copy-only edits** (`zig build doc_check`
+  suffices for docs; `zig build check` suffices when no runtime behavior changed).
+- **Do not request new tests by default in subagent briefs:** ask for a test only
+  when introducing a silent-break invariant or fixing a real uncovered bug.
 ## Put it where the capability is already tested
 
 1. Search by primitive ([docs/architecture/primitives.zon](architecture/primitives.zon)),

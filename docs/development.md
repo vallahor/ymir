@@ -67,19 +67,20 @@ fn parse_mode(raw: []const u8) error{InvalidMode}!Mode {
 ### Lane scope and pre-handoff checks
 
 A lane delivers one topic in 25 to 60 turns from merged `main`. Before calling `done{}`, with
-`<base>` set to the merged `main` commit, run and report every item:
+`<base>` set to the merged `main` commit, run and report every applicable item **once** after the
+final edit (never run test suites between intermediate edits):
 
-1. `zig build check`
-2. `zig build verify_table -Dbase=<base>` and the tests it names (the filters of the changed areas
-   and each contract test)
+1. `zig build check` (iterate with `zig build check` / `check{}` only while editing)
+2. `zig build verify_table -Dbase=<base>` and the narrow `-Dfilter` tests it names (skip test runs
+   when only docs, comments, or copy changed; `"No new tests needed"` is the default per
+   [docs/testing.md](testing.md))
 3. `zig build diff_lint -Dbase=<base>` (fails on lines over 100 bytes and `catch {}`; fix each
    review hit or name it with the reason)
 4. `zig fmt` on all changed Zig files
 5. Items 3 and 5 to 9 of the "Before handoff" list in `.agents/skills/zig-lang/SKILL.md` audited
    against `git diff <base>...HEAD`
 
-A lane does not run the whole test suite or other gate steps.
-
+A lane does not run the whole test suite, repeated test loops, or other gate steps.
 ### Integration vs background gate
 
 The integrator merges a lane into `main` after fast checks in the warm integration clone

@@ -67,9 +67,10 @@ and prints, for each changed area: the type check, the test steps that `tools/te
 selects, the test name filters found in the area's files, and the contract tests. Without
 `-Dbase` it prints every area.
 
-- Cheapest proof first: `zig build check` (with `-Dgui` when the table says so) after each
-  edit; the filters of the area once, when the change is done; nothing wider in a lane.
-- **Contract tests.** A contract test compares model-visible bytes with a stored text. A change
+- Cheapest proof first: iterate with `zig build check` / `check{}` only (never run tests between
+  intermediate edits or in every codemode call). Run the narrow `-Dfilter` tests of the changed
+  area at most once after the final edit (skip test runs for docs/copy-only edits); default to
+  `"No new tests needed"` unless protecting a silent-break invariant or real bug regression.
   to a tool text, a hint or a refusal in a server area runs them, also when the test is in
   another folder than the text: `-Dfilter="bench request: "` and
   `-Dfilter="the recorded scripts give the recorded text and calls"`. The program fails when

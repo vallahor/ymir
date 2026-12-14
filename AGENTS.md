@@ -43,11 +43,11 @@ Detailed operational rules, review policy, gate workflows, and cache management 
   `YMIR_HEADLESS_REAL=1 ./zig-out/bin/ymir-gui --headless ...`) before handing off UI/host changes.
 ## Fast verification path
 
-- While iterating: `zig build check` (Debug default; `-Doptimize=ReleaseFast` only for benches).
-- Server-only edits iterate with `zig build check -Dui=none`; client-only edits with `zig build check_clients`.
-- Before `done{}` (with `<base>` merged main): run `zig build check`,
-  `zig build verify_table -Dbase=<base>` plus the named `-Dfilter` tests,
-  `zig build diff_lint -Dbase=<base>`, `zig fmt` on changed files, and items 3 and 5-9 of
-  `zig-lang` "Before handoff".
-- Full handoff, review blockers, background gate (`green/<sha>`), and cache/worktree cleanup:
-  [docs/development.md](docs/development.md) and [docs/testing.md](docs/testing.md).
+- While iterating: `zig build check` (or `check{}`) only; never run tests between edits or in every
+  codemode call. Server-only: `zig build check -Dui=none`; client-only: `zig build check_clients`.
+- Tests: `"No new tests needed"` is the default when existing tests cover the path or the change is
+  copy/docs/refactor; add a test only for silent-break invariants or bug regressions ([docs/testing.md](docs/testing.md)).
+- Before `done{}` (once, after the last edit, `<base>` = merged main): `zig build check`, narrow
+  `-Dfilter` tests from `zig build verify_table -Dbase=<base>` (skip test runs for docs/copy-only
+  changes), `zig build diff_lint -Dbase=<base>`, `zig fmt`, and `zig-lang` handoff items 3 and 5-9.
+- Full handoff, review blockers, gate (`green/<sha>`), and cleanup: [docs/development.md](docs/development.md).
