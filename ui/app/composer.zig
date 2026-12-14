@@ -232,7 +232,11 @@ pub const Composer = struct {
     image_io: ?std.Io = null,
     attach_open: bool = false,
     voice: footer.Voice = .idle,
+    voice_elapsed_s: u32 = 0,
+    voice_levels: [footer.VoiceHud.BARS]u8 = @splat(0),
+    voice_level_gen: u32 = 0,
     mic_clicked: bool = false,
+    mic_cancel_clicked: bool = false,
     pick_files: bool = false,
     dialog_open: bool = false,
     in_flight: Images.AttachmentList = .empty,
@@ -303,6 +307,20 @@ pub const Composer = struct {
         composer.tokens.deinit(gpa);
         composer.images.deinit(gpa);
         composer.inline_chips.deinit(gpa);
+    }
+
+    /// Shifts a new 0..100 audio level into the recording meter ring.
+    pub fn push_voice_level(composer: *Composer, level: u8) void {
+        std.mem.copyForwards(u8, composer.voice_levels[0 .. composer.voice_levels.len - 1], composer.voice_levels[1..]);
+        composer.voice_levels[composer.voice_levels.len - 1] = @min(level, 100);
+        composer.voice_level_gen +%= 1;
+    }
+
+    /// Clears elapsed timer and audio level bars when recording stops or cancels.
+    pub fn reset_voice_hud(composer: *Composer) void {
+        composer.voice_elapsed_s = 0;
+        composer.voice_levels = @splat(0);
+        composer.voice_level_gen = 0;
     }
 
     pub fn set_paste_dir(composer: *Composer, dir: []const u8) void {
@@ -2210,7 +2228,12 @@ pub const Composer = struct {
             input.focused and composer.history_cursor != null and !input.changed,
             if (composer.image_io != null) &composer.attach_open else null,
             options.stopping,
-            if (ctx.metrics.unit == .pixel) composer.voice else .off,
+            .{
+                .state = if (ctx.metrics.unit == .pixel) composer.voice else .off,
+                .elapsed_s = composer.voice_elapsed_s,
+                .levels = composer.voice_levels,
+                .level_gen = composer.voice_level_gen,
+            },
         );
         card.end(ctx);
         composer.caret_to = buffer.caret_to;
@@ -2231,6 +2254,18 @@ pub const Composer = struct {
         if (input.changed) ctx.refresh(@src());
         if (composer.editing == .none and input.changed and composer.notice_level == .info) {
             composer.clear_notice();
+        }
+        if (composer.voice == .recording) {
+            for (ctx.frame_events()) |*event| {
+                if (event.handled or event.data != .key) continue;
+                const key = event.data.key;
+                if (key.action == .press and key.mods.is_none() and key.code == .escape) {
+                    ctx.handle(event, @src());
+                    composer.mic_cancel_clicked = true;
+                    ctx.refresh(@src());
+                    break;
+                }
+            }
         }
         if (input.focused and composer.editing == .none and composer.has_ghost_suggestion()) {
             for (ctx.frame_events()) |*event| {

@@ -252,7 +252,8 @@ fn read_last_answer(arena: std.mem.Allocator, db: sqlite.Db) !LastAnswer {
     if (!has_agent_message_table(db)) return .{};
     var stmt = db.prepare(
         \\SELECT json_extract(data, '$.model'), ctx_window FROM agent_message
-        \\WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.role') = 'assistant'
+        \\WHERE instr(data, '"model"') > 0 AND CASE WHEN json_valid(data)
+        \\  THEN json_extract(data, '$.role') = 'assistant'
         \\  AND json_type(data, '$.model') = 'text' ELSE 0 END
         \\ORDER BY n DESC LIMIT 1
     ) catch return .{};

@@ -1053,7 +1053,10 @@ fn role_line(ctx: *const Context, view: *const View, width: f32) Element {
         return line(ctx, view.kind, .small, .muted, true, width);
     }
     const badge_gap: f32 = if (has_badge) 6 else 0;
-    const badge_pad: f32 = if (has_badge) 10 else 0;
+    const badge_pad: f32 = if (has_badge)
+        @as(f32, @floatFromInt(ctx.metrics.space(.text_pad) * 2))
+    else
+        0;
     const badge_w: f32 = if (has_badge)
         ctx.text_size(.small, view.model_badge).width + badge_pad
     else
@@ -1070,7 +1073,8 @@ fn role_line(ctx: *const Context, view: *const View, width: f32) Element {
         .whitespace_nowrap());
     if (has_badge) {
         _ = row.child(space(badge_gap))
-            .child(div().tag("card_model_badge").bg(.raised).rounded(.round).px(.xs)
+            .child(div().tag("card_model_badge").bg(.raised).rounded(.round)
+            .px(.text_pad).py(.xs)
             .child(elements.fmt_text("{s}", .{view.model_badge}).text_role(.small)
             .text_color(.accent).whitespace_nowrap()));
     }

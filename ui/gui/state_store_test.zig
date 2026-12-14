@@ -603,3 +603,48 @@ test "Settings text controls: save a changed profile in the pinned state folder"
     try p.restore_subagents(io, &app);
     try testing.expectEqualStrings("Balanced 2", config.profiles.items[copy].name);
 }
+
+test "view keep: diff wrap, split, whitespace, hide_tests, and tree persist per session across restart" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    {
+        var p = try Persistence.open(gpa, io, &f.env, false);
+        defer p.close(io);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try p.restore(&app, f.root);
+        try app.set_current("sess_a");
+        app.diff.wrap = false;
+        app.diff.split = true;
+        app.diff.whitespace = true;
+        app.diff.hide_tests = true;
+        app.diff.tree = true;
+
+        try app.set_current("sess_b");
+        app.diff.wrap = true;
+        app.diff.split = false;
+        app.diff.whitespace = false;
+        app.diff.hide_tests = false;
+        app.diff.tree = false;
+
+        try p.save(io, gpa, &app, f.root);
+    }
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try p.restore(&app, f.root);
+    try app.set_current("sess_a");
+    try testing.expect(!app.diff.wrap);
+    try testing.expect(app.diff.split);
+    try testing.expect(app.diff.whitespace);
+    try testing.expect(app.diff.hide_tests);
+    try testing.expect(app.diff.tree);
+
+    try app.set_current("sess_b");
+    try testing.expect(app.diff.wrap);
+    try testing.expect(!app.diff.split);
+    try testing.expect(!app.diff.whitespace);
+    try testing.expect(!app.diff.hide_tests);
+    try testing.expect(!app.diff.tree);
+}

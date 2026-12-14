@@ -642,7 +642,7 @@ fn snapshot(
     {
         const count: u32 = if (request.full) SNAPSHOT_FULL_ITEMS else SNAPSHOT_ITEMS;
         const limit_bytes: i64 = if (request.full) SNAPSHOT_FULL_BYTES else SNAPSHOT_BYTES;
-        var statement = try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)) FROM item " ++
+        var statement = try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)), kind FROM item " ++
             "WHERE seq <= ? ORDER BY seq DESC LIMIT ?");
         defer statement.finalize();
         try statement.bind_int(1, seq);
@@ -660,8 +660,18 @@ fn snapshot(
             }
             if (data_bytes > limit_bytes) return .limit;
             const raw_data = try arena.dupe(u8, statement.column_text(0));
-            const data = if (request.highlighter) |highlighter|
-                try highlight.enrich_item_json(highlighter, arena, raw_data)
+            const may_enrich = if (std.meta.stringToEnum(protocol.ItemKind, statement.column_text(3))) |kind|
+                switch (kind) {
+                    .agent_message, .tool_call => true,
+                    else => false,
+                }
+            else
+                false;
+            const data = if (may_enrich)
+                if (request.highlighter) |highlighter|
+                    try highlight.enrich_item_json(highlighter, arena, raw_data)
+                else
+                    raw_data
             else
                 raw_data;
             if (items.items.len > 0 and size + @as(i64, @intCast(data.len)) > limit_bytes) {
@@ -771,10 +781,10 @@ pub fn read_items(
     assert(limit > 0);
     assert(limit <= SNAPSHOT_ITEMS);
     var statement = if (kinds.len == 0)
-        try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)) FROM item " ++
+        try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)), kind FROM item " ++
             "WHERE seq < ? ORDER BY seq DESC LIMIT ?")
     else
-        try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)) FROM item " ++
+        try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)), kind FROM item " ++
             "WHERE seq < ? AND kind IN (SELECT value FROM json_each(?)) " ++
             "ORDER BY seq DESC LIMIT ?");
     defer statement.finalize();
@@ -806,8 +816,18 @@ pub fn read_items(
         }
         if (data_bytes > SNAPSHOT_FULL_BYTES) return null;
         const raw_data = try arena.dupe(u8, statement.column_text(0));
-        const data = if (highlighter) |active|
-            try highlight.enrich_item_json(active, arena, raw_data)
+        const may_enrich = if (std.meta.stringToEnum(protocol.ItemKind, statement.column_text(3))) |kind|
+            switch (kind) {
+                .agent_message, .tool_call => true,
+                else => false,
+            }
+        else
+            false;
+        const data = if (may_enrich)
+            if (highlighter) |active|
+                try highlight.enrich_item_json(active, arena, raw_data)
+            else
+                raw_data
         else
             raw_data;
         if (items.items.len > 0 and size + @as(i64, @intCast(data.len)) > SNAPSHOT_BYTES) {

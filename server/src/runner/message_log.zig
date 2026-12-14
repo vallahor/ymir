@@ -387,7 +387,7 @@ pub fn restore_usage(
 
     var statement = try db.prepare(
         \\SELECT json_extract(data, '$.usage') FROM agent_message
-        \\WHERE n > ?1 AND CASE WHEN json_valid(data)
+        \\WHERE n > ?1 AND instr(data, '"usage"') > 0 AND CASE WHEN json_valid(data)
         \\  THEN json_extract(data, '$.role') = 'assistant'
         \\  AND json_type(data, '$.usage') = 'object' ELSE 0 END ORDER BY n
     );

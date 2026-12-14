@@ -31,7 +31,10 @@ fn finish_turn(app: *App, client: *client_file.Client, arena: std.mem.Allocator)
     for (0..messages_max) |_| {
         const message = try client.next_message(arena);
         _ = try link.apply(app, arena, message);
-        if (message == .event and message.event.type == .@"turn.completed") return;
+        if (message == .event and message.event.type == .@"turn.completed") {
+            _ = try link.read_connected(app, client, arena, .{ .id = "" });
+            return;
+        }
     }
     return error.TurnDidNotFinish;
 }

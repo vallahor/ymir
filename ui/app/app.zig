@@ -2787,7 +2787,14 @@ pub const App = struct {
     }
 
     fn keep_diff(app: *const App, keep: *diff_view.PanelKeep) void {
-        if (app.diff_put) |pending| keep.* = pending.keep else app.diff.save_keep(keep, 0, 0);
+        if (app.diff_put) |pending| {
+            keep.* = pending.keep;
+            keep.split = app.diff.split;
+            keep.wrap = app.diff.wrap;
+            keep.whitespace = app.diff.whitespace;
+            keep.hide_tests = app.diff.hide_tests;
+            keep.tree = app.diff.tree;
+        } else app.diff.save_keep(keep, 0, 0);
         const find = &app.diff.find;
         keep.query_len = find.len;
         keep.finding = find.shown;
@@ -2861,6 +2868,11 @@ pub const App = struct {
         if (keep.seen) {
             app.diff.pick = pick;
             app.diff.turn = keep.turn;
+            app.diff.split = keep.split;
+            app.diff.wrap = keep.wrap;
+            app.diff.whitespace = keep.whitespace;
+            app.diff.hide_tests = keep.hide_tests;
+            app.diff.tree = keep.tree;
             app.diff_put = .{ .view = shown, .keep = keep };
         } else if (pick.recorded()) {
             // diff_reset: a view never shown lists all its changes, with no choices.
@@ -6526,6 +6538,7 @@ pub const App = struct {
                 }
             },
             .mic => app.composer.mic_clicked = true,
+            .mic_cancel => app.composer.mic_cancel_clicked = true,
             .pick_files => if (!app.attach_blocked()) {
                 app.composer.pick_files = true;
             },

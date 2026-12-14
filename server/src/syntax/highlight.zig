@@ -1453,6 +1453,21 @@ pub fn enrich_item_json(
     arena: Allocator,
     item_json: []const u8,
 ) Allocator.Error![]const u8 {
+    switch (fast_item_kind(item_json)) {
+        .skip => return item_json,
+        .agent_message => {
+            if (data_has_key(item_json, "x-ymir/highlight")) return item_json;
+            if (std.mem.find(u8, item_json, "```") == null and
+                std.mem.find(u8, item_json, "~~~") == null)
+            {
+                return item_json;
+            }
+        },
+        .tool_call => {
+            if (data_has_key(item_json, "x-ymir/presentation")) return item_json;
+        },
+        .fallback => {},
+    }
     const root = object_of(arena, item_json) orelse return item_json;
     const kind = std.meta.stringToEnum(protocol.ItemKind, string_of(root, "kind") orelse
         return item_json) orelse return item_json;
@@ -1522,6 +1537,86 @@ pub fn enrich_item_json(
 }
 
 /// Finds the byte index of the closing `}` of the top-level `"data"` object in a JSON object.
+const FastKind = enum { skip, agent_message, tool_call, fallback };
+
+fn fast_item_kind(json: []const u8) FastKind {
+    var i: usize = 0;
+    while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+    if (i >= json.len or json[i] != '{') return .fallback;
+    i += 1;
+    while (i < json.len) {
+        while (i < json.len and (std.ascii.isWhitespace(json[i]) or json[i] == ',')) : (i += 1) {}
+        if (i >= json.len or json[i] == '}') return .fallback;
+        if (json[i] != '"') return .fallback;
+        const key_start = i + 1;
+        const key_end = skip_json_string(json, i) orelse return .fallback;
+        const key = json[key_start .. key_end - 1];
+        if (std.mem.findScalar(u8, key, '\\') != null) return .fallback;
+        i = key_end;
+        while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+        if (i >= json.len or json[i] != ':') return .fallback;
+        i += 1;
+        while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+        if (std.mem.eql(u8, key, "kind")) {
+            if (i >= json.len or json[i] != '"') return .fallback;
+            const val_end = skip_json_string(json, i) orelse return .fallback;
+            const val = json[i + 1 .. val_end - 1];
+            if (std.mem.findScalar(u8, val, '\\') != null) return .fallback;
+            const kind = std.meta.stringToEnum(protocol.ItemKind, val) orelse return .skip;
+            return switch (kind) {
+                .agent_message => .agent_message,
+                .tool_call => .tool_call,
+                else => .skip,
+            };
+        }
+        i = skip_json_value(json, i) orelse return .fallback;
+    }
+    return .fallback;
+}
+
+/// Checks whether the top-level `"data"` JSON object contains `wanted` without allocating a DOM.
+fn data_has_key(json: []const u8, wanted: []const u8) bool {
+    var i: usize = 0;
+    while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+    if (i >= json.len or json[i] != '{') return false;
+    i += 1;
+    while (i < json.len) {
+        while (i < json.len and (std.ascii.isWhitespace(json[i]) or json[i] == ',')) : (i += 1) {}
+        if (i >= json.len or json[i] == '}') return false;
+        if (json[i] != '"') return false;
+        const key_start = i + 1;
+        const key_end = skip_json_string(json, i) orelse return false;
+        const key = json[key_start .. key_end - 1];
+        i = key_end;
+        while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+        if (i >= json.len or json[i] != ':') return false;
+        i += 1;
+        while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+        if (std.mem.eql(u8, key, "data")) {
+            if (i >= json.len or json[i] != '{') return false;
+            i += 1;
+            while (i < json.len) {
+                while (i < json.len and (std.ascii.isWhitespace(json[i]) or json[i] == ',')) : (i += 1) {}
+                if (i >= json.len or json[i] == '}') return false;
+                if (json[i] != '"') return false;
+                const d_start = i + 1;
+                const d_end = skip_json_string(json, i) orelse return false;
+                const d_key = json[d_start .. d_end - 1];
+                i = d_end;
+                while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+                if (i >= json.len or json[i] != ':') return false;
+                i += 1;
+                while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}
+                if (std.mem.eql(u8, d_key, wanted)) return true;
+                i = skip_json_value(json, i) orelse return false;
+            }
+            return false;
+        }
+        i = skip_json_value(json, i) orelse return false;
+    }
+    return false;
+}
+
 fn find_data_close(json: []const u8) ?usize {
     var i: usize = 0;
     while (i < json.len and std.ascii.isWhitespace(json[i])) : (i += 1) {}

@@ -1250,6 +1250,28 @@ test "voice input: the pixel footer offers recording" {
     try expect_tip(&screen, "mic", "Stop and transcribe");
 }
 
+test "voice input: recording HUD shows live bars, timer, and cancel trigger" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    screen.app.composer.voice = .recording;
+    screen.app.composer.voice_elapsed_s = 7;
+    screen.app.composer.push_voice_level(75);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("voice_status") != null);
+    try testing.expect(screen.ctx.find_tag("voice_bars") != null);
+    try testing.expect(screen.ctx.find_tag("voice_timer") != null);
+    try testing.expect(screen.ctx.find_tag("voice_cancel") != null);
+    try screen.t.click_tag(screen.ctx, "voice_cancel");
+    try screen.settle();
+    try testing.expect(screen.app.composer.mic_cancel_clicked);
+
+    screen.app.composer.mic_cancel_clicked = false;
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(screen.app.composer.mic_cancel_clicked);
+}
+
 test "prompt footer: explain unavailable controls and distinguish queue, stop and shell" {
     var screen: Screen = .{};
     try screen.init(pixels);

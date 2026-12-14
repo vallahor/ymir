@@ -243,6 +243,11 @@ pub const PanelKeep = struct {
     finding: bool = false,
     pick: Pick = .changes,
     turn: u32 = 0,
+    split: bool = false,
+    wrap: bool = true,
+    whitespace: bool = false,
+    hide_tests: bool = false,
+    tree: bool = false,
     picked_file: ?u32 = null,
     open_mask: [KEEP_FILES_MAX]bool = @splat(false),
     open_count: u32 = 0,
@@ -831,6 +836,11 @@ pub const DiffView = struct {
         keep.seen = true;
         keep.pick = view.pick;
         keep.turn = view.turn;
+        keep.split = view.split;
+        keep.wrap = view.wrap;
+        keep.whitespace = view.whitespace;
+        keep.hide_tests = view.hide_tests;
+        keep.tree = view.tree;
         keep.picked_file = view.picked_file;
         const saved = @min(view.count, KEEP_FILES_MAX);
         keep.open_count = saved;
@@ -842,7 +852,6 @@ pub const DiffView = struct {
         keep.first = view.body.first;
         keep.selection = view.body.selection;
     }
-
     /// Puts a view's kept choices back on the files of its source, after they loaded: the
     /// open sections, the picked file, the scroll and the selection (`d.put`,
     /// src/gui/app_panel_keep.odin:159).
@@ -867,6 +876,11 @@ pub const DiffView = struct {
         if (!keep.seen) return;
         view.pick = keep.pick;
         view.turn = keep.turn;
+        view.split = keep.split;
+        view.wrap = keep.wrap;
+        view.whitespace = keep.whitespace;
+        view.hide_tests = keep.hide_tests;
+        view.tree = keep.tree;
         view.picked_file = keep.picked_file;
         const n = @min(@min(view.count, keep.open_count), KEEP_FILES_MAX);
         for (0..n) |i| {

@@ -680,7 +680,7 @@ pub const QuickSwitcher = struct {
                     .w(.grow).h(.{ .fixed = row_height }).px(.sm).gap(.sm).items_center()
                     .bg(if (selected) .selection else if (hit.hovered) .hover else .none)
                     .rounded(.card)
-                    .child(div().px(.xs).bg(.raised).rounded(.card)
+                    .child(div().px(.text_pad).py(.xs).bg(.raised).rounded(.card)
                         .child(elements.text(item.kind.badge()).text_role(.small)
                         .text_color(item.kind.color()).whitespace_nowrap()))
                     .child(elements.text(item.label).text_role(.ui)

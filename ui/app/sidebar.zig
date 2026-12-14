@@ -2905,7 +2905,8 @@ fn draw_view_controls(
         else
             .none;
         var chip = div().with_id(chip_id).tag(filter_chip_tag(choice)).semantic(.button)
-            .items_center().px(if (pixels) .xs else .none).bg(bg)
+            .items_center().px(if (pixels) .text_pad else .none)
+            .py(if (pixels) .xs else .none).bg(bg)
             .rounded(if (pixels) .round else .none);
         if (pixels) chip = chip.border_1().border_color(if (active) .accent else .border);
         _ = chip.child(elements.text(filter_chip_label(choice)).text_role(.small)
@@ -2939,7 +2940,8 @@ fn draw_view_controls(
         else
             .none;
         var chip = div().with_id(chip_id).tag(sort_chip_tag(choice)).semantic(.button)
-            .items_center().px(if (pixels) .xs else .none).bg(bg)
+            .items_center().px(if (pixels) .text_pad else .none)
+            .py(if (pixels) .xs else .none).bg(bg)
             .rounded(if (pixels) .round else .none);
         if (pixels) chip = chip.border_1().border_color(if (active) .accent else .border);
         _ = chip.child(elements.text(state_file.sidebar_sort_label(choice)).text_role(.small)
@@ -2967,7 +2969,7 @@ fn draw_view_controls(
         ctx.refresh(@src());
     }
     var close_chip = div().with_id(close_id).tag("side_view_controls_close").semantic(.button)
-        .items_center().px(if (pixels) .xs else .none)
+        .items_center().px(if (pixels) .sm else .none).py(if (pixels) .xs else .none)
         .bg(if (close_hit.hovered) .hover else .none)
         .rounded(if (pixels) .round else .none);
     _ = close_chip.child(elements.text("×").text_role(.small).text_color(.muted)
@@ -3863,7 +3865,10 @@ fn draw_session(
     var branch_raw_buf: [NAME_BYTES_MAX + 8]u8 = undefined;
     const branch_raw = if (alt_peek) session_branch_label(app, index, &branch_raw_buf) else "";
     var branch_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
-    const branch_pad: f32 = if (ctx.metrics.unit == .pixel) 10 else 0;
+    const branch_pad: f32 = if (ctx.metrics.unit == .pixel)
+        @as(f32, @floatFromInt(ctx.metrics.space(.text_pad) * 2)) + 2
+    else
+        0;
     const min_branch_title: f32 = if (ctx.metrics.unit == .pixel) 44 else 4;
     const branch_avail = @max(@as(f32, 0), room - min_branch_title - branch_pad - gap);
     const branch_max = @min(@as(f32, 110), branch_avail);
@@ -3878,7 +3883,10 @@ fn draw_session(
     const show_branch = branch_badge.len > 0 and
         (ctx.metrics.unit != .pixel or room - branch_w >= min_branch_title);
     if (show_branch) room -= branch_w;
-    const assoc_pad: f32 = if (ctx.metrics.unit == .pixel) 8 else 0;
+    const assoc_pad: f32 = if (ctx.metrics.unit == .pixel)
+        @as(f32, @floatFromInt(ctx.metrics.space(.text_pad) * 2)) + 2
+    else
+        0;
     const assoc_w: f32 = if (assoc_chip.len > 0)
         ctx.text_size(.small, assoc_chip).width + assoc_pad + gap
     else
@@ -3911,7 +3919,8 @@ fn draw_session(
         const branch_tag = std.mem.print(&branch_tag_buf, "session_branch_{d}", .{index}) catch
             "session_branch";
         var branch_el = div().tag(branch_tag).items_center()
-            .px(if (ctx.metrics.unit == .pixel) .xs else .none)
+            .px(if (ctx.metrics.unit == .pixel) .text_pad else .none)
+            .py(if (ctx.metrics.unit == .pixel) .xs else .none)
             .bg(if (ctx.metrics.unit == .pixel) .raised else .none)
             .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
         if (ctx.metrics.unit == .pixel) branch_el = branch_el.border_1().border_color(.border);
@@ -3924,7 +3933,9 @@ fn draw_session(
         const assoc_tag = std.mem.print(&assoc_tag_buf, "session_assoc_{d}", .{index}) catch
             "session_assoc";
         var chip_el = div().with_id(assoc_chip_id).tag(assoc_tag).semantic(.button)
-            .items_center().px(if (ctx.metrics.unit == .pixel) .xs else .none)
+            .items_center()
+            .px(if (ctx.metrics.unit == .pixel) .text_pad else .none)
+            .py(if (ctx.metrics.unit == .pixel) .xs else .none)
             .bg(if (assoc_chip_hit.hovered) .hover else .raised)
             .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
         if (ctx.metrics.unit == .pixel) chip_el = chip_el.border_1().border_color(.border);
@@ -4630,7 +4641,10 @@ fn draw_child(
     const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
     const left_used = row_left + sizes.subagent_arrow + extra_indent + sizes.subagent_title_left;
     const time_w = if (took.len > 0) ctx.text_size(.small, took).width else 0;
-    const chip_pad: f32 = if (ctx.metrics.unit == .pixel) 8 else 0;
+    const chip_pad: f32 = if (ctx.metrics.unit == .pixel)
+        @as(f32, @floatFromInt(ctx.metrics.space(.text_pad) * 2)) + 2
+    else
+        0;
     const chip_gap: f32 = if (ctx.metrics.unit == .pixel) 4 else 1;
     const chip_w: f32 = if (child_chip.len > 0)
         ctx.text_size(.small, child_chip).width + chip_pad + chip_gap
@@ -4658,7 +4672,9 @@ fn draw_child(
         const ctag = std.mem.print(&ctag_buf, "child_assoc_{d}_{d}", .{ child.owner, i }) catch
             "child_assoc";
         var chip_el = div().with_id(child_chip_id).tag(ctag).semantic(.button)
-            .items_center().px(if (ctx.metrics.unit == .pixel) .xs else .none)
+            .items_center()
+            .px(if (ctx.metrics.unit == .pixel) .text_pad else .none)
+            .py(if (ctx.metrics.unit == .pixel) .xs else .none)
             .bg(if (child_chip_hit.hovered) .hover else .raised)
             .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
         if (ctx.metrics.unit == .pixel) chip_el = chip_el.border_1().border_color(.border);

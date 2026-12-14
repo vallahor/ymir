@@ -16,8 +16,17 @@ const FooterCx = elements.Cx(Footer);
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 
-pub const Action = enum { none, model, access, send, steer, stop, mic, pick_files };
+pub const Action = enum { none, model, access, send, steer, stop, mic, mic_cancel, pick_files };
 pub const Voice = enum(u8) { off, idle, permission, recording, decoding };
+pub const VoiceHud = struct {
+    pub const BARS: usize = 8;
+    state: Voice = .idle,
+    elapsed_s: u32 = 0,
+    /// Recent audio level bars in 0..100 (oldest to newest).
+    levels: [BARS]u8 = @splat(0),
+    /// Incremented whenever `levels` updates so retained footer layout refreshes.
+    level_gen: u32 = 0,
+};
 pub const Submission = enum(u8) {
     empty,
     send,
@@ -90,7 +99,7 @@ pub fn draw(
     attach_open: ?*bool,
     /// Stop sent the abort and the run has not ended: Stop is off until then.
     stopping: bool,
-    voice: Voice,
+    voice: VoiceHud,
 ) Error!Action {
     const pixels = ctx.metrics.unit == .pixel;
     const pad: ymui.metrics.Space = if (pixels) .md else .none;
@@ -120,10 +129,14 @@ pub fn draw(
         .access_color = @backingInt(mode_chip.color),
     } });
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
-    const controls_key = (@as(u64, @backingInt(voice)) << 12) |
+    const controls_key = (@as(u64, @backingInt(voice.state)) << 12) |
         (@as(u64, @intFromBool(model_known)) << 10) |
         (@as(u64, @intFromBool(project_draft)) << 9) |
-        (@as(u64, @intFromBool(attach_open != null)) << 8);
+        (@as(u64, @intFromBool(attach_open != null)) << 8) ^
+        (if (voice.state == .recording)
+            (@as(u64, voice.elapsed_s) << 20) ^ (@as(u64, voice.level_gen) << 36)
+        else
+            0);
     if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
         defer ymui.view.end(ctx);
         var access_buffer: [72]u8 = undefined;
@@ -142,6 +155,7 @@ pub fn draw(
         var footer: Footer = .{
             .submission = submission,
             .voice = voice,
+            .width = width,
             .recalled = recalled,
             .stopping = stopping,
             .attach = attach_open != null,
@@ -167,7 +181,8 @@ pub fn draw(
 
 /// The inputs of one build of the controls, and what their listeners chose.
 const Footer = struct {
-    voice: Voice,
+    voice: VoiceHud,
+    width: f32,
     submission: Submission,
     recalled: bool,
     stopping: bool,
@@ -201,10 +216,55 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
         _ = row.child(chip(.model, footer.model, footer.widths.model, .muted)
             .on_click(cx.listener_with(pick, @backingInt(Action.model))));
     }
-    if (footer.voice == .recording or footer.voice == .decoding) {
-        const hint = if (footer.voice == .recording) "Recording…" else "Transcribing…";
-        _ = row.child(div().w_full().overflow_x_hidden().child(elements.text(hint)
-            .tag("voice_status").text_role(.small).text_color(.strong).whitespace_nowrap()));
+    if (footer.voice.state == .recording) {
+        const show_bars = pixels and footer.width >= metrics.side_panel_width * 2;
+        var timer_buf: [16]u8 = undefined;
+        const mins = footer.voice.elapsed_s / 60;
+        const secs = footer.voice.elapsed_s % 60;
+        const timer_text = std.mem.print(&timer_buf, "{d}:{d:0>2}", .{ mins, secs }) catch "0:00";
+        var pill = div().tag("voice_status").flex_row().items_center().gap(.sm)
+            .px(if (pixels) .text_pad else .none).py(if (pixels) .xs else .none)
+            .bg(if (pixels) .raised else .none).rounded(if (pixels) .pill else .none);
+        if (pixels) {
+            const dot = metrics.gap(.text_pad);
+            pill = pill.border_1().border_color(.danger);
+            _ = pill.child(div().w(.{ .fixed = dot }).h(.{ .fixed = dot })
+                .rounded(.pill).bg(.danger));
+        }
+        if (show_bars) {
+            const bars_h = metrics.gap(.lg);
+            const bar_w = metrics.gap(.xs);
+            const min_bar = metrics.gap(.xs);
+            const span_h = @max(min_bar, bars_h - min_bar);
+            var bars = div().tag("voice_bars").flex_row().items_center().gap(.xs)
+                .h(.{ .fixed = bars_h });
+            for (footer.voice.levels, 0..) |lvl, bi| {
+                const frac = @as(f32, @floatFromInt(@min(lvl, 100))) / 100.0;
+                const bar_h = min_bar + frac * span_h;
+                const bar_color: ColorToken = if (lvl >= 15) .danger else .border_variant;
+                _ = bars.child(div().key(bi).w(.{ .fixed = bar_w })
+                    .h(.{ .fixed = bar_h }).rounded(.pill).bg(bar_color));
+            }
+            _ = pill.child(bars);
+        }
+        _ = pill.child(elements.fmt_text("{s}", .{timer_text}).tag("voice_timer")
+            .text_role(.small).text_color(.strong).whitespace_nowrap());
+        const cancel_btn = div().id("voice_cancel").tag("voice_cancel").semantic(.button)
+            .items_center().justify_center().px(if (pixels) .xs else .none)
+            .rounded(.pill).text_color(.muted).hover(HOVER)
+            .tooltip_with("Cancel dictation · Esc", .{ .side = .above })
+            .on_click(cx.listener_with(pick, @backingInt(Action.mic_cancel)))
+            .child(elements.text("×").text_role(.small).whitespace_nowrap());
+        _ = pill.child(cancel_btn);
+        _ = row.child(div().w_full().items_center().justify_center().overflow_x_hidden().child(pill));
+    } else if (footer.voice.state == .decoding) {
+        var pill = div().tag("voice_status").flex_row().items_center()
+            .px(if (pixels) .text_pad else .none).py(if (pixels) .xs else .none)
+            .bg(if (pixels) .raised else .none).rounded(if (pixels) .pill else .none);
+        if (pixels) pill = pill.border_1().border_color(.border);
+        _ = pill.child(elements.text("Transcribing…")
+            .text_role(.small).text_color(.strong).whitespace_nowrap());
+        _ = row.child(div().w_full().items_center().justify_center().overflow_x_hidden().child(pill));
     } else if (pixels and (footer.recalled or submission == .queue)) {
         // The hint can shrink to nothing. It must not push either chip or the send target.
         const queue_hint = "Enter queues · ⌘Enter steers";
@@ -216,18 +276,20 @@ fn render(footer: *Footer, window: *Window, cx: *FooterCx) Element {
     _ = row.child(chip(.access, footer.access, footer.widths.access, footer.access_color)
         .on_click(cx.listener_with(pick, @backingInt(Action.access))));
     if (pixels) _ = row.child(gap(.access_mic, scale));
-    const mic_tip = switch (footer.voice) {
+    const mic_tip = switch (footer.voice.state) {
         .idle => "Start recording",
         .permission => "Waiting for microphone permission",
         .recording => "Stop and transcribe",
         .decoding => "Transcribing…",
         .off => "Voice input is unavailable",
     };
-    _ = row.child(glyph(.mic, .mic, d, mic_tip)
-        .text_color(if (footer.voice == .recording) .danger else .muted)
+    var mic_el = glyph(.mic, .mic, d, mic_tip)
+        .text_color(if (footer.voice.state == .recording) .danger else .muted)
         .rounded(if (pixels) .group else .pill).hover(HOVER).hover_when_disabled()
-        .disabled(footer.voice == .off or footer.voice == .permission or footer.voice == .decoding)
-        .on_click(cx.listener_with(pick, @backingInt(Action.mic))));
+        .disabled(footer.voice.state == .off or footer.voice.state == .permission or footer.voice.state == .decoding)
+        .on_click(cx.listener_with(pick, @backingInt(Action.mic)));
+    if (pixels and footer.voice.state == .recording) mic_el = mic_el.bg(.raised);
+    _ = row.child(mic_el);
     if (pixels) _ = row.child(gap(.mic_send, scale));
     const stop = submission == .stop;
     const enabled = if (stop)

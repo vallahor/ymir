@@ -40,6 +40,11 @@ pub fn restore_with_images(
             keep.diff.seen = true;
             keep.diff.pick = entry.pick;
             keep.diff.turn = entry.turn;
+            keep.diff.split = entry.diff_split;
+            keep.diff.wrap = entry.diff_wrap;
+            keep.diff.whitespace = entry.diff_whitespace;
+            keep.diff.hide_tests = entry.diff_hide_tests;
+            keep.diff.tree = entry.diff_tree;
             keep.diff.first = entry.first;
             keep.diff.picked_file = entry.picked;
             keep.diff.open_count = @intCast(entry.open_files.len);
@@ -551,7 +556,14 @@ fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const save
         }
         var diff: screens.diff_view.PanelKeep = .{};
         if (live) {
-            if (app.diff_put) |pending| diff = pending.keep else app.diff.save_keep(&diff, 0, 0);
+            if (app.diff_put) |pending| {
+                diff = pending.keep;
+                diff.split = app.diff.split;
+                diff.wrap = app.diff.wrap;
+                diff.whitespace = app.diff.whitespace;
+                diff.hide_tests = app.diff.hide_tests;
+                diff.tree = app.diff.tree;
+            } else app.diff.save_keep(&diff, 0, 0);
         } else diff = parked[i].diff;
         const path = if (live)
             app.files.open_path() orelse ""
@@ -570,6 +582,11 @@ fn capture_views(arena: Allocator, app: *const App) Allocator.Error![]const save
             .diff_finding = if (live) app.diff.find.shown else diff.finding,
             .pick = diff.pick,
             .turn = diff.turn,
+            .diff_split = diff.split,
+            .diff_wrap = diff.wrap,
+            .diff_whitespace = diff.whitespace,
+            .diff_hide_tests = diff.hide_tests,
+            .diff_tree = diff.tree,
             .first = diff.first,
             .picked = diff.picked_file,
             .open_files = try arena.dupe(bool, diff.open_mask[0..diff.open_count]),

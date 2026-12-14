@@ -13,6 +13,7 @@ pub const SpeechEngine = settings.SpeechEngine;
 const SAMPLES_MAX = 30 * sherpa.RATE;
 const STALL_MS = 5000;
 const PERMISSION_MS = 120_000;
+const METER_INTERVAL_MS = 60;
 const Result = sherpa.Error![]u8;
 const Stream = enum(usize) {
     _,
@@ -25,6 +26,9 @@ listed: bool = false,
 stream: ?Stream = null,
 samples: []f32 = &.{},
 count: usize = 0,
+started_ms: u64 = 0,
+last_meter_ms: u64 = 0,
+peak_window: f32 = 0,
 last_input: u64 = 0,
 target: u64 = 0,
 engine: SpeechEngine = .sherpa,
@@ -115,6 +119,7 @@ fn execute(mic: *Microphone, gpa: Allocator, io: std.Io, home: []const u8) Resul
 
 fn fail(mic: *Microphone, app: *App, now: u64, msg: []const u8) bool {
     mic.stop();
+    app.composer.reset_voice_hud();
     app.composer.voice = if (app.client_settings.mic_enabled) .idle else .off;
     app.toasts.push_error(msg, now);
     return true;
@@ -125,6 +130,8 @@ pub fn pump(mic: *Microphone, app: *App, io: std.Io, home: ?[]const u8, now: u64
     const composer = &app.composer;
     const clicked = composer.mic_clicked;
     composer.mic_clicked = false;
+    const canceled = composer.mic_cancel_clicked;
+    composer.mic_cancel_clicked = false;
     const listing = app.settings_window.shown and app.settings_window.schema_page == .voice;
     if (listing and !mic.listed) {
         mic.listed = true;
@@ -202,8 +209,19 @@ pub fn pump(mic: *Microphone, app: *App, io: std.Io, home: ?[]const u8, now: u64
         if (!c.SDL_ResumeAudioStreamDevice(stream))
             return mic.fail(app, now, "Could not start the microphone.");
         mic.count = 0;
+        mic.started_ms = now;
+        mic.last_meter_ms = now;
+        mic.peak_window = 0;
         mic.last_input = now;
+        composer.reset_voice_hud();
         composer.voice = .recording;
+        return true;
+    }
+    if (canceled) {
+        mic.stop();
+        mic.count = 0;
+        composer.reset_voice_hud();
+        composer.voice = if (cs.mic_enabled) .idle else .off;
         return true;
     }
     const stream = mic.stream.?.ptr();
@@ -211,10 +229,35 @@ pub fn pump(mic: *Microphone, app: *App, io: std.Io, home: ?[]const u8, now: u64
     const bytes = c.SDL_GetAudioStreamData(stream, buffer.ptr, @intCast(buffer.len * @sizeOf(f32)));
     if (bytes < 0) return mic.fail(app, now, "The microphone stopped responding.");
     if (bytes > 0) mic.last_input = now;
-    mic.count += @divExact(@as(usize, @intCast(bytes)), @sizeOf(f32));
+    const added = @divExact(@as(usize, @intCast(bytes)), @sizeOf(f32));
+    if (added > 0) {
+        var sum_sq: f64 = 0;
+        for (buffer[0..added]) |sample| {
+            const v: f64 = @floatCast(sample);
+            sum_sq += v * v;
+        }
+        const rms: f32 = @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(added))));
+        mic.peak_window = @max(mic.peak_window, rms);
+    }
+    mic.count += added;
     if (now -| mic.last_input > STALL_MS) return mic.fail(app, now, "No audio from microphone.");
-    if (!clicked and mic.count < SAMPLES_MAX) return false;
+    var hud_changed = false;
+    const elapsed_s: u32 = @intCast((now -| mic.started_ms) / 1000);
+    if (elapsed_s != composer.voice_elapsed_s) {
+        composer.voice_elapsed_s = elapsed_s;
+        hud_changed = true;
+    }
+    if (now -| mic.last_meter_ms >= METER_INTERVAL_MS) {
+        mic.last_meter_ms = now;
+        const scaled = @sqrt(@max(0.0, mic.peak_window)) * 280.0;
+        const lvl: u8 = @intFromFloat(std.math.clamp(@round(scaled), 0.0, 100.0));
+        composer.push_voice_level(lvl);
+        mic.peak_window = 0;
+        hud_changed = true;
+    }
+    if (!clicked and mic.count < SAMPLES_MAX) return hud_changed;
     mic.stop();
+    composer.reset_voice_hud();
     if (mic.count == 0) return mic.fail(app, now, "No audio was recorded.");
     const root = home orelse return mic.fail(app, now, "Cannot locate local voice models.");
     mic.future = io.concurrent(execute, .{ mic, app.gpa, io, root }) catch
