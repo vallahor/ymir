@@ -2784,7 +2784,8 @@ test "codemode hint: grep regex parse error suggests regex=false instead of long
     const h = try hint(
         arena,
         "local g = grep{pattern=\".icon(\", path=\"ui/app\"}\nprint(\"a\\nb\")",
-        "search failed: regex parse error in \".icon(\": unexpected end (an unclosed [, ( or {, or a trailing \\?)",
+        "search failed: regex parse error in \".icon(\": unexpected end " ++
+            "(an unclosed [, ( or {, or a trailing \\?)",
     );
     try testing.expect(std.mem.find(u8, h, "regex=false") != null);
     try testing.expect(std.mem.find(u8, h, "long brackets") == null);
