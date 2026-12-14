@@ -2158,8 +2158,8 @@ fn run_tail(
     const count = req.tail.?;
     const total: u32 = @intCast(loaded.lines.len);
 
-    var regex_cache: regex.Cache = .empty;
-    defer regex_cache.deinit(arena);
+    var regex_cache: regex.Cache = .init(arena);
+    defer regex_cache.deinit();
     if (req.match) |pat| {
         if (req.match_regex) {
             var offsets: std.ArrayList(i64) = .empty;
@@ -2246,8 +2246,8 @@ fn run_match(
     const pat = req.match.?;
     const total: u32 = @intCast(loaded.lines.len);
 
-    var regex_cache: regex.Cache = .empty;
-    defer regex_cache.deinit(arena);
+    var regex_cache: regex.Cache = .init(arena);
+    defer regex_cache.deinit();
     if (req.match_regex) {
         var offsets: std.ArrayList(i64) = .empty;
         defer offsets.deinit(arena);

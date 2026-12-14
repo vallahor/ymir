@@ -42,9 +42,12 @@ pub const ExecError = error{
 
 /// A request owns one compiled program per subject mode.
 pub const Cache = struct {
+    gpa: Allocator,
     entries: [2]?Entry = @splat(null),
 
-    pub const empty: Cache = .{};
+    pub fn init(gpa: Allocator) Cache {
+        return .{ .gpa = gpa };
+    }
 
     const Entry = struct {
         memory: std.heap.ArenaAllocator.State,
@@ -53,16 +56,15 @@ pub const Cache = struct {
         program: pike.Program,
     };
 
-    pub fn deinit(cache: *Cache, gpa: Allocator) void {
+    pub fn deinit(cache: *Cache) void {
         for (cache.entries) |entry| {
-            if (entry) |old| old.memory.promote(gpa).deinit();
+            if (entry) |old| old.memory.promote(cache.gpa).deinit();
         }
         cache.* = undefined;
     }
 
     fn compile(
         cache: *Cache,
-        gpa: Allocator,
         pattern: []const u8,
         flags: pike.Flags,
     ) (ExecError || Allocator.Error)!pike.Program {
@@ -71,10 +73,10 @@ pub const Cache = struct {
             if (std.meta.eql(entry.flags, flags) and std.mem.eql(u8, entry.pattern, pattern)) {
                 return entry.program;
             }
-            entry.memory.promote(gpa).deinit();
+            entry.memory.promote(cache.gpa).deinit();
             slot.* = null;
         }
-        var memory: std.heap.ArenaAllocator = .init(gpa);
+        var memory: std.heap.ArenaAllocator = .init(cache.gpa);
         errdefer memory.deinit();
         const arena = memory.allocator();
         const key = try arena.dupe(u8, pattern);
@@ -169,7 +171,7 @@ pub fn exec_cached(
         arena_state.allocator(),
     );
     const program = if (cache) |owner|
-        try owner.compile(gpa, pattern, flags)
+        try owner.compile(pattern, flags)
     else
         try compile_program(compile_state.allocator(), pattern, flags);
     const groups = program.save_top / 2 + 1;

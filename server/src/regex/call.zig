@@ -193,8 +193,8 @@ pub fn run(
     diagnostics: ?*Diagnostics,
 ) (Error || Allocator.Error)!void {
     // String replacement can scan several batches of the same pattern in one request.
-    var cache: regex.Cache = .empty;
-    defer cache.deinit(gpa);
+    var cache: regex.Cache = .init(gpa);
+    defer cache.deinit();
     return run_request(gpa, req, res, diagnostics, if (req.op == 's') &cache else null);
 }
 
@@ -590,8 +590,8 @@ const testing = std.testing;
 // reference: src/codemode/lua_runtime_cache_test.odin:7
 test "reference contract: regex request cache" {
     const gpa = testing.allocator;
-    var cache: regex.Cache = .empty;
-    defer cache.deinit(gpa);
+    var cache: regex.Cache = .init(gpa);
+    defer cache.deinit();
     const cases = [_]struct { subject: []const u8, pattern: []const u8, flags: []const u8 }{
         .{ .subject = "caf\xc3\xa9 old_name", .pattern = "old_\\w+", .flags = "" },
         .{ .subject = "\xff old_name", .pattern = "old_\\w+", .flags = "" },

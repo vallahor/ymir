@@ -443,8 +443,8 @@ pub fn execute(
 
     // Pre-validate regex before walking so an invalid regex fails fast even on empty trees.
     const scratch_gpa = ctx.scratch_gpa orelse arena;
-    var regex_cache: regex.Cache = .empty;
-    defer regex_cache.deinit(scratch_gpa);
+    var regex_cache: regex.Cache = .init(scratch_gpa);
+    defer regex_cache.deinit();
     if (req.patterns.len > 0) {
         if (req.regex) {
             for (req.patterns) |pat| {
@@ -2455,6 +2455,23 @@ test "unified_grep: limit and call options parse, and scratch_gpa bounds regex a
     try testing.expectEqual(@as(usize, 2), res.rows.content.len);
     // Per-file buffers and Pike VM runs must stay on scratch_gpa, not grow output arena.
     try testing.expect(after_bytes - before_bytes < 64 * 1024);
+
+    // Regression: invalid UTF-8 lines switch regex_cache to byte mode inside a per-line
+    // match_arena_state reset loop; cached programs must stay on scratch_gpa, not match_arena.
+    try fx.write("latin1.txt", "ok\n\xff needle_target_row = 99;\n");
+    const rx_req = try parse_request_json(
+        arena,
+        "{\"pattern\":\"needle.*row|other.*row\",\"regex\":true}",
+    );
+    const rx_res = try execute(arena, &c, rx_req);
+    try testing.expectEqual(@as(u32, 3), rx_res.total);
+
+    const multi_req = try parse_request_json(
+        arena,
+        "{\"patterns\":[\"needle.*row\",\"alpha.*epsilon\"],\"regex\":true,\"count\":true}",
+    );
+    const multi_res = try execute(arena, &c, multi_req);
+    try testing.expect(multi_res.total >= 3);
 }
 
 test "unified_grep: a regex of literal alternatives matches as literals, at the regex's columns" {
@@ -2489,8 +2506,8 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
         "A|b",   "a\\|b",  "b\\-a|a", "map_entry|ab ::|_",
     };
     const alphabet = "abAB_:.| -";
-    var cache: regex.Cache = .empty;
-    defer cache.deinit(testing.allocator);
+    var cache: regex.Cache = .init(testing.allocator);
+    defer cache.deinit();
     var prng: std.Random.DefaultPrng = .init(0x5eed_1211);
     const random = prng.random();
     var line_buffer: [24]u8 = undefined;
