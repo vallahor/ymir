@@ -240,7 +240,22 @@ fn lib_concat(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
         const s: []const u8 = switch (v.kind) {
             .string => value.as_str(&ev.o, v),
+            .bool => if (v.u.b) "true" else "false",
             .int, .float => value.basic_tostring(&ev.o, &buf, v),
+            .table => blk: {
+                if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) {
+                    const ts = try meta.tostring_value(ev, v);
+                    break :blk value.as_str(&ev.o, ts);
+                }
+                const ts = try meta.tostring_value(ev, v);
+                size += ts.n + sep_len;
+                if (size > STRING_MAX) return concat_size_error(ev, k, i, j);
+                const msg = try ev.arena.print(
+                    "invalid value ({s}) at index {d} in table for 'concat'",
+                    .{ value.type_name(v), k },
+                );
+                return eval.prelude_error(ev, 2326, msg);
+            },
             else => {
                 // the size check runs tostring first, then rawconcat fails on the value
                 const ts = try meta.tostring_value(ev, v);
@@ -253,7 +268,6 @@ fn lib_concat(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
                 return eval.prelude_error(ev, 2326, msg);
             },
         };
-        size += s.len + sep_len;
         if (size > STRING_MAX) return concat_size_error(ev, k, i, j);
         if (k > i and sep_len > 0) try ev.line_buf.appendSlice(ev.arena, value.as_str(&ev.o, sep));
         try ev.line_buf.appendSlice(ev.arena, s);

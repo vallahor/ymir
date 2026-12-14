@@ -7067,12 +7067,18 @@ fn bash_run(
         if (ok) {
             try value.raw_set_str(store, arena, out, "ok", value.bool_value(true));
             try value.raw_set_str(store, arena, out, "exit", value.int_value(0));
+            try value.raw_set_str(store, arena, out, "ms", value.int_value(0));
             const st = try value.str_copy(store, arena, "exited");
             try value.raw_set_str(store, arena, out, "state", st);
             try value.raw_set_str(store, arena, out, "tail", rendered);
             try value.raw_set_str(store, arena, out, "metadata", metadata);
         } else {
             try value.raw_set_str(store, arena, out, "ok", value.bool_value(false));
+            try value.raw_set_str(store, arena, out, "exit", value.int_value(-1));
+            try value.raw_set_str(store, arena, out, "ms", value.int_value(0));
+            const st = try value.str_copy(store, arena, "error");
+            try value.raw_set_str(store, arena, out, "state", st);
+            try value.raw_set_str(store, arena, out, "tail", rendered);
             try value.raw_set_str(store, arena, out, "error", rendered);
         }
         return bash_result(ev, out);
@@ -7155,7 +7161,7 @@ fn completed_bash(
 ) LuaFailure!Value {
     const store = &ev.o;
     const arena = ev.arena;
-    const job = value.raw_get_str(store, metadata, "job");
+    _ = status_only;
     const killed = value.raw_get_str(store, metadata, "killed");
     const Kill = enum { timeout, cancelled };
     const reason = if (killed.kind == .string)
@@ -7178,7 +7184,7 @@ fn completed_bash(
     }
     try value.raw_set_str(store, arena, out, "state", state);
     var tail = value.raw_get_str(store, metadata, "tail");
-    if (tail.kind == .nil and !(value.truthy(job) and status_only)) {
+    if (tail.kind == .nil) {
         tail = try value.str_copy(store, arena, "");
     }
     try value.raw_set_str(store, arena, out, "tail", tail);

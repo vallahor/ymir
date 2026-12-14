@@ -292,9 +292,12 @@ const BULK_LINE =
 const LUA_BLOCK =
     "\nLua:\n" ++
     "  Output: text(a, b, ...) and print(a, b, ...) take any types, joined by a space; a " ++
-    "list of like tables prints as a TOON table. .. joins numbers and booleans directly: " ++
-    "write \"ok=\" .. ok, never tostring(x). Outside pcall a nil in .. gives [err#N] and a " ++
-    "note.\n" ++
+    "list of like tables prints as a TOON table. .. and table.concat join numbers, booleans, " ++
+    "and printable results directly: write \"ok=\" .. ok or text(r), never tostring(x). " ++
+    "Result fields are non-nil (string text/tail/stdout/stderr, table rows/paths/lines/items; " ++
+    "run{}.tail falls back to text/\"\"): never write (r.tail or r.text or \"\") " ++
+    "or (r.rows or {}). " ++
+    "Outside pcall a nil in .. gives [err#N] and a note.\n" ++
     "  Strings: long brackets [=[a\\.b]=] (or [==[...]==]); fmt(\"%s %d %v\", ...); " ++
     "s:trim(); string.replace(s, old, new) -> text, count; re.* takes regex (RE2-like, " ++
     "no lookaround/backrefs); string.* takes Lua patterns; text_result works with ..\n" ++
@@ -343,9 +346,10 @@ const SEARCH_LEAN_POST =
     "cat/sed/rg/find/ls/jq/git or inline python/node/ruby/perl, blocked). " ++
     "http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
     "lines?|line?, replace?}. " ++
-    "Lua: .. joins numbers/booleans directly (never tostring(x); nil in .. gives [err#N]); " ++
+    "Lua: .. and table.concat join numbers/booleans/results directly (never tostring(); " ++
+    "nil in .. gives [err#N]); results always have non-nil text/tail and rows/paths/lines/items " ++
+    "(no `or \"\"`/`or {}`, pass r directly to text(r) or ..); " ++
     "[=[...]=], fmt(\"%s %d %v\", ...), re.* (RE2), string.* (Lua patterns), " ++
-    "text_result works with .., " ++
     "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++
     "help(\"topic\") for more.\n\n" ++
     "Combos:\n";
@@ -626,9 +630,10 @@ pub const DIRECT_CORE_EDIT =
     "- write{path, content}\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, branch, switch, " ++
     "restore, reset)\n" ++
-    "- check{paths?={...}} -> {ok,report,items,text} (text-printable)\n" ++
-    "- run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/tests only; Lua uses .. and [=[...]=])";
+    "- check{paths?={...}} -> {ok,report,items,text}\n" ++
+    "- run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} (builds/tests only)\n" ++
+    "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
+    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); [=[...]=].";
 
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
@@ -639,14 +644,13 @@ pub const DIRECT_CORE_RO =
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
     "limit?} -> {rows,count,qid,text} (files column is path, not name)\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, branch)\n" ++
-    "- check{paths?={...}} -> {ok,report,items,text} (text-printable)\n" ++
-    "- run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/tests only; Lua uses .. and [=[...]=])";
-
+    "- check{paths?={...}} -> {ok,report,items,text}\n" ++
+    "- run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} (builds/tests only)\n" ++
+    "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
+    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); [=[...]=].";
 pub const DIRECT_JIT =
     "\nMore: help(\"topic\") and signature(\"name\") cover advanced helpers (tests, http, mcp, " ++
     "expect, db, lessons).";
-
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation: subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=} " ++
     "(managed worktree; pass query={{clone=r.qid}} or name target paths in task).\n" ++

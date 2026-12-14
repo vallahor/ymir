@@ -184,7 +184,7 @@ for _, row in ipairs(r.rows) do
 end
 table.sort(files, function(a, b) return count[a] > count[b] end)
 for i = 1, math.min(3, #files) do text(count[files[i]] .. " " .. files[i]) end
-text("hits " .. #r.rows .. ", truncated " .. tostring(r.truncated))
+text("hits " .. #r.rows .. ", truncated " .. r.truncated)
 ```
 
 Exception: source that you will edit or cite is not data to reduce: print it whole ([CM3](#cm3)).

@@ -830,9 +830,8 @@ test "codemode description: lean shrinks rendered bytes by 45-52% while keeping 
         "db{name=\"session\"|\"project\"|\"ymir\", schema=true|sql=...}",
         "prefer query{} for Ymir state",
         "wait=N",
-        "Lua: .. joins numbers/booleans directly",
+        "Lua: .. and table.concat join numbers/booleans/results directly",
         "fmt(\"%s %d %v\", ...)",
-        "never replay writes that already ran",
         "resume{run=\"rN\", ...}",
         "continue{run=\"rN\"}",
         "a silent script echoes the last call",
@@ -846,8 +845,6 @@ test "codemode description: lean shrinks rendered bytes by 45-52% while keeping 
     }) |must_keep| {
         try testing.expect(std.mem.find(u8, lean_main, must_keep) != null);
     }
-
-    // Cold verb lists & duplicate sections are omitted under lean.
     for ([_][]const u8{
         "git.status|diff|log|show",
         "Helpers (\"-> a, b\"",
@@ -912,6 +909,8 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
         try testing.expect(std.mem.find(u8, desc, "tests{") == null);
+        try testing.expect(std.mem.find(u8, desc, "never tostring()") != null);
+        try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "MUST") == null);

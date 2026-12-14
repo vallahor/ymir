@@ -149,7 +149,7 @@ local host = assert(proc.spawn({ bin, "--host", "--listen", "unix:" .. path.join
   "--state", path.join(root, "state") }, { env = { HOME = path.join(root, "home") } }))
 local ready = host:read_line(10000)
 local socket = ready and ready:match("^ready unix:(%S+)$")
-assert(socket, tostring(ready) .. " " .. host:stderr())
+assert(socket, fmt("%s %s", ready, host:stderr()))
 local c = assert(sock.connect(socket))
 assert(c:send(json.encode({ jsonrpc = "2.0", id = 1, method = "initialize",
   params = { protocol_version = 1, client_info = { name = "scripts-md", version = "0" } } })))

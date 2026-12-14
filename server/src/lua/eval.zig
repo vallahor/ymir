@@ -1075,22 +1075,23 @@ const Part = struct {
     }
 };
 
-/// A string, boolean, number, or text result's text; null: no text.
+/// A string, boolean, number, text result, or __tostring table's text; null: no text.
 fn concat_text(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error!?Part {
     switch (v.kind) {
         .string => return .{ .str = value.str_of(v), .taint_err = v.taint_err },
         .bool => return .{ .text = if (v.u.b) "true" else "false" },
         .int => return .{ .text = value.int_text(buf, v.u.i) },
         .float => return .{ .text = value.fmt_float(buf, v.u.f) },
-        .table => if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) {
-            const s = try meta.tostring_value(ev, v);
+        .table => if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text or
+            meta.has_tostring(ev, v))
+        {
+            const s = try meta.tostring_meta(ev, v);
             return .{ .str = value.str_of(s), .taint_err = s.taint_err };
         },
         else => {},
     }
     return null;
 }
-
 /// Join two resolved concat parts into the byte store, propagating any taint marker.
 fn concat_parts(ev: *Eval, x: Part, y: Part) Value {
     const taint_err: u16 = if (x.taint_err != 0) x.taint_err else y.taint_err;

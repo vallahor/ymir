@@ -6859,6 +6859,9 @@ fn lua_stat(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         switch (e) {
             error.FileNotFound, error.NotDir => {
                 try put(ev, out, "exists", bool_value(false));
+                try put_text(ev, out, "kind", "");
+                try put(ev, out, "size", int_of(0));
+                try put(ev, out, "mtime_ns", int_of(0));
                 try put(ev, out, "is_dir", bool_value(false));
                 try put(ev, out, "is_file", bool_value(false));
                 try put_text(ev, out, "text", try ev.arena.print("{s}: no such path", .{raw}));

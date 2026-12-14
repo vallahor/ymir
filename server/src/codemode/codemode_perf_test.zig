@@ -887,7 +887,7 @@ test "codemode params: the call's params JSON is the Lua global params before th
     const code =
         \\text(params.o.list[2] .. ' ' .. params.o.inner.name .. ' ' ..
         \\ math.type(params.n) .. ' ' .. params.n .. ' ' .. params.x .. ' ' ..
-        \\ tostring(params.yes) .. ' ' .. tostring(params.no) .. ' ' .. #params.o.list)
+        \\ params.yes .. ' ' .. params.no .. ' ' .. #params.o.list)
     ;
     const nested = try arena.print(
         "{{\"code\":{f},\"params\":{{\"o\":{{\"list\":[1,\"two\",3]," ++
@@ -906,7 +906,7 @@ test "codemode params: the call's params JSON is the Lua global params before th
     const plain = tools.run(arena, codemode_call("p3", text_args), &stop);
     try testing.expectEqualStrings("plain", plain.text);
     // A code-only call has no params.
-    const bare = "{\"code\":\"text(tostring(params))\"}";
+    const bare = "{\"code\":\"text(fmt('%s', params))\"}";
     const none = tools.run(arena, codemode_call("p4", bare), &stop);
     try testing.expectEqualStrings("nil", none.text);
 }
@@ -1008,7 +1008,7 @@ test "codemode facts: disk_free asks the gate for a read of the path, not for a 
         testing.allocator,
         arena,
         calls.catalog(),
-        "text(tostring(disk_free{path='/'}.total_bytes > 0))",
+        "text(disk_free{path='/'}.total_bytes > 0)",
         .{
             .stop = &stop,
             .io = testing.io,
@@ -1047,10 +1047,8 @@ test "codemode facts: stat of a file, a folder, a missing and a refused path; di
         \\local d = stat('src')
         \\local m = stat{path='src/gone.txt'}
         \\local ok, e = pcall(stat, {path='secret/x'})
-        \\text(f.kind .. ' ' .. f.size .. ' ' .. tostring(f.is_file) .. ' ' ..
-        \\  tostring(f.mtime_ns > 0) .. ' ' .. d.kind .. ' ' .. tostring(d.is_dir) .. ' ' ..
-        \\  tostring(m.exists) .. ' ' .. tostring(m.is_file) .. ' ' .. tostring(ok) .. ' ' ..
-        \\  tostring(string.find(tostring(e), 'deny read', 1, true) ~= nil))
+        \\text(f.kind, f.size, f.is_file, f.mtime_ns > 0, d.kind, d.is_dir,
+        \\  m.exists, m.is_file, ok, string.find(e, 'deny read', 1, true) ~= nil)
     ;
     const facts = try codemode.run(testing.allocator, arena, calls.catalog(), script, options);
     try testing.expect(!facts.failed);
@@ -1058,8 +1056,7 @@ test "codemode facts: stat of a file, a folder, a missing and a refused path; di
     const disk =
         \\local df = disk_free{}
         \\local sub = disk_free('src')
-        \\text(tostring(df.free_bytes > 0) .. ' ' .. tostring(df.total_bytes >= df.free_bytes)
-        \\  .. ' ' .. tostring(sub.total_bytes > 0))
+        \\text(df.free_bytes > 0, df.total_bytes >= df.free_bytes, sub.total_bytes > 0)
     ;
     const free = try codemode.run(testing.allocator, arena, calls.catalog(), disk, options);
     try testing.expect(!free.failed);
@@ -1083,8 +1080,7 @@ test "codemode facts: signature and contract know stat and disk_free" {
     defer calls.deinit();
     const script =
         \\local c = contract('disk_free')
-        \\text(tostring(string.find(signature('stat'), 'mtime_ns', 1, true) ~= nil) .. ' ' ..
-        \\  tostring(c ~= nil))
+        \\text(string.find(signature('stat'), 'mtime_ns', 1, true) ~= nil, c ~= nil)
     ;
     const options: codemode.Options = .{ .stop = &stop, .io = testing.io };
     const result = try codemode.run(testing.allocator, arena, calls.catalog(), script, options);

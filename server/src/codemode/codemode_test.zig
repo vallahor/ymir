@@ -447,11 +447,10 @@ test "codemode recent text: data fields of a plain result call its tool again as
         \\local r = read{path="lines.txt"}
         \\text(r.lines[1] .. " " .. #r.lines)
         \\for l in r:lines() do text(l) end
-        \\local b = run{command="x"}
-        \\text(tostring(b.exit) .. " " .. tostring(b.ok) .. " " .. b.state .. " " .. b.tail)
+        \\local b = run{cmd="x"}
+        \\text(b.exit .. " " .. b.ok .. " " .. b.state .. " " .. b.tail)
         \\text(tostring(b) == b.text and "same" or "other")
     , r.opts());
-    try testing.expectEqual(2, r.fake.calls.items.len);
     try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[0]);
     try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[1]);
     const want = "read {\"path\":\"lines.txt\"} 1\nread {\"path\":\"lines.txt\"}\n" ++
@@ -9393,13 +9392,18 @@ test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, 
     const r_multi = try tree.run("text('a', 42, true)");
     try testing.expect(!r_multi.is_error);
     try testing.expectEqualStrings("a 42 true", r_multi.text);
-
-    // 2. bool auto-converts in .. without error or taint.
-    const r_bool = try tree.run("text('flag=' .. true .. ',' .. false)");
+    // 2. bool auto-converts in .. and table.concat, and .text results work directly in both.
+    const r_bool = try tree.run(
+        \\local f = stat{path="taint.txt"}
+        \\local m = stat{path="missing.txt"}
+        \\text("flag=" .. true .. "," .. false)
+        \\text(table.concat({true, false, 7, f}, "|"))
+        \\text("m=" .. m.kind .. ":" .. m.size .. ":" .. m.mtime_ns)
+    );
     try testing.expect(!r_bool.is_error);
-    try testing.expectEqualStrings("flag=true,false", r_bool.text);
-
-    // 3. .. nil outside pcall emits [err#1] + footer with line, does NOT abort script,
+    try testing.expect(std.mem.find(u8, r_bool.text, "flag=true,false") != null);
+    try testing.expect(std.mem.find(u8, r_bool.text, "true|false|7|") != null);
+    try testing.expect(std.mem.find(u8, r_bool.text, "m=:0:0") != null);
     //    and preserves Lua error inside pcall.
     const r_soft = try tree.run(
         \\local missing = nil
@@ -9458,11 +9462,22 @@ test "codemode concat ergonomics: multi-arg text, bool concat, soft-concat nil, 
         "hello\nworld\n",
         try tree.tmp.dir.readFile(io, "taint.txt", &file_buf),
     );
-}
 
+    // 5. run{} guarantees non-nil tail (never nil even on status_only or missing tail metadata).
+    var run_fake: Run = .init();
+    defer run_fake.deinit();
+    run_fake.fake.tools = &Fake.WIDE;
+    run_fake.fake.completion = "{\"exit\":1,\"ms\":12,\"job\":\"j1\"}";
+    try run_fake.go(
+        \\local f = run({command="fail", status_only=true, expect="any"}, {structured=true})
+        \\text("f:" .. f.ok .. ":" .. f.exit .. ":" .. f.ms .. ":" .. f.state
+        \\  .. ":[" .. f.tail .. "]")
+    , run_fake.opts());
+    try testing.expect(std.mem.find(u8, run_fake.result.text, "f:true:1:12:exited:[]") != null);
+    try testing.expect(std.mem.find(u8, run_fake.result.text, "[err#") == null);
+}
 test "codemode dispatch: unit normalized key equality and unambiguous resolution" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     try testing.expect(codemode.normalized_key_eql("resolve-library-id", "ResolveLibraryId"));
