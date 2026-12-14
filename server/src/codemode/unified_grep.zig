@@ -130,6 +130,9 @@ pub const GrepRequest = struct {
     glob: ?[]const u8 = null,
     ext: ?[]const u8 = null,
     regex: bool = true,
+    /// True when the caller explicitly requested regex/literal mode (or constructed in Zig).
+    /// When false, an invalid regex falls back to literal search with a one-line note.
+    regex_explicit: bool = true,
     case: CaseMode = .smart,
     count: bool = false,
     depth: ?u32 = null,
@@ -343,9 +346,9 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
         }
     }
     if (saw_literal) |lit| {
-        if (saw_regex and req.regex == lit) return error.InvalidRequest;
         req.regex = !lit;
     }
+    req.regex_explicit = saw_regex or (saw_literal != null);
     if (req.patterns.len > 0) {
         if (req.pattern) |p| if (p.len > 0) return error.InvalidRequest;
     }
@@ -441,70 +444,97 @@ pub fn execute(
     const max_rows = resolve_max_rows(mode, req.max);
     const out_budget = resolve_output_budget(ctx);
 
-    // Pre-validate regex before walking so an invalid regex fails fast even on empty trees.
+    // Pre-validate regex before walking so an invalid explicit regex fails fast even on empty trees.
+    // When `regex` was omitted (implicit default), fall back to literal matching with a note.
     const scratch_gpa = ctx.scratch_gpa orelse arena;
     var regex_cache: regex.Cache = .init(scratch_gpa);
     defer regex_cache.deinit();
-    if (req.patterns.len > 0) {
-        if (req.regex) {
-            for (req.patterns) |pat| {
-                const ic = resolve_ignore_case(req.case, pat);
-                try validate_regex(scratch_gpa, pat, ic, &regex_cache);
+    var effective_req = req;
+    var regex_fallback = false;
+    if (effective_req.patterns.len > 0) {
+        if (effective_req.regex) {
+            for (effective_req.patterns) |pat| {
+                const ic = resolve_ignore_case(effective_req.case, pat);
+                validate_regex(scratch_gpa, pat, ic, &regex_cache) catch |err| switch (err) {
+                    error.InvalidRegex => if (!effective_req.regex_explicit) {
+                        effective_req.regex = false;
+                        regex_fallback = true;
+                        break;
+                    } else return error.InvalidRegex,
+                    else => return err,
+                };
             }
         }
-    } else if (mode != .files and req.regex) {
-        const ic = resolve_ignore_case(req.case, req.pattern.?);
-        try validate_regex(scratch_gpa, req.pattern.?, ic, &regex_cache);
+    } else if (mode != .files and effective_req.regex) {
+        const ic = resolve_ignore_case(effective_req.case, effective_req.pattern.?);
+        validate_regex(scratch_gpa, effective_req.pattern.?, ic, &regex_cache) catch |err| switch (err) {
+            error.InvalidRegex => if (!effective_req.regex_explicit) {
+                effective_req.regex = false;
+                regex_fallback = true;
+            } else return error.InvalidRegex,
+            else => return err,
+        };
     }
 
-    const candidates = if (req.paths.len > 0)
-        try collect_candidates_multi(arena, ctx, root_dir, req)
+    const candidates = if (effective_req.paths.len > 0)
+        try collect_candidates_multi(arena, ctx, root_dir, effective_req)
     else
-        try collect_candidates_single(arena, ctx, root_dir, req.path, req);
-    if (req.patterns.len > 0) {
-        return run_multi_pattern(
+        try collect_candidates_single(arena, ctx, root_dir, effective_req.path, effective_req);
+    var result: GrepResult = if (effective_req.patterns.len > 0)
+        try run_multi_pattern(
             arena,
             scratch_gpa,
             ctx,
             root_dir,
             candidates,
-            req,
+            effective_req,
             mode,
             &regex_cache,
             max_rows,
             out_budget,
+        )
+    else blk: {
+        const ignore_case = if (effective_req.pattern) |pat|
+            resolve_ignore_case(effective_req.case, pat)
+        else
+            false;
+        break :blk switch (mode) {
+            .files => try run_files_mode(arena, candidates, max_rows, out_budget),
+            .content => try run_content_mode(
+                arena,
+                scratch_gpa,
+                ctx,
+                root_dir,
+                candidates,
+                effective_req,
+                try matcher_of(arena, effective_req.pattern.?, effective_req.regex),
+                ignore_case,
+                &regex_cache,
+                max_rows,
+                out_budget,
+            ),
+            .count => try run_count_mode(
+                arena,
+                scratch_gpa,
+                ctx,
+                root_dir,
+                candidates,
+                try matcher_of(arena, effective_req.pattern.?, effective_req.regex),
+                ignore_case,
+                &regex_cache,
+                max_rows,
+                out_budget,
+            ),
+        };
+    };
+    if (regex_fallback) {
+        result.text = try std.mem.concat(
+            arena,
+            u8,
+            &.{ "note: invalid regex, searched literally\n", result.text },
         );
     }
-
-    const ignore_case = if (req.pattern) |pat| resolve_ignore_case(req.case, pat) else false;
-    return switch (mode) {
-        .files => try run_files_mode(arena, candidates, max_rows, out_budget),
-        .content => try run_content_mode(
-            arena,
-            scratch_gpa,
-            ctx,
-            root_dir,
-            candidates,
-            req,
-            try matcher_of(arena, req.pattern.?, req.regex),
-            ignore_case,
-            &regex_cache,
-            max_rows,
-            out_budget,
-        ),
-        .count => try run_count_mode(
-            arena,
-            scratch_gpa,
-            ctx,
-            root_dir,
-            candidates,
-            try matcher_of(arena, req.pattern.?, req.regex),
-            ignore_case,
-            &regex_cache,
-            max_rows,
-            out_budget,
-        ),
-    };
+    return result;
 }
 
 fn collect_candidates_single(
@@ -2692,4 +2722,29 @@ test "unified_grep: word-boundary fast path and regex prefilter" {
     });
     try testing.expectEqual(@as(u32, 1), re_res.total);
     try testing.expectEqual(@as(u32, 4), re_res.rows.content[0].line);
+}
+
+test "unified_grep: implicit invalid regex falls back to literal; explicit regex=true errors" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "call.odin", .data = "apply_api(x, y)\n" });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root_abs };
+
+    // Omitted regex defaults to literal fallback when the pattern is not valid RE2.
+    const implicit = try parse_request_json(arena, "{\"pattern\":\"apply_api(\"}");
+    try testing.expect(!implicit.regex_explicit);
+    const res = try execute(arena, &ctx, implicit);
+    try testing.expectEqual(@as(u32, 1), res.total);
+    try testing.expect(std.mem.startsWith(u8, res.text, "note: invalid regex, searched literally\n"));
+
+    // Explicit regex=true still fails with InvalidRegex.
+    const explicit = try parse_request_json(arena, "{\"pattern\":\"apply_api(\",\"regex\":true}");
+    try testing.expect(explicit.regex_explicit);
+    try testing.expectError(error.InvalidRegex, execute(arena, &ctx, explicit));
 }

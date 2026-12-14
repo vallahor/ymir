@@ -423,20 +423,21 @@ const OwnedPrompt = struct {
     id: []u8,
     blocks: []OwnedBlock,
     mail_id: i64 = 0,
+    urgency: SteerUrgency = .queued,
 
     fn clone(
         gpa: Allocator,
         id: []const u8,
         blocks: []const wire.Block,
     ) Allocator.Error!OwnedPrompt {
-        return clone_with_mail_id(gpa, id, blocks, 0);
+        return clone_with_options(gpa, id, blocks, .{});
     }
 
-    fn clone_with_mail_id(
+    fn clone_with_options(
         gpa: Allocator,
         id: []const u8,
         blocks: []const wire.Block,
-        mail_id: i64,
+        options: SteerOptions,
     ) Allocator.Error!OwnedPrompt {
         const id_copy = try gpa.dupe(u8, id);
         errdefer gpa.free(id_copy);
@@ -458,7 +459,12 @@ const OwnedPrompt = struct {
             };
             built += 1;
         }
-        return .{ .id = id_copy, .blocks = owned_blocks, .mail_id = mail_id };
+        return .{
+            .id = id_copy,
+            .blocks = owned_blocks,
+            .mail_id = options.mail_id,
+            .urgency = options.urgency,
+        };
     }
 
     fn plain_text(self: *const OwnedPrompt, arena: Allocator) Allocator.Error![]u8 {
@@ -731,6 +737,13 @@ pub fn steer_queue_len(self: *const Session) usize {
     return self.steer_queue.items.len;
 }
 
+/// Returns true when an urgent user or supervisor steer is queued (excluding non-urgent notices).
+pub fn has_urgent_steer(self: *const Session) bool {
+    for (self.steer_queue.items) |item| {
+        if (item.urgency == .urgent) return true;
+    }
+    return false;
+}
 /// Updates whether the driver is currently executing an MCP tool call for this session.
 pub fn set_mcp_tool_in_flight(self: *Session, in_flight: bool) void {
     self.mcp_tool_in_flight = in_flight;
@@ -849,22 +862,22 @@ pub fn steer_with_options(
     }
     if (self.state == .starting or self.state == .folding) {
         if (self.held_prompt == null) {
-            self.held_prompt = try OwnedPrompt.clone_with_mail_id(
+            self.held_prompt = try OwnedPrompt.clone_with_options(
                 self.gpa,
                 id,
                 blocks,
-                options.mail_id,
+                options,
             );
         } else {
             try self.steer_queue.append(
                 self.gpa,
-                try OwnedPrompt.clone_with_mail_id(self.gpa, id, blocks, options.mail_id),
+                try OwnedPrompt.clone_with_options(self.gpa, id, blocks, options),
             );
         }
         return;
     }
 
-    var owned = try OwnedPrompt.clone_with_mail_id(self.gpa, id, blocks, options.mail_id);
+    var owned = try OwnedPrompt.clone_with_options(self.gpa, id, blocks, options);
     errdefer owned.deinit(self.gpa);
 
     switch (self.desc.wire) {

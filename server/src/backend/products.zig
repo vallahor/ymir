@@ -469,7 +469,10 @@ fn render_agy_agent_md(
             "mainAgent: true\n" ++
             "---\n" ++
             "# System Prompt\n" ++
-            "{s}\n",
+            "{s}\n" ++
+            "Do not write scratch or temporary files under <appDataDir> or antigravity-cli/brain/ " ++
+            "(they live inside Ymir's protected state folder and are blocked by policy); keep " ++
+            "temporary data in Lua variables or store()/load().\n",
         .{system_prompt},
     );
 }

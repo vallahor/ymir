@@ -1275,15 +1275,32 @@ test "backend_integration: subagent pushed mail delivers as steer on claude-code
         _ = driver.agent().next();
         _ = try driver.agent().steer(.{ .text = "[ymir disk] 14.0 GiB free" });
 
-        // Zero session/cancel sent, zero child restarts; all notices queued for turn_end.
+        // Zero session/cancel sent, zero child restarts; all notices queued for turn_end
+        // without triggering `steer_pending()` (which reserves wait interruption for urgent steers).
         try testing.expectEqual(lines_before, fake_child.written.items.len);
         try testing.expectEqual(starts_before, fake_child.start_count);
-        try testing.expect(driver.agent().steer_pending());
+        try testing.expectEqual(@as(usize, 3), driver.session.steer_queue_len());
+        try testing.expect(!driver.agent().steer_pending());
+
+        // While an MCP tool call (such as `wait{mail=true}`) is in flight, `poll_subagent_steers`
+        // must not steal unread mail or child status from `notes`.
+        driver.session.set_mcp_tool_in_flight(true);
+        feed.mail = "[ymir mail] wait-owned completion";
+        feed.status_text = "yw_bg: still running";
+        _ = driver.agent().next();
+        try testing.expectEqual(@as(usize, 3), driver.session.steer_queue_len());
+        try testing.expect(feed.mail != null);
+        try testing.expect(feed.status_text.len > 0);
+        try testing.expect(!driver.agent().steer_pending());
+        driver.session.set_mcp_tool_in_flight(false);
+        feed.mail = null;
+        feed.status_text = "";
 
         // Normal end_turn dispatches queued notices as one prompt on the SAME live child.
         try driver.feed_line(
             \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
         );
+        try testing.expectEqual(@as(usize, 0), driver.session.steer_queue_len());
         try testing.expect(!driver.agent().steer_pending());
         try testing.expectEqual(starts_before, fake_child.start_count);
         try testing.expectEqual(lines_before + 1, fake_child.written.items.len);

@@ -1056,9 +1056,11 @@ pub fn check_auth_wait_timeout(self: *BackendDriver) Allocator.Error!void {
 /// Polls subagent `notes` for pushed steers, mail, and child status and delivers them to the
 /// backend session (spec 3.8 #3).
 pub fn poll_subagent_steers(self: *BackendDriver) Allocator.Error!u32 {
+    var mcp_in_flight = false;
     const sources = blk: {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        mcp_in_flight = self.initialized and self.session.mcp_tool_in_flight;
         break :blk self.config.notes;
     } orelse return 0;
 
@@ -1066,14 +1068,22 @@ pub fn poll_subagent_steers(self: *BackendDriver) Allocator.Error!u32 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const steers = try sources.vtable.take_steers(sources.context, arena);
-    const mail = try sources.vtable.take_mail(sources.context, arena);
-    const status = std.mem.trim(
-        u8,
-        try sources.vtable.status(sources.context, arena),
-        " \t\r\n",
-    );
+    // While an MCP tool call is in flight (including `wait{mail=true}`), leave unread mail and
+    // child status in place: `wait{}` consumes mail directly, and non-wait calls piggyback them in
+    // `post_call_envelope_cb` when the call finishes.
+    const mail: []const []const u8 = if (mcp_in_flight)
+        &.{}
+    else
+        try sources.vtable.take_mail(sources.context, arena);
+    const status: []const u8 = if (mcp_in_flight)
+        ""
+    else
+        std.mem.trim(
+            u8,
+            try sources.vtable.status(sources.context, arena),
+            " \t\r\n",
+        );
     if (steers.len == 0 and mail.len == 0 and status.len == 0) return 0;
-
     var delivered: u32 = 0;
     var should_wake = false;
     {
@@ -1225,9 +1235,8 @@ fn vt_steer_pending(context: *anyopaque) bool {
     self.mu.lockUncancelable(self.io);
     defer self.mu.unlock(self.io);
     if (!self.initialized) return false;
-    return self.session.steer_queue_len() > 0;
+    return self.session.has_urgent_steer();
 }
-
 fn vt_abort(context: *anyopaque) bool {
     const self = from(context);
     self.stop_flag.store(true, .release);
