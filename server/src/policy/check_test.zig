@@ -2571,6 +2571,101 @@ test "policy: git_op enforces exact git actions, role boundaries, and hard locks
     }
 }
 
+test "policy: git_op wires flags and no_verify into actions, hard locks, and roles" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var main_policy = try Policy.load(
+        testing.allocator,
+        &.{},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer main_policy.deinit();
+    var fixed: FixedRuns = .{ .model = "main-model" };
+
+    for ([_]struct { args: []const u8, git_target: []const u8, lock: []const u8 }{
+        .{
+            .args = "{\"verb\":\"reset\",\"flags\":[\"--hard\"]}",
+            .git_target = "reset.hard",
+            .lock = "git reset --hard",
+        },
+        .{
+            .args = "{\"verb\":\"reset\",\"flags\":\"--hard\"}",
+            .git_target = "reset.hard",
+            .lock = "git reset --hard",
+        },
+        .{
+            .args = "{\"verb\":\"push\",\"flags\":[\"--force-with-lease\"]}",
+            .git_target = "push.force",
+            .lock = "git push --force / --delete / +refspec",
+        },
+        .{
+            .args = "{\"verb\":\"push\",\"flags\":[\"--delete\"],\"refspec\":\"old\"}",
+            .git_target = "push.delete",
+            .lock = "git push --force / --delete / +refspec",
+        },
+        .{
+            .args = "{\"verb\":\"restore\",\"flags\":[\"--worktree\"],\"paths\":[\".\"]}",
+            .git_target = "restore",
+            .lock = "git restore . (discards every change)",
+        },
+        .{
+            .args = "{\"verb\":\"commit\",\"message\":\"wip\",\"no_verify\":true}",
+            .git_target = "commit.no_verify",
+            .lock = "git commit --no-verify (skips git hooks)",
+        },
+        .{
+            .args = "{\"verb\":\"commit\",\"message\":\"wip\",\"flags\":[\"--no-verify\"]}",
+            .git_target = "commit.no_verify",
+            .lock = "git commit --no-verify (skips git hooks)",
+        },
+    }) |case| {
+        const res = try actions_of(arena, &main_policy, .{
+            .tool = "git_op",
+            .args = case.args,
+            .runs = fixed.runs(),
+        }, .{});
+        try testing.expectEqual(@as(usize, 2), res.actions.len);
+        try testing.expectEqual(action.Kind.git, res.actions[1].kind);
+        try testing.expectEqualStrings(case.git_target, res.actions[1].target);
+        try testing.expect(res.refusal != null);
+        try testing.expect(res.refusal.?.lock);
+        try testing.expectEqualStrings(case.lock, res.refusal.?.why);
+    }
+
+    // restore with --staged flag does NOT hit the worktree discard hard lock.
+    const staged_flag_restore = try actions_of(arena, &main_policy, .{
+        .tool = "git_op",
+        .args = "{\"verb\":\"restore\",\"flags\":[\"--staged\"],\"paths\":[\".\"]}",
+        .runs = fixed.runs(),
+    }, .{});
+    try testing.expect(staged_flag_restore.refusal == null);
+
+    // branch -D resolves to branch.delete and is denied for reviewer role.
+    const branch_del = try actions_of(arena, &main_policy, .{
+        .tool = "git_op",
+        .args = "{\"verb\":\"branch\",\"flags\":[\"-D\"],\"name\":\"old\"}",
+        .runs = fixed.runs(),
+    }, .{});
+    try testing.expectEqual(@as(usize, 2), branch_del.actions.len);
+    try testing.expectEqual(action.Kind.git, branch_del.actions[1].kind);
+    try testing.expectEqualStrings("branch.delete", branch_del.actions[1].target);
+
+    var rev_policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .workspace = "/p",
+    });
+    defer rev_policy.deinit();
+    rev_policy.role = .reviewer;
+    const rev_out = try check(arena, &rev_policy, .{
+        .tool = "git_op",
+        .args = "{\"verb\":\"branch\",\"flags\":[\"-D\"],\"name\":\"old\"}",
+        .runs = fixed.runs(),
+    }, .subagent, .{}, .{});
+    try testing.expectEqual(Decision.deny, rev_out.decision);
+}
+
 test "one check: shell shadow attempts deny allowed commands and record closed audit reasons" {
     const shell_hygiene = @import("shell_hygiene.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

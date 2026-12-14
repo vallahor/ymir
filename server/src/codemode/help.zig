@@ -242,8 +242,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "git.show{spec?|rev?, path?, paths?, from?, stat?, names?, hunks?, flags?}, " ++
         "git.blame{path, from?, to?, rev?, ignore_space?, flags?}, " ++
         "git.rev_parse{ref?, short?, verify?, abbrev_ref?, top_level?, flags?}, " ++
-        "git.branches{all?, remotes?, limit?, flags?}, git.tags{pattern?, limit?, flags?}, " ++
-        "git.stashes{limit?, flags?}.\n" ++
+        "git.branches{all?, remotes?, limit?, flags?}, git.tags{pattern?, limit?}, " ++
+        "git.stashes{limit?}.\n" ++
         "  Write: git.add{paths?|all?|update?, flags?}, " ++
         "git.commit{message?, all?, amend?, allow_empty?, no_edit?, no_verify?, paths?, " ++
         "flags?}, " ++

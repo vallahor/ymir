@@ -415,6 +415,20 @@ fn git_op_actions(
         },
         else => {},
     };
+    var flag_list: std.ArrayList([]const u8) = .empty;
+    if (document.find(ROOT, "flags")) |flags_node| switch (document.tag(flags_node)) {
+        .string => try flag_list.append(arena, document.string(flags_node)),
+        .array => {
+            const count = @min(document.len(flags_node), CALL_ACTIONS_MAX);
+            for (0..count) |i| {
+                const elem = document.element(flags_node, @intCast(i));
+                if (document.tag(elem) == .string) {
+                    try flag_list.append(arena, document.string(elem));
+                }
+            }
+        },
+        else => {},
+    };
     const spec = git_ops.classify_policy(.{
         .verb = verb,
         .mode = string_member(document, "mode") orelse "",
@@ -426,6 +440,8 @@ fn git_op_actions(
         .staged = true_in(document, ROOT, "staged"),
         .worktree = true_in(document, ROOT, "worktree"),
         .refspec = string_member(document, "refspec") orelse "",
+        .no_verify = true_in(document, ROOT, "no_verify"),
+        .flags = flag_list.items,
     });
     try out.append(arena, .{ .kind = .exec, .target = spec.exec_target });
     if (spec.git_target) |target| {
