@@ -589,10 +589,21 @@ fn parse_run_id(run: []const u8) ?u32 {
 }
 
 fn parse_pos_u32(tree: *const Ast, item: NodeId) ?u32 {
-    if (tree.nodes.items(.kind)[item] != .int) return null;
-    const iv: i64 = @bitCast(tree.get(item, .v));
-    if (iv < 1 or iv > std.math.maxInt(u32)) return null;
-    return @intCast(iv);
+    return switch (tree.nodes.items(.kind)[item]) {
+        .int => blk: {
+            const iv: i64 = @bitCast(tree.get(item, .v));
+            if (iv < 1 or iv > std.math.maxInt(u32)) break :blk null;
+            break :blk @intCast(iv);
+        },
+        .string => blk: {
+            const raw = tree.str_text(@intCast(tree.get(item, .v)));
+            const digits = if (std.mem.findScalar(u8, raw, '#')) |hash| raw[0..hash] else raw;
+            const v = std.fmt.parseInt(u32, digits, 10) catch break :blk null;
+            if (v == 0) break :blk null;
+            break :blk v;
+        },
+        else => null,
+    };
 }
 
 fn parse_lines_pair(tree: *const Ast, tbl: NodeId) ?[2]u32 {

@@ -5221,8 +5221,6 @@ fn query_needs_lines(obj: std.json.ObjectMap) bool {
     return false;
 }
 fn query_needs_tree_size(obj: std.json.ObjectMap) bool {
-    const sel = obj.get("select") orelse return true;
-    if (!select_has_columns(sel)) return true;
     return query_names_column(obj, "tree_size");
 }
 

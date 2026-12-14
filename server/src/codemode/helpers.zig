@@ -220,6 +220,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .tests = .{
         .fields = &.{ "packages", "names", "seconds" },
+        .aliases = &.{ "filter", "only", "run", "filters", "timeout" },
         .usage = "tests{packages?, names?, seconds?}",
         .returns = "{ok, passed, failed, failures, leaks, log, text, ...}",
     },
@@ -8603,6 +8604,10 @@ fn extract_git_op_input(
     in.refspec = try git_op_str(ev, verb, tbl, "refspec");
     in.pattern = try git_op_str(ev, verb, tbl, "pattern");
     in.message = try git_op_str(ev, verb, tbl, "message");
+    in.grep = try git_op_str(ev, verb, tbl, "grep");
+    in.author = try git_op_str(ev, verb, tbl, "author");
+    in.since = try git_op_str(ev, verb, tbl, "since");
+    in.until = try git_op_str(ev, verb, tbl, "until");
     in.mode = try git_op_str(ev, verb, tbl, "mode");
     in.action = try git_op_str(ev, verb, tbl, "action");
     in.staged = try git_op_bool(ev, verb, tbl, "staged");

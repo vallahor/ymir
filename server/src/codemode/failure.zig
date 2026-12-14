@@ -67,6 +67,8 @@ pub const Stmt = struct {
     binds: u32 = 0,
     /// The names it reads, with the bodies of the script functions it calls.
     reads: []const u32 = &.{},
+    /// Bindings read in the condition expression of an `if`/`while` statement (empty otherwise).
+    cond_reads: []const u32 = &.{},
     /// Bindings the statement defines, assigns, or changes through an index.
     writes: []const u32 = &.{},
     bindings_complete: bool = true,
@@ -297,8 +299,41 @@ const Walk = struct {
         }
         st.effect = walk.effect;
         st.reads = try walk.arena.dupe(u32, walk.reads.items);
+        st.cond_reads = try walk.condition_reads(id);
         st.writes = try walk.arena.dupe(u32, walk.writes.items);
         st.bindings_complete = walk.bindings_complete;
+    }
+    /// Collects bindings read directly inside the condition expression(s) of `if`/`while`.
+    fn condition_reads(walk: *Walk, id: u32) Allocator.Error![]const u32 {
+        const ast = walk.ast;
+        const node = ast.full(id);
+        walk.stack.clearRetainingCapacity();
+        walk.walked.clearRetainingCapacity();
+        walk.reads.clearRetainingCapacity();
+        walk.visits = 0;
+        switch (node.kind) {
+            .if_stmt => try walk.push_list(node.list, ast.main),
+            .while_stmt => try walk.push(node.a, ast.main),
+            else => return &.{},
+        }
+        while (walk.stack.pop()) |item| {
+            walk.visits += 1;
+            if (walk.visits > WALK_NODES_MAX) break;
+            const n = ast.full(item.node);
+            switch (n.kind) {
+                .local, .upvalue, .global => {
+                    const name = walk.name_of(n, item.proto);
+                    try walk.binding(&walk.reads, name);
+                    if (n.kind == .global and n.a != 0) try walk.push(n.a, item.proto);
+                },
+                else => {
+                    for ([_]u32{ n.a, n.b, n.c, n.d }) |child| try walk.push(child, item.proto);
+                    try walk.push_list(n.list, item.proto);
+                    try walk.push_list(n.list2, item.proto);
+                },
+            }
+        }
+        return try walk.arena.dupe(u32, walk.reads.items);
     }
 
     fn visit(walk: *Walk, item: Item) Allocator.Error!void {

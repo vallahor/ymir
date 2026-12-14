@@ -3684,7 +3684,8 @@ fn entry_miss(
             if (form.expect == .ok) "ok" else "fail",
         }),
         .tail = if (failed and form.expect == .ok and
-            std.mem.eql(u8, catalog_module.shown_name(name), "run"))
+            (std.mem.eql(u8, catalog_module.shown_name(name), "run") or
+                std.mem.eql(u8, catalog_module.shown_name(name), "check")))
             try format_run_failure_tail(runner.arena, "", first, ev)
         else
             "",
@@ -7575,6 +7576,7 @@ fn statement_gate(runner: *Runner, k: u32) Allocator.Error!void {
         );
     runner.failed_err = message;
     runner.gate_call = miss.call;
+    runner.gate_line = miss.line;
     runner.gate_err = message;
     miss.* = .{};
 }
@@ -7630,10 +7632,18 @@ fn append_cleanup_error(runner: *Runner, failure: []const u8) Allocator.Error!vo
 fn miss_handled(runner: *const Runner, k: u32) bool {
     const miss = runner.miss;
     if (miss.handled) return true;
-    if (!miss.value) return false;
     const stmts = runner.statements;
     assert(miss.stmt < k and k < stmts.len);
     const made = stmts[miss.stmt];
+    if (!miss.value) {
+        if (made.binds == 0) return false;
+        const cur = stmts[k];
+        if (!cur.condition) return false;
+        for (cur.cond_reads) |name| {
+            if (name == made.binds) return true;
+        }
+        return false;
+    }
     if (made.condition) return true;
     if (made.binds == 0) return false;
     for (stmts[miss.stmt + 1 .. k + 1]) |st| {
@@ -10302,6 +10312,9 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                 const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
                 for (ls, 0..) |ln, li| try set_idx_str(ev, ltbl, li + 1, ln);
                 try set_val(ev, et, "lines", try recent_text.lines_list(ev, ltbl));
+                const joined = try std.mem.join(ev.arena, "\n", ls);
+                try set_str(ev, et, "content", joined);
+                try set_str(ev, et, "text", joined);
             },
             .json_value => |jv| {
                 const dv = try json_value_to_lua(ev, jv);
@@ -10313,7 +10326,9 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                 for (jvs, 0..) |jv, ri| {
                     try set_idx(ev, rtbl, ri + 1, try json_value_to_lua(ev, jv));
                 }
-                try set_val(ev, et, "rows", value.table_value(rtbl));
+                const rv = value.table_value(rtbl);
+                try set_val(ev, et, "rows", rv);
+                try set_val(ev, et, "items", rv);
             },
             .outline => |items| {
                 const itbl = try value.new_table(&ev.o, ev.arena, 0, .array);
@@ -10344,13 +10359,20 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                     const lines = value.raw_get_str(&ev.o, et, "lines");
                     if (lines.kind != .nil) try set_val(ev, out, "lines", lines);
                 },
-                .lines => try set_val(ev, out, "lines", value.raw_get_str(&ev.o, et, "lines")),
+                .lines => {
+                    try set_val(ev, out, "lines", value.raw_get_str(&ev.o, et, "lines"));
+                    try set_val(ev, out, "content", value.raw_get_str(&ev.o, et, "content"));
+                },
                 .json_value => {
                     const dv = value.raw_get_str(&ev.o, et, "data");
                     try set_val(ev, out, "data", dv);
                     try set_val(ev, out, "json", dv);
                 },
-                .jsonl_values => try set_val(ev, out, "rows", value.raw_get_str(&ev.o, et, "rows")),
+                .jsonl_values => {
+                    const rv = value.raw_get_str(&ev.o, et, "rows");
+                    try set_val(ev, out, "rows", rv);
+                    try set_val(ev, out, "items", rv);
+                },
                 .outline => try set_val(ev, out, "items", value.raw_get_str(&ev.o, et, "items")),
             }
         }

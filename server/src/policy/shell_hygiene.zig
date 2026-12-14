@@ -186,9 +186,30 @@ fn is_safe_home_prefix(segment: []const u8) bool {
 }
 
 /// Validates a `PATH=...` assignment value inside a parsed shell command.
-/// Permits absolute paths, `$PATH` / `${PATH}` (inheriting the sanitized child PATH), and
-/// `$HOME/...` / `${HOME}/...` without `..` traversal; rejects empty and relative segments.
+/// Permits absolute paths, `$PATH` / `${PATH}` (inheriting the sanitized child PATH),
+/// `$HOME/...` / `${HOME}/...` without `..` traversal, and (when `safe_vars` is provided)
+/// `$VAR` / `${VAR}` variables previously assigned safe path values in the same script;
+/// rejects empty and relative segments.
 pub fn is_safe_command_path(value: []const u8) bool {
+    return is_safe_command_path_with(value, null);
+}
+
+fn is_safe_var_ref(
+    segment: []const u8,
+    safe_vars: *const std.StringHashMapUnmanaged(void),
+) bool {
+    if (segment.len < 2 or segment[0] != '$') return false;
+    const name = if (segment.len >= 4 and segment[1] == '{' and segment[segment.len - 1] == '}')
+        segment[2 .. segment.len - 1]
+    else
+        segment[1..];
+    return name.len > 0 and safe_vars.contains(name);
+}
+
+pub fn is_safe_command_path_with(
+    value: []const u8,
+    safe_vars: ?*const std.StringHashMapUnmanaged(void),
+) bool {
     if (value.len == 0) return false;
     var parts = std.mem.splitScalar(u8, value, ':');
     while (parts.next()) |segment| {
@@ -196,6 +217,9 @@ pub fn is_safe_command_path(value: []const u8) bool {
         if (segment[0] == '/') continue;
         if (std.meta.stringToEnum(PathVarRef, segment) != null) continue;
         if (is_safe_home_prefix(segment)) continue;
+        if (safe_vars) |vars| {
+            if (is_safe_var_ref(segment, vars)) continue;
+        }
         return false;
     }
     return true;
@@ -203,21 +227,36 @@ pub fn is_safe_command_path(value: []const u8) bool {
 
 /// Classifies one `name=value` shell assignment for parse-time command shadowing.
 pub fn classify_env_assignment(name: []const u8, value: []const u8) ?ShadowReason {
+    return classify_env_assignment_with(name, value, null);
+}
+
+pub fn classify_env_assignment_with(
+    name: []const u8,
+    value: []const u8,
+    safe_vars: ?*const std.StringHashMapUnmanaged(void),
+) ?ShadowReason {
     if (is_exported_func_name(name)) return .exported_function;
     const known = env_var(name) orelse return null;
     return switch (known) {
         .bash_env, .posix_env => .startup_env,
         .cdpath, .globignore, .prompt_command => .shell_hook_env,
         .bashopts => if (bashopts_enables_aliases(value)) .alias_expansion else null,
-        .path => if (!is_safe_command_path(value)) .unsafe_path else null,
+        .path => if (!is_safe_command_path_with(value, safe_vars)) .unsafe_path else null,
     };
 }
 
 /// Classifies a raw `NAME=VALUE` shell word; null when the assignment is not hazardous.
 pub fn classify_assignment_word(word: []const u8) ?ShadowReason {
+    return classify_assignment_word_with(word, null);
+}
+
+pub fn classify_assignment_word_with(
+    word: []const u8,
+    safe_vars: ?*const std.StringHashMapUnmanaged(void),
+) ?ShadowReason {
     const eq = std.mem.findScalar(u8, word, '=') orelse return null;
     if (eq == 0) return null;
-    return classify_env_assignment(word[0..eq], word[eq + 1 ..]);
+    return classify_env_assignment_with(word[0..eq], word[eq + 1 ..], safe_vars);
 }
 
 pub const EnvPatch = struct {

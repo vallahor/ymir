@@ -2687,6 +2687,8 @@ test "bash parse: shell hygiene rejects runtime shadow attempts with closed reas
         .{ .cmd = "PATH= ls", .reason = .unsafe_path },
         .{ .cmd = "export PATH=.:$PATH; ls", .reason = .unsafe_path },
         .{ .cmd = "env PATH=.:/usr/bin ls", .reason = .unsafe_path },
+        .{ .cmd = "SPATH=.:/usr/bin; env -i PATH=\"$SPATH\" true", .reason = .unsafe_path },
+        .{ .cmd = "PATH=\"$UNTRUSTED\" ls", .reason = .unsafe_path },
     };
     for (bad_cases) |case| {
         const parsed = try bash.parse(a, case.cmd, ctx);
@@ -2708,6 +2710,8 @@ test "bash parse: shell hygiene rejects runtime shadow attempts with closed reas
         "shopt -u expand_aliases; echo ok",
         "bash --noprofile --norc -c 'echo ok'",
         "bash script.sh -i",
+        "SPATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin\"; env -i PATH=\"$SPATH\" echo ok",
+        "SPATH=/usr/local/bin:/usr/bin:/bin; export PATH=\"$SPATH:$PATH\"; echo ok",
     };
     for (ok_cases) |cmd| {
         const parsed = try bash.parse(a, cmd, ctx);

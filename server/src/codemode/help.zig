@@ -233,7 +233,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "items?, stdout, stderr, text}; policy-gated, no shell):\n" ++
         "  Read: git.status{paths?}, git.diff{staged?, stat?, names?, hunks?, context?, " ++
         "base?, rev?, range?, paths?}, " ++
-        "git.log{base?, rev?, range?, limit?, files?, paths?}, " ++
+        "git.log{base?, rev?, range?, limit?, files?, grep?, author?, since?, until?, stat?, paths?}, " ++
         "git.show{spec?|rev?, path?, from?, stat?}, git.blame{path, from?, to?}, " ++
         "git.rev_parse{ref?, short?, verify?, abbrev_ref?, top_level?}, " ++
         "git.branches{all?, remotes?, limit?}, git.tags{pattern?, limit?}, " ++

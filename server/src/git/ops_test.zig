@@ -24,11 +24,15 @@ test "git ops: an alias stands for a field that the verb has, and is no field it
             taken += 1;
         }
     }
-    // 7 limit (n), 25 dir (cwd), 9 paths (path), 3 ref (rev), 5 rev (ref),
-    // 4 onto/source (ref/rev on rebase/restore), 3 abort, 1 ff_only, 2 skip,
-    // 1 branch (merge), 4 hunks (patch/full on diff/show) -> 64 total.
-    try testing.expectEqual(64, taken);
+    // 7 limit (n), 1 limit (max_count), 25 dir (cwd), 9 paths (path), 11 paths/path (file),
+    // 3 ref (rev), 5 rev (ref), 4 onto/source (ref/rev on rebase/restore), 3 abort, 1 ff_only,
+    // 2 skip, 1 branch (merge), 4 hunks (patch/full on diff/show), 2 staged (cached),
+    // 1 names (name_only), 4 message (m), 1 grep (search), 2 since/until (after/before) -> 86.
+    try testing.expectEqual(86, taken);
     try testing.expectEqual(Alias.Target{ .value = .limit }, Alias.n.target(.log).?);
+    try testing.expectEqual(Alias.Target{ .value = .grep }, Alias.search.target(.log).?);
+    try testing.expectEqual(Alias.Target{ .value = .staged }, Alias.cached.target(.diff).?);
+    try testing.expectEqual(Alias.Target{ .value = .message }, Alias.m.target(.commit).?);
     try testing.expectEqual(Alias.Target{ .value = .ref }, Alias.rev.target(.rev_parse).?);
     try testing.expectEqual(Alias.Target{ .value = .rev }, Alias.ref.target(.show).?);
     try testing.expectEqual(Alias.Target{ .value = .dir }, Alias.cwd.target(.status).?);
@@ -69,4 +73,35 @@ test "git ops: extended Alias maps cwd, path, ff_only, skip, and ref/rev on reba
     try testing.expectEqual(Alias.Field.onto, Alias.rev.target(.rebase).?.field());
     try testing.expectEqual(Alias.Field.source, Alias.ref.target(.restore).?.field());
     try testing.expectEqual(Alias.Field.source, Alias.rev.target(.restore).?.field());
+}
+
+test "git ops: git.log supports grep, author, since, until, and stat filters" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plan = switch (try ops.validate(arena, .{
+        .verb = .log,
+        .limit = 10,
+        .grep = "bench",
+        .author = "alice",
+        .since = "2026-12-01",
+        .until = "2026-12-14",
+        .stat = true,
+    })) {
+        .ok => |p| p,
+        .err => |why| {
+            std.debug.print("unexpected err: {s}\n", .{why});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try testing.expect(has(plan.argv, "--stat"));
+    try testing.expect(has(plan.argv, "--grep=bench"));
+    try testing.expect(has(plan.argv, "--author=alice"));
+    try testing.expect(has(plan.argv, "--since=2026-12-01"));
+    try testing.expect(has(plan.argv, "--until=2026-12-14"));
+
+    // Control characters in grep are rejected.
+    const bad = try ops.validate(arena, .{ .verb = .log, .grep = "bad\nline" });
+    try testing.expect(bad == .err);
 }

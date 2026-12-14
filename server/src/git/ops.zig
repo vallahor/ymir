@@ -111,7 +111,20 @@ pub const Verb = enum {
                 "hunks",
                 "context",
             },
-            .log => &.{ "dir", "base", "rev", "range", "paths", "limit", "files" },
+            .log => &.{
+                "dir",
+                "base",
+                "rev",
+                "range",
+                "paths",
+                "limit",
+                "files",
+                "grep",
+                "author",
+                "since",
+                "until",
+                "stat",
+            },
             .show => &.{ "dir", "spec", "rev", "path", "from", "stat", "hunks" },
             .blame => &.{ "dir", "path", "from", "to", "rev" },
             .rev_parse => &.{ "dir", "ref", "short", "verify", "abbrev_ref", "top_level" },
@@ -165,8 +178,9 @@ pub const Verb = enum {
                 " files, add, del, items, hunks?, stdout, stderr," ++
                 " text}",
             .log => "git.log{dir?, base?, rev?, range?, paths?, limit?," ++
-                " files?} -> {ok, exit, action, commits={{hash," ++
-                " subject, files?}}, more, stdout, stderr, text}",
+                " files?, grep?, author?, since?, until?, stat?} -> {ok," ++
+                " exit, action, commits={{hash, subject, files?}}, more," ++
+                " stdout, stderr, text}",
             .show => "git.show{dir?, spec?=\"REV:PATH\"|rev?, path?," ++
                 " from?, stat?, hunks?} -> {ok, exit, action, rev?, path?," ++
                 " stdout, stderr, text}",
@@ -278,17 +292,42 @@ pub const Verb = enum {
 /// a commit is `rev` or `ref`.
 pub const Alias = enum {
     n,
+    max_count,
     rev,
     ref,
     abort,
     cwd,
     path,
+    file,
     ff_only,
     skip,
     branch,
     patch,
     full,
-    pub const Field = enum { limit, rev, ref, mode, dir, paths, onto, source, hunks };
+    cached,
+    name_only,
+    m,
+    search,
+    after,
+    before,
+    pub const Field = enum {
+        limit,
+        rev,
+        ref,
+        mode,
+        dir,
+        paths,
+        path,
+        onto,
+        source,
+        hunks,
+        staged,
+        names,
+        message,
+        grep,
+        since,
+        until,
+    };
     pub const Target = union(enum) {
         /// The field takes the value of the alias: `n=5` is `limit=5`.
         value: Field,
@@ -310,6 +349,10 @@ pub const Alias = enum {
                 .log, .branches, .tags, .stashes, .branch, .tag, .stash => .{ .value = .limit },
                 else => null,
             },
+            .max_count => switch (verb) {
+                .log => .{ .value = .limit },
+                else => null,
+            },
             .cwd => .{ .value = .dir },
             .path => switch (verb) {
                 .status,
@@ -322,6 +365,20 @@ pub const Alias = enum {
                 .reset,
                 .rm,
                 => .{ .value = .paths },
+                else => null,
+            },
+            .file => switch (verb) {
+                .status,
+                .diff,
+                .log,
+                .add,
+                .commit,
+                .stash,
+                .restore,
+                .reset,
+                .rm,
+                => .{ .value = .paths },
+                .show, .blame => .{ .value = .path },
                 else => null,
             },
             .rev => switch (verb) {
@@ -354,6 +411,30 @@ pub const Alias = enum {
             },
             .patch, .full => switch (verb) {
                 .diff, .show => .{ .value = .hunks },
+                else => null,
+            },
+            .cached => switch (verb) {
+                .diff, .restore => .{ .value = .staged },
+                else => null,
+            },
+            .name_only => switch (verb) {
+                .diff => .{ .value = .names },
+                else => null,
+            },
+            .m => switch (verb) {
+                .commit, .merge, .tag, .stash => .{ .value = .message },
+                else => null,
+            },
+            .search => switch (verb) {
+                .log => .{ .value = .grep },
+                else => null,
+            },
+            .after => switch (verb) {
+                .log => .{ .value = .since },
+                else => null,
+            },
+            .before => switch (verb) {
+                .log => .{ .value = .until },
                 else => null,
             },
         };
@@ -789,6 +870,10 @@ pub const Input = struct {
     refspec: []const u8 = "",
     pattern: []const u8 = "",
     message: []const u8 = "",
+    grep: []const u8 = "",
+    author: []const u8 = "",
+    since: []const u8 = "",
+    until: []const u8 = "",
     // Enums (raw strings validated by parse_enum)
     mode: []const u8 = "",
     action: []const u8 = "",
@@ -1079,7 +1164,34 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 try arena.print("-n{d}", .{limit + 1}),
                 "--format=%x01%h%x09%s",
             });
-            if (in.files) try argv.append(arena, "--name-only");
+            if (in.files)
+                try argv.append(arena, "--name-only")
+            else if (in.stat)
+                try argv.append(arena, "--stat");
+            if (in.grep.len > 0) {
+                if (has_control_byte(in.grep)) {
+                    return .{ .err = "Error: git.log: invalid grep pattern (contains control characters)." };
+                }
+                try argv.append(arena, try arena.print("--grep={s}", .{in.grep}));
+            }
+            if (in.author.len > 0) {
+                if (has_control_byte(in.author)) {
+                    return .{ .err = "Error: git.log: invalid author (contains control characters)." };
+                }
+                try argv.append(arena, try arena.print("--author={s}", .{in.author}));
+            }
+            if (in.since.len > 0) {
+                if (has_control_byte(in.since)) {
+                    return .{ .err = "Error: git.log: invalid since (contains control characters)." };
+                }
+                try argv.append(arena, try arena.print("--since={s}", .{in.since}));
+            }
+            if (in.until.len > 0) {
+                if (has_control_byte(in.until)) {
+                    return .{ .err = "Error: git.log: invalid until (contains control characters)." };
+                }
+                try argv.append(arena, try arena.print("--until={s}", .{in.until}));
+            }
             if (in.range.len > 0) {
                 if (try validate_ref(arena, in.verb, "range", in.range)) |w| return .{ .err = w };
                 try argv.append(arena, in.range);

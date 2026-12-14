@@ -65,6 +65,8 @@ const Parser = struct {
     has_compound: bool = false,
     first_exec_index: ?usize = null,
     first_simple_argv: []const []const u8 = &.{},
+    /// Script-local shell variables assigned only validated safe PATH segments.
+    safe_path_vars: std.StringHashMapUnmanaged(void) = .empty,
 
     fn lock(parser: *Parser, why: []const u8) void {
         if (parser.hard_lock == null) parser.hard_lock = why;
@@ -81,6 +83,23 @@ const Parser = struct {
     fn shadow(parser: *Parser, reason: shell_hygiene.ShadowReason) void {
         if (parser.shadow_reason == null) parser.shadow_reason = reason;
         parser.limit(shell_hygiene.why(reason));
+    }
+    /// Checks a `NAME=VALUE` assignment for shell shadowing, tracking script-local variables
+    /// assigned safe PATH values (e.g. `SPATH="$HOME/.local/bin:/usr/bin:/bin"`).
+    fn check_assignment(parser: *Parser, word: []const u8, record_local: bool) Error!void {
+        if (shell_hygiene.classify_assignment_word_with(word, &parser.safe_path_vars)) |reason| {
+            parser.shadow(reason);
+        }
+        if (!record_local) return;
+        const eq = std.mem.findScalar(u8, word, '=') orelse return;
+        const name = word[0..eq];
+        const val = word[eq + 1 ..];
+        if (name.len == 0 or shell_hygiene.env_var(name) != null) return;
+        if (shell_hygiene.is_safe_command_path_with(val, &parser.safe_path_vars)) {
+            try parser.safe_path_vars.put(parser.arena, name, {});
+        } else {
+            _ = parser.safe_path_vars.remove(name);
+        }
     }
     fn push_source(parser: *Parser, text: []const u8, depth: u32) Error!void {
         if (depth > 0) parser.has_compound = true;
@@ -822,7 +841,7 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     while (at < words.len and steps < WORDS_MAX) : (steps += 1) {
         const word = words[at];
         if (is_assignment(word) or shell_hygiene.is_exported_func_assignment(word)) {
-            if (shell_hygiene.classify_assignment_word(word)) |reason| parser.shadow(reason);
+            try parser.check_assignment(word, words.len == 1 or at + 1 == words.len or is_assignment(words[at + 1]));
             at += 1;
             continue;
         }
@@ -841,7 +860,7 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
             if (wrapper == .env and
                 (is_assignment(option) or shell_hygiene.is_exported_func_assignment(option)))
             {
-                if (shell_hygiene.classify_assignment_word(option)) |reason| parser.shadow(reason);
+                try parser.check_assignment(option, false);
                 at += 1;
                 continue;
             }
@@ -1009,7 +1028,7 @@ fn var_builtin_lock(parser: *Parser, program: Program, args: []const []const u8)
             };
             continue;
         }
-        if (shell_hygiene.classify_assignment_word(arg)) |reason| parser.shadow(reason);
+        parser.check_assignment(arg, true) catch {};
     }
     switch (program) {
         .@"export" => if (saw_f and !saw_n) parser.shadow(.exported_function),

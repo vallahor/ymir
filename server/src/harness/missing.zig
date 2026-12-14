@@ -112,7 +112,7 @@ pub fn hint(
     const shown = files.display(context, folder);
     if (close.items.len == 0) {
         if (count > LISTED_MAX) return arena.print(
-            "\nNearest folder that exists: {s} ({d} entries, no close name; ls lists them).{s}",
+            "\nNearest folder that exists: {s} ({d} entries, no close name; query{{from=\"files\", depth=1}} lists them).{s}",
             .{ shown, count, elsewhere },
         );
         std.mem.sort([]const u8, all.items, {}, name_less_than);

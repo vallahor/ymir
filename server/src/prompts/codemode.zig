@@ -618,45 +618,43 @@ pub const DIRECT_PATTERNS_RO =
 
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
-    "- read{path|paths|qid, lines?={a,b}, tail?, json?, symbol?|symbols?, outline?} -> " ++
-    "{path,first,last,total,lines,text|items} (or lib:pkg/file)\n" ++
+    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
+    "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
     "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
     "{rows,paths,qid,total,text}\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
-    "limit?} -> {rows,count,qid,text} (files: path col, depth=1 lists dir)\n" ++
-    "- edit (never mix modes): positional edit{path, " ++
-    "lines={\"a#tag\",\"b#tag\"}|line=\"N#tag\", replace|before|after, edits?, seen?, force?} " ++
-    "(ints ok) OR bulk edit{path|glob|paths|qid, steps={{find,with,regex?}}, expect=N}\n" ++
+    "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "- edit (no mix): edit{path, lines={\"a#tag\",\"b#tag\"}|line=\"N#tag\", " ++
+    "replace|before|after, edits?, seen?, force?} OR bulk " ++
+    "edit{path|glob|paths|qid, steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
-    "- git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, branch, switch, " ++
-    "restore, reset)\n" ++
+    "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++
+    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, " ++
+    "add, commit{message}, push, branch, switch, restore, reset\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/project scripts ONLY; logic in Lua, no " ++
-    "git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
-    "Lua: always use .. to join (never ++/+ on strings, never tostring()); non-nil " ++
-    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`). " ++
-    "Always use raw [=[...]=] for multiline/code/regex (no escapes; equal =s; " ++
-    "[==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
+    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or py/node/rb/pl)\n" ++
+    "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
+    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
+    "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
-    "- read{path|paths|qid, lines?={a,b}, tail?, json?, symbol?|symbols?, outline?} -> " ++
-    "{path,first,last,total,lines,text|items} (or lib:pkg/file)\n" ++
+    "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
+    "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
     "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
     "{rows,paths,qid,total,text}\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
-    "limit?} -> {rows,count,qid,text} (files: path col, depth=1 lists dir)\n" ++
-    "- git.<verb>{dir?, ...} (status, diff, log, show, branch)\n" ++
+    "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++
+    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, branch\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/project scripts ONLY; logic in Lua, no " ++
-    "git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
-    "Lua: always use .. to join (never ++/+ on strings, never tostring()); non-nil " ++
-    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`). " ++
-    "Always use raw [=[...]=] for multiline/code/regex (no escapes; equal =s; " ++
-    "[==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
+    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or py/node/rb/pl)\n" ++
+    "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
+    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
+    "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";

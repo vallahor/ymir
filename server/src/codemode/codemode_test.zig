@@ -11588,3 +11588,42 @@ test "codemode edit: Tree-sitter syntax guard refuses off-by-1 broken syntax and
     );
     try testing.expect(!forced.is_error);
 }
+
+test "codemode: if r.ok condition handles missed failure without premature abort" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = run({command="t", fail=true}, {structured=true})
+        \\text("after")
+        \\if b.ok then write{path="skipped.txt"} end
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try expect_has(r.result.text, "after");
+}
+
+test "codemode read: batch lines expose item.text and jsonl exposes both rows and items" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\ntwo\nthree\n" });
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "alpha\nbeta\n" });
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "ev.jsonl",
+        .data = "{\"n\":1}\n{\"n\":2}\n",
+    });
+
+    const batch = try tree.run(
+        \\local r = read{paths={"a.txt","b.txt"}, lines={1,1}}
+        \\for _, it in ipairs(r.items) do text(it.path .. "=" .. it.text .. "\n") end
+    );
+    try expect_has(batch.text, "a.txt=1\tone");
+    try expect_has(batch.text, "b.txt=1\talpha");
+    const jl = try tree.run(
+        \\local r = read{path="ev.jsonl", jsonl=true}
+        \\text("rows=" .. #r.rows .. " items=" .. #r.items .. " v=" .. r.items[2].n)
+    );
+    try testing.expect(!jl.is_error);
+    try expect_has(jl.text, "rows=2 items=2 v=2");
+}
