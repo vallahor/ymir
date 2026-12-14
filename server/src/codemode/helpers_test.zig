@@ -2482,6 +2482,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .db => "{schema=true}",
             .query => "{from='runs'}",
             .decision => "{what='x',why='x',evidence='x'}",
+            .done => "{status='pass'}",
             .workflow => "{code='return 1'}",
             else => "{}",
         };
