@@ -5651,3 +5651,81 @@ test "link: cold submit does not block UI, queues follow-up, diff starts before 
     try testing.expectEqual(@as(u32, 1), app.local_queue().?.count);
     try testing.expectEqualStrings("second queued right away", app.local_queue().?.text(0));
 }
+
+test "link: mention find_files and find_symbols run async without blocking and cancel stale" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+
+    var client: Client = try .init(gpa, io, .{ .name = "mention-async", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(host.path());
+    client.served.insert(.@"x-ymir/files/find");
+    client.served.insert(.@"x-ymir/symbols/find");
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_m", .title = "Main", .status = .idle }});
+    try app.set_current("s_m");
+
+    // 1. Typing `@a` dispatches async files/find and returns immediately without waiting.
+    try testing.expect(app.mention.follow("@a", 2));
+    app.ask(.find_files);
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    const first_id = app.mention.inflight_files_id orelse return error.TestUnexpectedResult;
+    try testing.expect(client.has_async_id(.files_find, first_id));
+
+    // 2. Typing `@ab` cancels the first request and starts a new one.
+    try testing.expect(app.mention.follow("@ab", 3));
+    app.ask(.find_files);
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    const second_id = app.mention.inflight_files_id orelse return error.TestUnexpectedResult;
+    try testing.expect(second_id != first_id);
+    try testing.expect(!client.has_async_id(.files_find, first_id));
+    try testing.expect(client.has_async_id(.files_find, second_id));
+
+    // Stale reply for first_id is ignored; fresh reply for second_id populates mention paths.
+    var writer = peer.writer(io, &.{});
+    const replies = try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
+            "\"result\":{{\"paths\":[\"old.zig\"],\"backend\":\"builtin\"}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
+            "\"result\":{{\"paths\":[\"src/ab.zig\"],\"backend\":\"builtin\"}}}}\n",
+        .{ first_id, second_id },
+    );
+    try writer.interface.writeAll(replies);
+    try writer.interface.flush();
+    try settle_async_kind(&app, &client, arena, .{ .root = "/repo" }, .files_find);
+    try testing.expectEqual(@as(?i64, null), app.mention.inflight_files_id);
+    try testing.expectEqual(@as(u32, 1), app.mention.path_count());
+    try testing.expectEqualStrings("src/ab.zig", app.mention.path(0));
+
+    // 3. Switching to `@src/ab.zig:foo` dispatches async symbols/find and settles on drain_async.
+    try testing.expect(app.mention.follow("@src/ab.zig:foo", 15));
+    app.ask(.find_symbols);
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    const sym_id = app.mention.inflight_symbols_id orelse return error.TestUnexpectedResult;
+    try testing.expect(client.has_async_id(.symbols_find, sym_id));
+
+    const sym_reply = try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"state\":\"ready\",\"bind_path\":false," ++
+            "\"symbols\":[{{\"name\":\"foo_fn\",\"path\":\"src/ab.zig\"," ++
+            "\"kind\":\"function\",\"line\":42,\"signature\":\"fn foo_fn()\"}}]}}}}\n",
+        .{sym_id},
+    );
+    try writer.interface.writeAll(sym_reply);
+    try writer.interface.flush();
+    try settle_async_kind(&app, &client, arena, .{ .root = "/repo" }, .symbols_find);
+    try testing.expectEqual(@as(?i64, null), app.mention.inflight_symbols_id);
+    try testing.expectEqual(@as(?u32, 42), app.mention.symbol_line("src/ab.zig", "foo_fn"));
+}

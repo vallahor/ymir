@@ -19,6 +19,7 @@ typedef struct {
     CTFontRef face[face_limit + 1];
     unsigned count;
     CGColorSpaceRef srgb;
+    CGColorSpaceRef gray;
     char ui_family[128];
     char code_family[128];
     bool ui_missing;
@@ -39,6 +40,7 @@ Faces *ym_fonts_open(void) {
         set->count = base_slots;
         set->srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (!set->srgb) set->srgb = CGColorSpaceCreateDeviceRGB();
+        set->gray = CGColorSpaceCreateDeviceGray();
     }
     return set;
 }
@@ -159,6 +161,7 @@ unsigned ym_fonts_face(Faces *set, unsigned kind, unsigned points) {
 void ym_fonts_close(Faces *set) {
     for (unsigned i = 1; i <= set->count; ++i) if (set->face[i]) CFRelease(set->face[i]);
     if (set->srgb) CGColorSpaceRelease(set->srgb);
+    if (set->gray) CGColorSpaceRelease(set->gray);
     free(set);
 }
 
@@ -336,52 +339,58 @@ float ym_fonts_pair(Faces *set, uint32_t left, uint32_t right,
     return set->pair_em[i] * px;
 }
 
-// Rasterize the selected optical face, not a new face at the display pixel size.
-// Each translated outline contributes independently; blending the four fills into
-// one context would count partial coverage more than once.
+// Rasterize the selected optical face with native CoreText smoothing and subpixel
+// positioning into an 8-bit DeviceGray white-on-black bitmap. CoreGraphics enables
+// Apple's native optical stem weighting only on Gray/RGB contexts (not kCGImageAlphaOnly).
 static bool draw_outline(Faces *set, CTFontRef face, CGGlyph glyph, unsigned px,
                          unsigned limit, unsigned phase, int16_t box[4]) {
-    if (CTFontGetSymbolicTraits(face) & kCTFontColorGlyphsTrait) return false;
-    CGFloat scale = px / CTFontGetSize(face);
-    CGAffineTransform transform = CGAffineTransformMakeScale(scale, scale);
-    CGPathRef path = CTFontCreatePathForGlyph(face, glyph, &transform);
-    if (!path) return false;
-    CGRect bounds = CGPathGetPathBoundingBox(path);
-    const CGFloat half_growth = 0.225, shift = phase * 0.25;
-    CGFloat x = floor(CGRectGetMinX(bounds) + shift - half_growth) - 1;
-    CGFloat y = floor(CGRectGetMinY(bounds) - half_growth) - 1;
-    CGFloat w = ceil(CGRectGetMaxX(bounds) + shift + half_growth) + 1 - x;
-    CGFloat h = ceil(CGRectGetMaxY(bounds) + half_growth) + 1 - y;
-    CGContextRef ctx = NULL;
-    if (!CGRectIsEmpty(bounds) && w > 0 && h > 0 && w <= limit && h <= limit &&
-        fabs(x) < 32767 && fabs(y+h) < 32767) {
-        ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+    if ((CTFontGetSymbolicTraits(face) & kCTFontColorGlyphsTrait) != 0) return false;
+    if (!set->gray) return false;
+    CGFloat base_size = CTFontGetSize(face);
+    if (base_size <= 0) return false;
+    CGFloat scale = (CGFloat)px / base_size;
+    CGRect raw = CTFontGetBoundingRectsForGlyphs(
+        face, kCTFontOrientationHorizontal, &glyph, NULL, 1
+    );
+    if (CGRectIsEmpty(raw)) return false;
+    const CGFloat pad = 2.0, shift = phase * 0.25;
+    CGFloat x = floor(CGRectGetMinX(raw) * scale + shift - pad);
+    CGFloat y = floor(CGRectGetMinY(raw) * scale - pad);
+    CGFloat w = ceil(CGRectGetMaxX(raw) * scale + shift + pad) - x;
+    CGFloat h = ceil(CGRectGetMaxY(raw) * scale + pad) - y;
+    if (!(w > 0 && h > 0 && w <= limit && h <= limit && fabs(x) < 32767 && fabs(y + h) < 32767)) {
+        return false;
     }
-    if (ctx) {
-        uint8_t *sample = CGBitmapContextGetData(ctx);
-        size_t stride = CGBitmapContextGetBytesPerRow(ctx), width = w, height = h;
-        memset(set->scratch, 0, width * height);
-        for (unsigned i = 0; i < 4; ++i) {
-            CGContextClearRect(ctx, CGRectMake(0, 0, w, h));
-            CGContextSaveGState(ctx);
-            CGContextTranslateCTM(ctx, shift - x + ((i & 1) ? half_growth : -half_growth),
-                                  -y + ((i & 2) ? half_growth : -half_growth));
-            CGContextAddPath(ctx, path);
-            CGContextFillPath(ctx);
-            CGContextRestoreGState(ctx);
-            for (size_t row = 0; row < height; ++row) {
-                uint8_t *dst = set->scratch + row * width;
-                for (size_t col = 0; col < width; ++col) {
-                    uint8_t alpha = sample[row * stride + col];
-                    if (alpha > dst[col]) dst[col] = alpha;
-                }
-            }
-        }
-        box[0] = x; box[1] = -(y+h); box[2] = w; box[3] = h;
-        CGContextRelease(ctx);
+    size_t width = (size_t)w, height = (size_t)h;
+    CGContextRef ctx = CGBitmapContextCreate(
+        NULL, width, height, 8, 0, set->gray, (CGBitmapInfo)kCGImageAlphaNone
+    );
+    if (!ctx) return false;
+    uint8_t *sample = CGBitmapContextGetData(ctx);
+    size_t stride = CGBitmapContextGetBytesPerRow(ctx);
+    memset(sample, 0, height * stride);
+    CGContextSetAllowsAntialiasing(ctx, true);
+    CGContextSetShouldAntialias(ctx, true);
+    CGContextSetAllowsFontSmoothing(ctx, true);
+    CGContextSetShouldSmoothFonts(ctx, true);
+    CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+    CGContextSetShouldSubpixelPositionFonts(ctx, true);
+    CGContextSetAllowsFontSubpixelQuantization(ctx, false);
+    CGContextSetShouldSubpixelQuantizeFonts(ctx, false);
+    CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+    CGContextTranslateCTM(ctx, shift - x, -y);
+    CGContextScaleCTM(ctx, scale, scale);
+    CGPoint pos = {0, 0};
+    CTFontDrawGlyphs(face, &glyph, &pos, 1, ctx);
+    for (size_t row = 0; row < height; ++row) {
+        memcpy(set->scratch + row * width, sample + row * stride, width);
     }
-    CGPathRelease(path);
-    return ctx != NULL;
+    box[0] = (int16_t)x;
+    box[1] = (int16_t)-(y + h);
+    box[2] = (int16_t)w;
+    box[3] = (int16_t)h;
+    CGContextRelease(ctx);
+    return true;
 }
 
 enum { draw_alpha = 0, draw_outline_mask = 1, draw_rgba = 2 };

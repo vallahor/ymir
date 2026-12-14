@@ -4493,13 +4493,34 @@ pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const
     };
 }
 
-/// `x-ymir/files/find` for the path of the composer's `@` mention. A refusal (a busy search)
-/// shows its reason; the popup asks again when the path changes.
+/// Non-blocking `x-ymir/files/find` for the path of the composer's `@` mention. Cancels any
+/// superseded in-flight mention search so rapid typing never stalls the GUI frame thread.
 fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
-    try find_files_for(app, client, arena, session);
+    if (!app.mention.active or app.mention.in_selector) return;
+    const query = try arena.dupe(u8, app.mention.query());
+    client.cancel_async(.files_find);
+    app.mention.inflight_files_id = null;
+    const params: wire.Params(.@"x-ymir/files/find") = .{
+        .session = session,
+        .query = query,
+        .limit = FIND_LIMIT,
+    };
+    const id = client.begin_async(
+        .files_find,
+        .@"x-ymir/files/find",
+        params,
+        .{ .tag = session },
+    ) catch |err| switch (err) {
+        error.Backlog => {
+            app.mention.asked = false;
+            return;
+        },
+        else => |other| return other,
+    };
+    app.mention.asked = true;
+    app.mention.set_inflight_files(id, query);
 }
-
 pub fn find_files_for(
     app: *App,
     client: *Client,
@@ -4588,27 +4609,35 @@ pub fn read_ask_excerpts(app: *App, client: *Client, arena: Allocator) Error!voi
     }
 }
 
-/// `x-ymir/symbols/find` for the selector of the composer's `@` mention. A refusal shows its
-/// reason; the popup asks again when the selector or the path changes.
+/// Non-blocking `x-ymir/symbols/find` for the selector of the composer's `@` mention. Cancels
+/// any superseded in-flight symbol search so rapid typing never stalls the GUI frame thread.
 fn find_symbols(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
     if (!app.mention.active or !app.mention.in_selector) return;
-    app.mention.asked = true;
     const query = try arena.dupe(u8, app.mention.query());
     const path = try arena.dupe(u8, app.mention.mention_path());
+    client.cancel_async(.symbols_find);
+    app.mention.inflight_symbols_id = null;
     const params: wire.Params(.@"x-ymir/symbols/find") = .{
         .session = session,
         .path = path,
         .query = query,
     };
-    const found = client.call(arena, .@"x-ymir/symbols/find", params) catch |err| switch (err) {
-        error.Remote => return app.composer.refused(&client.last_error),
+    const id = client.begin_async(
+        .symbols_find,
+        .@"x-ymir/symbols/find",
+        params,
+        .{ .tag = session },
+    ) catch |err| switch (err) {
+        error.Backlog => {
+            app.mention.asked = false;
+            return;
+        },
         else => |other| return other,
     };
-    try app.mention.set_symbols(app.gpa, path, query, found);
-    app.record_symbols(found.symbols);
+    app.mention.asked = true;
+    app.mention.set_inflight_symbols(id, path, query);
 }
-
 /// `x-ymir/symbols/find` for a clicked or focused symbol chip whose line was not cached.
 fn find_symbol_nav(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
@@ -6181,8 +6210,77 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                 }
                 changed = true;
             },
-            .files_find,
-            .symbols_find,
+            .files_find => {
+                const found = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/files/find",
+                ) catch |err| switch (err) {
+                    error.Remote => {
+                        if (app.mention.inflight_files_id == view.id) {
+                            app.mention.inflight_files_id = null;
+                            app.composer.refused(&client.last_error);
+                            changed = true;
+                        }
+                        continue;
+                    },
+                    error.Timeout => {
+                        if (app.mention.inflight_files_id == view.id) {
+                            app.mention.inflight_files_id = null;
+                        }
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (app.mention.inflight_files_id == view.id) {
+                    app.mention.inflight_files_id = null;
+                    if (app.current()) |cur| if (std.mem.eql(u8, cur, tag) and
+                        app.mention.active and !app.mention.in_selector)
+                    {
+                        const asked_query = try arena.dupe(u8, app.mention.inflight_files_query());
+                        try app.mention.set_paths(app.gpa, asked_query, found.paths);
+                        changed = true;
+                    };
+                }
+            },
+            .symbols_find => {
+                const found = client.take_async(
+                    arena,
+                    view.id,
+                    .@"x-ymir/symbols/find",
+                ) catch |err| switch (err) {
+                    error.Remote => {
+                        if (app.mention.inflight_symbols_id == view.id) {
+                            app.mention.inflight_symbols_id = null;
+                            app.composer.refused(&client.last_error);
+                            changed = true;
+                        }
+                        continue;
+                    },
+                    error.Timeout => {
+                        if (app.mention.inflight_symbols_id == view.id) {
+                            app.mention.inflight_symbols_id = null;
+                        }
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (app.mention.inflight_symbols_id == view.id) {
+                    app.mention.inflight_symbols_id = null;
+                    if (app.current()) |cur| if (std.mem.eql(u8, cur, tag) and
+                        app.mention.active and app.mention.in_selector)
+                    {
+                        const asked_path = try arena.dupe(u8, app.mention.inflight_symbols_path());
+                        const asked_query = try arena.dupe(
+                            u8,
+                            app.mention.inflight_symbols_query(),
+                        );
+                        try app.mention.set_symbols(app.gpa, asked_path, asked_query, found);
+                        app.record_symbols(found.symbols);
+                        changed = true;
+                    };
+                }
+            },
             .request_respond,
             .turn_interrupt,
             .subagents_cancel,

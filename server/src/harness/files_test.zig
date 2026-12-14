@@ -3778,6 +3778,31 @@ test "harness files: ranked_files handles ../ path queries folders-first without
     try testing.expectEqualStrings("../files/deep/nested/target.txt", deep.paths[0]);
 }
 
+test "harness files: ranked_files path query matches immediate folders before deep walk" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "home/projects/targino.nvim/lua");
+    try tmp.dir.createDirPath(io, "home/projects/targino-zed/themes");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/projects/targino.nvim/lua/init.lua",
+        .data = "a\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/projects/targino-zed/themes/t.json",
+        .data = "{}\n",
+    });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
+    const search: Search = .{ .stop = .{ .io = io }, .home = home };
+    const matched = try ranked_files(arena, io, search, home, "~/projects/targ", 20);
+    try testing.expectEqual(@as(usize, 2), matched.paths.len);
+    try testing.expectEqualStrings("~/projects/targino-zed/", matched.paths[0]);
+    try testing.expectEqualStrings("~/projects/targino.nvim/", matched.paths[1]);
+}
+
 test "pw3 bad path: over 128 parts or NUL refuses with path error, not is a folder" {
     var fixture: Fixture = undefined;
     try fixture.init();

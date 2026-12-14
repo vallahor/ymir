@@ -950,7 +950,6 @@ pub const Atlas = struct {
         }
         break :coverage table;
     };
-
     fn draw_face_glyph(
         atlas: *Atlas,
         fonts: *const Fonts,
@@ -981,9 +980,7 @@ pub const Atlas = struct {
                         const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
                         const dst = atlas.pixels[start..][0..area.width];
                         const src = bitmap[row * area.width ..][0..area.width];
-                        if (format == .outline) {
-                            for (dst, src) |*out, alpha| out.* = COVERAGE[alpha];
-                        } else @memcpy(dst, src);
+                        @memcpy(dst, src);
                     }
                     atlas.mark_dirty(area);
                     return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };

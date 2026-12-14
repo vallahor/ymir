@@ -2998,6 +2998,7 @@ fn search_files_finder(
 }
 
 const PATH_LS_MAX: u32 = 5000;
+const PATH_DEEP_WALK_MS_MAX: u64 = 250;
 const MACOS_DATA_VOLUME = "/System/Volumes/Data";
 
 /// Parsed path query (`~/`, `/`, `../`, `~`, `..`) with its canonical real base folder.
@@ -3109,56 +3110,56 @@ fn ranked_path_query(
     q: PathQuery,
     limit: u32,
 ) Searcher.Error!Ranked {
-    if (q.wide) {
-        var dir = Io.Dir.cwd().openDir(io, q.base, .{ .iterate = true }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return .{ .paths = &.{}, .backend = .builtin },
-        };
-        defer dir.close(io);
-        var entries: std.ArrayList(LsEntry) = .empty;
-        var it = dir.iterate();
-        while (it.next(io) catch null) |entry| {
-            try search.stop.check();
-            if (entries.items.len >= PATH_LS_MAX) break;
-            if (entry.kind == .sym_link) continue;
-            const full = try std.fs.path.join(arena, &.{ q.base, entry.name });
-            var is_dir = entry.kind == .directory;
-            if (entry.kind == .unknown) {
-                const st = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch
-                    continue;
-                if (st.kind == .sym_link) continue;
-                is_dir = st.kind == .directory;
-            }
-            try entries.append(arena, .{
-                .name = try arena.dupe(u8, entry.name),
-                .dir = is_dir,
-            });
+    var dir = Io.Dir.cwd().openDir(io, q.base, .{ .iterate = true }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return .{ .paths = &.{}, .backend = .builtin },
+    };
+    defer dir.close(io);
+    var entries: std.ArrayList(LsEntry) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        try search.stop.check();
+        if (entries.items.len >= PATH_LS_MAX) break;
+        if (entry.kind == .sym_link) continue;
+        const full = try std.fs.path.join(arena, &.{ q.base, entry.name });
+        var is_dir = entry.kind == .directory;
+        if (entry.kind == .unknown) {
+            const st = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch
+                continue;
+            if (st.kind == .sym_link) continue;
+            is_dir = st.kind == .directory;
         }
-        std.mem.sort(LsEntry, entries.items, {}, ls_entry_less);
-        const hidden = std.mem.startsWith(u8, q.rest, ".");
-        var names: std.ArrayList([]const u8) = .empty;
-        var map: std.ArrayList(usize) = .empty;
-        for (entries.items, 0..) |e, idx| {
-            if (!hidden and std.mem.startsWith(u8, e.name, ".")) continue;
-            try names.append(arena, e.name);
-            try map.append(arena, idx);
+        try entries.append(arena, .{
+            .name = try arena.dupe(u8, entry.name),
+            .dir = is_dir,
+        });
+    }
+    std.mem.sort(LsEntry, entries.items, {}, ls_entry_less);
+    const hidden = std.mem.startsWith(u8, q.rest, ".");
+    var names: std.ArrayList([]const u8) = .empty;
+    var map: std.ArrayList(usize) = .empty;
+    for (entries.items, 0..) |e, idx| {
+        if (!hidden and std.mem.startsWith(u8, e.name, ".")) continue;
+        try names.append(arena, e.name);
+        try map.append(arena, idx);
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    if (q.rest.len == 0) {
+        const count = @min(names.items.len, limit);
+        try out.ensureTotalCapacity(arena, count);
+        for (0..count) |i| {
+            const e = entries.items[map.items[i]];
+            const suffix: []const u8 = if (e.dir) "/" else "";
+            out.appendAssumeCapacity(
+                try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ q.prefix, e.name, suffix }),
+            );
         }
-        var out: std.ArrayList([]const u8) = .empty;
-        if (q.rest.len == 0) {
-            const count = @min(names.items.len, limit);
-            try out.ensureTotalCapacity(arena, count);
-            for (0..count) |i| {
-                const e = entries.items[map.items[i]];
-                const suffix: []const u8 = if (e.dir) "/" else "";
-                out.appendAssumeCapacity(
-                    try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ q.prefix, e.name, suffix }),
-                );
-            }
-            return .{ .paths = out.items, .backend = .builtin };
-        }
-        const best = try rank.best(arena, q.rest, names.items, limit);
-        try out.ensureTotalCapacity(arena, best.len);
-        for (best) |matched_name| {
+        return .{ .paths = out.items, .backend = .builtin };
+    }
+    const immediate = try rank.best(arena, q.rest, names.items, limit);
+    if (q.wide or immediate.len > 0) {
+        try out.ensureTotalCapacity(arena, immediate.len);
+        for (immediate) |matched_name| {
             var is_dir = false;
             for (names.items, map.items) |n, idx| {
                 if (n.ptr == matched_name.ptr) {
@@ -3173,22 +3174,29 @@ fn ranked_path_query(
         }
         return .{ .paths = out.items, .backend = .builtin };
     }
+    // Deep fallback only when no immediate child matches; cap its budget so browsing large
+    // folders like ~/projects never stalls a find thread for seconds on a typo.
+    const bounded_stop = Stop.after_ms(
+        io,
+        search.stop.flag,
+        search.stop.left_ms(PATH_DEEP_WALK_MS_MAX),
+    );
     const walked = try walk_until_with(
         arena,
         io,
         q.base,
         q.base,
-        search.stop,
+        bounded_stop,
         null,
         null,
         .visible,
     );
     const best = try rank.best(arena, q.rest, walked.files.items, limit);
-    var out = try arena.alloc([]const u8, best.len);
+    var deep_out = try arena.alloc([]const u8, best.len);
     for (best, 0..) |rel, i| {
-        out[i] = try std.fmt.allocPrint(arena, "{s}{s}", .{ q.prefix, rel });
+        deep_out[i] = try std.fmt.allocPrint(arena, "{s}{s}", .{ q.prefix, rel });
     }
-    return .{ .paths = out, .backend = walked.backend };
+    return .{ .paths = deep_out, .backend = walked.backend };
 }
 
 pub fn ranked_files(

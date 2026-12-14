@@ -836,6 +836,16 @@ pub fn subagent_plan_popup(
 
     const f = state.frame;
     if (f.owner != plan_owner(w) or f.id != subagent_plan_selected(w)) {
+        for (ctx.frame_events()) |*ev| {
+            if (ev.handled or ev.data != .mouse) continue;
+            const mouse = ev.data.mouse;
+            if (mouse.action != .press) continue;
+            if (!keep.contains(mouse.position)) {
+                outcome.closed = true;
+                outcome.redo_frame = true;
+                return outcome;
+            }
+        }
         if (!state.attempted) outcome.redo_frame = true;
         return outcome;
     }

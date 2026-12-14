@@ -1081,6 +1081,16 @@ pub const Menu = struct {
     query_len: u16 = 0,
     /// The server was asked for the paths of the query.
     asked: bool = false,
+    /// Active async `x-ymir/files/find` request metadata (null: none in flight).
+    inflight_files_id: ?i64 = null,
+    inflight_files_query_bytes: [QUERY_BYTES_MAX]u8 = undefined,
+    inflight_files_query_len: u16 = 0,
+    /// Active async `x-ymir/symbols/find` request metadata (null: none in flight).
+    inflight_symbols_id: ?i64 = null,
+    inflight_symbols_path_bytes: [PATH_BYTES_MAX]u8 = undefined,
+    inflight_symbols_path_len: u16 = 0,
+    inflight_symbols_query_bytes: [QUERY_BYTES_MAX]u8 = undefined,
+    inflight_symbols_query_len: u16 = 0,
     /// The mention's path; `path_len` past PATH_BYTES_MAX: too long to ask for.
     path_bytes: [PATH_BYTES_MAX]u8 = undefined,
     path_len: u32 = 0,
@@ -1207,6 +1217,40 @@ pub const Menu = struct {
     /// The path of the mention at the caret.
     pub fn mention_path(menu: *const Menu) []const u8 {
         return menu.path_bytes[0..@min(menu.path_len, PATH_BYTES_MAX)];
+    }
+
+    pub fn set_inflight_files(menu: *Menu, id: i64, q: []const u8) void {
+        assert(q.len <= QUERY_BYTES_MAX);
+        menu.inflight_files_id = id;
+        @memcpy(menu.inflight_files_query_bytes[0..q.len], q);
+        menu.inflight_files_query_len = @intCast(q.len);
+    }
+
+    pub fn inflight_files_query(menu: *const Menu) []const u8 {
+        return menu.inflight_files_query_bytes[0..menu.inflight_files_query_len];
+    }
+
+    pub fn set_inflight_symbols(menu: *Menu, id: i64, path_name: []const u8, q: []const u8) void {
+        assert(path_name.len <= PATH_BYTES_MAX);
+        assert(q.len <= QUERY_BYTES_MAX);
+        menu.inflight_symbols_id = id;
+        @memcpy(menu.inflight_symbols_path_bytes[0..path_name.len], path_name);
+        menu.inflight_symbols_path_len = @intCast(path_name.len);
+        @memcpy(menu.inflight_symbols_query_bytes[0..q.len], q);
+        menu.inflight_symbols_query_len = @intCast(q.len);
+    }
+
+    pub fn inflight_symbols_path(menu: *const Menu) []const u8 {
+        return menu.inflight_symbols_path_bytes[0..menu.inflight_symbols_path_len];
+    }
+
+    pub fn inflight_symbols_query(menu: *const Menu) []const u8 {
+        return menu.inflight_symbols_query_bytes[0..menu.inflight_symbols_query_len];
+    }
+
+    pub fn clear_inflight(menu: *Menu) void {
+        menu.inflight_files_id = null;
+        menu.inflight_symbols_id = null;
     }
 
     /// The selector is a kind (`$`): the rows are local, no server is asked.
@@ -1337,6 +1381,7 @@ pub const Menu = struct {
         menu.forge_hit_count = 0;
         menu.dismissed = false;
         menu.accepted = false;
+        menu.clear_inflight();
         return false;
     }
 
