@@ -28,15 +28,15 @@ pub const TWO_COL_MIN_WIDTH: f32 = 860;
 /// Recent sessions shown per filtered vs unfiltered list.
 const EMPTY_RECENT = 8;
 const UNFILTERED_RECENT = 5;
-/// A recent session's row, in logical px (reference PALETTE_ROW, src/gui/app_palette.odin:24).
-const PALETTE_ROW = 28;
-/// The recent list's widest, in logical px.
-const RECENT_WIDTH_MAX = 420;
+/// Row height for project, session, and worktree items, in logical px.
+const PALETTE_ROW = 30;
+/// Maximum width of the main content column (prompt card, recent sessions, worktrees), in logical px.
+pub const RECENT_WIDTH_MAX: f32 = 640;
 const PROJECTS_COL_WIDTH: f32 = 240;
-const MAIN_COL_MIN_WIDTH: f32 = 320;
-const MAIN_COL_MAX_WIDTH: f32 = 460;
-const TWO_COL_GUTTER: f32 = 80;
-const DOT_RESERVE_WIDTH: f32 = 16;
+const MAIN_COL_MIN_WIDTH: f32 = 340;
+const MAIN_COL_MAX_WIDTH: f32 = 640;
+const TWO_COL_GUTTER: f32 = 96;
+const ICON_RESERVE_WIDTH: f32 = 22;
 /// The bytes of a title cut to the row, with its "…".
 const TITLE_SHOWN_BYTES_MAX = 512;
 const TAG_BYTES_MAX = 32;
@@ -400,8 +400,9 @@ pub fn is_two_column(width: f32, scale: f32) bool {
     return width >= TWO_COL_MIN_WIDTH * scale;
 }
 
-/// The Home Hub / start view filling the center tab body: responsive two-column layout at
-/// `>= 860 px` (Projects on the left, Sessions & Start on the right), single-column below.
+/// The Home Hub / start view filling the center canvas: responsive two-column layout at
+/// `>= 860 px` (borderless Projects rail on the left, editorial project header + elevated start
+/// card + grouped recent sessions on the right), single-column below.
 pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     std.debug.assert(ctx.metrics.unit == .pixel);
     const scale = ctx.metrics.line / 20;
@@ -411,7 +412,7 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     var tree = elements.open(ctx);
     defer tree.close();
     var view = try tree.begin(ctx, div().at(@src()).tag("start_view").flex_col().size_full()
-        .overflow_hidden().items_center().justify_center().p(.xl).gap(.md));
+        .overflow_hidden().items_center().justify_center().p(.xxl).gap(.xl));
     defer view.end(ctx);
 
     if (two_col) {
@@ -424,7 +425,7 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
         const right_w = @min(avail_right, max_right);
 
         var cols = try tree.begin(ctx, div().at(@src()).tag("home_columns").flex_row()
-            .items_start().justify_center().gap(.xl));
+            .items_start().justify_center().gap(.xxxl));
         defer cols.end(ctx);
 
         const proj_act = try draw_projects_column(ctx, app, projects_w, false);
@@ -433,7 +434,10 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
         const main_act = try draw_main_column(ctx, app, right_w);
         if (main_act != .none) action = main_act;
     } else {
-        const inner_width = @min(@max(width - 48 * scale, 280 * scale), 460 * scale);
+        const inner_width = @min(
+            @max(width - 48 * scale, 280 * scale),
+            MAIN_COL_MAX_WIDTH * scale,
+        );
         const main_act = try draw_main_column(ctx, app, inner_width);
         if (main_act != .none) action = main_act;
         const proj_act = try draw_projects_column(ctx, app, inner_width, true);
@@ -442,7 +446,8 @@ pub fn draw(ctx: *Context, app: *App, width: f32) Error!Action {
     return action;
 }
 
-/// Left column (wide) or compact footer card (narrow): known projects + "+ Open folder".
+/// Left column (wide) or compact footer list (narrow): known projects, No project, and Open folder.
+/// Borderless on canvas so it integrates cleanly without duplicating the sidebar frame.
 fn draw_projects_column(
     ctx: *Context,
     app: *const App,
@@ -451,18 +456,18 @@ fn draw_projects_column(
 ) Error!Action {
     var action: Action = .none;
     const scale = ctx.metrics.line / 20;
+    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
     const active = active_project_index(app);
     const project_count = @max(@as(u8, 1), app.side.project_count);
 
     var tree = elements.open(ctx);
     defer tree.close();
     var col = try tree.begin(ctx, div().at(@src()).tag("home_projects_col").flex_col()
-        .w(.{ .fixed = col_width }).gap(.sm).p(.md).bg(.surface).rounded(.card)
-        .border(.thin).border_color(.border_variant));
+        .w(.{ .fixed = col_width }).gap(.xs).pt(.sm));
     defer col.end(ctx);
 
-    try col.lower(ctx, div().w(.grow).flex_row().items_center()
-        .child(elements.text("Projects").text_role(.small).text_color(.faint)));
+    try col.lower(ctx, div().w(.grow).flex_row().items_center().px(.md).pb(.sm)
+        .child(elements.text("Projects").text_role(.small).text_color(.muted)));
 
     const no_proj = app.start_worktree.no_project;
     var shown_projects: usize = 0;
@@ -496,20 +501,26 @@ fn draw_projects_column(
         else
             "";
         var name_buf: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
-        const inset = ctx.metrics.gap(.sm);
-        var room = col_width - 2 * ctx.metrics.gap(.md) - 2 * inset - DOT_RESERVE_WIDTH * scale;
-        if (meta.len > 0) room -= ctx.text_size(.small, meta).width + ctx.metrics.gap(.sm);
+        const inset = ctx.metrics.gap(.md);
+        var room = col_width - 2 * inset - ICON_RESERVE_WIDTH * scale;
+        if (meta.len > 0) room -= ctx.text_size(.small, meta).width + ctx.metrics.gap(.md);
         const shown_name = sidebar.fit_text(ctx, .ui, raw_name, @max(0, room), &name_buf);
 
         try col.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
-            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.sm).px(.sm)
+            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.md).px(.md)
             .bg(if (is_active) .selection else if (hit.hovered) .hover else .none)
-            .rounded(.card).items_center()
-            .child(elements.text(if (is_active) "●" else "○").text_role(.small)
-                .text_color(if (is_active) .accent else .faint))
-            .child(kit.SideRow.label(shown_name, .ui, if (is_active) .strong else .text))
+            .rounded(.round).items_center()
+            .child(kit.SideRow.icon(.oct_folder, icon_tile, if (is_active) .accent else .faint))
+            .child(kit.SideRow.label(
+                shown_name,
+                .ui,
+                if (is_active or hit.hovered) .strong else .text,
+            ))
             .child(if (meta.len > 0) kit.SideRow.meta(meta, .faint) else .none));
     }
+
+    try col.lower(ctx, div().w(.grow).px(.md).py(.sm)
+        .child(kit.Rule.h(kit.Rule.hairline(ctx)).bg(.border_variant)));
 
     // "No project" option: lets the user start a general chat without selecting a repo/folder.
     {
@@ -523,35 +534,43 @@ fn draw_projects_column(
         else
             "";
         try col.lower(ctx, div().with_id(np_id).hit(np_hit).tag("home_no_project")
-            .semantic(.button).w(.grow).h(.{ .fixed = PALETTE_ROW * scale }).gap(.sm).px(.sm)
+            .semantic(.button).w(.grow).h(.{ .fixed = PALETTE_ROW * scale }).gap(.md).px(.md)
             .bg(if (no_proj) .selection else if (np_hit.hovered) .hover else .none)
-            .rounded(.card).items_center()
-            .child(elements.text(if (no_proj) "●" else "○").text_role(.small)
-                .text_color(if (no_proj) .accent else .faint))
-            .child(kit.SideRow.label("No project", .ui, if (no_proj) .strong else .muted))
+            .rounded(.round).items_center()
+            .child(kit.SideRow.icon(.archive, icon_tile, if (no_proj) .accent else .faint))
+            .child(kit.SideRow.label(
+                "No project",
+                .ui,
+                if (no_proj or np_hit.hovered) .strong else .muted,
+            ))
             .child(if (np_meta.len > 0) kit.SideRow.meta(np_meta, .faint) else .none));
     }
 
-    if (try ymui.Button.wide(ctx, @src(), "+ Open folder", .{
+    var open_wrap = try col.begin(ctx, div().at(@src()).w(.grow).pt(.xs));
+    if (try ymui.Button.draw(ctx, @src(), "Open folder", .{
         .tag = "home_open_folder",
         .variant = .subtle,
+        .size = .medium,
         .role = .small,
+        .icon = .folder_plus,
+        .full_width = true,
     })) {
         action = .open_folder;
     }
+    open_wrap.end(ctx);
     return action;
 }
 
-/// Right column (wide) or main column (narrow): first-run card, location tray, recent sessions
-/// grouped by day with inline search, model/access chips, Start chat / Start worktree, and
-/// existing worktrees.
+/// Main column: first-run banner, editorial project header, unified elevated start card
+/// (deferred prompt + model/access pickers + Start chat / Start worktree), optional worktree
+/// form, inline-filtered recent sessions, and existing worktrees.
 fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
     const status: *const Status = &app.status;
     var action: Action = .none;
     var tree = elements.open(ctx);
     defer tree.close();
     var inner = try tree.begin(ctx, div().at(@src()).tag("home_main_col").flex_col()
-        .w(.{ .fixed = inner_width }).gap(.sm).items_center());
+        .w(.{ .fixed = inner_width }).gap(.xl).items_start());
     defer inner.end(ctx);
 
     if (app.session_count() == 0 and app.status.model().len == 0 and
@@ -562,20 +581,20 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
 
     try draw_location_tray(ctx, app, inner_width);
 
-    if (try draw_recent(ctx, app, inner_width)) |index| action = .{ .open = index };
-
     const prompt = &app.start_worktree;
     if (!prompt.no_project and prompt.list_state == .idle) {
         prompt.list_state = .requested;
     }
     const start_busy = prompt.busy or prompt.start_phase != .idle;
-    // Deferred-send draft composer: typing creates no session or runner (lesson 128).
-    // Pressing Enter with non-empty text starts the chat (or worktree) and sends the prompt.
+
+    // Unified elevated Start Card: deferred prompt input on top, model/access + start actions below.
+    // Typing creates no session or runner until Enter or Start (lesson 128).
     {
-        const scale = ctx.metrics.line / 20;
-        const draft_w = @min(inner_width, RECENT_WIDTH_MAX * scale);
-        var draft_row = try inner.begin(ctx, div().at(@src()).w(.{ .fixed = draft_w })
-            .flex_row().items_center().gap(.xs));
+        var card = try inner.begin(ctx, div().at(@src()).tag("home_start_card").flex_col()
+            .w(.grow).p(.lg).gap(.md).bg(.raised).rounded(.bubble)
+            .border(.thin).border_color(.border));
+        defer card.end(ctx);
+
         var draft_buf: ymui.TextField.TextBuffer = .{
             .bytes = &prompt.draft_bytes,
             .len = prompt.draft_len,
@@ -589,7 +608,9 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             .label("Prompt to start a new session")
             .placeholder(placeholder)
             .enter(.submit)
-            .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+            .embedded(true)
+            .fill(.none)
+            .height(.{ .fixed = ctx.metrics.control_height(.large) })
             .disabled(start_busy)
             .show(ctx, @src());
         if (prompt.focus_draft) {
@@ -610,72 +631,84 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             }
             ctx.refresh(@src());
         }
-        draft_row.end(ctx);
-    }
 
-    var chips = try inner.begin(ctx, kit.ButtonBar.new().at(@src()));
-    var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
-    const level = status.thinking_label(&thinking);
-    const name = status.model_chip_name();
-    var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
-    const model = if (name.len == 0)
-        "Select model ▾"
-    else if (level) |value|
-        std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
-    else
-        std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
-    if (try ymui.Button.wide(ctx, @src(), model, .{ .tag = "model", .role = .small })) {
-        action = .model;
-    }
-    // The host's default mode until the project has its own, as the draft footer shows it.
-    const mode = if (status.current[status_file.MODE_SETTING] == null)
-        "Auto"
-    else
-        status.access_label();
-    var access_buffer: [ACCESS_LABEL_BYTES_MAX]u8 = undefined;
-    const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-    if (try ymui.Button.wide(ctx, @src(), access, .{ .tag = "access", .role = .small })) {
-        action = .access;
-    }
-    chips.end(ctx);
+        try card.lower(ctx, kit.Rule.h(kit.Rule.hairline(ctx)).bg(.border_variant));
 
-    var starts = try inner.begin(ctx, kit.ButtonBar.new().at(@src()));
-    const chat_label = if (prompt.start_phase == .starting_session)
-        "Starting session…"
-    else
-        "Start chat";
-    if (try ymui.Button.draw(ctx, @src(), chat_label, .{
-        .tag = "start_chat",
-        .variant = .primary,
-        .disabled = start_busy,
-    })) {
-        prompt.start_phase = .starting_session;
-        action = .start_chat;
-    }
-    if (!prompt.no_project) {
-        if (try ymui.Button.draw(ctx, @src(), "Start worktree", .{
-            .tag = "start_worktree",
+        var bar = try card.begin(ctx, div().at(@src()).w(.grow).flex_row().items_center().gap(.sm));
+        var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
+        const level = status.thinking_label(&thinking);
+        const name = status.model_chip_name();
+        var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        const model = if (name.len == 0)
+            "Select model ▾"
+        else if (level) |value|
+            std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
+        else
+            std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
+        if (try ymui.Button.wide(ctx, @src(), model, .{ .tag = "model", .role = .small })) {
+            action = .model;
+        }
+        // The host's default mode until the project has its own, as the draft footer shows it.
+        const mode = if (status.current[status_file.MODE_SETTING] == null)
+            "Auto"
+        else
+            status.access_label();
+        var access_buffer: [ACCESS_LABEL_BYTES_MAX]u8 = undefined;
+        const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
+        if (try ymui.Button.wide(ctx, @src(), access, .{ .tag = "access", .role = .small })) {
+            action = .access;
+        }
+
+        try bar.lower(ctx, div().flex_1());
+
+        if (!prompt.no_project) {
+            if (try ymui.Button.draw(ctx, @src(), "Start worktree", .{
+                .tag = "start_worktree",
+                .variant = .secondary,
+                .size = .medium,
+                .role = .small,
+                .icon = .git_branch,
+                .on = prompt.open,
+                .disabled = start_busy,
+            })) {
+                prompt.open = !prompt.open;
+                prompt.base_picker_open = false;
+                prompt.error_len = 0;
+                prompt.focus_next = prompt.open;
+                if (prompt.open and prompt.branches_state == .idle) {
+                    prompt.branches_state = .requested;
+                }
+                ctx.refresh(@src());
+            }
+        }
+        const chat_label = if (prompt.start_phase == .starting_session)
+            "Starting session…"
+        else
+            "Start chat";
+        if (try ymui.Button.draw(ctx, @src(), chat_label, .{
+            .tag = "start_chat",
+            .variant = .primary,
+            .size = .medium,
             .disabled = start_busy,
         })) {
-            prompt.open = !prompt.open;
-            prompt.base_picker_open = false;
-            prompt.error_len = 0;
-            prompt.focus_next = prompt.open;
-            if (prompt.open and prompt.branches_state == .idle) {
-                prompt.branches_state = .requested;
-            }
-            ctx.refresh(@src());
+            prompt.start_phase = .starting_session;
+            action = .start_chat;
         }
+        bar.end(ctx);
     }
-    starts.end(ctx);
 
     if (prompt.start_phase != .idle) {
-        if (try draw_start_phase_banner(ctx, prompt, inner_width)) {}
+        if (try draw_start_phase_banner(ctx, prompt, inner_width)) {
+            action = .cancel_start;
+        }
     }
 
     if (!prompt.no_project and prompt.open) {
         if (try draw_worktree_form(ctx, prompt)) action = .start_worktree;
     }
+
+    if (try draw_recent(ctx, app, inner_width)) |index| action = .{ .open = index };
+
     if (!prompt.no_project) {
         if (try draw_worktrees(ctx, prompt, inner_width)) |index| {
             action = .{ .open_worktree = index };
@@ -684,10 +717,9 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
     return action;
 }
 
-/// Location Tray: active project name, branch/worktree badge, and folder path.
+/// Editorial project header: bold project name, subtle branch pill, and muted folder path.
 fn draw_location_tray(ctx: *Context, app: *const App, width: f32) Error!void {
-    const scale = ctx.metrics.line / 20;
-    const tray_w = @min(width, RECENT_WIDTH_MAX * scale);
+    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
     const no_proj = app.start_worktree.no_project;
     const active = active_project_index(app);
     const proj = &app.side.projects[active];
@@ -715,29 +747,30 @@ fn draw_location_tray(ctx: *Context, app: *const App, width: f32) Error!void {
     var tree = elements.open(ctx);
     defer tree.close();
     var tray = try tree.begin(ctx, div().at(@src()).tag("home_location_tray").flex_col()
-        .w(.{ .fixed = tray_w }).px(.md).py(.sm).gap(.xs).bg(.surface).rounded(.card)
-        .border(.thin).border_color(.border_variant));
+        .w(.grow).px(.xs).gap(.sm));
     defer tray.end(ctx);
 
-    var top = try tray.begin(ctx, div().at(@src()).w(.grow).flex_row().items_center().gap(.sm));
-    try top.lower(ctx, elements.text(proj_name).text_role(.ui).text_color(.strong)
+    var top = try tray.begin(ctx, div().at(@src()).w(.grow).flex_row().items_center().gap(.md));
+    try top.lower(ctx, elements.text(proj_name).text_role(.h2).text_color(.strong)
         .whitespace_nowrap());
     if (branch_name.len > 0) {
-        try top.lower(ctx, div().tag("home_location_branch").px(.xs).bg(.raised).rounded(.card)
-            .child(elements.text(branch_name).text_role(.small).text_color(.accent)
+        try top.lower(ctx, div().tag("home_location_branch").flex_row().items_center().gap(.xs)
+            .px(.md).py(.xs).bg(.raised).rounded(.pill)
+            .border(.thin).border_color(.border_variant)
+            .child(kit.SideRow.icon(.git_branch, icon_tile, .accent))
+            .child(elements.text(branch_name).text_role(.small).text_color(.text)
             .whitespace_nowrap()));
     }
     top.end(ctx);
 
     if (folder.len > 0) {
         var path_buf: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
-        const room = @max(0, tray_w - 2 * ctx.metrics.gap(.md));
+        const room = @max(0, width - 2 * ctx.metrics.gap(.xs));
         const shown_path = sidebar.fit_text(ctx, .small, folder, room, &path_buf);
         try tray.lower(ctx, elements.text(shown_path).tag("home_location_path").text_role(.small)
             .text_color(.muted).whitespace_nowrap());
     }
 }
-
 /// Optimistic start-phase feedback banner with Cancel action (`Esc` also rolls back).
 fn draw_start_phase_banner(
     ctx: *Context,
@@ -750,7 +783,7 @@ fn draw_start_phase_banner(
     var tree = elements.open(ctx);
     defer tree.close();
     var bar = try tree.begin(ctx, div().at(@src()).tag("home_start_phase").flex_row()
-        .w(.{ .fixed = banner_w }).px(.md).py(.xs).gap(.sm).items_center().bg(.surface)
+        .w(.{ .fixed = banner_w }).px(.lg).py(.sm).gap(.sm).items_center().bg(.raised)
         .rounded(.card).border(.thin).border_color(.accent));
     defer bar.end(ctx);
     try bar.lower(ctx, elements.text(prompt.start_phase.label()).text_role(.small)
@@ -773,9 +806,9 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
     var tree = elements.open(ctx);
     defer tree.close();
     var form = try tree.begin(ctx, div().at(@src()).tag("worktree_form").flex_col().w(.grow)
-        .gap(.sm));
+        .p(.lg).gap(.md).bg(.raised).rounded(.card).border(.thin).border_color(.border));
     defer form.end(ctx);
-    var row = try form.begin(ctx, div().at(@src()).w(.grow).gap(.sm).items_center());
+    var row = try form.begin(ctx, div().at(@src()).w(.grow).gap(.md).items_center());
     var buffer: ymui.TextField.TextBuffer = .{
         .bytes = &prompt.branch_bytes,
         .len = prompt.branch_len,
@@ -826,7 +859,7 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         .label("Base branch or ref")
         .placeholder(base_placeholder)
         .enter(.submit)
-        .height(.{ .fixed = ctx.metrics.control_height(.compact) })
+        .height(.{ .fixed = ctx.metrics.control_height(.medium) })
         .disabled(prompt.busy)
         .show(ctx, @src());
     prompt.base_ref_len = base_buf.len;
@@ -835,7 +868,8 @@ fn draw_worktree_form(ctx: *Context, prompt: *WorktreePrompt) Error!bool {
         if (try ymui.Button.draw(ctx, @src(), "Branches ▾", .{
             .tag = "worktree_base_pick",
             .variant = .subtle,
-            .size = .compact,
+            .size = .medium,
+            .role = .small,
             .on = prompt.base_picker_open,
             .disabled = prompt.busy,
         })) {
@@ -903,13 +937,14 @@ fn draw_worktrees(ctx: *Context, prompt: *const WorktreePrompt, width: f32) Erro
     var opened: ?u32 = null;
     const scale = ctx.metrics.line / 20;
     const list_width = @min(width, RECENT_WIDTH_MAX * scale);
+    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
     var tree = elements.open(ctx);
     defer tree.close();
     var list = try tree.begin(ctx, div().at(@src()).tag("start_worktrees").flex_col()
         .w(.{ .fixed = list_width }).gap(.xs));
     defer list.end(ctx);
-    try list.lower(ctx, div().w(.grow).pl(.sm)
-        .child(elements.text("Worktrees").text_role(.small).text_color(.faint)));
+    try list.lower(ctx, div().w(.grow).px(.md).pb(.xs)
+        .child(elements.text("Worktrees").text_role(.small).text_color(.muted)));
     const shown = @min(prompt.worktree_count, WORKTREES_SHOWN_MAX);
     for (prompt.worktrees[0..shown], 0..) |*wt, idx| {
         const id = try ctx.make_id(@src(), .{ .number = idx });
@@ -941,11 +976,12 @@ fn draw_worktrees(ctx: *Context, prompt: *const WorktreePrompt, width: f32) Erro
         else
             std.fs.path.basename(wt.path());
         try list.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
-            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.sm).px(.sm)
-            .bg(if (hit.hovered) .hover else .none).rounded(.card).items_center()
-            .child(kit.SideRow.label(label_text, .ui, .text))
+            .h(.{ .fixed = PALETTE_ROW * scale }).gap(.md).px(.md)
+            .bg(if (hit.hovered) .hover else .none).rounded(.round).items_center()
+            .child(kit.SideRow.icon(.git_branch, icon_tile, if (wt.dirty) .warning else .faint))
+            .child(kit.SideRow.label(label_text, .ui, if (hit.hovered) .strong else .text))
             .child(if (meta.len > 0)
-            kit.SideRow.meta(meta, if (wt.dirty) .danger else .faint)
+            kit.SideRow.meta(meta, if (wt.dirty) .warning else .faint)
         else
             .none));
     }
@@ -1019,35 +1055,53 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
         if (last == null or entry.active_s > app.sessions.items[last.?].active_s) last = idx;
     }
 
+    const scale = ctx.metrics.line / 20;
+    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
+    const list_width = @min(width, RECENT_WIDTH_MAX * scale);
+    const inset = ctx.metrics.gap(.md);
     var tree = elements.open(ctx);
     defer tree.close();
-    if (last) |last_idx| {
-        var continue_row = try tree.begin(ctx, div().at(@src()).w(.grow).justify_center());
-        if (try ymui.Button.draw(ctx, @src(), "Continue last", .{ .tag = "continue_last" })) {
-            opened = last_idx;
-        }
-        continue_row.end(ctx);
-    }
-
-    const scale = ctx.metrics.line / 20;
-    const list_width = @min(width, RECENT_WIDTH_MAX * scale);
-    const inset = ctx.metrics.gap(.sm);
     var list = try tree.begin(ctx, div().at(@src()).tag("start_recent").flex_col()
-        .w(.{ .fixed = list_width }).gap(.xs));
+        .w(.{ .fixed = list_width }).gap(.sm));
     defer list.end(ctx);
 
-    // Inline search/filter over recent sessions.
-    var search_buf: ymui.TextField.TextBuffer = .{
-        .bytes = &app.start_worktree.search_bytes,
-        .len = app.start_worktree.search_len,
-    };
-    _ = try ymui.TextField.new(.none).value(&search_buf)
-        .tag("home_session_search")
-        .label("Filter recent sessions")
-        .placeholder("Filter recent sessions…")
-        .height(.{ .fixed = ctx.metrics.control_height(.compact) })
-        .show(ctx, @src());
-    app.start_worktree.search_len = search_buf.len;
+    // Search + Continue last toolbar row: generous 32 px height so field never overlaps headers.
+    {
+        var toolbar = try list.begin(ctx, div().at(@src()).w(.grow).flex_row()
+            .items_center().gap(.md));
+        defer toolbar.end(ctx);
+
+        var search_box = try toolbar.begin(ctx, div().at(@src()).flex_1().flex_row()
+            .items_center().h(.{ .fixed = ctx.metrics.control_height(.large) })
+            .px(.md).gap(.sm).bg(.raised).rounded(.round)
+            .border(.thin).border_color(.border_variant));
+        try search_box.lower(ctx, kit.SideRow.icon(.oct_search, icon_tile, .faint));
+        var search_buf: ymui.TextField.TextBuffer = .{
+            .bytes = &app.start_worktree.search_bytes,
+            .len = app.start_worktree.search_len,
+        };
+        _ = try ymui.TextField.new(.none).value(&search_buf)
+            .tag("home_session_search")
+            .label("Filter recent sessions")
+            .placeholder("Filter recent sessions…")
+            .embedded(true)
+            .fill(.none)
+            .show(ctx, @src());
+        app.start_worktree.search_len = search_buf.len;
+        search_box.end(ctx);
+
+        if (last) |last_idx| {
+            if (try ymui.Button.draw(ctx, @src(), "Continue last", .{
+                .tag = "continue_last",
+                .variant = .secondary,
+                .size = .large,
+                .role = .small,
+                .icon = .history,
+            })) {
+                opened = last_idx;
+            }
+        }
+    }
 
     const query = app.start_worktree.search_query();
     const limit: usize = if (query.len > 0) EMPTY_RECENT else UNFILTERED_RECENT;
@@ -1079,14 +1133,14 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
         matched_len += 1;
     }
     if (matched_len == 0) {
-        try list.lower(ctx, div().w(.grow).pl(.sm)
+        try list.lower(ctx, div().w(.grow).px(.md).pt(.sm)
             .child(elements.text("No matching sessions").text_role(.small).text_color(.faint)));
         return opened;
     }
 
     if (!has_clock) {
-        try list.lower(ctx, div().w(.grow).pl(.sm)
-            .child(elements.text("Recent sessions").text_role(.small).text_color(.faint)));
+        try list.lower(ctx, div().w(.grow).px(.md).pt(.sm)
+            .child(elements.text("Recent sessions").text_role(.small).text_color(.muted)));
         for (matched_indices[0..matched_len]) |index| {
             if (try draw_session_row(ctx, &list, app, index, list_width, inset, scale)) {
                 opened = index;
@@ -1104,8 +1158,8 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
             }
         }
         if (!any_in_group) continue;
-        try list.lower(ctx, div().w(.grow).pl(.sm).tag(group.tag())
-            .child(elements.text(group.heading()).text_role(.small).text_color(.faint)));
+        try list.lower(ctx, div().w(.grow).px(.md).pt(.sm).tag(group.tag())
+            .child(elements.text(group.heading()).text_role(.small).text_color(.muted)));
         for (matched_indices[0..matched_len], matched_groups[0..matched_len]) |index, g| {
             if (g != group) continue;
             if (try draw_session_row(ctx, &list, app, index, list_width, inset, scale)) {
@@ -1115,6 +1169,7 @@ fn draw_recent(ctx: *Context, app: *App, width: f32) Error!?u32 {
     }
     return opened;
 }
+
 fn draw_session_row(
     ctx: *Context,
     list: *elements.Tree,
@@ -1124,6 +1179,7 @@ fn draw_session_row(
     inset: f32,
     scale: f32,
 ) Error!bool {
+    const icon_tile = ymui.command.Icon.oct_folder.side(&ctx.metrics);
     const id = try ctx.make_id(@src(), .{ .number = index });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
@@ -1134,16 +1190,17 @@ fn draw_session_row(
         sidebar.age_short(app.side.now_s - active_s, &age_buffer)
     else
         "";
-    var room = list_width - 2 * inset;
-    if (age.len > 0) room -= ctx.text_size(.small, age).width + ctx.metrics.gap(.sm);
+    var room = list_width - 2 * inset - ICON_RESERVE_WIDTH * scale;
+    if (age.len > 0) room -= ctx.text_size(.small, age).width + ctx.metrics.gap(.md);
     const title = app.session_title(index);
     var title_buffer: [TITLE_SHOWN_BYTES_MAX]u8 = undefined;
     const named = if (title.len > 0) title else "New session";
     const shown = sidebar.fit_text(ctx, .ui, named, @max(0, room), &title_buffer);
     try list.lower(ctx, div().with_id(id).hit(hit).tag(tag).semantic(.button).w(.grow)
-        .h(.{ .fixed = PALETTE_ROW * scale }).gap(.sm).px(.sm)
-        .bg(if (hit.hovered) .hover else .none).rounded(.card).items_center()
-        .child(kit.SideRow.label(shown, .ui, .text))
+        .h(.{ .fixed = PALETTE_ROW * scale }).gap(.md).px(.md)
+        .bg(if (hit.hovered) .hover else .none).rounded(.round).items_center()
+        .child(kit.SideRow.icon(.message_square, icon_tile, .faint))
+        .child(kit.SideRow.label(shown, .ui, if (hit.hovered) .strong else .text))
         .child(if (age.len > 0) kit.SideRow.meta(age, .faint) else .none));
     return hit.clicked;
 }

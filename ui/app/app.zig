@@ -3730,8 +3730,9 @@ pub const App = struct {
         }
         app.dock_restore();
         const dock_sides = app.dock.sides();
+        const start_screen = frame_metrics.unit == .pixel and app.current() == null;
         app.panels.absent.set(.left, dock_sides.left == .none);
-        app.panels.absent.set(.right, dock_sides.right == .none);
+        app.panels.absent.set(.right, dock_sides.right == .none or start_screen);
         var sizes = app.panels.sizes_for(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
         var title_buffer: [WINDOW_TITLE_BYTES_MAX]u8 = undefined;
@@ -6009,13 +6010,17 @@ pub const App = struct {
         const before = app.active_subagent_tab();
         var flow: ?elements.Tree = null;
         if (pixels) {
-            const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
-            const underlined = before == null and !app.btw_active() and empty and
-                center.timeline_lines > center.flow_lines;
-            if (try diff_view.main_strip(&app.diff, ctx, sizes, app, underlined, center.width)) {
-                if (!app.panels.shown(.right)) app.toggle_side(.right);
+            if (app.current() != null) {
+                const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
+                const underlined = before == null and !app.btw_active() and empty and
+                    center.timeline_lines > center.flow_lines;
+                if (try diff_view.main_strip(&app.diff, ctx, sizes, app, underlined, center.width)) {
+                    if (!app.panels.shown(.right)) app.toggle_side(.right);
+                }
+                try frame_layout.pane_body_begin(ctx, @src(), !underlined);
+            } else {
+                try frame_layout.pane_body_begin(ctx, @src(), true);
             }
-            try frame_layout.pane_body_begin(ctx, @src(), !underlined);
             flow = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
                 .size_full());
         } else if (center.cell_tab) {

@@ -8676,6 +8676,7 @@ test "WORKER-SCROLL-BOTTOM: docked subagent uses panel body_height and clears bo
     const App = @import("app.zig").App;
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_main");
     try app.subagents.update(.{
         .session = "worker_1",
         .state = "done",

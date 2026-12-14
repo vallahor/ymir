@@ -138,8 +138,10 @@ test "start view: Continue last and the project's recent sessions; a click opens
 // w = min(tw, 420 * S) wide at x = left + (tw - w) / 2, "Continue last" centred over it, and a
 // title that does not fit ends with "…" through ui.label_ellipsis).
 test "start view: the recent list is centred and a long title ends with an ellipsis" {
+    const start_view = @import("start_view.zig");
     const long = "A very long session title that keeps going and going past the end of " ++
-        "the list's width, so that its end must not show";
+        "the list's wider column width and keeps going even further across the entire row " ++
+        "so that its trailing text must be truncated with an ellipsis";
     for ([_]f32{ 1, 2 }) |scale| {
         var screen: Screen = .{};
         try screen.init();
@@ -155,18 +157,45 @@ test "start view: the recent list is centred and a long title ends with an ellip
         const col = ctx.box_of(ctx.find_tag("home_main_col") orelse return error.NoTag) orelse
             return error.NoBox;
         const middle = col.center().x;
-        for ([_][]const u8{ "start_session_0", "start_session_1", "continue_last" }) |tag| {
+        for ([_][]const u8{ "start_session_0", "start_session_1" }) |tag| {
             const box = ctx.box_of(ctx.find_tag(tag) orelse return error.NoTag) orelse
                 return error.NoBox;
             try testing.expectApproxEqAbs(middle, box.center().x, 1);
         }
+        const search = ctx.box_of(ctx.find_tag("home_session_search") orelse return error.NoTag) orelse
+            return error.NoBox;
+        const cont = ctx.box_of(ctx.find_tag("continue_last") orelse return error.NoTag) orelse
+            return error.NoBox;
         const row = ctx.box_of(ctx.find_tag("start_session_0") orelse return error.NoTag) orelse
             return error.NoBox;
-        try testing.expectApproxEqAbs(420 * scale, row.width, 1);
+        try testing.expect(search.y + search.height < row.y);
+        try testing.expect(cont.y + cont.height < row.y);
+        try testing.expect(cont.x >= search.x + search.width);
+        try testing.expectApproxEqAbs(start_view.RECENT_WIDTH_MAX * scale, row.width, 1);
         try testing.expect(!screen.has(long));
         try testing.expect(screen.has("A very long session title"));
         try testing.expect(screen.has("…"));
     }
+}
+
+test "start view: hides right Diff panel, its toggle, and Main tab strip until a session opens" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    try testing.expect(ctx.find_tag("start_view") != null);
+    try testing.expect(ctx.find_tag("right_card") == null);
+    try testing.expect(ctx.find_tag("toggle_diff") == null);
+    try testing.expect(ctx.find_tag("center_tabs") == null);
+    try testing.expect(!screen.has("No recorded patches."));
+
+    try screen.app.set_sessions(&.{.{ .id = "s_open", .title = "Opened", .status = .idle }});
+    try screen.app.set_current("s_open");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("start_view") == null);
+    try testing.expect(ctx.find_tag("right_card") != null);
+    try testing.expect(ctx.find_tag("toggle_diff") != null);
+    try testing.expect(ctx.find_tag("center_tabs") != null);
 }
 // reference: src/gui/app_security.odin:131 (mode_set: with no agent the mode is kept for the
 // next start). The start view's access chip opens the access menu of the project's draft.

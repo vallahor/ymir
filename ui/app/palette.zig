@@ -1606,7 +1606,7 @@ pub const Palette = struct {
         const down = wanted <= below or below >= above;
         const height = @max(0, @min(wanted, if (down) below else above));
         if (width <= 2 * pad or height < 2 * pad + row_height) return null;
-        const x = if (chip.center().x < window.width / 2) chip.x else chip.x + chip.width - width;
+        const x = if (chip.x + width <= window.width - edge) chip.x else chip.x + chip.width - width;
         const card = try ymui.Overlay.new()
             .trap(true)
             .origin(.{

@@ -86,6 +86,7 @@ test "popup drag: the active pinned tab keeps its subagent when a drag moves it"
 test "popup drag: the right splitter widens the Diff panel past 800 up to the center minimum" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("main");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1800, .height = 720 }, 1));
@@ -109,6 +110,7 @@ test "popup drag: the right splitter widens the Diff panel past 800 up to the ce
 test "popup drag: pixel splitters grow the sidebar and shrink the right pane" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("main");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));

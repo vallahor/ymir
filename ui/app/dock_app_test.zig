@@ -17,6 +17,7 @@ fn box(ctx: *ui.Context, tag: []const u8) !ui.metrics.Rect {
 test "dock frame: the views split below the chat draw under it in the center" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
@@ -64,6 +65,7 @@ const Fixture = struct {
 
     fn init(fixture: *Fixture) !void {
         fixture.app = .init(gpa);
+        try fixture.app.set_current("s_dock");
         fixture.ctx = try ui.Context.create(gpa, .{});
         fixture.t = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
         _ = try fixture.t.settle(fixture.ctx, &fixture.app);
@@ -460,6 +462,7 @@ test "dock layouts: a split and its divider come back after a restart through th
     // A new app reads the state file at start, as after a quit.
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     app.ui_state.deinit(gpa);
     app.ui_state = try state_file.load(gpa, io, tmp.dir, ".", .{});
     const ctx = try ui.Context.create(gpa, .{});
@@ -589,6 +592,7 @@ test "dock panels: every tab kind draws, drags to another strip, splits, floats 
 test "dock layouts: dock_save_named saves under a custom name and lists it in the palette" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     try app.dock.split(.views, app.dock.find(.chat).leaf, .bottom);
     app.dock_save_named("Review");
     try std.testing.expectEqualStrings("Review", app.ui_state.docks.name_of(0));
@@ -815,6 +819,7 @@ fn expect_tab(
 test "dock strip: each panel draws as the Diff tab does: icon, label and × at the insets" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1637, .height = 900 }, 1));
@@ -866,6 +871,7 @@ test "dock strip: each panel draws as the Diff tab does: icon, label and × at t
 test "dock strip: the active tab is a notebook tab down to the strip bottom, an idle one no box" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1637, .height = 900 }, 1));
@@ -929,6 +935,7 @@ fn below_tab(
 test "dock strip: Files and Settings draw no second title under their tab" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1637, .height = 900 }, 1));
@@ -957,6 +964,7 @@ test "dock strip: Files and Settings draw no second title under their tab" {
 test "dock strip: a narrow pane cuts the labels with … and keeps each × in its tab" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 900, .height = 700 }, 1));
@@ -982,6 +990,7 @@ test "dock strip: a narrow pane cuts the labels with … and keeps each × in it
 test "dock strip: the views tab has a × that hides the panel" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
@@ -1001,6 +1010,7 @@ test "dock strip: the views tab has a × that hides the panel" {
 test "right pane strip: each terminal tab names its terminal and its × closes it" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
@@ -1043,6 +1053,7 @@ test "right pane strip: each terminal tab names its terminal and its × closes i
 test "dock strip: the sidebar's tab reads Explorer" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .pixels(.{ .width = 1480, .height = 720 }, 1));
@@ -1059,6 +1070,7 @@ test "dock strip: the sidebar's tab reads Explorer" {
 test "right pane: one tab strip holds Diff and terminal tabs with no Views label" {
     var app: App = .init(gpa);
     defer app.deinit();
+    try app.set_current("s_dock");
     app.terminals.available = true;
     const ctx = try ui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);

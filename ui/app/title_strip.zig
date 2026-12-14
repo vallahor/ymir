@@ -177,9 +177,11 @@ pub fn draw(
         if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, left_shown, "toggle_side")) {
             action = .{ .toggle = .left };
         }
-        const right_shown = panels.shown(.right);
-        if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, right_shown, "toggle_diff")) {
-            action = .{ .toggle = .right };
+        if (!panels.absent.get(.right)) {
+            const right_shown = panels.shown(.right);
+            if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, right_shown, "toggle_diff")) {
+                action = .{ .toggle = .right };
+            }
         }
         pair.end(ctx);
         right.end(ctx);
