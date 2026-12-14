@@ -10123,7 +10123,13 @@ fn execute_unified_read(
                     };
                     return eval.throw_at_caller(
                         ev,
-                        try unified_read.format_request_error(ev.arena, err, req, target),
+                        try unified_read.format_request_error_with_context(
+                            ev.arena,
+                            &ctx,
+                            err,
+                            req,
+                            target,
+                        ),
                     );
                 },
             };
@@ -11833,12 +11839,12 @@ fn execute_unified_grep(
                     try eval.check_stop(ev, 0);
                     return eval.throw_at_caller(
                         ev,
-                        try unified_grep.format_error(ev.arena, err, err_path),
+                        try unified_grep.format_error_with_context(ev.arena, &ctx, err, err_path),
                     );
                 },
                 else => return eval.throw_at_caller(
                     ev,
-                    try unified_grep.format_error(ev.arena, err, err_path),
+                    try unified_grep.format_error_with_context(ev.arena, &ctx, err, err_path),
                 ),
             };
         if (req.pattern != null) {

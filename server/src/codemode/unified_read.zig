@@ -1154,10 +1154,14 @@ pub const ReadRequest = struct {
 
         if (has_paths or has_qid) {
             if (first_mode) |mode_name| {
-                if (!self.outline) return .{ .batch_with_mode = mode_name };
+                const allow_batch_ranges = has_ranges and self.ranges.len == 1;
+                if (!self.outline and !allow_batch_ranges) {
+                    return .{ .batch_with_mode = mode_name };
+                }
             }
             if (self.match != null) return .{ .batch_with_mode = "match" };
             if (self.outline and has_window) return .batch_outline_with_window;
+            if (has_ranges and has_window) return .{ .mode_with_window = "lines={...}" };
             return null;
         }
 
@@ -1263,6 +1267,21 @@ pub fn format_request_error(
     return format_error(arena, err, target);
 }
 
+/// Formats an actionable `Error:` / `Next step:` message with workspace-aware `missing.zig` hints.
+pub fn format_request_error_with_context(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    err: ReadError,
+    req: ReadRequest,
+    target: []const u8,
+) Allocator.Error![]const u8 {
+    if (err == error.InvalidCombination) {
+        if (req.validate_combination()) |detail| {
+            return format_combination_error(arena, detail);
+        }
+    }
+    return format_error_with_context(arena, ctx, err, target);
+}
 fn format_combination_error(
     arena: Allocator,
     detail: ReadRequest.CombinationError,
@@ -2584,9 +2603,14 @@ fn run_batch(
     const soft_cap = budget -| reserve;
     var truncated = raw_paths.len > BATCH_FILES_MAX;
     const files_limit = @min(raw_paths.len, BATCH_FILES_MAX);
-    const per_file_limit = req.limit orelse DEFAULT_BATCH_LINES;
-    const per_file_offset = req.offset orelse 1;
-
+    const per_file_offset = if (req.ranges.len == 1)
+        req.ranges[0].first
+    else
+        req.offset orelse 1;
+    const per_file_limit = if (req.ranges.len == 1)
+        req.ranges[0].last - req.ranges[0].first + 1
+    else
+        req.limit orelse DEFAULT_BATCH_LINES;
     for (raw_paths[0..files_limit], 0..) |raw_path, idx| {
         if (idx > 0 and out.items.len >= soft_cap) {
             truncated = true;
@@ -3321,12 +3345,11 @@ test "unified_read: standalone match without tail and specific InvalidCombinatio
     const e_batch = try format_request_error(
         arena,
         error.InvalidCombination,
-        .{ .paths = &.{"build.log"}, .ranges = &.{.{ .first = 1, .last = 2 }} },
+        .{ .paths = &.{"build.log"}, .whole = true },
         "",
     );
     try testing.expect(std.mem.find(u8, e_batch, "paths/qid") != null);
-    try testing.expect(std.mem.find(u8, e_batch, "lines={...}") != null);
-
+    try testing.expect(std.mem.find(u8, e_batch, "whole") != null);
     const e_regex = try format_request_error(
         arena,
         error.InvalidCombination,

@@ -11157,3 +11157,37 @@ test "codemode prefetch: recognizes git.<verb>{} member calls and exposes ASYNC_
     try expect_has(sites[2].args, "\"log\":5");
     try expect_has(sites[3].args, "\"rev\":\"HEAD\"");
 }
+
+test "codemode read: batch paths accepts single lines={a,b} range and exposes items" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "a1\na2\na3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "b1\nb2\nb3\nb4\nb5\n" });
+
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const res = try run_session_cm(arena, session.tools(), &stop,
+        \\local r = read{ paths = {"a.zig", "b.zig"}, lines = {1, 1} }
+        \\assert(#r.items == 2 and #r.entries == 2)
+        \\assert(r.items[1].total == 3 and r.items[2].total == 5)
+        \\assert(r.items[1].first == 1 and r.items[1].last == 1)
+        \\return "batch-lines-ok"
+    );
+    errdefer std.debug.print("batch lines res: {s}\n", .{res.text});
+    try testing.expect(!res.is_error);
+    try expect_has(res.text, "batch-lines-ok");
+}
