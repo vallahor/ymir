@@ -25,8 +25,9 @@ test "git ops: an alias stands for a field that the verb has, and is no field it
         }
     }
     // 7 limit (n), 25 dir (cwd), 9 paths (path), 3 ref (rev), 5 rev (ref),
-    // 4 onto/source (ref/rev on rebase/restore), 3 abort, 1 ff_only, 2 skip.
-    try testing.expectEqual(59, taken);
+    // 4 onto/source (ref/rev on rebase/restore), 3 abort, 1 ff_only, 2 skip,
+    // 1 branch (merge), 4 hunks (patch/full on diff/show) -> 64 total.
+    try testing.expectEqual(64, taken);
     try testing.expectEqual(Alias.Target{ .value = .limit }, Alias.n.target(.log).?);
     try testing.expectEqual(Alias.Target{ .value = .ref }, Alias.rev.target(.rev_parse).?);
     try testing.expectEqual(Alias.Target{ .value = .rev }, Alias.ref.target(.show).?);

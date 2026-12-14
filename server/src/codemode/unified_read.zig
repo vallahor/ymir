@@ -1156,13 +1156,15 @@ pub const ReadRequest = struct {
         if (has_paths or has_qid) {
             if (first_mode) |mode_name| {
                 const allow_batch_ranges = has_ranges and self.ranges.len == 1;
-                if (!self.outline and !allow_batch_ranges) {
+                const allow_batch_tail = self.tail != null;
+                if (!self.outline and !allow_batch_ranges and !allow_batch_tail) {
                     return .{ .batch_with_mode = mode_name };
                 }
             }
             if (self.match != null) return .{ .batch_with_mode = "match" };
             if (self.outline and has_window) return .batch_outline_with_window;
             if (has_ranges and has_window) return .{ .mode_with_window = "lines={...}" };
+            if (self.tail != null and has_window) return .{ .mode_with_window = "tail" };
             return null;
         }
 
@@ -1346,8 +1348,8 @@ fn format_combination_error(
         .batch_with_mode => |mode_name| std.fmt.allocPrint(
             arena,
             "Error: incompatible read options: paths/qid batch read cannot be combined " ++
-                "with {s}.\nNext step: use paths/qid with optional limit= or outline=true, " ++
-                "or pass a single path= for {s}.",
+                "with {s}.\nNext step: use paths/qid with optional limit=, lines={{a, b}}, " ++
+                "tail=N, or outline=true, or pass a single path= for {s}.",
             .{ mode_name, mode_name },
         ),
         .batch_outline_with_window => std.fmt.allocPrint(
@@ -2659,12 +2661,21 @@ fn run_batch(
         }
 
         const total: u32 = @intCast(loaded.lines.len);
-        const first: u32 = if (total == 0 or per_file_offset > total) 0 else per_file_offset;
-        const target_last: u32 = if (first == 0)
+        const first: u32 = if (total == 0)
+            0
+        else if (req.tail) |tail_n| blk: {
+            const count = @max(tail_n, 1);
+            break :blk if (count >= total) 1 else total - count + 1;
+        } else if (per_file_offset > total)
             0
         else
+            per_file_offset;
+        const target_last: u32 = if (first == 0)
+            0
+        else if (req.tail != null)
+            total
+        else
             @min(total, first +| per_file_limit -| 1);
-
         const header = try std.fmt.allocPrint(
             arena,
             "=== {s} ({d} lines) ===\n",

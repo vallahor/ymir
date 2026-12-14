@@ -112,7 +112,7 @@ pub const Verb = enum {
                 "context",
             },
             .log => &.{ "dir", "base", "rev", "range", "paths", "limit", "files" },
-            .show => &.{ "dir", "spec", "rev", "path", "from", "stat" },
+            .show => &.{ "dir", "spec", "rev", "path", "from", "stat", "hunks" },
             .blame => &.{ "dir", "path", "from", "to", "rev" },
             .rev_parse => &.{ "dir", "ref", "short", "verify", "abbrev_ref", "top_level" },
             .branches => &.{ "dir", "all", "remotes", "limit" },
@@ -168,8 +168,8 @@ pub const Verb = enum {
                 " files?} -> {ok, exit, action, commits={{hash," ++
                 " subject, files?}}, more, stdout, stderr, text}",
             .show => "git.show{dir?, spec?=\"REV:PATH\"|rev?, path?," ++
-                " from?, stat?} -> {ok, exit, action, rev?, path?, stdout," ++
-                " stderr, text}",
+                " from?, stat?, hunks?} -> {ok, exit, action, rev?, path?," ++
+                " stdout, stderr, text}",
             .blame => "git.blame{dir?, path, from?, to?, rev?} -> {ok," ++
                 " exit, action, path, items={{line, last, commit," ++
                 " author, date, text}}, stdout, stderr, text}",
@@ -353,7 +353,7 @@ pub const Alias = enum {
                 else => null,
             },
             .patch, .full => switch (verb) {
-                .diff => .{ .value = .hunks },
+                .diff, .show => .{ .value = .hunks },
                 else => null,
             },
         };
@@ -1129,7 +1129,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
                 "--no-ext-diff",
                 "--no-textconv",
             });
-            if (in.stat) try argv.append(arena, "--stat");
+            if (in.stat and !in.hunks) try argv.append(arena, "--stat");
             try argv.appendSlice(arena, &.{
                 target_spec,
                 "--",

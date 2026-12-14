@@ -10278,7 +10278,7 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
         switch (entry.payload) {
             .text => |s| {
                 try set_str(ev, et, "content", s);
-                // A whole file has the line list of the paged form too; s:lines() of the
+                try set_str(ev, et, "text", s);
                 // plain result still gives the iterator.
                 if (res.mode == .whole) {
                     const list = try line_list(ev, s);

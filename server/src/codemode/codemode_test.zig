@@ -11304,3 +11304,40 @@ test "codemode callable namespaces: db.query/schema, http verbs, and built-in fu
     try expect_has(r3.result.text, "built-in function");
     try testing.expect(std.mem.find(u8, r3.result.text, "return an iterator") == null);
 }
+
+test "codemode read: batch paths supports tail=N and exposes item.text alongside item.content" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "a1\na2\na3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "b1\nb2\nb3\nb4\nb5\n" });
+
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const res = try run_session_cm(arena, session.tools(), &stop,
+        \\local r = read{ paths = {"a.zig", "b.zig"}, tail = 2 }
+        \\assert(#r.items == 2 and #r.entries == 2)
+        \\assert(r.items[1].first == 2 and r.items[1].last == 3 and r.items[1].total == 3)
+        \\assert(r.items[2].first == 4 and r.items[2].last == 5 and r.items[2].total == 5)
+        \\assert(r.items[1].text == r.items[1].content)
+        \\assert(r.items[1].text:find("a3", 1, true) ~= nil)
+        \\assert(r.items[2].text:find("b4", 1, true) ~= nil)
+        \\assert(r.items[2].text:find("b5", 1, true) ~= nil)
+        \\return "batch-tail-text-ok"
+    );
+    errdefer std.debug.print("batch tail res: {s}\n", .{res.text});
+    try testing.expect(!res.is_error);
+    try expect_has(res.text, "batch-tail-text-ok");
+}

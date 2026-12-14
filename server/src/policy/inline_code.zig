@@ -25,12 +25,14 @@ pub const AUDIT_LAYER = "inline_code";
 pub const REFUSAL_HEAD = "Blocked by the agent productivity policy: ";
 pub const REFUSAL_TAIL = ". Nothing in this command ran: send its other parts again without the " ++
     "inline code. Do not improvise Python, Ruby, Perl, Node, PHP, Lua, Deno, Bun or R inline " ++
-    "or through stdin. Use plain sh for simple commands and native tools or codemode (Lua) " ++
-    "with its exposed tools for anything more, e.g. local v=read{path=\"f.json\", json=true}.data, " ++
-    "or for _,v in ipairs(read{path=\"f.jsonl\", jsonl=true}.rows) do ... end, or " ++
-    "re.gsub(s,[=[\\d+]=],\"N\") and " ++
-    "fmt(\"%-8s %5.1f\",name,x). A new script file written to get around this refusal is " ++
-    "the same improvisation. Existing project scripts and module toolchains remain allowed, " ++
+    "or through stdin. Write the logic directly as a Lua codemode script (loops, parsing, " ++
+    "formatting, timing via run{cmd=...}.ms) with exposed tools, e.g. " ++
+    "local v=read{path=\"f.json\", json=true}.data, for _,v in " ++
+    "ipairs(read{path=\"f.jsonl\", jsonl=true}.rows) do ... end, " ++
+    "re.gsub(s,[=[\\d+]=],\"N\"), fmt(\"%-8s %5.1f\",name,x), or " ++
+    "local r=run{cmd=\"...\"}; text(r.ms). Keep run{} to plain sh builds/tests and existing " ++
+    "project scripts. A new script file written to get around this refusal is the same " ++
+    "improvisation. Existing project scripts and module toolchains remain allowed, " ++
     "and so is inline code in the project's own language (a pyproject.toml, setup.py, " ++
     "package.json, Gemfile or composer.json at its root says which). If a capability is " ++
     "missing, explain it.";

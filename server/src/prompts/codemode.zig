@@ -633,7 +633,8 @@ pub const DIRECT_CORE_EDIT =
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
+    "(builds/project scripts ONLY; logic in Lua, no " ++
+    "git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
     "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
     "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); " ++
     "[=[...]=] ([==[...]==] if text has ]=]/[=[; avoid [[...]] on ]]).";
@@ -650,7 +651,8 @@ pub const DIRECT_CORE_RO =
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
+    "(builds/project scripts ONLY; logic in Lua, no " ++
+    "git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
     "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
     "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); " ++
     "[=[...]=] ([==[...]==] if text has ]=]/[=[; avoid [[...]] on ]]).";
