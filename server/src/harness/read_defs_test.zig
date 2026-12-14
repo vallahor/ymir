@@ -1804,7 +1804,8 @@ test "read defs: bounded_read defaults, errors, direct cancel ignored, batch can
     // A direct read never checks the cancel flag; a batch checks it before the start.
     var stop: std.atomic.Value(bool) = .init(true);
     fixture.context.stop = &stop;
-    const whole = "path: a\nlines: 1-2 of 2\ntext[2\t]{line\ttext:raw}:\n  1#50\tfirst\n  2#5a\tsecond\n";
+    const whole = "path: a\nlines: 1-2 of 2\ntext[2\t]{line\ttext:raw}:\n" ++
+        "  1#50\tfirst\n  2#05\tsecond\n";
     const Case = struct { args: []const u8, failed: bool, text: []const u8 };
     const cases = [_]Case{
         .{ .args = "{\"path\":\"a\"}", .failed = false, .text = whole },

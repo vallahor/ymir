@@ -10593,12 +10593,19 @@ fn parse_edit_line_range(
         );
     }
     const err_msg = "edit: lines bounds must be positive integers or \"N#tag\" with start <= end";
-    const first = try parse_edit_line_ref(ev, value.raw_get(&ev.o, tbl, value.int_value(1)), err_msg);
+    const first = try parse_edit_line_ref(
+        ev,
+        value.raw_get(&ev.o, tbl, value.int_value(1)),
+        err_msg,
+    );
     const last = if (n == 1)
         first
     else
-        try parse_edit_line_ref(ev, value.raw_get(&ev.o, tbl, value.int_value(2)), err_msg);
-    if (last.line < first.line) return eval.throw_at_caller(ev, err_msg);
+        try parse_edit_line_ref(
+            ev,
+            value.raw_get(&ev.o, tbl, value.int_value(2)),
+            err_msg,
+        );
     return .{ .first = first, .last = last };
 }
 
@@ -11411,8 +11418,8 @@ fn prepare_single_file_edit(
                         ev.arena,
                         "edit: positional edit would introduce a syntax error in {s} at line " ++
                             "{d}:{d} (syntax errors {d} -> {d}); check line boundaries below " ++
-                            "(use line=N, before=|after= for pure insertions, or pass force=true " ++
-                            "if intentional)",
+                            "(use line=N, before=|after= for pure insertions, or pass " ++
+                            "force=true if intentional)",
                         .{
                             id.display_path,
                             info.line,

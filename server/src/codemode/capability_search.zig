@@ -137,9 +137,10 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Edit files by line range (optional N#tag anchor), insert before/after, " ++
             "apply bottom-up edits={...} (seen=\"lint\"|true, force=true), or multi-file regex.",
         .signature = "edit{path, lines={a,b}, replace=..., seen?, force?} | " ++
-            "edit{path, line=N, before|after=..., seen?, force?} | edit{path, edits={{...}}, seen?, force?} | " ++
-            "edit{glob|paths|qid, find, with, expect?}",
-        .example = "edit{path=\"src/a.zig\", lines={\"10#a3\",\"12#f1\"}, replace=\"const x = 2;\"}",
+            "edit{path, line=N, before|after=..., seen?, force?} | " ++
+            "edit{path, edits={{...}}, seen?, force?} | edit{glob|paths|qid, find, with, expect?}",
+        .example = "edit{path=\"src/a.zig\", lines={\"10#a3\",\"12#f1\"}, " ++
+            "replace=\"const x = 2;\"}",
         .tags = &.{
             "replace",    "lines",   "line", "before", "after", "regex", "patch", "modify",
             "substitute", "rewrite", "sed",  "seen",   "lint",  "force", "tag",

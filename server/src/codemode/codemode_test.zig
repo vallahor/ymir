@@ -7435,7 +7435,8 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
     , whole.text);
     try testing.expect(!git.is_error);
     try testing.expectEqualStrings(
-        "path: b.zig\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1#1d\tfn alpha() void {}\n\n\n" ++
+        "path: b.zig\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n" ++
+            "  1#1d\tfn alpha() void {}\n\n\n" ++
             "[script error]\ngit: not available in this run\n" ++
             "summary: the script failed at line 1 after 2 calls; 1 ok (1 read-only); 0 not run\n" ++
             "calls[1]{n,status,tool,arg:raw}:\n  1,failed,git_state,",
@@ -11487,7 +11488,10 @@ test "codemode edit: hashline tags verify line boundaries and refuse mismatch wi
     try tree.init();
     defer tree.deinit();
 
-    try tree.tmp.dir.writeFile(io, .{ .sub_path = "tags.txt", .data = "alpha\nbeta\ngamma\ndelta\n" });
+    try tree.tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "tags.txt", .data = "alpha\nbeta\ngamma\ndelta\n" },
+    );
     const rd = try tree.run("text(read{path='tags.txt'})");
     try testing.expect(!rd.is_error);
 
@@ -11517,7 +11521,7 @@ test "codemode edit: hashline tags verify line boundaries and refuse mismatch wi
     try expect_has(bad_ed.text, "end line 4 tag mismatch");
     try expect_has(bad_ed.text, "line 3 matches");
 
-    // 3. Pure insertion with tagged `line="4#tag", before=...` succeeds cleanly without deleting line 4.
+    // 3. Pure insertion with tagged `line="4#tag", before=...` succeeds cleanly.
     const ins_script = try std.fmt.allocPrint(
         arena,
         "text(edit{{path='tags.txt', line=\"4#{s}\", before='inserted'}})",
@@ -11529,7 +11533,7 @@ test "codemode edit: hashline tags verify line boundaries and refuse mismatch wi
     try testing.expectEqualStrings("alpha\nBETA\ngamma\ninserted\ndelta\n", after);
 }
 
-test "codemode edit: Tree-sitter syntax guard refuses off-by-1 broken syntax before writing and allows force=true" {
+test "codemode edit: Tree-sitter syntax guard refuses off-by-1 broken syntax and allows force" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -11572,9 +11576,13 @@ test "codemode edit: Tree-sitter syntax guard refuses off-by-1 broken syntax bef
     );
     try testing.expect(!good.is_error);
     const updated = try tree.tmp.dir.readFileAlloc(io, "guard.zig", arena, .limited(4096));
-    try testing.expect(std.mem.find(u8, updated, ".b = 2,\n    };\n    try std.testing.expectEqualStrings") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        updated,
+        ".b = 2,\n    };\n    try std.testing.expectEqualStrings",
+    ) != null);
 
-    // 3. Explicit `force=true` overrides the syntax guard when intentionally writing intermediate state.
+    // 3. Explicit `force=true` overrides the syntax guard when intentional.
     const forced = try tree.run(
         \\edit{path="guard.zig", line=1, replace="const std = @import(", force=true}
     );

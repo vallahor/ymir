@@ -1548,7 +1548,19 @@ fn parse_pos_range(one: Args) ?PosRange {
 }
 
 /// The keys of one `edits` item.
-const EditItemField = enum { old, new, near, lines, line, last, replace, before, after, seen, force };
+const EditItemField = enum {
+    old,
+    new,
+    near,
+    lines,
+    line,
+    last,
+    replace,
+    before,
+    after,
+    seen,
+    force,
+};
 
 /// One replacement; `near`: the line of the wanted match when old repeats (0: none).
 const Replacement = struct { old: []const u8, new: []const u8, near: u64 };
