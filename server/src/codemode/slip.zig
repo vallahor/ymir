@@ -114,7 +114,10 @@ fn scan_to(slip: *Slip) Allocator.Error!bool {
             try slip.scan.open.append(slip.arena, t);
         } else if (t.kind == ch('}') or t.kind == ch(')') or t.kind == ch(']')) {
             const open = slip.scan.open.items;
-            if (open.len == 0 or closer_of(open[open.len - 1].kind) != t.kind) return false;
+            if (open.len == 0 or closer_of(open[open.len - 1].kind) != t.kind) {
+                if (slip.scan.long.kind != ch(0)) break;
+                return false;
+            }
             slip.scan.closed = slip.scan.open.pop().?;
         } else if (t.kind == .string and src[t.start] == '[') {
             slip.scan.long = t;
@@ -147,6 +150,17 @@ fn fixed(
     return text;
 }
 
+fn count_non_overlapping(haystack: []const u8, needle: []const u8) usize {
+    assert(needle.len > 0);
+    var count: usize = 0;
+    var i: usize = 0;
+    while (std.mem.find(u8, haystack[i..], needle)) |at| {
+        count += 1;
+        i += at + needle.len;
+    }
+    return count;
+}
+
 /// A long string's text closed early: it holds the closer of its own level, so the string
 /// ended there.
 fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
@@ -155,24 +169,48 @@ fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     if (l.kind != .string) return null;
     var level: usize = 0;
     while (src[l.start + 1 + level] == '=') level += 1;
-    const close = src[l.end - level - 2 .. l.end];
-    const opener = try std.mem.concat(slip.arena, u8, &.{ "[", close[1 .. close.len - 1], "[" });
+    const delim_len = level + 2;
+    if (l.end < l.start + 2 * delim_len or l.end > src.len) return null;
+    const opener = src[l.start .. l.start + delim_len];
+    const close = src[l.end - delim_len .. l.end];
+    const l_body = src[l.start + delim_len .. l.end - delim_len];
+    const nested_openers = if (level >= 1) count_non_overlapping(l_body, opener) else 0;
+    const has_nested = nested_openers > 0;
+    var open_count: usize = nested_openers;
+
     var from: usize = l.end;
-    for (0..CLOSERS_MAX) |_| {
-        const c = std.mem.find(u8, src[from..], close) orelse return null;
+    var tried: u32 = 0;
+    while (from < src.len and tried < CLOSERS_MAX) {
+        const next_close_rel = std.mem.find(u8, src[from..], close) orelse return null;
+        const next_open_rel = std.mem.find(u8, src[from..], opener);
+        if (next_open_rel != null and next_open_rel.? < next_close_rel) {
+            if (!has_nested) return null;
+            open_count += 1;
+            from += next_open_rel.? + opener.len;
+            continue;
+        }
+        const pos = from + next_close_rel;
+        const end = pos + close.len;
+        from = end;
+
+        if (has_nested and open_count > 1) {
+            open_count -= 1;
+            continue;
+        }
+        if (has_nested and open_count == 1) {
+            open_count = 0;
+        }
+        tried += 1;
         // the error is past the text the string could mean
-        if (slip.at.start > from + c) return null;
-        // that closer belongs to code: it closes a long string opened after this one, or (]])
-        // index brackets
-        const after = src[l.end .. from + c];
-        if (std.mem.find(u8, after, opener) != null) return null;
+        if (slip.at.start > pos) continue;
+        // for [[...]], that closer belongs to index brackets
+        const after = src[l.end..pos];
         if (level == 0 and std.mem.countScalar(u8, after, '[') > std.mem.countScalar(
             u8,
             after,
             ']',
         )) return null;
-        const end = from + c + close.len;
-        const body = src[l.start + level + 2 .. end - close.len];
+        const body = src[l.start + delim_len .. pos];
         const up = try long_eq(slip.arena, body, level + 1);
         const early = l.line + @as(
             i32,
@@ -181,11 +219,10 @@ fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         const text = try slip.arena.print(
             "line {d}: the {s} string of line {d} ends at the {s} on line {d}, which its own " ++
                 "text holds: open and close it one level up, [{s}[ ... ]{s}]",
-            .{ slip.at.line, src[l.start .. l.start + level + 2], l.line, close, early, up, up },
+            .{ slip.at.line, opener, l.line, close, early, up, up },
         );
         const with = try slip.arena.print("[{s}[{s}]{s}]", .{ up, body, up });
         if (try fixed(slip, l.start, end, with, text)) |proven| return proven;
-        from = end;
     }
     return null;
 }
@@ -889,4 +926,34 @@ test "codemode slip: runtime_hint rewrites len(x), null, and None on 1 line" {
         "[string \"codemode\"]:1: attempt to call a nil value (global 'foo')",
     );
     try testing.expectEqualStrings("", unrelated);
+}
+
+test "codemode slip: long_slip handles leaked unbalanced closer and nested long strings" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (a) Early-closed [=[...]=] with leaked unbalanced } before syntax error.
+    const leaked_brace =
+        "edit{path=\"a.zig\", lines={1,5}, replace=[=[\n" ++
+        "const a = [=[ x ]=];\n" ++
+        "}\n" ++
+        "};\n" ++
+        "const b = 1;\n" ++
+        "]=]}";
+    const h_brace = try hint(arena, leaked_brace);
+    try testing.expectEqualStrings(
+        "line 4: the [=[ string of line 1 ends at the ]=] on line 2, which its own text " ++
+            "holds: open and close it one level up, [==[ ... ]==]",
+        h_brace,
+    );
+
+    // (b) Payload containing multiple nested [=[...]=] blocks yields the exact [==[ ... ]==] hint.
+    const nested = "local s = [=[ a [=[ b ]=] c [=[ d ]=] e ]=]\nreturn s";
+    const h_nested = try hint(arena, nested);
+    try testing.expectEqualStrings(
+        "line 1: the [=[ string of line 1 ends at the ]=] on line 1, which its own text " ++
+            "holds: open and close it one level up, [==[ ... ]==]",
+        h_nested,
+    );
 }

@@ -920,6 +920,7 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
+        try testing.expect(std.mem.find(u8, desc, "[==[") != null);
         try testing.expect(std.mem.find(u8, desc, "MUST") == null);
         try testing.expect(std.mem.find(u8, desc, "CRITICAL") == null);
     }

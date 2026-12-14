@@ -349,7 +349,8 @@ const SEARCH_LEAN_POST =
     "Lua: .. and table.concat join numbers/booleans/results directly (never tostring(); " ++
     "nil in .. gives [err#N]); results always have non-nil text/tail and rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`, pass r directly to text(r) or ..); " ++
-    "[=[...]=], fmt(\"%s %d %v\", ...), re.* (RE2), string.* (Lua patterns), " ++
+    "[=[...]=] ([==[...]==] if text holds ]=] or [=[; avoid [[...]] around ]]), " ++
+    "fmt(\"%s %d %v\", ...), re.* (RE2), string.* (Lua patterns), " ++
     "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++
     "help(\"topic\") for more.\n\n" ++
     "Combos:\n";
@@ -634,7 +635,8 @@ pub const DIRECT_CORE_EDIT =
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
     "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
-    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); [=[...]=].";
+    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); " ++
+    "[=[...]=] ([==[...]==] if text has ]=]/[=[; avoid [[...]] on ]]).";
 
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
@@ -650,7 +652,8 @@ pub const DIRECT_CORE_RO =
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(builds/scripts ONLY; no git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/node/rb/pl)\n" ++
     "Lua: .. & table.concat join nums/bools/results (never tostring()); non-nil " ++
-    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); [=[...]=].";
+    "text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; use text(r)/`.. r`); " ++
+    "[=[...]=] ([==[...]==] if text has ]=]/[=[; avoid [[...]] on ]]).";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
     "help(\"topic\")/signature(\"name\") for db, http, mcp, expect, lessons.";

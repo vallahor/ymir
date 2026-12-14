@@ -183,7 +183,7 @@ fn closer_of_bracket(kind: Lexer.Tk) Lexer.Tk {
 }
 
 /// Scans tokens before `at_start` and returns the last long string of level >= 1 (`[=[`, `[==[`,
-/// ...), or null if none exists or an unmatched closing bracket occurred before `at_start`.
+/// ...), or null if none exists before `at_start` (or before an unmatched closing bracket).
 fn last_long_string_before(
     gpa: Allocator,
     scratch: Allocator,
@@ -209,6 +209,7 @@ fn last_long_string_before(
             if (open.items.len == 0 or
                 closer_of_bracket(open.items[open.items.len - 1]) != t.kind)
             {
+                if (nested_long != null or last_long != null) break;
                 return null;
             }
             _ = open.pop();
@@ -285,20 +286,25 @@ pub fn long_early_close(
         const at = stack.pop().?;
         if (parses == LONG_PARSES_MAX) return null;
         parses += 1;
-        const err_tok = switch (try early_parse_of(gpa, at.source)) {
+        const err_start: usize = switch (try early_parse_of(gpa, at.source)) {
             .ok => {
                 if (found != null) return null;
                 found = at;
                 continue;
             },
-            .unfinished_long, .other => continue,
-            .syntax => |tok| tok,
+            .other => continue,
+            .syntax => |tok| tok.start,
+            .unfinished_long => blk: {
+                const open = try hint.long_unfinished(scratch, at.source) orelse continue;
+                if (open.comment) continue;
+                break :blk open.open;
+            },
         };
         if (at.depth >= LONG_REPAIRS_MAX) continue;
-        if (at.depth > 0 and err_tok.start < at.min_err_start) continue;
+        if (at.depth > 0 and err_start < at.min_err_start) continue;
 
         const s = at.source;
-        const l = try last_long_string_before(gpa, scratch, s, err_tok.start) orelse continue;
+        const l = try last_long_string_before(gpa, scratch, s, err_start) orelse continue;
         const level = long_level(s, l.start) orelse continue;
         if (level == 0) continue;
         const delim_len = level + 2;
@@ -334,7 +340,7 @@ pub fn long_early_close(
                 open_count = 0;
             }
             tried += 1;
-            if (err_tok.start > pos) continue;
+            if (err_start > pos) continue;
 
             const body = s[l.start + delim_len .. pos];
             const up = try safe_long_eq(scratch, body, level + 1);
@@ -375,6 +381,29 @@ pub fn long_early_close(
         .source = try arena.dupe(u8, fix.source),
         .note = try arena.dupe(u8, fix.note),
     };
+}
+
+/// Repairs broken long strings: tries `long_closers` first on unfinished long strings, then falls
+/// back to `long_early_close` for early-closed delimiters.
+pub fn long_strings(
+    gpa: Allocator,
+    arena: Allocator,
+    source: []const u8,
+    message: []const u8,
+) Allocator.Error!?struct { fixed: Repaired, label: []const u8 } {
+    if (std.mem.find(u8, message, "unfinished long string") != null) {
+        if (try long_closers(gpa, arena, source)) |fixed| {
+            return .{ .fixed = fixed, .label = "long string closers" };
+        }
+        if (try long_early_close(gpa, arena, source)) |fixed| {
+            return .{ .fixed = fixed, .label = "long string delimiters" };
+        }
+        return null;
+    }
+    if (try long_early_close(gpa, arena, source)) |fixed| {
+        return .{ .fixed = fixed, .label = "long string delimiters" };
+    }
+    return null;
 }
 
 /// The level of the long bracket `[=*[` at `i`, or null.
@@ -672,5 +701,66 @@ test "codemode repair: early-closed long string refuses when ambiguous, separate
     try testing.expect(
         try long_early_close(testing.allocator, arena, "text(run({command=[[cd\n]]'path]]}))") ==
             null,
+    );
+}
+
+test "codemode repair: long_strings repairs leaked unbalanced closer and unfinished opener" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (a) Early-closed [=[...]=] in edit{} with leaked unbalanced } before syntax error.
+    const leaked_brace =
+        "edit{path=\"a.zig\", lines={1,5}, replace=[=[\n" ++
+        "const a = [=[ x ]=];\n" ++
+        "}\n" ++
+        "};\n" ++
+        "const b = 1;\n" ++
+        "]=]}";
+    const fixed_brace = (try long_strings(
+        testing.allocator,
+        arena,
+        leaked_brace,
+        "syntax error near '}'",
+    )).?;
+    try testing.expectEqualStrings("long string delimiters", fixed_brace.label);
+    try testing.expectEqualStrings(
+        "edit{path=\"a.zig\", lines={1,5}, replace=[==[\n" ++
+            "const a = [=[ x ]=];\n" ++
+            "}\n" ++
+            "};\n" ++
+            "const b = 1;\n" ++
+            "]==]}",
+        fixed_brace.fixed.source,
+    );
+
+    // (b) Early-closed [=[...]=] whose leaked payload exposes an unclosed long opener
+    // (producing "unfinished long string" where long_closers cannot disambiguate).
+    const leaked_open =
+        "local s = [=[\n" ++
+        "local a = [=[ ok ]=]\n" ++
+        "local b = [==[ inner [=[ x ]=]\n" ++
+        "]=]\n" ++
+        "return s";
+    const fixed_open = (try long_strings(
+        testing.allocator,
+        arena,
+        leaked_open,
+        "[string \"codemode\"]:3: unfinished long string (starting at line 3) near <eof>",
+    )).?;
+    try testing.expectEqualStrings("long string delimiters", fixed_open.label);
+    try testing.expectEqualStrings(
+        "local s = [==[\n" ++
+            "local a = [=[ ok ]=]\n" ++
+            "local b = [==[ inner [=[ x ]=]\n" ++
+            "]==]\n" ++
+            "return s",
+        fixed_open.fixed.source,
+    );
+
+    // (c) Ambiguous case stays null through long_strings.
+    const ambig = "local s = [=[ a ]=] + ]=]\nlocal x = 1 -- ]=]\n";
+    try testing.expect(
+        try long_strings(testing.allocator, arena, ambig, "syntax error near ']'") == null,
     );
 }
