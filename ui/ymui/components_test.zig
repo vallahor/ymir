@@ -1299,3 +1299,155 @@ test "components: Clipboard records as Clipboard.draw and a click copies its val
         try std.testing.expectEqualStrings("src/a.zig", new_t.clipboard_text());
     }
 }
+
+fn rect_clip(box: metrics.Rect, clip: metrics.Rect) metrics.Rect {
+    const right = @min(box.x + box.width, clip.x + clip.width);
+    const bottom = @min(box.y + box.height, clip.y + clip.height);
+    const x = @max(box.x, clip.x);
+    const y = @max(box.y, clip.y);
+    return .{ .x = x, .y = y, .width = @max(0, right - x), .height = @max(0, bottom - y) };
+}
+
+fn painted_rect(ctx: *const Context, box: metrics.Rect) error{NotPainted}!metrics.Rect {
+    var stack: [32]metrics.Rect = undefined;
+    var depth: usize = 0;
+    for (ctx.commands.items) |cmd| switch (cmd.kind) {
+        .scissor_start => {
+            if (depth == stack.len) return error.NotPainted;
+            stack[depth] = if (depth > 0) rect_clip(cmd.box, stack[depth - 1]) else cmd.box;
+            depth += 1;
+        },
+        .scissor_end => depth -|= 1,
+        .rectangle => {
+            if (!std.meta.eql(cmd.box, box)) continue;
+            return if (depth > 0) rect_clip(box, stack[depth - 1]) else box;
+        },
+        else => {},
+    };
+    return error.NotPainted;
+}
+
+test "components: ScrollArea tracks stay inside bounds without overlapping content or status bar" {
+    const ScrollArea = components.ScrollArea;
+    const View = struct {
+        pub fn render(_: *@This(), _: *Window, _: *elements.Cx(@This())) Element {
+            const inner = ScrollArea.new(.{
+                .height = .{ .fixed = 96 },
+                .content_size = .{ .width = 360, .height = 240 },
+                .horizontal_tag = "inner_hbar",
+                .vertical_tag = "inner_vbar",
+            }).tag("inner_area").child(
+                div().tag("inner_content").w(.{ .fixed = 360 }).h(.{ .fixed = 240 }),
+            );
+            const outer = div().tag("outer_scroll").flex_col().w(.{ .fixed = 200 })
+                .h(.{ .fixed = 120 }).overflow_y_scroll()
+                .child(div().w(.grow).h(.{ .fixed = 60 }))
+                .child(inner)
+                .child(div().w(.grow).h(.{ .fixed = 120 }));
+            return div().flex_col().size_full()
+                .child(outer)
+                .child(div().tag("status_bar").w(.grow).h(.{ .fixed = 24 }).bg(.surface));
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    const outer = ctx.box_of(ctx.find_tag("outer_scroll").?).?;
+    const area = ctx.box_of(ctx.find_tag("inner_area").?).?;
+    const vbar = ctx.box_of(ctx.find_tag("inner_vbar").?).?;
+    const hbar = ctx.box_of(ctx.find_tag("inner_hbar").?).?;
+    const content_target = ctx.target_of(ctx.find_tag("inner_content").?).?;
+    const content_clip = content_target.clip.?;
+    const status = ctx.box_of(ctx.find_tag("status_bar").?).?;
+
+    // Both tracks stay strictly inside ScrollArea bounds and leave the bottom-right corner empty.
+    try expect(vbar.x >= area.x and vbar.x + vbar.width <= area.x + area.width);
+    try expect(vbar.y >= area.y and vbar.y + vbar.height <= area.y + area.height);
+    try expect(hbar.x >= area.x and hbar.x + hbar.width <= area.x + area.width);
+    try expect(hbar.y >= area.y and hbar.y + hbar.height <= area.y + area.height);
+    try expect(hbar.x + hbar.width <= vbar.x);
+    try expect(vbar.y + vbar.height <= hbar.y);
+
+    // Content clip never overlaps either scrollbar track.
+    try expect(content_clip.x + content_clip.width <= vbar.x);
+    try expect(content_clip.y + content_clip.height <= hbar.y);
+
+    // Painted tracks stay clipped inside the outer viewport and never overlap the status bar.
+    const painted_v = try painted_rect(ctx, vbar);
+    try expect(painted_v.width > 0 and painted_v.height > 0);
+    try expect(painted_v.x >= content_clip.x + content_clip.width);
+    try expect(painted_v.y + painted_v.height <= outer.y + outer.height);
+    try expect(painted_v.y + painted_v.height <= status.y);
+    const painted_h = try painted_rect(ctx, hbar);
+    try expect_equal(@as(f32, 0), painted_h.height);
+}
+
+test "components: ScrollArea inside overflow_y_scroll chains wheel at top and bottom boundaries" {
+    const ScrollArea = components.ScrollArea;
+    const View = struct {
+        pub fn render(_: *@This(), _: *Window, _: *elements.Cx(@This())) Element {
+            const inner = ScrollArea.new(.{
+                .width = .{ .fixed = 160 },
+                .height = .{ .fixed = 60 },
+                .content_size = .{ .width = 140, .height = 200 },
+            }).tag("inner_area").child(
+                div().tag("inner_marker").w(.{ .fixed = 140 }).h(.{ .fixed = 20 }),
+            );
+            const outer = div().tag("outer_scroll").flex_col().w(.{ .fixed = 200 })
+                .h(.{ .fixed = 120 }).overflow_y_scroll()
+                .child(div().tag("outer_top").w(.grow).h(.{ .fixed = 40 }))
+                .child(inner);
+            for (0..10) |i| {
+                _ = outer.child(div().key(i).w(.grow).h(.{ .fixed = 20 }));
+            }
+            return outer;
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var view: View = .{};
+    const root: elements.Root(View) = .{ .view = &view };
+    _ = try t.settle(ctx, root);
+
+    // Move outer down from top so upward chaining is observable.
+    const top_pt = ctx.box_of(ctx.find_tag("outer_top").?).?.center();
+    const top_y0 = ctx.box_of(ctx.find_tag("outer_top").?).?.y;
+    try t.push(.{ .wheel = .{ .position = top_pt, .delta = .{ .x = 0, .y = 1 } } });
+    _ = try t.settle(ctx, root);
+    const top_y1 = ctx.box_of(ctx.find_tag("outer_top").?).?.y;
+    try expect(top_y1 < top_y0);
+
+    // Inner is at top: wheel UP over inner chains to outer.
+    const inner_pt = ctx.box_of(ctx.find_tag("inner_area").?).?.center();
+    const inner_y0 = ctx.box_of(ctx.find_tag("inner_marker").?).?.y;
+    try t.push(.{ .wheel = .{ .position = inner_pt, .delta = .{ .x = 0, .y = -1 } } });
+    _ = try t.settle(ctx, root);
+    const top_y2 = ctx.box_of(ctx.find_tag("outer_top").?).?.y;
+    try expect(top_y2 > top_y1);
+
+    // Mid-range wheel DOWN stays in inner; outer stays fixed.
+    const inner_pt2 = ctx.box_of(ctx.find_tag("inner_area").?).?.center();
+    const inner_y_before = ctx.box_of(ctx.find_tag("inner_marker").?).?.y;
+    try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try t.settle(ctx, root);
+    try expect(ctx.box_of(ctx.find_tag("inner_marker").?).?.y < inner_y_before);
+    try expect_equal(top_y2, ctx.box_of(ctx.find_tag("outer_top").?).?.y);
+
+    // Scroll inner to bottom; outer stays fixed while inner reaches its limit.
+    try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 20 } } });
+    _ = try t.settle(ctx, root);
+    try expect_equal(top_y2, ctx.box_of(ctx.find_tag("outer_top").?).?.y);
+    try expect(ctx.box_of(ctx.find_tag("inner_marker").?).?.y < inner_y0);
+
+    // Inner is at bottom: wheel DOWN over inner chains to outer.
+    try t.push(.{ .wheel = .{ .position = inner_pt2, .delta = .{ .x = 0, .y = 2 } } });
+    _ = try t.settle(ctx, root);
+    try expect(ctx.box_of(ctx.find_tag("outer_top").?).?.y < top_y2);
+}

@@ -189,22 +189,24 @@ pub const VerticalBar = struct {
         const track = Track.of(ctx, track_box, bar);
         if (track.thumb <= 0) return;
         const y = track_top + track.thumb_y(bar);
+        const grab_w = @min(VBAR_W * scale, parent_box.width);
         var grab_decl = element.box_declaration(ctx, .{
-            .width = .{ .fixed = VBAR_W * scale },
+            .width = .{ .fixed = grab_w },
             .height = .{ .fixed = track.thumb },
         });
         grab_decl.floating = .{
             .attach_to = .parent,
             .clip_to = .attached_parent,
-            .offset = .{ .x = parent_box.width - VBAR_W * scale, .y = y },
+            .offset = .{ .x = @max(0, parent_box.width - grab_w), .y = y },
         };
         try ctx.open(id, grab_decl, .{ .tag = try ctx.add_tag(id, tag) });
         ctx.close();
         const thumb_id = try ctx.make_id(@src(), .{ .number = @backingInt(id) });
         const color: @import("command.zig").ColorToken = if (lit) .text else .muted;
         const alpha: u8 = if (lit) 220 else 150;
+        const thumb_w = @min(VBAR_THUMB * scale, parent_box.width);
         var decl = element.box_declaration(ctx, .{
-            .width = .{ .fixed = VBAR_THUMB * scale },
+            .width = .{ .fixed = thumb_w },
             .height = .{ .fixed = track.thumb },
             .fill = color,
             .radius = .pill,
@@ -212,7 +214,10 @@ pub const VerticalBar = struct {
         decl.floating = .{
             .attach_to = .parent,
             .clip_to = .attached_parent,
-            .offset = .{ .x = parent_box.width - (VBAR_THUMB + VBAR_RIGHT_INSET) * scale, .y = y },
+            .offset = .{
+                .x = @max(0, parent_box.width - (VBAR_THUMB + VBAR_RIGHT_INSET) * scale),
+                .y = y,
+            },
             .pointer_capture_mode = .passthrough,
         };
         var fill = ctx.options.theme.rgba(color);

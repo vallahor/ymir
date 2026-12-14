@@ -45,7 +45,12 @@ const AxisState = struct {
     remainder: f32 = 0,
     grab: f32 = 0,
 };
-const State = struct { horizontal: AxisState = .{}, vertical: AxisState = .{} };
+const State = struct {
+    horizontal: AxisState = .{},
+    vertical: AxisState = .{},
+    last_size: metrics.Size = .{ .width = -1, .height = -1 },
+    last_viewport: metrics.Size = .{ .width = -1, .height = -1 },
+};
 const Bar = struct {
     axis: Axis,
     track: f32,
@@ -118,8 +123,10 @@ fn open(ctx: *Context, src: SourceLocation, id: Id, options: Options) Error!View
     const need_vertical = size.height > height;
     const horizontal = need_horizontal or (need_vertical and size.width > width - thickness);
     const vertical = need_vertical or (need_horizontal and size.height > height - thickness);
-    const view_width = @max(0, width - (if (vertical) thickness else 0));
-    const view_height = @max(0, height - (if (horizontal) thickness else 0));
+    const v_thickness = if (vertical) @min(thickness, width) else 0;
+    const h_thickness = if (horizontal) @min(thickness, height) else 0;
+    const view_width = @max(0, width - v_thickness);
+    const view_height = @max(0, height - h_thickness);
     const bars: Bars = .{
         Bar.init(.horizontal, view_width, size.width, thickness),
         Bar.init(.vertical, view_height, size.height, thickness),
@@ -130,7 +137,20 @@ fn open(ctx: *Context, src: SourceLocation, id: Id, options: Options) Error!View
         .click = false,
         .tab_index = options.tab_index,
     });
-    if (old == null) ctx.refresh(src);
+    const viewport = ctx.metrics.size;
+    if (old == null or
+        old.?.width != state.last_size.width or
+        old.?.height != state.last_size.height or
+        viewport.width != state.last_viewport.width or
+        viewport.height != state.last_viewport.height)
+    {
+        state.last_size = if (old) |box|
+            .{ .width = box.width, .height = box.height }
+        else
+            .{ .width = width, .height = height };
+        state.last_viewport = viewport;
+        ctx.refresh(src);
+    }
     const before: metrics.Point = .{ .x = state.horizontal.offset, .y = state.vertical.offset };
     clamp_axis(&state.horizontal, bars[0].limit, cell);
     clamp_axis(&state.vertical, bars[1].limit, cell);
@@ -168,12 +188,12 @@ fn open(ctx: *Context, src: SourceLocation, id: Id, options: Options) Error!View
     // Tracks attach to the edges, outside the content clip.
     if (vertical) try draw_track(ctx, vertical_id, bars[1], state.vertical, .{
         .tag = options.vertical_tag,
-        .thickness = thickness,
+        .thickness = v_thickness,
         .ring = hit.ring,
     });
     if (horizontal) try draw_track(ctx, horizontal_id, bars[0], state.horizontal, .{
         .tag = options.horizontal_tag,
-        .thickness = thickness,
+        .thickness = h_thickness,
         .ring = hit.ring,
     });
     const clip_id = try ctx.make_id(@src(), .none);
@@ -284,11 +304,12 @@ fn read_events(
         }
     }
 }
-
 fn wheel_axis(state: *AxisState, limit: f32, delta: f32, line: f32, cell: bool) bool {
     if (!std.math.isFinite(delta) or delta == 0) return false;
-    if (delta < 0 and state.offset == 0) return false;
-    if (delta > 0 and state.offset == limit) return false;
+    if (limit <= 0 or (delta < 0 and state.offset <= 0) or (delta > 0 and state.offset >= limit)) {
+        state.remainder = 0;
+        return false;
+    }
     const rows: f32 = @floatFromInt(scroll.wheel_rows(&state.remainder, delta));
     state.offset += line * rows;
     const position = state.offset;
@@ -358,6 +379,8 @@ fn draw_track(
         .height = .{ .fixed = if (vertical) bar.track else options.thickness },
         .direction = if (vertical) .column else .row,
         .fill = .surface,
+        .clip_x = true,
+        .clip_y = true,
     };
     var decl = element.box_declaration(ctx, layout);
     decl.floating = .{
@@ -372,8 +395,10 @@ fn draw_track(
     const tag = try ctx.add_tag(id, options.tag);
     try ctx.open(id, decl, .{ .color = .surface, .tag = tag });
     defer ctx.close();
-    const start = if (cell) @round(bar.start(state.offset)) else bar.start(state.offset);
-    const thumb = if (cell) @round(bar.thumb) else bar.thumb;
+    const raw_thumb = if (cell) @round(bar.thumb) else bar.thumb;
+    const thumb = std.math.clamp(raw_thumb, 0, bar.track);
+    const raw_start = if (cell) @round(bar.start(state.offset)) else bar.start(state.offset);
+    const start = std.math.clamp(raw_start, 0, @max(0, bar.track - thumb));
     _ = try element.box_begin(ctx, @src(), .{
         .width = if (vertical) .grow else .{ .fixed = start },
         .height = if (vertical) .{ .fixed = start } else .grow,
