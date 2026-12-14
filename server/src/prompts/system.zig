@@ -41,10 +41,13 @@ const ROUTING_REST =
 const GUARD_EDIT =
     "- Read before editing; keep diffs surgical with no speculative code or test-only hooks; " ++
     "leave unrelated dirty files untouched.\n" ++
-    "- Check edited code before builds/tests. Iterate with check{}; run targeted tests once " ++
-    "after the last edit (full suite at integration); report only checks actually run and " ++
-    "state what was not checked. Do not undo a working fix to watch its test fail; if proof " ++
-    "is needed, run the new test before the fix.\n";
+    "- Check edited code before builds/tests. Iterate with check{} only; never run tests " ++
+    "between intermediate edits or in every script; run narrow affected tests at most once " ++
+    "after the last edit (skip tests for docs/copy-only changes; full suite at integration). " ++
+    "Default to no new tests when existing tests cover the path or the change is copy/docs/" ++
+    "refactor; add a test only for silent-break invariants or real bug regressions. Report " ++
+    "only checks actually run and state what was not checked. Do not undo a working fix to " ++
+    "watch its test fail; if proof is needed, run the new test before the fix.\n";
 const GUARD_READ =
     "- Leave project files unchanged; report only checks actually run and state what was " ++
     "not checked.\n";

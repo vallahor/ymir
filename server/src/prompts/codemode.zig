@@ -88,7 +88,8 @@ const WHEN_RW =
     WHEN_READS ++
     "  change lines you read -> edit{path, lines={a,b}, replace=...} (no old text)\n" ++
     "  one change in many files -> edit{glob, steps={...}, expect=N} (one pass per file)\n" ++
-    "  verify -> local ok, report = check{paths={p}}; tests{} once after the last edit\n" ++
+    "  verify -> check{paths={p}} while editing; narrow tests{names={...}} at most once after " ++
+    "the last edit (skip for docs/copy)\n" ++
     "  a script stopped -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
 /// The same for read-only roles.
 const WHEN_RO =
@@ -163,7 +164,7 @@ const WHEN_LEAN_RW =
     "  multi-file edit -> edit{glob|paths|qid, steps={...}, expect=N}; write{path, content}\n" ++
     "  git / GitHub -> git{} / git.<verb>{} (add, commit, push, status, diff, log, ...), " ++
     "pr{}, issue{} (not git/gh in run{})\n" ++
-    "  verify -> local ok, report = check{paths={p}}; tests{} once after the last edit\n" ++
+    "  verify -> check{paths={p}} while editing; narrow tests{} once at end (skip docs/copy)\n" ++
     "  stopped script -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
 const WHEN_LEAN_RO =
     "When -> tool:\n" ++
