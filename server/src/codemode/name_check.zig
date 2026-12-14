@@ -180,7 +180,6 @@ const SingleReturn = enum {
     lesson,
     ask_user,
     msg,
-    wait,
 
     fn is_string(self: SingleReturn) bool {
         return switch (self) {

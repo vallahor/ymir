@@ -692,10 +692,16 @@ pub fn set_index(ev: *Eval, t: Value, k: Value, v: Value, site: ?Site) Error!voi
 fn env_cell(ev: *Eval) CellId {
     const f = @backingInt(ev.cs.func);
     const c = &ev.codes.items[@backingInt(ev.o.funcs.items(.code)[f])];
-    const p = eval_ast.proto_of(c, ev.o.funcs.items(.proto)[f]);
+    const proto = ev.o.funcs.items(.proto)[f];
+    const p = eval_ast.proto_of(c, proto);
     const descs = c.tree.upvals.items[p.upvals.start..][0..p.upvals.len];
     for (descs, 0..) |u, i| {
         if (u.name == c.name_env) return ev.o.funcs.items(.upvals)[f][i];
+    }
+    // A streamed main chunk flushes proto upvals at chunk_close; its slot 0 is always _ENV.
+    if (proto == c.tree.main and descs.len == 0) {
+        const uvs = ev.o.funcs.items(.upvals)[f];
+        if (uvs.len > 0) return uvs[0];
     }
     return .none;
 }

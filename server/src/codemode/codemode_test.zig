@@ -602,7 +602,8 @@ test "codemode: signature names a listed tool; an unknown tool raises the discov
         // Case 56: read is listed here. A miss still has no position or excerpt.
         .{
             .source = "return signature('read'):match('^[^|]+')",
-            .text = "read{path?:string, lines?:boolean",
+            .text = "read{paths={...}} reads every file in one call (400 lines each); " ++
+                "read{path} whole up to 800 lines. read{path?:string, lines?:boolean",
         },
         .{
             .source = "signature('nope')",
@@ -928,6 +929,7 @@ test "codemode: the skill global calls the skill tool when the catalog has it" {
 
 test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {
     var r: Run = .init();
+    defer r.deinit();
     try r.go(
         \\print(pcall(write, {path="x", fail=true}))
         \\write{path="a.txt", content="1"}
@@ -1055,7 +1057,7 @@ test "codemode: a strict tool with a value that is no table runs with no argumen
     var r: Run = .init();
     defer r.deinit();
     r.fake.tools = &.{.{
-        .name = "read",
+        .name = "look",
         .description = "",
         .schema_json =
         \\{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
@@ -1064,13 +1066,13 @@ test "codemode: a strict tool with a value that is no table runs with no argumen
         .strict = true,
     }};
     // The field check sees only a table or no argument: a numeric argument is ignored.
-    try r.go("print(read(123))", r.opts());
+    try r.go("print(look(123))", r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
-    try testing.expectEqualStrings("read {}", r.fake.calls.items[0]);
-    try r.go("print(read())", r.opts());
+    try testing.expectEqualStrings("look {}", r.fake.calls.items[0]);
+    try r.go("print(look())", r.opts());
     try testing.expectEqualStrings(
-        "[script error]\nread: path is required; fields: path",
+        "[script error]\nlook: path is required; fields: path",
         r.result.text,
     );
 }
@@ -3048,6 +3050,8 @@ test "codemode stream on: a local function before a syntax error ran no code" {
     try testing.expectEqualStrings(
         "[syntax error: no code ran]\n" ++
             "[string \"codemode\"]:4: unexpected symbol near 'in'\n" ++
+            "hint: in is a Lua reserved keyword and cannot be an unquoted table key: " ++
+            "use one_of={...} or quote it as [\"in\"]={...}.\n" ++
             ">    4 | local a, b, c = pcall(search, {in = \"x\"})",
         result.text,
     );
@@ -3654,7 +3658,9 @@ test "codemode streamed run: the name check waits for the end, then stops the ru
             &s,
         );
         const result = try codemode.stream_report(&s, r.arena.allocator(), c.text);
-        try testing.expectEqualStrings(c.want, result.text[0..@min(c.want.len, result.text.len)]);
+        if (!std.mem.startsWith(u8, result.text, c.want)) {
+            try testing.expectEqualStrings(c.want, result.text);
+        }
         try testing.expectEqual(c.calls, r.fake.calls.items.len);
     }
 }
@@ -4471,7 +4477,7 @@ const Searches = struct {
         _: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const searches: *Searches = @ptrCast(@alignCast(context));
-        const failed = std.mem.find(u8, args_json, "\"fail\":true") != null;
+        const failed = std.mem.find(u8, args_json, "\"pattern\":\"fail\"") != null;
         const text = if (std.mem.eql(u8, name, "grep")) "grep ok" else "scout ok";
         try searches.pending.append(testing.allocator, .{ .text = text, .failed = failed });
         return @fromBackingInt(@intCast(searches.pending.items.len - 1));
@@ -4520,15 +4526,14 @@ test "codemode explore: the first grep or scout of a request ends the result wit
     const head = explore_module.HEAD ++ "src/a.zig:1-1 function add_two\n1: pub " ++
         "fn add_two() void {}\n";
     // A failed grep gets no block and leaves it for the next search.
-    try testing.expectEqualStrings(
-        "grep ok",
-        try run(
-            arena,
-            &searches,
-            "text(grep{pattern='x', path='src', max=5, fail=true, expect='any'})",
-            options,
-        ),
+    const failed_grep = try run(
+        arena,
+        &searches,
+        "text(grep{pattern='(', regex=true, path='src', max=5, expect='any'})",
+        options,
     );
+    try testing.expect(std.mem.find(u8, failed_grep, "invalid regex") != null);
+    try testing.expect(std.mem.find(u8, failed_grep, explore_module.HEAD) == null);
     // The first search of the request: the block is appended.
     try testing.expect(
         std.mem.find(
@@ -8375,7 +8380,8 @@ test "first-try: structured run result r.stdout gives clear one-line error namin
         \\assert(res.ok == true and res.exit == 0)
         \\assert(res:find("ok", 1, true) ~= nil)
         \\assert(tostring(res) == res.text)
-        \\return res.stdout
+        \\local k = "stdout"
+        \\return res[k]
     , r.opts());
     try testing.expect(r.result.failed);
     const want_err = "run: structured result has no field 'stdout'; use r.text";

@@ -1852,11 +1852,11 @@ test "codemode helpers: fmt, signature and contract" {
 
         .{
             .source = "return signature('check')",
-            .text = "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = " ++
-                "check{...}. ok:boolean (true when clean), report:string (text), items:{path, " ++
-                "line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] " ++
-                "(symbol: the enclosing definition of an error; source: the checker); " ++
-                "diagnostics do not raise.\n" ++
+            .text = "check{paths?:string[]} -> {ok, report, items, text} (text-printable): " ++
+                "ok:boolean (true when clean), report/text:string, items:{path, line, col?, " ++
+                "severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: " ++
+                "the enclosing definition of an error; source: the checker); diagnostics do " ++
+                "not raise.\n" ++
                 "As data (fields, required ones, return modes): contract(\"check\").",
         },
         .{
@@ -2201,8 +2201,8 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     try testing.expect(std.mem.startsWith(u8, unread_check.text, "[script error]\n" ++
         "line 1: check failed (expected ok); steps{'make'} not run"));
     const read_check, const read_check_calls = try run_once(arena,
-        \\local ok = check('a.zig')
-        \\if not ok then print('bad') end
+        \\local r = check('a.zig')
+        \\if not r.ok then print('bad') end
         \\steps{'make'}
     );
     try testing.expect(!read_check.failed);
@@ -2449,7 +2449,6 @@ test "codemode helpers: agent.status binds through the interface" {
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
     const names = [_][]const u8{
         "wait",
-        "plan",
         "msg",
         "query",
         "changes",
@@ -2461,7 +2460,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "claim",
         "decision",
         "done",
-        "deliver",
         "backlog",
         "branch",
         "request",
@@ -2577,7 +2575,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     );
     try testing.expect(!wf_start.failed);
     try testing.expectEqualStrings(
-        "workflow {\"action\":\"start\",\"code\":\"return 1\",\"inline\":true}",
+        "workflow {\"action\":\"start\",\"code\":\"return 1\"}",
         desk.seen,
     );
     const wf_res = try codemode.run(
@@ -4570,7 +4568,7 @@ test "codemode helpers: claim follows the nested host result" {
         },
         .{
             .source = "assert(claim{paths={'src/a'}}==true); " ++
-                "local ok,o=check{paths={'src/bad.odin'}}; assert(ok==false); text(o)",
+                "local r=check{paths={'src/bad.odin'}}; assert(r.ok==false); text(r.report)",
             .failed = false,
             .text = "src/bad.odin:1:2: [in proc f] error: x",
             .claim_call = "claim {\"action\":\"claim\",\"paths\":[\"src/a\"]}\n",

@@ -134,7 +134,7 @@
             .id = "tools_catalog",
             .group = .server_exec,
             .name = "Built-in tool catalog and code intelligence",
-            .summary = "Tool harness, scout, ripgrep/fff search, LSP, tree-sitter syntax, git, regex.",
+            .summary = "Tool harness, scout, ripgrep/fff search, tree-sitter syntax, git, regex.",
             .review = .none,
             .skill = .zig_lang,
             .test_filter = "scout",
@@ -143,7 +143,6 @@
                 "server/src/harness/",
                 "server/src/scout/",
                 "server/src/search/",
-                "server/src/lsp/",
                 "server/src/syntax/",
                 "server/src/git/",
                 "server/src/regex/",
@@ -245,7 +244,7 @@
             .skill = .zig_lang,
             .test_filter = "ymui",
             .code = .{"ui/ymui/"},
-            .docs = .{"docs/ymui-elements.md", "docs/ymui-kit.md"},
+            .docs = .{ "docs/ymui-elements.md", "docs/ymui-kit.md" },
         },
 
         // --- UI frontends ----------------------------------------------------
@@ -269,7 +268,7 @@
             .skill = .zig_lang,
             .test_filter = "app",
             .code = .{"ui/app/"},
-            .docs = .{"docs/gui.md", "docs/view-state.md"},
+            .docs = .{ "docs/gui.md", "docs/view-state.md" },
         },
         .{
             .id = "gui_client",

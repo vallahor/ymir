@@ -174,26 +174,11 @@ fn stage_inputs(io: Io, project: []const u8) !void {
     for ([_][]const u8{
         "docs/design/round-table.md",
         "docs/subagents.md",
-        "docs/orchestration/lane.md",
-        "docs/orchestration/integrate.md",
         "server/src/codemode/testdata/match_corpus.lua",
         "server/src/codemode/testdata/match_corpus.stock-5.4.8.expected",
         "server/src/codemode/testdata/registry_pilot.lua",
         "server/src/codemode/testdata/registry_pilot.expected",
     }) |path| try Io.Dir.cwd().copyFile(path, dest, path, io, .{ .make_path = true });
-
-    const examples = "docs/orchestration/examples";
-    var src = try Io.Dir.cwd().openDir(io, examples, .{ .iterate = true });
-    defer src.close(io);
-    var out = try dest.createDirPathOpen(io, examples, .{});
-    defer out.close(io);
-    var files = src.iterate();
-    for (0..gate.LIST_MAX) |_| {
-        const entry = try files.next(io) orelse return;
-        if (entry.kind != .file) continue;
-        try src.copyFile(entry.name, out, entry.name, io, .{});
-    }
-    return error.TooManyExamples;
 }
 
 fn expect_header(client: std.zig.Client, tag: Message.Tag) !u32 {

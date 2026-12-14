@@ -216,11 +216,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{"paths"},
         .aliases = &.{"path"},
         .usage = "check{paths={...}}",
-        .returns = "ok:boolean, text:string, items",
+        .returns = "{ok, report, items, text}",
     },
     .tests = .{
         .fields = &.{ "packages", "names", "seconds" },
-        .aliases = &.{ "filter", "only", "run", "filters", "timeout" },
         .usage = "tests{packages?, names?, seconds?}",
         .returns = "{ok, passed, failed, failures, leaks, log, text, ...}",
     },

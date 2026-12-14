@@ -1906,12 +1906,13 @@ test "host work: a client token resolves only its live generation, even after ot
     // skip: requires POSIX (not supported on Windows).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
+    defer t.destroy();
     const first = try t.open_client(0);
     const second = try t.open_client(1);
+    t.clients[0].id = 1;
     t.clients[1].id = 2;
     const table = try testing.allocator.alloc(host.Client, 1002);
     defer testing.allocator.free(table);
-    // The loop assigns slots from fixed storage. Other clients cannot move a live slot.
     @memcpy(table[0..2], &t.clients);
     {
         t.h.clients = table;

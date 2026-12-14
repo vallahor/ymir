@@ -1957,6 +1957,7 @@ pub fn panel_strip(
                         var tree = elements.open(ctx);
                         defer tree.close();
                         try tree.lower(ctx, Tab.new(label, .{
+                            .active = terminals != null and terminals.?.selected == tid,
                             .pinned = entry.pinned,
                             .close_tag = "terminal_close",
                             .join = if (i == 0) .flush_left else .curved,

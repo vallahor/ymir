@@ -227,13 +227,12 @@ test "app pointer: a press gives the keys to the pane under it" {
     try screen.t.click(try Testing.center_of(screen.ctx, "prompt"));
     try screen.settle();
     try testing.expectEqual(.composer, screen.app.focus);
-    // The sidebar's title line: the pane, not a session row.
+    // Empty space in the sidebar pane: not the search button or a session row.
     const sidebar = try screen.box("sidebar");
-    try screen.t.click(.{ .x = sidebar.x + 1.5, .y = sidebar.y + 0.5 });
+    try screen.t.click(.{ .x = sidebar.x + 1.5, .y = sidebar.y + sidebar.height - 0.5 });
     try screen.settle();
     try testing.expectEqual(.sidebar, screen.app.focus);
     try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
-    // A press on a session row opens it; the composer takes the keys.
     try screen.t.click_tag(screen.ctx, "session_0");
     try screen.settle();
     try testing.expectEqual(app_file.Intent{ .open = 0 }, screen.app.take_intent());
