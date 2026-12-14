@@ -612,30 +612,34 @@ pub const WORKFLOW_GUIDE =
     \\return w.runs[1].result .. "; " .. w.runs[2].result
     ;
 
-/// Direct variant (`PromptVariant.direct`): compact 2-line intro, 3 high-leverage patterns,
-/// Core 7 signatures only, 1-line JIT discovery pointer, and compact role tails.
+/// Direct variant (`PromptVariant.direct`): compact intro, fill-in-the-blank turn-saving
+/// recipes, Core 7 signatures, 1-line JIT discovery pointer, and compact role tails.
 pub const DIRECT_INTRO =
     "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; use text()/print()/return to " ++
     "emit output).\n" ++
     "Reads parallelize automatically; effects run in order, stop on error, and are not " ++
-    "rolled back.";
+    "rolled back. Minimize turns: 1 call for a known edit, <=2 calls for multi-file work.";
 
 pub const DIRECT_PATTERNS_EDIT =
-    "\nPatterns:\n" ++
-    "- Gather+Filter in 1 call: batch read{paths={...}}/grep{}/query{}, filter in Lua, emit " ++
-    "concise text().\n" ++
-    "- Multi-Edit+Check in 1 call: read lines, apply edit{}/edits={...}, then local ok, rep = " ++
-    "check{paths={p}}; text(rep).\n" ++
-    "- Recover without replaying writes: patch a stopped script with resume{run=\"rN\", ...}.";
+    "\nRecipes (fill in and run in 1 call):\n" ++
+    "- Locate+Read (never guess paths): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
+    "text(read{paths=g.qid}) -- or query{from=\"files\", where={path={contains=\"name\"}}}.\n" ++
+    "- Known-file Read+Edit: local r = read{path=p}; edit{path=p, lines={a,b}, " ++
+    "replace=\"...\"}; -- or edits={{lines={a,b}, replace=\"...\"}, ...}.\n" ++
+    "- Confident Edit+Verify (lines already in context, or fresh from check{}/lint/compiler " ++
+    "error -> pass seen=true, do not re-read): edit{path=p, lines={a,b}, replace=\"...\", " ++
+    "seen=true}; local ok, rep = check{paths={p}}; text(rep) -- skip check{} on docs/copy.\n" ++
+    "- Multi-file Replace+Test: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
+    "with=\"new\"}}, expect=N}; local r = run{cmd=\"...\", expect=\"any\"}; text(r.tail).\n" ++
+    "- Recover stopped script without replaying writes: resume{run=\"rN\", ...}.";
 
 pub const DIRECT_PATTERNS_RO =
-    "\nPatterns:\n" ++
-    "- Gather+Filter in 1 call: batch read{paths={...}}/grep{}/query{}, filter in Lua, emit " ++
-    "concise text().\n" ++
-    "- Pipe search into read: local g = grep{pattern=\"foo\", path=\"src\"}; " ++
-    "text(read{paths=g.qid}).\n" ++
-    "- Recover a paused wait or stopped read script with resume{run=\"rN\"} or " ++
-    "continue{run=\"rN\"}.";
+    "\nRecipes (fill in and run in 1 call):\n" ++
+    "- Locate+Read (never guess paths): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
+    "text(read{paths=g.qid}) -- or query{from=\"files\", where={path={contains=\"name\"}}}.\n" ++
+    "- Batch Read+Filter: local r = read{paths={\"a.zig\",\"b.zig\"}}; filter in Lua and " ++
+    "emit concise text().\n" ++
+    "- Recover a stopped read script: resume{run=\"rN\"}.";
 
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
@@ -644,14 +648,16 @@ pub const DIRECT_CORE_EDIT =
     "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
     "{rows,paths,qid,total,text}\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
-    "limit?} -> {rows,count,qid,text}\n" ++
-    "- edit{path, lines={a,b}|line=N, replace|before|after, edits?, seen?} | " ++
-    "edit{glob|paths|qid, steps={{find,with,regex?}}, expect=N}\n" ++
+    "limit?} -> {rows,count,qid,text} (files column is path, not name)\n" ++
+    "- edit (2 separate modes, never mix lines/line with steps/find/with): " ++
+    "positional edit{path, lines={a,b}|line=N, replace|before|after, edits?, seen?} OR " ++
+    "replace edit{path|glob|paths|qid, steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, branch, switch, " ++
     "restore, reset)\n" ++
-    "- check{paths?={...}} -> ok, report, items; run{cmd, timeout?, expect?=\"any\"} -> " ++
-    "{ok,exit,text,tail,ms} (builds/scripts only; Lua uses .. and [=[...]=])";
+    "- local ok, rep, items = check{paths?={...}}\n" ++
+    "- local r = run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "(builds/tests only; Lua uses .. and [=[...]=])";
 
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
@@ -660,41 +666,41 @@ pub const DIRECT_CORE_RO =
     "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
     "{rows,paths,qid,total,text}\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
-    "limit?} -> {rows,count,qid,text}\n" ++
+    "limit?} -> {rows,count,qid,text} (files column is path, not name)\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, branch)\n" ++
-    "- check{paths?={...}} -> ok, report, items; run{cmd, timeout?, expect?=\"any\"} -> " ++
-    "{ok,exit,text,tail,ms} (builds/scripts only; Lua uses .. and [=[...]=])";
+    "- local ok, rep, items = check{paths?={...}}\n" ++
+    "- local r = run{cmd, timeout?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "(builds/tests only; Lua uses .. and [=[...]=])";
 
 pub const DIRECT_JIT =
     "\nMore: help(\"topic\") and signature(\"name\") cover advanced helpers (tests, http, mcp, " ++
-    "recipe, revert, expect, db, lessons).";
+    "expect, db, lessons).";
 
 pub const DIRECT_DELEGATE_MAIN =
-    "\nDelegation: subagent.code|fix|investigate|design|docs|review{of=}|eval{of=}|" ++
-    "summarize{of=} (managed worktree; pass query={{clone=r.qid}} or name paths in task).\n" ++
-    "Multi-step: workflow.start{name|code, args?}; open-ended: " ++
-    "agent.orchestrator{goal, accept}; inline stages end with deliver{status, summary}.\n" ++
-    "Do not poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.";
+    "\nDelegation: subagent.code|fix|investigate|design|docs|review{of=}|eval{of=} " ++
+    "(managed worktree; pass query={{clone=r.qid}} or name target paths in task).\n" ++
+    "Multi-step/fan-out: workflow.start{name|code, args?}. Ask user only on costly " ++
+    "ambiguity: ask_user{question=\"...\"}.\n" ++
+    "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.";
 
 pub const DIRECT_MAIN_RESTRICTED =
-    "\nCoordination: plan{step?, state?, brief?}; wait{mail=true}; decisions; ask_user; " ++
-    "checkpoint/rewind act after script.";
+    "\nCoordination: ask_user{question=\"...\"}; wait{mail=true}.";
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\nDelegation: run children via workflow.run{name|code, args?} using subagent.<verb>{} " ++
     "(pass query={{clone=r.qid}} or name paths in task; reviews go to subagent.review{of=}).\n" ++
-    "Do not poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
+    "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
     "wait{mail=true}.\n" ++
     "End work with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
     "checks, red_green, git, not_checked).";
 
 pub const DIRECT_SUBAGENT_REPORT =
-    "\nCoordination: plan{step?, state?, brief?}; msg{to?=parent, text}; wait{mail=true}.\n" ++
+    "\nCoordination: msg{to?=parent, text}; wait{mail=true}.\n" ++
     "End work with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
     "checks, red_green, git, not_checked).";
 
 pub const DIRECT_SUBAGENT =
-    "\nCoordination: plan{step?, state?, brief?}; msg{to?=parent, text}; wait{mail=true}.";
+    "\nCoordination: msg{to?=parent, text}; wait{mail=true}.";
 
 pub const DIRECT_ORACLE =
     "\nCoordination: msg{to?=parent, text}; wait{mail=true}.";

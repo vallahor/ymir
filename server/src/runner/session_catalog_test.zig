@@ -3944,8 +3944,8 @@ fn expect_prompt_variant(value: ?[]const u8, old: []const u8, new: []const u8) !
 }
 
 // no reference test: git grep -n 'prompt_variant' a0301b53d -- src
-// The default setting is `lean`; `reference` still pins the full description byte-for-byte.
-test "prompt variant: default resolves to lean and reference keeps every byte" {
+// The default setting is `direct`; `reference` still pins the full description byte-for-byte.
+test "prompt variant: default resolves to direct and reference keeps every byte" {
     try expect_prompt_variant("\"reference\"", "", "");
     const layers = @import("../settings/layers.zig");
     for ([_]?[]const u8{ null, "\"invalid\"" }) |value| {
@@ -3957,10 +3957,10 @@ test "prompt variant: default resolves to lean and reference keeps every byte" {
             stack.set(.global, .{ .members = &.{.{ .key = "prompt_variant", .value = json }} });
         }
         const variant = try layers.prompt_variant(arena, &stack);
-        try testing.expectEqual(.lean, variant);
+        try testing.expectEqual(.direct, variant);
         const expected = try described_codemode(
             arena,
-            .{ .form = .main, .variant = .lean, .tree_sitter = true },
+            .{ .form = .main, .variant = .direct, .tree_sitter = true },
         );
         const actual = try described_codemode(
             arena,

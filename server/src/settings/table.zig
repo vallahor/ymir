@@ -545,10 +545,10 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .prompt_variant = .{
             .kind = .choice,
             .choices = &PROMPT_VARIANT_VALUES,
-            .default = "\"lean\"",
+            .default = "\"direct\"",
             .layers = NO_SESSION,
             .effect = "Select the prompt variant for a new session. " ++
-                "Lean is the default; reference keeps the full legacy text.",
+                "Direct is the default; lean and reference keep older prompt text.",
         },
         .test_reuse = .{
             .kind = .choice,

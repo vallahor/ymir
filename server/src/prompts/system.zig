@@ -103,36 +103,34 @@ pub const PROMPT_HEAD_READ_LEAN = GUARDRAILS_HEAD ++ GUARD_TOOLING_READ_LEAN ++ 
     GUARD_COMMON ++ RESOLVE ++ MAIL_RULE ++ GUARD_STYLE;
 
 const DIRECT_INTRO =
-    "Understand the goal, make the minimal surgical change, and verify the requested " ++
-    "objective is met.\n" ++
-    "Use codemode built-ins and Lua instead of shelling out for file, search, or git work.\n\n" ++
+    "Understand the goal, make the minimal surgical change, and verify in minimal turns.\n" ++
+    "Use codemode built-ins and Lua instead of shelling out for files, search, or git.\n\n" ++
     "Guardrails:\n";
 const DIRECT_GUARD_EDIT =
-    "- Read before editing; keep diffs surgical and leave unrelated files untouched.\n" ++
-    "- Iterate with check{} only; run narrow tests at most once after the last edit " ++
-    "(skip tests for docs/copy); add a new test only for silent-break invariants or real " ++
-    "bug regressions.\n";
+    "- Locate unknown paths first; edit directly with seen=true when lines are already in " ++
+    "context or fresh from check{}/lint/compiler output; keep diffs surgical.\n" ++
+    "- Iterate with check{} on code only (skip check{} and tests for docs/copy); run narrow " ++
+    "tests once after the last edit; add a test only for bug regressions or silent breaks.\n";
 const DIRECT_GUARD_READ =
-    "- Read directly and cite exact paths and line numbers; keep findings grounded in source.\n";
+    "- Locate unknown paths first, batch reads, and cite exact paths and line numbers.\n";
 const DIRECT_GUARD_COMMON =
-    "- Verify before claiming done; report only checks run and what was not checked.\n" ++
-    "- Never leak secrets or local paths, or run destructive git/fs ops without approval.\n" ++
-    "- Resolve safe reversible choices yourself, escalate only costly ambiguities, and reply " ++
+    "- Verify before claiming done; report checks run and what was not checked.\n" ++
+    "- Never leak secrets/local paths or run destructive git/fs ops without approval.\n" ++
+    "- Resolve safe choices yourself; call ask_user{} only for costly ambiguities. Reply " ++
     "concisely in the user's language with normal spacing.";
 
-/// Direct heads (`PromptVariant.direct`): ultra-compact direction + 5 non-overlapping guardrails.
+/// Direct heads (`PromptVariant.direct`): compact direction + non-overlapping guardrails.
 pub const PROMPT_HEAD_DIRECT = DIRECT_INTRO ++ DIRECT_GUARD_EDIT ++ DIRECT_GUARD_COMMON;
 pub const PROMPT_HEAD_EDIT_DIRECT = DIRECT_INTRO ++ DIRECT_GUARD_EDIT ++ DIRECT_GUARD_COMMON;
 pub const PROMPT_HEAD_READ_DIRECT = DIRECT_INTRO ++ DIRECT_GUARD_READ ++ DIRECT_GUARD_COMMON;
 
 pub const PROMPT_MAIN_DIRECT = "\n\n" ++
-    "Role: main. Stay responsive to the user; delegate slices via subagent.<verb>{} or " ++
-    "workflow.start{}, or open-ended goals via agent.orchestrator{}.\n" ++
-    "Pass query={{clone=r.qid}} or name target paths in task; never poll subagents " ++
-    "(completions arrive as pushed mail).";
+    "Role: main. Delegate slices via subagent.<verb>{} or pipelines via workflow.start{} " ++
+    "(pass query={{clone=r.qid}} or name paths in task; never poll, wait for pushed mail).";
 pub const PROMPT_SUBAGENT_DIRECT = "\n\n" ++
-    "Role: subagent. Own implementation and verification within the brief's scope; put " ++
-    "scratch files in $YMIR_SCRATCH and outputs in .ymir/local/runs/<run-id>/out/.\n" ++
+    "Role: subagent. Own implementation and verification strictly within the brief's scope " ++
+    "(trim unrelated diff lines); put scratch files in $YMIR_SCRATCH and outputs in " ++
+    ".ymir/local/runs/<run-id>/out/.\n" ++
     "End with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
     "checks, git, not_checked; pass red_green={\"<test>\"} only for a new fix test).";
 pub const PROMPT_ORCHESTRATOR_DIRECT = "\n\n" ++

@@ -20,6 +20,7 @@ const description = @import("../codemode/description.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const cache_watch = @import("cache_watch.zig");
 const prompts = @import("../prompts/system.zig");
+const codemode_prompts = @import("../prompts/codemode.zig");
 
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -429,7 +430,8 @@ pub fn preferred_of(tools: []const types.ToolSchema) bool {
             return std.mem.startsWith(u8, tool.description, description.PREFERENCE_HEAD) or
                 std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH) or
                 std.mem.startsWith(u8, tool.description, description.PREFERENCE_POWERSHELL) or
-                std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH_POWERSHELL);
+                std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH_POWERSHELL) or
+                std.mem.startsWith(u8, tool.description, codemode_prompts.DIRECT_INTRO);
     }
     return false;
 }
