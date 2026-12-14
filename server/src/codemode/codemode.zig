@@ -1267,15 +1267,7 @@ pub fn run(
         kept,
     );
     const message = parser.err().message;
-    const repaired_long: ?struct { fixed: repair.Repaired, label: []const u8 } =
-        if (std.mem.find(u8, message, "unfinished long string") != null) blk: {
-            const fx = try repair.long_closers(gpa, arena, source) orelse break :blk null;
-            break :blk .{ .fixed = fx, .label = "long string closers" };
-        } else blk: {
-            const fx = try repair.long_early_close(gpa, arena, source) orelse break :blk null;
-            break :blk .{ .fixed = fx, .label = "long string delimiters" };
-        };
-    if (repaired_long) |rep| {
+    if (try repair.long_strings(gpa, arena, source, message)) |rep| {
         const fixed_source = try keep_text(kept, rep.fixed.source);
         var again: Parser = undefined;
         again.init(parse_gpa);
