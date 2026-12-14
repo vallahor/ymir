@@ -9742,7 +9742,12 @@ fn wrap_delegated_read_text(
                                 if (!std.mem.startsWith(u8, row, "  ")) break;
                                 const tab = std.mem.findScalarPos(u8, row, 2, '\t') orelse break;
                                 if (tab == 2) break;
-                                _ = std.fmt.parseInt(u32, row[2..tab], 10) catch break;
+                                const raw_num = row[2..tab];
+                                const num_part = if (std.mem.findScalar(u8, raw_num, '#')) |h|
+                                    raw_num[0..h]
+                                else
+                                    raw_num;
+                                _ = std.fmt.parseInt(u32, num_part, 10) catch break;
                                 idx += 1;
                                 try set_idx_str(ev, ltbl, idx, row[tab + 1 ..]);
                             }
@@ -10448,8 +10453,8 @@ const MIXED_EDIT_MODE_ERR =
 fn has_mixed_edit_fields(ev: *Eval, tbl: TableId) bool {
     const o = &ev.o;
     const single_keys = [_][]const u8{
-        "lines",    "line",     "replace", "before", "after", "edits", "seen", "old", "new",
-        "old_text", "new_text",
+        "lines", "line",     "replace",  "before", "after", "edits", "seen", "force", "old",
+        "new",   "old_text", "new_text",
     };
     for (single_keys) |k| {
         if (value.raw_get_str(o, tbl, k).kind != .nil) return true;
@@ -10537,11 +10542,194 @@ fn format_unshown_note(
     }
     return out.written();
 }
+const EditLineRef = struct {
+    line: u32,
+    tag: ?[2]u8 = null,
+    from_string: bool = false,
+};
+
+fn parse_edit_line_ref(
+    ev: *Eval,
+    v: Value,
+    comptime err_msg: []const u8,
+) LuaFailure!EditLineRef {
+    if (lua_exact_int(v)) |line_i| {
+        if (line_i < 1 or line_i > std.math.maxInt(u32)) {
+            return eval.throw_at_caller(ev, err_msg);
+        }
+        return .{ .line = @intCast(line_i) };
+    }
+    if (v.kind == .string) {
+        const s = std.mem.trim(u8, value.as_str(&ev.o, v), " \t\r\n");
+        const sep = std.mem.findAny(u8, s, "#:") orelse return eval.throw_at_caller(ev, err_msg);
+        const num_s = s[0..sep];
+        const tag_s = s[sep + 1 ..];
+        if (num_s.len == 0 or tag_s.len != 2 or
+            !std.ascii.isHex(tag_s[0]) or !std.ascii.isHex(tag_s[1]))
+        {
+            return eval.throw_at_caller(ev, err_msg);
+        }
+        const line_u = std.fmt.parseInt(u32, num_s, 10) catch
+            return eval.throw_at_caller(ev, err_msg);
+        if (line_u < 1) return eval.throw_at_caller(ev, err_msg);
+        return .{
+            .line = line_u,
+            .tag = .{ std.ascii.toLower(tag_s[0]), std.ascii.toLower(tag_s[1]) },
+            .from_string = true,
+        };
+    }
+    return eval.throw_at_caller(ev, err_msg);
+}
+
+fn parse_edit_line_range(
+    ev: *Eval,
+    tbl: TableId,
+) LuaFailure!struct { first: EditLineRef, last: EditLineRef } {
+    const n = value.raw_len(&ev.o, tbl);
+    if (n != 1 and n != 2) {
+        return eval.throw_at_caller(
+            ev,
+            "edit: lines must be a positive integer, \"N#tag\", or {start, end}",
+        );
+    }
+    const err_msg = "edit: lines bounds must be positive integers or \"N#tag\" with start <= end";
+    const first = try parse_edit_line_ref(ev, value.raw_get(&ev.o, tbl, value.int_value(1)), err_msg);
+    const last = if (n == 1)
+        first
+    else
+        try parse_edit_line_ref(ev, value.raw_get(&ev.o, tbl, value.int_value(2)), err_msg);
+    if (last.line < first.line) return eval.throw_at_caller(ev, err_msg);
+    return .{ .first = first, .last = last };
+}
+
+fn find_nearby_tag_line(disk_lines: []const []const u8, around: u32, want: [2]u8) ?u32 {
+    const total: u32 = @intCast(disk_lines.len);
+    if (total == 0) return null;
+    const lo: u32 = if (around > 8) around - 8 else 1;
+    const hi: u32 = @min(total, around + 8);
+    var best: ?u32 = null;
+    var best_dist: u32 = std.math.maxInt(u32);
+    var ln = lo;
+    while (ln <= hi) : (ln += 1) {
+        if (ln == around) continue;
+        const actual = model_text.line_tag(disk_lines[ln - 1]);
+        if (std.mem.eql(u8, &actual, &want)) {
+            const dist = if (ln > around) ln - around else around - ln;
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = ln;
+            }
+        }
+    }
+    return best;
+}
+
+const SimEdit = struct {
+    first: u32,
+    last: u32,
+    op: PosEditOp,
+    text: []const u8,
+};
+
+fn sim_edit_asc(_: void, a: SimEdit, b: SimEdit) bool {
+    if (a.first != b.first) return a.first < b.first;
+    return a.last < b.last;
+}
+
+const SimLineBound = struct {
+    start: usize,
+    end_no_nl: usize,
+    end_with_nl: usize,
+    has_nl: bool,
+};
+
+fn simulate_position_edits(
+    arena: Allocator,
+    original: []const u8,
+    edits_in: []const SimEdit,
+) Allocator.Error![]const u8 {
+    var bounds: std.ArrayList(SimLineBound) = .empty;
+    var pos: usize = 0;
+    while (pos < original.len) {
+        const start = pos;
+        if (std.mem.findScalarPos(u8, original, pos, '\n')) |nl| {
+            try bounds.append(arena, .{
+                .start = start,
+                .end_no_nl = nl,
+                .end_with_nl = nl + 1,
+                .has_nl = true,
+            });
+            pos = nl + 1;
+        } else {
+            try bounds.append(arena, .{
+                .start = start,
+                .end_no_nl = original.len,
+                .end_with_nl = original.len,
+                .has_nl = false,
+            });
+            pos = original.len;
+        }
+    }
+    if (bounds.items.len == 0) return original;
+
+    const sorted = try arena.dupe(SimEdit, edits_in);
+    std.mem.sort(SimEdit, sorted, {}, sim_edit_asc);
+
+    var out: std.ArrayList(u8) = .empty;
+    var cursor: usize = 0;
+    for (sorted) |ed| {
+        if (ed.first < 1 or ed.last > bounds.items.len or ed.last < ed.first) return original;
+        const first_b = bounds.items[ed.first - 1];
+        const last_b = bounds.items[ed.last - 1];
+        var start: usize = 0;
+        var end: usize = 0;
+        var repl: []const u8 = ed.text;
+        var add_nl_after = false;
+        var add_nl_before = false;
+        switch (ed.op) {
+            .replace => {
+                start = first_b.start;
+                if (ed.text.len == 0) {
+                    end = last_b.end_with_nl;
+                    repl = "";
+                } else if (last_b.has_nl and ed.text[ed.text.len - 1] == '\n') {
+                    end = last_b.end_with_nl;
+                } else {
+                    end = last_b.end_no_nl;
+                }
+            },
+            .before => {
+                start = first_b.start;
+                end = first_b.start;
+                if (ed.text.len == 0 or ed.text[ed.text.len - 1] != '\n') add_nl_after = true;
+            },
+            .after => {
+                if (last_b.has_nl) {
+                    start = last_b.end_with_nl;
+                    end = last_b.end_with_nl;
+                    if (ed.text.len == 0 or ed.text[ed.text.len - 1] != '\n') add_nl_after = true;
+                } else {
+                    start = original.len;
+                    end = original.len;
+                    add_nl_before = true;
+                    if (ed.text.len == 0) add_nl_after = true;
+                }
+            },
+        }
+        if (start < cursor) return original;
+        try out.appendSlice(arena, original[cursor..start]);
+        if (add_nl_before) try out.append(arena, '\n');
+        try out.appendSlice(arena, repl);
+        if (add_nl_after) try out.append(arena, '\n');
+        cursor = end;
+    }
+    try out.appendSlice(arena, original[cursor..]);
+    return out.items;
+}
 
 fn lua_has_key(ev: *Eval, tbl: TableId, key: []const u8) bool {
     return value.raw_get_str(&ev.o, tbl, key).kind != .nil;
 }
-
 fn format_lua_quoted(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -10767,11 +10955,21 @@ fn prepare_single_file_edit(
     }
 
     const top_seen = try parse_seen_field(ev, tbl);
+    const top_force = value.truthy(value.raw_get_str(&ev.o, tbl, "force"));
+    if (lua_has_key(ev, tbl, "force")) try value.raw_set_str(&ev.o, ev.arena, tbl, "force", NIL);
+    var any_force = top_force;
     var hunks: std.ArrayList(unified_read.LineHunk) = .empty;
     var spans: std.ArrayList(PosItemSpan) = .empty;
+    var sim_edits: std.ArrayList(SimEdit) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
     var unshown: std.ArrayList([]const u8) = .empty;
+    var first_sim_op: PosEditOp = .replace;
+    var first_sim_text: []const u8 = "";
     for (item_tables.items, 1..) |it, item_idx| {
+        if (it != tbl and lua_has_key(ev, it, "force")) {
+            if (value.truthy(value.raw_get_str(&ev.o, it, "force"))) any_force = true;
+            try value.raw_set_str(&ev.o, ev.arena, it, "force", NIL);
+        }
         const item_seen: SeenSource = if (it == tbl)
             top_seen
         else if (lua_has_key(ev, it, "seen"))
@@ -10829,50 +11027,58 @@ fn prepare_single_file_edit(
 
         var first: u32 = 0;
         var last: u32 = 0;
+        var first_tag: ?[2]u8 = null;
+        var last_tag: ?[2]u8 = null;
+        var had_string_ref = false;
         if (has_lines) {
             const lv = value.raw_get_str(&ev.o, it, "lines");
             if (lv.kind == .table) {
-                const r = try parse_one_line_range(ev, lv.u.t);
-                first = r.first;
-                last = r.last;
-            } else if (lua_exact_int(lv)) |line_i| {
-                if (line_i < 1 or line_i > std.math.maxInt(u32)) {
-                    return eval.throw_at_caller(
-                        ev,
-                        "edit: lines must be a positive integer or {start, end}",
-                    );
-                }
-                first = @intCast(line_i);
-                last = first;
+                const r = try parse_edit_line_range(ev, lv.u.t);
+                first = r.first.line;
+                last = r.last.line;
+                first_tag = r.first.tag;
+                last_tag = r.last.tag;
+                had_string_ref = r.first.from_string or r.last.from_string;
             } else {
-                return eval.throw_at_caller(
+                const ref = try parse_edit_line_ref(
                     ev,
-                    "edit: lines must be a positive integer or {start, end}",
+                    lv,
+                    "edit: lines must be a positive integer, \"N#tag\", or {start, end}",
                 );
+                first = ref.line;
+                last = ref.line;
+                first_tag = ref.tag;
+                last_tag = ref.tag;
+                had_string_ref = ref.from_string;
             }
         } else {
             const lv = value.raw_get_str(&ev.o, it, "line");
-            const line_i = lua_exact_int(lv) orelse {
-                return eval.throw_at_caller(ev, "edit: line must be a positive integer");
-            };
-            if (line_i < 1 or line_i > std.math.maxInt(u32)) {
-                return eval.throw_at_caller(ev, "edit: line must be a positive integer");
-            }
-            first = @intCast(line_i);
+            const first_ref = try parse_edit_line_ref(
+                ev,
+                lv,
+                "edit: line must be a positive integer or \"N#tag\"",
+            );
+            first = first_ref.line;
+            first_tag = first_ref.tag;
+            had_string_ref = first_ref.from_string;
             if (has_last) {
                 const ev_last = value.raw_get_str(&ev.o, it, "last");
-                const last_i = lua_exact_int(ev_last) orelse {
-                    return eval.throw_at_caller(ev, "edit: last must be an integer >= line");
-                };
-                if (last_i < line_i or last_i > std.math.maxInt(u32)) {
+                const last_ref = try parse_edit_line_ref(
+                    ev,
+                    ev_last,
+                    "edit: last must be an integer or \"N#tag\" >= line",
+                );
+                if (last_ref.line < first) {
                     return eval.throw_at_caller(ev, "edit: last must be an integer >= line");
                 }
-                last = @intCast(last_i);
+                last = last_ref.line;
+                last_tag = last_ref.tag;
+                had_string_ref = had_string_ref or last_ref.from_string;
             } else {
                 last = first;
+                last_tag = first_tag;
             }
         }
-
         const rep_v = value.raw_get_str(&ev.o, it, "replace");
         const bef_v = value.raw_get_str(&ev.o, it, "before");
         const aft_v = value.raw_get_str(&ev.o, it, "after");
@@ -11048,6 +11254,84 @@ fn prepare_single_file_edit(
             );
         }
 
+        // Verify optional hashline content tags (`N#xx`) against actual disk lines before writing.
+        if (first_tag) |want| {
+            const actual = model_text.line_tag(id.lines[eff_first - 1]);
+            if (!std.mem.eql(u8, &actual, &want)) {
+                const nearby = find_nearby_tag_line(id.lines, eff_first, want);
+                const reason = if (nearby) |n_ln|
+                    try std.fmt.allocPrint(
+                        ev.arena,
+                        "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s}; " ++
+                            "line {d} matches #{s})",
+                        .{ eff_first, id.display_path, &want, &actual, n_ln, &want },
+                    )
+                else
+                    try std.fmt.allocPrint(
+                        ev.arena,
+                        "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s})",
+                        .{ eff_first, id.display_path, &want, &actual },
+                    );
+                return eval.throw_at_caller(
+                    ev,
+                    try format_pos_refusal(
+                        ev.arena,
+                        runner,
+                        reason,
+                        raw_path,
+                        id,
+                        eff_first,
+                        eff_last,
+                        op,
+                        op_text,
+                    ),
+                );
+            }
+        }
+        if (last_tag) |want| {
+            if (eff_last != eff_first or first_tag == null) {
+                const actual = model_text.line_tag(id.lines[eff_last - 1]);
+                if (!std.mem.eql(u8, &actual, &want)) {
+                    const nearby = find_nearby_tag_line(id.lines, eff_last, want);
+                    const reason = if (nearby) |n_ln|
+                        try std.fmt.allocPrint(
+                            ev.arena,
+                            "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has " ++
+                                "#{s}; line {d} matches #{s})",
+                            .{ eff_last, id.display_path, &want, &actual, n_ln, &want },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            ev.arena,
+                            "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has #{s})",
+                            .{ eff_last, id.display_path, &want, &actual },
+                        );
+                    return eval.throw_at_caller(
+                        ev,
+                        try format_pos_refusal(
+                            ev.arena,
+                            runner,
+                            reason,
+                            raw_path,
+                            id,
+                            eff_first,
+                            eff_last,
+                            op,
+                            op_text,
+                        ),
+                    );
+                }
+            }
+        }
+        if (had_string_ref) {
+            const arr = try value.new_table(&ev.o, ev.arena, 2, .array);
+            try value.raw_set(&ev.o, ev.arena, arr, value.int_value(1), value.int_value(eff_first));
+            try value.raw_set(&ev.o, ev.arena, arr, value.int_value(2), value.int_value(eff_last));
+            try value.raw_set_str(&ev.o, ev.arena, it, "line", NIL);
+            try value.raw_set_str(&ev.o, ev.arena, it, "last", NIL);
+            try value.raw_set_str(&ev.o, ev.arena, it, "lines", value.table_value(arr));
+        }
+
         const new_cnt = count_new_lines_str(op_text);
         if (rep_v.kind != .nil) {
             try hunks.append(scratch, .{
@@ -11068,6 +11352,16 @@ fn prepare_single_file_edit(
                 .new_count = if (op_text.len == 0) 1 else new_cnt,
             });
         }
+        if (sim_edits.items.len == 0) {
+            first_sim_op = op;
+            first_sim_text = op_text;
+        }
+        try sim_edits.append(scratch, .{
+            .first = eff_first,
+            .last = eff_last,
+            .op = op,
+            .text = op_text,
+        });
         try spans.append(scratch, .{ .index = item_idx, .first = eff_first, .last = eff_last });
     }
 
@@ -11089,6 +11383,61 @@ fn prepare_single_file_edit(
                         curr,
                     ),
                 );
+            }
+        }
+    }
+
+    // Tree-sitter syntax regression guard: refuse positional edits that introduce new syntax
+    // errors (e.g. off-by-1 range swallowing an adjacent call or brace) before writing to disk.
+    if (!any_force and sim_edits.items.len > 0 and unified_edit.has_builtin_grammar(raw_path)) {
+        if (prep.before_id) |id| {
+            var min_first: u32 = std.math.maxInt(u32);
+            var max_last: u32 = 0;
+            for (sim_edits.items) |se| {
+                if (se.first < min_first) min_first = se.first;
+                if (se.last > max_last) max_last = se.last;
+            }
+            const simulated = try simulate_position_edits(scratch, id.bytes, sim_edits.items);
+            switch (unified_edit.check_syntax_regression(
+                raw_path,
+                id.bytes,
+                simulated,
+                min_first,
+                max_last,
+            )) {
+                .ok => {},
+                .introduced_error => |info| {
+                    const reason = try std.fmt.allocPrint(
+                        ev.arena,
+                        "edit: positional edit would introduce a syntax error in {s} at line " ++
+                            "{d}:{d} (syntax errors {d} -> {d}); check line boundaries below " ++
+                            "(use line=N, before=|after= for pure insertions, or pass force=true " ++
+                            "if intentional)",
+                        .{
+                            id.display_path,
+                            info.line,
+                            info.column,
+                            info.before_errors,
+                            info.after_errors,
+                        },
+                    );
+                    const focus_a = @min(min_first, info.line);
+                    const focus_b = @max(max_last, info.line);
+                    return eval.throw_at_caller(
+                        ev,
+                        try format_pos_refusal(
+                            ev.arena,
+                            runner,
+                            reason,
+                            raw_path,
+                            id,
+                            focus_a,
+                            focus_b,
+                            first_sim_op,
+                            first_sim_text,
+                        ),
+                    );
+                },
             }
         }
     }

@@ -1418,7 +1418,7 @@ fn write_edit_problem(
                 );
             }
             if (std.meta.stringToEnum(EditItemField, key) == null) return try arena.print(
-                "edit {d}: unknown field {s}; fields: after, before, last, line, lines, " ++
+                "edit {d}: unknown field {s}; fields: after, before, force, last, line, lines, " ++
                     "near, new, old, replace, seen",
                 .{ number, key },
             );
@@ -1548,7 +1548,7 @@ fn parse_pos_range(one: Args) ?PosRange {
 }
 
 /// The keys of one `edits` item.
-const EditItemField = enum { old, new, near, lines, line, last, replace, before, after, seen };
+const EditItemField = enum { old, new, near, lines, line, last, replace, before, after, seen, force };
 
 /// One replacement; `near`: the line of the wanted match when old repeats (0: none).
 const Replacement = struct { old: []const u8, new: []const u8, near: u64 };

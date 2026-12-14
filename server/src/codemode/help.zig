@@ -721,18 +721,20 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "edit", Arguments{ .variants = &.{
         .{
-            .fields = &.{ "path", "file", "lines", "replace", "before", "after", "seen", "dry" },
+            .fields = &.{
+                "path", "file", "lines", "replace", "before", "after", "seen", "force", "dry",
+            },
             .required = &.{ "path", "lines" },
         },
         .{
             .fields = &.{
-                "path", "file", "line", "last", "before", "after", "replace", "seen",
+                "path", "file", "line", "last", "before", "after", "replace", "seen", "force",
                 "dry",
             },
             .required = &.{ "path", "line" },
         },
         .{
-            .fields = &.{ "path", "file", "edits", "seen", "dry" },
+            .fields = &.{ "path", "file", "edits", "seen", "force", "dry" },
             .required = &.{ "path", "edits" },
         },
         .{

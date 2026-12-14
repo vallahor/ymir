@@ -3549,7 +3549,7 @@ test "harness: a moved path lists its candidates, reads its one match and edit n
             .tool = .read,
             .args = "{\"path\":\"only.odin\"}",
             .text = "[src/three/only.odin resolved from only.odin]\npath: src/three/only.odin\n" ++
-                "lines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tpackage three\n",
+                "lines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1#30\tpackage three\n",
             .failed = false,
         },
         .{

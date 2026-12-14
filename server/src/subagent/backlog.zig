@@ -826,15 +826,29 @@ pub fn answered_in(db: Db, arena: Allocator, project: []const u8, text: []const 
 /// question, at most BLOCK_ITEMS_MAX lines or BLOCK_BYTES_MAX bytes; the rest of the open and
 /// approved items is one "N more" line. "" when the project has no open or approved item.
 pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const u8 {
+    return block_lines_for_session(db, arena, project, "");
+}
+
+/// Like `block_lines`, but when `session` is non-empty, auto-captured `said` rows from older
+/// sessions are omitted so folds carry only explicit backlog/request items and this session's
+/// untriaged rows.
+pub fn block_lines_for_session(
+    db: Db,
+    arena: Allocator,
+    project: []const u8,
+    session: []const u8,
+) Error![]const u8 {
     try ensure(db);
     const pending: i64 = pending: {
         var statement = try db.prepare(
             "SELECT count(*) FROM backlog WHERE project = ?1 " ++
                 "AND state IN ('open', 'queued', 'in_lane', 'approved') " ++
-                "AND NOT (kind = 'said' AND triaged != 0)",
+                "AND NOT (kind = 'said' AND triaged != 0) " ++
+                "AND (?2 = '' OR kind != 'said' OR session = '' OR session = ?2)",
         );
         defer statement.finalize();
         try statement.bind_text(1, project);
+        try statement.bind_text(2, session);
         _ = try statement.step();
         break :pending statement.column_int(0);
     };
@@ -842,6 +856,7 @@ pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const 
     var statement = try db.prepare(
         "SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
             "AND NOT (kind = 'said' AND triaged != 0) " ++
+            "AND (?2 = '' OR kind != 'said' OR session = '' OR session = ?2) " ++
             "AND (state IN ('approved', 'queued', 'in_lane') " ++
             "OR (state = 'open' AND kind IN ('question', 'request', 'said', 'constraint'))) " ++
             "ORDER BY CASE " ++
@@ -853,11 +868,12 @@ pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const 
             "WHEN kind = 'request' AND state = 'in_lane' THEN 5 " ++
             "WHEN state = 'queued' THEN 6 " ++
             "WHEN state = 'in_lane' THEN 7 " ++
-            "WHEN state = 'approved' THEN 8 ELSE 9 END, rank DESC, id ASC LIMIT ?2",
+            "WHEN state = 'approved' THEN 8 ELSE 9 END, rank DESC, id ASC LIMIT ?3",
     );
     defer statement.finalize();
     try statement.bind_text(1, project);
-    try statement.bind_int(2, BLOCK_ITEMS_MAX);
+    try statement.bind_text(2, session);
+    try statement.bind_int(3, BLOCK_ITEMS_MAX);
     var items: std.ArrayList(Item) = .empty;
     while (try statement.step()) try items.append(arena, try item_of(arena, statement));
     return format_block(arena, items.items, @intCast(pending));
@@ -1788,4 +1804,43 @@ test "backlog: is_closed_state and list_open_for_run filter request rows by lane
     try testing.expectEqual(@as(usize, 2), rows.len);
     try testing.expectEqual(r1, rows[0].id);
     try testing.expectEqual(r2, rows[1].id);
+}
+
+test "backlog: block_lines_for_session omits stale said rows from older sessions" {
+    var t = try TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    _ = (try add(t.db, "p1", .{
+        .kind = .said,
+        .text = "Old session chat prompt",
+        .state = .open,
+        .session = "s_old",
+        .actor = .user,
+    }, 1)).ok;
+    _ = (try add(t.db, "p1", .{
+        .kind = .said,
+        .text = "Current session chat prompt",
+        .state = .open,
+        .session = "s_now",
+        .actor = .user,
+    }, 2)).ok;
+    _ = (try add(t.db, "p1", .{
+        .kind = .request,
+        .text = "Explicit project request",
+        .state = .open,
+        .session = "s_old",
+        .actor = .model,
+    }, 3)).ok;
+
+    const scoped = try block_lines_for_session(t.db, arena, "p1", "s_now");
+    try testing.expect(std.mem.find(u8, scoped, "Old session chat prompt") == null);
+    try testing.expect(std.mem.find(u8, scoped, "Current session chat prompt") != null);
+    try testing.expect(std.mem.find(u8, scoped, "Explicit project request") != null);
+
+    // Unscoped block_lines still returns all untriaged said rows for project-wide callers.
+    const unscoped = try block_lines(t.db, arena, "p1");
+    try testing.expect(std.mem.find(u8, unscoped, "Old session chat prompt") != null);
 }

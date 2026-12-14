@@ -80,8 +80,23 @@ fn plural(n: u64, one: []const u8, many: []const u8) []const u8 {
     return if (n == 1) one else many;
 }
 
+/// Deterministic 2-char lowercase hex tag for one source line (trailing `\r` ignored).
+/// Emitted in read pages as `<line>#<tag>\t<text>` so positional `edit{}` calls can anchor
+/// start/end lines against off-by-1 or stale-range mistakes.
+pub fn line_tag(line: []const u8) [2]u8 {
+    const trimmed = if (line.len > 0 and line[line.len - 1] == '\r')
+        line[0 .. line.len - 1]
+    else
+        line;
+    const h = std.hash.Fnv1a_32.hash(trimmed);
+    const b: u8 = @truncate(h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24));
+    const hex = "0123456789abcdef";
+    return .{ hex[b >> 4], hex[b & 0x0f] };
+}
+
 /// read: `path`, `lines: A-B of T`, then `text[N\t]{line\ttext:raw}` rows, tab-delimited, each
-/// line's bytes as they are. No line shown: `lines: none of T`.
+/// line numbered with its 2-char content tag (`<line>#<tag>`) and bytes as they are.
+/// No line shown: `lines: none of T`.
 pub fn read(
     w: *Writer,
     path: []const u8,
@@ -111,7 +126,8 @@ pub fn read_as(
         .{ first, last, total, lines.len },
     );
     for (lines, 0..) |line, index| {
-        try w.print("  {d}\t", .{first + index});
+        const tag = line_tag(line);
+        try w.print("  {d}#{s}\t", .{ first + index, &tag });
         try w.writeAll(line);
         try w.writeByte('\n');
     }
@@ -124,7 +140,7 @@ pub const ReadRange = struct {
 };
 
 /// Multi-range read in fx2: `path`, `lines: A-B, C-D of T`, then one `text[N\t]{line\ttext:raw}`
-/// table with every shown line numbered. Single range matches `read` byte for byte.
+/// table with every shown line numbered and tagged. Single range matches `read` byte for byte.
 pub fn read_ranges(
     w: *Writer,
     path: []const u8,
@@ -148,7 +164,8 @@ pub fn read_ranges(
     try w.print(" of {d}\ntext[{d}\t]{{line\ttext:raw}}:\n", .{ total, shown_total });
     for (ranges) |r| {
         for (r.lines, 0..) |line, index| {
-            try w.print("  {d}\t", .{r.first + index});
+            const tag = line_tag(line);
+            try w.print("  {d}#{s}\t", .{ r.first + index, &tag });
             try w.writeAll(line);
             try w.writeByte('\n');
         }
@@ -663,8 +680,17 @@ fn render(comptime kind: RenderKind, args: RenderArgs(kind)) ![]u8 {
 test "harness model text: read numbers every line" {
     const text = try render(.read, .{ "src/a.zig", 9, 40, &.{ "const a = 1;", "", "\tb" } });
     defer testing.allocator.free(text);
-    try testing.expectEqualStrings("path: src/a.zig\nlines: 9-11 of 40\ntext[3\t]{line\ttext:raw" ++
-        "}:\n  9\tconst a = 1;\n  10\t\n  11\t\tb\n", text);
+    const t9 = line_tag("const a = 1;");
+    const t10 = line_tag("");
+    const t11 = line_tag("\tb");
+    const want = try std.fmt.allocPrint(
+        testing.allocator,
+        "path: src/a.zig\nlines: 9-11 of 40\ntext[3\t]{{line\ttext:raw}}:\n" ++
+            "  9#{s}\tconst a = 1;\n  10#{s}\t\n  11#{s}\t\tb\n",
+        .{ &t9, &t10, &t11 },
+    );
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, text);
     const none = try render(.read, .{ "a b.txt", 1, 0, &.{} });
     defer testing.allocator.free(none);
     try testing.expectEqualStrings("path: a b.txt\nlines: none of 0\n", none);

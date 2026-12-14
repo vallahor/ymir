@@ -389,11 +389,20 @@ fn fold_anchor(context: *anyopaque) []const u8 {
 fn fold_ledger(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
     const subagents = if (from(context).subagents) |*subagents| subagents else return "";
     if (subagents.backlog_project.len == 0) return "";
-    return backlog.block_lines(subagents.planner_db, arena, subagents.backlog_project) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => "",
-        };
+    const me = subagents.push.me;
+    const session = if (std.mem.startsWith(u8, me, SESSION_PREFIX))
+        me[SESSION_PREFIX.len..]
+    else
+        me;
+    return backlog.block_lines_for_session(
+        subagents.planner_db,
+        arena,
+        subagents.backlog_project,
+        session,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => "",
+    };
 }
 
 fn fold_plan(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {

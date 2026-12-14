@@ -134,19 +134,19 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "edit",
         .kind = .builtin,
-        .summary = "Edit files by line range, insert before/after, apply bottom-up edits={...} " ++
-            "(seen=\"lint\"|true for untracked current lines), or multi-file regex.",
-        .signature = "edit{path, lines={a,b}, replace=..., seen?} | " ++
-            "edit{path, line=N, before|after=..., seen?} | edit{path, edits={{...}}, seen?} | " ++
+        .summary = "Edit files by line range (optional N#tag anchor), insert before/after, " ++
+            "apply bottom-up edits={...} (seen=\"lint\"|true, force=true), or multi-file regex.",
+        .signature = "edit{path, lines={a,b}, replace=..., seen?, force?} | " ++
+            "edit{path, line=N, before|after=..., seen?, force?} | edit{path, edits={{...}}, seen?, force?} | " ++
             "edit{glob|paths|qid, find, with, expect?}",
-        .example = "edit{path=\"src/a.zig\", lines={10,12}, replace=\"const x = 2;\"}",
+        .example = "edit{path=\"src/a.zig\", lines={\"10#a3\",\"12#f1\"}, replace=\"const x = 2;\"}",
         .tags = &.{
             "replace",    "lines",   "line", "before", "after", "regex", "patch", "modify",
-            "substitute", "rewrite", "sed",  "seen",   "lint",
+            "substitute", "rewrite", "sed",  "seen",   "lint",  "force", "tag",
         },
         .args = &.{
-            "path",  "lines", "line", "replace", "before", "after", "edits", "seen", "glob",
-            "paths", "qid",   "find", "with",    "steps",
+            "path", "lines", "line", "replace", "before", "after", "edits", "seen", "force",
+            "glob", "paths", "qid",  "find",    "with",   "steps",
         },
     },
     .{

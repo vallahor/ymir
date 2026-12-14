@@ -600,10 +600,9 @@ pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
     "- Locate+Read: local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "text(read{paths=g.qid}) -- or query{from=\"files\", where={path={contains=\"name\"}}}.\n" ++
-    "- Read+Edit: local r = read{path=p}; edit{path=p, lines={a,b}, " ++
-    "replace=[=[...]=]}; -- or edits={{lines={a,b}, replace=[=[...]=]}, ...}.\n" ++
-    "- Edit+Verify (fresh lines -> seen=true): edit{path=p, lines={a,b}, " ++
-    "replace=[=[...]=], seen=true}; text(check{paths={p}}) -- skip on docs/copy.\n" ++
+    "- Insert (never replace to insert): edit{path=p, line=\"N#tag\", before|after=[=[...]=]}.\n" ++
+    "- Replace+Verify: edit{path=p, lines={\"a#tag\",\"b#tag\"}, replace=[=[...]=], " ++
+    "seen=true}; text(check{paths={p}}) -- tags from read{} prevent off-by-1; skip check on docs.\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
     "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
@@ -624,8 +623,8 @@ pub const DIRECT_CORE_EDIT =
     "{rows,paths,qid,total,text}\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
     "limit?} -> {rows,count,qid,text} (files: path col, depth=1 lists dir)\n" ++
-    "- edit (never mix modes): positional edit{path, lines={a,b}|line=N, " ++
-    "replace|before|after, edits?, seen?} OR replace edit{path|glob|paths|qid, " ++
+    "- edit (never mix modes): positional edit{path, lines={\"a#tag\",\"b#tag\"}|line=\"N#tag\", " ++
+    "replace|before|after, edits?, seen?, force?} (ints ok) OR bulk edit{path|glob|paths|qid, " ++
     "steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
     "- git.<verb>{dir?, ...} (status, diff, log, show, add, commit, push, branch, switch, " ++

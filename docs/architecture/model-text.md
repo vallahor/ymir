@@ -116,13 +116,14 @@ Each kind names its renderer, a short example and the shape that a script reads 
 ### Read page
 
 Renderer: `harness/model_text.zig:read` and `harness/model_text.zig:read_as`. Rows are tab-delimited and every row
-has its line number. No line shown gives `lines: none of T`.
+has its line number plus a 2-char lowercase hex content tag (`<line>#<tag>`, from `harness/model_text.zig:line_tag`)
+so positional `edit{}` calls can anchor line bounds against off-by-1 mistakes. No line shown gives `lines: none of T`.
 
 ```text
 path: src/a.go
 lines: 1-16 of 16
 text[16	]{line	text:raw}:
-  1	package a
+  1#a3	package a
 ```
 
 Structured: `{path, first, last, total, next, lines}` (`codemode/codemode.zig:read_result_to_lua`). `lines` is a

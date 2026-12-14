@@ -740,6 +740,7 @@ pub const BareEditField = enum {
     after,
     edits,
     seen,
+    force,
     glob,
     paths,
     qid,

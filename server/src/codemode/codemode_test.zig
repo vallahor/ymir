@@ -7435,7 +7435,7 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
     , whole.text);
     try testing.expect(!git.is_error);
     try testing.expectEqualStrings(
-        "path: b.zig\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tfn alpha() void {}\n\n\n" ++
+        "path: b.zig\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1#1d\tfn alpha() void {}\n\n\n" ++
             "[script error]\ngit: not available in this run\n" ++
             "summary: the script failed at line 1 after 2 calls; 1 ok (1 read-only); 0 not run\n" ++
             "calls[1]{n,status,tool,arg:raw}:\n  1,failed,git_state,",
@@ -8103,7 +8103,7 @@ test "codemode read: lines ranges accept single and multiple ranges and keep off
 
     const single_want =
         "path: lines.txt\nlines: 2-4 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
-        "  2\ttwo\n  3\tthree\n  4\tfour\n";
+        "  2#3b\ttwo\n  3#ce\tthree\n  4#16\tfour\n";
     try tree.expect_text(single_want, "text(read{path='lines.txt', lines={2, 4}})");
     try tree.expect_text(
         "lines.txt|2|4|6|3|two|four",
@@ -8115,7 +8115,7 @@ test "codemode read: lines ranges accept single and multiple ranges and keep off
     tree.session.codemode.session_store.on_fold(io);
     const multi_want =
         "path: lines.txt\nlines: 1-2, 5-6 of 6\ntext[4\t]{line\ttext:raw}:\n" ++
-        "  1\tone\n  2\ttwo\n  5\tfive\n  6\tsix\n";
+        "  1#6b\tone\n  2#3b\ttwo\n  5#cc\tfive\n  6#56\tsix\n";
     try tree.expect_text(multi_want, "text(read{path='lines.txt', lines={{1, 2}, {5, 6}}})");
     try tree.expect_text(
         "lines.txt|6|2|1|2|5|6|one|six",
@@ -8128,7 +8128,7 @@ test "codemode read: lines ranges accept single and multiple ranges and keep off
     // Clamp at EOF and past EOF
     tree.session.codemode.session_store.on_fold(io);
     try tree.expect_text(
-        "path: lines.txt\nlines: 5-6 of 6\ntext[2\t]{line\ttext:raw}:\n  5\tfive\n  6\tsix\n",
+        "path: lines.txt\nlines: 5-6 of 6\ntext[2\t]{line\ttext:raw}:\n  5#cc\tfive\n  6#56\tsix\n",
         "text(read{path='lines.txt', lines={5, 20}})",
     );
     try tree.expect_text(
@@ -8399,7 +8399,7 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
     // Call 1: initial read shows lines 1-6.
     const want_1_6 =
         "path: re.txt\nlines: 1-6 of 6\ntext[6\t]{line\ttext:raw}:\n" ++
-        "  1\tone\n  2\ttwo\n  3\tthree\n  4\tfour\n  5\tfive\n  6\tsix\n";
+        "  1#6b\tone\n  2#3b\ttwo\n  3#ce\tthree\n  4#16\tfour\n  5#cc\tfive\n  6#56\tsix\n";
     try tree.expect_text(want_1_6, "text(read{path='re.txt'})");
 
     // Call 2: bare whole-file re-read returns compact unchanged header, no duplicate text.
@@ -8411,13 +8411,13 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
     // Call 3: explicit bounded range <= 250 lines bypasses elision for recovery reads.
     const want_1_3 =
         "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
-        "  1\tone\n  2\ttwo\n  3\tthree\n";
+        "  1#6b\tone\n  2#3b\ttwo\n  3#ce\tthree\n";
     try tree.expect_text(want_1_3, "text(read{path='re.txt', lines={1, 3}})");
 
     // Call 4: explicit offset/limit <= 250 lines also bypasses elision.
     const want_1_5 =
         "path: re.txt\nlines: 1-5 of 6\ntext[5\t]{line\ttext:raw}:\n" ++
-        "  1\tone\n  2\ttwo\n  3\tthree\n  4\tfour\n  5\tfive\n";
+        "  1#6b\tone\n  2#3b\ttwo\n  3#ce\tthree\n  4#16\tfour\n  5#cc\tfive\n";
     try tree.expect_text(want_1_5, "text(read{path='re.txt', offset=1, limit=5})");
 
     // Call 5: whole=true always returns full text and records lines 1-6.
@@ -8437,7 +8437,7 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
     try testing.expect(!edited.is_error);
     const want_after_edit =
         "path: re.txt\nlines: 1-6 of 6\ntext[6\t]{line\ttext:raw}:\n" ++
-        "  1\tone\n  2\tTWO\n  3\tthree\n  4\tfour\n  5\tfive\n  6\tsix\n";
+        "  1#6b\tone\n  2#f6\tTWO\n  3#ce\tthree\n  4#16\tfour\n  5#cc\tfive\n  6#56\tsix\n";
     try tree.expect_text(want_after_edit, "text(read{path='re.txt'})");
     // Call 9 + 10: write invalidates even if content looks similar.
     const wrote = try tree.run(
@@ -8451,7 +8451,7 @@ test "codemode read: unchanged re-read returns compact header and invalidates on
     try testing.expect(!sh.is_error);
     const want_after_shell =
         "path: re.txt\nlines: 1-3 of 6\ntext[3\t]{line\ttext:raw}:\n" ++
-        "  1\tONE\n  2\tTWO\n  3\tthree\n";
+        "  1#c2\tONE\n  2#f6\tTWO\n  3#ce\tthree\n";
     try tree.expect_text(want_after_shell, "text(read{path='re.txt', lines={1, 3}})");
 
     // Fold clears shown history; next read returns full lines again.
@@ -8477,9 +8477,9 @@ test "codemode read: sparse grep does not punch holes in read and truncated dedu
     const r_full = try tree.run("text(read{path='sparse.zig', lines={1, 5}})");
     try testing.expect(!r_full.is_error);
     try testing.expect(std.mem.find(u8, r_full.text, "unchanged since call") == null);
-    try expect_has(r_full.text, "  1\tpub fn head() void {\n");
-    try expect_has(r_full.text, "  2\t    const mark_a = 1;\n");
-    try expect_has(r_full.text, "  4\t    const mark_b = 3;\n");
+    try expect_has(r_full.text, "  1#f2\tpub fn head() void {\n");
+    try expect_has(r_full.text, "  2#fb\t    const mark_a = 1;\n");
+    try expect_has(r_full.text, "  4#9f\t    const mark_b = 3;\n");
 
     // 2. whole=true after a prior read (and after another whole=true) always returns full content.
     const w1 = try tree.run("text(read{path='sparse.zig', whole=true})");
@@ -8504,8 +8504,8 @@ test "codemode read: sparse grep does not punch holes in read and truncated dedu
     const r_retry = try tree.run("text(read{path='spilled.zig', lines={1, 3}})");
     try testing.expect(!r_retry.is_error);
     try testing.expect(std.mem.find(u8, r_retry.text, "unchanged since call") == null);
-    try expect_has(r_retry.text, "  1\talpha\n");
-    try expect_has(r_retry.text, "  3\tgamma\n");
+    try expect_has(r_retry.text, "  1#10\talpha\n");
+    try expect_has(r_retry.text, "  3#e7\tgamma\n");
 }
 test "codemode grep: context=0, max=N, expect=any return table with rows, paths, qid, text" {
     var tree: GrepTree = undefined;
@@ -8600,7 +8600,7 @@ test "codemode read: default read returns whole file up to cap and cut line name
     const r_med = try tree.run("text(read{path='med.zig'})");
     try testing.expect(!r_med.is_error);
     try expect_has(r_med.text, "lines: 1-600 of 600\n");
-    try expect_has(r_med.text, "  600\t// line 0600:");
+    try expect_has(r_med.text, "  600#99\t// line 0600:");
     try testing.expect(std.mem.find(u8, r_med.text, "its outline;") == null);
 
     // Large file: 1000 lines (above 800-line cap) cuts at 800 with exact one-call continuation.
@@ -8613,7 +8613,7 @@ test "codemode read: default read returns whole file up to cap and cut line name
     const r_big = try tree.run("text(read{path='big.txt'})");
     try testing.expect(!r_big.is_error);
     try expect_has(r_big.text, "lines: 1-800 of 1000\n");
-    try expect_has(r_big.text, "  800\trow 800\n");
+    try expect_has(r_big.text, "  800#a0\trow 800\n");
     try expect_has(r_big.text, "read{path=\"big.txt\", lines={801, 1000}}");
 
     // Following the cut line's one-call suggestion reads the remaining 200 lines cleanly.
@@ -8621,7 +8621,7 @@ test "codemode read: default read returns whole file up to cap and cut line name
     try testing.expect(!r_rest.is_error);
     try testing.expect(std.mem.find(u8, r_rest.text, "unchanged since call") == null);
     try expect_has(r_rest.text, "lines: 801-1000 of 1000\n");
-    try expect_has(r_rest.text, "  1000\trow 1000\n");
+    try expect_has(r_rest.text, "  1000#0b\trow 1000\n");
 }
 
 test "codemode edit: line and lines forms apply by position with guards, mapping, and refusals" {
@@ -8641,7 +8641,7 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     try expect_has(unread.text, "not previously read in this session");
     try expect_has(unread.text, "  2\tdup\n");
     try expect_has(unread.text, "lines 2-2 (1) -> 2-2 (1)");
-    try expect_has(unread.text, "  2\tTWO\n");
+    try expect_has(unread.text, "  2#f6\tTWO\n");
     const chk_dup = try tree.run("text(read{path='dup.txt', whole=true})");
     try testing.expectEqualStrings("dup\nTWO\ndup\ndup\n", chk_dup.text);
 
@@ -8657,7 +8657,7 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     try testing.expect(!ed_dup.is_error);
     try testing.expect(std.mem.find(u8, ed_dup.text, "not previously read") == null);
     try expect_has(ed_dup.text, "lines 3-3 (1) -> 3-3 (1)");
-    try expect_has(ed_dup.text, "  3\tTHREE\n");
+    try expect_has(ed_dup.text, "  3#ad\tTHREE\n");
 
     // 2. Multi-item edits={} with lines={a,b}, line=N, line+last, before, after.
     try tree.tmp.dir.writeFile(io, .{
@@ -8686,7 +8686,7 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     );
     try testing.expect(ov_same.is_error);
     try expect_has(ov_same.text, "overlap");
-    try expect_has(ov_same.text, "  2\tL1\n");
+    try expect_has(ov_same.text, "  2#54\tL1\n");
     const bad_pre = try tree.run("edit{path='multi.txt', line=2, prepend='x'}");
     try testing.expect(bad_pre.is_error);
     try expect_has(bad_pre.text, "before");
@@ -8721,7 +8721,7 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     // current text and direct Retry: edit{...} (no redundant read{} prefix when not truncated).
     const s3 = try tree.run("edit{path='map.txt', lines={4, 7}, replace='NOPE'}");
     try testing.expect(s3.is_error);
-    try expect_has(s3.text, "  4\tb3\n");
+    try expect_has(s3.text, "  4#67\tb3\n");
     try expect_has(s3.text, "Retry: edit{path=\"map.txt\", lines={4, 7}");
     try testing.expect(std.mem.find(u8, s3.text, "text(read{") == null);
 
@@ -8732,7 +8732,7 @@ test "codemode edit: line and lines forms apply by position with guards, mapping
     try testing.expect(!sh.is_error);
     const s4 = try tree.run("edit{path='map.txt', lines={9, 10}, replace='NOPE'}");
     try testing.expect(s4.is_error);
-    try expect_has(s4.text, "  9\tX9\n");
+    try expect_has(s4.text, "  9#58\tX9\n");
     try expect_has(s4.text, "Retry: edit{path=\"map.txt\", lines={9, 10}");
     try testing.expect(std.mem.find(u8, s4.text, "text(read{") == null);
 }
@@ -9361,7 +9361,7 @@ test "codemode edit: changed refusal guidance, before/after Retry syntax, and wr
     const r_after_write = try tree.run("text(read{path='written.zig'})");
     try testing.expect(!r_after_write.is_error);
     try testing.expect(std.mem.find(u8, r_after_write.text, "unchanged since call") == null);
-    try expect_has(r_after_write.text, "  1\tn1\n  2\tn2\n  3\tn3\n");
+    try expect_has(r_after_write.text, "  1#ed\tn1\n  2#6b\tn2\n  3#ca\tn3\n");
 
     // External modification after whole-file write{} still refuses with changed since last read.
     const w_ext = try tree.run("write{path='written.zig', content='k1\\nk2\\nk3\\n'}");
@@ -9965,15 +9965,15 @@ test "codemode read dedup and edit map: explicit <=250-line range bypasses elisi
     const r_lines = try tree.run("text(read{path='big.txt', lines={100, 120}})");
     try testing.expect(!r_lines.is_error);
     try testing.expect(std.mem.find(u8, r_lines.text, "unchanged since call") == null);
-    try expect_has(r_lines.text, "  100\tline-100\n");
-    try expect_has(r_lines.text, "  120\tline-120\n");
+    try expect_has(r_lines.text, "  100#54\tline-100\n");
+    try expect_has(r_lines.text, "  120#3d\tline-120\n");
 
     // Explicit bounded offset=100, limit=20 (20 lines <= 250) bypasses elision.
     const r_off = try tree.run("text(read{path='big.txt', offset=100, limit=20})");
     try testing.expect(!r_off.is_error);
     try testing.expect(std.mem.find(u8, r_off.text, "unchanged since call") == null);
-    try expect_has(r_off.text, "  100\tline-100\n");
-    try expect_has(r_off.text, "  119\tline-119\n");
+    try expect_has(r_off.text, "  100#54\tline-100\n");
+    try expect_has(r_off.text, "  119#6b\tline-119\n");
 
     // Large explicit range > 250 lines still deduplicates.
     const r_large = try tree.run("text(read{path='big.txt', lines={1, 300}})");
@@ -11476,4 +11476,107 @@ test "codemode http: r.json auto-parse and truncation hint on cut body" {
     errdefer std.debug.print("http json err: {s}\n", .{res.text});
     try testing.expect(!res.failed);
     try testing.expectEqualStrings("http-json-ok", res.text);
+}
+
+test "codemode edit: hashline tags verify line boundaries and refuse mismatch with nearby hint" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "tags.txt", .data = "alpha\nbeta\ngamma\ndelta\n" });
+    const rd = try tree.run("text(read{path='tags.txt'})");
+    try testing.expect(!rd.is_error);
+
+    const model_text = @import("../harness/model_text.zig");
+    const t_beta = model_text.line_tag("beta");
+    const t_gamma = model_text.line_tag("gamma");
+    const t_delta = model_text.line_tag("delta");
+
+    // 1. Valid tagged replacement succeeds.
+    const ok_script = try std.fmt.allocPrint(
+        arena,
+        "text(edit{{path='tags.txt', lines={{\"2#{s}\", \"2#{s}\"}}, replace='BETA'}})",
+        .{ &t_beta, &t_beta },
+    );
+    const ok_ed = try tree.run(ok_script);
+    try testing.expect(!ok_ed.is_error);
+    try expect_has(ok_ed.text, "BETA");
+
+    // 2. Wrong end-line tag refuses before writing and names the nearby matching line.
+    const bad_script = try std.fmt.allocPrint(
+        arena,
+        "edit{{path='tags.txt', lines={{\"3#{s}\", \"4#{s}\"}}, replace='WRONG'}}",
+        .{ &t_gamma, &t_gamma },
+    );
+    const bad_ed = try tree.run(bad_script);
+    try testing.expect(bad_ed.is_error);
+    try expect_has(bad_ed.text, "end line 4 tag mismatch");
+    try expect_has(bad_ed.text, "line 3 matches");
+
+    // 3. Pure insertion with tagged `line="4#tag", before=...` succeeds cleanly without deleting line 4.
+    const ins_script = try std.fmt.allocPrint(
+        arena,
+        "text(edit{{path='tags.txt', line=\"4#{s}\", before='inserted'}})",
+        .{&t_delta},
+    );
+    const ins_ed = try tree.run(ins_script);
+    try testing.expect(!ins_ed.is_error);
+    const after = try tree.tmp.dir.readFileAlloc(io, "tags.txt", arena, .limited(1024));
+    try testing.expectEqualStrings("alpha\nBETA\ngamma\ninserted\ndelta\n", after);
+}
+
+test "codemode edit: Tree-sitter syntax guard refuses off-by-1 broken syntax before writing and allows force=true" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    const src =
+        \\const std = @import("std");
+        \\fn check_item() !void {
+        \\    const x = .{
+        \\        .a = 1,
+        \\    };
+        \\    try std.testing.expectEqualStrings("hello" ++
+        \\        "world", "helloworld");
+        \\    _ = x;
+        \\}
+        \\
+    ;
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "guard.zig", .data = src });
+    const rd = try tree.run("text(read{path='guard.zig'})");
+    try testing.expect(!rd.is_error);
+
+    // 1. Off-by-1 replace that swallows line 6 (`try std.testing.expectEqualStrings(...)`)
+    // leaves an orphaned string literal and MUST be refused before writing.
+    const broken = try tree.run(
+        \\edit{path="guard.zig", lines={5, 6}, replace=[=[        .b = 2,
+        \\    };]=]}
+    );
+    try testing.expect(broken.is_error);
+    try expect_has(broken.text, "would introduce a syntax error");
+    try expect_has(broken.text, "before=|after=");
+    const unchanged = try tree.tmp.dir.readFileAlloc(io, "guard.zig", arena, .limited(4096));
+    try testing.expectEqualStrings(src, unchanged);
+
+    // 2. Pure insertion via `line=5, before=...` succeeds cleanly without touching line 6.
+    const good = try tree.run(
+        \\edit{path="guard.zig", line=5, before="        .b = 2,"}
+    );
+    try testing.expect(!good.is_error);
+    const updated = try tree.tmp.dir.readFileAlloc(io, "guard.zig", arena, .limited(4096));
+    try testing.expect(std.mem.find(u8, updated, ".b = 2,\n    };\n    try std.testing.expectEqualStrings") != null);
+
+    // 3. Explicit `force=true` overrides the syntax guard when intentionally writing intermediate state.
+    const forced = try tree.run(
+        \\edit{path="guard.zig", line=1, replace="const std = @import(", force=true}
+    );
+    try testing.expect(!forced.is_error);
 }

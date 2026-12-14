@@ -116,6 +116,8 @@ pub extern fn ts_node_end_point(self: Node) Point;
 pub extern fn ts_node_is_null(self: Node) bool;
 pub extern fn ts_node_is_named(self: Node) bool;
 pub extern fn ts_node_has_error(self: Node) bool;
+pub extern fn ts_node_is_error(self: Node) bool;
+pub extern fn ts_node_is_missing(self: Node) bool;
 pub extern fn ts_node_parent(self: Node) Node;
 pub extern fn ts_node_child_count(self: Node) u32;
 pub extern fn ts_node_child(self: Node, child_index: u32) Node;

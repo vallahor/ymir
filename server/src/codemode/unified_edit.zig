@@ -179,6 +179,114 @@ pub const SyntaxClassifier = struct {
     }
 };
 
+pub fn has_builtin_grammar(path: []const u8) bool {
+    const known = grammars.known_of_path(path) orelse return false;
+    return switch (known) {
+        .builtin => true,
+        .download => false,
+    };
+}
+
+pub const SyntaxErrorInfo = struct {
+    line: u32,
+    column: u32,
+    before_errors: u32,
+    after_errors: u32,
+};
+
+pub const SyntaxCheckResult = union(enum) {
+    ok,
+    introduced_error: SyntaxErrorInfo,
+};
+
+const SYNTAX_NODES_MAX: usize = 65_536;
+
+const TreeErrorSummary = struct {
+    count: u32 = 0,
+    first_line: u32 = 0,
+    first_col: u32 = 0,
+    near_line: u32 = 0,
+    near_col: u32 = 0,
+};
+
+fn count_tree_errors(tree: *const ts.Tree, focus_first: u32, focus_last: u32) TreeErrorSummary {
+    var summary: TreeErrorSummary = .{};
+    const root = ts.ts_tree_root_node(tree);
+    if (ts.ts_node_is_null(root) or !ts.ts_node_has_error(root)) return summary;
+
+    var cursor = ts.ts_tree_cursor_new(root);
+    defer ts.ts_tree_cursor_delete(&cursor);
+
+    var visited: usize = 0;
+    var descending = true;
+    while (visited < SYNTAX_NODES_MAX) : (visited += 1) {
+        if (descending) {
+            const node = ts.ts_tree_cursor_current_node(&cursor);
+            if (!ts.ts_node_has_error(node)) {
+                descending = false;
+            } else if (ts.ts_node_is_error(node) or ts.ts_node_is_missing(node)) {
+                summary.count += 1;
+                const pt = ts.ts_node_start_point(node);
+                const line = pt.row + 1;
+                const col = pt.column + 1;
+                if (summary.first_line == 0) {
+                    summary.first_line = line;
+                    summary.first_col = col;
+                }
+                if (summary.near_line == 0 and line + 2 >= focus_first and line <= focus_last + 3) {
+                    summary.near_line = line;
+                    summary.near_col = col;
+                }
+                descending = false;
+            } else if (ts.ts_tree_cursor_goto_first_child(&cursor)) {
+                continue;
+            } else {
+                descending = false;
+            }
+        }
+        if (ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            descending = true;
+        } else if (!ts.ts_tree_cursor_goto_parent(&cursor)) {
+            break;
+        }
+    }
+    return summary;
+}
+
+/// Checks whether a positional edit introduced new Tree-sitter syntax errors (`ERROR` or
+/// `MISSING` nodes) compared to `before_src`. Files without a built-in grammar return `.ok`.
+pub fn check_syntax_regression(
+    path: []const u8,
+    before_src: []const u8,
+    after_src: []const u8,
+    focus_first: u32,
+    focus_last: u32,
+) SyntaxCheckResult {
+    if (!has_builtin_grammar(path)) return .ok;
+    const after_tree = parse_tree(path, after_src) orelse return .ok;
+    defer ts.ts_tree_delete(after_tree);
+    const after_root = ts.ts_tree_root_node(after_tree);
+    if (ts.ts_node_is_null(after_root) or !ts.ts_node_has_error(after_root)) return .ok;
+
+    const after_err = count_tree_errors(after_tree, focus_first, focus_last);
+    if (after_err.count == 0) return .ok;
+
+    const before_err: TreeErrorSummary = if (parse_tree(path, before_src)) |before_tree| blk: {
+        defer ts.ts_tree_delete(before_tree);
+        break :blk count_tree_errors(before_tree, focus_first, focus_last);
+    } else .{};
+
+    if (after_err.count <= before_err.count) return .ok;
+    const err_line = if (after_err.near_line != 0) after_err.near_line else after_err.first_line;
+    const err_col = if (after_err.near_line != 0) after_err.near_col else after_err.first_col;
+    return .{ .introduced_error = .{
+        .line = if (err_line > 0) err_line else focus_first,
+        .column = if (err_col > 0) err_col else 1,
+        .before_errors = before_err.count,
+        .after_errors = after_err.count,
+    } };
+}
+
 fn parse_tree(path: []const u8, source: []const u8) ?*ts.Tree {
     if (source.len == 0 or source.len > std.math.maxInt(u32)) return null;
     const known = grammars.known_of_path(path) orelse return null;
@@ -192,7 +300,6 @@ fn parse_tree(path: []const u8, source: []const u8) ?*ts.Tree {
     if (!ts.ts_parser_set_language(parser, grammar.language)) return null;
     return ts.ts_parser_parse_string(parser, null, source.ptr, @intCast(source.len));
 }
-
 fn classify_in_tree(tree: *const ts.Tree, offset: usize) ?Kind {
     var node = ts.ts_tree_root_node(tree);
     if (ts.ts_node_is_null(node)) return null;
@@ -234,9 +341,9 @@ fn classify_in_tree(tree: *const ts.Tree, offset: usize) ?Kind {
 
 /// All canonical named fields accepted by single-file positional or multi-file bulk `edit{}`.
 pub const REQUEST_FIELDS = [_][]const u8{
-    "mode", "path", "file",  "lines", "line", "last", "replace", "before", "after", "edits",
-    "seen", "glob", "paths", "qid",   "find", "with", "regex",   "kinds",  "steps", "expect",
-    "dry",
+    "mode",   "path",  "file", "lines", "line", "last", "replace", "before", "after", "edits",
+    "seen",   "force", "glob", "paths", "qid",  "find", "with",    "regex",  "kinds", "steps",
+    "expect", "dry",
 };
 
 const TopField = enum {
@@ -929,17 +1036,17 @@ pub fn format_disk_lines(
     var hdr_probe: std.Io.Writer.Allocating = .init(arena);
     model_text.read(&hdr_probe.writer, path, win_first, total, &.{""}) catch
         return error.OutOfMemory;
-    const probe_row_len = std.fmt.count("  {d}\t\n", .{win_first});
+    const probe_row_len = std.fmt.count("  {d}#00\t\n", .{win_first});
     const header_overhead = hdr_probe.written().len -| probe_row_len + 16;
 
     // If expanded leading context would crowd out the focus line, trim leading context first.
     var raw_sum: usize = header_overhead;
     var li: u32 = win_first;
     while (li <= win_last) : (li += 1) {
-        raw_sum += std.fmt.count("  {d}\t\n", .{li}) + disk_lines[li - 1].len;
+        raw_sum += std.fmt.count("  {d}#00\t\n", .{li}) + disk_lines[li - 1].len;
     }
     while (raw_sum > RECOVERY_BYTES_MAX and win_first < clamped_first) {
-        raw_sum -|= std.fmt.count("  {d}\t\n", .{win_first}) + disk_lines[win_first - 1].len;
+        raw_sum -|= std.fmt.count("  {d}#00\t\n", .{win_first}) + disk_lines[win_first - 1].len;
         win_first += 1;
     }
 
@@ -951,9 +1058,8 @@ pub fn format_disk_lines(
     var cur: u32 = win_first;
     while (cur <= win_last and shown_count < RECOVERY_LINES_MAX) : (cur += 1) {
         const line_raw = disk_lines[cur - 1];
-        const row_fixed = std.fmt.count("  {d}\t\n", .{cur});
+        const row_fixed = std.fmt.count("  {d}#00\t\n", .{cur});
         if (used_body + row_fixed >= body_budget) {
-            if (cur <= clamped_last) truncated = true;
             break;
         }
         const avail = body_budget - used_body - row_fixed;

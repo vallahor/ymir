@@ -474,8 +474,8 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     const all = try fixture.call(read, "{\"path\":\"a.txt\"}", true);
     try testing.expect(!all.failed);
     try testing.expectEqualStrings(
-        "path: a.txt\nlines: 1-3 of 3\ntext[3\t]{line\ttext:raw}:\n  1\tone\n  2\ttwo\n  " ++
-            "3\tthree\n",
+        "path: a.txt\nlines: 1-3 of 3\ntext[3\t]{line\ttext:raw}:\n  1#6b\tone\n  2#3b\ttwo\n  " ++
+            "3#ce\tthree\n",
         all.text,
     );
     try testing.expectEqualStrings(
@@ -485,14 +485,14 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     );
     const page = try fixture.call(read, "{\"path\":\"a.txt\",\"offset\":2,\"limit\":1}", false);
     try testing.expectEqualStrings(
-        "path: a.txt\nlines: 2-2 of 3\ntext[1\t]{line\ttext:raw}:\n  2\ttwo\n",
+        "path: a.txt\nlines: 2-2 of 3\ntext[1\t]{line\ttext:raw}:\n  2#3b\ttwo\n",
         page.text,
     );
     const past = try fixture.call(read, "{\"path\":\"a.txt\",\"offset\":9,\"limit\":2}", false);
     try testing.expect(!past.failed);
     try testing.expectEqualStrings("[offset 9 clamped: the file has 3 lines; its last lines " ++
-        "follow]\npath: a.txt\nlines: 2-3 of 3\ntext[2\t]{line\ttext:raw}:\n  2\ttwo\n  " ++
-        "3\tthree\n", past.text);
+        "follow]\npath: a.txt\nlines: 2-3 of 3\ntext[2\t]{line\ttext:raw}:\n  2#3b\ttwo\n  " ++
+        "3#ce\tthree\n", past.text);
     try fixture.put("empty.txt", "");
     try testing.expectEqualStrings(
         "(empty.txt is empty)",
@@ -652,7 +652,7 @@ test "reference bounded read stream errors" {
     Input.chunk_bytes = 2;
     Input.terminal = null;
     const args = "{\"path\":\"fixture\",\"offset\":1,\"limit\":1}";
-    const expected = "path: fixture\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tabc\n";
+    const expected = "path: fixture\nlines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1#bf\tabc\n";
     Input.source = "abc";
     Input.snapshot_bytes = 100;
     const shrunk = try fixture.call(read, args, false);
@@ -1082,7 +1082,7 @@ test "harness files: a page read, a folder read, a patch with context, a redone 
         \\{"path":"sub/a.txt","offset":2,"limit":2}
     , false);
     try testing.expectEqualStrings("path: sub/a.txt\nlines: 2-3 of 4\n" ++
-        "text[2\t]{line\ttext:raw}:\n  2\ttwo\n  3\tthree\n", page.text);
+        "text[2\t]{line\ttext:raw}:\n  2#3b\ttwo\n  3#ce\tthree\n", page.text);
     const folder = try fixture.call(read, "{\"path\":\"sub\"}", false);
     try testing.expect(folder.failed);
     try testing.expect(std.mem.find(
@@ -2142,12 +2142,11 @@ test "harness files: a read under a library root quotes its path line as the abs
     }.allow };
     const plain = try fixture.call(read, "{\"path\":\"core/types.txt\"}", false);
     try testing.expectEqualStrings("path: lib:core/types.txt\nlines: 1-2 of 2\n" ++
-        "text[2\t]{line\ttext:raw}:\n  1\tone\n  2\ttwo\n", plain.text);
+        "text[2\t]{line\ttext:raw}:\n  1#6b\tone\n  2#3b\ttwo\n", plain.text);
     const blank = try fixture.call(read, "{\"path\":\"core/a b.txt\"}", false);
     try testing.expectEqualStrings("path: lib:core/a b.txt\nlines: 1-1 of 1\n" ++
-        "text[1\t]{line\ttext:raw}:\n  1\tone\n", blank.text);
+        "text[1\t]{line\ttext:raw}:\n  1#6b\tone\n", blank.text);
 }
-
 test "harness files: the folded miss hint uses the answering line search once" {
     // skip: requires POSIX (not supported on Windows).
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -2755,7 +2754,7 @@ test "harness files: grep and find skip .gitignore'd files; read and edit still 
     // Only search skips them: a path still reads and edits.
     const read_ignored = try fixture.call(read, "{\"path\":\"a.log\"}", false);
     try testing.expect(!read_ignored.failed);
-    try testing.expect(std.mem.endsWith(u8, read_ignored.text, "  1\tword\n"));
+    try testing.expect(std.mem.endsWith(u8, read_ignored.text, "  1#e6\tword\n"));
     const edit_ignored = try fixture.call(
         edit,
         "{\"path\":\"src/tmp/t.txt\",\"old\":\"word\",\"new\":\"done\"}",
@@ -3557,7 +3556,7 @@ test "read: a limit below 1 shows no line, a limit over the default shows more" 
     // Past the end a limit below 1 still gives the last line.
     const past = try fixture.call(read, "{\"path\":\"a\",\"offset\":50000,\"limit\":0}", false);
     try testing.expectEqualStrings("[offset 50000 clamped: the file has 4 lines; its last lines " ++
-        "follow]\npath: a\nlines: 4-4 of 4\ntext[1\t]{line\ttext:raw}:\n  4\tend\n", past.text);
+        "follow]\npath: a\nlines: 4-4 of 4\ntext[1\t]{line\ttext:raw}:\n  4#3b\tend\n", past.text);
     var many: [80000]u8 = undefined;
     for (0..40000) |i| @memcpy(many[i * 2 ..][0..2], "x\n");
     try fixture.put("a", &many);

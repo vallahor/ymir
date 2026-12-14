@@ -51,3 +51,13 @@ Detailed operational rules, review policy, gate workflows, and cache management 
   `-Dfilter` tests from `zig build verify_table -Dbase=<base>` (skip test runs for docs/copy-only
   changes), `zig build diff_lint -Dbase=<base>`, `zig fmt`, and `zig-lang` handoff items 3 and 5-9.
 - Full handoff, review blockers, gate (`green/<sha>`), and cleanup: [docs/development.md](docs/development.md).
+## Backlog
+
+Project-wide work items, bugs, and follow-ups live in `planner.db` (`backlog` table), never only
+in chat memory:
+
+- **Add:** `backlog{add="[area] concise summary", kind="task"}` (or `kind="question"`).
+- **Close / block:** `backlog{id=N, done="commit or summary"}` / `backlog{id=N, blocked="reason"}`.
+- **Filter with `query{}`:** `query{from="backlog", where={state="open"}}` or narrow by tag/text
+  with `query{from="backlog", where={state="open", text={contains="[ui]"}}}` (columns:
+  `id, kind, state, run, text, decision, updated`; `from="requests"` scopes to the session tree).

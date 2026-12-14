@@ -1280,7 +1280,8 @@ fn add_highlight(
     try out.append(arena, .{ .field = field, .index = index, .spans = spans });
 }
 
-/// The source of each row of a read's text: the bytes after the tab of each `  N\t` line.
+/// The source of each row of a read's text: the bytes after the tab of each `  N\t` or
+/// `  N#xx\t` line.
 fn read_pieces(arena: Allocator, output: []const u8) Allocator.Error![]const Piece {
     var out: std.ArrayList(Piece) = .empty;
     var position: usize = 0;
@@ -1290,8 +1291,15 @@ fn read_pieces(arena: Allocator, output: []const u8) Allocator.Error![]const Pie
         const line = output[position..end];
         const blank = std.mem.findNone(u8, line, " ") orelse continue;
         const digits = std.mem.findNone(u8, line[blank..], "0123456789") orelse continue;
-        if (blank == 0 or digits == 0 or line[blank + digits] != '\t') continue;
-        const start = position + blank + digits + 1;
+        if (blank == 0 or digits == 0) continue;
+        var after = blank + digits;
+        if (after + 3 < line.len and line[after] == '#' and
+            std.ascii.isHex(line[after + 1]) and std.ascii.isHex(line[after + 2]))
+        {
+            after += 3;
+        }
+        if (after >= line.len or line[after] != '\t') continue;
+        const start = position + after + 1;
         try out.append(arena, .{ .start = @intCast(start), .len = @intCast(end - start) });
     }
     return out.items;
