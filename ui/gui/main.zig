@@ -973,6 +973,10 @@ fn app_loop(
     defer github.deinit(renderer.io);
     var mic: @import("Microphone.zig") = .{};
     defer mic.deinit(app.gpa, renderer.io);
+    var update_check: gui.UpdateCheck = .{};
+    defer update_check.deinit(renderer.io);
+    var scratch_watch: gui.ScratchWatch = .{};
+    defer scratch_watch.deinit(app.gpa, renderer.io);
     var github_root: [std.fs.max_path_bytes]u8 = undefined;
     var terminals: @import("TerminalRuntime.zig") = .{};
     defer terminals.deinit(app.gpa);
@@ -1250,8 +1254,32 @@ fn app_loop(
             .mode = .window,
         })) pending = .intent;
         const voice_home = home orelse loop.environ.get("USERPROFILE");
-        if (mic.pump(app, renderer.io, voice_home, renderer.now_ms())) pending = .intent;
         const loop_now = renderer.now_ms();
+        if (mic.pump(app, renderer.io, voice_home, loop_now)) pending = .intent;
+        if (mic.take_duration_warning()) {
+            app.toasts.push(
+                .info,
+                "Voice recording reaches the 5-minute limit in 15 seconds.",
+                loop_now + toasts.ERROR_MS,
+            );
+            pending = .intent;
+        }
+        if (app.client_settings.update_check and !update_check.started) {
+            update_check.start(app.gpa, renderer.io, .{
+                .enabled = true,
+                .current_version = ymir_client.client.VERSION,
+                .update_url = app.client_settings.update_url(),
+            });
+        }
+        if (update_check.poll_notice(renderer.io)) |notice| {
+            app.toasts.push(.info, notice, loop_now + toasts.ERROR_MS);
+            pending = .intent;
+        }
+        scratch_watch.tick(app.gpa, renderer.io, loop_now, &.{folder});
+        if (scratch_watch.poll_warning(app.gpa, renderer.io)) |warning| {
+            app.toasts.push(.info, warning, loop_now + toasts.ERROR_MS);
+            pending = .intent;
+        }
         if (pressure_monitor.take_pressure()) |level| {
             _ = renderer.trim_caches(level);
             pending = .forced;
