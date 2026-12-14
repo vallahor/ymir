@@ -103,13 +103,15 @@ fn apply_measurement(self: *ScratchWatch, total_bytes: u64) void {
             const formatted = if (total_bytes >= 1024 * 1024 * 1024)
                 std.fmt.bufPrint(
                     &self.warning_buf,
-                    "Scratch folder .ymir/local/tmp is {d:.1} GiB. Consider cleaning old temp files.",
+                    "Scratch folder .ymir/local/tmp is {d:.1} GiB. " ++
+                        "Consider cleaning old temp files.",
                     .{gib},
                 )
             else
                 std.fmt.bufPrint(
                     &self.warning_buf,
-                    "Scratch folder .ymir/local/tmp is {d} bytes (exceeds limit). Consider cleaning old temp files.",
+                    "Scratch folder .ymir/local/tmp is {d} bytes (exceeds limit). " ++
+                        "Consider cleaning old temp files.",
                     .{total_bytes},
                 );
             if (formatted) |msg| {
