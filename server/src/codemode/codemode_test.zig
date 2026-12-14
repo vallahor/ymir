@@ -11547,6 +11547,59 @@ test "codemode edit: hashline tags verify line boundaries and refuse mismatch wi
     try testing.expectEqualStrings("alpha\nBETA\ngamma\ninserted\ndelta\n", after);
 }
 
+test "codemode edit: end-line tag mismatch shows disk window around the end line" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    var body: std.ArrayList(u8) = .empty;
+    var i: u32 = 1;
+    while (i <= 40) : (i += 1) {
+        try body.print(arena, "line_{d}\n", .{i});
+    }
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "long_tags.txt", .data = body.items });
+
+    const rd = try tree.run("text(read{path='long_tags.txt'})");
+    try testing.expect(!rd.is_error);
+
+    const model_text = @import("../harness/model_text.zig");
+    const t1 = model_text.line_tag("line_1");
+    const t35 = model_text.line_tag("line_35");
+    // Pass line 1's valid tag as start, and line 35's tag at end line 38 (off by 3).
+    const bad = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='long_tags.txt', lines={{\"1#{s}\", \"38#{s}\"}}, replace='X'}}",
+        .{ &t1, &t35 },
+    ));
+    try testing.expect(bad.is_error);
+    try expect_has(bad.text, "end line 38 tag mismatch");
+    try expect_has(bad.text, "line 35 matches");
+    // Preview window must center around the end line (35..38), not lines 1..9.
+    try expect_has(bad.text, "line_38");
+    try expect_has(bad.text, "line_35");
+    try testing.expect(std.mem.find(u8, bad.text, "line_1\n") == null);
+}
+
+test "codemode read: plain read returns content alongside lines and text" {
+    const io = testing.io;
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "plain.txt", .data = "hello\nworld\n" });
+    const res = try tree.run(
+        "local r = read{path='plain.txt'}\n" ++
+            "assert(type(r.content) == 'string', 'content missing')\n" ++
+            "return r.content .. '|' .. tostring(#r.lines)",
+    );
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("hello\nworld|2", res.text);
+}
+
 test "codemode edit: Tree-sitter syntax guard refuses off-by-1 broken syntax and allows force" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

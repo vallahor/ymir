@@ -911,6 +911,10 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
         try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
         try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
         try testing.expect(
+            std.mem.find(u8, desc, "regex?=true") != null and
+                std.mem.find(u8, desc, "regex=false for code") != null,
+        );
+        try testing.expect(
             std.mem.find(u8, desc, "stat{path}, procs{match?}, disk_free{path?}") != null,
         );
         try testing.expect(

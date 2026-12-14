@@ -284,8 +284,13 @@ pub fn hint_for(
     if (has(msg, "regex parse error")) {
         return prompts.STATIC.get(.grep_regex_literal);
     }
-    // code pasted into a quoted string: its quotes and escapes end the string early
-    if (has(msg, "expected") or has(msg, "unexpected symbol") or has(
+    // code pasted into a quoted string: its quotes and escapes end the string early.
+    // Match Lua syntax parser phrases ("expected near", "expected (to close", "'=' expected"),
+    // not tool errors containing the English word "expected" (e.g. tag mismatch or expect=N).
+    if (has(msg, "expected near") or has(msg, "expected (to close") or has(
+        msg,
+        "'=' expected",
+    ) or has(msg, "unexpected symbol") or has(
         msg,
         "syntax error near",
     ) or has(msg, "unfinished string")) {
@@ -2788,5 +2793,18 @@ test "codemode hint: grep regex parse error suggests regex=false instead of long
             "(an unclosed [, ( or {, or a trailing \\?)",
     );
     try testing.expect(std.mem.find(u8, h, "regex=false") != null);
+    try testing.expect(std.mem.find(u8, h, "long brackets") == null);
+}
+
+test "codemode hint: edit tag mismatch with expected does not trigger long brackets hint" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const h = try hint(
+        arena,
+        "edit{path=\"a.zig\", lines={\"1#aa\", \"2#bb\"}, replace=\"x\\ny\"}",
+        "edit: end line 2 tag mismatch in a.zig (expected #bb, disk has #cc)",
+    );
     try testing.expect(std.mem.find(u8, h, "long brackets") == null);
 }

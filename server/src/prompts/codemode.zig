@@ -598,13 +598,13 @@ pub const DIRECT_INTRO =
 
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
-    "- Batch reads: read{paths={\"a\",\"b\"}} (whole <=400L) or " ++
+    "- Batch: read{paths={\"a\",\"b\"}} (<=400L) or " ++
     "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs).\n" ++
-    "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", " ++
+    "- Insert (not replace): edit{path=p, line=N|\"N#tag\", " ++
     "before|after=[=[...]=]}.\n" ++
     "- Edit+Verify: edit{path=p, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=[...]=]}}, " ++
-    "seen=true}; text(check{paths={p}}) -- 2-hex #tag from read{} only (else N); " ++
-    "skip check on docs.\n" ++
+    "seen=true}; text(check{paths={p}}) -- #tag from read{} only (else N); " ++
+    "skip on docs.\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
     "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
@@ -620,8 +620,8 @@ pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
     "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
-    "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
-    "{rows,paths,qid,total,text}\n" ++
+    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
+    "{rows,paths,qid,total,text} (regex=false for code)\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
     "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
     "- edit (no mix): edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
@@ -642,8 +642,8 @@ pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
     "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
-    "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
-    "{rows,paths,qid,total,text}\n" ++
+    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
+    "{rows,paths,qid,total,text} (regex=false for code)\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", path?, where?, " ++
     "limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
     "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++

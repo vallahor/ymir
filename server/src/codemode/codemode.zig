@@ -7505,6 +7505,7 @@ fn raw_read_result(
         try value.raw_set_str(&ev.o, ev.arena, page, "next", value.int_value(next));
     }
     const text = try value.str_copy(&ev.o, ev.arena, joined.items);
+    try value.raw_set_str(&ev.o, ev.arena, page, "content", text);
     try value.raw_set_str(&ev.o, ev.arena, page, "text", text);
     ev.o.tables.items(.meta)[@backingInt(page)] = .text;
     return page;
@@ -9662,6 +9663,8 @@ fn build_delegated_read_table(
     const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
     for (line_slice, 0..) |ln, idx| try set_idx_str(ev, ltbl, idx + 1, ln);
     try set_val(ev, out, "lines", try recent_text.lines_list(ev, ltbl));
+    const joined = try std.mem.join(ev.arena, "\n", line_slice);
+    try set_str(ev, out, "content", joined);
     try set_str(ev, out, "text", text_bytes);
     return helpers.text_result(ev, out);
 }
@@ -9802,6 +9805,7 @@ fn wrap_delegated_read_text(
                         try set_val(ev, out, "next", value.int_value(@intCast(last + 1)));
                     }
                     const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                    var content_buf: std.ArrayList(u8) = .empty;
                     const body_start_search = at + "lines: ".len + eol;
                     if (std.mem.findPos(u8, s, body_start_search, "\ntext[")) |t_at| {
                         if (std.mem.findPos(u8, s, t_at, ":\n")) |hdr_end| {
@@ -9817,12 +9821,15 @@ fn wrap_delegated_read_text(
                                 else
                                     raw_num;
                                 _ = std.fmt.parseInt(u32, num_part, 10) catch break;
+                                if (idx > 0) try content_buf.append(ev.arena, '\n');
+                                try content_buf.appendSlice(ev.arena, row[tab + 1 ..]);
                                 idx += 1;
                                 try set_idx_str(ev, ltbl, idx, row[tab + 1 ..]);
                             }
                         }
                     }
                     try set_val(ev, out, "lines", try recent_text.lines_list(ev, ltbl));
+                    try set_str(ev, out, "content", content_buf.items);
                     try set_val(ev, out, "text", text_val);
                     return helpers.text_result(ev, out);
                 }
@@ -9838,6 +9845,7 @@ fn wrap_delegated_read_text(
     try set_val(ev, out, "last", value.int_value(count));
     try set_val(ev, out, "total", value.int_value(count));
     try set_val(ev, out, "lines", try recent_text.lines_list(ev, list.table));
+    try set_val(ev, out, "content", text_val);
     try set_val(ev, out, "text", text_val);
     return helpers.text_result(ev, out);
 }
@@ -10869,6 +10877,34 @@ fn format_pos_refusal(
     op: PosEditOp,
     op_text: []const u8,
 ) Allocator.Error![]const u8 {
+    return format_pos_refusal_window(
+        arena,
+        runner,
+        reason,
+        raw_path,
+        id,
+        req_first,
+        req_last,
+        req_first,
+        req_last,
+        op,
+        op_text,
+    );
+}
+
+fn format_pos_refusal_window(
+    arena: Allocator,
+    runner: *Runner,
+    reason: []const u8,
+    raw_path: []const u8,
+    id: unified_read.FileIdentity,
+    req_first: u32,
+    req_last: u32,
+    focus_first: u32,
+    focus_last: u32,
+    op: PosEditOp,
+    op_text: []const u8,
+) Allocator.Error![]const u8 {
     const total: u32 = @intCast(id.lines.len);
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -10879,8 +10915,8 @@ fn format_pos_refusal(
         arena,
         id.display_path,
         id.lines,
-        req_first,
-        req_last,
+        focus_first,
+        focus_last,
     );
     if (win.text.len > 0) {
         w.writeAll(win.text) catch return error.OutOfMemory;
@@ -11410,9 +11446,17 @@ fn prepare_single_file_edit(
                             "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has #{s})",
                             .{ eff_last, id.display_path, &want, &actual },
                         );
+                    const win_first = if (nearby) |n_ln|
+                        (if (n_ln < eff_last and eff_last - n_ln < 8) n_ln else eff_last)
+                    else
+                        eff_last;
+                    const win_last = if (nearby) |n_ln|
+                        (if (n_ln > eff_last and n_ln - eff_last < 8) n_ln else eff_last)
+                    else
+                        eff_last;
                     return eval.throw_at_caller(
                         ev,
-                        try format_pos_refusal(
+                        try format_pos_refusal_window(
                             ev.arena,
                             runner,
                             reason,
@@ -11420,6 +11464,8 @@ fn prepare_single_file_edit(
                             id,
                             eff_first,
                             eff_last,
+                            win_first,
+                            win_last,
                             op,
                             op_text,
                         ),
