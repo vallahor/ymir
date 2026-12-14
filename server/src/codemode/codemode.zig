@@ -2942,6 +2942,8 @@ fn setup(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait", wait);
     try setup_subagent(ev, wait_any, subagent_list);
     try setup_agent(ev);
+    try setup_db(ev);
+    try setup_http(ev);
     try entry_helpers(ev);
     try attach_global_dispatch(ev, stdlib_keys_len);
     ev.on_watch = watch_read;
@@ -12673,6 +12675,130 @@ fn lua_credential_bindings(
         try out.append(ev.arena, try parse_one_cred_binding(ev, v.u.t));
     }
     return out.items;
+}
+/// Shared `__call` metamethod forwarding `tbl(args...)` to the builtin stored in `vals[0]`.
+fn lua_callable_forward(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const target = vals[0].u.func;
+    const builtin = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(target))];
+    const forwarded = if (args.len > 0) args[1..] else &.{};
+    return builtin(ev, forwarded, target);
+}
+
+/// Bind callable `db` table: `db{...}` via `__call` plus `db.query{...}` and `db.schema{...}`.
+fn setup_db(ev: *Eval) LuaFailure!void {
+    const db_fn = value.raw_get_str(&ev.o, ev.globals, "db");
+    if (db_fn.kind != .function) return;
+    const db_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const call_fn = try lib.builtin(ev, "db", lua_callable_forward);
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(call_fn.u.func))] =
+        try ev.arena.dupe(Value, &.{db_fn});
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__call", call_fn);
+    ev.o.tables.items(.mt)[@backingInt(db_tbl)] = mt;
+    try value.raw_set_str(&ev.o, ev.arena, db_tbl, "query", db_fn);
+    const schema_fn = try lib.builtin(ev, "db.schema", lua_db_schema);
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(schema_fn.u.func))] =
+        try ev.arena.dupe(Value, &.{db_fn});
+    try value.raw_set_str(&ev.o, ev.arena, db_tbl, "schema", schema_fn);
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "db", value.table_value(db_tbl));
+}
+
+/// `db.schema{name?}` / `db.schema("ymir")`: forwards to `db{..., schema=true}`.
+fn lua_db_schema(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const target = vals[0].u.func;
+    const builtin = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(target))];
+    const given = lib.arg(args, 0);
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    switch (given.kind) {
+        .nil => {},
+        .string => try set_val(ev, tbl, "name", given),
+        .table => {
+            var key = NIL;
+            while (value.table_next(&ev.o, given.u.t, key)) |next| {
+                if (next.k.kind == .nil) break;
+                key = next.k;
+                try value.raw_set(&ev.o, ev.arena, tbl, next.k, next.v);
+            }
+        },
+        else => return builtin(ev, args, target),
+    }
+    if (value.raw_get_str(&ev.o, tbl, "schema").kind == .nil) {
+        try set_val(ev, tbl, "schema", value.bool_value(true));
+    }
+    const forwarded = try ev.arena.dupe(Value, &.{value.table_value(tbl)});
+    return builtin(ev, forwarded, target);
+}
+
+/// Bind callable `http` table: `http{...}` / `http("url")` via `__call` plus
+/// `http.get`, `http.post`, `http.put`, `http.patch`, `http.delete`, `http.head`, `http.request`.
+fn setup_http(ev: *Eval) LuaFailure!void {
+    const http_fn = value.raw_get_str(&ev.o, ev.globals, "http");
+    if (http_fn.kind != .function) return;
+    const http_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const call_fn = try lib.builtin(ev, "http", lua_callable_forward);
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(call_fn.u.func))] =
+        try ev.arena.dupe(Value, &.{http_fn});
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__call", call_fn);
+    ev.o.tables.items(.mt)[@backingInt(http_tbl)] = mt;
+    try value.raw_set_str(&ev.o, ev.arena, http_tbl, "request", http_fn);
+    const HttpVerb = struct { name: []const u8, method: []const u8 };
+    for ([_]HttpVerb{
+        .{ .name = "get", .method = "GET" },
+        .{ .name = "post", .method = "POST" },
+        .{ .name = "put", .method = "PUT" },
+        .{ .name = "patch", .method = "PATCH" },
+        .{ .name = "delete", .method = "DELETE" },
+        .{ .name = "head", .method = "HEAD" },
+    }) |verb| {
+        const vname = try ev.arena.print("http.{s}", .{verb.name});
+        const vf = try lib.builtin(ev, vname, lua_http_verb);
+        const method_val = try value.str_copy(&ev.o, ev.arena, verb.method);
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(vf.u.func))] =
+            try ev.arena.dupe(Value, &.{ http_fn, method_val });
+        try value.raw_set_str(&ev.o, ev.arena, http_tbl, verb.name, vf);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "http", value.table_value(http_tbl));
+}
+
+/// `http.<verb>{...}` or `http.<verb>("https://...", {body=...})`: defaults `method` and runs `http`.
+fn lua_http_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const target = vals[0].u.func;
+    const method_val = vals[1];
+    const builtin = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(target))];
+    const given = lib.arg(args, 0);
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
+    switch (given.kind) {
+        .string => {
+            const extra = lib.arg(args, 1);
+            if (extra.kind == .table) {
+                var key = NIL;
+                while (value.table_next(&ev.o, extra.u.t, key)) |next| {
+                    if (next.k.kind == .nil) break;
+                    key = next.k;
+                    try value.raw_set(&ev.o, ev.arena, tbl, next.k, next.v);
+                }
+            }
+            try set_val(ev, tbl, "url", given);
+        },
+        .table => {
+            var key = NIL;
+            while (value.table_next(&ev.o, given.u.t, key)) |next| {
+                if (next.k.kind == .nil) break;
+                key = next.k;
+                try value.raw_set(&ev.o, ev.arena, tbl, next.k, next.v);
+            }
+        },
+        else => return builtin(ev, args, target),
+    }
+    if (value.raw_get_str(&ev.o, tbl, "method").kind == .nil) {
+        try set_val(ev, tbl, "method", method_val);
+    }
+    const forwarded = try ev.arena.dupe(Value, &.{value.table_value(tbl)});
+    return builtin(ev, forwarded, target);
 }
 
 fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {

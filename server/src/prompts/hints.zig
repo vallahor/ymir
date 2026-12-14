@@ -141,6 +141,43 @@ pub const codemode = struct {
         .contains = "Lua has no contains: s:find(x, 1, true) ~= nil (plain, no pattern).",
         .split = SPLIT_HINT,
     });
+    /// Namespace table hint families when called directly as a function (`subagent{}` etc.).
+    pub const NamespaceHint = enum { subagent, workflow, json, re, mcp };
+
+    pub const NAMESPACE_HINT = std.enums.EnumArray(NamespaceHint, []const u8).init(.{
+        .subagent = "subagent is a namespace table, not a function: call subagent.code{...}, " ++
+            "subagent.fix{...}, subagent.investigate{...}, subagent.review{...}, " ++
+            "subagent.list{}, or subagent.status{...} (use help(\"subagent\")).",
+        .workflow = "workflow is a namespace table, not a function: call " ++
+            "workflow.start{name|code, args?}, workflow.run{...}, workflow.resume{...}, " ++
+            "or workflow.patch{...}.",
+        .json = "json is a namespace table, not a function: call json.decode(s) or " ++
+            "json.encode(t).",
+        .re = "re is a namespace table, not a function: call re.find(s, pat), " ++
+            "re.match(s, pat), re.gmatch(s, pat), or re.gsub(s, pat, repl).",
+        .mcp = "mcp is a namespace table, not a function: call mcp.<server>.<tool>{...} " ++
+            "(use help(\"mcp\") to list servers).",
+    });
+
+    /// Other-language table/json field hint families (`json.parse`, `table.push`, etc.).
+    pub const TableFieldHint = enum {
+        json_parse,
+        json_stringify,
+        table_len,
+        table_push,
+        table_join,
+        table_contains,
+    };
+
+    pub const TABLE_FIELD_HINT = std.enums.EnumArray(TableFieldHint, []const u8).init(.{
+        .json_parse = "Lua uses json.decode(s), not json.parse(s).",
+        .json_stringify = "Lua uses json.encode(t), not json.stringify(t).",
+        .table_len = "Lua has no table.len: use #t for list length (or count pairs(t) for maps).",
+        .table_push = "Lua has no table.push/append: use table.insert(t, v) or t[#t + 1] = v.",
+        .table_join = "Lua has no table.join: use table.concat(t, sep).",
+        .table_contains = "Lua has no table.contains: loop with " ++
+            "for _, v in ipairs(t) do if v == x then ... end end.",
+    });
 
     /// Global function hint families for other-language names.
     pub const OtherGlobalHint = enum { append, len, join, split };
@@ -151,8 +188,6 @@ pub const codemode = struct {
         .join = "Lua has no join: table.concat(list, sep).",
         .split = SPLIT_HINT,
     });
-
-    /// Format templates for codemode error hints with runtime arguments.
     pub const OPEN_BRACKET_FMT =
         "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close " ++
         "it with {c} (as in edit{{path=p, lines={{1, 2}}, replace=[=[b]=]}}).";
@@ -243,6 +278,15 @@ pub const codemode = struct {
         invalid_ast,
     };
 
+    pub const BUILTIN_FUNC_INDEX_FMT =
+        "{s} is a built-in function, not a namespace table: call {s}{{...}} directly " ++
+        "(use signature(\"{s}\") for fields).";
+    pub const FUNC_NOT_TABLE_FMT =
+        "{s} is a function, not a table, so it cannot be indexed or measured with #: " ++
+        "call {s}(...) or collect an iterator in a loop.";
+    pub const TABLE_NOT_CALLABLE_FMT =
+        "{s} is a table, not a function: call one of its methods ({s}.<verb>{{...}}) " ++
+        "or check help(\"{s}\").";
     pub const QUERY_STATIC = std.enums.EnumArray(QueryStatic, []const u8).init(.{
         .expired_qid = "Error: query handle (qid) is unknown or expired (qid handles are " ++
             "session-local and bounded).\n" ++

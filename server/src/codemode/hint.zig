@@ -238,14 +238,30 @@ pub fn hint_for(
     if (has(msg, "attempt to index a function value") and has(code, "string.lines(")) {
         return prompts.STATIC.get(.string_lines_index);
     }
+    // db.query{}, read.file{}: a built-in global function indexed like a namespace table
+    if (quoted_after(msg, "attempt to index a function value (global '") orelse
+        quoted_after(msg, "attempt to get length of a function value (global '")) |gname|
+    {
+        if (std.mem.eql(u8, gname, "lines")) {
+            return prompts.STATIC.get(.iterator_not_table);
+        }
+        return arena.print(prompts.BUILTIN_FUNC_INDEX_FMT, .{ gname, gname, gname });
+    }
     // #rows or rows[i] where rows = lines(p): an iterator is a function
     if (has(msg, "attempt to get length of a function value") or has(
         msg,
         "attempt to index a function value (local",
-    ) or has(msg, "attempt to index a function value (global")) {
+    )) {
+        if (code.len == 0 or has(code, "lines(") or has(code, "gmatch(")) {
+            return prompts.STATIC.get(.iterator_not_table);
+        }
+        if (quoted_after(msg, "attempt to index a function value (local '") orelse
+            quoted_after(msg, "attempt to get length of a function value (local '")) |lname|
+        {
+            return arena.print(prompts.FUNC_NOT_TABLE_FMT, .{ lname, lname });
+        }
         return prompts.STATIC.get(.iterator_not_table);
     }
-    // a loop of reads or edits over many files: one call does many (the call limit's message)
     if (has(msg, "tool call limit (")) {
         return prompts.STATIC.get(.tool_call_limit);
     }
@@ -305,6 +321,24 @@ pub fn hint_for(
         return prompts.STATIC.get(.read_structured_default);
     }
 
+    // json.parse/stringify and table.len/push/join/contains: other-language table fields
+    if (quoted_after(msg, "attempt to call a nil value (field '")) |fname| {
+        if (std.meta.stringToEnum(TableFieldMethod, fname)) |other| {
+            const is_json = has(code, "json.");
+            const is_table = has(code, "table.");
+            switch (other) {
+                .parse => if (is_json) return prompts.TABLE_FIELD_HINT.get(.json_parse),
+                .stringify => if (is_json) return prompts.TABLE_FIELD_HINT.get(.json_stringify),
+                .len, .length => if (is_table) return prompts.TABLE_FIELD_HINT.get(.table_len),
+                .push, .append => if (is_table) return prompts.TABLE_FIELD_HINT.get(.table_push),
+                .join => if (is_table) return prompts.TABLE_FIELD_HINT.get(.table_join),
+                .contains, .includes => if (is_table) {
+                    return prompts.TABLE_FIELD_HINT.get(.table_contains);
+                },
+            }
+        }
+    }
+
     // s:trim_space(), s:startswith(x): string functions of other languages
     for (
         [_][]const u8{
@@ -340,6 +374,13 @@ pub fn hint_for(
     if (has(msg, "attempt to call a table value") and has(msg, "for iterator")) {
         return prompts.STATIC.get(.for_in_table);
     }
+    // subagent{}, workflow{}, json{}, re{}, mcp{}: namespace tables called directly
+    if (quoted_after(msg, "attempt to call a table value (global '")) |tname| {
+        if (std.meta.stringToEnum(prompts.NamespaceHint, tname)) |ns| {
+            return prompts.NAMESPACE_HINT.get(ns);
+        }
+        return arena.print(prompts.TABLE_NOT_CALLABLE_FMT, .{ tname, tname, tname });
+    }
     // check{...}.text: check returns ok first, then the text
     if (has(msg, "attempt to index a boolean value") and has(code, "check{")) {
         return prompts.STATIC.get(.check_returns_tuple);
@@ -362,25 +403,37 @@ pub fn hint_for(
     )) |name| return unknown_global_hint(arena, name, known);
     return "";
 }
+/// Other-language field names called on json.* or table.*.
+const TableFieldMethod = enum {
+    parse,
+    stringify,
+    len,
+    length,
+    push,
+    append,
+    join,
+    contains,
+    includes,
+};
+
 /// String functions of other languages a script calls as a method or a field.
-const StringFunction =
-    enum {
-        trim_space,
-        strip,
-        trim_left,
-        trim_right,
-        lstrip,
-        rstrip,
-        startswith,
-        starts_with,
-        has_prefix,
-        endswith,
-        ends_with,
-        has_suffix,
-        contains,
-        includes,
-        split,
-    };
+const StringFunction = enum {
+    trim_space,
+    strip,
+    trim_left,
+    trim_right,
+    lstrip,
+    rstrip,
+    startswith,
+    starts_with,
+    has_prefix,
+    endswith,
+    ends_with,
+    has_suffix,
+    contains,
+    includes,
+    split,
+};
 
 /// Global functions of other languages.
 const OtherGlobal = enum { append, push, len, join, split };
@@ -2651,4 +2704,64 @@ test "codemode hint: outcome stop does not trigger long-brackets hint" {
     );
     try testing.expect(std.mem.find(u8, h, "long brackets") == null);
     try testing.expect(std.mem.find(u8, h, "expect=\"any\"") != null);
+}
+
+test "codemode hint: built-in function indexed, namespace table called, and json/table methods" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Global built-in function indexed like a namespace: never emit iterator hint.
+    const h_fn = try hint(
+        arena,
+        "local r = read.file{path='a.zig'}",
+        "[string \"codemode\"]:1: attempt to index a function value (global 'read')",
+    );
+    try testing.expect(std.mem.find(u8, h_fn, "built-in function") != null);
+    try testing.expect(std.mem.find(u8, h_fn, "call read{...} directly") != null);
+    try testing.expect(std.mem.find(u8, h_fn, "iterator") == null);
+
+    // Global `lines` still gets the iterator hint.
+    const h_lines = try hint(
+        arena,
+        "local x = lines[1]",
+        "[string \"codemode\"]:1: attempt to index a function value (global 'lines')",
+    );
+    try testing.expect(std.mem.find(u8, h_lines, "return an iterator") != null);
+
+    // Local non-iterator function indexed does not falsely claim lines()/gmatch().
+    const h_local_fn = try hint(
+        arena,
+        "local fn = function() end\nreturn fn.x",
+        "[string \"codemode\"]:2: attempt to index a function value (local 'fn')",
+    );
+    try testing.expect(std.mem.find(u8, h_local_fn, "fn is a function, not a table") != null);
+
+    // Non-callable namespace tables called directly.
+    const h_sub = try hint(
+        arena,
+        "subagent{task='x'}",
+        "[string \"codemode\"]:1: attempt to call a table value (global 'subagent')",
+    );
+    try testing.expect(std.mem.find(u8, h_sub, "subagent.code") != null);
+    const h_json = try hint(
+        arena,
+        "json('{}')",
+        "[string \"codemode\"]:1: attempt to call a table value (global 'json')",
+    );
+    try testing.expect(std.mem.find(u8, h_json, "json.decode") != null);
+
+    // Cross-language json.* and table.* field names.
+    const h_parse = try hint(
+        arena,
+        "local x = json.parse(s)",
+        "[string \"codemode\"]:1: attempt to call a nil value (field 'parse')",
+    );
+    try testing.expect(std.mem.find(u8, h_parse, "json.decode") != null);
+    const h_push = try hint(
+        arena,
+        "table.push(t, 1)",
+        "[string \"codemode\"]:1: attempt to call a nil value (field 'push')",
+    );
+    try testing.expect(std.mem.find(u8, h_push, "table.insert") != null);
 }

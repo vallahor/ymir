@@ -11191,3 +11191,114 @@ test "codemode read: batch paths accepts single lines={a,b} range and exposes it
     try testing.expect(!res.is_error);
     try expect_has(res.text, "batch-lines-ok");
 }
+
+test "codemode callable namespaces: db.query/schema, http verbs, and built-in function origin" {
+    const cm_helpers = @import("helpers.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. db.query and db.schema forward through coordination db helper.
+    const FakeDb = struct {
+        seen_sql: bool = false,
+        seen_schema: bool = false,
+        fn call(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            helper: cm_helpers.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!catalog_module.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (helper == .db) {
+                if (std.mem.find(u8, args_json, "\"SELECT 1\"") != null) self.seen_sql = true;
+                if (std.mem.find(u8, args_json, "\"schema\":true") != null) self.seen_schema = true;
+            }
+            return .{
+                .text = "ok",
+                .details_json = "{\"rows\":[{\"n\":1}],\"columns\":[\"n\"],\"count\":1}",
+            };
+        }
+    };
+    var fake_db: FakeDb = .{};
+    var r: Run = .init();
+    defer r.deinit();
+    var opts = r.opts();
+    opts.coordination = .{ .context = &fake_db, .call = FakeDb.call };
+    try r.go(
+        \\local a = db.query{sql = "SELECT 1"}
+        \\local b = db.schema{name = "ymir"}
+        \\local c = db{sql = "SELECT 1"}
+        \\assert(a.count == 1 and b.count == 1 and c.count == 1)
+        \\return "db-callable-ok"
+    , opts);
+    errdefer std.debug.print("db callable res: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expect(fake_db.seen_sql);
+    try testing.expect(fake_db.seen_schema);
+
+    // 2. http.get / http.post / http.request verbs work and inject method.
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const vault_path = try std.fs.path.join(gpa, &.{ root, "vault_v.bin" });
+    defer gpa.free(vault_path);
+    var vault_store = try stage2a_vault.VaultStore.open(gpa, io, vault_path);
+    defer vault_store.deinit(gpa);
+    var handle_table = stage2a_vault.HandleTable.init();
+    defer handle_table.deinit(gpa);
+    const MockHttp = struct {
+        saw_get: bool = false,
+        saw_post: bool = false,
+        fn send(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            prepared: *const stage2a_http_egress.PreparedHttpEgress,
+        ) codemode.HttpTransportError!stage2a_http_egress.RawHttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (prepared.method) {
+                .get => self.saw_get = true,
+                .post => self.saw_post = true,
+                else => {},
+            }
+            return .{
+                .status = 200,
+                .headers = &[_]stage2a_http_egress.KeyValue{},
+                .body_chunks = &.{"{\"ok\":true}"},
+            };
+        }
+    };
+    var mock_http: MockHttp = .{};
+    const pub_ip = [_]std.Io.net.IpAddress{.{ .ip4 = .{ .bytes = .{ 93, 184, 216, 34 }, .port = 443 } }};
+    var r2: Run = .init();
+    defer r2.deinit();
+    var opts2 = r2.opts();
+    opts2.io = io;
+    opts2.root = root;
+    opts2.http_egress = .{
+        .vault_store = &vault_store,
+        .handle_table = &handle_table,
+        .calling_run_id = "run_http_verbs",
+        .resolved_ips = &pub_ip,
+        .transport = .{ .context = &mock_http, .send = MockHttp.send },
+    };
+    try r2.go(
+        \\local g = http.get("https://api.example.com/ping")
+        \\local p = http.post{url = "https://api.example.com/items", json = {a = 1}}
+        \\assert(g.status == 200 and p.status == 200)
+        \\return "http-verbs-ok"
+    , opts2);
+    errdefer std.debug.print("http verbs res: {s}\n", .{r2.result.text});
+    try testing.expect(!r2.result.failed);
+    try testing.expect(mock_http.saw_get and mock_http.saw_post);
+
+    // 3. Indexing a built-in function fails pre-run with built-in-function hint, never iterator hint.
+    var r3: Run = .init();
+    defer r3.deinit();
+    try r3.go("return read.file{path='a.zig'}", r3.opts());
+    try testing.expect(r3.result.failed);
+    try expect_has(r3.result.text, "built-in function");
+    try testing.expect(std.mem.find(u8, r3.result.text, "return an iterator") == null);
+}

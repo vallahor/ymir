@@ -233,10 +233,9 @@ const SingleReturn = enum {
 };
 
 /// Namespaced built-in tables whose verb calls (`<ns>.<verb>{...}`) return a single table.
-const SingleReturnNs = enum { git, subagent, workflow };
+const SingleReturnNs = enum { git, subagent, workflow, db, http };
 /// The names that make globals at run time.
 const RuntimeName = enum { _G, _ENV, load };
-
 /// The re functions whose literal pattern the check compiles, with the index of their flags.
 const ReFunction = enum {
     find,
@@ -315,7 +314,8 @@ pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
         const node = tree.full(@intCast(index));
         switch (kind) {
             .assign => for (tree.span_ids(node.list2)) |target| {
-                const t = tree.full(target);
+                var t = tree.full(target);
+                while (t.kind == .index and t.a != 0) t = tree.full(t.a);
                 if (t.kind == .global) try defined.assigned.put(arena, tree.name_text(t.name), {});
             },
             .global => {
@@ -323,7 +323,6 @@ pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
                     RuntimeName,
                     tree.name_text(node.name),
                 ) != null) defined.runtime_names = true;
-                // a script local or upvalue named _ENV is in scope
                 if (node.a != 0) defined.runtime_names = true;
             },
             else => {},
@@ -379,19 +378,6 @@ const Reach = struct {
     tool_names: []const []const u8,
 };
 
-/// FIELD in `<global_name>.FIELD` (a constant key on a global table), else null.
-fn global_field(tree: *const Ast, id: NodeId, global_name: []const u8) ?[]const u8 {
-    const node = tree.full(id);
-    if (node.kind != .index or node.v == 0) return null;
-    const table = tree.full(node.a);
-    if (table.kind != .global or
-        !std.mem.eql(u8, tree.name_text(table.name), global_name)) return null;
-    return tree.str_text(@intCast(node.v));
-}
-
-/// A call the run would fail on: `NAME(...)` of a global that no setup and no assignment of
-/// the script makes, or a literal re pattern
-/// the regex engine refuses.
 fn call_problem(
     arena: Allocator,
     tree: *const Ast,
@@ -414,7 +400,18 @@ fn call_problem(
                 .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
             );
         }
-        if (existing.kind != .nil) return null;
+        if (existing.kind == .table) {
+            const mt = reach.objects.tables.items(.mt)[@backingInt(existing.u.t)];
+            const callable = mt != .none and
+                value.raw_get_str(reach.objects, mt, "__call").kind != .nil;
+            if (!callable) {
+                return try arena.print(
+                    "[string \"codemode\"]:{d}: attempt to call a table value (global '{s}')",
+                    .{ node.line, name },
+                );
+            }
+            return null;
+        }
         if (harness_catalog.new_name(name)) |now| {
             return try arena.print(
                 "[string \"codemode\"]:{d}: " ++ harness_catalog.RENAMED_REFUSAL,
@@ -436,19 +433,78 @@ fn call_problem(
             .{ node.line, name },
         );
     }
-    if (global_field(tree, node.a, "subagent")) |field| {
-        if (!defined.has("subagent")) {
-            if (route.RemovedCall.parse_subagent_field(field)) |removed| {
-                return try arena.print(
-                    "[string \"codemode\"]:{d}: {s}",
-                    .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
-                );
+    if (callee.kind == .index and callee.v != 0) {
+        const table = tree.full(callee.a);
+        if (table.kind == .global) {
+            const gname = tree.name_text(table.name);
+            const field = tree.str_text(@intCast(callee.v));
+            if (std.mem.eql(u8, gname, "subagent") and !defined.has("subagent")) {
+                if (route.RemovedCall.parse_subagent_field(field)) |removed| {
+                    return try arena.print(
+                        "[string \"codemode\"]:{d}: {s}",
+                        .{ node.line, try route.text(arena, .removed, .{ .removed = removed }) },
+                    );
+                }
+            }
+            if (!defined.runtime_names and !defined.has(gname)) {
+                const gval = value.raw_get_str(reach.objects, reach.globals, gname);
+                switch (gval.kind) {
+                    .function => return try arena.print(
+                        "[string \"codemode\"]:{d}: attempt to index a function value (global '{s}')",
+                        .{ node.line, gname },
+                    ),
+                    .table => {
+                        const mt = reach.objects.tables.items(.mt)[@backingInt(gval.u.t)];
+                        const has_index = mt != .none and
+                            value.raw_get_str(reach.objects, mt, "__index").kind != .nil;
+                        if (!has_index and
+                            value.raw_get_str(reach.objects, gval.u.t, field).kind == .nil)
+                        {
+                            const avail = try table_string_keys(arena, reach.objects, gval.u.t);
+                            if (avail.len > 0) {
+                                return try arena.print(
+                                    "[string \"codemode\"]:{d}: attempt to call a nil value " ++
+                                        "(field '{s}') on '{s}' (available: {s})",
+                                    .{ node.line, field, gname, avail },
+                                );
+                            }
+                            return try arena.print(
+                                "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')",
+                                .{ node.line, field },
+                            );
+                        }
+                    },
+                    else => {},
+                }
             }
         }
     }
     return re_problem(arena, tree, node, defined);
 }
 
+/// Comma-separated list of up to 12 string keys in `tid` for pre-run missing-field diagnostics.
+fn table_string_keys(
+    arena: Allocator,
+    objects: *const value.Objects,
+    tid: value.TableId,
+) Allocator.Error![]const u8 {
+    const MAX_SHOWN: usize = 12;
+    const keys = objects.tables.items(.keys)[@backingInt(tid)].items;
+    const vals = objects.tables.items(.vals)[@backingInt(tid)].items;
+    var out: std.ArrayList(u8) = .empty;
+    var shown: usize = 0;
+    var total: usize = 0;
+    for (keys, vals) |k, v| {
+        if (k.kind != .string or v.kind == .nil) continue;
+        total += 1;
+        if (shown >= MAX_SHOWN) continue;
+        if (shown > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, value.as_str(objects, k));
+        shown += 1;
+    }
+    if (total > MAX_SHOWN) try out.appendSlice(arena, ", ...");
+    return out.items;
+}
 /// `re.FN(s, "pattern", ...)` with a literal pattern and literal or absent flags that the regex
 /// engine refuses: the error the call would raise, with the pattern.
 fn re_problem(
@@ -801,4 +857,62 @@ test "codemode name_check: known-wrong alias field reads on single-return locals
             "local r2 = run{cmd='x'}; r2 = {}; text(r2.stdout); " ++
             "local r3 = read{path='a'}; pcall(function() return r3.body end)",
     ));
+}
+
+test "codemode name_check: pre-run catches function indexing, non-callable tables, and missing fields" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+
+    var objects = try value.Objects.init(arena);
+    const globals = try value.new_table(&objects, arena, 0, .none);
+    const dummy_fn = value.func_value(try objects.new_native(arena, .{
+        .builtin = struct {
+            fn f(_: *value.Eval, _: []const value.Value, _: value.FuncId) value.Error![]const value.Value {
+                return &.{};
+            }
+        }.f,
+        .name = "dummy",
+    }));
+    // Bare function global: `read`
+    try value.raw_set_str(&objects, arena, globals, "read", dummy_fn);
+    // Non-callable namespace table: `workflow` with `start`, `run`
+    const wf_tbl = try value.new_table(&objects, arena, 0, .none);
+    try value.raw_set_str(&objects, arena, wf_tbl, "start", dummy_fn);
+    try value.raw_set_str(&objects, arena, wf_tbl, "run", dummy_fn);
+    try value.raw_set_str(&objects, arena, globals, "workflow", value.table_value(wf_tbl));
+    // Callable namespace table: `db` with `__call` and `query`
+    const db_tbl = try value.new_table(&objects, arena, 0, .none);
+    const db_mt = try value.new_table(&objects, arena, 0, .none);
+    try value.raw_set_str(&objects, arena, db_mt, "__call", dummy_fn);
+    objects.tables.items(.mt)[@backingInt(db_tbl)] = db_mt;
+    try value.raw_set_str(&objects, arena, db_tbl, "query", dummy_fn);
+    try value.raw_set_str(&objects, arena, globals, "db", value.table_value(db_tbl));
+
+    // Indexing a built-in function fails pre-run.
+    try testing.expect(try parser.parse("read.file{path='a.zig'}", .{}));
+    const e1 = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
+    try testing.expect(std.mem.find(u8, e1, "attempt to index a function value (global 'read')") != null);
+
+    // Calling a non-callable namespace table fails pre-run.
+    try testing.expect(try parser.parse("workflow{name='x'}", .{}));
+    const e2 = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
+    try testing.expect(std.mem.find(u8, e2, "attempt to call a table value (global 'workflow')") != null);
+
+    // Calling a missing field on a namespace table fails pre-run with available fields.
+    try testing.expect(try parser.parse("workflow.bogus{}", .{}));
+    const e3 = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
+    try testing.expect(std.mem.find(u8, e3, "attempt to call a nil value (field 'bogus')") != null);
+    try testing.expect(std.mem.find(u8, e3, "available: start, run") != null);
+
+    // Callable table (`db{}` and `db.query{}`) and valid verb (`workflow.start{}`) pass.
+    try testing.expect(try parser.parse("db{}; db.query{}; workflow.start{}", .{}));
+    try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &objects, globals, &.{}));
+
+    // Script-mutated table field (`workflow.custom = ...; workflow.custom()`) is not refused.
+    try testing.expect(try parser.parse("workflow.custom = function() end; workflow.custom()", .{}));
+    try testing.expectEqual(@as(?[]const u8, null), try check(arena, &parser.ast, &objects, globals, &.{}));
 }

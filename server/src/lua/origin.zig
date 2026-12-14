@@ -228,9 +228,25 @@ fn describe_origin(
     );
     switch (o.kind) {
         .none => {
-            try w.appendSlice(arena, "never set in this script");
-            const near = nearest_global(ev, c, name);
-            if (near.len > 0) try w.print(arena, " (did you mean '{s}'?)", .{near});
+            if (x) |known| {
+                switch (known.kind) {
+                    .nil => {
+                        try w.appendSlice(arena, "never set in this script");
+                        const near = nearest_global(ev, c, name);
+                        if (near.len > 0) try w.print(arena, " (did you mean '{s}'?)", .{near});
+                    },
+                    .function => try w.appendSlice(
+                        arena,
+                        "a built-in function (call it directly, not via .field)",
+                    ),
+                    .table => try w.appendSlice(arena, "a built-in table"),
+                    else => try w.appendSlice(arena, "a built-in global"),
+                }
+            } else {
+                try w.appendSlice(arena, "never set in this script");
+                const near = nearest_global(ev, c, name);
+                if (near.len > 0) try w.print(arena, " (did you mean '{s}'?)", .{near});
+            }
         },
         .value => {
             const r = eval_ast.full(c, o.rhs);
