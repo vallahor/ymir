@@ -630,7 +630,7 @@ pub const DIRECT_CORE_EDIT =
     "- write{path, content}\n" ++
     "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++
     "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, " ++
-    "add, commit{message}, push, branch, switch, restore, reset\n" ++
+    "add{paths?|all?}, commit{message}, push, branch, switch, restore, reset\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++

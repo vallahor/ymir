@@ -3743,8 +3743,7 @@ fn entry_miss(
             if (failed) "failed" else "passed",
             if (form.expect == .ok) "ok" else "fail",
         }),
-        .tail = if (failed and form.expect == .ok and
-            std.meta.stringToEnum(enum { run, check }, catalog_module.shown_name(name)) != null)
+        .tail = if (failed and form.expect == .ok)
             try format_run_failure_tail(runner.arena, "", first, ev)
         else
             "",
@@ -3762,13 +3761,12 @@ fn format_run_failure_tail(
 ) Allocator.Error![]const u8 {
     var raw: []const u8 = "";
     if (val.kind == .table) {
-        const tail_v = value.raw_get_str(&ev.o, val.u.t, "tail");
-        if (tail_v.kind == .string and value.as_str(&ev.o, tail_v).len > 0) {
-            raw = value.as_str(&ev.o, tail_v);
-        } else {
-            const text_v = value.raw_get_str(&ev.o, val.u.t, "text");
-            if (text_v.kind == .string and value.as_str(&ev.o, text_v).len > 0) {
-                raw = value.as_str(&ev.o, text_v);
+        inline for (.{ "tail", "text", "stderr" }) |field| {
+            if (raw.len == 0) {
+                const fv = value.raw_get_str(&ev.o, val.u.t, field);
+                if (fv.kind == .string and value.as_str(&ev.o, fv).len > 0) {
+                    raw = value.as_str(&ev.o, fv);
+                }
             }
         }
     }

@@ -105,3 +105,21 @@ test "git ops: git.log supports grep, author, since, until, and stat filters" {
     const bad = try ops.validate(arena, .{ .verb = .log, .grep = "bad\nline" });
     try testing.expect(bad == .err);
 }
+
+test "git ops: git.add rejects CLI flags in paths and names the matching boolean field" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bad_all = try ops.validate(arena, .{ .verb = .add, .paths = &.{"-A"} });
+    try testing.expect(bad_all == .err);
+    try testing.expect(std.mem.find(u8, bad_all.err, "all=true") != null);
+
+    const bad_upd = try ops.validate(arena, .{ .verb = .add, .paths = &.{"--update"} });
+    try testing.expect(bad_upd == .err);
+    try testing.expect(std.mem.find(u8, bad_upd.err, "update=true") != null);
+
+    const bad_ita = try ops.validate(arena, .{ .verb = .add, .paths = &.{"-N"} });
+    try testing.expect(bad_ita == .err);
+    try testing.expect(std.mem.find(u8, bad_ita.err, "intent_to_add=true") != null);
+}

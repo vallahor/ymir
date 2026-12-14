@@ -6897,7 +6897,8 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
         \\  assert(not ok, "expected error")
         \\  return tostring(e)
         \\end
-        \\local log_fields = "valid: dir, base, rev, range, paths, limit, files"
+        \\local log_fields = "valid: dir, base, rev, range, paths, limit, files, " ..
+        \\  "grep, author, since, until, stat"
         \\local log_next = ").\nNext step: text(git.log{limit=10})"
         \\local alias = err_of(git.log, {n=1, limit=2})
         \\assert(alias:find('Error: git.log: unknown field "n" (did you mean limit? it is ' ..
@@ -6968,6 +6969,7 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
         \\local pe = err_of(git.push, {remote="origin", refspec="+main"})
         \\assert(pe:find("force_with_lease", 1, true))
         \\assert(err_of(git.add, {paths={".git/config"}}):find(".git/", 1, true))
+        \\assert(err_of(git.add, {paths={"-A"}}):find("all=true", 1, true))
         \\return "validation-ok"
     ;
     const inv_res = try codemode.run(
@@ -6979,6 +6981,22 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
     );
     errdefer std.debug.print("inv_res: {s}\n", .{inv_res.text});
     try testing.expectEqualStrings("validation-ok", inv_res.text);
+
+    // Outcome stop on a failing git.add must surface git's stderr/text alongside the stopped call.
+    const miss_script =
+        \\git.add{paths={"no_such_file.txt"}}
+        \\git.commit{message="should not run"}
+    ;
+    const miss_res = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        miss_script,
+        opts,
+    );
+    try testing.expect(miss_res.failed);
+    try testing.expect(std.mem.find(u8, miss_res.text, "git.add failed (expected ok)") != null);
+    try testing.expect(std.mem.find(u8, miss_res.text, "did not match any files") != null);
 }
 
 test "codemode git: PolicyGate refusal, effect ordering stop, and signature/contract" {

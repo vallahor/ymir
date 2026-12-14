@@ -843,6 +843,41 @@ pub fn validate_path(
     return null;
 }
 
+const AddPathFlag = enum { all, update, intent_to_add };
+
+const ADD_PATH_FLAGS = std.StaticStringMap(AddPathFlag).initComptime(.{
+    .{ "-A", .all },
+    .{ "--all", .all },
+    .{ "-u", .update },
+    .{ "--update", .update },
+    .{ "-N", .intent_to_add },
+    .{ "--intent-to-add", .intent_to_add },
+});
+
+fn add_path_flag_error(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+    const flag = ADD_PATH_FLAGS.get(path) orelse return null;
+    return switch (flag) {
+        .all => try std.fmt.allocPrint(
+            arena,
+            "Error: git.add: \"{s}\" is a CLI flag, not a file path; pass all=true instead.\n" ++
+                "Next step: git.add{{all=true}}",
+            .{path},
+        ),
+        .update => try std.fmt.allocPrint(
+            arena,
+            "Error: git.add: \"{s}\" is a CLI flag, not a file path; pass update=true instead.\n" ++
+                "Next step: git.add{{update=true}}",
+            .{path},
+        ),
+        .intent_to_add => try std.fmt.allocPrint(
+            arena,
+            "Error: git.add: \"{s}\" is a CLI flag, not a file path; pass intent_to_add=true " ++
+                "instead.\nNext step: git.add{{paths={{\"src/main.zig\"}}, intent_to_add=true}}",
+            .{path},
+        ),
+    };
+}
+
 /// Typed input options for all `git.<verb>` operations.
 pub const Input = struct {
     verb: Verb,
@@ -1409,6 +1444,7 @@ pub fn validate(arena: Allocator, in: Input) Allocator.Error!Validation {
             if (in.paths.len > 0) {
                 try argv.append(arena, "--");
                 for (in.paths) |p| {
+                    if (try add_path_flag_error(arena, p)) |why| return .{ .err = why };
                     if (try validate_path(arena, in.verb, p, true)) |why| return .{ .err = why };
                     try argv.append(arena, p);
                 }

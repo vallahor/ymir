@@ -278,7 +278,8 @@ pub fn hint_for(
     }
     // Outcome gate stops ("run failed (expected ok)" / "... passed (expected fail)") are not
     // Lua syntax errors and must never trigger the quoted-string long-brackets hint.
-    if (has(msg, "failed (expected ok)") or has(msg, "passed (expected fail)")) {
+    const first_line = msg[0 .. std.mem.findScalar(u8, msg, '\n') orelse msg.len];
+    if (has(first_line, "failed (expected ok)") or has(first_line, "passed (expected fail)")) {
         return prompts.STATIC.get(.outcome_stop);
     }
     if (has(msg, "regex parse error")) {
