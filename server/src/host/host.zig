@@ -50,6 +50,7 @@ pub const model_catalog = @import("model_catalog.zig");
 pub const provider_settings = @import("provider_settings.zig");
 pub const pool_settings = @import("pool_settings.zig");
 pub const plugin_settings = @import("plugin_settings.zig");
+pub const vcs_ops = @import("vcs_ops.zig");
 pub const gui_ops = @import("gui_ops.zig");
 const keep_awake = @import("keep_awake.zig");
 const Bell = @import("../subagent/bell.zig");
@@ -137,6 +138,9 @@ pub const Kind = enum(u5) {
     pool_settings,
     /// `x-ymir/plugin/inspect` with no session, or `x-ymir/plugin/set`.
     plugin_settings,
+    /// Off-loop read-only session op (`vcs/status`, `vcs/diff`, `x-ymir/fs/exists`,
+    /// `x-ymir/grammars/status`) served without starting a runner.
+    vcs_op,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -232,7 +236,7 @@ pub const Config = struct {
     /// Called once when the socket listens, before the first accept.
     ready: ?*const fn (context: ?*anyopaque, socket_path: []const u8) void = null,
     ready_context: ?*anyopaque = null,
-    pool_threads: u32 = 2,
+    pool_threads: u32 = 4,
     /// The subagent runner binary (`<exe> --run --subagent`); empty: subagents do not start.
     subagent_exe: []const u8 = "",
     /// Dynamic runner executable path (un-resolved symlink or path) resolved freshly on every
@@ -348,6 +352,7 @@ pub const Host = struct {
     provider_job: ?provider_settings.Job = null,
     pool_job: ?pool_settings.Job = null,
     plugin_job: ?plugin_settings.Job = null,
+    vcs_ops: [vcs_ops.OPS_JOBS]vcs_ops.Job = @splat(.{}),
     /// The subagents of each project, by project index; `PROJECTS_MAX` slots that never move.
     subagents: []subagents.Project = &.{},
     /// The last Settings > Subagents limits a client sent; a project that opens later gets them.
@@ -1442,6 +1447,13 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 else => {},
             };
         }
+        // Read-only project/VCS ops answer off-loop without waiting for the launching runner.
+        if (index) |known_index| {
+            const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+            if (vcs_op_kind(known_index)) |op_kind| {
+                return vcs_ops.submit(h, ref, id, op_kind, h.runners[slot].project, session, raw);
+            }
+        }
         // A kept list answers at once; the runner's own list waits for its start.
         if (index == .@"model/list" and
             model_catalog.serve_cached(h, ref, id, h.runners[slot].project)) return;
@@ -1552,6 +1564,17 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
                 return reply_error(h, ref, id, .not_found, "no such session");
             }
         },
+        .@"vcs/status",
+        .@"vcs/diff",
+        .@"x-ymir/fs/exists",
+        .@"x-ymir/grammars/status",
+        => if (runners.runner_of(h, session) == null) {
+            if (launch == .failed) return reply_error(h, ref, id, .not_found, "no such session");
+            const project_index = session_project(h, session, params, known) orelse
+                return reply_error(h, ref, id, .not_found, "no such session");
+            const raw = if (members_module.find(list, "params")) |m| m.value else "{}";
+            return vcs_ops.submit(h, ref, id, vcs_op_kind(known_index).?, project_index, session, raw);
+        },
         else => {},
     };
     if (launch == .failed) return reply_error(h, ref, id, .not_found, "no such session");
@@ -1575,6 +1598,16 @@ fn handle_request(h: *Host, ref: Ref, line: []const u8, launch: LaunchAccess) vo
         return;
     }
     runners.forward(h, ref, slot, id, method, params, index == .@"session/export");
+}
+
+fn vcs_op_kind(index: methods.Index) ?vcs_ops.OpKind {
+    return switch (index) {
+        .@"vcs/status" => .vcs_status,
+        .@"vcs/diff" => .vcs_diff,
+        .@"x-ymir/fs/exists" => .fs_exists,
+        .@"x-ymir/grammars/status" => .grammars_status,
+        else => null,
+    };
 }
 
 fn is_json(text: []const u8) bool {

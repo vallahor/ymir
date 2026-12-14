@@ -516,6 +516,22 @@ const SymbolLineCache = struct {
     }
 };
 
+/// In-flight non-blocking `turn/start` RPC tracked across frames so sending never stalls UI.
+pub const PendingTurnStart = struct {
+    request_id: i64 = 0,
+    session: session_views.Id = undefined,
+    mode: wire.TurnMode = .queue,
+    from_composer: bool = true,
+    local_key: queue_file.Key = .none,
+    wire_text: std.ArrayList(u8) = .empty,
+    raw_text: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *PendingTurnStart, gpa: Allocator) void {
+        self.wire_text.deinit(gpa);
+        self.raw_text.deinit(gpa);
+    }
+};
+
 pub const App = struct {
     gpa: Allocator,
     host_status: @import("HostStatus.zig") = .{},
@@ -674,6 +690,7 @@ pub const App = struct {
     /// True while waiting for a prompt/steer or queue-clear reply on the current session.
     prompt_wait: bool = false,
     clear_wait: bool = false,
+    pending_turn_start: ?PendingTurnStart = null,
     /// True when the active session's runner exited without a running turn.
     agent_exited: bool = false,
     /// Monotonic view clock (ms) for strict MRU timestamps in `views`.
@@ -892,6 +909,8 @@ pub const App = struct {
         app.ui_state.deinit(app.gpa);
         app.card.deinit();
         app.view.deinit(app.gpa);
+        if (app.pending_turn_start) |*pts| pts.deinit(app.gpa);
+        app.pending_turn_start = null;
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.direct_prompt.deinit(app.gpa);
@@ -2195,6 +2214,12 @@ pub const App = struct {
     /// True while the current session has started but not received its first snapshot/event.
     pub fn ymir_starting(app: *const App) bool {
         return app.current() != null and !app.session_up and !app.agent_exited;
+    }
+
+    /// True when an async `turn/start` is currently in flight for `session`.
+    pub fn has_pending_turn_start(app: *const App, session: []const u8) bool {
+        const pts = &(app.pending_turn_start orelse return false);
+        return std.mem.eql(u8, pts.session.text(), session);
     }
 
     /// True when a reply belonging to the on-screen composer/queue is in flight.

@@ -3,7 +3,8 @@
 const std = @import("std");
 const client_file = @import("ymir_client");
 const wire = client_file.wire;
-const App = @import("app.zig").App;
+const app_file = @import("app.zig");
+const App = app_file.App;
 const queue = @import("queue.zig");
 const composer = @import("composer.zig");
 const Client = client_file.Client;
@@ -65,6 +66,170 @@ pub fn save_local(app: *App) Error!void {
     app.composer.end_edit();
 }
 
+fn begin_turn_start(
+    app: *App,
+    client: *Client,
+    session: []const u8,
+    q: *queue.Queue,
+    body: []const u8,
+    input: wire.Input,
+    mode: wire.TurnMode,
+    from_composer: bool,
+    local_key: queue.Key,
+) Error!void {
+    if (app.pending_turn_start != null) return error.Backlog;
+    try q.hold.begin(client.io, app.gpa, body.len);
+
+    var pts: app_file.PendingTurnStart = .{
+        .session = .of(session),
+        .mode = mode,
+        .from_composer = from_composer,
+        .local_key = local_key,
+    };
+    errdefer pts.deinit(app.gpa);
+    try pts.wire_text.appendSlice(app.gpa, input.text);
+    try pts.raw_text.appendSlice(app.gpa, body);
+
+    const req_id = client.begin_async(
+        .turn_start,
+        .@"turn/start",
+        .{
+            .session = session,
+            .input = input,
+            .mode = mode,
+            .client_request_id = &q.hold.request,
+        },
+        .{ .tag = session },
+    ) catch |err| {
+        if (!refused(client, err)) {
+            q.hold.kind = .send;
+            q.hold.bytes.appendSliceAssumeCapacity(body);
+            if (local_key != .none) {
+                if (q.find(local_key)) |idx| q.remove(idx, .local);
+            }
+        }
+        return err;
+    };
+    pts.request_id = req_id;
+    app.pending_turn_start = pts;
+    if (app.current()) |cur| {
+        if (std.mem.eql(u8, cur, session)) app.prompt_wait = true;
+    }
+}
+
+pub fn finish_turn_start(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    view: client_file.client.AsyncSlotView,
+) Error!bool {
+    var pts = app.pending_turn_start orelse {
+        client.cancel_async_id(view.id);
+        return false;
+    };
+    if (pts.request_id != view.id) {
+        client.cancel_async_id(view.id);
+        return false;
+    }
+    app.pending_turn_start = null;
+    defer pts.deinit(app.gpa);
+
+    const session = pts.session.text();
+    const is_current = if (app.current()) |cur| std.mem.eql(u8, cur, session) else false;
+    if (is_current) app.prompt_wait = false;
+
+    const slot = app.queues.slot_for(session);
+    const q: ?*queue.Queue = if (slot) |s| &s.queue else null;
+    const pending: *queue.Queue = if (is_current)
+        &app.pending
+    else if (slot) |s|
+        &s.pending
+    else
+        &app.pending;
+
+    const started = client.take_async(arena, view.id, .@"turn/start") catch |err| {
+        const body = pts.raw_text.items;
+        if (refused(client, err)) {
+            if (is_current) app.composer.refused(&client.last_error);
+            if (pts.from_composer) {
+                if (is_current and app.composer.text().len == 0) {
+                    if (q) |local_q| {
+                        if (pts.local_key != .none) {
+                            if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
+                        }
+                    }
+                    app.composer.set_text(body);
+                }
+            }
+            return true;
+        }
+        if (q) |local_q| {
+            local_q.hold.kind = if (pts.from_composer and err == error.Timeout) .draft_send else .send;
+            local_q.hold.bytes.clearRetainingCapacity();
+            local_q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch {};
+            if (local_q.hold.bytes.capacity >= body.len) {
+                local_q.hold.bytes.appendSliceAssumeCapacity(body);
+            }
+            if (pts.local_key != .none) {
+                if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
+            }
+            if (pts.from_composer and err == error.Timeout and is_current and app.composer.text().len == 0) {
+                app.composer.set_text(body);
+            }
+        }
+        return err;
+    };
+
+    const body = pts.raw_text.items;
+    if (pts.mode == .queue and started.queued) {
+        if (q) |local_q| {
+            const idx: u32 = if (pts.local_key != .none)
+                local_q.find(pts.local_key) orelse blk: {
+                    _ = local_q.push(body);
+                    break :blk local_q.count - 1;
+                }
+            else blk: {
+                _ = local_q.push(body);
+                break :blk local_q.count - 1;
+            };
+            try take_raced_prompt(app, client, arena, session, pending, local_q, idx, started.item);
+        }
+        return true;
+    }
+    if (pts.mode == .steer and started.queued) {
+        if (q) |local_q| try record_steer(app, local_q, pts.wire_text.items, body);
+    }
+    if (q) |local_q| {
+        if (pts.local_key != .none) {
+            if (local_q.find(pts.local_key)) |idx| local_q.remove(idx, .local);
+        }
+    }
+    if (pts.from_composer) app.btw.mark_asked(session, pts.wire_text.items);
+    return true;
+}
+
+/// Converts an in-flight async `turn/start` into an uncertain delivery hold when the link drops.
+pub fn freeze_pending_turn_start(app: *App) void {
+    var pts = app.pending_turn_start orelse return;
+    app.pending_turn_start = null;
+    defer pts.deinit(app.gpa);
+    app.prompt_wait = false;
+    const session = pts.session.text();
+    if (app.queues.slot_for(session)) |slot| {
+        const q = &slot.queue;
+        const body = pts.raw_text.items;
+        q.hold.kind = .send;
+        q.hold.bytes.clearRetainingCapacity();
+        q.hold.bytes.ensureTotalCapacity(app.gpa, body.len) catch {};
+        if (q.hold.bytes.capacity >= body.len) {
+            q.hold.bytes.appendSliceAssumeCapacity(body);
+        }
+        if (pts.local_key != .none) {
+            if (q.find(pts.local_key)) |idx| q.remove(idx, .local);
+        }
+    }
+}
+
 fn send(
     app: *App,
     client: *Client,
@@ -75,34 +240,15 @@ fn send(
     i: u32,
     mode: wire.TurnMode,
 ) Error!void {
+    _ = pending;
     // A refusal must not start an automatic retry loop.
     q.due = false;
     if (q.needs_snapshot) return error.CheckDelivery;
+    if (app.pending_turn_start != null) return;
     const body = q.text(i);
+    const key = q.keys[i];
     const input = try app.composer.input_for(arena, body);
-    try q.hold.begin(client.io, app.gpa, body.len);
-    const started = client.call(arena, .@"turn/start", .{
-        .session = session,
-        .input = input,
-        .mode = mode,
-        .client_request_id = &q.hold.request,
-    }) catch |err| {
-        if (!refused(client, err)) {
-            q.hold.kind = .send;
-            q.hold.bytes.appendSliceAssumeCapacity(body);
-            q.remove(i, .local);
-        }
-        return err;
-    };
-    if (mode == .queue and started.queued) {
-        // The host became busy after our last event. Do not leave a second local copy.
-        try take_raced_prompt(app, client, arena, session, pending, q, i, started.item);
-        return;
-    }
-    if (mode == .steer and started.queued) {
-        try record_steer(app, q, input.text, body);
-    }
-    q.remove(i, .local);
+    try begin_turn_start(app, client, session, q, body, input, mode, false, key);
 }
 
 /// Mark a queued steer as awaiting host delivery and retain its image chips for withdrawal.
@@ -145,38 +291,25 @@ fn take_raced_prompt(
 }
 
 pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!void {
-    const q = try app.queues.get(app.gpa, app.current().?);
+    const session = app.current().?;
+    const q = try app.queues.get(app.gpa, session);
     if (q.needs_snapshot) return error.CheckDelivery;
     const body = app.composer.text();
     const input = try app.composer.input_for(arena, body);
-    // If an ordinary submit races another client's turn, a cancellation ACK returns it here.
-    if (mode == .queue) try q.reserve_prompt(app.gpa, body);
-    try q.hold.begin(client.io, app.gpa, body.len);
-    const started = client.call(arena, .@"turn/start", .{
-        .session = app.current().?,
-        .input = input,
-        .mode = mode,
-        .client_request_id = &q.hold.request,
-    }) catch |err| {
-        if (refused(client, err)) return app.composer.refused(&client.last_error);
-        q.hold.kind = if (err == error.Timeout) .draft_send else .send;
-        q.hold.bytes.appendSliceAssumeCapacity(body);
-        // Keep a timed-out draft editable, but the hold prevents another send until review.
-        if (err != error.Timeout) app.composer.sent();
+    // Reserve space in the local queue so the sent message stays visible while the runner starts
+    // and can also absorb a race cancellation without losing text.
+    var local_key: queue.Key = .none;
+    if (mode == .queue) {
+        try q.reserve_prompt(app.gpa, body);
+        local_key = q.push(body);
+    }
+    begin_turn_start(app, client, session, q, body, input, mode, true, local_key) catch |err| {
+        if (local_key != .none) {
+            if (q.find(local_key)) |idx| q.remove(idx, .local);
+        }
         return err;
     };
-    if (mode == .queue and started.queued) {
-        _ = q.push(body);
-        app.composer.sent();
-        const last = q.count - 1;
-        const session = app.current().?;
-        try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
-    } else {
-        if (mode == .steer and started.queued) {
-            try record_steer(app, q, input.text, body);
-        }
-        app.composer.sent();
-    }
+    app.composer.sent();
 }
 
 /// Submit a standalone prompt text without modifying the composer draft.
@@ -187,27 +320,22 @@ pub fn submit_direct(
     body: []const u8,
     mode: wire.TurnMode,
 ) Error!void {
-    const q = try app.queues.get(app.gpa, app.current().?);
+    _ = arena;
+    const session = app.current().?;
+    const q = try app.queues.get(app.gpa, session);
     if (q.needs_snapshot) return error.CheckDelivery;
     if (mode == .queue) try q.reserve_prompt(app.gpa, body);
-    try q.hold.begin(client.io, app.gpa, body.len);
-    const started = client.call(arena, .@"turn/start", .{
-        .session = app.current().?,
-        .input = .{ .text = body },
-        .mode = mode,
-        .client_request_id = &q.hold.request,
-    }) catch |err| {
-        if (refused(client, err)) return app.composer.refused(&client.last_error);
-        q.hold.kind = if (err == error.Timeout) .draft_send else .send;
-        q.hold.bytes.appendSliceAssumeCapacity(body);
-        return err;
-    };
-    if (mode == .queue and started.queued) {
-        _ = q.push(body);
-        const last = q.count - 1;
-        const session = app.current().?;
-        try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
-    }
+    try begin_turn_start(
+        app,
+        client,
+        session,
+        q,
+        body,
+        .{ .text = body },
+        mode,
+        false,
+        .none,
+    );
 }
 
 pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!void {
@@ -217,6 +345,11 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
         .local => {
             const q = app.local_queue() orelse return;
             const i = q.find(a.key) orelse return;
+            if (app.pending_turn_start) |*pts| {
+                if (pts.local_key == a.key and std.mem.eql(u8, pts.session.text(), session)) {
+                    return;
+                }
+            }
             switch (a.kind) {
                 .remove => q.remove(i, .local),
                 .send => {
@@ -284,7 +417,7 @@ pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
     for (app.queues.slots.items) |*slot| {
         if (!slot.watching or slot.queue.needs_snapshot) continue;
         const q = &slot.queue;
-        if (q.count > 0 and q.due and q.hold.kind == .none) {
+        if (q.count > 0 and q.due and q.hold.kind == .none and app.pending_turn_start == null) {
             try send(app, client, arena, slot.session(), &slot.pending, q, 0, .queue);
         }
         if (q.count == 0 and !q.awaiting_steer and slot.pending.count == 0) {

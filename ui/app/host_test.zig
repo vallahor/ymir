@@ -289,6 +289,16 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
+    var tries: usize = 0;
+    while ((client.has_async(.grammars_status) or client.has_async(.grammar_offer_read)) and
+        tries < 400) : (tries += 1)
+    {
+        _ = try link.drain_async(&app, &client, arena, project);
+        if (client.has_async(.grammars_status) or client.has_async(.grammar_offer_read)) {
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+    }
+    _ = try t.settle(ctx, &app);
     // The project's missing grammars show a notice; the prompt keeps the keys.
     try testing.expect(app.grammars.notice());
     try testing.expect(app.current() != null);

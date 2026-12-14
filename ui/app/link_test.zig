@@ -5561,3 +5561,92 @@ test "link: worktree list dispatches once in flight and does not starve open_sid
     link.mark_disconnected(&app, &client);
     try testing.expectEqual(.idle, app.start_worktree.list_state);
 }
+
+test "link: submit while runner is cold does not block UI, queues follow-up, and diff starts before catalog" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{
+        .name = "cold-submit-test",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    inline for (.{
+        .@"session/subscribe", .@"model/list", .@"turn/start", .@"vcs/diff",
+    }) |method| client.served.insert(method);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{
+        .{ .id = "s_cold", .title = "Cold session", .status = .idle },
+    });
+
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":0,\"snapshot\":{" ++
+            "\"snapshot_seq\":0,\"session\":{\"id\":\"s_cold\"," ++
+            "\"status\":\"idle\",\"last_seq\":0}}}}\n",
+    );
+    try writer.interface.flush();
+    try open_now(&app, &client, arena, "s_cold");
+    try testing.expect(app.open_details != null);
+    try testing.expect(client.catalog_wait_ms().? > 0);
+
+    // First idle perform arms diff_pending immediately without waiting for model/list.
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    try testing.expectEqual(null, app.open_details);
+    try testing.expect(app.diff_pending);
+    app.diff_pending = false;
+
+    // Submit while runner has not replied yet returns immediately and keeps composer free.
+    app.composer.set_text("first while cold");
+    app.ask(.{ .submit = .queue });
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    try testing.expectEqualStrings("", app.composer.text());
+    try testing.expect(app.prompt_wait);
+    try testing.expect(app.has_pending_turn_start("s_cold"));
+    try testing.expectEqual(@as(u32, 1), app.local_queue().?.count);
+    try testing.expectEqualStrings("first while cold", app.local_queue().?.text(0));
+
+    // Second prompt sent immediately while first is in flight queues locally without blocking.
+    app.composer.set_text("second queued right away");
+    app.ask(.{ .submit = .queue });
+    try link.perform(&app, &client, arena, .{ .root = "/repo" });
+    try testing.expectEqualStrings("", app.composer.text());
+    try testing.expectEqual(@as(u32, 2), app.local_queue().?.count);
+    try testing.expectEqualStrings("second queued right away", app.local_queue().?.text(1));
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = peer.reader(io, &read_buf);
+    _ = try reader.interface.takeDelimiter('\n');
+    _ = try reader.interface.takeDelimiter('\n');
+    const turn_req = try reader.interface.takeDelimiter('\n') orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, turn_req, "\"method\":\"turn/start\"") != null);
+    try testing.expect(std.mem.find(u8, turn_req, "first while cold") != null);
+
+    // Runner replies to turn/start; drain_async settles first prompt and leaves second queued.
+    const turn_id = app.pending_turn_start.?.request_id;
+    const reply_line = try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"item\":\"u_1\",\"queued\":false,\"seq\":1}}}}\n",
+        .{turn_id},
+    );
+    try writer.interface.writeAll(reply_line);
+    try writer.interface.flush();
+    try testing.expect(try link.drain_async(&app, &client, arena, .{ .root = "/repo" }));
+    try testing.expect(!app.prompt_wait);
+    try testing.expect(!app.has_pending_turn_start("s_cold"));
+    try testing.expectEqual(@as(u32, 1), app.local_queue().?.count);
+    try testing.expectEqualStrings("second queued right away", app.local_queue().?.text(0));
+}

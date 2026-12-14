@@ -1721,20 +1721,21 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
     }
     // A prompt goes out now; the catalog, session read and roster finish on a later frame.
     if (intent == .submit or intent == .send_prompt) return false;
-    if (client.catalog_wait_ms()) |delay| {
-        if (delay != 0) {
-            if (intent == .palette_load) app.open_palette_due = true;
-            return intent == .palette_load or intent == .none;
-        }
-    }
     app.open_details = null;
     if (client.catalog_id != null) {
-        const models = client.take_catalog(arena) catch |err| switch (err) {
-            error.Remote => wire.ModelListResult{},
-            else => |other| return other,
-        };
-        app.status.set_model_catalog(models.models);
-        app.status.model_catalog_due = false;
+        if (client.catalog_wait_ms()) |delay| {
+            if (delay == 0) {
+                const models = client.take_catalog(arena) catch |err| switch (err) {
+                    error.Remote => wire.ModelListResult{},
+                    else => |other| return other,
+                };
+                app.status.set_model_catalog(models.models);
+                app.status.model_catalog_due = false;
+                resolve_status_model_name(app);
+            } else if (intent == .palette_load) {
+                app.open_palette_due = true;
+            }
+        }
     }
     if (!client.is_snapshot_hydrated(id)) {
         try begin_session_read_async(app, client, id);
@@ -1747,10 +1748,10 @@ fn finish_open(app: *App, client: *Client, arena: Allocator, intent: app_file.In
     }
     app.offer_grammars();
     app.diff_pending = true;
-    if (app.open_palette_due and intent != .palette_load) {
+    if (app.open_palette_due and intent != .palette_load and client.catalog_id == null) {
         try begin_palette_load_async(app, client, false);
+        app.open_palette_due = false;
     }
-    app.open_palette_due = false;
     return false;
 }
 
@@ -1937,6 +1938,9 @@ fn perform_intent(
             }
         },
         .refresh_projects => try load_sessions(app, client, arena, project),
+    }
+    if (app.pending_turn_start != null) {
+        _ = try drain_async(app, client, arena, project);
     }
     if (app.plan.take_read()) try begin_read_plan_async(app, client, project);
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
@@ -3136,12 +3140,12 @@ fn submit(
             return;
         },
     }
-    if (mode == .queue and (app.turn_running() or app.command_running())) {
+    if (mode == .queue and
+        (app.turn_running() or app.command_running() or app.has_pending_turn_start(session)))
+    {
         return queue_link.enqueue(app, session);
     }
-    const sent_input = try app.composer.input_for(arena, app.composer.text());
     try queue_link.submit(app, client, arena, mode);
-    if (app.composer.text().len == 0) app.btw.mark_asked(session, sent_input.text);
 }
 
 /// `turn/start` with `app.direct_prompt` without touching the composer draft.
@@ -3169,7 +3173,7 @@ fn send_prompt(
     }
     if (app.pin_draft_settings) try pin_draft_settings(app, client, arena, draft);
     const session = try arena.dupe(u8, app.current().?);
-    if (app.turn_running() or app.command_running()) {
+    if (app.turn_running() or app.command_running() or app.has_pending_turn_start(session)) {
         return queue_link.enqueue_text(app, session, body);
     }
     try queue_link.submit_direct(app, client, arena, body, .queue);
@@ -3768,6 +3772,12 @@ fn finish_project_catalog(app: *App, client: *Client, arena: Allocator) Error!bo
     app.status.model_catalog_due = false;
     if (app.current() == null) {
         try app.palette.fill(app.gpa, .{}, models, &.{});
+    } else {
+        resolve_status_model_name(app);
+        if (app.open_palette_due) {
+            app.open_palette_due = false;
+            try begin_palette_load_async(app, client, false);
+        }
     }
     return true;
 }
@@ -4522,15 +4532,15 @@ pub fn paths_exist(
 ) Error!void {
     app.paths.sync_session(app.current());
     const session = try arena.dupe(u8, session_id orelse return);
+    if (client.has_async(.fs_exists)) return;
     const batch = try app.paths.take_batch(arena);
     if (batch.len == 0) return;
     if (!client.serves(.@"x-ymir/fs/exists")) return app.paths.refuse_asked();
     const params: wire.Params(.@"x-ymir/fs/exists") = .{ .session = session, .paths = batch };
-    const found = client.call(arena, .@"x-ymir/fs/exists", params) catch |err| switch (err) {
-        error.Remote => return app.paths.refuse_asked(),
+    _ = client.begin_async(.fs_exists, .@"x-ymir/fs/exists", params, .{ .tag = session }) catch |err| switch (err) {
+        error.Backlog => return app.paths.refuse_asked(),
         else => |other| return other,
     };
-    try app.paths.receive(app.gpa, found.paths);
 }
 
 /// Bounded `fs/read` (`line_range`) for ask_user file reference excerpts (`ask_ref_text`).
@@ -4649,25 +4659,18 @@ fn grammars_status(
     reason: grammar_card_file.Reason,
 ) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
+    if (!client.serves(.@"x-ymir/grammars/status")) return;
+    if (client.has_async_tag(.grammars_status, session)) return;
     const params: wire.SessionParams = .{ .session = session };
-    const census = client.call(arena, .@"x-ymir/grammars/status", params) catch |err| switch (err) {
-        error.Remote => {
-            if (reason == .asked) app.composer.refused(&client.last_error);
-            return;
-        },
+    _ = client.begin_async(
+        .grammars_status,
+        .@"x-ymir/grammars/status",
+        params,
+        .{ .tag = session, .aux_u8 = @backingInt(reason) },
+    ) catch |err| switch (err) {
+        error.Backlog => {},
         else => |other| return other,
     };
-    var never = false;
-    if (reason == .open) {
-        const keys = [_][]const u8{GRAMMAR_OFFER_KEY};
-        const read_params: wire.SettingsReadParams = .{ .session = session, .keys = &keys };
-        const read = client.call(arena, .@"settings/read", read_params) catch |err| switch (err) {
-            error.Remote => return,
-            else => |other| return other,
-        };
-        never = offer_never(read.settings);
-    }
-    app.grammars.fill(census, reason, never);
 }
 
 /// The Providers page's call: the list, a key to set or remove, or a sign-in to start, stop or
@@ -5381,6 +5384,9 @@ fn cancel_session_async(client: *Client) void {
         .session_stats,
         .untitled_session_read,
         .untitled_project_sessions,
+        .fs_exists,
+        .grammars_status,
+        .grammar_offer_read,
     };
     for (kinds) |kind| client.cancel_async(kind);
 }
@@ -6495,6 +6501,77 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                 _ = try begin_worktree_list_async(client, project);
                 changed = true;
             },
+            .fs_exists => {
+                const found = client.take_async(arena, view.id, .@"x-ymir/fs/exists") catch |err| switch (err) {
+                    error.Remote, error.Timeout => {
+                        if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                            app.paths.refuse_asked();
+                            changed = true;
+                        };
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                    try app.paths.receive(app.gpa, found.paths);
+                    changed = true;
+                };
+            },
+            .grammars_status => {
+                const reason: grammar_card_file.Reason = @fromBackingInt(@intCast(view.aux_u8));
+                const census = client.take_async(arena, view.id, .@"x-ymir/grammars/status") catch |err| switch (err) {
+                    error.Remote => {
+                        if (reason == .asked) app.composer.refused(&client.last_error);
+                        changed = true;
+                        continue;
+                    },
+                    error.Timeout => continue,
+                    else => return err,
+                };
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                    app.grammars.fill(census, reason, false);
+                    if (reason == .open and app.grammars.mode == .offer and
+                        client.serves(.@"settings/read"))
+                    {
+                        app.grammars.mode = .hidden;
+                        const keys = [_][]const u8{GRAMMAR_OFFER_KEY};
+                        _ = client.begin_async(
+                            .grammar_offer_read,
+                            .@"settings/read",
+                            .{ .session = cur, .keys = &keys },
+                            .{ .tag = cur },
+                        ) catch {};
+                    }
+                    changed = true;
+                };
+            },
+            .grammar_offer_read => {
+                const read = client.take_async(arena, view.id, .@"settings/read") catch |err| switch (err) {
+                    error.Remote, error.Timeout => continue,
+                    else => return err,
+                };
+                if (app.current()) |cur| if (std.mem.eql(u8, cur, tag)) {
+                    if (!offer_never(read.settings) and app.grammars.installable_count() > 0) {
+                        app.grammars.mode = .offer;
+                        changed = true;
+                    }
+                };
+            },
+            .turn_start => {
+                if (queue_link.finish_turn_start(app, client, arena, view)) |finished| {
+                    if (finished) changed = true;
+                } else |err| {
+                    try report_with(
+                        app,
+                        client,
+                        .user_action,
+                        active_origin(app),
+                        .{ .method = .@"turn/start" },
+                        err,
+                    );
+                    changed = true;
+                }
+            },
         }
     }
     return changed;
@@ -6682,6 +6759,7 @@ fn apply_subagents_list(
 
 /// Preserve the app projection while the transport is offline or stopping.
 pub fn freeze_deliveries(app: *App) void {
+    queue_link.freeze_pending_turn_start(app);
     app.open_details = null;
     app.open_palette_due = false;
     app.subagents_refresh_due = false;

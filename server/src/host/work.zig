@@ -553,7 +553,7 @@ pub fn snapshot_buffer(h: *Host, slot: u32, session: []const u8, line: []const u
 pub fn on_pool(h: *Host) void {
     var tokens: [DONE_BATCH]host.Token = undefined;
     var rounds: u32 = 0;
-    while (rounds < SNAPSHOT_JOBS + FORK_JOBS) : (rounds += 1) {
+    while (rounds < SNAPSHOT_JOBS + FORK_JOBS + host.vcs_ops.OPS_JOBS) : (rounds += 1) {
         const done = h.pool.take_done(&tokens);
         if (done.len == 0) return;
         for (done) |token| {
@@ -569,6 +569,7 @@ pub fn on_pool(h: *Host) void {
                 .provider_settings => host.provider_settings.complete(h),
                 .pool_settings => host.pool_settings.complete(h),
                 .plugin_settings => host.plugin_settings.complete(h),
+                .vcs_op => host.vcs_ops.complete(h, d.slot, d.gen),
                 else => {},
             }
         }
@@ -1400,11 +1401,11 @@ pub fn wait_all(h: *Host) host.Pool.StopError!void {
     host.provider_settings.release(h);
     host.pool_settings.release(h);
     host.plugin_settings.release(h);
+    host.vcs_ops.release_all(h);
     for (&h.jobs) |*job| {
         if (job.state != .free) job_free(h, job);
     }
 }
-
 const testing = std.testing;
 const c = std.c;
 const FakeClock = @import("../clock.zig").FakeClock;
@@ -1502,8 +1503,7 @@ const TestHost = struct {
         }
         t.h.projects.deinit(gpa);
         host.model_catalog.release(&t.h);
-        host.model_catalog.deinit_cache(&t.h);
-        t.h.out.deinit();
+        host.vcs_ops.release_all(&t.h);
         t.h.arena.deinit();
         t.out.deinit(gpa);
         t.loop.deinit();

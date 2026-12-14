@@ -7801,3 +7801,125 @@ test "host: x-ymir/session/reload reloads idle runner and guards busy runner" {
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
 }
+
+test "host: vcs/status, vcs/diff, fs/exists and grammars/status serve idle session without starting a runner" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const base = try temp.dir.realPathFileAlloc(io, ".", arena);
+    const listen_dir = try paths.join(arena, .native, &.{ base, "listen" });
+    const root_dir = try paths.join(arena, .native, &.{ base, "repo" });
+    try std.Io.Dir.cwd().createDirPath(io, listen_dir);
+    try std.Io.Dir.cwd().createDirPath(io, root_dir);
+
+    const safe_root = @import("safe_root");
+    const git_cmds = [_][]const []const u8{
+        &.{ "-C", root_dir, "init", "-b", "main" },
+        &.{ "-C", root_dir, "config", "user.email", "test@ymir.local" },
+        &.{ "-C", root_dir, "config", "user.name", "Ymir Test" },
+    };
+    for (git_cmds) |args| {
+        const res = try safe_root.run_git(arena, io, .{ .args = args, .home = base });
+        try testing.expect(res.term.success());
+    }
+    try write_test_file(io, try paths.join(arena, .native, &.{ root_dir, ".gitignore" }), ".ymir/\n");
+    try write_test_file(io, try paths.join(arena, .native, &.{ root_dir, "hello.zig" }), "const x = 1;\n");
+    {
+        const res = try safe_root.run_git(arena, io, .{
+            .args = &.{ "-C", root_dir, "add", ".gitignore", "hello.zig" },
+            .home = base,
+        });
+        try testing.expect(res.term.success());
+        const res2 = try safe_root.run_git(arena, io, .{
+            .args = &.{ "-C", root_dir, "commit", "-m", "init" },
+            .home = base,
+        });
+        try testing.expect(res2.term.success());
+    }
+    try write_test_file(io, try paths.join(arena, .native, &.{ root_dir, "hello.zig" }), "const x = 2;\n");
+
+    const db_file = try session_module.db_path(arena, root_dir, "s_vcs");
+    {
+        var writer = try session_module.Writer.open(gpa, io, db_file, "s_vcs", 1_700_000_000_000);
+        defer writer.close();
+    }
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = "p_vcs", .root = root_dir }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 2,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    try ready.wait(io);
+
+    const socket_path = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [16384]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    const r_status = try send_request(&client, &line, 2, "vcs/status", "{\"session\":\"s_vcs\"}");
+    const st = try codec.decode(protocol.VcsStatusResult, arena, try result_of(r_status), null);
+    try testing.expectEqual(protocol.VcsKind.git, st.kind);
+    try testing.expectEqualStrings("main", st.branch);
+
+    const r_diff = try send_request(
+        &client,
+        &line,
+        3,
+        "vcs/diff",
+        "{\"session\":\"s_vcs\",\"against\":\"HEAD\"}",
+    );
+    const diff = try codec.decode(protocol.VcsDiffResult, arena, try result_of(r_diff), null);
+    try testing.expect(std.mem.find(u8, diff.diff, "const x = 2;") != null);
+    try testing.expectEqual(@as(usize, 1), diff.files.len);
+    try testing.expectEqualStrings("hello.zig", diff.files[0].path);
+
+    const r_exists = try send_request(
+        &client,
+        &line,
+        4,
+        "x-ymir/fs/exists",
+        "{\"session\":\"s_vcs\",\"paths\":[\"hello.zig\",\"nope.zig\"]}",
+    );
+    const exists = try codec.decode(protocol.XFsExistsResult, arena, try result_of(r_exists), null);
+    try testing.expectEqual(@as(usize, 2), exists.paths.len);
+    try testing.expect(exists.paths[0].exists);
+    try testing.expect(!exists.paths[1].exists);
+
+    const r_grammars = try send_request(
+        &client,
+        &line,
+        5,
+        "x-ymir/grammars/status",
+        "{\"session\":\"s_vcs\"}",
+    );
+    const grammars_res = try codec.decode(
+        protocol.XGrammarsStatusResult,
+        arena,
+        try result_of(r_grammars),
+        null,
+    );
+    try testing.expect(grammars_res.files >= 1);
+
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+}

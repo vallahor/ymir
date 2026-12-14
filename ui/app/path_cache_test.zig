@@ -119,6 +119,14 @@ test "path cache: the link asks the host in one batch and keeps its answers" {
         try testing.expect(!try app.paths.exists(gpa, session, path));
     }
     try link.paths_exist(&app, &client, arena, app.current());
+    var tries: usize = 0;
+    while (client.has_async(.fs_exists) and tries < 200) : (tries += 1) {
+        _ = try link.drain_async(&app, &client, arena, .{ .id = project_id });
+        if (client.has_async(.fs_exists)) {
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+    }
+    try testing.expect(!client.has_async(.fs_exists));
     try testing.expect(app.paths.take_changed());
     try testing.expect(try app.paths.exists(gpa, session, "a.txt"));
     const abs = try std.fs.path.join(arena, &.{ project_real, "a.txt" });
