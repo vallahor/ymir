@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const NetMode = @import("profile.zig").NetMode;
 
 pub const Port = union(enum) {
     /// 80 and 443.
@@ -242,6 +243,64 @@ pub fn decide(list: *const Allowlist, inputs: Inputs, host: []const u8, port: u1
     if (list.allows(host, port)) return .{ .decision = .allow, .reason = .on_list };
     return .{ .decision = if (inputs.ask_mode) .ask else .deny, .reason = .off_list };
 }
+
+/// The session's list and network modes. A live settings reload replaces them as one while the
+/// proxy and the server's own downloads decide on other threads.
+pub const Shared = struct {
+    mutex: std.Io.Mutex = .init,
+    list: Allowlist = .{},
+    /// The `sandbox_net` mode under the level's cap: the server's own downloads.
+    mode: NetMode = .allowlist,
+    /// The proxy's mode: the allowlist only while the sandbox is on with that network, else a
+    /// closed one.
+    proxy_mode: NetMode = .allowlist,
+
+    pub const User = enum { proxy, download };
+
+    /// Decides one connection of `user` with the list and the mode in force.
+    pub fn verdict(
+        shared: *Shared,
+        io: std.Io,
+        user: User,
+        rule: RuleDecision,
+        ask_mode: bool,
+        host: []const u8,
+        port: u16,
+    ) Verdict {
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        const mode = switch (user) {
+            .proxy => shared.proxy_mode,
+            .download => shared.mode,
+        };
+        const inputs: Inputs = .{ .mode = mode, .rule = rule, .ask_mode = ask_mode };
+        return decide(&shared.list, inputs, host, port);
+    }
+
+    /// Puts `next` and the modes in force from the next decision on. `next` gets the old list,
+    /// which the caller frees; a decision in progress ends with the old one.
+    pub fn replace(
+        shared: *Shared,
+        io: std.Io,
+        next: *Allowlist,
+        mode: NetMode,
+        proxy_mode: NetMode,
+    ) void {
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        std.mem.swap(Allowlist, &shared.list, next);
+        shared.mode = mode;
+        shared.proxy_mode = proxy_mode;
+    }
+
+    /// Refuses each host from the next decision on: a failed reload.
+    pub fn close(shared: *Shared, io: std.Io) void {
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        shared.mode = .off;
+        shared.proxy_mode = .off;
+    }
+};
 
 /// The line a refused connection gets (the HTTP 403 body and the hint): it names the host and
 /// the way to add it.

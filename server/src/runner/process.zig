@@ -1214,8 +1214,7 @@ pub fn run(
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .guard = session_tools.guard,
-        .net_mode = session_tools.net_mode,
-        .allowlist = &session_tools.allowlist,
+        .network = &session_tools.network,
         .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
         .session = session_id,
         .plugins = plugins,
@@ -3579,16 +3578,7 @@ const PolicyFeed = struct {
         errdefer comptime unreachable;
         const mode = next.mode;
         feed.gate.put(next, mode_written);
-        if (feed.session_tools) |st| {
-            if (st.harness.admission.setting) |*sb| {
-                const fresh_stamps = files.stamps_of(
-                    sb.io,
-                    std.Io.Dir.cwd(),
-                    sb.files,
-                ) catch sb.stamps;
-                sb.sync(os_level, fresh_stamps);
-            }
-        }
+        if (feed.session_tools) |st| st.apply(feed.gate.io, stack, &feed.gate.policy, os_level);
         feed.models.set_access_block(block);
         feed.models.set_effort_escalate(effort);
         feed.models.set_thinking(thinking);
@@ -6051,11 +6041,13 @@ fn env_of(
 /// call, warm shell and background job starts through `guard.prepare` with the profile built
 /// here: the policy's file deny rules lowered to the sandbox, and the network of the
 /// `sandbox_net` setting (the allowlist by default: the default hosts and each layer's
-/// `net_allow`, through the proxy). Must not move after `start`.
+/// `net_allow`, through the proxy). The proxy starts only while the switch is on with the
+/// allowlist network; a settings swap builds the profile and the list again (`apply`). Must
+/// not move after `start`.
 const SessionTools = struct {
-    allowlist: net.Allowlist,
-    /// The `sandbox_net` mode.
-    net_mode: Profile.NetMode,
+    /// The list and the network modes of the proxy and the grammar downloads, replaced as one
+    /// by a settings swap (`apply`).
+    network: net.Shared,
     proxy: Proxy,
     proxy_on: bool,
     profiles: [1]?Profile,
@@ -6065,6 +6057,31 @@ const SessionTools = struct {
     /// The sandbox of the MCP stdio servers too.
     guard: guard_module.Guard,
     harness: Harness,
+    gpa: std.mem.Allocator,
+    /// The start inputs that a settings swap builds the profile from again (`apply`).
+    rebuild: Rebuild,
+    /// The reloaded profiles. A published one stays until `deinit`: a child that starts may
+    /// still copy it. RELOADS_MAX bounds the builds (sandbox setting changes are rare); a swap
+    /// past it fails closed (`fail_closed`).
+    reload_memory: std.heap.ArenaAllocator,
+    reloads: u32,
+    /// A hash of the inputs of the profile in force (`reload_key_of`); null: build again at
+    /// the next swap (after a failed one).
+    reload_key: ?u64,
+    /// The locked profile with a closed network that a failed swap puts in force.
+    fallback: []const ?Profile,
+
+    const RELOADS_MAX: u32 = 1024;
+
+    const Rebuild = struct {
+        trees: Profile.Trees,
+        scratch: []const u8,
+        reviewer: bool,
+        home: []const u8,
+        temp: []const u8,
+        /// The ssh agent socket as an absolute path; empty: none.
+        agent_socket: []const u8,
+    };
 
     const Inputs = struct {
         root: []const u8,
@@ -6113,43 +6130,33 @@ const SessionTools = struct {
         arena: std.mem.Allocator,
         inputs: Inputs,
     ) !void {
-        session_tools.allowlist = try .init_default(gpa);
-        errdefer session_tools.allowlist.deinit(gpa);
-        // The list only grows: each layer's `net_allow` adds to the defaults.
-        var has_net_allow = false;
-        for (inputs.stack.values) |values| {
-            const json = values.get("net_allow") orelse continue;
-            has_net_allow = true;
-            const texts = std.json.parseFromSliceLeaky(
-                []const []const u8,
-                arena,
-                json,
-                .{},
-            ) catch continue;
-            try session_tools.allowlist.add_texts(gpa, texts);
-        }
-        // The level is read once here; only the OS sandbox's off holds live (the switch).
-        const level = settings_layers.sandbox_level_of(arena, inputs.stack) catch |err|
+        session_tools.gpa = gpa;
+        session_tools.network = .{ .list = try .init_default(gpa) };
+        errdefer session_tools.network.list.deinit(gpa);
+        const has_net_allow = try add_net_allow(
+            gpa,
+            arena,
+            inputs.stack,
+            &session_tools.network.list,
+        );
+        // Read here and again at each settings swap (`apply`).
+        const level = try profile_level_of(arena, inputs.stack);
+        const net_setting = try settings_layers.merge(arena, inputs.stack, "sandbox_net");
+        const mode = Profile.level_net(level.shape().net, net_mode_of(net_setting));
+        // The switch as a settings swap reads it (`PolicyFeed.swap`): an unknown level is off.
+        const level_now = settings_layers.sandbox_os_level_of(arena, inputs.stack) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.UnknownLevel => sandbox_level.Level.default,
+                error.UnknownLevel => sandbox_level.Level.off,
             };
-        const shape = level.shape();
-        const net_setting = try settings_layers.merge(arena, inputs.stack, "sandbox_net");
-        const mode = Profile.level_net(shape.net, net_mode_of(net_setting));
-        session_tools.net_mode = mode;
+        session_tools.network.mode = mode;
+        session_tools.network.proxy_mode = proxy_mode_of(level_now, mode);
         session_tools.proxy_on = false;
-        if (mode == .allowlist) {
-            // No proxy: the allowlist becomes the closed `localhost` network (Net.effective).
-            if (Proxy.init(io, &session_tools.allowlist, .{})) |proxy| {
-                session_tools.proxy = proxy;
-                session_tools.proxy_on = true;
-                session_tools.proxy.start(io) catch {
-                    session_tools.proxy.deinit(io);
-                    session_tools.proxy_on = false;
-                };
-            } else |_| {}
-        }
+        session_tools.reload_memory = .init(gpa);
+        errdefer session_tools.reload_memory.deinit();
+        session_tools.reloads = 0;
+        // An off switch opens no proxy socket: the first swap that turns it on starts one.
+        if (level_now != .off) session_tools.ensure_proxy(io, mode);
         errdefer if (session_tools.proxy_on) session_tools.proxy.deinit(io);
         const roots_paths = try policy_check.library_roots_paths(arena, inputs.policy);
         const base = inputs.policy.roots.workspace;
@@ -6164,14 +6171,12 @@ const SessionTools = struct {
             try paths.tool_path(arena, base, inputs.policy.roots.home, global_file);
         session_tools.protected_roots = roots_paths ++ [2][]const u8{ roots_folder, fallback };
         const protected = &session_tools.protected_roots;
-        // The ssh agent signs as the user: a secret, so the secrets lock of the floor keeps it.
-        const agent_env = if (level.floor().contains(.secrets)) inputs.runner_env else null;
-        const socket = if (agent_env) |env| env.get("SSH_AUTH_SOCK") orelse "" else "";
-        const sockets: []const []const u8 = if (socket.len == 0) &.{} else &.{
-            if (std.fs.path.isAbsolute(socket)) socket else try std.fs.path.join(arena, &.{
-                try std.process.currentPathAlloc(io, arena), socket,
-            }),
-        };
+        // The ssh agent signs as the user: `build_profile` denies it under the secrets lock.
+        const socket = if (inputs.runner_env) |env| env.get("SSH_AUTH_SOCK") orelse "" else "";
+        const agent_socket = if (socket.len == 0 or std.fs.path.isAbsolute(socket))
+            try arena.dupe(u8, socket)
+        else
+            try std.fs.path.join(arena, &.{ try std.process.currentPathAlloc(io, arena), socket });
         // The shells write in the scratch folder: it is there before the first one.
         if (inputs.scratch.len > 0) create_scratch_dir_recorded(
             io,
@@ -6197,24 +6202,27 @@ const SessionTools = struct {
                     inputs.now_ms,
                 ),
             );
-        var written = try Profile.level_inputs(arena, level, trees, inputs.scratch);
-        if (inputs.policy.role == .reviewer) written.writes_open = false;
-        const profile = try Profile.build(arena, io, .{
-            .write = written.write,
-            .writes_open = written.writes_open,
-            .caches = written.caches,
-            .env_allow = written.env_allow,
-            .rules = written.rules,
-            .read_only_files = protected,
-            .sockets_deny = sockets,
-            .home = inputs.home,
-            .temp = inputs.temp,
-            .deny = try deny_of(arena, inputs.policy),
-            .net = .{
-                .mode = mode,
-                .http_port = if (session_tools.proxy_on) session_tools.proxy.http_port else 0,
-                .socks_port = if (session_tools.proxy_on) session_tools.proxy.socks_port else 0,
-            },
+        session_tools.rebuild = .{
+            .trees = trees,
+            .scratch = try arena.dupe(u8, inputs.scratch),
+            .reviewer = inputs.policy.role == .reviewer,
+            .home = try arena.dupe(u8, inputs.home),
+            .temp = try arena.dupe(u8, inputs.temp),
+            .agent_socket = agent_socket,
+        };
+        const deny = try deny_of(arena, inputs.policy);
+        const profile = try session_tools.build_profile(arena, io, level, mode, deny);
+        const locked = try arena.create([1]?Profile);
+        locked.* = .{try session_tools.build_profile(arena, io, .locked, .off, deny)};
+        session_tools.fallback = locked;
+        session_tools.reload_key = reload_key_of(.{
+            .level = level,
+            .level_now = level_now,
+            .mode = mode,
+            .net_from = net_setting.from,
+            .stack = inputs.stack,
+            .policy = inputs.policy,
+            .deny = deny,
         });
         session_tools.profiles = .{profile};
         const setting: SandboxSetting = .{
@@ -6222,10 +6230,7 @@ const SessionTools = struct {
             .io = io,
             .files = inputs.settings_files,
             .stamps = inputs.stamps,
-            .level_now = sandbox_level.of_switch(
-                level,
-                (try settings_layers.merge(arena, inputs.stack, "sandbox")).value,
-            ),
+            .level_now = level_now,
         };
         session_tools.guard = inputs.guard;
         const roots_file = inputs.policy.library_roots_file;
@@ -6249,10 +6254,14 @@ const SessionTools = struct {
             .subagent_output = inputs.subagent_output,
             .bash = inputs.bash,
             .shell_kind = inputs.shell_kind,
-            .allow_inherited_sandbox = level == .standard and
-                net_setting.from == .default and !has_net_allow and
-                inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
-                roots_file.len == 0 and !has_roots_file(io, protected),
+            .allow_inherited_sandbox = allows_inherited(
+                io,
+                level,
+                net_setting.from,
+                has_net_allow,
+                inputs.policy,
+                protected,
+            ),
         }, setting);
         const roots = &session_tools.harness.library_roots;
         roots.options.command_file = command_file;
@@ -6341,7 +6350,8 @@ const SessionTools = struct {
     fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
         session_tools.harness.deinit();
         if (session_tools.proxy_on) session_tools.proxy.deinit(io);
-        session_tools.allowlist.deinit(gpa);
+        session_tools.network.list.deinit(gpa);
+        session_tools.reload_memory.deinit();
         session_tools.* = undefined;
     }
 
@@ -6349,11 +6359,306 @@ const SessionTools = struct {
         return agent_tools.of(&session_tools.harness);
     }
 
+    /// The level the shells' profile is built at; an unknown word builds the default (the
+    /// switch then reads off: `sandbox_os_level_of`).
+    fn profile_level_of(
+        arena: std.mem.Allocator,
+        stack: *const settings_layers.Stack,
+    ) error{OutOfMemory}!sandbox_level.Level {
+        return settings_layers.sandbox_level_of(arena, stack) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownLevel => .default,
+        };
+    }
+
+    /// The proxy's mode: the allowlist only while the switch is on with that network; else it
+    /// refuses each connection (an open network does not open the proxy).
+    fn proxy_mode_of(level_now: sandbox_level.Level, mode: Profile.NetMode) Profile.NetMode {
+        if (level_now != .off and mode == .allowlist) return .allowlist;
+        return .off;
+    }
+
     /// The `sandbox_net` setting as a mode; the default is the allowlist.
     fn net_mode_of(value: settings_layers.Value) Profile.NetMode {
         const json = value.value orelse return .allowlist;
         const text = settings_layers.plain_string(json) orelse return .allowlist;
         return Profile.NetMode.parse(text) orelse .allowlist;
+    }
+
+    /// The inputs of the shells' profile that a settings swap can change.
+    const KeyInputs = struct {
+        level: sandbox_level.Level,
+        level_now: sandbox_level.Level,
+        mode: Profile.NetMode,
+        net_from: settings_layers.Layer,
+        stack: *const settings_layers.Stack,
+        policy: *const policy_layers.Policy,
+        deny: []const Profile.DenyPattern,
+    };
+
+    /// A hash of the inputs of a profile: a swap with the same hash builds nothing.
+    fn reload_key_of(inputs: KeyInputs) u64 {
+        var hasher: std.hash.Wyhash = .init(0);
+        std.hash.autoHash(&hasher, inputs.level);
+        std.hash.autoHash(&hasher, inputs.level_now);
+        std.hash.autoHash(&hasher, inputs.mode);
+        std.hash.autoHash(&hasher, inputs.net_from);
+        std.hash.autoHash(&hasher, inputs.policy.mode);
+        hasher.update(inputs.policy.library_roots_file);
+        hasher.update("\x00");
+        for (inputs.stack.values) |values| {
+            hasher.update(values.get("net_allow") orelse "");
+            hasher.update("\x00");
+        }
+        for (inputs.deny) |denied| {
+            hasher.update(denied.pattern);
+            hasher.update(if (denied.read) "\x01" else "\x02");
+        }
+        return hasher.final();
+    }
+
+    /// Adds each layer's `net_allow` to `list`; true when a layer has one.
+    fn add_net_allow(
+        gpa: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        stack: *const settings_layers.Stack,
+        list: *net.Allowlist,
+    ) net.Allowlist.Error!bool {
+        var has_net_allow = false;
+        for (stack.values) |values| {
+            const json = values.get("net_allow") orelse continue;
+            has_net_allow = true;
+            const texts = std.json.parseFromSliceLeaky(
+                []const []const u8,
+                arena,
+                json,
+                .{},
+            ) catch continue;
+            try list.add_texts(gpa, texts);
+        }
+        return has_net_allow;
+    }
+
+    /// The default shell profile may run under a detected outer Seatbelt profile only when
+    /// the settings add nothing that the outer profile may not hold.
+    fn allows_inherited(
+        io: std.Io,
+        level: sandbox_level.Level,
+        net_from: settings_layers.Layer,
+        has_net_allow: bool,
+        policy: *const policy_layers.Policy,
+        protected: []const []const u8,
+    ) bool {
+        return level == .standard and net_from == .default and !has_net_allow and
+            policy.mode != .read_only and !has_file_deny(policy) and
+            policy.library_roots_file.len == 0 and !has_roots_file(io, protected);
+    }
+
+    /// Starts the proxy for a switch that is on (the caller checks) with the allowlist
+    /// network. It starts in the proxy mode in force (closed until a swap puts the new one in
+    /// force) and stays until `deinit`: a shell keeps its token until it ends. A proxy that
+    /// does not start keeps the allowlist closed (`Net.effective`).
+    fn ensure_proxy(session_tools: *SessionTools, io: std.Io, mode: Profile.NetMode) void {
+        if (session_tools.proxy_on or mode != .allowlist) return;
+        const proxy = Proxy.init(io, &session_tools.network, .{}) catch |err| {
+            std.log.warn("sandbox: the proxy did not start: {t}", .{err});
+            return;
+        };
+        session_tools.proxy = proxy;
+        session_tools.proxy.start(io) catch |err| {
+            session_tools.proxy.deinit(io);
+            std.log.warn("sandbox: the proxy did not start: {t}", .{err});
+            return;
+        };
+        session_tools.proxy_on = true;
+    }
+
+    /// The shells' profile at `level` with the network `mode` (through the proxy if it runs).
+    fn build_profile(
+        session_tools: *const SessionTools,
+        arena: std.mem.Allocator,
+        io: std.Io,
+        level: sandbox_level.Level,
+        mode: Profile.NetMode,
+        deny: []const Profile.DenyPattern,
+    ) Profile.BuildError!Profile {
+        const rebuild = session_tools.rebuild;
+        // The ssh agent signs as the user: a secret, so the secrets lock of the floor keeps it.
+        const sockets = [1][]const u8{rebuild.agent_socket};
+        const denied_sockets = rebuild.agent_socket.len > 0 and level.floor().contains(.secrets);
+        var written = try Profile.level_inputs(arena, level, rebuild.trees, rebuild.scratch);
+        if (rebuild.reviewer) written.writes_open = false;
+        const proxy_on = session_tools.proxy_on;
+        return Profile.build(arena, io, .{
+            .write = written.write,
+            .writes_open = written.writes_open,
+            .caches = written.caches,
+            .env_allow = written.env_allow,
+            .rules = written.rules,
+            .read_only_files = &session_tools.protected_roots,
+            .sockets_deny = if (denied_sockets) &sockets else &.{},
+            .home = rebuild.home,
+            .temp = rebuild.temp,
+            .deny = deny,
+            .net = .{
+                .mode = mode,
+                .http_port = if (proxy_on) session_tools.proxy.http_port else 0,
+                .socks_port = if (proxy_on) session_tools.proxy.socks_port else 0,
+            },
+        });
+    }
+
+    /// What a settings swap builds before it changes anything in force (`stage`).
+    const Staged = struct {
+        key: u64,
+        list: net.Allowlist,
+        mode: Profile.NetMode,
+        /// Null: the switch is off; the profile in force stays, and no shell uses it.
+        profiles: ?[]const ?Profile,
+        fallback: []const ?Profile,
+        allow_inherited_sandbox: bool,
+    };
+
+    /// A settings swap: builds the shells' profile and the list again when their inputs
+    /// changed (`sandbox`, `sandbox_level`, `sandbox_net`, each layer's `net_allow`, the
+    /// policy's file deny rules), then puts them in force. Each step that can fail runs first
+    /// (`stage`). Then the network, the shells' profiles and the switch change in that order: a
+    /// switch that turns on finds the proxy and the profile in force, and one that turns off
+    /// closes the proxy first. A swap that fails or passes RELOADS_MAX fails closed.
+    fn apply(
+        session_tools: *SessionTools,
+        io: std.Io,
+        stack: *const settings_layers.Stack,
+        policy: *const policy_layers.Policy,
+        level_now: sandbox_level.Level,
+    ) void {
+        const staged_or_null = session_tools.stage(io, stack, policy, level_now) catch |err| {
+            std.log.warn(
+                "sandbox: the settings swap failed; the sandbox fails closed: {t}",
+                .{err},
+            );
+            session_tools.fail_closed(io, level_now);
+            return;
+        };
+        var staged = staged_or_null orelse {
+            session_tools.publish(level_now, null);
+            return;
+        };
+        defer staged.list.deinit(session_tools.gpa);
+        // `staged.list` gets the old list, which the defer frees.
+        session_tools.network.replace(
+            io,
+            &staged.list,
+            staged.mode,
+            proxy_mode_of(level_now, staged.mode),
+        );
+        var profile: ?*const Profile = null;
+        if (staged.profiles) |profiles| {
+            session_tools.set_shell_profiles(profiles, staged.allow_inherited_sandbox);
+            session_tools.fallback = staged.fallback;
+            profile = &profiles[0].?;
+        }
+        session_tools.publish(level_now, profile);
+        session_tools.reload_key = staged.key;
+    }
+
+    /// The steps of a swap that can fail; null: its inputs did not change. Of the state in
+    /// force only the proxy changes here: it starts closed (`ensure_proxy`).
+    fn stage(
+        session_tools: *SessionTools,
+        io: std.Io,
+        stack: *const settings_layers.Stack,
+        policy: *const policy_layers.Policy,
+        level_now: sandbox_level.Level,
+    ) !?Staged {
+        const gpa = session_tools.gpa;
+        var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const level = try profile_level_of(scratch, stack);
+        const net_setting = try settings_layers.merge(scratch, stack, "sandbox_net");
+        const mode = Profile.level_net(level.shape().net, net_mode_of(net_setting));
+        const key = reload_key_of(.{
+            .level = level,
+            .level_now = level_now,
+            .mode = mode,
+            .net_from = net_setting.from,
+            .stack = stack,
+            .policy = policy,
+            .deny = try deny_of(scratch, policy),
+        });
+        if (session_tools.reload_key) |in_force| {
+            if (key == in_force) return null;
+        }
+        var list: net.Allowlist = try .init_default(gpa);
+        errdefer list.deinit(gpa);
+        const has_net_allow = try add_net_allow(gpa, scratch, stack, &list);
+        var staged: Staged = .{
+            .key = key,
+            .list = list,
+            .mode = mode,
+            .profiles = null,
+            .fallback = session_tools.fallback,
+            .allow_inherited_sandbox = false,
+        };
+        if (level_now == .off) return staged;
+        if (session_tools.reloads >= RELOADS_MAX) return error.ReloadsMax;
+        session_tools.reloads += 1;
+        session_tools.ensure_proxy(io, mode);
+        const memory = session_tools.reload_memory.allocator();
+        const deny = try deny_of(memory, policy);
+        const profiles = try memory.create([1]?Profile);
+        profiles.* = .{try session_tools.build_profile(memory, io, level, mode, deny)};
+        const fallback = try memory.create([1]?Profile);
+        fallback.* = .{try session_tools.build_profile(memory, io, .locked, .off, deny)};
+        staged.profiles = profiles;
+        staged.fallback = fallback;
+        staged.allow_inherited_sandbox = allows_inherited(
+            io,
+            level,
+            net_setting.from,
+            has_net_allow,
+            policy,
+            &session_tools.protected_roots,
+        );
+        return staged;
+    }
+
+    /// A swap that failed: the proxy and the downloads refuse each host, and an on switch puts
+    /// the locked fallback in force. The next swap builds again.
+    fn fail_closed(session_tools: *SessionTools, io: std.Io, level_now: sandbox_level.Level) void {
+        session_tools.network.close(io);
+        session_tools.reload_key = null;
+        var profile: ?*const Profile = null;
+        if (level_now != .off) {
+            session_tools.set_shell_profiles(session_tools.fallback, false);
+            profile = &session_tools.fallback[0].?;
+        }
+        session_tools.publish(level_now, profile);
+    }
+
+    fn set_shell_profiles(
+        session_tools: *SessionTools,
+        profiles: []const ?Profile,
+        allow_inherited_sandbox: bool,
+    ) void {
+        const harness = &session_tools.harness;
+        if (!harness.has_bash) return;
+        harness.procs.set_profiles(.{
+            .profiles = profiles,
+            .proxy = if (session_tools.proxy_on) &session_tools.proxy else null,
+            .allow_inherited_sandbox = allow_inherited_sandbox,
+        });
+    }
+
+    /// Puts the switch, the settings stamps and the profile (null: the one in force) in force
+    /// as one.
+    fn publish(
+        session_tools: *SessionTools,
+        level_now: sandbox_level.Level,
+        profile: ?*const Profile,
+    ) void {
+        if (session_tools.harness.admission.setting) |*live| live.publish(level_now, profile);
     }
 
     /// The policy's `deny file.write` and `deny file.read` paths; the profile keeps the ones
@@ -16853,4 +17158,204 @@ test "instructions_of: deduplicates symlinked and overlapping AGENTS.md by canon
         try std.testing.expectEqualStrings("Shared rule.\n", from_sub[0].text);
         try std.testing.expectEqualStrings("Sub rule.\n", from_sub[1].text);
     }
+}
+
+/// Waits until the process thread puts `expected` in force for the next shell.
+fn expect_shell_profile(session_tools: *SessionTools, expected: *const Profile) !void {
+    const harness = &session_tools.harness;
+    if (!harness.has_bash) return;
+    const procs = &harness.procs;
+    for (0..5_000) |_| {
+        procs.mutex.lockUncancelable(procs.io);
+        const current = procs.profiles_next == null and
+            if (procs.profiles[0]) |*profile| profile == expected else false;
+        procs.mutex.unlock(procs.io);
+        if (current) return;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.ProfileNotInForce;
+}
+
+test "runner process: an off sandbox starts no proxy; a swap reloads the profile and list" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    var clock: SystemClock = .init(io);
+    const guard = guard_module.detect(gpa, io, .seatbelt);
+    const roots: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
+    var stack = settings_layers.empty_stack();
+    const policy = try PolicyGate.load_settings(gpa, &stack, roots, .full, .main, null);
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, clock.clock(), arena, .{
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &gate.policy,
+        .stack = &stack,
+        .spill_dir = base,
+        .spill_run = 1,
+        .guard = guard,
+        .bash = if (builtin.os.tag == .windows) "" else "/bin/bash",
+    });
+    defer session_tools.deinit(gpa, io);
+    const admission = &session_tools.harness.admission;
+    // The default switch is off: no proxy socket and no proxy thread.
+    try testing.expect(!session_tools.proxy_on);
+    try testing.expect(admission.select() == null);
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var models: Models = .init(gpa, io, clock.clock(), &env, true, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = root, .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    var feed: PolicyFeed = .{
+        .gate = &gate,
+        .models = &models,
+        .section_on = false,
+        .session_tools = &session_tools,
+    };
+
+    // On, standard, the allowlist with one host: the proxy starts and lists the host.
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{ .key = "sandbox_level", .value = "\"standard\"" },
+        .{ .key = "sandbox_net", .value = "\"allowlist\"" },
+        .{ .key = "net_allow", .value = "[\"one.example\"]" },
+    } });
+    try feed.sink().swap(&stack, false);
+    try testing.expect(session_tools.proxy_on);
+    const network = &session_tools.network;
+    try testing.expect(network.list.allows("one.example", 443));
+    try testing.expectEqual(Profile.NetMode.allowlist, network.proxy_mode);
+    const standard = admission.select() orelse return error.NoProfile;
+    try testing.expectEqual(Profile.NetMode.allowlist, standard.net.mode);
+    try testing.expectEqual(session_tools.proxy.http_port, standard.net.http_port);
+    try testing.expectEqual(session_tools.proxy.socks_port, standard.net.socks_port);
+    try expect_shell_profile(&session_tools, standard);
+    // The same inputs again build nothing.
+    const reloads = session_tools.reloads;
+    try feed.sink().swap(&stack, false);
+    try testing.expectEqual(reloads, session_tools.reloads);
+    try testing.expect(admission.select() == standard);
+
+    // The locked level: a new profile with a closed network.
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{ .key = "sandbox_level", .value = "\"locked\"" },
+        .{ .key = "sandbox_net", .value = "\"allowlist\"" },
+        .{ .key = "net_allow", .value = "[\"one.example\"]" },
+    } });
+    try feed.sink().swap(&stack, false);
+    const locked = admission.select() orelse return error.NoProfile;
+    try testing.expect(locked != standard);
+    try testing.expectEqual(Profile.NetMode.off, locked.net.mode);
+    try testing.expectEqual(Profile.NetMode.off, network.proxy_mode);
+    try expect_shell_profile(&session_tools, locked);
+
+    // Standard with the network off: the proxy stays, idle and closed.
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{ .key = "sandbox_level", .value = "\"standard\"" },
+        .{ .key = "sandbox_net", .value = "\"off\"" },
+        .{ .key = "net_allow", .value = "[\"one.example\"]" },
+    } });
+    try feed.sink().swap(&stack, false);
+    const closed = admission.select() orelse return error.NoProfile;
+    try testing.expectEqual(Profile.NetMode.off, closed.net.mode);
+    try testing.expect(session_tools.proxy_on);
+    try testing.expectEqual(Profile.NetMode.off, network.proxy_mode);
+    try expect_shell_profile(&session_tools, closed);
+
+    // The open network: the shells do not use the proxy, and it refuses each host.
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{ .key = "sandbox_level", .value = "\"standard\"" },
+        .{ .key = "sandbox_net", .value = "\"on\"" },
+        .{ .key = "net_allow", .value = "[\"one.example\"]" },
+    } });
+    try feed.sink().swap(&stack, false);
+    const open = admission.select() orelse return error.NoProfile;
+    try testing.expectEqual(Profile.NetMode.on, open.net.mode);
+    try testing.expectEqual(Profile.NetMode.on, network.mode);
+    try testing.expectEqual(Profile.NetMode.off, network.proxy_mode);
+    const open_verdict = network.verdict(io, .proxy, null, false, "one.example", 443);
+    try testing.expectEqual(net.Decision.deny, open_verdict.decision);
+    try expect_shell_profile(&session_tools, open);
+
+    // The allowlist again with another host: the next connection sees only the new list.
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{ .key = "sandbox_level", .value = "\"standard\"" },
+        .{ .key = "sandbox_net", .value = "\"allowlist\"" },
+        .{ .key = "net_allow", .value = "[\"two.example\"]" },
+    } });
+    try feed.sink().swap(&stack, false);
+    try testing.expect(network.list.allows("two.example", 443));
+    try testing.expect(!network.list.allows("one.example", 443));
+    try testing.expectEqual(Profile.NetMode.allowlist, network.proxy_mode);
+    // The grammar downloads read the same list and mode.
+    const download = network.verdict(io, .download, null, false, "two.example", 443);
+    try testing.expectEqual(net.Decision.allow, download.decision);
+    const listed = admission.select() orelse return error.NoProfile;
+    try testing.expectEqual(Profile.NetMode.allowlist, listed.net.mode);
+    try testing.expectEqual(session_tools.proxy.http_port, listed.net.http_port);
+    try expect_shell_profile(&session_tools, listed);
+
+    // Past RELOADS_MAX a swap fails closed: nothing of it holds, the proxy and the downloads
+    // refuse each host, and the shells take the locked fallback.
+    session_tools.reloads = SessionTools.RELOADS_MAX;
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{ .key = "sandbox_level", .value = "\"standard\"" },
+        .{ .key = "sandbox_net", .value = "\"allowlist\"" },
+        .{ .key = "net_allow", .value = "[\"three.example\"]" },
+    } });
+    try feed.sink().swap(&stack, false);
+    try testing.expect(network.list.allows("two.example", 443));
+    try testing.expect(!network.list.allows("three.example", 443));
+    try testing.expectEqual(Profile.NetMode.off, network.mode);
+    try testing.expectEqual(Profile.NetMode.off, network.proxy_mode);
+    try testing.expectEqual(@as(?u64, null), session_tools.reload_key);
+    const fallback = admission.select() orelse return error.NoProfile;
+    try testing.expect(fallback == &session_tools.fallback[0].?);
+    try testing.expectEqual(Profile.NetMode.off, fallback.net.mode);
+    try expect_shell_profile(&session_tools, fallback);
+    // With room again the same inputs build.
+    session_tools.reloads = 0;
+    try feed.sink().swap(&stack, false);
+    try testing.expect(network.list.allows("three.example", 443));
+    try testing.expectEqual(Profile.NetMode.allowlist, network.proxy_mode);
+    const rebuilt = admission.select() orelse return error.NoProfile;
+    try testing.expectEqual(Profile.NetMode.allowlist, rebuilt.net.mode);
+    try expect_shell_profile(&session_tools, rebuilt);
+
+    // Off again: the next child starts with no profile, and the proxy refuses each host.
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"off\"" },
+    } });
+    try feed.sink().swap(&stack, false);
+    try testing.expect(admission.select() == null);
+    try testing.expect(session_tools.proxy_on);
+    try testing.expectEqual(Profile.NetMode.off, network.proxy_mode);
+    const off_verdict = network.verdict(io, .proxy, null, false, "three.example", 443);
+    try testing.expectEqual(net.Decision.deny, off_verdict.decision);
 }
