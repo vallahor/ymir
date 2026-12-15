@@ -40,6 +40,7 @@ const SkillSession = @import("skill_session.zig");
 const ReloadSlot = @import("reload_slot.zig").Slot;
 const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
+const toon_context = @import("../policy/toon_context.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
 const project_module = @import("../platform/project.zig");
@@ -1439,7 +1440,14 @@ pub fn run(
             )))[0..10],
         },
         .parts_source = parts_feed.source(),
-        .policy_block = try policy_section.text(arena, &gate.policy, section_on),
+        .policy_block = "",
+        .access_block = try toon_context.from_stack(
+            arena,
+            &loaded.stack,
+            &gate.policy,
+            session_tools.harness.admission.setting.?.level(),
+            section_on,
+        ),
         .keepwarm = std.meta.stringToEnum(
             EnvSwitch,
             init.environ_map.get("YMIR_KEEPWARM") orelse "1",
@@ -3374,8 +3382,8 @@ const PolicyFeed = struct {
     grammars: ?*Store = null,
     /// The session's tools: they get the new `codemode_preferred`.
     catalog: ?*SessionCatalog = null,
-    /// The shells' startup protection: it decides which roots file may go live.
-    session_tools: ?*const SessionTools = null,
+    /// The shells' startup protection and live sandbox switch.
+    session_tools: ?*SessionTools = null,
     /// grep's and find's backends: they get the new `search` order.
     search: ?*Searcher = null,
 
@@ -3438,7 +3446,18 @@ const PolicyFeed = struct {
         errdefer tools_settings.arena.deinit();
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
-        const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
+        const os_level = settings_layers.sandbox_os_level_of(scratch.allocator(), stack) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnknownLevel => sandbox_level.Level.off,
+            };
+        const block = try toon_context.from_stack(
+            feed.models.gpa,
+            stack,
+            &next,
+            os_level,
+            feed.section_on,
+        );
         errdefer feed.models.gpa.free(block);
         const settings: ?claude_settings.Settings = if (feed.claude != null)
             try claude_settings.build(feed.models.gpa, &next, attribution)
@@ -3450,7 +3469,17 @@ const PolicyFeed = struct {
         errdefer comptime unreachable;
         const mode = next.mode;
         feed.gate.put(next, mode_written);
-        feed.models.set_policy_block(block);
+        if (feed.session_tools) |st| {
+            if (st.harness.admission.setting) |*sb| {
+                const fresh_stamps = files.stamps_of(
+                    sb.io,
+                    std.Io.Dir.cwd(),
+                    sb.files,
+                ) catch sb.stamps;
+                sb.sync(os_level, fresh_stamps);
+            }
+        }
+        feed.models.set_access_block(block);
         feed.models.set_effort_escalate(effort);
         feed.models.set_thinking(thinking);
         feed.models.set_fold_at(context_settings.at);
@@ -4294,6 +4323,8 @@ const Models = struct {
     selected_once: bool = false,
     /// The policy block of the last policy change (owned); empty: the one in `base`.
     policy_text: []u8 = &.{},
+    /// The segmented TOON access block (owned); empty: the one in `base`.
+    access_text: []u8 = &.{},
     /// The code tooling block (owned); empty: none.
     tooling_text: []u8 = &.{},
     /// True once `set_tooling_block` installed an explicit initial block.
@@ -4491,6 +4522,7 @@ const Models = struct {
         models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
+        models.gpa.free(models.access_text);
         models.gpa.free(models.tooling_text);
         models.* = undefined;
     }
@@ -4501,6 +4533,14 @@ const Models = struct {
         models.base.policy_block = block;
         models.gpa.free(models.policy_text);
         models.policy_text = block;
+    }
+
+    /// Takes `block` (owned by `gpa`): the segmented TOON access block in force from now on.
+    fn set_access_block(models: *Models, block: []u8) void {
+        if (models.native_ready) models.native.set_access_block(block);
+        models.base.access_block = block;
+        models.gpa.free(models.access_text);
+        models.access_text = block;
     }
 
     /// The `effort_escalate` setting in force from now on.
@@ -6958,15 +6998,19 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
     var stack = settings_layers.empty_stack();
     stack.set(
         .session,
-        .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"exec rm *\"}]}" }} },
+        .{ .members = &.{
+            .{ .key = "policy_enabled", .value = "\"on\"" },
+            .{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"exec rm *\"}]}" },
+        } },
     );
     try feed.sink().swap(&stack, false);
-    try testing.expect(std.mem.find(u8, models.native.policy_now, "exec rm *") != null);
+    try testing.expect(std.mem.find(u8, models.native.access_now, "rm *") != null);
+    try testing.expectEqual(@as(usize, 0), models.native.policy_now.len);
     try testing.expectEqual(rules_before + 1, gate.policy.rules.len);
-    // No rule left: the agent's block is empty.
+    // Both policy and sandbox off: the agent's access block is empty (0 bytes).
     stack = settings_layers.empty_stack();
     try feed.sink().swap(&stack, false);
-    try testing.expectEqual(@as(usize, 0), models.native.policy_now.len);
+    try testing.expectEqual(@as(usize, 0), models.native.access_now.len);
 }
 
 test "runner process: settings write and clear switch the live roots file" {
@@ -7017,7 +7061,11 @@ test "runner process: settings write and clear switch the live roots file" {
     const shell_effect = builtin.os.tag == .macos and guard.available;
     const roots: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
     var stack = settings_layers.empty_stack();
-    stack.set(.global, .{ .members = &.{.{ .key = "sandbox_net", .value = "\"off\"" }} });
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{ .key = "sandbox_net", .value = "\"off\"" },
+    } });
     const policy = try PolicyGate.load_settings(gpa, &stack, roots, .full, .main, null);
     var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
     defer gate.deinit();
@@ -7081,11 +7129,19 @@ test "runner process: settings write and clear switch the live roots file" {
     };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
+    const global_settings = try std.fs.path.join(arena, &.{ home, ".ymir", "settings.json" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.ymir/settings.json",
+        .data = "{\"policy_enabled\":\"on\",\"sandbox\":\"on\",\"sandbox_net\":\"off\"}",
+    });
     var runner = try Runner.open(gpa, io, &out.writer, .{
         .root = root,
         .session = "s_1",
         .launch_folder = root,
-        .settings_files = .{ .local = try std.fs.path.join(arena, &.{ root, "local.json" }) },
+        .settings_files = .{
+            .global = global_settings,
+            .local = try std.fs.path.join(arena, &.{ root, "local.json" }),
+        },
         .agent = models.agent(),
         .clock = clock.clock(),
         .policy = feed.sink(),
@@ -8307,10 +8363,14 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     defer serving_http.cancel(io);
 
     var stack = settings_layers.empty_stack();
-    stack.set(.global, .{ .members = &.{.{
-        .key = "net_allow",
-        .value = try arena.print("[\"127.0.0.1:{d}\"]", .{port}),
-    }} });
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{
+            .key = "net_allow",
+            .value = try arena.print("[\"127.0.0.1:{d}\"]", .{port}),
+        },
+    } });
     stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try arena.print(
         "{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}",
         .{root},
@@ -8428,7 +8488,15 @@ fn expect_sandbox_rows(
     const temp = try std.fs.path.join(arena, &.{ base, "t", "T" });
     var stack = settings_layers.empty_stack();
     if (policy_json.len > 0) {
-        stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = policy_json }} });
+        stack.set(.session, .{ .members = &.{
+            .{ .key = "sandbox", .value = "\"on\"" },
+            .{ .key = "policy_enabled", .value = "\"on\"" },
+            .{ .key = "policy", .value = policy_json },
+        } });
+    } else {
+        stack.set(.session, .{ .members = &.{
+            .{ .key = "sandbox", .value = "\"on\"" },
+        } });
     }
     const roots: PolicyGate.Roots = .{
         .home = home,
@@ -12028,11 +12096,13 @@ fn run_policy_call(
     var stack = settings_layers.empty_stack();
     const sandbox = if (call.sandbox_guard == null) "\"off\"" else "\"on\"";
     const settings = [_]settings_layers.Member{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
         .{ .key = "policy", .value = policy },
         .{ .key = "sandbox", .value = sandbox },
         .{ .key = "sandbox_net", .value = call.sandbox_net orelse "" },
     };
-    stack.set(.session, .{ .members = settings[0..if (call.sandbox_net == null) 2 else 3] });
+    stack.set(.session, .{ .members = settings[0..if (call.sandbox_net == null) 4 else 5] });
     const global = [_]settings_layers.Member{.{ .key = "roots_file", .value = call.roots_file }};
     if (call.roots_file.len != 0) stack.set(.global, .{ .members = &global });
     const roots: PolicyGate.Roots = .{

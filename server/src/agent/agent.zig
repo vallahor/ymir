@@ -244,6 +244,12 @@ policy_sent: std.ArrayList(u8) = .empty,
 policy_known: std.ArrayList(u8) = .empty,
 /// This process has set `policy_sent` once.
 policy_pinned: bool = false,
+/// Segmented TOON access block in force (`set_access_block` updates it under `mutex`). Never
+/// enters the static system prompt prefix: injected once on turn 1 / on mid-session change as an
+/// append-only tail delta and embedded into message 0 on context folds. Empty = 0 bytes.
+access_now: []const u8 = "",
+/// Last TOON access block delivered to the model (in turn delta or fold handoff note).
+access_known: std.ArrayList(u8) = .empty,
 /// The code tooling block: kept as the policy block is (under `mutex`).
 tooling: tooling_module.Block = .{},
 /// Gives the tooling block again at a request, at most every `tooling_module.RECHECK_NS`.
@@ -553,6 +559,9 @@ pub const Config = struct {
     head: []const u8 = prompt.HEAD_MAIN,
     /// The policy text (H18): after the pin, at the end of the system tail. Empty: 0 bytes.
     policy_block: []const u8 = "",
+    /// Segmented TOON access block (policy + sandbox). Empty when both are off (0 bytes).
+    /// Delivered as append-only turn delta and fold handoff note; never mutates system prompt.
+    access_block: []const u8 = "",
     window: u64 = WINDOW_DEFAULT,
     /// The fold trigger in tokens (the `context` setting's `at`, or `CTX_AT`); 0: the default
     /// (`fold.trigger`).
@@ -794,6 +803,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .config = config,
         .usage_nonce = std.mem.readInt(u64, &nonce_bytes, .little),
         .policy_now = config.policy_block,
+        .access_now = config.access_block,
         .client = .{ .allocator = gpa, .io = io },
         .history = .init(gpa),
         .guide = .init(gpa),
@@ -837,6 +847,7 @@ pub fn deinit(native: *Native) void {
     native.message_rows.deinit(native.gpa);
     native.policy_sent.deinit(native.gpa);
     native.policy_known.deinit(native.gpa);
+    native.access_known.deinit(native.gpa);
     native.tooling.deinit(native.gpa);
     native.payload_arena.deinit();
     if (native.compact_instructions.len > 0) native.gpa.free(native.compact_instructions);
@@ -1255,6 +1266,15 @@ pub fn set_policy_block(native: *Native, text: []const u8) void {
     native.policy_now = text;
 }
 
+/// The segmented TOON access block in force from now on (`policy` + `sandbox`). Never modifies
+/// the static system prompt prefix: delivered as an append-only delta only when active on turn 1
+/// or when settings change, and preserved in message 0 across context folds. `text` must live
+/// until the next call.
+pub fn set_access_block(native: *Native, text: []const u8) void {
+    native.lock();
+    defer native.unlock();
+    native.access_now = text;
+}
 /// The `effort_escalate` setting in force from now on (any thread).
 pub fn set_effort_escalate(native: *Native, mode: effort_escalate.Mode) void {
     native.effort.set_mode(mode);
@@ -1325,6 +1345,32 @@ fn policy_notice(native: *Native, arena: Allocator) TurnError!void {
     try native.push_text(.notice, change);
 }
 
+fn access_current(native: *Native, arena: Allocator) error{OutOfMemory}![]const u8 {
+    native.lock();
+    defer native.unlock();
+    return arena.dupe(u8, native.access_now);
+}
+
+/// Appends an append-only tail delta ONLY when policy/sandbox is active on turn 1 or when its
+/// rendered TOON block changed mid-session. Emits 0 bytes when both are off or unchanged, and
+/// never mutates the static system prompt or earlier messages.
+fn access_notice(native: *Native, arena: Allocator) TurnError!void {
+    const now = try native.access_current(arena);
+    if (std.mem.eql(u8, native.access_known.items, now)) return;
+    const had_prior = native.access_known.items.len > 0;
+    const change = if (now.len == 0)
+        "[ymir access] Access controls cleared (policy=off, sandbox=off)."
+    else if (!had_prior)
+        try std.mem.concat(arena, u8, &.{ "[ymir access]", now })
+    else
+        try std.mem.concat(arena, u8, &.{ "[ymir access] Access controls updated.", now });
+    native.access_known.clearRetainingCapacity();
+    try native.access_known.appendSlice(native.gpa, now);
+    try native.save(false);
+    try native.history.append_text(.user, change);
+    try native.save(true);
+    try native.push_text(.notice, change);
+}
 /// The code tooling block in force from now on (codemode/tooling.zig). The next request
 /// sends one `[ymir tooling]` notice when the model does not know it.
 pub fn set_tooling_block(native: *Native, text: []const u8) error{OutOfMemory}!void {
@@ -2845,6 +2891,7 @@ fn request_answer(
     try native.flush_skills();
     native.capture_row.store(native.last_row, .release);
     try native.policy_notice(arena);
+    try native.access_notice(arena);
     try native.tooling_notice(arena, pin);
     var sent = try native.request_of(arena, pin, reminder);
     sent.cache_long = native.cache_long_due();
@@ -3596,17 +3643,21 @@ fn fold_run(
     const no_regions = try fold_regions.regions_cut(arena, try fold.skill_lines_cut(arena, body));
     const no_recovery = try fold_scout.cut(arena, no_regions);
     const kept = (try fold_outline.outline_cut(arena, no_recovery)).rest;
+    const no_access = try fold.access_cut(arena, kept);
     const no_ledger = try fold.plan_cut(
         arena,
-        try fold.ledger_cut(arena, (try fold.codemode_cut(arena, kept)).rest),
+        try fold.ledger_cut(arena, (try fold.codemode_cut(arena, no_access)).rest),
     );
     const sources = native.notes;
     const anchor = sources.vtable.fold_anchor(sources.context);
+    const access_raw = try native.access_current(arena);
+    const access_block = std.mem.trim(u8, access_raw, "\r\n");
     const plan_block = try sources.vtable.fold_plan(sources.context, arena);
     const ledger = try sources.vtable.fold_ledger(sources.context, arena);
     const anchored = try fold.note_text(arena, .{
         .body = no_ledger,
         .anchor = anchor,
+        .access = access_block,
         .plan = plan_block,
         .ledger = ledger,
         .scout = scout,
@@ -3629,6 +3680,10 @@ fn fold_run(
         span_rows,
     );
     try native.history.fold(note, keep, retained);
+    // Message 0 now carries `access_raw` (or 0 bytes when off); keep `access_known` in sync so
+    // the post-fold turn stays cached and does not emit a duplicate turn delta.
+    native.access_known.clearRetainingCapacity();
+    try native.access_known.appendSlice(native.gpa, access_raw);
     native.skill_fold_floor = cut.keep_row;
     native.fold_bare = @intCast(1 + (cut.bare -| keep));
     native.fold_cache_row = cut.cache_row;

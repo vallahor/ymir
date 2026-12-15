@@ -3,7 +3,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const Mode = @import("../policy/layers.zig").Mode;
+const policy_layers = @import("../policy/layers.zig");
+const Mode = policy_layers.Mode;
+pub const PolicySwitch = policy_layers.PolicySwitch;
+pub const PolicyDefault = policy_layers.PolicyDefault;
 const sandbox_level = @import("../sandbox/level.zig");
 const strategy = @import("../subagent/strategy.zig");
 
@@ -143,6 +146,7 @@ pub const MODES = words: {
     break :words words;
 };
 pub const SANDBOX_VALUES = [_][]const u8{ "on", "off" };
+pub const POLICY_DEFAULT_VALUES = [_][]const u8{ "ask", "deny" };
 pub const SANDBOX_NET_VALUES = [_][]const u8{ "off", "localhost", "allowlist", "on" };
 pub const SANDBOX_BASH_VALUES = [_][]const u8{ "ask", "read", "all" };
 pub const TOOLS_MODES = [_][]const u8{ "all", "codemode" };
@@ -271,6 +275,8 @@ pub const Key = enum(u8) {
     sandbox_net,
     net_allow,
     sandbox_bash,
+    policy_enabled,
+    policy_default,
     policy,
     secret_grants,
     policy_grants,
@@ -373,9 +379,9 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .sandbox = .{
             .kind = .choice,
             .choices = &SANDBOX_VALUES,
-            .default = "\"on\"",
+            .default = "\"off\"",
             .layers = ALL,
-            .effect = "The OS sandbox around the agent's shells, in every mode.",
+            .effect = "The OS sandbox around the agent's shells, in every mode (off by default).",
         },
         .sandbox_level = .{
             .kind = .choice,
@@ -407,6 +413,21 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .layers = ALL,
             .effect = "In ask mode, which sandboxed bash calls run without a card: none, " ++
                 "read-only commands, or all.",
+        },
+        .policy_enabled = .{
+            .kind = .choice,
+            .choices = &OFF_ON,
+            .default = "\"off\"",
+            .layers = ALL,
+            .effect = "Whether the security policy gate evaluates tool calls (off by default).",
+        },
+        .policy_default = .{
+            .kind = .choice,
+            .choices = &POLICY_DEFAULT_VALUES,
+            .default = "\"ask\"",
+            .layers = ALL,
+            .effect = "Default policy decision when policy_enabled is on and no rule matches " ++
+                "(ask or deny).",
         },
         .policy = .{ .kind = .policy, .layers = ALL, .effect = "The security policy rules. " ++
             "Every layer keeps its own rules. A bad value fails closed." },

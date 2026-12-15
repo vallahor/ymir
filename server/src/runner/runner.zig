@@ -913,6 +913,10 @@ pub fn open(
         runner.commit_languages(&built);
         runner.settings = built.loaded;
     }
+    runner.sync_access_settings_to_db() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Session,
+    };
     runner.work = try runner.settle_folders(options.launch_folder);
     errdefer gpa.free(runner.work);
     runner.home = try gpa.dupe(u8, options.home);
@@ -1161,16 +1165,45 @@ fn store_setting_row(
 ) !void {
     var text: std.Io.Writer.Allocating = .init(arena);
     try codec.write_string(&text.writer, path);
+    try runner.store_setting_json(key, text.written());
+}
+
+fn store_setting_json(runner: *Runner, key: []const u8, json_value: []const u8) !void {
     var statement = try runner.writer.db.prepare(
         "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)",
     );
     defer statement.finalize();
     try statement.bind_text(1, key);
-    try statement.bind_text(2, text.written());
+    try statement.bind_text(2, json_value);
     try statement.bind_int(3, runner.clock.wall_ms());
     _ = try statement.step();
 }
 
+/// Effective access-control settings synchronized between layered JSON files and `session.db`.
+const SYNCED_ACCESS_KEYS = [_][]const u8{
+    "policy_enabled",
+    "policy_default",
+    "sandbox",
+    "sandbox_level",
+    "sandbox_net",
+    "mode",
+};
+
+/// Synchronizes the effective merged access-control settings into `session.db` whenever a value
+/// differs from the currently persisted row (idempotent across restarts).
+fn sync_access_settings_to_db(runner: *Runner) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (SYNCED_ACCESS_KEYS) |key| {
+        const merged = try layers.merge(arena, &runner.settings.stack, key);
+        const value = merged.value orelse continue;
+        if (try runner.setting_row(arena, key)) |existing| {
+            if (std.mem.eql(u8, existing, value)) continue;
+        }
+        try runner.store_setting_json(key, value);
+    }
+}
 fn count_turns(runner: *Runner) !i64 {
     var statement = try runner.writer.db.prepare(
         "SELECT COUNT(*) FROM event WHERE type = 'turn.started'",
@@ -8624,13 +8657,15 @@ fn install_settings(runner: *Runner, raw: *const files.Raw, mode_written: bool) 
     var built = try runner.build_settings(&next, raw, false);
     errdefer if (built.languages_next) |*languages_next| languages_next.arena.deinit();
     try runner.policy.swap(&built.loaded.stack, mode_written);
-    errdefer comptime unreachable;
-    runner.commit_languages(&built);
-    runner.settings_set_arena.deinit();
-    runner.settings_set_arena = next;
-    runner.settings = built.loaded;
+    {
+        errdefer comptime unreachable;
+        runner.commit_languages(&built);
+        runner.settings_set_arena.deinit();
+        runner.settings_set_arena = next;
+        runner.settings = built.loaded;
+    }
+    try runner.sync_access_settings_to_db();
 }
-
 /// The file of `layer` now holds `members`: the set in force takes them, with no file read.
 fn settings_written(
     runner: *Runner,
@@ -8653,7 +8688,7 @@ fn layer_in_force(runner: *Runner, layer: table.Layer, path: []const u8) !?[]con
     if (raw.failures.get(layer) != null) return null;
     const now = try files.stamp(runner.io, std.Io.Dir.cwd(), path);
     const then = raw.stamps.get(layer);
-    if (now.mtime_ns != then.mtime_ns or now.size != then.size) return null;
+    if (!now.eql(then)) return null;
     return raw.values.get(layer).members;
 }
 

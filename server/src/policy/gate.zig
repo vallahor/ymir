@@ -35,6 +35,9 @@ io: std.Io,
 /// Held by a check (the agent's thread), a grant and a swap of the policy (the runner's
 /// thread).
 mutex: std.Io.Mutex = .init,
+/// Atomic fast-path switch mirroring `policy.enabled`: when `.off`, all evaluation entry points
+/// return immediate allow in O(1) without locking, allocating, or scanning.
+enabled: std.atomic.Value(layers.PolicySwitch) = .init(.off),
 policy: Policy,
 /// The roots and the mode override that `swap_settings` builds a new policy with.
 roots: Roots = .{},
@@ -105,6 +108,7 @@ pub fn init(
     var gate: PolicyGate = .{
         .gpa = gpa,
         .io = io,
+        .enabled = .init(policy.enabled),
         .policy = policy,
         .session = session,
         .clock = clock,
@@ -114,6 +118,19 @@ pub fn init(
     };
     for (&gate.results) |*results| results.* = .{ .arena = .init(gpa) };
     return gate;
+}
+
+/// Lockless O(1) check whether the policy gate is enabled (`policy_enabled == .on`).
+pub fn is_enabled(gate: *const PolicyGate) bool {
+    return gate.enabled.load(.acquire) == .on;
+}
+
+/// Updates `policy_enabled` on the active gate immediately (thread-safe).
+pub fn set_enabled(gate: *PolicyGate, switch_value: layers.PolicySwitch) void {
+    gate.mutex.lockUncancelable(gate.io);
+    gate.policy.enabled = switch_value;
+    gate.enabled.store(switch_value, .release);
+    gate.mutex.unlock(gate.io);
 }
 
 pub fn deinit(gate: *PolicyGate) void {
@@ -353,6 +370,7 @@ pub fn put(gate: *PolicyGate, policy: Policy, mode_written: bool) void {
     var next = policy;
     gate.mutex.lockUncancelable(gate.io);
     std.mem.swap(Policy, &gate.policy, &next);
+    gate.enabled.store(gate.policy.enabled, .release);
     gate.mutex.unlock(gate.io);
     next.deinit();
 }
@@ -387,6 +405,7 @@ fn chain_of(
 
 /// True when a policy layer has rules or does not parse; the floor does not count.
 pub fn layered(gate: *PolicyGate) bool {
+    if (!gate.is_enabled()) return false;
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     for (action.TEXT_LAYERS) |layer| {
@@ -404,6 +423,7 @@ pub fn prerun(
     calls: []const prerun_module.LiteralCall,
     call_id: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
+    if (!gate.is_enabled()) return "";
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const list: check_module.GrantList = .{ .items = gate.granted.items };
@@ -435,6 +455,7 @@ pub fn allows_read(
     arena: std.mem.Allocator,
     path: []const u8,
 ) std.mem.Allocator.Error!bool {
+    if (!gate.is_enabled()) return true;
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const list: check_module.GrantList = .{ .items = gate.granted.items };
@@ -467,6 +488,7 @@ pub fn allows_read_in(
     roots: *const ReadRoots,
     path: []const u8,
 ) std.mem.Allocator.Error!bool {
+    if (!gate.is_enabled()) return true;
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const list: check_module.GrantList = .{ .items = gate.granted.items };
@@ -487,6 +509,7 @@ pub fn search_excludes(
     arena: std.mem.Allocator,
     root: []const u8,
 ) std.mem.Allocator.Error!?[]const []const u8 {
+    if (!gate.is_enabled()) return &.{};
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const policy = &gate.policy;
@@ -558,6 +581,7 @@ pub fn scout_read_refusal(
     arena: std.mem.Allocator,
     path: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
+    if (!gate.is_enabled()) return "";
     var memory: std.heap.ArenaAllocator = .init(gate.gpa);
     defer memory.deinit();
     gate.mutex.lockUncancelable(gate.io);
@@ -573,6 +597,7 @@ pub fn scout_read_refusal(
 
 fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    if (!gate.is_enabled()) return true;
     var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch.deinit();
     gate.mutex.lockUncancelable(gate.io);
@@ -595,6 +620,7 @@ fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
 
 fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    if (!gate.is_enabled()) return .allow;
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
 }
 
@@ -604,6 +630,7 @@ fn check_bound_call(
     call: agent_module.ToolCall,
 ) agent_module.BoundResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    if (!gate.is_enabled()) return .{ .result = .allow };
     return gate.decide_bound(arena, call, .model) catch .{
         .result = .{ .deny = OUT_OF_MEMORY_TEXT },
     };
@@ -615,6 +642,7 @@ fn post_call(
     call: agent_module.ToolCall,
 ) agent_module.Posted {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    if (!gate.is_enabled()) return .{ .result = .allow };
     return gate.post(arena, call) catch .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } };
 }
 
@@ -624,6 +652,7 @@ fn post_bound_call(
     call: agent_module.ToolCall,
 ) agent_module.BoundPosted {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    if (!gate.is_enabled()) return .{ .result = .{ .result = .allow } };
     return gate.post_bound(arena, call) catch .{
         .result = .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } },
     };
@@ -741,6 +770,7 @@ fn write_sandbox_deny(
 
 fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    if (!gate.is_enabled()) return .allow;
     return gate.decide(call, .user) catch .{ .deny = OUT_OF_MEMORY_TEXT };
 }
 
@@ -790,6 +820,7 @@ pub fn decide(
     tool_call: agent_module.ToolCall,
     caller: Caller,
 ) std.mem.Allocator.Error!agent_module.GateResult {
+    if (!gate.is_enabled()) return .allow;
     var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch_state.deinit();
     const bound = try gate.decide_inner(scratch_state.allocator(), null, tool_call, caller);
@@ -803,11 +834,11 @@ pub fn decide_bound(
     tool_call: agent_module.ToolCall,
     caller: Caller,
 ) std.mem.Allocator.Error!agent_module.BoundResult {
+    if (!gate.is_enabled()) return .{ .result = .allow };
     var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch_state.deinit();
     return gate.decide_inner(scratch_state.allocator(), target_arena, tool_call, caller);
 }
-
 fn decide_inner(
     gate: *PolicyGate,
     scratch: std.mem.Allocator,
@@ -862,6 +893,7 @@ pub fn post(
     arena: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.Posted {
+    if (!gate.is_enabled()) return .{ .result = .allow };
     return switch (try gate.post_inner(arena, null, tool_call)) {
         .result => |bound| .{ .result = bound.result },
         .pending => |pending| .{ .pending = pending },
@@ -873,6 +905,7 @@ pub fn post_bound(
     arena: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.BoundPosted {
+    if (!gate.is_enabled()) return .{ .result = .{ .result = .allow } };
     return gate.post_inner(arena, arena, tool_call);
 }
 
@@ -1561,6 +1594,9 @@ pub fn load_settings(
             error.UnknownLevel => sandbox_level.Level.default,
         };
     policy.floor_locks = level.floor();
+    policy.enabled = try settings_layers.policy_enabled_of(scratch.allocator(), stack);
+    policy.default_decision = try settings_layers.policy_default_of(scratch.allocator(), stack);
+    const default_setting = try settings_layers.merge(scratch.allocator(), stack, "policy_default");
     if (mode_override) |mode| {
         policy.mode = mode;
         return policy;
@@ -1569,6 +1605,18 @@ pub fn load_settings(
     if (value.value) |text| {
         if (settings_layers.plain_string(text)) |word| {
             if (layers.Mode.parse(word)) |mode| policy.mode = mode;
+        }
+    }
+    if (policy.enabled == .on) {
+        const default_explicit = default_setting.from != .default;
+        const mode_explicit = value.from != .default;
+        if (!mode_explicit) {
+            policy.use_policy_default = true;
+        } else if (default_explicit and policy.default_decision == .deny and
+            policy.mode != .full and policy.mode != .read_only and
+            @backingInt(default_setting.from) >= @backingInt(value.from))
+        {
+            policy.use_policy_default = true;
         }
     }
     return policy;

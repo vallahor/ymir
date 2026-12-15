@@ -1967,7 +1967,7 @@ test "host: pre-session project settings and catalog before create" {
     );
     const defaults = try send_request(&view, &line, 2, "settings/read", read);
     try expect_setting(arena, defaults, "mode", "\"auto\"", .default);
-    try expect_setting(arena, defaults, "sandbox", "\"on\"", .default);
+    try expect_setting(arena, defaults, "sandbox", "\"off\"", .default);
     const denied = try send_request(&view, &line, 3, "settings/write", save);
     try testing.expect(std.mem.find(u8, denied, "\"need\":\"admin\"") != null);
     try testing.expectError(error.FileNotFound, cwd.statFile(io, local, .{}));
@@ -1982,7 +1982,7 @@ test "host: pre-session project settings and catalog before create" {
     try testing.expect(std.mem.find(u8, stored, "\"keep\": true") != null);
     const updated = try send_request(&view, &line, 7, "settings/read", read);
     try expect_setting(arena, updated, "mode", "\"read-only\"", .project);
-    try expect_setting(arena, updated, "sandbox", "\"on\"", .default);
+    try expect_setting(arena, updated, "sandbox", "\"off\"", .default);
     const draft_read = try arena.print(
         "{{\"session\":\"\",\"project\":\"{s}\",\"keys\":[\"model\",\"thinking\"]}}",
         .{&resolved.id},
@@ -2074,7 +2074,7 @@ test "host: pre-session project settings and catalog before create" {
     );
     const on_create = try send_request(&client, &line, 13, "settings/read", runner_read);
     try expect_setting(arena, on_create, "mode", "\"read-only\"", .project);
-    try expect_setting(arena, on_create, "sandbox", "\"on\"", .default);
+    try expect_setting(arena, on_create, "sandbox", "\"off\"", .default);
     try expect_setting(arena, on_create, "model", "\"fixture/draft\"", .project);
     try expect_setting(arena, on_create, "thinking", "\"high\"", .project);
 

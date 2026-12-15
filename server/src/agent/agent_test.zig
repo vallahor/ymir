@@ -8871,6 +8871,140 @@ test "agent core: a fold after a policy change sends the new block and no notice
     try testing.expect(std.mem.find(u8, out.written(), "notice ") == null);
 }
 
+test "agent core: segmented TOON access block preserves cache, emits 0 bytes off, survives folds" {
+    const toon = @import("../policy/toon_context.zig");
+    const policy_layers = @import("../policy/layers.zig");
+    const gpa = testing.allocator;
+
+    // 1. Both OFF: 0 bytes in system prompt, 0 bytes in turn messages, 0 bytes after fold.
+    var off_system_head: []u8 = &.{};
+    defer if (off_system_head.len > 0) gpa.free(off_system_head);
+    {
+        const replies = [_]fake.Reply{
+            .{ .script = .{ .text = "first" } },
+            .{ .script = .{ .text = "summary_off" } },
+            .{ .script = .{ .text = "second" } },
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.set_fold_at(12);
+        h.native.set_fold_keep(9);
+        const empty_block = try toon.render(gpa, .{
+            .policy_enabled = .off,
+            .sandbox_enabled = false,
+        });
+        defer gpa.free(empty_block);
+        try testing.expectEqual(@as(usize, 0), empty_block.len);
+        h.native.set_access_block(empty_block);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "one" });
+        try pull(&h.native, &out, null);
+        try h.native.agent().prompt(.{ .text = "two" });
+        try pull(&h.native, &out, null);
+        try testing.expectEqual(@as(u32, 1), h.native.folds);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(@as(usize, 3), bodies.len);
+        off_system_head = try gpa.dupe(u8, head_of(bodies[0]));
+        for (bodies) |body| {
+            try testing.expect(std.mem.find(u8, body, "<access_control>") == null);
+            try testing.expect(std.mem.find(u8, body, "[ymir access]") == null);
+        }
+    }
+
+    // 2. Active on Turn 1 -> append-only delta (static system prompt untouched = 100% cache hit);
+    //    unchanged Turn 2 -> no re-injection;
+    //    mid-session change before Turn 3 -> one append-only delta;
+    //    fold before Turn 4 -> live TOON block in message 0 with no duplicate delta.
+    {
+        var pol1 = try policy_layers.Policy.load(gpa, &.{
+            "{\"deny_cmds\":[\"rm *\"]}",
+        }, .{ .workspace = "/repo" });
+        defer pol1.deinit();
+        pol1.enabled = .on;
+        const block1 = try toon.render(gpa, .{
+            .policy_enabled = .on,
+            .policy_default = .ask,
+            .sandbox_enabled = false,
+            .policy = &pol1,
+        });
+        defer gpa.free(block1);
+
+        var pol2 = try policy_layers.Policy.load(gpa, &.{
+            "{\"deny_cmds\":[\"curl *\"]}",
+        }, .{ .workspace = "/repo" });
+        defer pol2.deinit();
+        pol2.enabled = .on;
+        const block2 = try toon.render(gpa, .{
+            .policy_enabled = .on,
+            .policy_default = .deny,
+            .sandbox_enabled = true,
+            .sandbox_level = .guarded,
+            .sandbox_net = .allowlist,
+            .policy = &pol2,
+        });
+        defer gpa.free(block2);
+
+        const replies = [_]fake.Reply{
+            .{ .script = .{ .text = "r1" } },
+            .{ .script = .{ .text = "r2" } },
+            .{ .script = .{ .text = "r3" } },
+            .{ .script = .{ .text = "folded summary" } },
+            .{ .script = .{ .text = "r4" } },
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.set_access_block(block1);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+
+        // Turn 1: active -> 1 append-only notice, static system prompt byte-equal to OFF.
+        try h.native.agent().prompt(.{ .text = "turn1" });
+        try pull(&h.native, &out, null);
+        // Turn 2: unchanged -> NO re-injection!
+        try h.native.agent().prompt(.{ .text = "turn2" });
+        try pull(&h.native, &out, null);
+        // Turn 3: mid-session change -> 1 append-only update delta, system prompt untouched.
+        h.native.set_access_block(block2);
+        try h.native.agent().prompt(.{ .text = "turn3" });
+        try pull(&h.native, &out, null);
+        // Turn 4: fold -> message 0 holds block2, system prompt untouched, no duplicate delta.
+        h.native.set_fold_at(12);
+        h.native.set_fold_keep(9);
+        try h.native.agent().prompt(.{ .text = "turn4" });
+        try pull(&h.native, &out, null);
+        try testing.expectEqual(@as(u32, 1), h.native.folds);
+        try h.finish();
+
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(@as(usize, 5), bodies.len);
+        // Static system prompt prefix stays 100% byte-identical to OFF across every request!
+        for ([_]usize{ 0, 1, 2, 4 }) |idx| {
+            try testing.expectEqualStrings(off_system_head, head_of(bodies[idx]));
+            try testing.expect(std.mem.find(u8, head_of(bodies[idx]), "<access_control>") == null);
+        }
+        // Turn 1 has exactly 1 `[ymir access]` with `rm *`.
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[0], "[ymir access]"));
+        try testing.expect(std.mem.find(u8, bodies[0], "rm *") != null);
+        // Turn 2 (unchanged) STILL has only that 1 `[ymir access]` (never re-injected).
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[1], "[ymir access]"));
+        // Turn 3 (mid-session change) appends 1 delta (total 2) without mutating turn 1's message.
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bodies[2], "[ymir access]"));
+        try testing.expect(std.mem.find(u8, bodies[2], "rm *") != null);
+        try testing.expect(std.mem.find(u8, bodies[2], "curl *") != null);
+        // Turn 4 (after fold): message 0 (fold handoff note) holds block2 (`curl *`, `guarded`),
+        // does NOT contain old `rm *`, and does NOT re-inject a `[ymir access]` turn delta!
+        try testing.expect(std.mem.find(u8, bodies[4], "<access_control>") != null);
+        try testing.expect(std.mem.find(u8, bodies[4], "curl *") != null);
+        try testing.expect(std.mem.find(u8, bodies[4], "on,deny,on,guarded,allowlist") != null);
+        try testing.expect(std.mem.find(u8, bodies[4], "rm *") == null);
+        try testing.expect(std.mem.find(u8, bodies[4], "[ymir access]") == null);
+    }
+}
+
 test "agent core: a cold cache, a new model or a fold adopt a fresh prefix" {
     var h: Harness = undefined;
     const replies = [_]fake.Reply{

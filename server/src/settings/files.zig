@@ -224,21 +224,66 @@ fn refusal_text(
     return text.written();
 }
 
-/// When a file changed: its modification time and size; zero when it is not there.
+/// When a file changed: its modification time, size, inode, and content hash; zero when it is
+/// not there. Including the content hash catches same-tick equal-size in-place edits reliably.
 pub const Stamp = struct {
     mtime_ns: i96 = 0,
     size: u64 = 0,
+    inode: std.Io.File.INode = 0,
+    content_hash: u64 = 0,
+
+    pub fn eql(a: Stamp, b: Stamp) bool {
+        return a.mtime_ns == b.mtime_ns and a.size == b.size and
+            a.inode == b.inode and a.content_hash == b.content_hash;
+    }
 };
 
 pub const Stamps = std.EnumArray(Layer, Stamp);
 
 pub fn stamp(io: std.Io, dir: std.Io.Dir, path: ?[]const u8) std.Io.Cancelable!Stamp {
-    const file = path orelse return .{};
-    const stat = dir.statFile(io, file, .{}) catch |err| switch (err) {
+    const file_path = path orelse return .{};
+    const stat = dir.statFile(io, file_path, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return .{},
     };
-    return .{ .mtime_ns = stat.mtime.nanoseconds, .size = stat.size };
+    const content_hash = hash_file(io, dir, file_path, stat.size) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => 0,
+    };
+    return .{
+        .mtime_ns = stat.mtime.nanoseconds,
+        .size = stat.size,
+        .inode = stat.inode,
+        .content_hash = content_hash,
+    };
+}
+
+fn hash_file(
+    io: std.Io,
+    dir: std.Io.Dir,
+    file_path: []const u8,
+    size: u64,
+) (std.Io.File.OpenError || std.Io.File.Reader.Error || std.Io.Cancelable)!u64 {
+    if (size > FILE_BYTES_MAX) return 0;
+    const file = try dir.openFile(io, file_path, .{});
+    defer file.close(io);
+    var hasher = std.hash.Wyhash.init(0);
+    var buf: [4096]u8 = undefined;
+    var r = file.reader(io, &buf);
+    var remaining: usize = @intCast(size);
+    while (remaining > 0) {
+        const chunk = r.interface.take(@min(remaining, buf.len)) catch |err| switch (err) {
+            error.EndOfStream => {
+                const tail = r.interface.buffered();
+                if (tail.len > 0) hasher.update(tail);
+                break;
+            },
+            error.ReadFailed => return r.err orelse error.InputOutput,
+        };
+        hasher.update(chunk);
+        remaining -= chunk.len;
+    }
+    return hasher.final();
 }
 
 pub fn stamps_of(io: std.Io, dir: std.Io.Dir, files: Files) std.Io.Cancelable!Stamps {
@@ -250,7 +295,7 @@ pub fn stamps_of(io: std.Io, dir: std.Io.Dir, files: Files) std.Io.Cancelable!St
 /// The files changed since `before`: read them again.
 pub fn stamps_equal(a: *const Stamps, b: *const Stamps) bool {
     for (a.values, b.values) |x, y| {
-        if (x.mtime_ns != y.mtime_ns or x.size != y.size) return false;
+        if (!x.eql(y)) return false;
     }
     return true;
 }
@@ -1123,4 +1168,22 @@ test "settings files: merge order global to session and old trust keys load" {
     try testing.expectEqual(Layer.global, theme.from);
     try testing.expectEqualStrings("\"nord\"", theme.value.?);
     try testing.expectEqualStrings("true", loaded.stack.get(.global).get("trust").?);
+}
+
+test "settings files: stamp detects equal-size content edits via content hash" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "home");
+    try put_file(tmp.dir, "home/settings.json", "{\"policy_default\":\"ask\"}");
+    const first = try stamps_of(testing.io, tmp.dir, TEST_FILES);
+    try testing.expect(stamps_equal(&first, &(try stamps_of(testing.io, tmp.dir, TEST_FILES))));
+    // Overwrite with different content (padded to match `"deny"` byte length).
+    try put_file(tmp.dir, "home/settings.json", "{\"policy_default\":\"ask\" }");
+    const padded = try stamps_of(testing.io, tmp.dir, TEST_FILES);
+    try testing.expect(!stamps_equal(&first, &padded));
+    // Equal-length overwrite: `"ask" ` (6 bytes) -> `"deny"` (6 bytes).
+    try put_file(tmp.dir, "home/settings.json", "{\"policy_default\":\"deny\"}");
+    const second = try stamps_of(testing.io, tmp.dir, TEST_FILES);
+    try testing.expect(!stamps_equal(&padded, &second));
+    try testing.expect(padded.get(.global).content_hash != second.get(.global).content_hash);
 }

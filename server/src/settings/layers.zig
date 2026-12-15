@@ -24,11 +24,13 @@ const backend_products = @import("../backend/products.zig");
 pub const BackendId = backend_products.ProductId;
 const sandbox_level = @import("../sandbox/level.zig");
 const Level = sandbox_level.Level;
+const policy_layers = @import("../policy/layers.zig");
 const strategy = @import("../subagent/strategy.zig");
 
 pub const Layer = table.Layer;
 pub const Layers = table.Layers;
-
+pub const PolicySwitch = table.PolicySwitch;
+pub const PolicyDefault = table.PolicyDefault;
 /// The most members a layer holds; a file with more is refused.
 pub const MEMBERS_MAX: u32 = 1024;
 /// The most entries of one layer's `languages` value; a longer value is refused.
@@ -125,6 +127,15 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
         },
         .policy => {
             if (tag != .object) return false;
+            for (std.enums.values(policy_layers.SimpleRuleList)) |list_kind| {
+                const list = document.find(root, @tagName(list_kind)) orelse continue;
+                if (document.tag(list) != .array) return false;
+                for (0..document.len(list)) |position| {
+                    const item = document.element(list, @intCast(position));
+                    if (document.tag(item) != .string) return false;
+                    if (std.mem.trim(u8, document.string(item), " \t").len == 0) return false;
+                }
+            }
             const rules = document.find(root, "rules") orelse return true;
             if (document.tag(rules) != .array) return false;
             for (0..document.len(rules)) |position| {
@@ -1522,6 +1533,50 @@ pub fn sandbox_os_level_of(arena: std.mem.Allocator, stack: *const Stack) LevelE
     return sandbox_level.of_switch(try sandbox_level_of(arena, stack), sandbox.value);
 }
 
+/// Whether the policy gate is enabled (`policy_enabled`, off by default).
+pub fn policy_enabled_of(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!PolicySwitch {
+    const value = try merge(arena, stack, "policy_enabled");
+    const word = plain_string(value.value orelse return .off) orelse return .off;
+    return std.meta.stringToEnum(PolicySwitch, word) orelse .off;
+}
+
+/// Fallback policy verdict when `policy_enabled == .on` and no rule matches (`policy_default`).
+pub fn policy_default_of(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!PolicyDefault {
+    const value = try merge(arena, stack, "policy_default");
+    const word = plain_string(value.value orelse return .ask) orelse return .ask;
+    return std.meta.stringToEnum(PolicyDefault, word) orelse .ask;
+}
+
+/// Effective `net_allow` host list from the merged settings (empty when unset).
+pub fn net_allow_of(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error![]const []const u8 {
+    const merged = try merge(arena, stack, "net_allow");
+    const text = merged.value orelse return &.{};
+    var document = Document.parse(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    if (document.tag(.root) != .array) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (0..document.len(.root)) |position| {
+        const item = document.element(.root, @intCast(position));
+        if (document.tag(item) != .string) continue;
+        const host = document.string(item);
+        if (host.len > 0 and !contains(out.items, host)) {
+            try out.append(arena, try arena.dupe(u8, host));
+        }
+    }
+    return out.toOwnedSlice(arena);
+}
+
 const testing = std.testing;
 
 fn stack_of(layers: []const struct { Layer, []const Member }) Stack {
@@ -1624,7 +1679,9 @@ test "settings merge: write checks" {
 test "settings merge: sandbox keys" {
     const gpa = testing.allocator;
     var stack = empty_stack();
-    try testing.expectEqualStrings("\"on\"", (try merge(gpa, &stack, "sandbox")).value.?);
+    try testing.expectEqualStrings("\"off\"", (try merge(gpa, &stack, "sandbox")).value.?);
+    try testing.expectEqualStrings("\"off\"", (try merge(gpa, &stack, "policy_enabled")).value.?);
+    try testing.expectEqualStrings("\"ask\"", (try merge(gpa, &stack, "policy_default")).value.?);
     try testing.expectEqualStrings(
         "\"allowlist\"",
         (try merge(gpa, &stack, "sandbox_net")).value.?,
