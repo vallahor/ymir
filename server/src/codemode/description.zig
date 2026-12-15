@@ -4,7 +4,6 @@
 //! The bench numbers and the payload ceilings were measured with these bytes, so a change of a
 //! text is a hypothesis to measure before it ships.
 const std = @import("std");
-const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const prompts = @import("../prompts/codemode.zig");
@@ -46,7 +45,8 @@ pub const Options = struct {
     project_lines: []const []const u8 = &.{},
     /// A tree-sitter grammar covers a project file type.
     tree_sitter: bool = false,
-    /// The run must file a report: a subagent only.
+    /// The run must file a report: the subagent form gets its done{} line. The orchestrator
+    /// form names done{} always, and main and oracle file no report: they ignore this.
     report: bool = false,
     /// The outcome pieces on (`YMIR_OUTCOME`) select the order clause and outcome lines.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
@@ -74,7 +74,6 @@ pub const Options = struct {
 /// The codemode description, in `arena`. The order of the pieces: the intro, the recipes and core
 /// tools for the role's capabilities, the discovery line, the role tail, and the project lines.
 pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
-    assert(!options.report or options.form == .subagent);
     const editable = options.allows_edit();
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, prompts.DIRECT_INTRO);
@@ -251,6 +250,21 @@ test "codemode description: role forms gate delegation and report helper" {
     try testing.expect(!std.mem.eql(u8, subagent_plain, oracle));
     try testing.expect(std.mem.find(u8, oracle, "subagent.code") == null);
     try testing.expect(std.mem.find(u8, oracle, "done{") == null);
+}
+
+test "codemode description: report changes the subagent form only" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // A plan step's run expects a report in any role: an orchestrator's form names done{} itself.
+    for ([_]Form{ .main, .orchestrator, .oracle }) |form| {
+        const plain = try build(arena, .{ .form = form });
+        const reported = try build(arena, .{ .form = form, .report = true });
+        try testing.expectEqualStrings(plain, reported);
+    }
+    const subagent_plain = try build(arena, .{ .form = .subagent });
+    const subagent_report = try build(arena, .{ .form = .subagent, .report = true });
+    try testing.expect(!std.mem.eql(u8, subagent_plain, subagent_report));
 }
 
 test "codemode description: the settings and outcome pieces leave the text unchanged" {

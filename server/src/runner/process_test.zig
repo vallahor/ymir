@@ -582,6 +582,87 @@ test "runner process: first request gets git; resumed gets interrupted output" {
     );
 }
 
+test "runner process: an orchestrator on a plan step starts and ends its first turn" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    // skip: missing test_options.runner_exe build artifact.
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const checkout = try @import("../subagent/git_facts.zig").test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(checkout).?;
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, try arena.printSentinel(
+        "{s}/.ymir/local/project.db",
+        .{root},
+        0,
+    ), .read_write, &refusal);
+    defer db.close();
+
+    const fake = @import("../providers/fake.zig");
+    var replies = [_]fake.Reply{.{ .script = .{ .text = "done" } }};
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var iso = try safe_root.IsolatedRoot.create(gpa, io);
+    defer iso.deinit(gpa, io);
+    var url: [64]u8 = undefined;
+    var env_cfg = iso.env();
+    env_cfg.extra_env = &.{
+        .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = provider.url(&url) },
+        .{ .name = "YMIR_MODEL", .value = "fake/m" },
+        .{ .name = SUBAGENTS_DIR_ENV, .value = try arena.print("{s}/.ymir/local", .{root}) },
+    };
+
+    // A plan step's run expects a report, and its form is the orchestrator's, not a subagent's.
+    const id = "yw_orchestrator";
+    const row: SubagentRun = .{
+        .id = id,
+        .task = "Coordinate the step.",
+        .role = .orchestrator,
+        .plan = 1,
+        .step = 1,
+        .worktree = false,
+    };
+    try testing.expect(Status.report_expected(&row));
+    try testing.expectEqual(prompt.Role.orchestrator, prompt_role_of(row, false));
+    try subagent_db.run_put(db, arena, &row, id, null);
+    const child = try safe_root.run_isolated(arena, io, env_cfg, .{
+        .argv = &.{
+            try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+            "--run",
+            "--subagent",
+            "--cwd",
+            checkout,
+            "--session",
+            id,
+            "--model",
+            "fake/m",
+            "--session-db",
+            try arena.print("{s}/{s}.db", .{ root, id }),
+        },
+        .cwd = .{ .path = checkout },
+        .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake }) },
+    });
+    errdefer std.debug.print("subagent {s}:\n{s}\n{s}\n", .{ id, child.stdout, child.stderr });
+    // A failed assert of the start ends the runner with a signal before its first request.
+    try testing.expect(child.term.success());
+    const finished = subagent_wire.find_end(arena, child.stdout) orelse
+        return error.NoSubagentEnd;
+    try testing.expectEqual(subagent_wire.Status.completed, finished.status);
+    try serving.await(io);
+    try testing.expectEqual(1, provider.bodies.items.len);
+}
+
 test "runner process: standalone claim grants without a scheduler" {
     try test_headless_claim(.empty);
 }

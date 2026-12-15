@@ -221,10 +221,25 @@ pub fn cause_of_text(text: []const u8, fallback: EndCause) EndCause {
     return fallback;
 }
 
+/// The words of a failed safety check in a runner's stderr, without case: a Zig panic, or the
+/// assert of a C library that the runner links.
+const PANIC_KEYS = [_][]const u8{ "panic: ", "reached unreachable code", "assertion failed" };
+
+/// True when `text` has the words of a failed safety check in the runner.
+pub fn is_panic(text: []const u8) bool {
+    for (PANIC_KEYS) |key| {
+        if (std.ascii.findIgnoreCase(text, key) != null) return true;
+    }
+    return false;
+}
+
 /// The cause of a runner that went away: the text match with fallback `crash`; a match of
 /// `other`, `tool` or `context_limit` is a death too, not a refused request.
 pub fn cause_of_death(why: []const u8) EndCause {
     if (std.mem.eql(u8, why, HOST_GONE)) return .host_restart;
+    // The words of a panic can hold the key of a provider cause ("reached unreachable code"
+    // has "unreachable"): a resume would start the same panic again.
+    if (is_panic(why)) return .crash;
     return switch (cause_of_text(why, .crash)) {
         .other, .tool, .context_limit => .crash,
         else => |cause| cause,
@@ -304,6 +319,15 @@ test "subagents run: end causes from a text follow the match order; a death keep
     );
     try std.testing.expectEqual(EndCause.crash, cause_of_death("tool call panicked"));
     try std.testing.expectEqual(EndCause.crash, cause_of_death("context window full"));
+    try std.testing.expectEqual(
+        EndCause.crash,
+        cause_of_death("killed by signal 6 · thread 7 panic: reached unreachable code"),
+    );
+    try std.testing.expectEqual(
+        EndCause.crash,
+        cause_of_death("killed by signal 6 · Assertion failed: (socket != 0), file net.c"),
+    );
+    try std.testing.expectEqual(EndCause.connection, cause_of_death("host unreachable"));
 }
 
 test "subagents run: a usage limit is the quota cause; other failures keep their class" {

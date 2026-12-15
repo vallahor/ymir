@@ -18,6 +18,7 @@ const protocol = @import("../wire/protocol.zig");
 
 test {
     _ = @import("runners.zig");
+    _ = @import("subagents.zig");
 }
 const WAIT_MS: c_int = 5000;
 const LINES_MAX = 32;
@@ -3514,7 +3515,7 @@ test "host subagents: the parent gets the exit code with no stderr reason" {
 
 test "host subagents: the parent gets the last meaningful stderr line and exit code" {
     try start_subagent_and_mail(.{
-        .script = "printf '%4200s\\n' '' >&2\n" ++
+        .script = "printf '%16500s\\n' '' >&2\n" ++
             "printf 'first\\n  Error: boom  \\r\\n  ^~~ \\n  at stack frame\\nNode.js v22\\n' >&2\n" ++
             "exit 12\n",
         .reason = "the agent exited (code 12) before finishing: Error: boom",
@@ -3532,6 +3533,20 @@ test "host subagents: the parent gets a signal with the last stderr reason" {
     try start_subagent_and_mail(.{
         .script = "printf 'last words\\n' >&2\nkill -TERM $$\n",
         .reason = "the agent exited (code 0) before finishing: killed by signal 15 · last words",
+    });
+}
+
+test "host subagents: the parent gets the panic of an aborted runner, not its last frame" {
+    try start_subagent_and_mail(.{
+        .script = "printf '%s\\n' 'thread 7 panic: reached unreachable code' " ++
+            "'/zig/lib/std/debug.zig:442:14: 0x1 in assert (ymir-server)' " ++
+            "'    if (!ok) unreachable; // assertion failure' " ++
+            "'/w/server/src/codemode/description.zig:77:11: 0x2 in build (ymir-server)' " ++
+            "'???:?:?: 0x18f174d7b in start (/usr/lib/dyld)' >&2\n" ++
+            "kill -ABRT $$\n",
+        .reason = "the agent exited (code 0) before finishing: killed by signal 6 · " ++
+            "thread 7 panic: reached unreachable code · " ++
+            "server/src/codemode/description.zig:77:11",
     });
 }
 

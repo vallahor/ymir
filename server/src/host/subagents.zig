@@ -61,7 +61,9 @@ const STDOUT_MAX: u32 = STDOUT_LINE_MAX + wire.TOOL_SNAPSHOT_BYTES_MAX + Child.S
 comptime {
     std.debug.assert(STDOUT_MAX > Child.STDOUT_BURST_MAX);
 }
-const STDERR_MAX: u32 = 4 * 1024;
+/// The last bytes of a runner's stderr that are kept. A panic's message is the first line of
+/// its trace, at about 250 bytes for each frame: the limit holds a trace of about 60 frames.
+const STDERR_MAX: u32 = 16 * 1024;
 /// A killed subagent runner gets this long to stop before the kill.
 const STOP_GRACE_NS: u64 = 2 * std.time.ns_per_s;
 /// Passes of `start_pending` per call; the rest waits for the next slice.
@@ -1693,14 +1695,15 @@ fn finish(h: *Host, proc: *Proc) void {
     project.scheduler.send_end(msg);
 }
 
-/// Why a runner went away: "killed by signal N", then " · " and its last stderr line.
+/// Why a runner went away: "killed by signal N", then " · " and the panic in its stderr or,
+/// with no panic, its last stderr line.
 fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
     var stderr = child.stderr.data.items;
     if (stderr.len == STDERR_MAX) {
         // The first line at the capture limit may start in the middle of a line.
         if (std.mem.findScalar(u8, stderr, '\n')) |at| stderr = stderr[at + 1 ..];
     }
-    const last = last_exit_line(stderr);
+    const last = panic_reason(arena, stderr) orelse last_exit_line(stderr);
     return switch (child.end.?) {
         // Out of memory keeps what is known without a new text: the run still ends.
         .signaled => |signal| if (last.len > 0)
@@ -1802,6 +1805,101 @@ fn last_exit_line(stderr: []const u8) []const u8 {
         return trimmed;
     }
     return "";
+}
+
+/// The label between the frames of a panic's error return and the frames of the panic.
+const PANIC_STACK_LABEL = "stack trace:";
+/// The folder of the server's source in the path of a frame.
+const SOURCE_ROOT = "server/src/";
+
+/// The panic that ended a runner: its message line, then " · " and the first frame in the
+/// server's source. The trace of a panic ends at the start of the process, so its last line
+/// does not explain the exit. Null: `stderr` has no panic.
+fn panic_reason(arena: std.mem.Allocator, stderr: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    const message = while (lines.next()) |line| {
+        if (run_module.is_panic(line)) break std.mem.trim(u8, line, &std.ascii.whitespace);
+    } else return null;
+    var trace = lines.rest();
+    // The frames of an error return come first: they are not where the panic was.
+    if (std.mem.find(u8, trace, PANIC_STACK_LABEL)) |at| {
+        trace = trace[at + PANIC_STACK_LABEL.len ..];
+    }
+    const place = source_frame(trace) orelse return message;
+    // Out of memory keeps the message without its frame: the run still ends.
+    return arena.print("{s} · {s}", .{ message, place }) catch |err| switch (err) {
+        error.OutOfMemory => message,
+    };
+}
+
+/// The first `server/src/<file>:<line>:<column>` in `trace`, without the folders before it;
+/// null: no frame is in the server's source.
+fn source_frame(trace: []const u8) ?[]const u8 {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, trace, from, SOURCE_ROOT)) |at| : (from = at + SOURCE_ROOT.len) {
+        // The place of a frame ends at ": " or, with colors on, at an escape.
+        const end = std.mem.findAnyPos(u8, trace, at, " \t\r\n\x1b") orelse trace.len;
+        const place = std.mem.trimEnd(u8, trace[at..end], ":");
+        var parts = std.mem.splitBackwardsScalar(u8, place, ':');
+        const column = parts.first();
+        const line = parts.next() orelse continue;
+        if (parts.rest().len == 0) continue;
+        if (is_number(line) and is_number(column)) return place;
+    }
+    return null;
+}
+
+fn is_number(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
+test "host subagents: a panic in the stderr is the reason, with its first server frame" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // The frames of the error return come before the label; the trace ends at the process start.
+    const trace =
+        "info: a line before\n" ++
+        "thread 22928379 panic: reached unreachable code\n" ++
+        "error return context:\n" ++
+        "/w/server/src/runner/early.zig:5:9: 0x105f622f7 in open (ymir-server)\n" ++
+        "    return error.Early;\n" ++
+        "\n" ++
+        "stack trace:\n" ++
+        "/zig/lib/std/debug.zig:442:14: 0x104f9c257 in assert (ymir-server)\n" ++
+        "    if (!ok) unreachable; // assertion failure\n" ++
+        "             ^\n" ++
+        "/w/server/src/codemode/description.zig:77:11: 0x105dde757 in build (ymir-server)\n" ++
+        "    assert(!options.report or options.form == .subagent);\n" ++
+        "/w/server/src/main.zig:109:59: 0x1051416cf in main (ymir-server)\n" ++
+        "???:?:?: 0x18f174d7b in start (/usr/lib/dyld)\n";
+    try std.testing.expectEqualStrings(
+        "thread 22928379 panic: reached unreachable code · " ++
+            "server/src/codemode/description.zig:77:11",
+        panic_reason(arena, trace).?,
+    );
+    // Colors on: an escape ends the place of the frame.
+    try std.testing.expectEqualStrings(
+        "panic: index out of bounds: index 9, len 4 · server/src/a.zig:3:7",
+        panic_reason(
+            arena,
+            "panic: index out of bounds: index 9, len 4\n" ++
+                "\x1b[1m/w/server/src/a.zig:3:7\x1b[0m: 0x1 in f (ymir-server)\n",
+        ).?,
+    );
+    // No frame in the server's source: the message alone. A path with no line is not a frame.
+    try std.testing.expectEqualStrings(
+        "Assertion failed: (db != 0), function step, file sqlite3.c, line 9.",
+        panic_reason(
+            arena,
+            "Assertion failed: (db != 0), function step, file sqlite3.c, line 9.\n" ++
+                "see server/src/store for the schema\n",
+        ).?,
+    );
+    try std.testing.expectEqual(null, panic_reason(arena, "first\nError: boom\n  at frame\n"));
+    try std.testing.expectEqual(null, panic_reason(arena, ""));
 }
 
 fn clip(text: []const u8) []const u8 {
