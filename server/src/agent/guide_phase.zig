@@ -1720,6 +1720,7 @@ test "guide phase: shell command in Done when never emits bare invalid Lua" {
         arena,
         &.{"Done when: `zig build test_server -Dui=none -Dfilter=\"guide phase\"`"},
     );
+    const quoted_line = try state.line(arena, "");
     try testing.expect(std.mem.find(u8, quoted_line, "local r = zig build") == null);
     try testing.expect(std.mem.find(
         u8,
