@@ -817,7 +817,8 @@ test "data helpers: argument errors" {
             .message = "bad argument #1 to 'sort_by' (negative length)",
         },
         .{
-            .script = "print(pcall(pick, {}, setmetatable({}, {__len = function() return -1 end})))",
+            .script = "print(pcall(pick, {}, " ++
+                "setmetatable({}, {__len = function() return -1 end})))",
             .message = "bad argument #2 to 'pick' (negative length)",
         },
         .{
