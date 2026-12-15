@@ -369,3 +369,26 @@ test "universal: fallback_extract_imports covers all supported languages and ski
         try std.testing.expectEqualStrings("util.hpp", rows[1].target);
     }
 }
+
+test "universal: one reused parser gives the trees of fresh parsers across languages" {
+    const Case = struct { builtin: @import("grammars.zig").Builtin, data: []const u8 };
+    const cases = [_]Case{
+        .{ .builtin = .zig, .data = "pub fn a() void {}\nconst b = 1;\n" },
+        .{ .builtin = .python, .data = "def f():\n    return 1\n" },
+        .{ .builtin = .zig, .data = "fn c(x: u32) u32 {\n    return x;\n}\n" },
+        .{ .builtin = .json, .data = "{\"a\": [1, 2, {\"b\": null}]}" },
+        .{ .builtin = .json, .data = "[true, false]" },
+    };
+    var reused: universal.ReusedParser = .{};
+    defer reused.deinit();
+    for (cases) |case| {
+        const fresh = universal.parse_tree(case.builtin, case.data) orelse return error.NoTree;
+        defer ts.ts_tree_delete(fresh);
+        const again = reused.parse(case.builtin, case.data, null) orelse return error.NoTree;
+        defer ts.ts_tree_delete(again);
+        const want = ts.ts_tree_root_node(fresh);
+        const got = ts.ts_tree_root_node(again);
+        try std.testing.expectEqual(ts.ts_node_end_byte(want), ts.ts_node_end_byte(got));
+        try std.testing.expectEqual(ts.ts_node_child_count(want), ts.ts_node_child_count(got));
+    }
+}

@@ -237,35 +237,71 @@ pub fn parse_tree(builtin: grammars.Builtin, source: []const u8) ?*ts.Tree {
 }
 
 /// Parses `source` with `builtin` grammar and an optional deadline/cancellation `Stop`.
-/// Caller must `ts.ts_tree_delete(tree)`.
+/// Caller must `ts.ts_tree_delete(tree)`. A loop over many files keeps one `ReusedParser`
+/// per thread instead: this call makes and deletes a parser each time.
 pub fn parse_tree_with_stop(
     builtin: grammars.Builtin,
     source: []const u8,
     stop: ?Stop,
 ) ?*ts.Tree {
-    if (source.len > SOURCE_BYTES_MAX) return null;
-    const parser = ts.ts_parser_new() orelse return null;
-    defer ts.ts_parser_delete(parser);
-    const lang = grammars.builtin_grammar(builtin).language;
-    if (!ts.ts_parser_set_language(parser, lang)) return null;
-    const s = stop orelse {
-        return ts.ts_parser_parse_string(parser, null, source.ptr, @intCast(source.len));
-    };
-    var watch: ParseWatch = .{ .stop = s };
-    var src = source;
-    const input: ts.Input = .{
-        .payload = @ptrCast(&src),
-        .read = read_input,
-        .encoding = .utf8,
-        .decode = null,
-    };
-    return ts.ts_parser_parse_with_options(
-        parser,
-        null,
-        input,
-        .{ .payload = &watch, .progress_callback = ParseWatch.parse_progress },
-    );
+    var reused: ReusedParser = .{};
+    defer reused.deinit();
+    return reused.parse(builtin, source, stop);
 }
+
+/// One tree-sitter parser that one thread keeps across the files it parses: made on the
+/// first parse, switched to each file's grammar, and deleted by `deinit`.
+pub const ReusedParser = struct {
+    parser: ?*ts.Parser = null,
+    /// The grammar the parser holds; null: none yet, or the last switch failed.
+    language: ?*const ts.Language = null,
+
+    pub fn deinit(reused: *ReusedParser) void {
+        if (reused.parser) |parser| ts.ts_parser_delete(parser);
+        reused.* = undefined;
+    }
+
+    /// The tree of `source` with `builtin` grammar; null: too large, no parser, the grammar
+    /// does not load, or `stop` ended the parse. Caller must `ts.ts_tree_delete(tree)`.
+    pub fn parse(
+        reused: *ReusedParser,
+        builtin: grammars.Builtin,
+        source: []const u8,
+        stop: ?Stop,
+    ) ?*ts.Tree {
+        if (source.len > SOURCE_BYTES_MAX) return null;
+        const parser = reused.parser orelse made: {
+            const made = ts.ts_parser_new() orelse return null;
+            reused.parser = made;
+            break :made made;
+        };
+        const lang = grammars.builtin_grammar(builtin).language;
+        if (reused.language != lang) {
+            reused.language = null;
+            if (!ts.ts_parser_set_language(parser, lang)) return null;
+            reused.language = lang;
+        }
+        // A parse that a stop ended keeps its state to resume; each file starts clean.
+        ts.ts_parser_reset(parser);
+        const s = stop orelse {
+            return ts.ts_parser_parse_string(parser, null, source.ptr, @intCast(source.len));
+        };
+        var watch: ParseWatch = .{ .stop = s };
+        var src = source;
+        const input: ts.Input = .{
+            .payload = @ptrCast(&src),
+            .read = read_input,
+            .encoding = .utf8,
+            .decode = null,
+        };
+        return ts.ts_parser_parse_with_options(
+            parser,
+            null,
+            input,
+            .{ .payload = &watch, .progress_callback = ParseWatch.parse_progress },
+        );
+    }
+};
 
 /// Converts `Finder.Def` list into normalized `SymbolRow` slices.
 pub fn extract_symbols(
