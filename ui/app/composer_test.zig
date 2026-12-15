@@ -268,7 +268,11 @@ test "diff selection: floating toolbar draws opaque card with border, shadow, an
         var screen: Screen = .{};
         try screen.init(.pixels(.{ .width = 1600 * s, .height = 800 * s }, s));
         defer screen.deinit();
-        try screen.app.diff.load(&.{.{ .path = "src/entry.zig", .patch = BOX_SOURCE }}, "feat", "main");
+        try screen.app.diff.load(
+            &.{.{ .path = "src/entry.zig", .patch = BOX_SOURCE }},
+            "feat",
+            "main",
+        );
         try screen.settle();
         const first = try line_box(&screen, BOX_FIRST);
         try screen.t.click(.{ .x = first.x + 5 * s, .y = first.center().y });

@@ -530,9 +530,14 @@ pub const DiffView = struct {
         assert(index < view.count);
         view.files[index].open = open;
         const source = view.loaded_source orelse view.current_source_key();
-        view.open_choices.put(view.gpa, section_open_key(source, view.path(index)), open) catch {};
+        view.open_choices.put(
+            view.gpa,
+            section_open_key(source, view.path(index)),
+            open,
+        ) catch |err| {
+            std.log.warn("diff_view: open_choices put failed: {t}", .{err});
+        };
     }
-
     fn file_of_row(view: *const DiffView, row: u32) ?struct { file: u32, offset: u32 } {
         for (0..view.count) |i| {
             const idx: u32 = @intCast(i);
@@ -744,7 +749,8 @@ pub const DiffView = struct {
                 if (sel_path_len > 0) {
                     if (view.find_path(sel_path_buf[0..sel_path_len])) |sf| {
                         const sec = view.rows.section(sf);
-                        if (view.files[sf].open and sel_anchor_off < sec.count and sel_end_off < sec.count) {
+                        const in_bounds = sel_anchor_off < sec.count and sel_end_off < sec.count;
+                        if (view.files[sf].open and in_bounds) {
                             var restored = saved_sel;
                             restored.file = sf;
                             restored.anchor.row = sec.first + sel_anchor_off;
