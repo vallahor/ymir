@@ -7,8 +7,8 @@ const policy_layers = @import("../policy/layers.zig");
 pub const Capability = policy_layers.Capability;
 pub const CapabilitySet = policy_layers.CapabilitySet;
 
-/// Closed classification for codemode global, dotted namespace, or topic root names that participate
-/// in access-policy projection.
+/// Closed classification for codemode global, dotted namespace, or topic root names
+/// governed by access-policy projection.
 pub const NameTarget = union(enum) {
     capability: Capability,
     help,
