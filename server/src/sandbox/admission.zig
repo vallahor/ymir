@@ -43,6 +43,14 @@ pub const Setting = struct {
         return setting.level() != .off;
     }
 
+    /// Synchronizes the cached OS sandbox level and file stamps immediately after a settings swap.
+    pub fn sync(setting: *Setting, level_in: Level, stamps: files.Stamps) void {
+        setting.mutex.lockUncancelable(setting.io);
+        defer setting.mutex.unlock(setting.io);
+        setting.level_now = level_in;
+        setting.stamps = stamps;
+    }
+
     /// The sandbox level in force; a file that does not read or parse keeps the last one.
     pub fn level(setting: *Setting) Level {
         setting.mutex.lockUncancelable(setting.io);

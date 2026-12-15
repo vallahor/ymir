@@ -635,10 +635,10 @@ fn format_file(
         defer bound.deinit(check.io);
         switch (bound.result) {
             .allow => {
-                bound_target = bound.write_target orelse return .{
-                    .failed = .{ .text = "cannot bind write target to its parent folder" },
-                };
-                bound.write_target = null;
+                if (bound.write_target) |target| {
+                    bound_target = target;
+                    bound.write_target = null;
+                }
             },
             .deny => |why| return .{ .failed = .{ .text = try arena.dupe(u8, why) } },
             .ask => return .{ .failed = .{ .text = "the format change requires approval" } },

@@ -9662,3 +9662,184 @@ test "runner: vcs/status returns git branch for a repo session" {
     try testing.expectEqual(protocol.VcsKind.git, res.kind);
     try testing.expectEqualStrings("feat/tui-u2", res.branch);
 }
+
+test "runner: layered settings JSON <-> DB live sync on write and external disk edit" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const files_mod = @import("../settings/files.zig");
+    const sandbox_admission = @import("../sandbox/admission.zig");
+    const sqlite = @import("../store/sqlite.zig");
+
+    try fixture.tmp.dir.createDirPath(io, "home/.ymir");
+    try fixture.tmp.dir.createDirPath(io, ".ymir/local");
+    const global_path = try std.fs.path.join(
+        arena,
+        &.{ fixture.root, "home", ".ymir", "settings.json" },
+    );
+    const shared_path = try std.fs.path.join(arena, &.{ fixture.root, ".ymir", "settings.json" });
+    const local_path = try std.fs.path.join(
+        arena,
+        &.{ fixture.root, ".ymir", "local", "settings.json" },
+    );
+    const session_path = try std.fs.path.join(
+        arena,
+        &.{ fixture.root, ".ymir", "local", "s_1.json" },
+    );
+
+    // Seed global settings with an unknown key to verify write preservation.
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "home/.ymir/settings.json",
+        .data = "{\"custom_unknown\":42}",
+    });
+
+    const settings_files: files_mod.Files = .{
+        .global = global_path,
+        .shared = shared_path,
+        .local = local_path,
+        .session = session_path,
+    };
+
+    const roots: PolicyGate.Roots = .{ .workspace = fixture.root, .project = fixture.root };
+    const loaded0 = try files_mod.load(arena, io, std.Io.Dir.cwd(), settings_files);
+    const initial_policy = try PolicyGate.load_settings(
+        testing.allocator,
+        &loaded0.stack,
+        roots,
+        null,
+        .main,
+        null,
+    );
+    var gate = PolicyGate.init(testing.allocator, io, initial_policy, .main, fixture.clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+
+    var sandbox_setting: sandbox_admission.Setting = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .files = settings_files,
+        .stamps = loaded0.stamps,
+        .level_now = .off,
+    };
+
+    var opts = fixture.options(fixture.root, null);
+    opts.settings_files = settings_files;
+    opts.state_db_named = true;
+    opts.policy = gate.policy_sink();
+
+    var runner = try Runner.open(testing.allocator, io, &fixture.out.writer, opts);
+    defer runner.close();
+
+    // Initially BOTH policy and sandbox are OFF in live gate, sandbox switch, and session.db.
+    try testing.expect(!gate.is_enabled());
+    try testing.expect(!sandbox_setting.on());
+
+    const read_db_setting = struct {
+        fn get(a: std.mem.Allocator, db_file: [:0]const u8, key: []const u8) !?[]const u8 {
+            var db = try sqlite.Db.open(db_file, .read_only);
+            defer db.close();
+            var stmt = try db.prepare("SELECT value FROM setting WHERE key = ?1");
+            defer stmt.finalize();
+            try stmt.bind_text(1, key);
+            if (!try stmt.step()) return null;
+            return try a.dupe(u8, stmt.column_text(0));
+        }
+    }.get;
+
+    const db_file = try fixture.db_path();
+    defer testing.allocator.free(db_file);
+    try testing.expectEqualStrings(
+        "\"off\"",
+        (try read_db_setting(arena, db_file, "policy_enabled")).?,
+    );
+    try testing.expectEqualStrings("\"off\"", (try read_db_setting(arena, db_file, "sandbox")).?);
+    try testing.expectEqualStrings(
+        "\"ask\"",
+        (try read_db_setting(arena, db_file, "policy_default")).?,
+    );
+
+    // 1. settings/write to global updates JSON (preserving unknown keys) + live gate + DB.
+    const write_global = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"settings/write\",\"params\":" ++
+            "{\"session\":\"s_1\",\"scope\":\"global\",\"values\":" ++
+            "{\"policy_enabled\":\"on\",\"policy_default\":\"deny\"," ++
+            "\"policy\":{\"deny_cmds\":[\"rm *\"]}}}}",
+    );
+    defer testing.allocator.free(write_global);
+    try testing.expect(std.mem.find(u8, write_global, "\"error\"") == null);
+
+    const global_disk = try fixture.tmp.dir.readFileAlloc(
+        io,
+        "home/.ymir/settings.json",
+        arena,
+        .limited(4096),
+    );
+    try testing.expect(std.mem.find(u8, global_disk, "\"custom_unknown\": 42") != null);
+    try testing.expect(std.mem.find(u8, global_disk, "\"policy_enabled\": \"on\"") != null);
+    try testing.expect(gate.is_enabled());
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "g1",
+        .name = "bash",
+        .args = "{\"command\":\"rm -rf foo\"}",
+    }) == .deny);
+    try testing.expectEqualStrings(
+        "\"on\"",
+        (try read_db_setting(arena, db_file, "policy_enabled")).?,
+    );
+    try testing.expectEqualStrings(
+        "\"deny\"",
+        (try read_db_setting(arena, db_file, "policy_default")).?,
+    );
+    try testing.expectEqualStrings("\"off\"", (try read_db_setting(arena, db_file, "sandbox")).?);
+    // 2. External actor edits <project>/.ymir/settings.json: enable sandbox, disable policy.
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/settings.json",
+        .data = "{\"sandbox\":\"on\",\"sandbox_level\":\"guarded\",\"policy_enabled\":\"off\"}",
+    });
+
+    // Next settings/read automatically detects disk edit and reloads live state + DB.
+    const read_after_edit = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/read\"," ++
+            "\"params\":{\"session\":\"s_1\"}}",
+    );
+    defer testing.allocator.free(read_after_edit);
+    try testing.expect(!gate.is_enabled());
+    try testing.expect(sandbox_setting.on());
+    try testing.expectEqual(@import("../sandbox/level.zig").Level.guarded, sandbox_setting.level());
+    try testing.expectEqualStrings(
+        "\"off\"",
+        (try read_db_setting(arena, db_file, "policy_enabled")).?,
+    );
+    try testing.expectEqualStrings("\"on\"", (try read_db_setting(arena, db_file, "sandbox")).?);
+    try testing.expectEqualStrings(
+        "\"guarded\"",
+        (try read_db_setting(arena, db_file, "sandbox_level")).?,
+    );
+
+    // 3. External actor edits project JSON back to policy_enabled=on -> turn/start reloads it.
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/settings.json",
+        .data = "{\"sandbox\":\"off\",\"policy_enabled\":\"on\"," ++
+            "\"policy\":{\"deny_cmds\":[\"curl *\"]}}",
+    });
+    try start_turn(&runner, 3);
+    try testing.expect(gate.is_enabled());
+    try testing.expect(!sandbox_setting.on());
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "g2",
+        .name = "bash",
+        .args = "{\"command\":\"curl https://example.com\"}",
+    }) == .deny);
+    try testing.expectEqualStrings(
+        "\"on\"",
+        (try read_db_setting(arena, db_file, "policy_enabled")).?,
+    );
+    try testing.expectEqualStrings("\"off\"", (try read_db_setting(arena, db_file, "sandbox")).?);
+}

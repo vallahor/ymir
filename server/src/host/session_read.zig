@@ -28,6 +28,8 @@ const SNAPSHOT_SETTING_KEYS = [_][]const u8{
     "mode",
     "thinking",
     "tools_mode",
+    "policy_enabled",
+    "policy_default",
     "sandbox",
     "sandbox_net",
     "sandbox_bash",

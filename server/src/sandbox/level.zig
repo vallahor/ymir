@@ -154,14 +154,14 @@ pub fn from_settings(level_json: ?[]const u8) SettingError!Level {
     return Level.parse(json[1 .. json.len - 1]) orelse error.UnknownLevel;
 }
 
-/// The level the OS sandbox of the shells takes: `off` when the `sandbox` switch (its JSON
-/// text) is "off". The switch turns off the OS sandbox only: the floor locks stay with `level`.
+/// The level the OS sandbox of the shells takes: `level` when the `sandbox` switch (its JSON
+/// text) is `"on"`, else `off` (default off). The switch turns off the OS sandbox only: the floor
+/// locks stay with `level`.
 pub fn of_switch(level: Level, sandbox_json: ?[]const u8) Level {
-    const json = sandbox_json orelse return level;
+    const json = sandbox_json orelse return .off;
     const quoted = json.len >= 2 and json[0] == '"' and json[json.len - 1] == '"';
     const word = if (quoted) json[1 .. json.len - 1] else "";
-    // As `guard.sandbox_on`: only "off" turns it off; another value keeps the sandbox.
-    return switch (std.meta.stringToEnum(enum { on, off }, word) orelse .on) {
+    return switch (std.meta.stringToEnum(enum { on, off }, word) orelse .off) {
         .on => level,
         .off => .off,
     };

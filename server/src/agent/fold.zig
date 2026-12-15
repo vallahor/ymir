@@ -831,6 +831,8 @@ pub fn skill_lines_cut(arena: Allocator, text: []const u8) Allocator.Error![]con
 pub const LEDGER_HEAD = "Open user requests (verbatim, from the project db):";
 pub const PLAN_HEAD =
     "Active plan (from planner.db, complete or resolve all open steps before finishing):";
+pub const ACCESS_HEAD = "<access_control>";
+pub const ACCESS_END = "</access_control>";
 pub const SESSION_GOAL_MAX: usize = 2048;
 /// Removes a prior host-written ledger block (from `LEDGER_HEAD` to the next blank line or end)
 /// so a subsequent fold replaces it with fresh rows from the database.
@@ -844,6 +846,23 @@ pub fn plan_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return section_cut(arena, text, PLAN_HEAD);
 }
 
+/// Removes a prior `<access_control>...</access_control>` block so a subsequent fold replaces it
+/// with the live TOON access summary (or omits it cleanly when both policy and sandbox are off).
+pub fn access_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const start = std.mem.find(u8, text, ACCESS_HEAD) orelse return text;
+    const after = text[start + ACCESS_HEAD.len ..];
+    const tail = if (std.mem.find(u8, after, ACCESS_END)) |end|
+        after[end + ACCESS_END.len ..]
+    else if (std.mem.find(u8, after, "\n\n")) |end|
+        after[end..]
+    else
+        "";
+    const head = std.mem.trimEnd(u8, text[0..start], " \t\r\n");
+    const rest = std.mem.trimStart(u8, tail, " \t\r\n");
+    if (head.len == 0) return rest;
+    if (rest.len == 0) return head;
+    return std.mem.concat(arena, u8, &.{ head, "\n\n", rest });
+}
 fn section_cut(
     arena: Allocator,
     text: []const u8,
@@ -903,6 +922,7 @@ pub fn session_goal_from_messages(
 pub const Note = struct {
     body: []const u8,
     anchor: []const u8 = "",
+    access: []const u8 = "",
     plan: []const u8 = "",
     ledger: []const u8 = "",
     scout: []const u8 = "",
@@ -955,6 +975,7 @@ fn render_note_raw(arena: Allocator, note: Note) Allocator.Error![]const u8 {
     var body: std.ArrayList(u8) = .empty;
     try body.appendSlice(arena, note.body);
     const sections = [_][]const u8{
+        note.access,
         note.plan,
         note.ledger,
         note.scout,
@@ -1032,10 +1053,11 @@ pub fn note_text_capped(
         if (candidate.len <= max_bytes) return candidate;
     }
 
-    // Core note (`NOTE_PREFIX`, `anchor`, `body`, `plan`, `ledger`) still exceeds `max_bytes`.
+    // Core note (`NOTE_PREFIX`, `anchor`, `body`, `access`, `plan`, `ledger`) exceeds cap.
     const core_overhead = (try render_note_raw(arena, .{
         .body = "X",
         .anchor = trimmed.anchor,
+        .access = trimmed.access,
         .plan = trimmed.plan,
         .ledger = trimmed.ledger,
     })).len - 1;
@@ -1044,15 +1066,17 @@ pub fn note_text_capped(
         return render_note_raw(arena, .{
             .body = clipped_body,
             .anchor = trimmed.anchor,
+            .access = trimmed.access,
             .plan = trimmed.plan,
             .ledger = trimmed.ledger,
         });
     }
 
-    // Extreme case: `NOTE_PREFIX` + `anchor` + `plan` + `ledger` alone reached `max_bytes`.
+    // Extreme case: `NOTE_PREFIX` + `anchor` + `access` + `plan` + `ledger` reached cap.
     const anchor_plan_overhead = (try render_note_raw(arena, .{
         .body = "X",
         .anchor = trimmed.anchor,
+        .access = trimmed.access,
         .plan = trimmed.plan,
     })).len - 1;
     if (anchor_plan_overhead < max_bytes) {
@@ -1070,6 +1094,7 @@ pub fn note_text_capped(
         return render_note_raw(arena, .{
             .body = clipped_body,
             .anchor = trimmed.anchor,
+            .access = trimmed.access,
             .plan = trimmed.plan,
             .ledger = clipped_ledger,
         });
@@ -1078,6 +1103,7 @@ pub fn note_text_capped(
     const anchor_overhead = (try render_note_raw(arena, .{
         .body = "X",
         .anchor = trimmed.anchor,
+        .access = trimmed.access,
     })).len - 1;
     if (anchor_overhead < max_bytes) {
         const rem = max_bytes - anchor_overhead;
@@ -1094,6 +1120,7 @@ pub fn note_text_capped(
         return render_note_raw(arena, .{
             .body = clipped_body,
             .anchor = trimmed.anchor,
+            .access = trimmed.access,
             .plan = clipped_plan,
         });
     }

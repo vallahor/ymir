@@ -477,14 +477,13 @@ pub fn required(profile: *const Profile) Capabilities {
     return need;
 }
 
-/// Is the sandbox on by the `sandbox` setting (its JSON text)? Only `"off"` turns it off;
-/// another value is on, so a bad value keeps the sandbox. The mode does not enter: the
-/// sandbox is on in every mode.
+/// Is the sandbox on by the `sandbox` setting (its JSON text)? Only `"on"` turns it on;
+/// absent or any other value is off (default off). The mode does not enter.
 pub fn sandbox_on(sandbox_setting: []const u8) bool {
     const text = sandbox_setting;
     const quoted = text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"';
     const word = if (quoted) text[1 .. text.len - 1] else "";
-    return switch (std.meta.stringToEnum(SandboxSwitch, word) orelse .on) {
+    return switch (std.meta.stringToEnum(SandboxSwitch, word) orelse .off) {
         .on => true,
         .off => false,
     };
@@ -916,11 +915,11 @@ test "sandbox guard: an interrupted peek is pending; a failed publish gives both
     try testing.expectEqualStrings("", b.ps_folder());
 }
 
-test "sandbox guard: the switch is off only for \"off\"; the header names the mode and the switch" {
+test "sandbox guard: the switch is on only for \"on\"; the header names the mode and the switch" {
     try testing.expect(!sandbox_on("\"off\""));
     try testing.expect(sandbox_on("\"on\""));
-    try testing.expect(sandbox_on("\"turbo\""));
-    try testing.expect(sandbox_on("false"));
+    try testing.expect(!sandbox_on("\"turbo\""));
+    try testing.expect(!sandbox_on("false"));
     var buffer: [SWITCH_HEADER_MAX]u8 = undefined;
     try testing.expectEqualStrings("full \u{b7} sandbox", switch_header(&buffer, "full", true));
     try testing.expectEqualStrings(
@@ -960,10 +959,12 @@ test "sandbox guard: capabilities, status and the header" {
     try testing.expect(status.missing.contains(.net_block));
 }
 
-test "sandbox guard: on by default in every mode, with the allowlist network" {
+test "sandbox guard: off by default in every mode; on enables seatbelt with allowlist network" {
     const table = @import("../settings/table.zig");
     const sandbox_default = table.find("sandbox").?.default;
     const net_default = table.find("sandbox_net").?.default;
+    try testing.expectEqualStrings("\"off\"", sandbox_default);
+    try testing.expect(!sandbox_on(sandbox_default));
     try testing.expectEqualStrings("\"allowlist\"", net_default);
     const net_mode = profile_module.NetMode.parse(net_default[1 .. net_default.len - 1]).?;
     const profile: Profile = .{
@@ -975,7 +976,7 @@ test "sandbox guard: on by default in every mode, with the allowlist network" {
     defer arena_state.deinit();
     for (table.find("mode").?.choices) |mode| {
         _ = mode;
-        try testing.expect(sandbox_on(sandbox_default));
+        try testing.expect(sandbox_on("\"on\""));
         var missing: Capabilities = .empty;
         const options = try prepare(
             arena_state.allocator(),

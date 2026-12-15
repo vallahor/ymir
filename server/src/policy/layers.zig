@@ -126,6 +126,22 @@ pub const SandboxBash = enum { ask, read, all };
 /// The network of sandboxed shells (`sandbox_net`).
 pub const SandboxNet = enum { off, localhost, allowlist, on };
 
+/// Whether the security policy gate evaluates tool calls (`policy_enabled`).
+pub const PolicySwitch = enum(u8) { off, on };
+
+/// Fallback verdict when `policy_enabled == .on` and no rule matches (`policy_default`).
+pub const PolicyDefault = enum(u8) { ask, deny };
+/// Simple JSON-friendly string-array rule lists accepted inside a `policy` object alongside
+/// `rules`. Directories cover both reads and writes (`<dir>/**` when no wildcard is present).
+pub const SimpleRuleList = enum {
+    allow_dirs,
+    deny_dirs,
+    allow_cmds,
+    deny_cmds,
+    allow_net,
+    deny_net,
+};
+
 /// One `escalate` entry: `rule` holds its `match` pattern and its `why`.
 pub const Escalation = struct { rule: Rule, to: EscalateTo };
 
@@ -146,6 +162,13 @@ pub const Policy = struct {
     workspace_glob: []const u8,
     mode: Mode = .auto,
     role: Role = .main,
+    /// Whether the policy gate is active (`policy_enabled`). Direct `Policy.load` defaults to
+    /// `.on` for rule evaluation; `PolicyGate.load_settings` applies `table.zig` default `.off`.
+    enabled: PolicySwitch = .on,
+    /// Fallback verdict when `policy_enabled == .on` and no rule matches (`policy_default`).
+    default_decision: PolicyDefault = .ask,
+    /// True when `default_decision` governs unmatched actions instead of `mode`.
+    use_policy_default: bool = false,
     /// The most local `ask_timeout_s`, in ms.
     ask_timeout_ms: u32 = ASK_TIMEOUT_MS_DEFAULT,
     /// The most local `unattended`.
@@ -355,6 +378,29 @@ pub const Policy = struct {
     }
 
     fn mode_verdict(policy: *const Policy, subject: Action) Verdict {
+        if (policy.use_policy_default) {
+            return switch (policy.default_decision) {
+                .ask => {
+                    if (subject.kind == .file_read and policy.workspace_glob.len > 0 and
+                        rules.glob_match(policy.workspace_glob, subject.target))
+                    {
+                        return .{ .decision = .allow, .layer = .mode };
+                    }
+                    return .{
+                        .decision = .ask,
+                        .layer = .mode,
+                        .rule = "policy_default ask",
+                        .why = "policy_default is ask and no rule matches this action",
+                    };
+                },
+                .deny => .{
+                    .decision = .deny,
+                    .layer = .mode,
+                    .rule = "policy_default deny",
+                    .why = "policy_default is deny and no rule allows this action",
+                },
+            };
+        }
         return switch (policy.mode) {
             .auto, .full => if (subject.kind == .powershell) .{
                 .decision = .ask,
@@ -1043,6 +1089,7 @@ const Builder = struct {
             &document,
             entries,
         );
+        try builder.parse_simple_lists(layer_id, &document, root, diagnostics);
         const list = document.find(root, "rules") orelse return;
         if (document.tag(list) != .array) return;
         const count = document.len(list);
@@ -1074,6 +1121,71 @@ const Builder = struct {
         }
     }
 
+    /// Reads the simple string-array rule lists (`allow_dirs`, `deny_dirs`, `allow_cmds`,
+    /// `deny_cmds`, `allow_net`, `deny_net`) from `root` and lowers them into regular rules.
+    fn parse_simple_lists(
+        builder: *Builder,
+        layer_id: Layer,
+        document: *const Document,
+        root: Index,
+        diagnostics: *ParseDiagnostics,
+    ) ParseError!void {
+        for (std.enums.values(SimpleRuleList)) |list_kind| {
+            const field = document.find(root, @tagName(list_kind)) orelse continue;
+            if (document.tag(field) != .array) {
+                diagnostics.rule = @tagName(list_kind);
+                return error.UnparsableRule;
+            }
+            const count = document.len(field);
+            for (0..count) |position| {
+                const item = document.element(field, @intCast(position));
+                if (document.tag(item) != .string) {
+                    diagnostics.rule = @tagName(list_kind);
+                    return error.UnparsableRule;
+                }
+                const raw = std.mem.trim(u8, document.string(item), " \t");
+                if (raw.len == 0 or raw.len > rules.RULE_BYTES_MAX) {
+                    diagnostics.rule = raw;
+                    return error.UnparsableRule;
+                }
+                switch (list_kind) {
+                    .allow_dirs, .deny_dirs => {
+                        const decision: Decision = if (list_kind == .allow_dirs) .allow else .deny;
+                        const pattern = try normalize_dir_pattern(builder.arena, raw);
+                        try builder.add(
+                            layer_id,
+                            decision,
+                            .{ .kind = .file_read, .pattern = pattern },
+                            "",
+                        );
+                        try builder.add(
+                            layer_id,
+                            decision,
+                            .{ .kind = .file_write, .pattern = pattern },
+                            "",
+                        );
+                    },
+                    .allow_cmds, .deny_cmds => {
+                        const decision: Decision = if (list_kind == .allow_cmds) .allow else .deny;
+                        try builder.add(layer_id, decision, .{ .kind = .exec, .pattern = raw }, "");
+                    },
+                    .allow_net, .deny_net => {
+                        const decision: Decision = if (list_kind == .allow_net) .allow else .deny;
+                        try builder.add(layer_id, decision, .{ .kind = .net, .pattern = raw }, "");
+                    },
+                }
+            }
+        }
+    }
+
+    fn normalize_dir_pattern(
+        arena: std.mem.Allocator,
+        raw: []const u8,
+    ) std.mem.Allocator.Error![]const u8 {
+        if (std.mem.findAny(u8, raw, "*|") != null) return raw;
+        if (raw.len > 0 and raw[0] == '@') return raw;
+        return arena.print("{s}/**", .{trim_separator(raw)});
+    }
     /// Reads one layer's `escalate` list: each entry a `match` pattern, a `to` and an
     /// optional `why`. A list that is not an array and an entry without a valid match and
     /// `to` are skipped: they never change the layer's rules.

@@ -401,6 +401,8 @@ test "policy gate: the inline-code policy reads the project languages in force, 
     // A marker a settings layer adds: allowed in that project.
     var added = settings_layers.empty_stack();
     added.set(.global, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
         .{ .key = "policy", .value = allow },
         .{
             .key = "languages",
@@ -415,7 +417,11 @@ test "policy gate: the inline-code policy reads the project languages in force, 
     try testing.expect(gate.agent_gate().check(call) == .allow);
     // The swap takes the marker out: refused.
     var plain = settings_layers.empty_stack();
-    plain.set(.global, .{ .members = &.{.{ .key = "policy", .value = allow }} });
+    plain.set(.global, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
+        .{ .key = "policy", .value = allow },
+    } });
     try gate.swap_settings(&plain, false);
     const refused = gate.agent_gate().check(call).deny;
     try testing.expect(std.mem.startsWith(u8, refused, inline_code.REFUSAL_HEAD));
@@ -426,6 +432,8 @@ test "policy gate: the inline-code policy reads the project languages in force, 
     try testing.expect(gate.agent_gate().check(call) == .allow);
     var removed = settings_layers.empty_stack();
     removed.set(.global, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
         .{ .key = "policy", .value = allow },
         .{ .key = "languages", .value = "[{\"id\":\"python\",\"remove\":true}]" },
     } });
@@ -2010,4 +2018,146 @@ test "policy gate: role subagent allows own spill folder and denies other spill 
         try testing.expect(bash_res == .deny);
         try testing.expect(std.mem.find(u8, bash_res.deny, "role subagent") != null);
     }
+}
+test "policy gate: default-off hot path bypasses evaluation in O(1); decoupled from sandbox" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Level = @import("../sandbox/level.zig").Level;
+    var clock: FakeClock = .{ .wall = 100 };
+    const roots: Roots = .{ .workspace = "/repo", .project = "/repo", .home = "/home/u" };
+
+    // 1. Default stack: both policy_enabled and sandbox are OFF.
+    const empty = settings_layers.empty_stack();
+    try testing.expectEqual(
+        settings_layers.PolicySwitch.off,
+        try settings_layers.policy_enabled_of(gpa, &empty),
+    );
+    try testing.expectEqual(Level.off, try settings_layers.sandbox_os_level_of(gpa, &empty));
+
+    // Even when restrictive policy rules are present, policy_enabled=off bypasses evaluation.
+    var off_stack = settings_layers.empty_stack();
+    off_stack.set(.session, .{ .members = &.{
+        .{ .key = "policy", .value = "{\"deny_cmds\":[\"rm *\"],\"deny_dirs\":[\"secrets\"]}" },
+    } });
+    const off_policy = try load_settings(gpa, &off_stack, roots, null, .main, null);
+    var gate = PolicyGate.init(gpa, io, off_policy, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    try testing.expect(!gate.is_enabled());
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c1",
+        .name = "bash",
+        .args = "{\"command\":\"rm -rf /repo/secrets/key\"}",
+    }) == .allow);
+    try testing.expect(gate.agent_gate().check_bound(gpa, .{
+        .id = "c2",
+        .name = "write",
+        .args = "{\"path\":\"/repo/secrets/key\",\"content\":\"x\"}",
+    }).result == .allow);
+    try testing.expect(try gate.allows_read(gpa, "/repo/secrets/key"));
+    try testing.expectEqualStrings("", try gate.scout_read_refusal(gpa, "/repo/secrets/key"));
+    try testing.expect(!gate.layered());
+
+    // 2. policy=off, sandbox=on -> policy still bypassed, OS sandbox level is standard.
+    var sandbox_only = settings_layers.empty_stack();
+    sandbox_only.set(.session, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{ .key = "policy", .value = "{\"deny_cmds\":[\"rm *\"]}" },
+    } });
+    try gate.swap_settings(&sandbox_only, false);
+    try testing.expect(!gate.is_enabled());
+    try testing.expectEqual(
+        Level.standard,
+        try settings_layers.sandbox_os_level_of(gpa, &sandbox_only),
+    );
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c3",
+        .name = "bash",
+        .args = "{\"command\":\"rm -rf foo\"}",
+    }) == .allow);
+
+    // 3. policy=on, sandbox=off -> policy enforced, OS sandbox off.
+    var policy_only = settings_layers.empty_stack();
+    policy_only.set(.session, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "policy_default", .value = "\"deny\"" },
+        .{
+            .key = "policy",
+            .value = "{\"allow_dirs\":[\"src\"],\"deny_dirs\":[\"src/secret\"]," ++
+                "\"allow_cmds\":[\"zig *\"],\"deny_cmds\":[\"rm *\"]," ++
+                "\"allow_net\":[\"api.github.com\"]}",
+        },
+    } });
+    try gate.swap_settings(&policy_only, false);
+    try testing.expect(gate.is_enabled());
+    try testing.expectEqual(
+        Level.off,
+        try settings_layers.sandbox_os_level_of(gpa, &policy_only),
+    );
+
+    // Allowed cmd passes; denied cmd and unmatched cmd (policy_default=deny) are denied.
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c4",
+        .name = "bash",
+        .args = "{\"command\":\"zig build check\"}",
+    }) == .allow);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c5",
+        .name = "bash",
+        .args = "{\"command\":\"rm -rf foo\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c6",
+        .name = "bash",
+        .args = "{\"command\":\"curl https://example.com\"}",
+    }) == .deny);
+    // Allowed dir vs denied subdir vs unmatched dir under policy_default=deny.
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c7",
+        .name = "read",
+        .args = "{\"path\":\"/repo/src/main.zig\"}",
+    }) == .allow);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c8",
+        .name = "read",
+        .args = "{\"path\":\"/repo/src/secret/key.pem\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c9",
+        .name = "read",
+        .args = "{\"path\":\"/repo/other/file.txt\"}",
+    }) == .deny);
+
+    // 4. policy=on, policy_default=ask, sandbox=on -> unmatched asks, both active independently.
+    var both_on = settings_layers.empty_stack();
+    both_on.set(.session, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "policy_default", .value = "\"ask\"" },
+        .{ .key = "sandbox", .value = "\"on\"" },
+        .{
+            .key = "policy",
+            .value = "{\"allow_cmds\":[\"zig *\"],\"rules\":[{\"deny\":\"exec rm *\"}]}",
+        },
+    } });
+    try gate.swap_settings(&both_on, false);
+    try testing.expect(gate.is_enabled());
+    try testing.expectEqual(
+        Level.standard,
+        try settings_layers.sandbox_os_level_of(gpa, &both_on),
+    );
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c10",
+        .name = "bash",
+        .args = "{\"command\":\"zig test\"}",
+    }) == .allow);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c11",
+        .name = "bash",
+        .args = "{\"command\":\"rm -rf foo\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "c12",
+        .name = "bash",
+        .args = "{\"command\":\"echo hello\"}",
+    }) == .ask);
 }
