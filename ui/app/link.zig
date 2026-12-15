@@ -1405,7 +1405,7 @@ fn leave_subagent(app: *App, client: *Client, arena: Allocator, next: ?[]const u
     const old = try arena.dupe(u8, shown);
     app.subagent_load = .{};
     app.subagent_timeline.clear();
-    app.subagent_view.reset_content();
+    if (next == null) app.subagent_view.reset() else app.subagent_view.reset_content();
     if (app.current()) |root| if (std.mem.eql(u8, root, old)) return;
     if (client.delivered_seq(old) == null) return;
     _ = try client.unsubscribe(old);
@@ -6055,6 +6055,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                         } else if (snapshot.snapshot_seq > app.timeline.last_seq) {
                             app.timeline.last_seq = snapshot.snapshot_seq;
                         }
+                        try install_queue_snapshot(app, arena, snapshot);
                         changed = true;
                     }
                 }

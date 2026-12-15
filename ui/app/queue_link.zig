@@ -154,13 +154,12 @@ pub fn finish_turn_start(
 
     const slot = app.queues.slot_for(session);
     const q: ?*queue.Queue = if (slot) |s| &s.queue else null;
-    const pending: *queue.Queue = if (is_current)
+    const pending: ?*queue.Queue = if (is_current)
         &app.pending
     else if (slot) |s|
         &s.pending
     else
-        &app.pending;
-
+        null;
     const started = client.take_async(arena, view.id, .@"turn/start") catch |err| {
         if (is_current and pts.local_key == .none) app.timeline.remove_pending_user();
         const body = pts.raw_text.items;
@@ -217,7 +216,9 @@ pub fn finish_turn_start(
                 const key = local_q.push_pulled(body);
                 break :blk local_q.find(key).?;
             };
-            try take_raced_prompt(app, client, arena, session, pending, local_q, idx, started.item);
+            if (pending) |pend| {
+                try take_raced_prompt(app, client, arena, session, pend, local_q, idx, started.item);
+            }
         }
         return true;
     }

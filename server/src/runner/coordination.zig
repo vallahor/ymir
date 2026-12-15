@@ -4766,10 +4766,11 @@ fn subagent_brief(
         // The host keeps the note's head; its facts are read now from the tree and transcript.
         var rows_log: look_module.RowsLog = .{ .rows = try coordination.look_rows(arena, run.id) };
         const ledger = if (coordination.backlog_project.len > 0)
-            backlog.block_lines(
+            backlog.block_lines_for_session(
                 coordination.planner_db,
                 arena,
                 coordination.backlog_project,
+                run.id,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => "",

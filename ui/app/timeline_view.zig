@@ -1506,6 +1506,8 @@ pub const View = struct {
         view.rail.reset();
         view.rail.forget();
         view.rail_go = null;
+        view.last_list = .none;
+        view.last_outer = .none;
         view.forget();
     }
 
@@ -1670,6 +1672,7 @@ pub const View = struct {
                     return @min(row_start +| off, count - 1);
                 }
             }
+            if (view.scroll_anchor.follow_tail) return count - 1;
             // Anchored row fell out of the loaded window (e.g. trimmed above `.auto` tail).
             return 0;
         }
@@ -2446,7 +2449,7 @@ pub const View = struct {
         timeline: *const Timeline,
         layout: Layout,
     ) Allocator.Error!void {
-        return view.build_with(gpa, timeline, layout, .full, false);
+        return view.build_with(gpa, timeline, layout, .full, false, false);
     }
 
     fn build_with(
@@ -2456,6 +2459,7 @@ pub const View = struct {
         layout: Layout,
         mode: BuildMode,
         keep_stats: bool,
+        has_pre_resize: bool,
     ) Allocator.Error!void {
         if (keep_stats) {
             view.stats.rows_drawn = 0;
@@ -2484,10 +2488,9 @@ pub const View = struct {
             (width_or_mark_changed and (mode == .full or view.rows.items.len == 0 or
                 view.width_gen == std.math.maxInt(u32)));
         const had_rows = view.rows.items.len > 0;
-        const width_resized = view.wrap_width > 0 and @abs(layout.width - view.wrap_width) > 0.5;
         if (hard_reset) {
             if (had_rows and count > 0 and view.prepended == 0 and
-                !(width_resized and view.away) and
+                !has_pre_resize and
                 !view.restore_top and !view.follow_requested)
             {
                 view.restore_scroll_anchor();
@@ -5168,6 +5171,8 @@ pub const DrawOptions = struct {
     images_folded: bool = false,
     /// The view is a subagent's: its images keep their own shown state.
     subagent_view: bool = false,
+    /// Optional explicit scroll-state key (e.g. subagent run id) to isolate scroll from main.
+    scroll_id: ?[]const u8 = null,
     /// The session runs. A subagent run read from its run folder has no runner, so its
     /// timeline names no running turn: its last turn runs while this is set.
     live: bool = false,
@@ -5176,6 +5181,14 @@ pub const DrawOptions = struct {
     /// Project name heading shown on the empty first-run screen when `first_run` is set.
     first_run_project: []const u8 = "",
 };
+
+fn scroll_state_key(subagent_view: bool, id: ?[]const u8) ymui.id.Key {
+    const label = id orelse "";
+    if (!subagent_view and label.len == 0) return .none;
+    var hasher = std.hash.Wyhash.init(if (subagent_view) 1 else 2);
+    hasher.update(label);
+    return .{ .number = hasher.final() };
+}
 
 /// What `user_images` needs of the draw options.
 const UserImages = struct {
@@ -5645,7 +5658,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ctx.metrics.line;
     const full_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     var row_budget = full_budget;
-    const outer = try ctx.make_id(@src(), .none);
+    const scroll_key = scroll_state_key(
+        options.subagent_view,
+        options.scroll_id orelse options.session,
+    );
+    const outer = try ctx.make_id(@src(), scroll_key);
     const outer_open = elements.open(ctx);
     const outer_box = div().with_id(outer).flex_col().w(.grow).h(.{ .fixed = outer_height })
         .items_center().child(div().h(.{ .fixed = top }));
@@ -5722,7 +5739,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .full
     else if (timed) .incremental_lazy else .incremental_width;
     view.vbar_redo_pending = false;
-    try view.build_with(gpa, timeline, layout, build_mode, is_width_redo);
+    try view.build_with(gpa, timeline, layout, build_mode, is_width_redo, pre_resize != null);
     if (view.prepended > 0) {
         // The rows put before the first row push the line at the top down by their lines:
         // the list offset moves by as many, so the same row stays at the top.
@@ -5947,9 +5964,15 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             }
         }
     }
-    const needs_vbar = !cells and last_first > 0;
+    const needs_vbar = !cells and
+        (last_first > 0 or (view.has_vbar and view.has_stale_width()));
     var vbar_changed = needs_vbar != view.has_vbar;
     if (vbar_changed) {
+        if (view.last_list != .none and rows_now > 0 and
+            !view.restore_top and !view.follow_requested)
+        {
+            view.restore_scroll_anchor();
+        }
         view.has_vbar = needs_vbar;
         view.vbar_redo_pending = true;
         ctx.redo_frame(@src());
@@ -6017,7 +6040,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else
         null;
     // Own the outer scrollbar id in ctx.ids so capture survives across multi-frame drags.
-    const vbar_id = try ctx.make_id(@src(), .none);
+    const vbar_id = try ctx.make_id(@src(), scroll_key);
     var vbar_dragged = false;
     if (!cells and last_first > 0 and view.last_list != .none) {
         if (ctx.box_of(outer)) |area_box| {
@@ -6089,7 +6112,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         view.reveal(count);
     // If the retained ScrollState was evicted (e.g. a hidden frame or parent box change),
     // seed it from the view's anchor/last_first instead of snapping back to line 0.
-    const fallback_offset: u32 = if (view.last_list != .none) blk: {
+    const fallback_offset: u32 = blk: {
         if ((view.away or finding or (view.cursor != null and view.cursor_pointed)) and
             view.scroll_anchor.item_id != 0)
         {
@@ -6106,12 +6129,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 }
             }
         }
+        if (view.last_list != .none) break :blk @min(view.last_first, last_first);
+        if (!view.away and !finding and (view.cursor == null or view.cursor_pointed)) {
+            break :blk last_first;
+        }
         break :blk @min(view.last_first, last_first);
-    } else 0;
+    };
     const wheel_mask = view.rich_wheels.mask_outer(ctx, view.last_list);
     var window = window: {
         defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
         break :window try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
+            .key = scroll_key,
             .tag = "timeline",
             .rows = row_budget,
             .row_height = height / @as(f32, @floatFromInt(row_budget)),
@@ -6290,8 +6318,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (used + leading_edge > height) pin = height - (used + leading_edge);
         }
     }
-    const final_needs_vbar = !cells and last_first > 0;
+    const final_needs_vbar = !cells and
+        (last_first > 0 or (view.has_vbar and view.has_stale_width()));
     if (final_needs_vbar != view.has_vbar) {
+        if (!vbar_changed and view.last_list != .none and rows_now > 0 and
+            !view.restore_top and !view.follow_requested)
+        {
+            view.restore_scroll_anchor();
+        }
         view.has_vbar = final_needs_vbar;
         view.vbar_redo_pending = true;
         vbar_changed = true;
@@ -6815,7 +6849,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     // The first line came into view: the page before the first row comes in a later frame.
-    const at_top = window.first == 0;
+    const at_top = window.first == 0 and !view.has_stale_width();
     if (at_top and timeline.history_cursor() != null) {
         if (!view.at_top) {
             view.clear_older_retry();

@@ -8951,6 +8951,78 @@ test "timeline_view: lazy hard reset preserves scrolled-away row anchor" {
     try testing.expectEqual(anchored_row, view.line_at(view.last_first).row);
 }
 
+test "timeline_view: pixel lazy hard reset keeps vbar and scroll anchor without jumping to top" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var items: [80]wire.Item = undefined;
+    for (&items, 0..) |*it, i| {
+        const id = try std.fmt.allocPrint(arena, "px_{d}", .{i});
+        const msg = try std.fmt.allocPrint(
+            arena,
+            "Pixel message {d} with enough words to wrap across multiple lines in the timeline.",
+            .{i},
+        );
+        it.* = .{
+            .id = id,
+            .kind = if (i % 2 == 0) .user_message else .agent_message,
+            .status = .completed,
+            .data = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                try std.fmt.allocPrint(arena, "{{\"text\":\"{s}\"}}", .{msg}),
+                .{},
+            ),
+        };
+    }
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try timeline.load(arena, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "s_px", .status = .idle, .last_seq = 1 },
+        .items = &items,
+        .history_cursor = "c_0",
+    });
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1000, .height = 600 }, 1));
+    defer t.deinit();
+
+    var clock_ns: u64 = 0;
+    var view: timeline_view.View = .{
+        .fill_clock = step_clock,
+        .fill_clock_ctx = &clock_ns,
+    };
+    defer view.deinit(gpa);
+    const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 24 };
+    for (0..200) |_| {
+        try frame(&t, ctx, probe);
+        if (!view.has_stale_width()) break;
+    } else return error.NotSettled;
+    try testing.expect(view.has_vbar);
+    try testing.expect(!view.older_wanted);
+
+    // Scroll to the middle, then force a lazy hard reset (as happens on paths_generation bump).
+    const mid_first = view.last_first / 2;
+    view.away = true;
+    view.last_first = mid_first;
+    view.restore_top = true;
+    try frame(&t, ctx, probe);
+    const anchored_row = view.line_at(view.last_first).row;
+    try testing.expect(anchored_row > 15);
+
+    view.paths_generation +%= 1;
+    for (0..200) |_| {
+        try frame(&t, ctx, probe);
+        try testing.expect(!view.older_wanted);
+        if (!view.has_stale_width()) break;
+    } else return error.NotSettled;
+    try testing.expect(view.away);
+    try testing.expect(view.has_vbar);
+    try testing.expectEqual(anchored_row, view.line_at(view.last_first).row);
+}
+
 test "message link: parse_message_link and jump_to_entry_id" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();

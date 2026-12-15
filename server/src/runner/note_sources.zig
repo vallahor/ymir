@@ -461,9 +461,18 @@ fn fold_backend_state(context: *anyopaque, arena: Allocator) Allocator.Error![]c
 fn keeper_backlog(context: *anyopaque) ?notes.KeeperBacklog {
     const subagents = if (from(context).subagents) |*subagents| subagents else return null;
     if (subagents.backlog_project.len == 0) return null;
-    return .{ .db = subagents.planner_db, .project = subagents.backlog_project };
+    const me = subagents.push.me;
+    if (std.mem.startsWith(u8, me, "yw_")) return null;
+    const session = if (std.mem.startsWith(u8, me, SESSION_PREFIX))
+        me[SESSION_PREFIX.len..]
+    else
+        me;
+    return .{
+        .db = subagents.planner_db,
+        .project = subagents.backlog_project,
+        .session = session,
+    };
 }
-/// The plan is the session's: a subagent reads none. A failed read gives none too: the guide
 /// then acts as it does in a session with no plan.
 fn plan_work(context: *anyopaque) notes.PlanWork {
     const subagents = if (from(context).subagents) |*subagents| subagents else return .none;

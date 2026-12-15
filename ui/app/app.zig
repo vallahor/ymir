@@ -2651,7 +2651,8 @@ pub const App = struct {
         id: []const u8,
     ) (queue_file.Error || error{SessionIdTooLong})!void {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
-        const protect = app.pending.count != 0 or app.shell_item_len != 0;
+        const in_flight = if (app.current()) |cur| app.has_pending_turn_start(cur) else false;
+        const protect = app.pending.count != 0 or app.shell_item_len != 0 or in_flight;
         _ = try app.queues.reserve(app.gpa, id, if (protect) app.current() else null);
     }
 
@@ -3035,11 +3036,12 @@ pub const App = struct {
         if (app.intent == .queue_action) app.intent = .none;
         try app.keep_queue_edit();
         if (app.current()) |old| {
-            if (app.pending.count != 0) _ = try app.queues.get(app.gpa, old);
+            const in_flight = app.has_pending_turn_start(old);
+            if (app.pending.count != 0 or in_flight) _ = try app.queues.get(app.gpa, old);
             try app.composer.leave(app.gpa, old);
             if (app.queues.slot_for(old)) |slot| {
                 slot.watching = slot.queue.count != 0 or app.pending.count != 0 or
-                    slot.queue.awaiting_steer;
+                    slot.queue.awaiting_steer or in_flight;
                 slot.last_seq = app.timeline.last_seq;
                 slot.shell_len = @intCast(app.shell_item().len);
                 @memcpy(slot.shell[0..slot.shell_len], app.shell_item());
@@ -4840,6 +4842,7 @@ pub const App = struct {
                     .images = &app.images,
                     .images_folded = app.client_settings.images_folded,
                     .subagent_view = true,
+                    .scroll_id = app.subagent_tab_id(tab),
                     .live = subagent_live(app.subagents.states[app.subagents.index_at(tab)]),
                 },
             );

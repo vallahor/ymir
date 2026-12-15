@@ -3306,7 +3306,11 @@ fn clear_context_tokens(native: *Native) void {
 
 fn triage_if_due(native: *Native) Allocator.Error!void {
     const target = native.notes.vtable.keeper_backlog(native.notes.context) orelse return;
-    const untriaged = backlog.untriaged_said_count(target.db, target.project) catch |err|
+    const untriaged = backlog.untriaged_said_count_for_session(
+        target.db,
+        target.project,
+        target.session,
+    ) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -3328,10 +3332,11 @@ fn run_keeper(
     if (native.abort.load(.acquire)) return .nothing_to_do;
     const target = native.notes.vtable.keeper_backlog(native.notes.context) orelse
         return .nothing_to_do;
-    const rows = backlog.untriaged_said(
+    const rows = backlog.untriaged_said_for_session(
         target.db,
         arena,
         target.project,
+        target.session,
         keeper.BATCH_MAX,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

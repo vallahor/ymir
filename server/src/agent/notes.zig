@@ -42,10 +42,11 @@ pub const Call = struct {
 pub const Nested = @import("../codemode/catalog.zig").Nested;
 pub const Unflagged = @import("../codemode/catalog.zig").Unflagged;
 
-/// The project's planner.db and backlog key for keeper triage.
+/// The project's planner.db, backlog key, and optional owning session for keeper triage.
 pub const KeeperBacklog = struct {
     db: sqlite.Db,
     project: []const u8,
+    session: []const u8 = "",
 };
 
 /// The notes that need data outside the agent. Each gives "" when it has none.

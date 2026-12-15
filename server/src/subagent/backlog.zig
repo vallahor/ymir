@@ -594,15 +594,28 @@ pub fn untriaged_said(
     project: []const u8,
     limit: u32,
 ) Error![]Item {
+    return untriaged_said_for_session(db, arena, project, "", limit);
+}
+
+/// Untriaged open `said` rows for `project` scoped to `session` when non-empty.
+pub fn untriaged_said_for_session(
+    db: Db,
+    arena: Allocator,
+    project: []const u8,
+    session: []const u8,
+    limit: u32,
+) Error![]Item {
     assert(limit <= LIST_MAX);
     try ensure(db);
     var statement = try db.prepare(
         "SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
-            "AND kind = 'said' AND state = 'open' AND triaged = 0 ORDER BY id ASC LIMIT ?2",
+            "AND kind = 'said' AND state = 'open' AND triaged = 0 " ++
+            "AND (?2 = '' OR session = '' OR session = ?2) ORDER BY id ASC LIMIT ?3",
     );
     defer statement.finalize();
     try statement.bind_text(1, project);
-    try statement.bind_int(2, limit);
+    try statement.bind_text(2, session);
+    try statement.bind_int(3, limit);
     var items: std.ArrayList(Item) = .empty;
     while (try statement.step()) try items.append(arena, try item_of(arena, statement));
     return items.items;
@@ -610,13 +623,24 @@ pub fn untriaged_said(
 
 /// Count of untriaged open `said` rows for `project`.
 pub fn untriaged_said_count(db: Db, project: []const u8) Error!u32 {
+    return untriaged_said_count_for_session(db, project, "");
+}
+
+/// Count of untriaged open `said` rows for `project` scoped to `session` when non-empty.
+pub fn untriaged_said_count_for_session(
+    db: Db,
+    project: []const u8,
+    session: []const u8,
+) Error!u32 {
     try ensure(db);
     var statement = try db.prepare(
         "SELECT count(*) FROM backlog WHERE project = ?1 " ++
-            "AND kind = 'said' AND state = 'open' AND triaged = 0",
+            "AND kind = 'said' AND state = 'open' AND triaged = 0 " ++
+            "AND (?2 = '' OR session = '' OR session = ?2)",
     );
     defer statement.finalize();
     try statement.bind_text(1, project);
+    try statement.bind_text(2, session);
     _ = try statement.step();
     return @intCast(@max(statement.column_int(0), 0));
 }
@@ -844,7 +868,8 @@ pub fn block_lines_for_session(
             "SELECT count(*) FROM backlog WHERE project = ?1 " ++
                 "AND state IN ('open', 'queued', 'in_lane', 'approved') " ++
                 "AND NOT (kind = 'said' AND triaged != 0) " ++
-                "AND (?2 = '' OR kind != 'said' OR session = '' OR session = ?2)",
+                "AND (?2 = '' OR (kind != 'said' AND said_id = 0) " ++
+                "OR session = '' OR session = ?2)",
         );
         defer statement.finalize();
         try statement.bind_text(1, project);
@@ -856,7 +881,8 @@ pub fn block_lines_for_session(
     var statement = try db.prepare(
         "SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
             "AND NOT (kind = 'said' AND triaged != 0) " ++
-            "AND (?2 = '' OR kind != 'said' OR session = '' OR session = ?2) " ++
+            "AND (?2 = '' OR (kind != 'said' AND said_id = 0) " ++
+            "OR session = '' OR session = ?2) " ++
             "AND (state IN ('approved', 'queued', 'in_lane') " ++
             "OR (state = 'open' AND kind IN ('question', 'request', 'said', 'constraint'))) " ++
             "ORDER BY CASE " ++
@@ -1843,4 +1869,52 @@ test "backlog: block_lines_for_session omits stale said rows from older sessions
     // Unscoped block_lines still returns all untriaged said rows for project-wide callers.
     const unscoped = try block_lines(t.db, arena, "p1");
     try testing.expect(std.mem.find(u8, unscoped, "Old session chat prompt") != null);
+}
+
+test "backlog: steered said rows and their triaged children stay scoped to owning session" {
+    var t = try TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const main_a = (try add(t.db, "p1", .{
+        .kind = .said,
+        .text = "Main A steer only",
+        .state = .open,
+        .session = "s_main_a",
+        .actor = .user,
+    }, 1)).ok;
+    _ = (try add(t.db, "p1", .{
+        .kind = .said,
+        .text = "Main B steer only",
+        .state = .open,
+        .session = "s_main_b",
+        .actor = .user,
+    }, 2)).ok;
+
+    // Session-scoped keeper reads only the owning session's untriaged said rows.
+    try testing.expectEqual(@as(u32, 1), try untriaged_said_count_for_session(t.db, "p1", "s_main_a"));
+    try testing.expectEqual(@as(u32, 0), try untriaged_said_count_for_session(t.db, "p1", "yw_sub_1"));
+    const rows_a = try untriaged_said_for_session(t.db, arena, "p1", "s_main_a", LIST_MAX);
+    try testing.expectEqual(@as(usize, 1), rows_a.len);
+    try testing.expectEqual(main_a, rows_a[0].id);
+
+    // Triage Main A's said row into a linked request; other sessions and subagents must not see it.
+    const triaged = try apply_triage(
+        t.db,
+        "p1",
+        rows_a,
+        &.{.{ .said_id = main_a, .class = .request, .span = "Main A steer only" }},
+        3,
+    );
+    try testing.expectEqual(@as(usize, 1), triaged);
+
+    const block_a = try block_lines_for_session(t.db, arena, "p1", "s_main_a");
+    const block_b = try block_lines_for_session(t.db, arena, "p1", "s_main_b");
+    const block_sub = try block_lines_for_session(t.db, arena, "p1", "yw_sub_1");
+    try testing.expect(std.mem.find(u8, block_a, "Main A steer only") != null);
+    try testing.expect(std.mem.find(u8, block_b, "Main A steer only") == null);
+    try testing.expect(std.mem.find(u8, block_sub, "Main A steer only") == null);
+    try testing.expect(std.mem.find(u8, block_b, "Main B steer only") != null);
 }
