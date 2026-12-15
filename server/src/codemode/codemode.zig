@@ -33,7 +33,12 @@ const capability = @import("capability.zig");
 const lua_load = @import("../lua/load.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
+const policy_layers = @import("../policy/layers.zig");
+const help = @import("help.zig");
 const catalog_module = @import("catalog.zig");
+
+pub const Capability = policy_layers.Capability;
+pub const CapabilitySet = policy_layers.CapabilitySet;
 const harness_catalog = @import("../harness/catalog.zig");
 const file_cache = @import("../harness/file_cache.zig");
 const model_text = @import("../harness/model_text.zig");
@@ -401,6 +406,9 @@ pub const Options = struct {
     /// Optional configured MCP server namespaces supporting non-blocking pending mounts and
     /// bounded on-demand waiting when scripts access `mcp.<server>.<tool>`, `help`, or `signature`.
     mcp_namespaces: ?McpNamespaces = null,
+    /// Capabilities disabled by active access policy / OS sandbox network posture.
+    /// Empty (the default) leaves all globals, help topics, and caches unchanged.
+    disabled_caps: CapabilitySet = CapabilitySet.empty,
 };
 
 pub const McpNamespaceState = mcp_root.NamespaceState;
@@ -2906,6 +2914,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         // Mount connected MCP tools into nested `mcp.<server>.<tool>` namespace using
         // human-readable server/tool names plus snake_case aliases for hyphenated names.
         if (catalog_module.mcp_display_parts(tool.name, tool.description)) |disp| {
+            if (runner.options.disabled_caps.contains(.mcp)) continue;
             const srv_tbl = try ensure_mcp_server_table(ev, mcp_table, disp.server);
             try value.raw_set_str(&ev.o, ev.arena, srv_tbl, disp.member, f);
             if (try catalog_module.mcp_ident_alias(ev.arena, disp.member)) |alias_member| {
@@ -2955,7 +2964,9 @@ fn setup(ev: *Eval) LuaFailure!void {
             try value.raw_set_str(&ev.o, ev.arena, ev.globals, tool.name, f);
         }
     }
-    try setup_pending_mcp_namespaces(ev, runner, mcp_table);
+    if (!runner.options.disabled_caps.contains(.mcp)) {
+        try setup_pending_mcp_namespaces(ev, runner, mcp_table);
+    }
     if (has_read) try lib.set_fn(ev, ev.globals, "read", lua_unified_read);
     if (has_edit) try lib.set_fn(ev, ev.globals, "edit", lua_unified_edit);
     if (has_grep or has_find) try lib.set_fn(ev, ev.globals, "grep", lua_unified_grep);
@@ -3025,6 +3036,9 @@ fn setup(ev: *Eval) LuaFailure!void {
     try setup_agent(ev);
     try setup_http(ev);
     try entry_helpers(ev);
+    if (runner.options.disabled_caps.count() > 0) {
+        try install_disabled_capability_stubs(ev, runner.options.disabled_caps);
+    }
     try attach_global_dispatch(ev, stdlib_keys_len);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
@@ -13209,6 +13223,9 @@ fn execute_native_fast_path(
             return try ev.arena.dupe(u8, res.text);
         },
         .git_read => |gr| {
+            if (runner_of(ev).options.disabled_caps.contains(.git)) {
+                return eval.throw_at_caller(ev, try help.refusal_message(ev.arena, "git", .git));
+            }
             const git_tbl = value.raw_get_str(&ev.o, ev.globals, "git");
             if (git_tbl.kind != .table) return null;
             const verb_fn = value.raw_get_str(&ev.o, git_tbl.u.t, @tagName(gr.op));
@@ -13745,6 +13762,80 @@ fn execute_live_http(
         .status = @backingInt(fetched.status),
         .body = try body_out.toOwnedSlice(),
     };
+}
+
+fn lua_disabled_capability_stub(
+    ev: *Eval,
+    _: []const Value,
+    func: FuncId,
+) LuaFailure![]const Value {
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(func))];
+    const name = value.as_str(&ev.o, vals[0]);
+    const cap: Capability = @fromBackingInt(@as(u8, @intCast(vals[1].u.i)));
+    return eval.throw_at_caller(ev, try help.refusal_message(ev.arena, name, cap));
+}
+
+fn lua_disabled_capability_index(
+    ev: *Eval,
+    args: []const Value,
+    _: FuncId,
+) LuaFailure![]const Value {
+    return lib.ret1(ev, lib.arg(args, 0));
+}
+
+fn set_disabled_fn(ev: *Eval, name: []const u8, cap: Capability) LuaFailure!void {
+    const f = try lib.builtin(ev, name, lua_disabled_capability_stub);
+    const vals = try ev.arena.dupe(Value, &.{
+        try value.str_copy(&ev.o, ev.arena, name),
+        value.int_value(@backingInt(cap)),
+    });
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
+}
+
+fn set_disabled_namespace(ev: *Eval, name: []const u8, cap: Capability) LuaFailure!void {
+    const tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const call_fn = try lib.builtin(ev, name, lua_disabled_capability_stub);
+    const vals = try ev.arena.dupe(Value, &.{
+        try value.str_copy(&ev.o, ev.arena, name),
+        value.int_value(@backingInt(cap)),
+    });
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(call_fn.u.func))] = vals;
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__call", call_fn);
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        mt,
+        "__index",
+        try lib.builtin(ev, "__index", lua_disabled_capability_index),
+    );
+    ev.o.tables.items(.mt)[@backingInt(tbl)] = mt;
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, value.table_value(tbl));
+}
+
+fn install_disabled_capability_stubs(ev: *Eval, disabled_caps: CapabilitySet) LuaFailure!void {
+    if (disabled_caps.contains(.http)) {
+        try set_disabled_namespace(ev, "http", .http);
+    }
+    if (disabled_caps.contains(.shell)) {
+        try set_disabled_fn(ev, "run", .shell);
+        try set_disabled_fn(ev, "procs", .shell);
+    }
+    if (disabled_caps.contains(.write)) {
+        try set_disabled_fn(ev, "edit", .write);
+        try set_disabled_fn(ev, "write", .write);
+    }
+    if (disabled_caps.contains(.git)) {
+        try set_disabled_namespace(ev, "git", .git);
+    }
+    if (disabled_caps.contains(.subagent)) {
+        try set_disabled_namespace(ev, "subagent", .subagent);
+        try set_disabled_namespace(ev, "workflow", .subagent);
+    }
+    if (disabled_caps.contains(.mcp)) {
+        try set_disabled_namespace(ev, "mcp", .mcp);
+    }
 }
 
 fn attach_global_dispatch(ev: *Eval, stdlib_keys_len: usize) LuaFailure!void {
@@ -14730,6 +14821,8 @@ const HelpRequest = union(enum) {
 };
 
 fn parse_topic_list(ev: *Eval, v: Value, verb: []const u8) LuaFailure![]const topics.Topic {
+    const disabled_caps = runner_of(ev).options.disabled_caps;
+    const valid_csv = try topics.valid_names_csv(ev.arena, disabled_caps);
     var out: std.ArrayList(topics.Topic) = .empty;
     switch (v.kind) {
         .string => {
@@ -14738,7 +14831,7 @@ fn parse_topic_list(ev: *Eval, v: Value, verb: []const u8) LuaFailure![]const to
                 ev,
                 try ev.arena.print(
                     "help: unknown topic \"{s}\" for {s} (valid: {s}; or help(\"{s}\"))",
-                    .{ raw, verb, topics.VALID_NAMES_CSV, raw },
+                    .{ raw, verb, valid_csv, raw },
                 ),
             );
             try out.append(ev.arena, topic);
@@ -14750,7 +14843,7 @@ fn parse_topic_list(ev: *Eval, v: Value, verb: []const u8) LuaFailure![]const to
                     ev,
                     try ev.arena.print(
                         "help: {s} list is empty (valid topics: {s})",
-                        .{ verb, topics.VALID_NAMES_CSV },
+                        .{ verb, valid_csv },
                     ),
                 );
             }
@@ -14768,7 +14861,7 @@ fn parse_topic_list(ev: *Eval, v: Value, verb: []const u8) LuaFailure![]const to
                     ev,
                     try ev.arena.print(
                         "help: unknown topic \"{s}\" for {s} (valid: {s})",
-                        .{ raw, verb, topics.VALID_NAMES_CSV },
+                        .{ raw, verb, valid_csv },
                     ),
                 );
                 var dup = false;
@@ -14785,7 +14878,7 @@ fn parse_topic_list(ev: *Eval, v: Value, verb: []const u8) LuaFailure![]const to
             ev,
             try ev.arena.print(
                 "help: {s} expects a topic string or list of topic strings (valid: {s})",
-                .{ verb, topics.VALID_NAMES_CSV },
+                .{ verb, valid_csv },
             ),
         ),
     }
@@ -14931,6 +15024,7 @@ fn append_runner_tools_to_help_catalog(
     for (runner.tools) |tool| {
         if (!tool.listed) continue;
         if (catalog_module.mcp_display_parts(tool.name, tool.description)) |parts| {
+            if (runner.options.disabled_caps.contains(.mcp)) continue;
             const disp = try format_mcp_call_name(ev.arena, parts.server, parts.member);
             const rendered = try format_tool_help_sig(
                 ev.arena,
@@ -14981,8 +15075,17 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
 
     switch (req) {
         .load_topics => |load_req| {
+            const disabled_caps = runner.options.disabled_caps;
             var out: std.ArrayList(u8) = .empty;
             for (load_req.items, 0..) |topic, i| {
+                if (topic.capability()) |cap| {
+                    if (disabled_caps.contains(cap)) {
+                        return eval.throw_at_caller(
+                            ev,
+                            try help.topic_refusal_message(ev.arena, topic.name(), cap),
+                        );
+                    }
+                }
                 if (i > 0) try out.appendSlice(ev.arena, "\n\n");
                 const rendered = try render_topic_card(ev, runner, gpa, topic, load_req.full);
                 try out.appendSlice(ev.arena, rendered);
@@ -15047,6 +15150,7 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
             var out: std.ArrayList(u8) = .empty;
             try out.appendSlice(ev.arena, "Codemode topics (load via help{load=\"<name>\"}):\n");
             for (topics.ALL) |t| {
+                if (t.is_disabled(runner.options.disabled_caps)) continue;
                 const c = topics.card(t);
                 const tag: []const u8 = if (loaded.contains(t)) " [loaded]" else "";
                 try out.print(ev.arena, "- {s}{s}: {s}\n", .{ t.name(), tag, c.summary });
@@ -15054,12 +15158,32 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
             return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
         },
         .search => |search_req| {
+            const disabled_caps = runner.options.disabled_caps;
             const query_str = search_req.query;
             const opts = search_req.opts;
-            const mcp_diag = try resolve_mcp_for_help(ev, runner, query_str, opts.kind);
+            const mcp_diag = if (disabled_caps.contains(.mcp))
+                ""
+            else
+                try resolve_mcp_for_help(ev, runner, query_str, opts.kind);
 
             var catalog: std.ArrayList(capability_search.CapabilityEntry) = .empty;
-            try catalog.appendSlice(ev.arena, &capability_search.BUILTIN_CAPABILITIES);
+            if (disabled_caps.count() == 0) {
+                try catalog.appendSlice(ev.arena, &capability_search.BUILTIN_CAPABILITIES);
+            } else {
+                for (&capability_search.BUILTIN_CAPABILITIES) |entry| {
+                    var adjusted = entry;
+                    if (help.classify_name(entry.name)) |target| switch (target) {
+                        .capability => |cap| if (disabled_caps.contains(cap)) continue,
+                        .help => if (disabled_caps.contains(.http)) {
+                            adjusted.summary =
+                                "Fuzzy capability finder and on-demand topic loader " ++
+                                "(help{topics=true}).";
+                            adjusted.example = "text(help{topics=true})";
+                        },
+                    };
+                    try catalog.append(ev.arena, adjusted);
+                }
+            }
             try append_runner_tools_to_help_catalog(ev, runner, &catalog);
 
             const rendered = capability_search.format_help(
@@ -15089,7 +15213,7 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
             // attach its full topic card immediately so limits & recipes arrive in one call.
             if (opts.kind == null) {
                 if (topics.parse(query_str)) |topic| {
-                    if (topic != .mcp) {
+                    if (topic != .mcp and !topic.is_disabled(disabled_caps)) {
                         const card_text = try render_topic_card(ev, runner, gpa, topic, false);
                         try out.print(ev.arena, "\n\n{s}", .{card_text});
                     }

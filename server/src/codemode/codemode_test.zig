@@ -12251,3 +12251,170 @@ test "codemode resume: edit=1 preserves lines#tag and fails on wrong tag" {
     try testing.expect(!good_resumed.is_error);
     try expect_has(good_resumed.text, "ok|alpha\nBETA\ngamma\n");
 }
+test "codemode: disabled capability projection blocks globals and hides help topics" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ToolStub = struct {
+        called: usize = 0,
+
+        const tool_list = [_]Tool{
+            .{
+                .name = "read",
+                .description = "read",
+                .schema_json = "{}",
+                .effect = .read,
+                .fields = &.{"path"},
+            },
+            .{
+                .name = "edit",
+                .description = "edit",
+                .schema_json = "{}",
+                .effect = .write,
+                .fields = &.{"path"},
+            },
+            .{
+                .name = "write",
+                .description = "write",
+                .schema_json = "{}",
+                .effect = .write,
+                .fields = &.{ "path", "content" },
+            },
+            .{
+                .name = "bash",
+                .description = "bash",
+                .schema_json = "{}",
+                .effect = .process,
+                .fields = &.{"command"},
+            },
+            .{
+                .name = "mcp__github__list_issues",
+                .description = "List GitHub issues",
+                .schema_json = "{}",
+                .effect = .process,
+                .fields = &.{"repo"},
+            },
+        };
+        fn list(_: *anyopaque) []const Tool {
+            return &tool_list;
+        }
+        fn start(
+            ctx: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!CallId {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called += 1;
+            return @fromBackingInt(@intCast(self.called));
+        }
+        fn wait(_: *anyopaque, _: CallId, _: std.mem.Allocator) error{OutOfMemory}!Result {
+            return .{ .text = "ok" };
+        }
+        fn catalog(self: *@This()) catalog_module.Catalog {
+            return .{
+                .context = self,
+                .vtable = &.{ .list = list, .start = start, .wait = wait },
+            };
+        }
+    };
+
+    var stub: ToolStub = .{};
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. Disabling .http refuses help{load="http"}, omits http from topic list & help("http"),
+    //    and blocks both http{} and http.get{} in the Lua VM cleanly.
+    var no_http: codemode.CapabilitySet = .empty;
+    no_http.insert(.http);
+    const r_http = try codemode.run(gpa, arena, stub.catalog(),
+        \\local ok_load, err_load = pcall(help, {load="http"})
+        \\assert(not ok_load)
+        \\assert(tostring(err_load):find("disabled by active access policy", 1, true))
+        \\assert(tostring(err_load):find("capability: http", 1, true))
+        \\local list = help{topics=true}
+        \\assert(not list:find("- http:", 1, true))
+        \\assert(list:find("- db:", 1, true))
+        \\local h = help("http")
+        \\assert(not h:find("<codemode_topic name=\"http\"", 1, true))
+        \\assert(not h:find("http.get", 1, true))
+        \\local ok1, e1 = pcall(function() return http{url="https://example.com"} end)
+        \\local want_http = "http is disabled by active access policy (capability: http)"
+        \\assert(not ok1 and tostring(e1):find(want_http, 1, true))
+        \\local ok2, e2 = pcall(function() return http.get{url="https://example.com"} end)
+        \\assert(not ok2 and tostring(e2):find(want_http, 1, true))
+        \\return "http-disabled-ok"
+    , .{
+        .stop = &stop,
+        .io = io,
+        .disabled_caps = no_http,
+    });
+    errdefer std.debug.print("r_http err: {s}\n", .{r_http.text});
+    try testing.expect(!r_http.failed);
+    try testing.expectEqualStrings("http-disabled-ok", r_http.text);
+    try testing.expectEqual(@as(usize, 0), stub.called);
+
+    // 2. Disabling .shell, .write, .git, .subagent, .mcp blocks every surface without invoking
+    //    underlying tools, and hides their topics from help{}.
+    var all_caps: codemode.CapabilitySet = .empty;
+    for (std.enums.values(codemode.Capability)) |cap| all_caps.insert(cap);
+    const r_all = try codemode.run(gpa, arena, stub.catalog(),
+        \\local pfx = " is disabled by active access policy (capability: "
+        \\local cases = {
+        \\  { fn_ = function() return run{cmd="echo hi"} end, want = "run" .. pfx .. "shell)" },
+        \\  { fn_ = function() return procs{} end, want = "procs" .. pfx .. "shell)" },
+        \\  {
+        \\    fn_ = function() return edit{path="a.zig", lines={1,1}, replace="x"} end,
+        \\    want = "edit" .. pfx .. "write)",
+        \\  },
+        \\  {
+        \\    fn_ = function() return write{path="a.zig", content="x"} end,
+        \\    want = "write" .. pfx .. "write)",
+        \\  },
+        \\  { fn_ = function() return git{} end, want = "git" .. pfx .. "git)" },
+        \\  { fn_ = function() return git.status{} end, want = "git" .. pfx .. "git)" },
+        \\  {
+        \\    fn_ = function() return subagent.code{task="x"} end,
+        \\    want = "subagent" .. pfx .. "subagent)",
+        \\  },
+        \\  {
+        \\    fn_ = function() return workflow.start{name="x"} end,
+        \\    want = "workflow" .. pfx .. "subagent)",
+        \\  },
+        \\  {
+        \\    fn_ = function() return mcp.github.list_issues{repo="ymir"} end,
+        \\    want = "mcp" .. pfx .. "mcp)",
+        \\  },
+        \\}
+        \\for _, c in ipairs(cases) do
+        \\  local ok, err = pcall(c.fn_)
+        \\  assert(not ok, "expected refusal for: " .. c.want)
+        \\  local msg = tostring(err)
+        \\  assert(msg:find(c.want, 1, true), "got: " .. msg .. " want: " .. c.want)
+        \\end
+        \\for _, topic in ipairs({"http", "git", "subagent", "workflow", "mcp"}) do
+        \\  local ok, err = pcall(help, {load=topic})
+        \\  local msg = tostring(err)
+        \\  assert(not ok and msg:find("disabled by active access policy", 1, true), topic)
+        \\end
+        \\local list = help{topics=true}
+        \\for _, hidden in ipairs({"- http:", "- git:", "- subagent:", "- workflow:", "- mcp:"}) do
+        \\  assert(not list:find(hidden, 1, true), "hidden topic still listed: " .. hidden)
+        \\end
+        \\assert(list:find("- db:", 1, true))
+        \\assert(list:find("- expect:", 1, true))
+        \\assert(list:find("- lessons:", 1, true))
+        \\return "all-disabled-ok"
+    , .{
+        .stop = &stop,
+        .io = io,
+        .disabled_caps = all_caps,
+    });
+    errdefer std.debug.print("r_all err: {s}\n", .{r_all.text});
+    try testing.expect(!r_all.failed);
+    try testing.expectEqualStrings("all-disabled-ok", r_all.text);
+    try testing.expectEqual(@as(usize, 0), stub.called);
+}

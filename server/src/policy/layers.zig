@@ -131,6 +131,76 @@ pub const PolicySwitch = enum(u8) { off, on };
 
 /// Fallback verdict when `policy_enabled == .on` and no rule matches (`policy_default`).
 pub const PolicyDefault = enum(u8) { ask, deny };
+
+/// High-level tool and surface capability classes governed by `deny_caps` and wildcard rules.
+pub const Capability = enum(u8) {
+    /// Shell execution (`run{}`, `procs{}`, `action.Kind.exec` / `.powershell`).
+    shell,
+    /// File modifications (`edit{}`, `write{}`, `action.Kind.file_write`).
+    write,
+    /// Outbound HTTP (`http{}`, `action.Kind.net`).
+    http,
+    /// Git operations (`git.*`, `action.Kind.git`).
+    git,
+    /// Subagent and workflow delegation (`subagent.*`, `workflow.*`, `action.Kind.spawn`).
+    subagent,
+    /// External MCP tools (`mcp.*`, `action.Kind.mcp`).
+    mcp,
+
+    pub fn name(cap: Capability) []const u8 {
+        return @tagName(cap);
+    }
+
+    pub fn parse(raw: []const u8) ?Capability {
+        return std.meta.stringToEnum(Capability, raw);
+    }
+
+    /// Maps a policy `action.Kind` to its governing capability, or `null` when ungoverned.
+    pub fn from_action_kind(kind: Kind) ?Capability {
+        return switch (kind) {
+            .exec, .powershell => .shell,
+            .file_write => .write,
+            .net => .http,
+            .git => .git,
+            .spawn => .subagent,
+            .mcp => .mcp,
+            .file_read, .signal, .secret, .msg, .plan => null,
+        };
+    }
+
+    /// Wildcard-inference rule kind corresponding to each capability.
+    pub fn wildcard_kind(cap: Capability) Kind {
+        return switch (cap) {
+            .shell => .exec,
+            .write => .file_write,
+            .http => .net,
+            .git => .git,
+            .subagent => .spawn,
+            .mcp => .mcp,
+        };
+    }
+};
+
+pub const CapabilitySet = std.EnumSet(Capability);
+
+const CAP_DENY_RULES = std.EnumArray(Capability, []const u8).init(.{
+    .shell = "deny_caps shell",
+    .write = "deny_caps write",
+    .http = "deny_caps http",
+    .git = "deny_caps git",
+    .subagent = "deny_caps subagent",
+    .mcp = "deny_caps mcp",
+});
+
+const CAP_DENY_WHYS = std.EnumArray(Capability, []const u8).init(.{
+    .shell = "capability 'shell' is disabled by active access policy",
+    .write = "capability 'write' is disabled by active access policy",
+    .http = "capability 'http' is disabled by active access policy",
+    .git = "capability 'git' is disabled by active access policy",
+    .subagent = "capability 'subagent' is disabled by active access policy",
+    .mcp = "capability 'mcp' is disabled by active access policy",
+});
+
 /// Simple JSON-friendly string-array rule lists accepted inside a `policy` object alongside
 /// `rules`. Directories cover both reads and writes (`<dir>/**` when no wildcard is present).
 pub const SimpleRuleList = enum {
@@ -141,7 +211,6 @@ pub const SimpleRuleList = enum {
     allow_net,
     deny_net,
 };
-
 /// One `escalate` entry: `rule` holds its `match` pattern and its `why`.
 pub const Escalation = struct { rule: Rule, to: EscalateTo };
 
@@ -155,6 +224,10 @@ pub const Policy = struct {
     kind_ranges: std.EnumArray(Layer, std.EnumArray(Kind, Range)),
     /// The layers whose policy does not parse: they deny every action and count as narrow.
     closed: std.EnumSet(Layer),
+    /// Explicitly denied capabilities declared via `deny_caps` per parsed layer.
+    layer_deny_caps: std.EnumArray(Layer, CapabilitySet) = .initFill(.empty),
+    /// Union of `layer_deny_caps` across all active layers for O(1) fast-path enforcement.
+    deny_caps_all: CapabilitySet = .empty,
     /// Why each closed layer does not parse, in layer order.
     errors: []const []const u8,
     roots: Roots,
@@ -220,6 +293,8 @@ pub const Policy = struct {
             .ranges = builder.ranges,
             .kind_ranges = builder.kind_ranges,
             .closed = builder.closed,
+            .layer_deny_caps = builder.layer_deny_caps,
+            .deny_caps_all = builder.deny_caps_all(),
             .errors = builder.errors.items,
             .roots = roots,
             .workspace_glob = workspace_glob,
@@ -276,6 +351,71 @@ pub const Policy = struct {
         return policy.rules[range.start..][0..range.count];
     }
 
+    /// Capabilities disabled by this policy and optional OS sandbox network lockdown.
+    /// When `policy.enabled == .off` and `sandbox_net_off == false`, always returns an empty set
+    /// so default OFF-OFF incurs zero prompt or cache impact.
+    pub fn disabled_capabilities(policy: *const Policy, sandbox_net_off: bool) CapabilitySet {
+        var disabled: CapabilitySet = .empty;
+        if (sandbox_net_off) disabled.insert(.http);
+        if (policy.enabled == .off) return disabled;
+
+        disabled.setUnion(policy.deny_caps_all);
+
+        for (std.enums.values(Capability)) |cap| {
+            if (disabled.contains(cap)) continue;
+            if (policy.is_wildcard_denied(cap.wildcard_kind())) disabled.insert(cap);
+        }
+        return disabled;
+    }
+
+    fn is_wildcard_denied(policy: *const Policy, kind: Kind) bool {
+        // Narrow layers (project_shared, subagent_chain, or any closed layer) cannot be
+        // overridden by user-owned allow rules.
+        for (action.TEXT_LAYERS) |layer| {
+            const narrow = layer == .project_shared or layer == .subagent_chain or
+                policy.closed.contains(layer);
+            if (!narrow) continue;
+            if (policy.layer_has_wildcard_deny(layer, kind)) return true;
+        }
+        // User-owned layers from most local to least local: a more local allow/ask rule
+        // overrides a broader wildcard deny in a less local layer.
+        for ([_]Layer{ .session, .project_local, .global }) |layer| {
+            if (policy.closed.contains(layer)) continue;
+            if (policy.layer_has_wildcard_deny(layer, kind)) return true;
+            if (policy.layer_has_non_deny(layer, kind)) return false;
+        }
+        return false;
+    }
+
+    fn layer_has_wildcard_deny(policy: *const Policy, layer: Layer, kind: Kind) bool {
+        const range = policy.kind_ranges.getPtrConst(layer).getPtrConst(kind).*;
+        for (policy.rules[range.start..][0..range.count]) |rule| {
+            if (rule.decision == .deny and is_wildcard_pattern(kind, rule.pattern)) return true;
+        }
+        return false;
+    }
+
+    fn layer_has_non_deny(policy: *const Policy, layer: Layer, kind: Kind) bool {
+        const range = policy.kind_ranges.getPtrConst(layer).getPtrConst(kind).*;
+        for (policy.rules[range.start..][0..range.count]) |rule| {
+            if (rule.decision != .deny) return true;
+        }
+        return false;
+    }
+
+    fn deny_cap_layer(policy: *const Policy, cap: Capability) ?Layer {
+        for ([_]Layer{
+            .subagent_chain,
+            .project_shared,
+            .session,
+            .project_local,
+            .global,
+        }) |layer| {
+            if (policy.closed.contains(layer)) continue;
+            if (policy.layer_deny_caps.get(layer).contains(cap)) return layer;
+        }
+        return null;
+    }
     /// The decision on one action. No allocation: the rules and globs are ready.
     pub fn decide(policy: *const Policy, action_in: Action) Verdict {
         var buffer: [rules.TARGET_WORDS_MAX][]const u8 = undefined;
@@ -331,6 +471,15 @@ pub const Policy = struct {
             if (!narrow and rule.decision != .deny) continue;
             if (rule.decision != .allow and
                 rule.decision.stronger(result.decision)) result = rule_verdict(rule);
+        }
+        if (policy.deny_caps_all.count() > 0 and result.decision != .deny) {
+            if (policy.deny_caps_all.contains(.git) and is_git_exec(action_in)) {
+                result = deny_cap_verdict(.git, policy.deny_cap_layer(.git) orelse .global);
+            } else if (Capability.from_action_kind(action_in.kind)) |cap| {
+                if (policy.deny_caps_all.contains(cap)) {
+                    result = deny_cap_verdict(cap, policy.deny_cap_layer(cap) orelse .global);
+                }
+            }
         }
         const role = policy.role_verdict(action_in);
         if (role.decision.stronger(result.decision)) result = role;
@@ -670,9 +819,10 @@ const ParseError = std.mem.Allocator.Error || error{
     RuleNotObject,
     NoDecision,
     UnparsableRule,
+    UnknownCapability,
 };
 
-/// The rule text of `UnparsableRule`.
+/// The rule text of `UnparsableRule` or bad name of `UnknownCapability`.
 const ParseDiagnostics = struct { rule: []const u8 = "" };
 
 fn parse_failure_text(
@@ -698,6 +848,10 @@ fn failure_message(
         error.OutOfMemory => error.OutOfMemory,
         error.UnparsableRule => arena.print(
             "{s}: unparsable rule: {s}",
+            .{ name, diagnostics.rule },
+        ),
+        error.UnknownCapability => arena.print(
+            "{s}: unknown capability in deny_caps: {s}",
             .{ name, diagnostics.rule },
         ),
         else => |e| arena.print("{s} : {s}", .{ name, parse_failure_text(e) }),
@@ -757,9 +911,11 @@ pub fn subagent_chain(
     for (builder.rules.items) |*rule| {
         if (rule.decision != .allow) try chain.append(arena, rule);
     }
-    if (chain.items.len == 0) return "";
+    var chain_deny_caps = policy.deny_caps_all;
+    chain_deny_caps.setUnion(builder.layer_deny_caps.get(.subagent_chain));
+    if (chain.items.len == 0 and chain_deny_caps.count() == 0) return "";
     var out: std.Io.Writer.Allocating = .init(arena);
-    write_chain(&out.writer, arena, chain.items) catch |err| switch (err) {
+    write_chain(&out.writer, arena, chain.items, chain_deny_caps) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
     return out.written();
@@ -769,9 +925,18 @@ fn write_chain(
     writer: *std.Io.Writer,
     arena: std.mem.Allocator,
     chain: []const *const Rule,
+    deny_caps: CapabilitySet,
 ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
+    if (deny_caps.count() > 0) {
+        try json.objectField("deny_caps");
+        try json.beginArray();
+        for (std.enums.values(Capability)) |cap| {
+            if (deny_caps.contains(cap)) try json.write(cap.name());
+        }
+        try json.endArray();
+    }
     try json.objectField("rules");
     try json.beginArray();
     for (chain) |rule| {
@@ -806,6 +971,30 @@ fn rule_verdict(rule: *const Rule) Verdict {
         .why = rule.why,
         .lock = rule.lock,
     };
+}
+
+fn deny_cap_verdict(cap: Capability, layer: Layer) Verdict {
+    return .{
+        .decision = .deny,
+        .rule = CAP_DENY_RULES.get(cap),
+        .layer = layer,
+        .why = CAP_DENY_WHYS.get(cap),
+    };
+}
+
+fn is_git_exec(action_in: Action) bool {
+    if (action_in.kind != .exec) return false;
+    var words = std.mem.tokenizeAny(u8, action_in.target, " \t");
+    const program = basename(words.next() orelse return false);
+    return Program.of(program) == .git;
+}
+
+fn is_wildcard_pattern(kind: Kind, pattern: []const u8) bool {
+    const trimmed = std.mem.trim(u8, pattern, " \t");
+    if (action.is_file(kind)) {
+        return std.mem.eql(u8, trimmed, "**") or std.mem.eql(u8, trimmed, "*");
+    }
+    return std.mem.eql(u8, trimmed, "*");
 }
 
 /// `<root>/**`; empty when the root is empty.
@@ -989,11 +1178,20 @@ const Builder = struct {
     ranges: std.EnumArray(Layer, Range) = .initFill(.{}),
     kind_ranges: std.EnumArray(Layer, std.EnumArray(Kind, Range)) = .initFill(.initFill(.{})),
     closed: std.EnumSet(Layer) = .empty,
+    layer_deny_caps: std.EnumArray(Layer, CapabilitySet) = .initFill(.empty),
     errors: std.ArrayList([]const u8) = .empty,
     ask_timeout_ms: u32 = ASK_TIMEOUT_MS_DEFAULT,
     unattended: Unattended = .deny,
     escalations: std.ArrayList(Escalation) = .empty,
 
+    fn deny_caps_all(builder: *const Builder) CapabilitySet {
+        var all: CapabilitySet = .empty;
+        for (action.TEXT_LAYERS) |layer_id| {
+            if (builder.closed.contains(layer_id)) continue;
+            all.setUnion(builder.layer_deny_caps.get(layer_id));
+        }
+        return all;
+    }
     fn floor(builder: *Builder) std.mem.Allocator.Error!void {
         const start: u32 = @intCast(builder.rules.items.len);
         for (FLOOR) |entry| {
@@ -1034,6 +1232,7 @@ const Builder = struct {
         var diagnostics: ParseDiagnostics = .{};
         if (builder.parse(layer_id, text, &diagnostics)) |_| {} else |err| {
             builder.escalations.shrinkRetainingCapacity(escalations_start);
+            builder.layer_deny_caps.set(layer_id, .empty);
             const name = action.layer_name(layer_id);
             const message = try failure_message(builder.arena, name, err, diagnostics);
             builder.rules.shrinkRetainingCapacity(start);
@@ -1089,6 +1288,7 @@ const Builder = struct {
             &document,
             entries,
         );
+        try builder.parse_deny_caps(layer_id, &document, root, diagnostics);
         try builder.parse_simple_lists(layer_id, &document, root, diagnostics);
         const list = document.find(root, "rules") orelse return;
         if (document.tag(list) != .array) return;
@@ -1118,6 +1318,36 @@ const Builder = struct {
                 if (document.tag(value) == .string) why = document.string(value);
             }
             try builder.add(layer_id, decision, target, why);
+        }
+    }
+
+    /// Reads the closed-set `deny_caps` string array from `root`, rejecting unknown capability
+    /// names as layer parse errors.
+    fn parse_deny_caps(
+        builder: *Builder,
+        layer_id: Layer,
+        document: *const Document,
+        root: Index,
+        diagnostics: *ParseDiagnostics,
+    ) ParseError!void {
+        const field = document.find(root, "deny_caps") orelse return;
+        if (document.tag(field) != .array) {
+            diagnostics.rule = "deny_caps";
+            return error.UnparsableRule;
+        }
+        const count = document.len(field);
+        for (0..count) |position| {
+            const item = document.element(field, @intCast(position));
+            if (document.tag(item) != .string) {
+                diagnostics.rule = "deny_caps";
+                return error.UnparsableRule;
+            }
+            const raw = std.mem.trim(u8, document.string(item), " \t");
+            const cap = Capability.parse(raw) orelse {
+                diagnostics.rule = raw;
+                return error.UnknownCapability;
+            };
+            builder.layer_deny_caps.getPtr(layer_id).insert(cap);
         }
     }
 

@@ -2,6 +2,73 @@
 //! Text and argument order follow src/cm_lib/help.odin in the codemode reference.
 const std = @import("std");
 const prompts = @import("../prompts/codemode.zig");
+const policy_layers = @import("../policy/layers.zig");
+
+pub const Capability = policy_layers.Capability;
+pub const CapabilitySet = policy_layers.CapabilitySet;
+
+/// Closed classification for codemode global, dotted namespace, or topic root names
+/// governed by access-policy projection.
+pub const NameTarget = union(enum) {
+    capability: Capability,
+    help,
+};
+
+/// Classifies a codemode global, dotted namespace helper, or topic name at the string boundary.
+pub fn classify_name(name: []const u8) ?NameTarget {
+    const trimmed = std.mem.trim(u8, name, " \t");
+    if (trimmed.len == 0) return null;
+    const root = if (std.mem.findScalar(u8, trimmed, '.')) |dot| trimmed[0..dot] else trimmed;
+    const Root = enum { http, run, procs, edit, write, git, subagent, workflow, mcp, help };
+    return switch (std.meta.stringToEnum(Root, root) orelse return null) {
+        .http => .{ .capability = .http },
+        .run, .procs => .{ .capability = .shell },
+        .edit, .write => .{ .capability = .write },
+        .git => .{ .capability = .git },
+        .subagent, .workflow => .{ .capability = .subagent },
+        .mcp => .{ .capability = .mcp },
+        .help => .help,
+    };
+}
+
+/// Maps a codemode global, dotted namespace helper, or topic name to its governing access
+/// capability, or `null` when not restricted by any capability.
+pub fn capability_for_name(name: []const u8) ?Capability {
+    return switch (classify_name(name) orelse return null) {
+        .capability => |cap| cap,
+        .help => null,
+    };
+}
+
+pub fn is_name_disabled(name: []const u8, disabled_caps: CapabilitySet) bool {
+    if (disabled_caps.count() == 0) return false;
+    const cap = capability_for_name(name) orelse return false;
+    return disabled_caps.contains(cap);
+}
+
+/// Crisp policy error returned when a script invokes a global disabled by active access policy.
+pub fn refusal_message(
+    arena: std.mem.Allocator,
+    name: []const u8,
+    cap: Capability,
+) std.mem.Allocator.Error![]const u8 {
+    return arena.print(
+        "{s} is disabled by active access policy (capability: {s})",
+        .{ name, cap.name() },
+    );
+}
+
+/// Crisp policy error returned when a script requests a disabled topic via `help{load=...}`.
+pub fn topic_refusal_message(
+    arena: std.mem.Allocator,
+    topic: []const u8,
+    cap: Capability,
+) std.mem.Allocator.Error![]const u8 {
+    return arena.print(
+        "help: topic \"{s}\" is disabled by active access policy (capability: {s})",
+        .{ topic, cap.name() },
+    );
+}
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++

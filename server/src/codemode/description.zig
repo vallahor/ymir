@@ -8,9 +8,12 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const prompts = @import("../prompts/codemode.zig");
+const policy_layers = @import("../policy/layers.zig");
 
 /// The intro that starts every codemode description.
 pub const INTRO = prompts.DIRECT_INTRO;
+pub const Capability = policy_layers.Capability;
+pub const CapabilitySet = policy_layers.CapabilitySet;
 pub const BASH_PREFERENCE = prompts.BASH_PREFERENCE;
 pub const TS_LINE = prompts.TS_LINE;
 pub const DESC_HEAD = prompts.DESC_HEAD;
@@ -53,12 +56,17 @@ pub const Options = struct {
     commitment_available: ?bool = null,
     /// Whether the role/catalog can edit or write files. `form == .oracle` implies read-only.
     can_edit: bool = true,
+    /// Capabilities disabled by active access policy / sandbox network posture.
+    /// Empty (the default) produces byte-for-byte identical output with zero cache impact.
+    disabled_caps: CapabilitySet = CapabilitySet.empty,
 
     pub fn can_delegate(options: Options) bool {
+        if (options.disabled_caps.contains(.subagent)) return false;
         return options.subagent_available orelse options.form.plans();
     }
 
     pub fn allows_edit(options: Options) bool {
+        if (options.disabled_caps.contains(.write)) return false;
         return options.can_edit and options.form != .oracle;
     }
 };
@@ -106,7 +114,59 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         try out.appendSlice(arena, PROJECT_HEAD);
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
     }
-    return out.items;
+    if (options.disabled_caps.count() == 0) return out.items;
+    return project_disabled_direct(arena, out.items, options.disabled_caps);
+}
+fn replace_all(
+    arena: Allocator,
+    text: []const u8,
+    needle: []const u8,
+    replacement: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.find(u8, text, needle) == null) return text;
+    return std.mem.replaceOwned(u8, arena, text, needle, replacement);
+}
+
+/// Removes full lines starting with `prefix` (including their leading `\n`).
+fn remove_prefixed_line(
+    arena: Allocator,
+    text: []const u8,
+    prefix: []const u8,
+) Allocator.Error![]const u8 {
+    var cur = text;
+    while (std.mem.find(u8, cur, prefix)) |start| {
+        const line_end = std.mem.findScalarPos(u8, cur, start + 1, '\n') orelse cur.len;
+        const head = cur[0..start];
+        const tail = cur[line_end..];
+        cur = try std.mem.concat(arena, u8, &.{ head, tail });
+    }
+    return cur;
+}
+
+fn project_disabled_direct(
+    arena: Allocator,
+    rendered: []const u8,
+    disabled_caps: CapabilitySet,
+) Allocator.Error![]const u8 {
+    var out = rendered;
+    if (disabled_caps.contains(.write)) {
+        out = try replace_all(arena, out, " 1 call/known edit, <=2 multi-file.", "");
+    }
+    if (disabled_caps.contains(.http)) {
+        out = try replace_all(arena, out, "help{load=\"http\"}|", "");
+        out = try replace_all(arena, out, ", http{}, and Lua", " and Lua");
+    }
+    if (disabled_caps.contains(.git)) {
+        out = try remove_prefixed_line(arena, out, "\n- git.<verb>");
+        out = try replace_all(arena, out, "query/git/check", "query/check");
+        out = try replace_all(arena, out, "no git/cat/", "no cat/");
+    }
+    if (disabled_caps.contains(.shell)) {
+        out = try remove_prefixed_line(arena, out, "\n- run{cmd,");
+        out = try replace_all(arena, out, "procs{match?}, ", "");
+        out = try replace_all(arena, out, "/tests/run;", "/tests;");
+    }
+    return out;
 }
 
 /// The project's own notes, committed with the repo: its `codemode` lines end the description.
@@ -430,4 +490,48 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         direct_orch,
         "{task,accept={...},query|query_skip}",
     ) != null);
+}
+test "codemode description: capability projection preserves empty cache-hit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Empty CapabilitySet is byte-for-byte identical to default options across all forms.
+    for ([_]Form{ .main, .orchestrator, .subagent, .oracle }) |form| {
+        const base = try build(arena, .{ .form = form });
+        const explicit_empty = try build(arena, .{
+            .form = form,
+            .disabled_caps = CapabilitySet.empty,
+        });
+        try testing.expectEqualStrings(base, explicit_empty);
+    }
+
+    // 2. Disabling .http removes http from the direct description and shrinks it.
+    const base_main = try build(arena, .{ .form = .main });
+    var no_http: CapabilitySet = .empty;
+    no_http.insert(.http);
+    const direct_no_http = try build(arena, .{
+        .form = .main,
+        .disabled_caps = no_http,
+    });
+    try testing.expect(direct_no_http.len < base_main.len);
+    try testing.expect(std.mem.find(u8, direct_no_http, "http") == null);
+    try testing.expect(std.mem.find(u8, direct_no_http, "help(\"topic\")") != null);
+
+    // 3. Disabling .shell, .write, .git, .subagent, .mcp omits each surface and shrinks further.
+    var all_disabled: CapabilitySet = .empty;
+    for (std.enums.values(Capability)) |cap| all_disabled.insert(cap);
+    const direct_locked = try build(arena, .{
+        .form = .main,
+        .disabled_caps = all_disabled,
+    });
+    try testing.expect(direct_locked.len < direct_no_http.len);
+    try testing.expect(std.mem.find(u8, direct_locked, "help{load=\"http\"}") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "- run{") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "procs{") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "- git.<verb>") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "- edit{") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "- write{") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "subagent.") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "workflow.") == null);
 }

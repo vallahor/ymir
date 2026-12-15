@@ -2,6 +2,10 @@
 //! Pure data with enum-indexed lookups and zero runtime dependencies.
 
 const std = @import("std");
+const policy_layers = @import("../policy/layers.zig");
+
+pub const Capability = policy_layers.Capability;
+pub const CapabilitySet = policy_layers.CapabilitySet;
 
 /// Closed set of non-core codemode topic cards loadable on demand.
 pub const Topic = enum(u8) {
@@ -17,10 +21,40 @@ pub const Topic = enum(u8) {
     pub fn name(topic: Topic) []const u8 {
         return @tagName(topic);
     }
+
+    /// Governing access-policy capability for this topic, or `null` if always available.
+    pub fn capability(topic: Topic) ?Capability {
+        return switch (topic) {
+            .http => .http,
+            .mcp => .mcp,
+            .workflow, .subagent => .subagent,
+            .git => .git,
+            .db, .expect, .lessons => null,
+        };
+    }
+
+    pub fn is_disabled(topic: Topic, disabled_caps: CapabilitySet) bool {
+        const cap = topic.capability() orelse return false;
+        return disabled_caps.contains(cap);
+    }
 };
 
 pub const TopicSet = std.EnumSet(Topic);
 
+/// Comma-separated list of enabled topic names. Zero-alloc fast path when `disabled_caps` is empty.
+pub fn valid_names_csv(
+    arena: std.mem.Allocator,
+    disabled_caps: CapabilitySet,
+) std.mem.Allocator.Error![]const u8 {
+    if (disabled_caps.count() == 0) return VALID_NAMES_CSV;
+    var out: std.ArrayList(u8) = .empty;
+    for (ALL) |topic| {
+        if (topic.is_disabled(disabled_caps)) continue;
+        if (out.items.len > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, topic.name());
+    }
+    return out.items;
+}
 pub const Card = struct {
     topic: Topic,
     title: []const u8,
