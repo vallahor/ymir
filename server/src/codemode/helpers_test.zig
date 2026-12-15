@@ -6422,7 +6422,6 @@ test "help: dotted SIGNATURES resolve via signature() and WORKFLOW_GUIDE documen
         "subagent.docs",
         "subagent.review",
         "subagent.eval",
-        "subagent.integrate",
         "subagent.summarize",
         "subagent.specialist",
         "subagent.orchestrator",

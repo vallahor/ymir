@@ -424,10 +424,13 @@ pub fn validate_json(
         const query_given = list_length(object, .query) > 0;
         const handoff_given = if (string_of(object, .handoff)) |text| !is_blank(text) else false;
         const from_given = if (string_of(object, .from)) |text| !is_blank(text) else false;
-        const task_has_path = if (string_of(object, .task)) |text|
+        const task_has_path = (if (string_of(object, .task)) |text|
             task_names_repo_path(text)
         else
-            false;
+            false) or (verb == .orchestrator and if (string_of(object, .goal)) |text|
+            task_names_repo_path(text)
+        else
+            false);
         if (!query_given and !skip_given and !handoff_given and !from_given and !task_has_path) {
             return .{ .refusal = .no_query, .verb = verb, .field = "query" };
         }

@@ -112,7 +112,7 @@ ask_card: ?*ask_card_module.Card = null,
 /// The project key of the backlog in planner.db; empty: the backlog is not read.
 backlog_project: []const u8 = "",
 /// Append the deterministic handoff packet after a resume note when true.
-handoff_on_resume: bool = false,
+handoff_on_resume: bool = true,
 /// The active runner's agent handle, if wired.
 agent: ?agent_module.Agent = null,
 red_green_runtime: ?red_green_run.Runtime = null,
@@ -165,7 +165,7 @@ pub const Options = struct {
     /// Global settings file path for cross-session lock checks; null: none.
     global_settings: ?[]const u8 = null,
     /// Append the deterministic handoff packet after a resume note when true.
-    handoff_on_resume: bool = false,
+    handoff_on_resume: bool = true,
     /// Register a bell row in project.db so the host scheduler or peer sessions can wake it.
     register_bell: bool = true,
     /// Optional live settings stack for strategy resolution and subagent routes.

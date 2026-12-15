@@ -293,7 +293,7 @@ pub const PLAN_ACTIONS =
 pub const WORKFLOW_GUIDE =
     "\n\nBindings: args, subagent.<verb>{task, name?, model?, worktree?, group?, of?, " ++
     "query?, query_skip?} (verbs: code, fix, investigate, design, docs, review, eval, " ++
-    "integrate, summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
+    "summarize; subagent.start{..., kind?} also supported), wait{runs?}, " ++
     "sleep{ms}, decide{question, options?}, state.mail{}." ++
     "\nNamed lookup (name= without code/path): 1. <project>/.ymir/workflows/<name>.lua, " ++
     "2. ~/.ymir/workflows/<name>.lua, 3. built-in native workflows." ++
@@ -422,10 +422,13 @@ pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
 pub const DIRECT_DELEGATE_MAIN =
-    "\nDelegation: subagent.code|fix|investigate|design|docs{task,accept={...},query|query_skip}" ++
-    "|review{of?=}|eval{of=} (worktree; query={{clone=r.qid}} or query_skip). " ++
+    "\nDelegation: subagent.code|fix|investigate|design|docs|orchestrator" ++
+    "{task,accept={...},query|query_skip}|review{of?=}|eval{of=} (worktree). " ++
+    "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so children " ++
+    "skip re-discovery (or query_skip). " ++
     "Do not duplicate child work; review delegated code diffs before merging " ++
-    "(subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review).\n" ++
+    "(subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review). " ++
+    "Deterministic continuation/rework: handoff{of=\"<run>\"}.\n" ++
     "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
     "Pipelines: workflow.start{name|code, args?}. " ++
     "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}.\n" ++

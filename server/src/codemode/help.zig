@@ -53,12 +53,6 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
         "policy?:table, metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts an evaluation reviewer for `of`." },
-    .{ "subagent.integrate", "subagent.integrate{task:string, accept?:string[], " ++
-        "of?:string, query?:table | query_skip?:string, name?:string, model?:string, " ++
-        "effort?:string, worktree?:boolean, group?:string, " ++
-        "metadata?:table, request?:integer, strategy?:string} -> " ++
-        "{run:string, role:string, text}: starts an integrate subagent " ++
-        "(workflow verb alias for kind=\"integrate\")." },
     .{ "subagent.summarize", "subagent.summarize{of?:string, scope?:string, task?:string, " ++
         "audience?:\"user\"|\"agent\", since?:cursor|ms, name?:string, model?:string, " ++
         "effort?:string, lessons?:boolean, step?:integer, plan?:integer, " ++
@@ -560,6 +554,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "accept?:string[], checks?:table[], notes?:string, action?:\"show\"|\"list\"|\"drop\"|" ++
         "\"decide\", plan?:integer} -> {plan?, text}: creates or updates a live session plan " ++
         "(persisted in planner.db and re-injected across folds; bare call auto-outputs receipt)." },
+    .{ "ask_user", "ask_user{questions={{question, options?|kind?}} " ++
+        "(1-8 items; optional header, context, multi, allow_other, recommendation, min, " ++
+        "max, unit; kind: \"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"; " ++
+        "options: {label, description?, recommended?, preview?}[] or string[])} -> " ++
+        "string (or {text, metadata?, navigation?} with structured=true): asks the user " ++
+        "structured questions." },
     .{ "skill", "skill{load?:string | drop?:string | select?:string | deselect?:string} -> " ++
         "string: call bare as skill{load=\"name\"} (auto-outputs status & injects skill text " ++
         "when not already loaded; warns if already loaded; raises on missing/unreadable file; " ++
@@ -1539,6 +1539,10 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
         "plan",
         "[{\"mode\":\"data\",\"optional\":[\"plan\",\"starts\"]," ++
             "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "ask_user",
+        TOOL_RETURNS_JSON,
     },
     .{
         "skill",

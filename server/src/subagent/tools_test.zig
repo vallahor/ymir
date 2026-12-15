@@ -858,7 +858,14 @@ test "subagents tools: subagent.orchestrator starts an orchestrator run with rol
     try testing.expectEqual(run_module.Role.orchestrator, rig.scheduler.actor.get(1).role);
 
     // Non-main/non-workflow callers are refused.
-    for ([_]run_module.Role{ .orchestrator, .oracle, .subagent, .consultant }) |role| {
+    for ([_]run_module.Role{
+        .orchestrator,
+        .oracle,
+        .subagent,
+        .reviewer,
+        .specialist,
+        .consultant,
+    }) |role| {
         rig.coordinator.caller.role = role;
         const refused = try rig.go(
             "return select(2, pcall(subagent.orchestrator, {task='x', query_skip='no files'}))",
@@ -867,6 +874,24 @@ test "subagents tools: subagent.orchestrator starts an orchestrator run with rol
         try testing.expect(std.mem.find(u8, refused.text, want_err) != null);
     }
     try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
+}
+
+test "subagents tools: subagent.orchestrator accepts label, strategy, and goal repo path" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    // `goal` naming a repo path satisfies scout check without query_skip; `label` maps to `name`
+    // and `strategy` is validated and stripped before strict StartArgs parsing.
+    const started = try rig.go(
+        "return subagent.orchestrator{goal='coordinate server/src/subagent/tools.zig', " ++
+            "label='orch-label', strategy='default'}",
+    );
+    try testing.expect(!started.failed);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+    const run = rig.scheduler.actor.get(0);
+    try testing.expectEqual(run_module.Role.orchestrator, run.role);
+    try testing.expectEqualStrings("orch-label", run.name);
 }
 
 test "subagents tools: coordination tools are strict: misspelt taken, missing required fails" {

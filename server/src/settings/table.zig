@@ -618,7 +618,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         },
         .handoff_on_resume = .{
             .kind = .boolean,
-            .default = "false",
+            .default = "true",
             .layers = ALL,
             .effect = "Append the deterministic handoff packet after the resume note when " ++
                 "resuming a subagent run.",

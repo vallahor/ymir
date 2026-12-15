@@ -149,13 +149,18 @@ pub fn card(topic: Topic) Card {
             \\  workflow.run{code|path|name, args?, idempotency_key?} -> {run, text}
             \\  workflow.resume{ref} -> {run, text}
             \\  workflow.patch{run, code} -> {run, text}
+            \\Native workflows (name=):
+            \\  plain, solo, lane, lane_merge, review, review_panel, finding, finding_fan,
+            \\  design, docs, integrate
             \\Limits & rules:
             \\  - Use workflow.start for multi-step/fan-out; use subagent.<verb>{} for one slice.
+            \\  - lane and lane_merge always run an independent reviewer by default.
             \\  - File path must stay inside the workspace (64 KiB cap).
             \\  - Completion arrives as pushed mail (no polling; in-script:
             \\    local m, why = wait{mail=true} -> str | nil, why).
             \\Recipe:
-            \\  local w = workflow.start{name="code_review", args={base="main"}}
+            \\  local w = workflow.start{name="lane",
+            \\    args={task="fix src/foo.zig", accept={"zig build check"}}}
             \\  text(w.text)
             ,
         },
@@ -167,16 +172,22 @@ pub fn card(topic: Topic) Card {
             \\Signature:
             \\  subagent.code|fix|investigate|design|docs{task, accept={...}, query|query_skip,
             \\    name?, model?, effort?, worktree?, request?}
+            \\  subagent.orchestrator{task|goal, accept?, query|query_skip, name?, model?, effort?}
             \\  subagent.fix{issue="#42"|pr="#88", task?, accept?}
-            \\  subagent.review|eval{of="<run_id>", task?, accept?}
+            \\  subagent.review{of="<run_id>", task?}
+            \\  subagent.eval{of="<run_id>", task?, accept?}
+            \\  subagent.handoff{id} / handoff{of="<run>"}
+            \\  subagent.cleanup{ids?|filters?, dry?, expect?, discard?}
             \\  Manage: subagent.list{}, .status{id?}, .wait{ids}, .msg{to, text}, .cancel{id}
             \\Returns: {run, role, text}
             \\Rules:
             \\  - Use verb subcalls only (never bare subagent{}).
-            \\  - Pass query={{clone=r.qid}} or name target paths in task so children are grounded.
+            \\  - Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so children
+            \\    start grounded (or name target paths in task).
             \\  - Never poll children; completions arrive as pushed mail
             \\    (in-script: local m, why = wait{mail=true} -> str | nil, why).
             \\Recipe:
+            \\  local g = grep{pattern="target", path="src", regex=false}
             \\  local s = subagent.code{task="fix src/foo.zig", query={{clone=g.qid}},
             \\    accept={"zig build check"}}; text(s.text)
             ,

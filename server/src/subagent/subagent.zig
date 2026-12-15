@@ -314,6 +314,26 @@ pub fn decode_subagent_orchestrator(
     if (try input_check.validate_json(arena, .orchestrator, obj.*, .{})) |refusal| {
         return .{ .refused = try input_check.refusal_text(arena, refusal) };
     }
+    if (obj.get("strategy")) |strat_val| {
+        if (strat_val != .null) {
+            _ = strategy.StrategyRef.parse(strat_val.string) catch {
+                return .{
+                    .refused = "subagent: strategy must be a non-empty name or file:<path>",
+                };
+            };
+        }
+        _ = obj.orderedRemove("strategy");
+    }
+    if (obj.get("label")) |lbl| {
+        if (lbl == .string and !input_check.is_blank(lbl.string)) {
+            const has_name = if (obj.get("name")) |n|
+                n == .string and !input_check.is_blank(n.string)
+            else
+                false;
+            if (!has_name) try obj.put(arena, "name", lbl);
+        }
+        _ = obj.orderedRemove("label");
+    }
     if (obj.get("task") == null) {
         if (obj.get("goal")) |goal| {
             if (goal == .string) {
