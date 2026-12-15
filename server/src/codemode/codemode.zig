@@ -15350,6 +15350,7 @@ test {
     _ = @import("unified_grep.zig");
     _ = @import("unified_read.zig");
     _ = @import("run_dispatch.zig");
+    _ = @import("capability.zig");
     _ = @import("capability_search.zig");
     _ = @import("http_egress.zig");
     _ = @import("wait_loop.zig");

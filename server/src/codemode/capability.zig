@@ -187,11 +187,11 @@ pub fn tool_refusal(
         .object => |map| map,
         else => null,
     } else null;
-    var checked = false;
+    var has_path = false;
     if (object) |map| {
         if (map.get("path")) |value| switch (value) {
             .string => |path| if (path.len > 0) {
-                checked = true;
+                has_path = true;
                 const line = try check(arena, profile, op, path);
                 if (line.len > 0) return line;
             },
@@ -200,7 +200,6 @@ pub fn tool_refusal(
         if (map.get("paths")) |value| switch (value) {
             .array => |array| for (array.items) |item| switch (item) {
                 .string => |path| if (path.len > 0) {
-                    checked = true;
                     const line = try check(arena, profile, op, path);
                     if (line.len > 0) return line;
                 },
@@ -210,7 +209,7 @@ pub fn tool_refusal(
         };
     }
     // A read or search with no path reads the project root.
-    if (op == .read and !checked) {
+    if (op == .read and !has_path) {
         const line = try check(arena, profile, op, ".");
         if (line.len > 0) return line;
     }
@@ -478,6 +477,8 @@ test "capability: malformed extra fields or empty paths cannot bypass tool_refus
         .{ .kind = .find, .args = "{\"paths\":[\"\"]}" },
         .{ .kind = .read, .args = "{\"path\":\"src/a.zig\",\"path\":\"private/key.pem\"}" },
         .{ .kind = .ls, .args = "not-json" },
+        .{ .kind = .read, .args = "{\"paths\":[\"/repo/src\"]}" },
+        .{ .kind = .ls, .args = "{\"path\":\"\",\"paths\":[\"/repo/src\"]}" },
     };
     for (empty_reads) |case| {
         errdefer std.debug.print("allowed: {t} {s}\n", .{ case.kind, case.args });
