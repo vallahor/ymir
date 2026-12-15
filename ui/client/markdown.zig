@@ -43,9 +43,7 @@ pub const Lines = struct {
                 if (lines.table_columns > 0) {
                     const trimmed = std.mem.trim(u8, line_bytes, " \t\r");
                     if (trimmed.len > 0 and
-                        !is_fence(line_bytes) and
-                        heading_of(line_bytes) == null and
-                        !is_rule(line_bytes) and
+                        !is_table_interrupter(line_bytes) and
                         scan_table_pipes(trimmed).has_pipe)
                     {
                         return .{ .kind = .table_body, .start = start, .len = @intCast(len) };
@@ -53,10 +51,7 @@ pub const Lines = struct {
                     lines.table_columns = 0;
                     lines.table_aligns = @splat(.left);
                 }
-                if (!is_fence(line_bytes) and
-                    heading_of(line_bytes) == null and
-                    !is_rule(line_bytes))
-                {
+                if (!is_table_interrupter(line_bytes)) {
                     const cells = table_cells(line_bytes);
                     if (cells.count > 0) {
                         const tail = lines.text[lines.position..];
@@ -119,6 +114,20 @@ pub fn is_fence(line: []const u8) bool {
     while (index < line.len and index < 3 and line[index] == ' ') index += 1;
     const ticks = line[index..];
     return ticks.len >= 3 and std.mem.startsWith(u8, ticks, "```");
+}
+
+fn is_blockquote_line(line: []const u8) bool {
+    var index: usize = 0;
+    while (index < line.len and index < 3 and line[index] == ' ') index += 1;
+    return index < line.len and line[index] == '>';
+}
+
+fn is_table_interrupter(line: []const u8) bool {
+    return is_fence(line) or
+        heading_of(line) != null or
+        is_rule(line) or
+        list_item_of(line) != null or
+        is_blockquote_line(line);
 }
 
 fn is_rule(line: []const u8) bool {
@@ -1856,6 +1865,12 @@ test "markdown: ragged GFM table rows pad missing cells and drop excess cells" {
         "# Heading | Not a row\n" ++
         "| A | B |\n" ++
         "|---|---|\n" ++
+        "- list | not a row\n" ++
+        "| C | D |\n" ++
+        "|---|---|\n" ++
+        "> quote | not a row\n" ++
+        "| E | F |\n" ++
+        "|---|---|\n" ++
         "```zig\n" ++
         "const x = 1 | 2;\n" ++
         "```";
@@ -1866,6 +1881,10 @@ test "markdown: ragged GFM table rows pad missing cells and drop excess cells" {
         .{ .table_body, "two | cols" },
         .{ .heading, "# Heading | Not a row" },
         .{ .table_head, "| A | B |" },
+        .{ .list, "- list | not a row" },
+        .{ .table_head, "| C | D |" },
+        .{ .quote, "> quote | not a row" },
+        .{ .table_head, "| E | F |" },
         .{ .fence, "```zig" },
         .{ .code, "const x = 1 | 2;" },
         .{ .fence, "```" },

@@ -377,6 +377,7 @@ pub const Line = struct {
     cell_width: f32 = 0,
     /// A table row in pixels: the lines of its tallest wrapped cell.
     table_lines: u16 = 0,
+    table_columns: u8 = 0,
     /// Source offset of the opening fence or the table header.
     block_start: u32 = 0,
     rich: union(enum) {
@@ -3847,6 +3848,7 @@ pub const View = struct {
         var image_runs: [BUBBLE_RUNS_MAX]text_wrap.Run = undefined;
         var block_start: u32 = 0;
         var cell_width: f32 = 0;
+        var table_columns: u8 = 0;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         // A sent context block does not show: its markers are chips in the prose.
@@ -3965,6 +3967,7 @@ pub const View = struct {
                     if (line.kind == .table_head) {
                         base.kind = .table_head;
                         const cells = markdown.table_cells(part);
+                        table_columns = cells.count;
                         block_start = line.start;
                         var grid: Grid = .{};
                         var widest: f32 = 0;
@@ -3977,7 +3980,7 @@ pub const View = struct {
                         for (0..LINES_MAX) |_| {
                             const next = scan.next() orelse break;
                             if (next.kind != .table_body) break;
-                            const values = markdown.table_cells(scan.bytes(next));
+                            const values = markdown.table_cells_for(scan.bytes(next), cells.count);
                             if (layout.pixel_scale > 0) {
                                 grid.measure(&values, layout, false);
                             } else {
@@ -3998,6 +4001,7 @@ pub const View = struct {
                     } else base.kind = .table_body;
                     base.block_start = block_start;
                     base.cell_width = cell_width;
+                    base.table_columns = table_columns;
                     const grid_key: BlockKey = .{ .row = row.index, .start = block_start };
                     if (layout.pixel_scale > 0) if (view.grids.getPtr(grid_key)) |grid| {
                         grid.last_use = view.next_cache_tick();
@@ -4177,7 +4181,7 @@ pub const View = struct {
         part: []const u8,
         head: bool,
     ) Allocator.Error!u16 {
-        const cells = markdown.table_cells(part);
+        const cells = markdown.table_cells_for(part, grid.columns);
         var tallest: usize = 1;
         for (cells.values[0..cells.count], 0..) |cell, column| {
             try view.wrap_cell(gpa, layout, grid, column, clip(cell), head);
@@ -8104,9 +8108,9 @@ const Grid = struct {
     widths: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
     /// Each column's widest unbreakable part (a word or an inline chip).
     minimums: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
+    columns: u8 = 0,
     total: f32 = 0,
     last_use: u64 = 0,
-
     fn measure(grid: *Grid, cells: *const markdown.TableCells, layout: Layout, head: bool) void {
         var buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
         const role: ymui.metrics.TextRole = if (head) .bold else .ui;
@@ -8127,6 +8131,7 @@ const Grid = struct {
     /// rest in proportion to what it needs more to be natural; when the minimums do not fit
     /// either, each column gets a share in proportion to its minimum.
     fn fit(grid: *Grid, count: u8, width: f32) void {
+        grid.columns = count;
         const widths = grid.widths[0..count];
         const minimums = grid.minimums[0..count];
         var natural: f32 = 0;
@@ -8253,7 +8258,7 @@ fn draw_grid(
             for (0..LINES_MAX) |_| {
                 const next = lines.next() orelse break;
                 if (next.kind != .table_body) break;
-                const values = markdown.table_cells(lines.bytes(next));
+                const values = markdown.table_cells_for(lines.bytes(next), head_cells.count);
                 rebuilt.measure(&values, layout, false);
             }
             rebuilt.fit(head_cells.count, layout.width);
@@ -8262,7 +8267,7 @@ fn draw_grid(
         try view.put_grid(gpa, key, rebuilt);
         break :blk rebuilt;
     };
-    const columns = markdown.table_cells(part_of(initial, row)).count;
+    const columns = if (grid.columns > 0) grid.columns else initial.table_columns;
     const rev = view.rows.items[row.index].revision;
     const scale = rich_scale(ctx);
     var stop = first + 1;
@@ -8290,7 +8295,7 @@ fn draw_grid(
         var line_box = try tree.begin(ctx, div().key(i).h(.{ .fixed = pitch }));
         defer line_box.end(ctx);
         const head = i == first and initial.kind == .table_head;
-        const cells = markdown.table_cells(part_of(view.line_at(@intCast(i)), row));
+        const cells = markdown.table_cells_for(part_of(view.line_at(@intCast(i)), row), columns);
         for (cells.values[0..cells.count], 0..) |cell, j| {
             const column = try ctx.make_id(@src(), .{ .number = j });
             var cell_box = try line_box.begin(ctx, div().with_id(column)
@@ -9602,7 +9607,10 @@ fn draw_line(
             try tree.lower(ctx, small_text(language, .muted));
         },
         .table_head, .table_body => {
-            const cells = markdown.table_cells(part);
+            const cells = if (line.table_columns > 0)
+                markdown.table_cells_for(part, line.table_columns)
+            else
+                markdown.table_cells(part);
             for (cells.values[0..cells.count], 0..) |cell, i| {
                 const fill: ColorToken = if (line.kind == .table_head) .raised else .none;
                 const cell_box = try tree.begin(ctx, div().key(@intCast(i))

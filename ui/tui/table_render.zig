@@ -65,7 +65,8 @@ pub fn solve_column_widths(natural: []const u16, avail_w: u16, out: []u16) bool 
     assert(out.len >= cols);
 
     const overhead: u16 = @intCast(3 * cols + 1);
-    const inner_w: u16 = avail_w -| overhead;
+    if (avail_w < overhead) return false;
+    const inner_w: u16 = avail_w - overhead;
 
     var sum_natural: u32 = 0;
     for (natural) |w| sum_natural += w;
@@ -73,7 +74,6 @@ pub fn solve_column_widths(natural: []const u16, avail_w: u16, out: []u16) bool 
         @memcpy(out[0..cols], natural);
         return true;
     }
-
     if (inner_w < cols * MIN_COL_WIDTH) return false;
 
     var locked: [markdown.TABLE_COLUMNS_MAX]bool = @splat(false);
@@ -107,9 +107,10 @@ pub fn solve_column_widths(natural: []const u16, avail_w: u16, out: []u16) bool 
         if (sum_unlocked == 0) break;
 
         var clamped_any = false;
+        const iter_budget: u64 = remaining_budget;
         for (natural, 0..) |nat, c| {
             if (locked[c]) continue;
-            const share: u64 = (@as(u64, remaining_budget) * @as(u64, nat)) / sum_unlocked;
+            const share: u64 = (iter_budget * @as(u64, nat)) / sum_unlocked;
             if (share < MIN_COL_WIDTH) {
                 out[c] = MIN_COL_WIDTH;
                 locked[c] = true;
@@ -183,6 +184,8 @@ pub fn draw(
             overflow_rows += 1;
         }
     }
+
+    if (lines.width == 0) return;
 
     const gpa = lines.output.allocator;
     var pool: StyledPool = .{};
@@ -542,8 +545,9 @@ fn draw_stacked(
     avail_w: u16,
     prose_style: Style,
 ) !void {
+    if (lines.width == 0 or avail_w == 0) return;
     const gpa = lines.output.allocator;
-    const card_w: u16 = @max(@as(u16, 1), avail_w);
+    const card_w: u16 = avail_w;
     const border_style: Style = .{ .fg = lines.palette.border };
     const label_style: Style = .{ .fg = lines.palette.strong, .mods = .{ .bold = true } };
     const colon_style: Style = .{ .fg = lines.palette.muted };
@@ -623,21 +627,27 @@ fn draw_stacked(
                 }
             } else {
                 // Header label alone fills the narrow viewport: put header then indented value.
-                wrap_buf.clearRetainingCapacity();
-                try wrap_cell_slices(gpa, h_bytes, card_w -| 1, lines.method, &wrap_buf);
-                const h_plain: Screen.StyledText = .{
-                    .bytes = h_bytes,
-                    .plain = label_style,
-                };
-                for (wrap_buf.items, 0..) |slice, idx| {
-                    if (margin > 0) try lines.put_spaces(margin, .{});
-                    _ = try put_cell_slice(
-                        lines,
-                        h_plain.slice(slice.start, slice.end),
-                        card_w -| 1,
-                    );
-                    if (idx + 1 == wrap_buf.items.len) try lines.put(":", colon_style, false);
-                    try lines.newline();
+                const has_colon = card_w >= 2;
+                const head_w: u16 = if (has_colon) card_w - 1 else card_w;
+                if (h_bytes.len > 0 or has_colon) {
+                    wrap_buf.clearRetainingCapacity();
+                    try wrap_cell_slices(gpa, h_bytes, head_w, lines.method, &wrap_buf);
+                    const h_plain: Screen.StyledText = .{
+                        .bytes = h_bytes,
+                        .plain = label_style,
+                    };
+                    for (wrap_buf.items, 0..) |slice, idx| {
+                        if (margin > 0) try lines.put_spaces(margin, .{});
+                        _ = try put_cell_slice(
+                            lines,
+                            h_plain.slice(slice.start, slice.end),
+                            head_w,
+                        );
+                        if (has_colon and idx + 1 == wrap_buf.items.len) {
+                            try lines.put(":", colon_style, false);
+                        }
+                        try lines.newline();
+                    }
                 }
                 if (v_bytes.len > 0) {
                     wrap_buf.clearRetainingCapacity();
@@ -667,7 +677,8 @@ fn put_cell_slice(
     for (0..styled.bytes.len) |_| {
         const offset = seg.position;
         const grapheme = seg.next() orelse break;
-        if (col + grapheme.width > max_w) break;
+        if (@as(u32, col) + grapheme.width > max_w) break;
+        if (@as(u32, lines.column) + grapheme.width > lines.width) break;
         const style = if (styled.styles.len == 0) styled.plain else styled.styles[offset];
         const url = styled.link_at(offset);
         try lines.apply_link(url);
@@ -1146,4 +1157,133 @@ test "table_render: TABLE_ROWS_MAX cap emits muted overflow footer and keeps tra
     const raw_output = lines.output.writer.buffered();
     try testing.expect(std.mem.find(u8, raw_output, "… (+4 more rows)") != null);
     try testing.expect(std.mem.find(u8, raw_output, "Trailing line") != null);
+}
+
+test "table_render: solve_column_widths edge cases" {
+    // Pass 2 water-filling snapshot: {6,6,6,20} with avail_w=32 (overhead=13, inner_w=19)
+    // locks cols 0..2 at 4 and gives col 3 the remaining 7 cols instead of crushing it to 4.
+    {
+        var out: [4]u16 = @splat(0);
+        const nat = [_]u16{ 6, 6, 6, 20 };
+        try testing.expect(solve_column_widths(&nat, 32, &out));
+        try testing.expectEqualSlices(u16, &.{ 4, 4, 4, 7 }, &out);
+    }
+
+    // Zero/under-overhead viewports must return false even when natural widths sum to 0.
+    {
+        var out: [2]u16 = @splat(0);
+        const zeros = [_]u16{ 0, 0 };
+        try testing.expect(!solve_column_widths(&zeros, 0, &out));
+        try testing.expect(!solve_column_widths(&zeros, 1, &out));
+        try testing.expect(!solve_column_widths(&zeros, 6, &out));
+        try testing.expect(solve_column_widths(&zeros, 7, &out));
+    }
+
+    // Single column edge cases: overhead = 4.
+    {
+        var out: [1]u16 = @splat(0);
+        const nat = [_]u16{10};
+        try testing.expect(solve_column_widths(&nat, 14, &out));
+        try testing.expectEqual(@as(u16, 10), out[0]);
+        try testing.expect(solve_column_widths(&nat, 8, &out));
+        try testing.expectEqual(@as(u16, 4), out[0]);
+        try testing.expect(!solve_column_widths(&nat, 7, &out));
+    }
+
+    // Max 16 columns: overhead = 49, minimum inner_w = 64 -> avail_w >= 113.
+    {
+        var out: [markdown.TABLE_COLUMNS_MAX]u16 = @splat(0);
+        const nat: [markdown.TABLE_COLUMNS_MAX]u16 = @splat(10);
+        try testing.expect(!solve_column_widths(&nat, 112, &out));
+        try testing.expect(solve_column_widths(&nat, 113, &out));
+        for (out) |w| try testing.expectEqual(@as(u16, 4), w);
+    }
+}
+
+test "table_render: width 0 and 1 viewports and long unbreakable words" {
+    const gpa = testing.allocator;
+    const pal = theme.palette(.targino);
+    const prose: Style = .{ .fg = pal.text };
+
+    // Width 0: consumes the table without emitting cells, leaving trailing text intact.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const src = "| A | B |\n|---|---|\n| 1 | 2 |\nAfter";
+        var lines = Screen.Lines.init(arena, 0, .grapheme_cluster, .truecolor, pal);
+        var content = markdown.Lines.init(src, true);
+        var saw_after = false;
+        while (content.next()) |line| {
+            switch (line.kind) {
+                .table_head => try draw(&lines, &content, line, prose),
+                .table_body => return error.UnconsumedTableBody,
+                else => {
+                    if (std.mem.eql(u8, content.bytes(line), "After")) saw_after = true;
+                },
+            }
+        }
+        try testing.expect(saw_after);
+        try testing.expectEqual(@as(usize, 0), lines.cells.items.len);
+        try testing.expectEqual(@as(usize, 0), lines.lines.items.len);
+    }
+
+    // Width 1: stacked card emits 1-char header/value slices without blank lines or lone ':'.
+    // Width 1 (`cols = 2`, so `lines.width = cols - 1 = 1`): stacked card emits 1-char
+    // header/value slices without blank lines, lone ':', or cells at x >= 1.
+    {
+        const src = "| Ab | Xy |\n|---|---|\n| 12 | 中 |";
+        var cap = try render_markdown_to_grid(gpa, src, 2, 40);
+        defer cap.deinit(gpa);
+        try testing.expect(cap.line_count >= 5);
+        var saw_a = false;
+        var saw_b = false;
+        var saw_1 = false;
+        for (0..cap.line_count - 1) |y| {
+            const row = try cap.row_string(gpa, @intCast(y));
+            defer gpa.free(row);
+            try testing.expect(!std.mem.eql(u8, row, ":"));
+            try testing.expectEqual(@as(u21, ' '), cap.cell_cp(1, @intCast(y)));
+            if (std.mem.eql(u8, row, "A")) saw_a = true;
+            if (std.mem.eql(u8, row, "b")) saw_b = true;
+            if (std.mem.eql(u8, row, "1")) saw_1 = true;
+        }
+        try testing.expect(saw_a and saw_b and saw_1);
+        // Header lines for "Ab" must not produce blank lines before value lines.
+        const r0 = try cap.row_string(gpa, 0);
+        defer gpa.free(r0);
+        const r1 = try cap.row_string(gpa, 1);
+        defer gpa.free(r1);
+        try testing.expectEqualStrings("A", r0);
+        try testing.expectEqualStrings("b", r1);
+    }
+
+    // Long unbreakable word wraps cleanly inside narrow grid column without shifting borders.
+    {
+        const src =
+            "| Key | Token |\n" ++
+            "|---|---|\n" ++
+            "| k | abcdefghijklmnopqrstuvwxyz0123456789 |\n";
+        var cap = try render_markdown_to_grid(gpa, src, 30, 20);
+        defer cap.deinit(gpa);
+        const top = try cap.row_string(gpa, 0);
+        defer gpa.free(top);
+        try testing.expect(std.mem.startsWith(u8, top, "  ┌"));
+        try testing.expect(cap.line_count >= 7);
+        // Every body/header row keeps the exact same '│' column x-positions.
+        var bar_xs: [3]u16 = undefined;
+        var bar_n: usize = 0;
+        for (0..30) |x| {
+            if (cap.cell_cp(@intCast(x), 1) == '│') {
+                bar_xs[bar_n] = @intCast(x);
+                bar_n += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 3), bar_n);
+        for (3..cap.line_count - 2) |y| {
+            for (bar_xs) |bx| {
+                try testing.expectEqual(@as(u21, '│'), cap.cell_cp(bx, @intCast(y)));
+            }
+        }
+    }
 }
