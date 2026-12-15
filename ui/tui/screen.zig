@@ -139,6 +139,7 @@ const Lines = struct {
     last_raw_style: Style = .{},
     active_link: []const u8 = "",
     width: u16,
+    right_pad: u16 = 0,
     column: u16 = 0,
     key: Key = .{ .item = 0, .part = 0 },
     fn init(
@@ -166,6 +167,7 @@ const Lines = struct {
         lines.style = .{};
         lines.last_raw_style = .{};
         lines.active_link = "";
+        lines.right_pad = 0;
         lines.column = 0;
     }
 
@@ -355,16 +357,17 @@ const Lines = struct {
                 wrap_bg,
             );
         }
+        const wrap_width = lines.width -| lines.right_pad;
         var segmenter: cells.Segmenter = .{ .text = text.bytes, .method = lines.method };
         for (0..text.bytes.len) |_| {
             const offset = segmenter.position;
             const grapheme = segmenter.next() orelse break;
             const effective_indent = indent orelse 0;
-            if (grapheme.width > lines.width -| effective_indent) {
+            if (grapheme.width > wrap_width -| effective_indent) {
                 if (indent == null) break;
                 continue;
             }
-            if (lines.column + grapheme.width > lines.width) {
+            if (lines.column + grapheme.width > wrap_width) {
                 const target_indent = indent orelse break;
                 try lines.wrap_newline(target_indent, wrap_prefix, wrap_prefix_style, wrap_bg);
             }
@@ -387,14 +390,15 @@ const Lines = struct {
         wrap_bg: Color,
     ) !void {
         const arena = lines.output.allocator;
+        const wrap_width = lines.width -| lines.right_pad;
         var pos: usize = 0;
         while (pos < bytes.len) {
-            if (lines.column >= lines.width) {
+            if (lines.column >= wrap_width) {
                 const target_indent = indent orelse break;
-                if (target_indent >= lines.width) break;
+                if (target_indent >= wrap_width) break;
                 try lines.wrap_newline(target_indent, wrap_prefix, wrap_prefix_style, wrap_bg);
             }
-            const avail: usize = lines.width -| lines.column;
+            const avail: usize = wrap_width -| lines.column;
             if (avail == 0) break;
             const line_end = @min(bytes.len, pos + avail);
             try lines.cells.ensureUnusedCapacity(arena, line_end - pos);
@@ -496,7 +500,8 @@ const Lines = struct {
         wrap_prefix_style: Style,
         wrap_bg: Color,
     ) !void {
-        assert(indent <= lines.width);
+        const wrap_width = lines.width -| lines.right_pad;
+        assert(indent <= wrap_width);
         assert(text.styles.len == 0 or text.styles.len == text.bytes.len);
         var end: usize = 0;
         for (0..text.bytes.len) |_| {
@@ -507,7 +512,7 @@ const Lines = struct {
             const stop = start + (std.mem.findAny(u8, word, " \t") orelse word.len);
             const word_width = lines.measure(text.bytes[start..stop]);
             const spaces_width = lines.measure(text.bytes[end..start]);
-            if (spaces_width + word_width > lines.width -| lines.column) {
+            if (spaces_width + word_width > wrap_width -| lines.column) {
                 if (lines.column > indent) {
                     try lines.wrap_newline(indent, wrap_prefix, wrap_prefix_style, wrap_bg);
                 }
@@ -1300,7 +1305,7 @@ fn layout_chat(
     // Measure the rows from the end: the rows above the start would not show.
     var measure = Lines.init(arena, lines.width, lines.method, lines.depth, lines.palette);
     var staging: FrameStaging = .{};
-    const lines_max = lines_wanted + SCROLLBACK_LINES_MAX;
+    const lines_max = lines_wanted +| SCROLLBACK_LINES_MAX;
     var start = count;
     var measured: u32 = 0;
     var next_kind: ?wire.ItemKind = null;
@@ -1963,11 +1968,14 @@ fn parse_bash_exit_code(output: []const u8) ?u32 {
 /// Clips `text` in the middle with `…` so its display width fits within `max_cols`.
 fn clip_middle(lines: *const Lines, text: []const u8, max_cols: u16, buf: *[512]u8) []const u8 {
     if (max_cols == 0) return "";
-    if (lines.measure(text) <= max_cols) return text;
+    const full_width = cells.display_width_capped(text, lines.method, @as(u32, max_cols) + 1);
+    if (full_width <= max_cols) return text;
     if (max_cols <= 2) return "…";
     const keep_cols = max_cols - 1;
     const head_cols = keep_cols / 2;
     const tail_cols = keep_cols - head_cols;
+    const ellipsis_len = "…".len;
+    const head_byte_cap = (buf.len - ellipsis_len) / 2;
 
     var head_end: usize = 0;
     var used_head: u16 = 0;
@@ -1975,30 +1983,31 @@ fn clip_middle(lines: *const Lines, text: []const u8, max_cols: u16, buf: *[512]
     for (0..text.len) |_| {
         const g = seg.next() orelse break;
         if (used_head + g.width > head_cols) break;
+        if (seg.position > head_byte_cap) break;
         used_head += g.width;
         head_end = seg.position;
     }
 
-    var starts: [512]usize = undefined;
-    var widths: [512]u8 = undefined;
-    var g_count: usize = 0;
-    var seg2: cells.Segmenter = .{ .text = text, .method = lines.method };
-    for (0..text.len) |_| {
-        const start_pos = seg2.position;
+    const ring_cap = 512;
+    var starts: [ring_cap]usize = undefined;
+    var widths: [ring_cap]u8 = undefined;
+    var ring_write: usize = 0;
+    var ring_len: usize = 0;
+    var seg2: cells.Segmenter = .{ .text = text[head_end..], .method = lines.method };
+    for (0..text.len - head_end) |_| {
+        const start_pos = head_end + seg2.position;
         const g = seg2.next() orelse break;
-        if (g_count < starts.len) {
-            starts[g_count] = start_pos;
-            widths[g_count] = g.width;
-            g_count += 1;
-        }
+        starts[ring_write] = start_pos;
+        widths[ring_write] = g.width;
+        ring_write = (ring_write + 1) % ring_cap;
+        if (ring_len < ring_cap) ring_len += 1;
     }
     var tail_start: usize = text.len;
     var used_tail: u16 = 0;
-    var idx = g_count;
-    while (idx > 0) {
-        idx -= 1;
-        if (starts[idx] < head_end) break;
+    for (0..ring_len) |step| {
+        const idx = (ring_write + ring_cap - 1 - step) % ring_cap;
         if (used_tail + widths[idx] > tail_cols) break;
+        if (head_end + ellipsis_len + (text.len - starts[idx]) > buf.len) break;
         used_tail += widths[idx];
         tail_start = starts[idx];
     }
@@ -2471,8 +2480,8 @@ fn draw_user_card(lines: *Lines, body: []const u8) !void {
     const bar_style: Style = .{ .fg = lines.palette.accent, .bg = bg };
     const text_style: Style = .{ .fg = lines.palette.strong, .bg = bg };
     const indent: u16 = if (lines.width > 4) 2 else 0;
-    const full_width = lines.width;
-    const content_width: u16 = if (full_width > 6) full_width - 1 else full_width;
+    lines.right_pad = if (lines.width > 6) 1 else 0;
+    defer lines.right_pad = 0;
     var src_lines = std.mem.splitScalar(u8, body, '\n');
     for (0..body.len + 1) |_| {
         const raw_line = src_lines.next() orelse break;
@@ -2482,7 +2491,6 @@ fn draw_user_card(lines: *Lines, body: []const u8) !void {
             try lines.put(" ", .{ .bg = bg }, false);
         }
         if (line.len > 0) {
-            lines.width = content_width;
             try lines.put_words_styled(
                 .{ .bytes = line, .plain = text_style },
                 indent,
@@ -2490,7 +2498,6 @@ fn draw_user_card(lines: *Lines, body: []const u8) !void {
                 bar_style,
                 bg,
             );
-            lines.width = full_width;
         }
         try lines.fill_row(bg);
     }
@@ -2504,10 +2511,18 @@ fn draw_agent_block(
     const prose_style: Style = .{ .fg = lines.palette.text };
     const rail: u16 = if (lines.width > 4) 2 else 0;
     var prev_blank = true;
+    var pending_fence_gap = false;
     var content = markdown.Lines.init(body, true);
     for (0..body.len + 1) |_| {
         const line = content.next() orelse break;
         const bytes = content.bytes(line);
+        if (pending_fence_gap) {
+            pending_fence_gap = false;
+            if (!(line.kind == .text and bytes.len == 0)) {
+                try lines.newline();
+                prev_blank = true;
+            }
+        }
         switch (line.kind) {
             .fence => {
                 const bg = lines.palette.surface;
@@ -2545,8 +2560,8 @@ fn draw_agent_block(
                         try lines.put_repeat("─", lines.width, border_s);
                     }
                     try lines.fill_row(bg);
-                    try lines.newline();
-                    prev_blank = true;
+                    prev_blank = false;
+                    pending_fence_gap = true;
                 }
             },
             .code => {
@@ -2679,6 +2694,7 @@ fn draw_agent_block(
         }
     }
     if (extra.len > 0) {
+        if (pending_fence_gap) try lines.newline();
         const details = markdown.clip_utf8(extra, BODY_BYTES_MAX);
         try lines.put_text(details, false, .{ .fg = lines.palette.danger_text }, rail);
         try lines.newline();
@@ -3963,10 +3979,8 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     buf_write(&cw, mode_text);
     if (app.busy) buf_write(&cw, "  running");
     const chips_width = lines.measure(cw.buffered());
-    const left_cap: u16 = if (inner_right > margin + chips_width + 4)
-        inner_right - chips_width - 2
-    else
-        inner_right;
+    const show_chips = inner_right > margin + chips_width + 4;
+    const left_cap: u16 = if (show_chips) inner_right - chips_width - 2 else inner_right;
     const left_usable: u16 = left_cap -| margin;
 
     const branch_w: u16 = if (branch_text.len > 0) lines.measure(branch_text) + 3 else 0;
@@ -3993,7 +4007,7 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     }
     lines.width = full_width;
 
-    if (inner_right > chips_width + margin + 2) {
+    if (show_chips) {
         const target = inner_right - chips_width;
         if (lines.column < target) {
             try lines.put_spaces(target - lines.column, .{ .bg = bg });
@@ -4264,7 +4278,8 @@ pub fn draw(
                 const body_rows = text_rows - head_rows;
                 app.page_rows = @max(1, body_rows);
                 const drawer = &app.subagents;
-                const wanted: u32 = body_rows + @as(u32, drawer.scroll) + VIEW_MARGIN_LINES;
+                const wanted: u32 = @as(u32, body_rows) +| @as(u32, drawer.scroll) +|
+                    VIEW_MARGIN_LINES;
                 chat.width = chat_width;
                 _ = try layout_chat(screen, &chat, app, now_s, wanted, .off);
                 const count = chat.lines.items.len;
@@ -4301,7 +4316,8 @@ pub fn draw(
             .{ .after = key }
         else
             .all;
-        const wanted: u32 = chat_rows + @as(u32, @intCast(app.page_offset)) + VIEW_MARGIN_LINES;
+        const wanted: u32 = @as(u32, chat_rows) +| @as(u32, @intCast(app.page_offset)) +|
+            VIEW_MARGIN_LINES;
         const notice_text = app.notice();
         const source = app.chat_timeline();
         const sub_key = subagent_cache_key(app);
@@ -5255,4 +5271,238 @@ test "tui screen: RowCache isolates transcripts across different subagent sessio
     try testing.expect(screen.row_cache.invalidations > inv_before);
     try testing.expect(std.mem.find(u8, out2, "Output from subagent TWO") != null);
     try testing.expect(std.mem.find(u8, out2, "Output from subagent ONE") == null);
+}
+
+test "tui screen: Home scroll maxInt(u32) does not overflow in chat or subagent transcript" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    try app.timeline.load(arena, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "s_home", .title = "Home", .status = .idle, .last_seq = 1 },
+        .items = &.{.{
+            .id = "u1",
+            .kind = .user_message,
+            .status = .completed,
+            .data = try std.json.parseFromSliceLeaky(
+                wire.Value,
+                arena,
+                "{\"text\":\"Scroll to top\"}",
+                .{},
+            ),
+        }},
+    });
+
+    var screen: Screen = .{};
+    defer screen.deinit(gpa);
+    var front = try cells.Buffer.init(gpa, 80, 24);
+    defer front.deinit(gpa);
+    var back = try cells.Buffer.init(gpa, 80, 24);
+    defer back.deinit(gpa);
+    const devnull = try std.Io.Dir.cwd().openFile(
+        testing.io,
+        "/dev/null",
+        .{ .mode = .write_only },
+    );
+    defer devnull.close(testing.io);
+    var terminal: tty.Tty = .{ .fd = devnull.handle };
+
+    // Simulate Home in main chat.
+    app.page_offset = std.math.maxInt(u32);
+    try screen.draw(
+        arena,
+        &terminal,
+        &app,
+        &front,
+        &back,
+        true,
+        .grapheme_cluster,
+        .truecolor,
+        10,
+        1000,
+    );
+    try testing.expect(app.page_offset < std.math.maxInt(u32));
+
+    // Simulate Home in subagent transcript.
+    app.subagents.replace(&.{
+        .{ .session = "yw_sub_home", .name = "worker", .state = "done" },
+    });
+    app.subagents.show();
+    try app.subagents.show_transcript(arena, 0, .{
+        .items = &.{.{
+            .id = "m1",
+            .kind = .agent_message,
+            .status = .completed,
+            .data = try std.json.parseFromSliceLeaky(
+                wire.Value,
+                arena,
+                "{\"text\":\"Subagent output\"}",
+                .{},
+            ),
+        }},
+    });
+    app.subagents.scroll = std.math.maxInt(u32);
+    try screen.draw(
+        arena,
+        &terminal,
+        &app,
+        &front,
+        &back,
+        false,
+        .grapheme_cluster,
+        .truecolor,
+        11,
+        1100,
+    );
+    try testing.expect(app.subagents.scroll < std.math.maxInt(u32));
+}
+
+test "tui screen: fenced code blocks emit a single blank line before next block or card" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Case 1: trailing fence before next card has exactly 1 blank line (not 2).
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    try app.timeline.load(arena, .{
+        .snapshot_seq = 2,
+        .session = .{ .id = "s_fence", .title = "Fence", .status = .idle, .last_seq = 2 },
+        .items = &.{
+            .{
+                .id = "a1",
+                .kind = .agent_message,
+                .status = .completed,
+                .data = try std.json.parseFromSliceLeaky(
+                    wire.Value,
+                    arena,
+                    "{\"text\":\"```zig\\nconst a = 1;\\n```\"}",
+                    .{},
+                ),
+            },
+            .{
+                .id = "t1",
+                .kind = .tool_call,
+                .status = .completed,
+                .data = try std.json.parseFromSliceLeaky(
+                    wire.Value,
+                    arena,
+                    "{\"tool\":\"bash\",\"args\":{\"command\":\"echo ok\"}}",
+                    .{},
+                ),
+            },
+        },
+    });
+    var screen: Screen = .{};
+    defer screen.deinit(gpa);
+    var lines = Lines.init(arena, 60, .grapheme_cluster, .truecolor, theme.palette(.targino));
+    _ = try layout_chat(&screen, &lines, &app, 100, 30, .off);
+    var consecutive_blanks: u32 = 0;
+    var total_blanks: u32 = 0;
+    for (0..lines.lines.items.len) |idx| {
+        const plain = try test_strip_ansi(arena, lines.row_text(idx));
+        if (std.mem.trim(u8, plain, " ").len == 0) {
+            consecutive_blanks += 1;
+            total_blanks += 1;
+            try testing.expect(consecutive_blanks <= 1);
+        } else {
+            consecutive_blanks = 0;
+        }
+    }
+    try testing.expectEqual(@as(u32, 1), total_blanks);
+
+    // Case 2: ```\n\nNext and ```\nNext both emit exactly 1 blank line after closing fence.
+    const pal = theme.palette(.targino);
+    for ([_][]const u8{
+        "```zig\nconst a = 1;\n```\n\nNext",
+        "```zig\nconst a = 1;\n```\nNext",
+    }) |md| {
+        var md_lines = Lines.init(arena, 60, .grapheme_cluster, .truecolor, pal);
+        try draw_agent_block(&md_lines, md, "", &.{});
+        var blanks: u32 = 0;
+        var run: u32 = 0;
+        for (0..md_lines.lines.items.len) |idx| {
+            const plain = try test_strip_ansi(arena, md_lines.row_text(idx));
+            if (std.mem.trim(u8, plain, " ").len == 0) {
+                blanks += 1;
+                run += 1;
+                try testing.expect(run <= 1);
+            } else {
+                run = 0;
+            }
+        }
+        try testing.expectEqual(@as(u32, 1), blanks);
+    }
+}
+
+test "tui screen: clip_middle preserves [exit 2] and duration for >512-char subjects" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    const long_arg: [700]u8 = @splat('x');
+    const json_data = try std.fmt.allocPrint(
+        arena,
+        "{{\"tool\":\"bash\",\"args\":{{\"command\":\"echo {s}_TAIL\"}}," ++
+            "\"output\":\"err\\nCommand exited with code 2\\n\",\"duration_ms\":142}}",
+        .{long_arg},
+    );
+    try app.timeline.load(arena, .{
+        .snapshot_seq = 1,
+        .session = .{ .id = "s_long", .title = "Long", .status = .idle, .last_seq = 1 },
+        .items = &.{.{
+            .id = "t_long",
+            .kind = .tool_call,
+            .status = .failed,
+            .data = try std.json.parseFromSliceLeaky(wire.Value, arena, json_data, .{}),
+        }},
+    });
+
+    var screen: Screen = .{};
+    defer screen.deinit(gpa);
+    var lines = Lines.init(arena, 60, .grapheme_cluster, .truecolor, theme.palette(.targino));
+    _ = try layout_chat(&screen, &lines, &app, 100, 20, .off);
+    const header = try test_strip_ansi(arena, lines.row_text(0));
+    try testing.expect(std.mem.find(u8, header, "[exit 2]") != null);
+    try testing.expect(std.mem.find(u8, header, "142ms") != null);
+    try testing.expect(std.mem.find(u8, header, "…") != null);
+    try testing.expect(std.mem.find(u8, header, "_TAIL") != null);
+    try testing.expect(cells.display_width_capped(header, .grapheme_cluster, 200) <= 60);
+}
+
+test "tui screen: wrapped user card paints full width surface bg on every line" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const width: u16 = 40;
+    const pal = theme.palette(.targino);
+    var lines = Lines.init(arena, width, .grapheme_cluster, .truecolor, pal);
+    try draw_user_card(
+        &lines,
+        "This user message is deliberately long enough to wrap across at least " ++
+            "three lines in a 40-col viewport.",
+    );
+    try testing.expect(lines.lines.items.len >= 3);
+
+    var buf = try cells.Buffer.init(gpa, width, @intCast(lines.lines.items.len));
+    defer buf.deinit(gpa);
+    paint_lines(&buf, &lines, 0, lines.lines.items.len, 0);
+    for (0..lines.lines.items.len) |row| {
+        const idx = buf.index(width - 1, @intCast(row));
+        try testing.expectEqual(pal.surface, buf.cells.items(.style)[idx].bg);
+    }
 }

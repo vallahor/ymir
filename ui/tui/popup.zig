@@ -485,6 +485,10 @@ fn paste_append(buffer: []u8, len: u16, text: []const u8) u16 {
             continue;
         };
         if (i + seq_len > text.len) break;
+        _ = std.unicode.utf8Decode(text[i..][0..seq_len]) catch {
+            i += 1;
+            continue;
+        };
         if (out_len + seq_len > buffer.len) break;
         @memcpy(buffer[out_len..][0..seq_len], text[i..][0..seq_len]);
         out_len += @intCast(seq_len);

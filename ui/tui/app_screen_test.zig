@@ -378,7 +378,6 @@ const GRID_80 =
     "╰" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++
     "──────────────────\n" ++
     "\n" ++
-    "\n" ++
     "✓ read src/abcdefghijabcdefghijabcdefghija…jabcdefghijabcdefghijabcdefghij.zig\n" ++
     "\n" ++
     "✓ bash zig build test\n" ++
@@ -407,7 +406,6 @@ const GRID_120 =
     "│ const x = 1;\n" ++
     "╰" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++
     "──────────────────\n" ++
-    "\n" ++
     "\n" ++
     "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghija…jabcdefghijabcdefghij" ++
     "abcdefghijabcdefghijabcdefghij.zig\n" ++
