@@ -1309,3 +1309,23 @@ test "backend_fold: handoff caps large keep_tokens across all wires" {
         try testing.expect(sent.len <= Session.prompt_safe_bytes(w) + 16);
     }
 }
+
+test "backend_fold: summary prompt and handoff preserve user language and warn about stale tags" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const prompt = try build_summary_prompt(arena, "");
+    try testing.expect(std.mem.find(u8, prompt, "User language:") != null);
+
+    const handoff = try build_handoff(
+        arena,
+        "## Constraints\n- User language: Portuguese",
+        &.{"[User]: Olá, continue."},
+        0,
+        "",
+    );
+    try testing.expect(std.mem.find(u8, handoff, "user's language") != null);
+    try testing.expect(std.mem.find(u8, handoff, "Pre-fold line numbers and #tags are stale") != null);
+    try testing.expect(std.mem.find(u8, handoff, "User language: Portuguese") != null);
+}

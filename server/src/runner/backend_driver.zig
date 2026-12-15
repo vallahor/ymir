@@ -48,6 +48,7 @@ const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const transcript = @import("../agent/transcript.zig");
+const agent_fold = @import("../agent/fold.zig");
 const telemetry = @import("../telemetry.zig");
 const types = @import("../providers/types.zig");
 const agent_tools = @import("../agent/tools.zig");
@@ -75,7 +76,8 @@ pub const AGY_HANDSHAKE_LOCK_TIMEOUT_MS: u32 = 15_000;
 pub const HANDOFF_CONTEXT_BYTES_MAX: usize = 16 * 1024;
 const HANDOFF_TURNS_MAX: usize = 64;
 const HANDOFF_HEADER =
-    "Earlier conversation turns in this session (continued on this model):\n\n";
+    "Earlier conversation turns in this session (continued on this model; " ++
+    "keep replying in the user's language from the summary or recent turns):\n\n";
 
 /// Antigravity model rows (`antigravity/<id>`) when `agy models` gives none; the list of
 /// agy 1.5.24. Offered only when L0 discovery succeeds.
@@ -3550,8 +3552,9 @@ fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
         arena: Allocator,
         watermark: i64,
         max_row: i64,
+        fold_keep: ?i64 = null,
+        latest_note: ?[]const u8 = null,
         entries: std.ArrayList(Entry) = .empty,
-        bytes: usize = 0,
         oom: bool = false,
 
         fn visit(c: *@This()) transcript.Visit {
@@ -3561,9 +3564,11 @@ fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
         fn take_row(ctx: *anyopaque, n: i64, data: []const u8) bool {
             const c: *@This() = @ptrCast(@alignCast(ctx));
             if (n <= c.watermark) return false;
+            if (c.fold_keep) |keep| {
+                if (n < keep) return false;
+            }
             if (n > c.max_row) c.max_row = n;
             if (c.entries.items.len >= HANDOFF_TURNS_MAX) return false;
-            if (c.bytes >= HANDOFF_CONTEXT_BYTES_MAX) return false;
             const row = transcript.parse_row(c.arena, data, null) catch |err| switch (err) {
                 error.OutOfMemory => {
                     c.oom = true;
@@ -3595,17 +3600,18 @@ fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
                 }
             }
             if (buf.items.len == 0) return true;
-            const overhead = role.len + 6;
-            const used = HANDOFF_HEADER.len + c.bytes;
-            if (used + overhead >= HANDOFF_CONTEXT_BYTES_MAX) return false;
-            const max_text = HANDOFF_CONTEXT_BYTES_MAX - used - overhead;
-            const slice = truncate_utf8(buf.items, max_text);
-            if (slice.len == 0) return false;
-            c.entries.append(c.arena, .{ .role = role, .text = slice }) catch {
+            if (row.fold_keep) |keep| {
+                // Respect only the newest fold summary and its keep floor; ignore older notes.
+                if (c.latest_note == null) {
+                    c.latest_note = buf.items;
+                    c.fold_keep = keep;
+                }
+                return true;
+            }
+            c.entries.append(c.arena, .{ .role = role, .text = buf.items }) catch {
                 c.oom = true;
                 return false;
             };
-            c.bytes += slice.len + overhead;
             return true;
         }
     };
@@ -3625,14 +3631,52 @@ fn prepare_handoff_from_log_locked(self: *BackendDriver) Allocator.Error!void {
     if (collector.max_row > self.last_seen_log_row) {
         self.last_seen_log_row = collector.max_row;
     }
-    if (collector.entries.items.len == 0) return;
+    if (collector.entries.items.len == 0 and collector.latest_note == null) return;
+
+    const budget = HANDOFF_CONTEXT_BYTES_MAX -| HANDOFF_HEADER.len;
+    const note_reserve: usize = if (collector.latest_note) |note| blk: {
+        if (collector.entries.items.len == 0) break :blk budget;
+        break :blk @min(note.len + 2, budget / 4);
+    } else 0;
+    const turns_budget = budget -| note_reserve;
+
+    var kept_turns: std.ArrayList(Entry) = .empty;
+    var kept_turns_bytes: usize = 0;
+    for (collector.entries.items) |entry| {
+        const overhead = entry.role.len + 6;
+        const cost = entry.text.len + overhead;
+        if (kept_turns_bytes + cost <= turns_budget) {
+            try kept_turns.append(arena, entry);
+            kept_turns_bytes += cost;
+        } else if (kept_turns.items.len == 0 and turns_budget > overhead) {
+            const slice = truncate_utf8(entry.text, turns_budget - overhead);
+            if (slice.len > 0) {
+                try kept_turns.append(arena, .{ .role = entry.role, .text = slice });
+                kept_turns_bytes += slice.len + overhead;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
 
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, HANDOFF_HEADER);
-    var i: usize = collector.entries.items.len;
+    if (collector.latest_note) |note| {
+        const remaining = budget -| kept_turns_bytes;
+        const note_cap = remaining -| 2;
+        if (note_cap > 0) {
+            const clipped = try agent_fold.clip_text_to_cap(arena, note, note_cap);
+            if (clipped.len > 0) {
+                try out.appendSlice(arena, clipped);
+                try out.appendSlice(arena, "\n\n");
+            }
+        }
+    }
+    var i: usize = kept_turns.items.len;
     while (i > 0) {
         i -= 1;
-        const entry = collector.entries.items[i];
+        const entry = kept_turns.items[i];
         try out.appendSlice(arena, "[");
         try out.appendSlice(arena, entry.role);
         try out.appendSlice(arena, "]: ");

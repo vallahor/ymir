@@ -8741,9 +8741,7 @@ test "agent core: a blank fold answer uses the reference rule summary on the nex
     try h.native.agent().prompt(.{ .text = "Next." });
     try pull(&h.native, &out, null);
     try testing.expectEqual(1, h.native.folds);
-    const golden = "[ymir summary] The conversation before this point was compacted; " ++
-        "this is its summary. Finished work and checks that passed stand: do not redo or rerun " ++
-        "them unless you edit a file they cover. Continue the current task.\n\n- asked: Ship it.";
+    const golden = fold.NOTE_PREFIX ++ "- asked: Ship it.";
     try testing.expectEqualStrings(golden, h.native.history.items()[0].blocks[0].text);
     try h.finish();
     const next = h.server.bodies.items[2];

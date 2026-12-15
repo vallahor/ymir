@@ -75,6 +75,9 @@ pub const NOTE_PREFIX =
     "[ymir summary] The conversation before this point was compacted; this is its summary. " ++
     "Finished work and checks that passed stand: do not redo or rerun them unless you edit a " ++
     "file they cover. " ++
+    "Keep replying in the user's language recorded in the summary or recent turns. " ++
+    "Pre-fold line numbers and #tags are stale: re-read the target range with read{} or " ++
+    "grep{} before calling edit{}. " ++
     "Continue the current task.\n\n";
 
 /// User prompt instructing the summarizer how to structure a compaction handoff note.
@@ -88,7 +91,8 @@ pub const SUMMARY_PROMPT =
     "## Goal\n" ++
     "What the user wants, in their words, and the current task.\n" ++
     "## Constraints\n" ++
-    "Rules, corrections and preferences of the user that still hold.\n" ++
+    "Rules, corrections and preferences of the user that still hold. Always include " ++
+    "`User language: <language>` matching the language the user writes in.\n" ++
     "## Done\n" ++
     "Finished work: edits and decisions.\n" ++
     "## Checks\n" ++

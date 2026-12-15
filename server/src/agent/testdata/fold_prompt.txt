@@ -5,7 +5,7 @@ Use these sections in this order; leave out one that would be empty:
 ## Goal
 What the user wants, in their words, and the current task.
 ## Constraints
-Rules, corrections and preferences of the user that still hold.
+Rules, corrections and preferences of the user that still hold. Always include `User language: <language>` matching the language the user writes in.
 ## Done
 Finished work: edits and decisions.
 ## Checks

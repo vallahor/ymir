@@ -11666,6 +11666,43 @@ test "codemode edit: end-line tag mismatch shows disk window around the end line
     try testing.expect(std.mem.find(u8, bad.text, "line_1\n") == null);
 }
 
+test "codemode edit: post-fold stale tag mismatch tells model to re-read and fold clears read lease" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "stale.txt", .data = "one\ntwo\nthree\n" });
+
+    // Read before fold so the file is in read_history.
+    const rd_before = try tree.run("text(read{path='stale.txt'})");
+    try testing.expect(!rd_before.is_error);
+    try expect_has(rd_before.text, "two");
+    // Fold clears read_history; model tries to edit using a stale/remembered #tag without re-reading.
+    tree.session.codemode.session_store.on_fold(io);
+
+    const model_text = @import("../harness/model_text.zig");
+    const wrong_tag = model_text.line_tag("three");
+    const bad = try tree.run(try std.fmt.allocPrint(
+        arena,
+        "edit{{path='stale.txt', lines={{\"2#{s}\", \"2#{s}\"}}, replace='NEW'}}",
+        .{ &wrong_tag, &wrong_tag },
+    ));
+    try testing.expect(bad.is_error);
+    try expect_has(bad.text, "line 2 tag mismatch");
+    try expect_has(bad.text, "read{path=\"stale.txt\", lines={2, 2}}");
+
+    // Fold invalidated read_history, so a fresh fold + read returns full content (not compact dedup).
+    tree.session.codemode.session_store.on_fold(io);
+    const rd_after = try tree.run("text(read{path='stale.txt'})");
+    try testing.expect(!rd_after.is_error);
+    try expect_has(rd_after.text, "two");
+    try testing.expect(std.mem.find(u8, rd_after.text, "unchanged since") == null);
+}
+
 test "codemode read: plain read returns content alongside lines and text" {
     const io = testing.io;
     var tree: GrepTree = undefined;

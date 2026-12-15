@@ -2273,6 +2273,144 @@ test "backend_integration: cross-backend handoff stays bounded at HANDOFF_CONTEX
     try testing.expect(std.unicode.utf8ValidateSlice(agy_driver.session.pending_handoff));
 }
 
+test "backend_integration: cross-backend handoff respects latest fold_keep and keeps recent turns intact" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var fake_clock: FakeClock = .{ .wall = 1_700_000_000_000 };
+    const clock = fake_clock.clock();
+
+    var agy_child = FakeChild.init(gpa);
+    defer agy_child.deinit();
+    var agy_driver = BackendDriver.init(gpa, io, clock, .{
+        .product = .antigravity,
+        .cwd = root,
+        .session_id = "s_fold_handoff",
+        .test_child_ops = agy_child.ops(),
+    });
+    defer agy_driver.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_fold_handoff",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = agy_driver.agent(),
+        .clock = clock,
+        .lock_wait_ms = 0,
+        .backend = .antigravity,
+    });
+    defer runner.close();
+
+    var msg_log: MessageLog = .{ .db = runner.writer.db };
+    const log = msg_log.log();
+    agy_driver.set_log(log);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const append_msg = struct {
+        fn run(
+            a: Allocator,
+            l: transcript.Log,
+            role: types.Role,
+            body: []const u8,
+            mark: transcript.Mark,
+            at_ms: i64,
+        ) !i64 {
+            const blocks = [_]types.Block{.{ .text = body }};
+            const rows = try transcript.rows_of(a, .{ .role = role, .blocks = &blocks }, null, mark, at_ms);
+            var last_n: i64 = 0;
+            for (rows) |r| {
+                if (l.append_fn.?(l.context, at_ms, r, 0)) |n| last_n = n;
+            }
+            return last_n;
+        }
+    }.run;
+
+    // 1. Ancient pre-fold turns and an old fold summary that must never be resurrected.
+    _ = try append_msg(arena, log, .user, "ANCIENT_PREFOLD_USER_TURN", .{}, 1);
+    _ = try append_msg(arena, log, .assistant, "ANCIENT_PREFOLD_ASSISTANT_TURN", .{}, 2);
+    _ = try append_msg(
+        arena,
+        log,
+        .user,
+        "[ymir summary] ANCIENT_OLD_SUMMARY_MUST_NOT_APPEAR",
+        .{ .fold_keep = 1 },
+        3,
+    );
+
+    // 2. Kept recent turns (in Portuguese) before the latest fold.
+    const keep_row = try append_msg(
+        arena,
+        log,
+        .user,
+        "Olá, por favor corrija o bug no parser.",
+        .{},
+        4,
+    );
+    _ = try append_msg(
+        arena,
+        log,
+        .assistant,
+        "Vou verificar o parser agora mesmo.",
+        .{},
+        5,
+    );
+
+    // 3. Oversized latest fold summary (> 16 KiB) with fold_keep = keep_row.
+    const filler = try gpa.alloc(u8, 20 * 1024);
+    defer gpa.free(filler);
+    @memset(filler, 's');
+    const big_summary = try std.fmt.allocPrint(
+        arena,
+        "[ymir summary] LATEST_FOLD_SUMMARY_HEAD\n{s}\nLATEST_FOLD_SUMMARY_TAIL",
+        .{filler},
+    );
+    _ = try append_msg(arena, log, .user, big_summary, .{ .fold_keep = keep_row }, 6);
+
+    // 4. Another recent turn after the latest fold.
+    _ = try append_msg(arena, log, .user, "Obrigado, continue com o ajuste.", .{}, 7);
+
+    try agy_driver.agent().prompt(.{ .text = "vamos lá" });
+    const handoff = agy_driver.session.pending_handoff;
+    try testing.expect(handoff.len > 0);
+    try testing.expect(handoff.len <= BackendDriver.HANDOFF_CONTEXT_BYTES_MAX);
+    try testing.expect(std.unicode.utf8ValidateSlice(handoff));
+
+    // Header reminds the model to keep the user's language.
+    try testing.expect(std.mem.find(u8, handoff, "user's language") != null);
+
+    // All recent turns (>= keep_row) arrive intact.
+    const pos_t1 = std.mem.find(u8, handoff, "Olá, por favor corrija o bug no parser.");
+    const pos_t2 = std.mem.find(u8, handoff, "Vou verificar o parser agora mesmo.");
+    const pos_t3 = std.mem.find(u8, handoff, "Obrigado, continue com o ajuste.");
+    try testing.expect(pos_t1 != null);
+    try testing.expect(pos_t2 != null);
+    try testing.expect(pos_t3 != null);
+
+    // Latest summary arrives (both head and tail via clean clip) BEFORE the recent turns.
+    const pos_sum_head = std.mem.find(u8, handoff, "LATEST_FOLD_SUMMARY_HEAD");
+    const pos_sum_tail = std.mem.find(u8, handoff, "LATEST_FOLD_SUMMARY_TAIL");
+    try testing.expect(pos_sum_head != null);
+    try testing.expect(pos_sum_tail != null);
+    try testing.expect(pos_sum_head.? < pos_t1.?);
+    try testing.expect(pos_t1.? < pos_t2.?);
+    try testing.expect(pos_t2.? < pos_t3.?);
+
+    // Ancient pre-fold summary and turns are never resurrected.
+    try testing.expect(std.mem.find(u8, handoff, "ANCIENT_OLD_SUMMARY_MUST_NOT_APPEAR") == null);
+    try testing.expect(std.mem.find(u8, handoff, "ANCIENT_PREFOLD_USER_TURN") == null);
+    try testing.expect(std.mem.find(u8, handoff, "ANCIENT_PREFOLD_ASSISTANT_TURN") == null);
+}
+
 // no reference test: real-time ACP cancel-and-reprompt steer and runner queue isolation are new
 test "backend_integration: acp mid-stream steer cancels and reprompts while queue stays queued" {
     const gpa = testing.allocator;

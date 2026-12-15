@@ -1622,9 +1622,7 @@ test "fold note puts the anchor first and appends sections in reference order" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     try testing.expectEqualStrings(
-        "[ymir summary] The conversation before this point was compacted; this is its summary. " ++
-            "Finished work and checks that passed stand: do not redo or rerun them unless " ++
-            "you edit a file they cover. Continue the current task.\n\n" ++
+        NOTE_PREFIX ++
             "Task (verbatim): Fix a.\nDone.\n\nscout\n\noutline\n\ndigest\n\nregions",
         try note_text(memory.allocator(), .{
             .body = "Done.\n  Task (verbatim): incorrect",
@@ -1802,6 +1800,13 @@ test "fold: should_prefold and warm-cache idle_compact_due boundaries" {
     try testing.expect(!idle_compact_due(120_000, last_req, five_min, win.start_ms - 1));
     try testing.expect(idle_compact_due(120_000, last_req, five_min, win.end_ms - 1));
     try testing.expect(!idle_compact_due(120_000, last_req, five_min, win.end_ms));
+}
+test "fold note and summary prompt preserve user language and warn that pre-fold tags are stale" {
+    try testing.expect(std.mem.find(u8, SUMMARY_PROMPT, "User language:") != null);
+    try testing.expect(std.mem.find(u8, NOTE_PREFIX, "user's language") != null);
+    try testing.expect(std.mem.find(u8, NOTE_PREFIX, "Pre-fold line numbers and #tags are stale") != null);
+    try testing.expect(std.mem.find(u8, NOTE_PREFIX, "read{}") != null);
+    try testing.expect(std.mem.find(u8, NOTE_PREFIX, "edit{}") != null);
 }
 
 test {
