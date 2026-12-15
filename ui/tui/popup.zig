@@ -317,6 +317,28 @@ pub const ResumePicker = struct {
         return .none;
     }
 
+    pub fn scroll_wheel(picker: *ResumePicker, delta: i32, page_rows: u32) Action {
+        if (picker.mode != .browse) return .none;
+        const count = picker.visible_count();
+        if (count == 0) return .none;
+        scroll_list(&picker.scroll, &picker.selected, count, page_rows, delta);
+        if (delta > 0 and picker.next_cursor != null and
+            picker.selected + FETCH_MARGIN >= count)
+        {
+            return .fetch_more;
+        }
+        return .none;
+    }
+
+    pub fn open_at(picker: *ResumePicker, visible_index: u32) Action {
+        if (picker.mode != .browse) return .none;
+        const count = picker.visible_count();
+        if (visible_index >= count) return .none;
+        picker.selected = visible_index;
+        const entry = picker.selected_entry() orelse return .none;
+        return .{ .open = entry.id };
+    }
+
     fn start_rename(picker: *ResumePicker, current: []const u8) void {
         const len: u16 = @intCast(@min(current.len, picker.rename_bytes.len));
         @memcpy(picker.rename_bytes[0..len], current[0..len]);
@@ -468,6 +490,35 @@ pub fn adjust_scroll(scroll: *u32, selected: u32, total: u32, page: u32) void {
     }
     const max_scroll = total -| visible;
     if (scroll.* > max_scroll) scroll.* = max_scroll;
+}
+
+/// Advances a scrollable list by `delta` rows (`< 0` up, `> 0` down) while keeping `selected`
+/// inside the visible window so `adjust_scroll` during the next draw never snaps `scroll` back.
+pub fn scroll_list(scroll: *u32, selected: *u32, total: u32, page: u32, delta: i32) void {
+    if (total == 0 or delta == 0) return;
+    const visible = @max(1, page);
+    const max_scroll = total -| visible;
+    const step: u32 = @intCast(@min(@abs(delta), total));
+    const prev_scroll = scroll.*;
+    if (delta < 0) {
+        scroll.* -|= step;
+        if (scroll.* == prev_scroll) {
+            selected.* -|= step;
+        } else {
+            const bottom = @min(total - 1, scroll.* + visible - 1);
+            if (selected.* > bottom) selected.* = bottom;
+            if (selected.* < scroll.*) selected.* = scroll.*;
+        }
+    } else {
+        scroll.* = @min(scroll.* +| step, max_scroll);
+        if (scroll.* == prev_scroll) {
+            selected.* = @min(selected.* +| step, total - 1);
+        } else {
+            const bottom = @min(total - 1, scroll.* + visible - 1);
+            if (selected.* < scroll.*) selected.* = scroll.*;
+            if (selected.* > bottom) selected.* = bottom;
+        }
+    }
 }
 
 fn paste_append(buffer: []u8, len: u16, text: []const u8) u16 {
@@ -1433,6 +1484,20 @@ pub const CommandPopup = struct {
         popup.adjust_scroll(VISIBLE_ROWS_MAX);
     }
 
+    pub fn scroll_wheel(popup: *CommandPopup, delta: i32) void {
+        const count = popup.match_count();
+        if (count == 0 or delta == 0) return;
+        scroll_list(&popup.scroll, &popup.selected, count, VISIBLE_ROWS_MAX, delta);
+    }
+
+    pub fn select_at(popup: *CommandPopup, index: u32) ?*const Entry {
+        const count = popup.match_count();
+        if (index >= count) return null;
+        popup.selected = index;
+        popup.adjust_scroll(VISIBLE_ROWS_MAX);
+        return popup.selected_entry();
+    }
+
     pub fn adjust_scroll(popup: *CommandPopup, visible_rows: u16) void {
         const count = popup.match_count();
         if (count == 0 or visible_rows == 0) {
@@ -1719,6 +1784,18 @@ pub const HelpOverlay = struct {
         }
         return .none;
     }
+
+    pub fn scroll_wheel(overlay: *HelpOverlay, delta: i32, page_rows: u32) void {
+        if (delta == 0) return;
+        const page = @max(1, page_rows);
+        const max_scroll = total_lines() -| page;
+        const step: u32 = @intCast(@min(@abs(delta), total_lines()));
+        if (delta < 0) {
+            overlay.scroll -|= step;
+        } else {
+            overlay.scroll = @min(overlay.scroll +| step, max_scroll);
+        }
+    }
 };
 
 /// Interactive fuzzy model selector overlay (`Ctrl+L`).
@@ -1797,6 +1874,18 @@ pub const ModelPicker = struct {
         const model_idx = picker.matches.items[index].index;
         if (model_idx >= models.len) return null;
         return models[model_idx];
+    }
+
+    pub fn scroll_wheel(picker: *ModelPicker, delta: i32, page_rows: u32) void {
+        scroll_list(&picker.scroll, &picker.selected, picker.visible_count(), page_rows, delta);
+    }
+
+    pub fn select_at(picker: *ModelPicker, visible_index: u32) Action {
+        if (visible_index >= picker.matches.items.len) return .none;
+        picker.selected = visible_index;
+        const idx = picker.matches.items[visible_index].index;
+        picker.close();
+        return .{ .select = idx };
     }
 
     pub fn handle_key(
@@ -1995,6 +2084,19 @@ pub const ForkPicker = struct {
         picker.selected = 0;
         picker.scroll = 0;
         picker.open = picker.entries.items.len > 0;
+    }
+
+    pub fn scroll_wheel(picker: *ForkPicker, delta: i32, page_rows: u32) void {
+        const count: u32 = @intCast(picker.entries.items.len);
+        scroll_list(&picker.scroll, &picker.selected, count, page_rows, delta);
+    }
+
+    pub fn select_at(picker: *ForkPicker, index: u32) Action {
+        if (index >= picker.entries.items.len) return .none;
+        picker.selected = index;
+        const entry = picker.entries.items[index];
+        picker.close();
+        return .{ .fork = entry };
     }
     pub fn handle_key(picker: *ForkPicker, key: event.Key, page_rows: u32) Action {
         const page = @max(1, page_rows);
@@ -4000,11 +4102,33 @@ pub const SettingsOverlay = struct {
         }
     }
 
-    fn switch_tab(self: *SettingsOverlay, next_tab: SettingsTab) Action {
+    pub fn switch_tab(self: *SettingsOverlay, next_tab: SettingsTab) Action {
+        self.editing = null;
+        self.input_len = 0;
+        self.input_cursor = 0;
         if (self.tab == next_tab) return .none;
         self.tab = next_tab;
         self.clamp_selection();
         return .{ .tab_changed = next_tab };
+    }
+
+    pub fn scroll_wheel(self: *SettingsOverlay, delta: i32, page_rows: u32) void {
+        if (self.editing != null) return;
+        const total = self.row_count();
+        if (total == 0) return;
+        const sel = self.selected.getPtr(self.tab);
+        const scroll = self.scroll.getPtr(self.tab);
+        scroll_list(scroll, sel, total, page_rows, delta);
+    }
+
+    pub fn activate_at(self: *SettingsOverlay, row_index: u32, login_pending: bool) Action {
+        self.editing = null;
+        self.input_len = 0;
+        self.input_cursor = 0;
+        const total = self.row_count();
+        if (row_index >= total) return .none;
+        self.selected.set(self.tab, row_index);
+        return self.activate_row(login_pending);
     }
 
     pub fn handle_key(

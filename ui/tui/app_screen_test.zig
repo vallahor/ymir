@@ -2661,6 +2661,9 @@ const RequestRig = struct {
         env: []const [:0]const u8 = &.{},
         /// More quoted method names, each after a comma.
         methods: []const u8 = "",
+        /// Terminal dimensions (defaults to 80x24).
+        cols: u16 = REQUEST_COLUMNS,
+        rows: u16 = REQUEST_ROWS,
     };
 
     /// A reply to a call that the rig answers in any order.
@@ -2706,11 +2709,11 @@ const RequestRig = struct {
         const gpa = testing.allocator;
         rig.h = try TestHarness.init();
         errdefer rig.h.deinit();
-        try rig.pty.open(REQUEST_COLUMNS, REQUEST_ROWS);
+        try rig.pty.open(options.cols, options.rows);
         errdefer rig.pty.close();
         rig.screen = .{ .terminal = try .init(io, gpa, .{
-            .cols = REQUEST_COLUMNS,
-            .rows = REQUEST_ROWS,
+            .cols = options.cols,
+            .rows = options.rows,
         }) };
         errdefer rig.screen.terminal.deinit(gpa);
         rig.stream = rig.screen.terminal.vtStream();
@@ -4431,5 +4434,210 @@ test "tui settings: tabbed SettingsOverlay 5-tab nav, deny_caps, and /login auth
     try rig.wait_for("signed in");
     try write_all(master, "\x1b");
     try rig.wait_gone("[5 Account]");
+    try rig.quit();
+}
+
+fn send_sgr_motion(master: posix.fd_t, col: u16, row: u16) !void {
+    var buf: [32]u8 = undefined;
+    const seq = try std.mem.print(&buf, "\x1b[<35;{d};{d}M", .{ col + 1, row + 1 });
+    try write_all(master, seq);
+}
+
+fn send_sgr_click(master: posix.fd_t, col: u16, row: u16) !void {
+    var buf: [64]u8 = undefined;
+    const seq = try std.mem.print(
+        &buf,
+        "\x1b[<0;{d};{d}M\x1b[<0;{d};{d}m",
+        .{ col + 1, row + 1, col + 1, row + 1 },
+    );
+    try write_all(master, seq);
+}
+
+fn send_sgr_wheel(master: posix.fd_t, col: u16, row: u16, down: bool) !void {
+    var buf: [32]u8 = undefined;
+    const btn: u8 = if (down) 65 else 64;
+    const seq = try std.mem.print(&buf, "\x1b[<{d};{d};{d}M", .{ btn, col + 1, row + 1 });
+    try write_all(master, seq);
+}
+
+test "tui mouse: SettingsOverlay SGR tab clicks, row toggle, wheel, and [login] chip" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{
+            .methods = ",\"x-ymir/providers/signin\",\"x-ymir/providers/list\"",
+            .cols = 80,
+            .rows = 24,
+        });
+        defer rig.deinit();
+        const arena = rig.arena_state.allocator();
+        const master = rig.pty.master;
+
+        try write_all(master, "/settings\r");
+        try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+        try rig.wait_for("[1 General]");
+
+        // Hover and click every tab header at 80x24.
+        const tab_clicks = [_]struct { label: []const u8, active: []const u8 }{
+            .{ .label = "2 Model", .active = "[2 Model]" },
+            .{ .label = "3 Policy", .active = "[3 Policy]" },
+            .{ .label = "4 Sandbox", .active = "[4 Sandbox]" },
+        };
+        for (tab_clicks) |tc| {
+            const pos = vt_find_ascii(&rig.screen.terminal, tc.label) orelse
+                return error.RowNotSeen;
+            try send_sgr_motion(master, pos.x, pos.y);
+            try send_sgr_click(master, pos.x, pos.y);
+            try rig.wait_for(tc.active);
+        }
+
+        // Click 5 Account -> loads x-ymir/providers/list and shows [5 Account].
+        const acc_pos = vt_find_ascii(&rig.screen.terminal, "5 Account") orelse
+            return error.RowNotSeen;
+        try send_sgr_click(master, acc_pos.x, acc_pos.y);
+        try exchange(
+            rig.peer,
+            arena,
+            .@"x-ymir/providers/list",
+            "{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\"," ++
+                "\"sign_in\":true,\"key\":\"none\"}]," ++
+                "\"signin\":{\"phase\":\"none\"}}",
+        );
+        try rig.wait_for("[5 Account]");
+
+        // Click back to 3 Policy and click the "Deny shell" row to toggle it.
+        const pol_pos = vt_find_ascii(&rig.screen.terminal, "3 Policy") orelse
+            return error.RowNotSeen;
+        try send_sgr_click(master, pol_pos.x, pol_pos.y);
+        try rig.wait_for("[3 Policy]");
+        const shell_pos = vt_find_ascii(&rig.screen.terminal, "Deny shell") orelse
+            return error.RowNotSeen;
+        try send_sgr_motion(master, shell_pos.x, shell_pos.y);
+        try send_sgr_click(master, shell_pos.x, shell_pos.y);
+        const w_cap = try request(rig.peer, arena, .@"settings/write");
+        try testing.expectEqualStrings("policy", w_cap.params.object.get("key").?.string);
+        try respond(rig.peer, w_cap.id, "{\"rev\":2,\"seq\":3}");
+        try rig.wait_for("DENIED");
+
+        // Wheel inside SettingsOverlay stays clean; Esc closes.
+        try send_sgr_wheel(master, 10, 6, true);
+        try send_sgr_wheel(master, 10, 6, false);
+        try write_all(master, "\x1b");
+        try rig.wait_gone("[3 Policy]");
+
+        // Start /login so footer shows [login], close overlay, then click [login] chip to reopen.
+        try write_all(master, "/login\r");
+        const req_login = try request(rig.peer, arena, .@"x-ymir/providers/signin");
+        try respond(
+            rig.peer,
+            req_login.id,
+            "{\"url\":\"https://auth.example.test/code\"," ++
+                "\"list\":{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\"," ++
+                "\"sign_in\":true,\"key\":\"none\"}]," ++
+                "\"signin\":{\"phase\":\"waiting\",\"message\":\"Waiting\"}}}",
+        );
+        try rig.wait_for("[5 Account]");
+        try write_all(master, "\x1b");
+        try rig.wait_gone("[5 Account]");
+        try rig.wait_for("[login]");
+        const login_pos = vt_find_ascii(&rig.screen.terminal, "[login]") orelse
+            return error.RowNotSeen;
+        try send_sgr_motion(master, login_pos.x, login_pos.y);
+        try send_sgr_click(master, login_pos.x, login_pos.y);
+        try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+        try exchange(
+            rig.peer,
+            arena,
+            .@"x-ymir/providers/list",
+            "{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\"," ++
+                "\"sign_in\":true,\"key\":\"none\"}]," ++
+                "\"signin\":{\"phase\":\"waiting\",\"message\":\"Waiting\"}}",
+        );
+        try rig.wait_for("[5 Account]");
+        try write_all(master, "\x1b");
+        try rig.wait_gone("[5 Account]");
+        try rig.quit();
+    }
+
+    // Compact mode (< 54 cols) at 52x20: click every compact tab header.
+    {
+        var rig: RequestRig = undefined;
+        try rig.start_with(.{
+            .methods = ",\"x-ymir/providers/list\"",
+            .cols = 52,
+            .rows = 20,
+        });
+        defer rig.deinit();
+        const arena = rig.arena_state.allocator();
+        const master = rig.pty.master;
+
+        try write_all(master, "/settings\r");
+        try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+        try rig.wait_for("[1 Gen]");
+
+        const compact_tabs = [_]struct { label: []const u8, active: []const u8 }{
+            .{ .label = "2 Mod", .active = "[2 Mod]" },
+            .{ .label = "3 Pol", .active = "[3 Pol]" },
+            .{ .label = "4 Sbx", .active = "[4 Sbx]" },
+        };
+        for (compact_tabs) |tc| {
+            const pos = vt_find_ascii(&rig.screen.terminal, tc.label) orelse
+                return error.RowNotSeen;
+            try send_sgr_click(master, pos.x, pos.y);
+            try rig.wait_for(tc.active);
+        }
+        const acc_pos = vt_find_ascii(&rig.screen.terminal, "5 Acc") orelse
+            return error.RowNotSeen;
+        try send_sgr_click(master, acc_pos.x, acc_pos.y);
+        try exchange(
+            rig.peer,
+            arena,
+            .@"x-ymir/providers/list",
+            "{\"providers\":[],\"signin\":{\"phase\":\"none\"}}",
+        );
+        try rig.wait_for("[5 Acc]");
+        const gen_pos = vt_find_ascii(&rig.screen.terminal, "1 Gen") orelse
+            return error.RowNotSeen;
+        try send_sgr_click(master, gen_pos.x, gen_pos.y);
+        try rig.wait_for("[1 Gen]");
+        try write_all(master, "\x1b");
+        try rig.wait_gone("[1 Gen]");
+        try rig.quit();
+    }
+}
+
+test "tui mouse: SGR click on wrapped Approval chips at 50x20 triggers exact decisions" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{ .cols = 50, .rows = 20 });
+    defer rig.deinit();
+    const master = rig.pty.master;
+
+    const cases = [_]struct {
+        id: []const u8,
+        chip: []const u8,
+        decision: []const u8,
+    }{
+        .{ .id = "m_deny", .chip = "[n] Deny", .decision = "deny" },
+        .{ .id = "m_cancel", .chip = "[Esc] Cancel", .decision = "cancel" },
+        .{ .id = "m_session", .chip = "[s] Allow session", .decision = "session" },
+    };
+
+    for (cases) |tc| {
+        try rig.ask(
+            "request/approval",
+            tc.id,
+            "\"kind\":\"command\",\"title\":\"rm -rf tmp\"," ++
+                "\"available_decisions\":[\"once\",\"session\",\"project\",\"deny\",\"cancel\"]",
+        );
+        try rig.wait_for("[Esc] Cancel");
+        const pos = vt_find_ascii(&rig.screen.terminal, tc.chip) orelse return error.RowNotSeen;
+        try send_sgr_motion(master, pos.x, pos.y);
+        try send_sgr_click(master, pos.x, pos.y);
+        try rig.expect_respond(tc.id, .{ .decision = tc.decision });
+        try rig.wait_gone("[Esc] Cancel");
+    }
     try rig.quit();
 }

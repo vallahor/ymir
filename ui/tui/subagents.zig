@@ -288,6 +288,45 @@ pub fn handle_key(drawer: *Drawer, key: event.Key, page_rows: u32) Action {
     return .none;
 }
 
+pub fn scroll_wheel(drawer: *Drawer, delta: i32, page_rows: u32) void {
+    if (!drawer.open or delta == 0) return;
+    switch (drawer.view) {
+        .list => {
+            if (drawer.count == 0) return;
+            var sel: u32 = drawer.choice;
+            @import("popup.zig").scroll_list(
+                &drawer.list_scroll,
+                &sel,
+                drawer.count,
+                page_rows,
+                delta,
+            );
+            drawer.choice = @intCast(@min(sel, drawer.count - 1));
+        },
+        .transcript => {
+            const step: u32 = @intCast(@min(@abs(delta), 32));
+            if (delta < 0) {
+                drawer.scroll +|= step;
+            } else {
+                drawer.scroll -|= step;
+            }
+        },
+    }
+}
+
+pub fn select_at(drawer: *Drawer, index: u32) Action {
+    if (!drawer.open or drawer.view != .list) return .none;
+    if (index >= drawer.count) return .none;
+    drawer.choice = @intCast(index);
+    return .{ .open_transcript = drawer.choice };
+}
+
+pub fn back_to_list(drawer: *Drawer) void {
+    if (!drawer.open or drawer.view != .transcript) return;
+    drawer.view = .list;
+    drawer.transcript.clear();
+}
+
 fn copy(buffer: []u8, text: []const u8) u8 {
     assert(buffer.len <= std.math.maxInt(u8));
     var len = @min(text.len, buffer.len);

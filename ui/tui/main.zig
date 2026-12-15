@@ -333,7 +333,7 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
     try renderer.init(gpa, io, 1, 1, .{ .depth = depth, .osc_status = osc_status });
     defer renderer.deinit();
     renderer.set_resume_token(init.environ_map.get(tui.renderer.OSC7577_ENV));
-    try renderer.open_terminal(.{ .alternate_screen = false, .mouse = false });
+    try renderer.open_terminal(.{ .alternate_screen = false, .mouse = true });
     try open_log(io, socket_path);
     defer close_log();
     try renderer.probe();
@@ -645,10 +645,10 @@ fn app_loop(
         }
         const events = &renderer.event_list;
         if (renderer.take_stop()) renderer.stop();
-        const had_input = events.events.items.len > 0;
-        const redraw = changed or had_input or renderer.clear_next;
+        var had_input = false;
         const items = events.events.items;
         for (items, 0..) |item, index| {
+            const hover_before = app.hover;
             const batch: App.Batch = if (index + 1 < items.len) switch (items[index + 1].data) {
                 .key => .more_keys,
                 else => .last,
@@ -657,6 +657,8 @@ fn app_loop(
                 app.report(client, err);
                 break :failed .stay;
             };
+            const is_noop_motion = item.data == .motion and std.meta.eql(hover_before, app.hover);
+            if (!is_noop_motion) had_input = true;
             switch (outcome) {
                 .stay => {},
                 .quit => {
@@ -675,6 +677,7 @@ fn app_loop(
                 },
             }
         }
+        const redraw = changed or had_input or renderer.clear_next;
         events.clear();
         // A call may have queued events while it waited for its reply.
         const updated = try read_link(app, client, arena, &again, &link);

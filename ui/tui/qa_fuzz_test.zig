@@ -13,6 +13,8 @@ const cells = @import("cells.zig");
 const diff = @import("diff.zig");
 const event = @import("event.zig");
 const tty = @import("tty.zig");
+const hit = @import("hit.zig");
+const popup = @import("popup.zig");
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -515,6 +517,65 @@ const Harness = struct {
             &events,
             .last,
         ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+    }
+
+    fn send_motion(h: *Harness, x: f32, y: f32) !void {
+        _ = h.frame_arena.reset(.retain_capacity);
+        const arena = h.frame_arena.allocator();
+        var events: event.EventList = .{};
+        defer events.deinit(h.gpa);
+        _ = h.app.input(
+            &h.client,
+            arena,
+            .{ .motion = .{ .position = .{ .x = x, .y = y } } },
+            &events,
+            .last,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+    }
+
+    fn send_mouse(
+        h: *Harness,
+        button: event.MouseButton,
+        action: event.ButtonAction,
+        x: f32,
+        y: f32,
+    ) !void {
+        _ = h.frame_arena.reset(.retain_capacity);
+        const arena = h.frame_arena.allocator();
+        var events: event.EventList = .{};
+        defer events.deinit(h.gpa);
+        _ = h.app.input(&h.client, arena, .{ .mouse = .{
+            .button = button,
+            .action = action,
+            .position = .{ .x = x, .y = y },
+        } }, &events, .last) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+    }
+
+    fn send_click(h: *Harness, col: u16, row: u16) !void {
+        const fx: f32 = @floatFromInt(col);
+        const fy: f32 = @floatFromInt(row);
+        try h.send_mouse(.left, .press, fx, fy);
+        try h.send_mouse(.left, .release, fx, fy);
+    }
+
+    fn send_wheel(h: *Harness, x: f32, y: f32, dy: f32) !void {
+        _ = h.frame_arena.reset(.retain_capacity);
+        const arena = h.frame_arena.allocator();
+        var events: event.EventList = .{};
+        defer events.deinit(h.gpa);
+        _ = h.app.input(&h.client, arena, .{ .wheel = .{
+            .position = .{ .x = x, .y = y },
+            .delta = .{ .x = 0, .y = dy },
+        } }, &events, .last) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         };
@@ -1386,6 +1447,9 @@ const FuzzAction = enum(u8) {
     open_random_overlay,
     resize_viewport,
     mutate_state,
+    mouse_move_hover,
+    mouse_click,
+    mouse_wheel,
 };
 
 const FUZZ_ASCII_SAMPLES = [_][]const u8{
@@ -1568,9 +1632,247 @@ test "qa_fuzz: deterministic seeded key, paste, scroll, overlay, and resize fuzz
                         },
                     }
                 },
+                .mouse_move_hover => {
+                    const oob = rng.uintLessThan(u8, 4) == 0;
+                    const x: f32 = if (oob)
+                        @floatFromInt(rng.intRangeAtMost(u16, 0, 65535))
+                    else
+                        @floatFromInt(rng.uintLessThan(u16, @max(1, h.width)));
+                    const y: f32 = if (oob)
+                        @floatFromInt(rng.intRangeAtMost(u16, 0, 65535))
+                    else
+                        @floatFromInt(rng.uintLessThan(u16, @max(1, h.height)));
+                    try h.send_motion(x, y);
+                },
+                .mouse_click => {
+                    const buttons = [_]event.MouseButton{ .left, .right, .middle };
+                    const btn = buttons[rng.uintLessThan(usize, buttons.len)];
+                    if (h.app.hit_map.len > 0 and rng.boolean()) {
+                        const idx = rng.uintLessThan(usize, h.app.hit_map.len);
+                        const rect = h.app.hit_map.entries[idx].rect;
+                        const fx: f32 = @floatFromInt(rect.x);
+                        const fy: f32 = @floatFromInt(rect.y);
+                        try h.send_mouse(btn, .press, fx, fy);
+                        try h.send_mouse(btn, .release, fx, fy);
+                    } else {
+                        const x: f32 = @floatFromInt(rng.intRangeAtMost(u16, 0, 65535));
+                        const y: f32 = @floatFromInt(rng.intRangeAtMost(u16, 0, 65535));
+                        try h.send_mouse(btn, .press, x, y);
+                        try h.send_mouse(btn, .release, x, y);
+                    }
+                },
+                .mouse_wheel => {
+                    const x: f32 = @floatFromInt(rng.uintLessThan(u16, @max(1, h.width)));
+                    const y: f32 = @floatFromInt(rng.uintLessThan(u16, @max(1, h.height)));
+                    const dy: f32 = if (rng.boolean()) 1.0 else -1.0;
+                    try h.send_wheel(x, y, dy);
+                },
             }
 
             try h.render_and_audit(seed, step, .fuzz);
         }
     }
+}
+
+test "qa_fuzz: SettingsOverlay mouse clicks tabs (80x24 & 52x20), rows, wheel, and hover hygiene" {
+    const gpa = testing.allocator;
+    var h = try Harness.init(gpa, 80, 24);
+    defer h.deinit();
+    try h.load_standard_chat();
+    try h.open_overlay(.settings);
+
+    const viewports = [_]Viewport{
+        .{ .cols = 80, .rows = 24 },
+        .{ .cols = 52, .rows = 20 },
+    };
+    const tabs = std.enums.values(popup.SettingsTab);
+
+    for (viewports, 0..) |vp, vp_idx| {
+        try h.resize(vp.cols, vp.rows);
+        h.app.settings_overlay.show(.general);
+        try h.render_and_audit(10, @intCast(vp_idx * 16), .idle);
+
+        for (tabs, 0..) |tab, t_idx| {
+            const rect = h.app.hit_map.find_rect(.{ .settings_tab = tab }) orelse
+                return error.MissingTabHitRect;
+            // Hover tab -> hover state set without shifting layout.
+            try h.send_motion(@floatFromInt(rect.x), @floatFromInt(rect.y));
+            try testing.expect(h.app.is_hovered(.{ .settings_tab = tab }));
+            try h.render_and_audit(10, @intCast(vp_idx * 16 + t_idx * 2 + 1), .idle);
+            // Click exact painted tab cell -> switches straight to that tab.
+            try h.send_click(rect.x, rect.y);
+            try testing.expectEqual(tab, h.app.settings_overlay.tab);
+            try h.render_and_audit(10, @intCast(vp_idx * 16 + t_idx * 2 + 2), .idle);
+        }
+    }
+
+    // Clicking General tab rows toggles Show thinking (row 3) and Tool output (row 4).
+    try h.resize(80, 24);
+    h.app.settings_overlay.show(.general);
+    try h.render_and_audit(11, 0, .idle);
+
+    const think_before = h.app.thinking_shown;
+    const think_rect = h.app.hit_map.find_rect(.{ .settings_row = 3 }) orelse
+        return error.MissingRowHitRect;
+    try h.send_motion(@floatFromInt(think_rect.x + 2), @floatFromInt(think_rect.y));
+    try testing.expect(h.app.is_hovered(.{ .settings_row = 3 }));
+    try h.render_and_audit(11, 1, .idle);
+    try h.send_click(think_rect.x + 2, think_rect.y);
+    try testing.expectEqual(!think_before, h.app.thinking_shown);
+
+    const tools_before = h.app.tools_expanded;
+    const tools_rect = h.app.hit_map.find_rect(.{ .settings_row = 4 }) orelse
+        return error.MissingRowHitRect;
+    try h.send_click(tools_rect.x + 2, tools_rect.y);
+    try testing.expectEqual(!tools_before, h.app.tools_expanded);
+
+    // Wheel scrolls active SettingsOverlay tab cleanly without leaking to chat underneath.
+    try h.resize(52, 12);
+    h.app.page_offset = 0;
+    try h.render_and_audit(11, 2, .idle);
+    const scroll_before = h.app.settings_overlay.current_scroll_ptr().*;
+    try h.send_wheel(10, 5, 1.0);
+    try h.send_wheel(10, 5, 1.0);
+    try h.send_wheel(10, 5, 1.0);
+    try h.render_and_audit(11, 3, .idle);
+    const scroll_down = h.app.settings_overlay.current_scroll_ptr().*;
+    try testing.expect(scroll_down > scroll_before);
+    try testing.expectEqual(@as(u32, 0), h.app.page_offset);
+
+    for (0..scroll_down + 1) |_| try h.send_wheel(10, 5, -1.0);
+    try h.render_and_audit(11, 4, .idle);
+    try testing.expectEqual(@as(u32, 0), h.app.settings_overlay.current_scroll_ptr().*);
+    try testing.expectEqual(@as(u32, 0), h.app.page_offset);
+
+    // Moving mouse off-target and out-of-bounds clears hover cleanly (zero sticky hover).
+    try h.send_motion(0, 1); // separator rule
+    try testing.expectEqual(@as(?hit.HitKind, null), h.app.hover);
+    try h.send_motion(65535, 65535);
+    try testing.expectEqual(@as(?hit.HitKind, null), h.app.hover);
+}
+
+test "qa_fuzz: wrapped Approval chips at 50x20 hit-test exact decisions and hover hygiene" {
+    const gpa = testing.allocator;
+    var h = try Harness.init(gpa, 50, 20);
+    defer h.deinit();
+    try h.load_standard_chat();
+    try h.push_approval_request(.command);
+    try h.render_and_audit(12, 0, .approval);
+
+    const expected = [_]wire.ApprovalDecision{ .once, .session, .project, .deny, .cancel };
+    var min_y: u16 = std.math.maxInt(u16);
+    var max_y: u16 = 0;
+    for (expected, 0..) |decision, idx| {
+        const rect = h.app.hit_map.find_rect(.{ .approval_chip = decision }) orelse
+            return error.MissingApprovalChipHitRect;
+        min_y = @min(min_y, rect.y);
+        max_y = @max(max_y, rect.y);
+
+        // Both start and end cells of each chip resolve to the exact decision.
+        try testing.expect(
+            h.app.hit_map.hit_test(rect.x, rect.y).?.eql(.{ .approval_chip = decision }),
+        );
+        try testing.expect(
+            h.app.hit_map.hit_test(rect.x + rect.w - 1, rect.y).?.eql(.{
+                .approval_chip = decision,
+            }),
+        );
+
+        // Hovering sets exact chip hover and renders cleanly without layout shift.
+        try h.send_motion(@floatFromInt(rect.x), @floatFromInt(rect.y));
+        try testing.expect(h.app.is_hovered(.{ .approval_chip = decision }));
+        try h.render_and_audit(12, @intCast(idx + 1), .approval);
+    }
+    // Chips must wrap across at least 2 rows at 50 cols.
+    try testing.expect(max_y > min_y);
+
+    // Moving off-chip clears hover cleanly.
+    try h.send_motion(0, 0);
+    try testing.expectEqual(@as(?hit.HitKind, null), h.app.hover);
+}
+
+test "qa_fuzz: overlay wheel isolation, chat tool toggle, composer click, and resize/1x1 safety" {
+    const gpa = testing.allocator;
+    var h = try Harness.init(gpa, 80, 24);
+    defer h.deinit();
+    try h.load_standard_chat();
+
+    // 1. HelpOverlay wheel scrolls help without leaking to chat underneath.
+    try h.open_overlay(.help);
+    try h.render_and_audit(13, 0, .idle);
+    try h.send_wheel(10, 5, 1.0);
+    try h.render_and_audit(13, 1, .idle);
+    try testing.expect(h.app.help_overlay.scroll > 0);
+    try testing.expectEqual(@as(u32, 0), h.app.page_offset);
+    h.app.close_overlays();
+
+    // 2. Subagents transcript wheel scrolls transcript and header click returns to list.
+    try h.open_overlay(.subagents);
+    const fa = h.fixture_arena.allocator();
+    try h.app.subagents.show_transcript(fa, 0, .{
+        .items = &.{.{
+            .id = "sub_t1",
+            .kind = .agent_message,
+            .status = .completed,
+            .data = try parse_json(
+                fa,
+                "{\"text\":\"line1\\nline2\\nline3\\nline4\\nline5\\nline6\\n" ++
+                    "line7\\nline8\\nline9\\nline10\\nline11\\nline12\\n" ++
+                    "line13\\nline14\\nline15\\nline16\\nline17\\nline18\\n" ++
+                    "line19\\nline20\"}",
+            ),
+        }},
+        .next = null,
+    });
+    try h.render_and_audit(13, 2, .subagents);
+    try h.send_wheel(10, 10, -1.0);
+    try testing.expect(h.app.subagents.scroll > 0);
+    try testing.expectEqual(@as(u32, 0), h.app.page_offset);
+    const back_rect = h.app.hit_map.find_rect(.subagents_transcript_back) orelse
+        return error.MissingTranscriptBackRect;
+    try h.send_click(back_rect.x, back_rect.y);
+    try testing.expectEqual(@as(@TypeOf(h.app.subagents.view), .list), h.app.subagents.view);
+    h.app.close_overlays();
+
+    // 3. Tool card click toggles tools_expanded; composer click places cursor accurately.
+    try h.render_and_audit(13, 3, .idle);
+    if (h.app.hit_map.find_rect(.chat_tool_toggle)) |tool_rect| {
+        const before = h.app.tools_expanded;
+        try h.send_click(tool_rect.x + 1, tool_rect.y);
+        try testing.expectEqual(!before, h.app.tools_expanded);
+    }
+
+    _ = h.app.editor.prefill("hello world");
+    try h.render_and_audit(13, 4, .idle);
+    const comp_rect = h.app.hit_map.find_rect(.composer_area) orelse
+        return error.MissingComposerRect;
+    const span = h.app.hit_map.prompt_row_at(comp_rect.y) orelse
+        return error.MissingPromptRowSpan;
+    try h.send_click(span.start_col + 5, comp_rect.y);
+    try testing.expectEqual(@as(u32, 5), h.app.editor.cursor);
+
+    // 4. Resize event clears stale hit map; 1x1 viewport + OOB clicks/motion never panic.
+    var evs: event.EventList = .{};
+    defer evs.deinit(gpa);
+    _ = try h.app.input(
+        &h.client,
+        h.frame_arena.allocator(),
+        .{ .resize = .{ .width = 1, .height = 1 } },
+        &evs,
+        .last,
+    );
+    try testing.expectEqual(@as(u16, 0), h.app.hit_map.len);
+    try testing.expectEqual(@as(?hit.HitKind, null), h.app.hover);
+    try h.send_click(0, 0);
+
+    try h.resize(1, 1);
+    try h.render_and_audit(13, 5, .idle);
+    try h.send_motion(0, 0);
+    try h.send_motion(65535, 65535);
+    try h.send_click(0, 0);
+    try h.send_mouse(.left, .press, 65535, 65535);
+    try h.send_mouse(.left, .press, -5, -5);
+    try h.send_wheel(0, 0, -1.0);
+    try h.send_wheel(65535, 65535, 1.0);
+    try testing.expectEqual(@as(?hit.HitKind, null), h.app.hover);
 }
