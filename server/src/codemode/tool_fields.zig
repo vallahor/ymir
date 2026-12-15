@@ -192,8 +192,46 @@ const Fields = struct {
 /// Checks and fixes the fields of `t` (null: no table, as {}) for the strict tool `name`.
 /// Raises the problems as one error, after the fixes went into `t`.
 pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) LuaFailure!Fixed {
+    return check_schema(ev, name, try helpers.schema_fields(ev.arena, schema_json), t);
+}
+
+/// The parsed schema fields of the strict tools one run calls, by catalog index. An entry keeps
+/// its own copy of the schema text and serves only those exact bytes: a tool whose schema
+/// changed (a catalog or MCP update) parses again, so a hit is never stale. The entries are at
+/// most one per catalog tool; a changed schema replaces its entry.
+pub const SchemaCache = struct {
+    entries: std.AutoHashMapUnmanaged(u32, Cached) = .empty,
+
+    const Cached = struct { schema_json: []const u8, fields: ?helpers.SchemaFields };
+
+    /// The fields of `schema_json`, the schema of tool `index` (null: no properties object).
+    /// A hit allocates nothing; `arena` outlives the cache.
+    pub fn get(
+        cache: *SchemaCache,
+        arena: Allocator,
+        index: u32,
+        schema_json: []const u8,
+    ) Allocator.Error!?helpers.SchemaFields {
+        if (cache.entries.getPtr(index)) |entry| {
+            if (std.mem.eql(u8, entry.schema_json, schema_json)) return entry.fields;
+        }
+        // The fields point into the copy, not into the catalog's text that may go away.
+        const owned = try arena.dupe(u8, schema_json);
+        const fields = try helpers.schema_fields(arena, owned);
+        try cache.entries.put(arena, index, .{ .schema_json = owned, .fields = fields });
+        return fields;
+    }
+};
+
+/// `check` with the schema already parsed (SchemaCache.get); null: no properties object.
+pub fn check_schema(
+    ev: *Eval,
+    name: []const u8,
+    parsed: ?helpers.SchemaFields,
+    t: ?TableId,
+) LuaFailure!Fixed {
     const intent_tool = std.meta.stringToEnum(Intent, name);
-    const schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
+    const schema = parsed orelse return .{};
     var fields: Fields = .{};
     if (t) |table| {
         try positional(ev, table, schema);
@@ -697,4 +735,101 @@ test "tool_fields: READ_FIELDS_TEXT omits phantom full and typo_of maps full to 
     // When full is valid (legacy catalog read), typo_of does not rewrite it.
     const legacy = [_][]const u8{ "path", "full", "whole" };
     try std.testing.expectEqualStrings("", typo_of("full", &legacy, &.{}, true));
+}
+
+/// The field check of `keys` (each set to 1) against `schema`, as one text.
+fn field_check_text(
+    arena: Allocator,
+    schema: helpers.SchemaFields,
+    keys: []const []const u8,
+    lenient: bool,
+) Allocator.Error![]const u8 {
+    var fields: Fields = .{};
+    for (keys) |k| fields.set(k, value.int_value(1), k);
+    var problems: std.ArrayList([]const u8) = .empty;
+    var taken: std.ArrayList([]const u8) = .empty;
+    var ignored: std.ArrayList([]const u8) = .empty;
+    try check_fields(arena, &fields, schema, &.{}, lenient, &problems, &taken, &ignored);
+    return arena.print("problems={s} taken={s} ignored={s}", .{
+        try std.mem.join(arena, "; ", problems.items),
+        try std.mem.join(arena, ", ", taken.items),
+        try std.mem.join(arena, ", ", ignored.items),
+    });
+}
+
+fn expect_same_fields(
+    arena: Allocator,
+    want: helpers.SchemaFields,
+    got: helpers.SchemaFields,
+) !void {
+    try std.testing.expectEqual(want.names.len, got.names.len);
+    for (want.names, got.names) |w, g| try std.testing.expectEqualStrings(w, g);
+    try std.testing.expectEqual(want.required.len, got.required.len);
+    for (want.required, got.required) |w, g| try std.testing.expectEqualStrings(w, g);
+    for (want.names) |k| {
+        try std.testing.expectEqualStrings(
+            try choices_of(arena, want, k),
+            try choices_of(arena, got, k),
+        );
+    }
+}
+
+test "tool_fields: cached schema fields check like parsed ones and follow a changed schema" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first =
+        \\{"type":"object","properties":{"path":{"type":"string"},
+        \\"mode":{"type":"string","enum":["fast","full"]},"limit":{"type":"integer"}},
+        \\"required":["path","mode"]}
+    ;
+    const second =
+        \\{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+    ;
+    var cache: SchemaCache = .{};
+    const parsed = (try helpers.schema_fields(arena, first)).?;
+    const miss = (try cache.get(arena, 0, first)).?;
+    try expect_same_fields(arena, parsed, miss);
+    const hit = (try cache.get(arena, 0, first)).?;
+    // A hit gives the entry's own lists: no parse ran.
+    try std.testing.expectEqual(miss.names.ptr, hit.names.ptr);
+    const cases = [_]struct { keys: []const []const u8, lenient: bool }{
+        .{ .keys = &.{ "pth", "colour" }, .lenient = true },
+        .{ .keys = &.{ "pth", "colour" }, .lenient = false },
+        .{ .keys = &.{ "path", "path_", "mode" }, .lenient = true },
+        .{ .keys = &.{}, .lenient = true },
+        .{ .keys = &.{ "path", "mode", "limit" }, .lenient = false },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqualStrings(
+            try field_check_text(arena, parsed, c.keys, c.lenient),
+            try field_check_text(arena, hit, c.keys, c.lenient),
+        );
+    }
+    try std.testing.expectEqualStrings(
+        "problems=mode is required (fast, full) taken=pth as path ignored=colour",
+        try field_check_text(arena, hit, &.{ "pth", "colour" }, true),
+    );
+    // The same text at another address is still a hit.
+    const copy = try arena.dupe(u8, first);
+    try std.testing.expectEqual(miss.names.ptr, (try cache.get(arena, 0, copy)).?.names.ptr);
+    // New bytes at the same address and length parse again: "limit" becomes "lines".
+    const at = std.mem.find(u8, copy, "limit").?;
+    @memcpy(copy[at..][0.."lines".len], "lines");
+    const rewritten = (try cache.get(arena, 0, copy)).?;
+    try std.testing.expect(rewritten.names.ptr != miss.names.ptr);
+    try expect_same_fields(arena, (try helpers.schema_fields(arena, copy)).?, rewritten);
+    try std.testing.expect(contains(rewritten.names, "lines"));
+    try std.testing.expect(!contains(rewritten.names, "limit"));
+    // A changed schema at the same index parses again.
+    const changed = (try cache.get(arena, 0, second)).?;
+    try expect_same_fields(arena, (try helpers.schema_fields(arena, second)).?, changed);
+    try std.testing.expectEqualStrings(
+        "problems=query is required taken= ignored=path",
+        try field_check_text(arena, changed, &.{"path"}, true),
+    );
+    // A schema with no properties object is no strict schema, on a miss and on a hit.
+    try std.testing.expect((try cache.get(arena, 1, "{}")) == null);
+    try std.testing.expect((try cache.get(arena, 1, "{}")) == null);
+    try std.testing.expectEqual(@as(u32, 2), cache.entries.count());
 }

@@ -32,6 +32,13 @@ pub fn build(b: *std.Build) void {
     // Debug is the default because it compiles fastest. Use -Doptimize=ReleaseFast for
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug information from the binaries");
+    // -Dprofile: sampling profilers (sample, xctrace, samply, perf) unwind by frame pointer and
+    // name frames from symbols; release modes omit the one and may strip the other.
+    const profile = b.option(bool, "profile", "Keep frame pointers and symbols for " ++
+        "sampling/flamegraph profiling") orelse false;
+    const omit_frame_pointer: ?bool = if (profile) false else null;
+    // An explicit -Dstrip wins; else a profile build keeps its symbols.
+    const profile_strip: ?bool = if (profile) strip orelse false else strip;
     const base = b.option([]const u8, "base", "test_impact: compare BASE...HEAD (e.g. main)");
     const selected = if (base) |ref| impact.changed_roots(b, ref) else impact.Roots.empty;
     const build_id = b.option([]const u8, "build_id", "Build id that the server reports") orelse
@@ -133,6 +140,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .omit_frame_pointer = omit_frame_pointer,
     };
     const server = b.addModule("ymir_server", server_options);
     const server_test = b.createModule(server_options);
@@ -305,7 +313,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("server/src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = strip,
+            .strip = profile_strip,
+            .omit_frame_pointer = omit_frame_pointer,
             .imports = &.{.{ .name = "ymir_server", .module = server }},
         }),
     });
