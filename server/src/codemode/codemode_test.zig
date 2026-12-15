@@ -12732,6 +12732,14 @@ test "codemode: run accepts string-list cmd and grep supports body with patterns
     errdefer std.debug.print("body_false: {s}\n", .{body_false.text});
     try testing.expect(!body_false.is_error);
     try testing.expectEqualStrings("1", body_false.text);
+    // One pattern with body=false is the plain search too: a table with rows, not a string.
+    const single_false = try tree.run(
+        \\local g = grep{pattern="return 10", regex=false, body=false}
+        \\text(type(g) .. " " .. #g.rows)
+    );
+    errdefer std.debug.print("single_false: {s}\n", .{single_false.text});
+    try testing.expect(!single_false.is_error);
+    try testing.expectEqualStrings("table 1", single_false.text);
     const arr_cmd = try tree.run(
         \\local o = run{cmd={"echo", "array-cmd-ok"}}
         \\text(o.text)

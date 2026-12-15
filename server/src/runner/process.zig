@@ -11079,7 +11079,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
         .{ .code = "text(git{})", .guide = "[ymir guide] No change yet. Next: the remaining " ++
             "reads in one call. Edit when you can name the place, the existing code it reuses " ++
             "and the done check. For a question, answer once each figure is confirmed by a " ++
-            "read; cross-check counts that come from an index." },
+            "read; a figure that a result of this turn gives needs no second count." },
         .{ .code = edit ++ "text(git{})", .guide = changed },
         .{ .code = edit ++ "text(git({}, {structured=true}).text)", .guide = changed },
         .{ .code = edit ++ "text(git{blame={path=\"src/a.go\", from=5}})", .guide = changed },

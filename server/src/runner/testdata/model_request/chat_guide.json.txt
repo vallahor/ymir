@@ -10,7 +10,7 @@ n passed after the last edit of file.txt. If it covers the request, answer; else
 es, once.","checks":""},{"code":"text(edit{path=\"missing.txt\",line=1,replace=\"b\"})","guide":"[ym
 ir guide] No change yet. Next: the remaining reads in one call. Edit when you can name the place, th
 e existing code it reuses and the done check. For a question, answer once each figure is confirmed b
-y a read; cross-check counts that come from an index.","checks":""},{"code":"text(write{path=\"file.
+y a read; a figure that a result of this turn gives needs no second count.","checks":""},{"code":"text(write{path=\"file.
 txt\",content=\"one\"}); text(run{cmd=[=[printf 'printf \"file.txt:1: mismatch\\n\"; false\\n' > che
 ck.sh; sh check.sh]=],expect=\"fail\"})","guide":"[ymir guide] The verification failed at file.txt:1
  after the edits of file.txt. Next, one call: fix from this output, then rerun the same verification

@@ -337,6 +337,16 @@ fn format_error_prompt(
     return arena.print("Error: {s}\nNext step: {s}", .{ what, next_step });
 }
 
+/// Words that Lua reserves: a table key with one of these names needs the `["key"]` form.
+const LUA_RESERVED_WORDS: std.StaticStringMap(void) = .initComptime(.{
+    .{"and"},   .{"break"}, .{"do"},       .{"else"},  .{"elseif"}, .{"end"},
+    .{"false"}, .{"for"},   .{"function"}, .{"goto"},  .{"if"},     .{"in"},
+    .{"local"}, .{"nil"},   .{"not"},      .{"or"},    .{"repeat"}, .{"return"},
+    .{"then"},  .{"true"},  .{"until"},    .{"while"},
+});
+
+/// `key` as a Lua table key: the bare name, or `["key"]` when the name is not an identifier
+/// or is a reserved word (`in`, `not`), which a bare key cannot be.
 fn lua_table_key(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
     const is_ident = blk: {
         if (key.len == 0) break :blk false;
@@ -344,7 +354,7 @@ fn lua_table_key(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
         for (key[1..]) |c| {
             if (!(std.ascii.isAlphanumeric(c) or c == '_')) break :blk false;
         }
-        break :blk true;
+        break :blk !LUA_RESERVED_WORDS.has(key);
     };
     if (is_ident) return key;
     return arena.print("[{s}]", .{try file_query.quote_lua_string(arena, key)});
@@ -1637,7 +1647,7 @@ const SqlBuilder = struct {
                 const k_field = try lua_table_key(b.arena, field_name);
                 const next = try b.arena.print(
                     "query{{from={s}, where={{{s}={{{s}=\"value\"}}}}}}",
-                    .{ q_tbl, k_field, sug },
+                    .{ q_tbl, k_field, try lua_table_key(b.arena, sug) },
                 );
                 return b.invalid(try format_error_prompt(b.arena, msg, next));
             };
@@ -2712,7 +2722,7 @@ fn normalize_field_cond(
                 .{
                     try file_query.quote_lua_string(arena, tbl),
                     try lua_table_key(arena, field_name),
-                    sug,
+                    try lua_table_key(arena, sug),
                 },
             );
             return .{ .err = try format_error_prompt(arena, what, next) };
@@ -2736,7 +2746,7 @@ fn normalize_field_cond(
                 .{
                     try file_query.quote_lua_string(arena, tbl),
                     try lua_table_key(arena, field_name),
-                    canon,
+                    try lua_table_key(arena, canon),
                 },
             );
             return .{ .err = try format_error_prompt(arena, what, next) };

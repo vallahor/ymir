@@ -3383,11 +3383,12 @@ pub fn run_with_options(
         try builder.issues.append(arena, iss);
     }
     const cap = args.limit orelse Value{ .integer = 20 };
-    if (cap != .integer or cap.integer < 1 or cap.integer > ROWS_MAX) return .{
+    if (cap != .integer or cap.integer < 1) return .{
         .failed = true,
         .text = "query: limit is an integer from 1 to 200",
     };
-    const limit: u32 = @intCast(cap.integer);
+    // A limit above the cap gets the cap: the rows stay bounded and `more` says that rows remain.
+    const limit: u32 = @intCast(@min(cap.integer, @as(i64, ROWS_MAX)));
     const project_hint: []const u8 = if (args.project) |value| switch (value) {
         .string => value.string,
         else => return .{
@@ -4825,7 +4826,6 @@ const BAD = [_][2][]const u8{
     .{ "{\"from\":\"runs\",\"group\":\"state\",\"order\":\"id\"}", "query: order with group " ++
         "is by count or a group field (state)" },
     .{ "{\"from\":\"runs\",\"limit\":0}", "query: limit is an integer from 1 to 200" },
-    .{ "{\"from\":\"runs\",\"limit\":201}", "query: limit is an integer from 1 to 200" },
     .{ "{\"from\":\"runs\",\"limit\":\"5\"}", "query: limit is an integer from 1 to 200" },
     .{ "{\"from\":\"messages\",\"of\":\"../x\"}", "query: of is a session or run id" },
 };

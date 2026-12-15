@@ -12257,15 +12257,16 @@ const GREP_FIELDS = unified_grep.REQUEST_FIELDS ++ [_][]const u8{ "expand", "bod
 const GREP_ACCEPTED = GREP_FIELDS ++
     [_][]const u8{ "literal", "ignoreCase", "in", "list", "expect", "always" };
 
-/// Truly native-only grep options (excluding `context` which only routes native when > 0).
-const NATIVE_GREP_KEYS = [_][]const u8{
-    "expand", "body", "ignoreCase", "in", "list",
-};
+/// Truly native-only grep options (excluding `context` which only routes native when > 0,
+/// and `body` which only routes native when it is truthy).
+const NATIVE_GREP_KEYS = [_][]const u8{ "expand", "ignoreCase", "in", "list" };
 
 fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
     for (NATIVE_GREP_KEYS) |k| {
         if (value.raw_get_str(&ev.o, tbl, k).kind != .nil) return true;
     }
+    // body=false asks for the plain result: it keeps .rows, .paths and .qid.
+    if (value.truthy(value.raw_get_str(&ev.o, tbl, "body"))) return true;
     const ctx_v = value.raw_get_str(&ev.o, tbl, "context");
     if (ctx_v.kind == .int and ctx_v.u.i > 0) return true;
     return false;

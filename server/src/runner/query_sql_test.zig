@@ -1227,6 +1227,24 @@ test "query_sql: forgiving ergonomics, aliases, partial select, errors, and TOON
         try testing.expect(std.mem.find(u8, r_bad_op.text, "Error:") != null);
         try testing.expect(std.mem.find(u8, r_bad_op.text, "Next step:") != null);
     }
+
+    // 6. The suggested operator is a Lua reserved word: the Next step is valid Lua.
+    {
+        const r_reserved = try query_sql.run_sql_query(
+            f.place(),
+            testing.io,
+            arena,
+            "{\"from\":\"runs\",\"where\":{\"state\":{\"in_\":[\"done\"]}}}",
+            .{},
+        );
+        try testing.expect(r_reserved.failed);
+        errdefer std.debug.print("{s}\n", .{r_reserved.text});
+        try testing.expect(std.mem.find(u8, r_reserved.text, "did you mean 'in'?") != null);
+        try testing.expect(
+            std.mem.find(u8, r_reserved.text, "where={state={[\"in\"]=\"value\"}}") != null,
+        );
+        try testing.expect(std.mem.find(u8, r_reserved.text, "{in=") == null);
+    }
 }
 
 test "query_sql: timestamp aliases on decisions, entries, events, requests, sessions, projects" {

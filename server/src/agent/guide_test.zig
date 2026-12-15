@@ -646,8 +646,8 @@ test "guide: a nested structured grep leaves the phase line in place" {
     const line = try guide.turn(arena.allocator(), .{ .io = testing.io }, &.{script}, false);
     try testing.expectEqualStrings(PREFIX ++ "No change yet. Next: the remaining reads in one " ++
         "call. Edit when you can name the place, the existing code it reuses and the done " ++
-        "check. For a question, answer once each figure is confirmed by a read; cross-check " ++
-        "counts that come from an index.", line);
+        "check. For a question, answer once each figure is confirmed by a read; a figure that " ++
+        "a result of this turn gives needs no second count.", line);
     try testing.expectEqual(0, guide.fired.get(.search));
 }
 

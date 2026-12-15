@@ -843,6 +843,36 @@ pub fn execute(
             },
         };
     };
+    // A literal `a|b` that matches nothing: the caller meant the names, not the bar.
+    if (mode == .content and result.total == 0 and !effective_req.regex and !regex_fallback and
+        effective_req.patterns.len == 0)
+    {
+        if (try split_literal_alternatives(arena, effective_req.pattern.?)) |alternatives| {
+            var alt_req = effective_req;
+            alt_req.pattern = null;
+            alt_req.patterns = alternatives;
+            var alt_result = try run_multi_pattern(
+                arena,
+                scratch_gpa,
+                ctx,
+                root_dir,
+                candidates,
+                alt_req,
+                mode,
+                &regex_cache,
+                max_rows,
+                out_budget,
+            );
+            if (alt_result.total > 0) {
+                alt_result.text = try std.mem.concat(
+                    arena,
+                    u8,
+                    &.{ LITERAL_ALTERNATIVES_NOTE, alt_result.text },
+                );
+                return alt_result;
+            }
+        }
+    }
     if (regex_fallback) {
         result.text = try std.mem.concat(
             arena,
@@ -851,6 +881,28 @@ pub fn execute(
         );
     }
     return result;
+}
+
+/// The first line of a result that came from the `|` alternatives of a literal pattern.
+pub const LITERAL_ALTERNATIVES_NOTE =
+    "note: the literal pattern matched nothing; searched its | alternatives as literals\n";
+
+/// The `|` alternatives of a literal pattern, for the search after the whole pattern matched
+/// nothing. Null when the pattern has fewer than two alternatives or more than the limit.
+fn split_literal_alternatives(
+    arena: Allocator,
+    pattern: []const u8,
+) Allocator.Error!?[]const []const u8 {
+    if (std.mem.findScalar(u8, pattern, '|') == null) return null;
+    var alternatives: std.ArrayList([]const u8) = .empty;
+    var parts = std.mem.splitScalar(u8, pattern, '|');
+    while (parts.next()) |part| {
+        if (part.len == 0) continue;
+        if (alternatives.items.len == PATTERNS_MAX) return null;
+        try alternatives.append(arena, part);
+    }
+    if (alternatives.items.len < 2) return null;
+    return alternatives.items;
 }
 
 fn collect_candidates_single(
@@ -3951,6 +4003,45 @@ test "unified_grep: implicit invalid regex falls back to literal; explicit regex
     const explicit = try parse_request_json(arena, "{\"pattern\":\"apply_api(\",\"regex\":true}");
     try testing.expect(explicit.regex_explicit);
     try testing.expectError(error.InvalidRegex, execute(arena, &ctx, explicit));
+}
+test "unified_grep: a literal a|b that matches nothing searches its | alternatives" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.zig", .data = "fn map_entry() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two.zig", .data = "const clone_value = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bar.txt", .data = "left|right\n" });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const ctx: GrepContext = .{ .io = io, .root_path = root_abs };
+
+    // No line has the whole text: each alternative is searched as a literal, with a note.
+    const alternatives = try execute(arena, &ctx, try parse_request_json(
+        arena,
+        "{\"pattern\":\"map_entry|clone_value|destroy_value\",\"regex\":false}",
+    ));
+    try testing.expectEqual(@as(u32, 2), alternatives.total);
+    try testing.expect(std.mem.startsWith(u8, alternatives.text, LITERAL_ALTERNATIVES_NOTE));
+    try testing.expect(std.mem.find(u8, alternatives.text, "one.zig") != null);
+    try testing.expect(std.mem.find(u8, alternatives.text, "two.zig") != null);
+
+    // A line has the whole text: the literal is the answer, with no note.
+    const whole = try execute(arena, &ctx, try parse_request_json(
+        arena,
+        "{\"pattern\":\"left|right\",\"regex\":false}",
+    ));
+    try testing.expectEqual(@as(u32, 1), whole.total);
+    try testing.expect(std.mem.find(u8, whole.text, "note:") == null);
+
+    // No alternative matches, or there is only one: the empty result stays as it was.
+    for ([_][]const u8{ "no_such_a|no_such_b", "map_entry|", "(q.q|zzz" }) |pattern| {
+        const none = try execute(arena, &ctx, .{ .pattern = pattern, .regex = false });
+        try testing.expectEqual(@as(u32, 0), none.total);
+        try testing.expectEqualStrings("No matches.", none.text);
+    }
 }
 
 test "unified_grep: missing path surfaces missing.zig hints without leaking root" {

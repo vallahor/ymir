@@ -278,8 +278,8 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
 /// The guide line on the last result of a batch that changed no file.
 const NO_CHANGE_GUIDE = "[ymir guide] No change yet. Next: the remaining reads in one call. " ++
     "Edit when you can name the place, the existing code it reuses and the done check. For a " ++
-    "question, answer once each figure is confirmed by a read; cross-check counts that " ++
-    "come from an index.";
+    "question, answer once each figure is confirmed by a read; a figure that a result of " ++
+    "this turn gives needs no second count.";
 /// The budget line on the last result of step 1 of a turn with the default window and a 0k context.
 const FIRST_STEP_BUDGET =
     "[ymir budget] step 1 of 256 in this turn, 0 min elapsed (no time limit), context " ++

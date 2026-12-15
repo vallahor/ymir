@@ -2755,10 +2755,23 @@ test "subagents tools: query caps the visible rows at 200" {
     );
     try testing.expectEqual(200, details.object.get("count").?.integer);
     try testing.expect(details.object.get("more").?.bool);
+    // A limit above the cap gets the cap, not a refusal: the rows stay bounded.
     const too_many = try query(&rig,
-        \\{"from":"kv","limit":201}
+        \\{"from":"kv","select":"key","limit":201}
     );
-    try testing.expectEqualStrings("query: limit is an integer from 1 to 200", too_many.text);
+    try testing.expect(!too_many.failed);
+    const capped = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        rig.arena.allocator(),
+        too_many.details_json,
+        .{},
+    );
+    try testing.expectEqual(200, capped.object.get("count").?.integer);
+    try testing.expect(capped.object.get("more").?.bool);
+    const zero = try query(&rig,
+        \\{"from":"kv","limit":0}
+    );
+    try testing.expectEqualStrings("query: limit is an integer from 1 to 200", zero.text);
 }
 
 test "subagents tools: start defaults to a managed tree only in a checkout with a commit" {

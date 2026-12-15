@@ -1072,7 +1072,7 @@ test "explore reference: the result and guide give only one filled template" {
             const expected = "[ymir guide] No change yet. Next: the remaining reads in one " ++
                 "call. Edit when you can name the place, the existing code it reuses and " ++
                 "the done check. For a question, answer once each figure is confirmed by a " ++
-                "read; cross-check counts that come from an index.";
+                "read; a figure that a result of this turn gives needs no second count.";
             try testing.expect(std.mem.startsWith(u8, line, expected));
         }
     }

@@ -1488,6 +1488,13 @@ pub fn apply_flags(arena: Allocator, in: *Input) Allocator.Error!?[]const u8 {
             },
         }
     }
+    // A spec with no ':' names a revision, not REV:PATH: it is the rev, so paths may follow.
+    if (in.verb == .show and in.rev.len == 0 and in.spec.len > 0 and
+        std.mem.findScalar(u8, in.spec, ':') == null)
+    {
+        in.rev = in.spec;
+        in.spec = "";
+    }
     return null;
 }
 
@@ -1797,6 +1804,9 @@ pub const Plan = struct {
     hint_paths: []const []const u8 = &.{},
     /// For `show` line pagination.
     from_line: i64 = 1,
+    /// The same diff with its patch (`-p`), planned for a stat-only diff: `execute` runs it
+    /// when the stat is small. Empty: no patch is planned.
+    patch_argv: []const []const u8 = &.{},
     /// Structured parser mode for hybrid verbs (`branch`, `tag`, `stash`).
     parse_mode: ParseMode = .default,
 };
@@ -1908,6 +1918,8 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                 "--name-only"
             else
                 "--numstat";
+            // The end of the mode argument: where the planned patch puts its -p.
+            var mode_end: usize = 0;
             if (in.rev.len > 0) {
                 try argv.appendSlice(arena, &.{
                     "show",
@@ -1917,6 +1929,7 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                     "--no-textconv",
                     diff_mode_arg,
                 });
+                mode_end = argv.items.len;
                 if (in.ignore_space) try argv.append(arena, "-w");
                 if (in.hunks) try argv.appendSlice(arena, &.{
                     "-p",
@@ -1933,6 +1946,7 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                 if (in.staged) try argv.append(arena, "--cached");
                 if (in.ignore_space) try argv.append(arena, "-w");
                 try argv.append(arena, diff_mode_arg);
+                mode_end = argv.items.len;
                 if (in.hunks) try argv.appendSlice(arena, &.{
                     "-p",
                     try arena.print("-U{d}", .{ctx}),
@@ -1951,12 +1965,24 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                 if (try validate_path(arena, in.verb, p, false)) |why| return .{ .err = why };
                 try argv.append(arena, p);
             }
+            // A stat-only diff also plans its patch: execute shows a small one with no second
+            // call.
+            var patch_argv: []const []const u8 = &.{};
+            if (!in.hunks and !in.stat and !names_only and !name_status) {
+                const with_patch = try arena.alloc([]const u8, argv.items.len + 2);
+                @memcpy(with_patch[0..mode_end], argv.items[0..mode_end]);
+                with_patch[mode_end] = "-p";
+                with_patch[mode_end + 1] = try arena.print("-U{d}", .{ctx});
+                @memcpy(with_patch[mode_end + 2 ..], argv.items[mode_end..]);
+                patch_argv = with_patch;
+            }
             return .{ .ok = .{
                 .verb = in.verb,
                 .action = if (in.staged) "diff.staged" else "diff",
                 .argv = argv.items,
                 .mutating = false,
                 .policy = pol,
+                .patch_argv = patch_argv,
             } };
         },
 
@@ -2686,6 +2712,12 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
         },
 
         .stash => {
+            // Without an action the verb lists: a message there would be dropped silently.
+            if (in.action.len == 0 and in.message.len > 0) return .{
+                .err = "Error: git.stash: message needs action=\"push\"; with no action the " ++
+                    "verb lists the stashes.\n" ++
+                    "Next step: git.stash{action=\"push\", message=\"...\"}",
+            };
             const act: StashAction = if (in.action.len == 0) .list else switch (try parse_enum(
                 StashAction,
                 arena,
@@ -3102,6 +3134,40 @@ pub fn execute(
     return res;
 }
 
+/// A stat-only diff of at most this many changed lines, in at most this many files, carries
+/// its patch: the next call would ask for it, and a round trip costs more than these lines.
+pub const AUTO_PATCH_LINES_MAX: i64 = 60;
+pub const AUTO_PATCH_FILES_MAX: i64 = 8;
+
+/// Adds the patch of a small stat-only diff to `res.text`. The stat stays the answer when
+/// the diff is not small or the second read fails.
+fn attach_small_patch(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    dir: []const u8,
+    plan: Plan,
+    res: *OpResult,
+) Allocator.Error!void {
+    if (plan.patch_argv.len == 0) return;
+    const files = res.files_count orelse return;
+    if (files == 0 or files > AUTO_PATCH_FILES_MAX) return;
+    if ((res.add_lines orelse 0) + (res.del_lines orelse 0) > AUTO_PATCH_LINES_MAX) return;
+    const cap = try git_run.run_captured(
+        arena,
+        io,
+        env,
+        dir,
+        plan.patch_argv,
+        OUTPUT_BYTES_MAX,
+        git_run.TIMEOUT_MS,
+    );
+    if (!cap.success or cap.truncated) return;
+    var with_patch = res.*;
+    with_patch.stdout = cap.stdout;
+    try parse_diff(arena, true, false, false, &with_patch);
+    res.text = with_patch.text;
+}
 fn populate_success(
     arena: Allocator,
     io: Io,
@@ -3113,13 +3179,11 @@ fn populate_success(
 ) Allocator.Error!void {
     switch (plan.verb) {
         .status => try parse_status(arena, res),
-        .diff => try parse_diff(
-            arena,
-            in.hunks,
-            (in.names_only or in.name_status) and !in.hunks,
-            in.stat,
-            res,
-        ),
+        .diff => {
+            const listing = (in.names_only or in.name_status) and !in.hunks;
+            try parse_diff(arena, in.hunks, listing, in.stat, res);
+            if (plan.patch_argv.len > 0) try attach_small_patch(arena, io, env, dir, plan, res);
+        },
         .log => try parse_log(arena, plan.limit, res),
         .show => try parse_show(arena, plan.from_line, in, res),
         .blame => try parse_blame(arena, in.path, res),
@@ -3327,10 +3391,16 @@ fn parse_diff(
         var buf: std.ArrayList(u8) = .empty;
         var lines = std.mem.splitScalar(u8, res.stdout, '\n');
         while (lines.next()) |raw| {
-            const path = std.mem.trimEnd(u8, raw, "\r");
-            if (path.len == 0) continue;
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) continue;
+            // A --name-status row is STATUS<tab>PATH (a rename: STATUS<tab>OLD<tab>NEW): the
+            // text keeps the row, the item's path is its last field.
+            const path = if (std.mem.findScalarLast(u8, line, '\t')) |tab|
+                line[tab + 1 ..]
+            else
+                line;
             if (items.items.len > 0) try buf.append(arena, '\n');
-            try buf.appendSlice(arena, path);
+            try buf.appendSlice(arena, line);
             try items.append(arena, .{ .path = path });
         }
         res.files_count = @intCast(items.items.len);
@@ -3440,13 +3510,25 @@ fn parse_show(arena: Allocator, from_line: i64, in: Input, res: *OpResult) Alloc
     var lines = std.mem.splitScalar(u8, res.stdout, '\n');
     var idx: usize = 0;
     var shown: usize = 0;
+    var more = false;
     while (lines.next()) |raw| : (idx += 1) {
         if (idx < start) continue;
-        if (shown >= SHOW_LINES_MAX) break;
+        if (shown >= SHOW_LINES_MAX) {
+            more = true;
+            break;
+        }
         if (shown > 0) try buf.append(arena, '\n');
         try buf.appendSlice(arena, std.mem.trimEnd(u8, raw, "\r"));
         shown += 1;
     }
+    // The text after a last newline is no line.
+    const total = std.mem.count(u8, res.stdout, "\n") +
+        @intFromBool(!std.mem.endsWith(u8, res.stdout, "\n"));
+    if (more and idx < total) try buf.print(
+        arena,
+        "\n(lines {d}-{d} of {d}; pass from={d} for the next lines)",
+        .{ start + 1, start + shown, total, start + shown + 1 },
+    );
     res.text = buf.items;
 }
 

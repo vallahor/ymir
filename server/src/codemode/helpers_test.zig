@@ -7179,6 +7179,82 @@ test "codemode helpers: help, signature and contract for agent keep main bytes w
     );
 }
 
+test "codemode git: a small diff carries its patch, show spec takes paths, name-status rows" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const base_dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "repo");
+    const repo = try std.fs.path.join(arena, &.{ base_dir, "repo" });
+
+    const init_cmd =
+        "git -C repo init -q -b main && " ++
+        "git -C repo config user.name test && " ++
+        "git -C repo config user.email test@example.org && " ++
+        "printf 'line1\\nline2\\n' > repo/a.txt && printf 'keep\\n' > repo/b.txt && " ++
+        "seq 1 100 > repo/big.txt && seq 1 450 > repo/long.txt && " ++
+        "git -C repo add a.txt b.txt big.txt long.txt && " ++
+        "git -C repo commit -q -m 'initial commit'";
+    const init = try private_shell(arena, base_dir, init_cmd);
+    try testing.expect(!init.failed);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/a.txt", .data = "line1\nline2\nextra\n" });
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = repo, .tools = &GIT_TOOLS };
+    const opts = try git_options(arena, repo, &stop);
+
+    const small =
+        \\local d = git.diff{paths={"a.txt"}}
+        \\assert(d.ok and d.files == 1 and d.add == 1, d.text)
+        \\assert(d.text:find("diff: 1 file, +1 -0: a.txt +1 -0", 1, true) == 1, d.text)
+        \\assert(d.text:find("\n+extra", 1, true) ~= nil, "a small diff has its patch: " .. d.text)
+        \\assert(d.text:find("stat only", 1, true) == nil, d.text)
+        \\local ds = git.diff{stat=true}
+        \\assert(ds.text:find("@@ ", 1, true) == nil, "stat=true stays a stat: " .. ds.text)
+        \\local ns = git.diff{flags={"--name-status"}}
+        \\assert(ns.text == "M\ta.txt", ns.text)
+        \\assert(ns.items[1].path == "a.txt", "the item path has no status: " .. ns.items[1].path)
+        \\local sh = git.show{spec="HEAD", paths={"b.txt"}}
+        \\assert(sh.ok, sh.text)
+        \\assert(sh.text:find("+keep", 1, true) ~= nil, sh.text)
+        \\assert(sh.text:find("line1", 1, true) == nil, "paths limit the show: " .. sh.text)
+        \\local blob = git.show{spec="HEAD:b.txt", paths={"b.txt"}, expect="any"}
+        \\local refusal = type(blob) == "table" and blob.text or blob
+        \\assert(refusal:find("spec cannot be combined with paths", 1, true) ~= nil, refusal)
+        \\local long = git.show{spec="HEAD:long.txt"}
+        \\local mark = "\n400\n(lines 1-400 of 450; pass from=401 for the next lines)"
+        \\assert(long.text:sub(-#mark) == mark, "a cut show says so: " .. long.text:sub(-80))
+        \\local rest = git.show{spec="HEAD:long.txt", from=401}
+        \\assert(rest.text:sub(1, 4) == "401\n" and rest.text:find("\n450", 1, true), rest.text)
+        \\assert(rest.text:find("(lines ", 1, true) == nil, "the last part has no mark: " .. rest.text)
+        \\local st = git.stash{message="wip", expect="any"}
+        \\local why = type(st) == "table" and st.text or st
+        \\assert(why:find("git.stash: message needs action=\"push\"", 1, true) ~= nil, why)
+        \\return "small-ok"
+    ;
+    const res1 = try codemode.run(testing.allocator, arena, fake.catalog(), small, opts);
+    errdefer std.debug.print("res1: {s}\n", .{res1.text});
+    try testing.expect(!res1.failed);
+    try testing.expectEqualStrings("small-ok", res1.text);
+
+    // Over the line limit: the stat is the answer and it names the way to the patch.
+    const rewrite = try private_shell(arena, base_dir, "seq 101 200 > repo/big.txt");
+    try testing.expect(!rewrite.failed);
+    const large =
+        \\local d = git.diff{paths={"big.txt"}}
+        \\assert(d.ok and d.add == 100 and d.del == 100, d.text)
+        \\assert(d.text:find("(stat only; pass hunks=true for patch)", 1, true) ~= nil, d.text)
+        \\assert(d.text:find("@@ ", 1, true) == nil, d.text)
+        \\return "large-ok"
+    ;
+    const res2 = try codemode.run(testing.allocator, arena, fake.catalog(), large, opts);
+    errdefer std.debug.print("res2: {s}\n", .{res2.text});
+    try testing.expect(!res2.failed);
+    try testing.expectEqualStrings("large-ok", res2.text);
+}
 test "first-try: git verb fields commit no_edit, diff names=true and stat, show stat" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
