@@ -3090,16 +3090,30 @@ pub fn refresh_project_catalogs(
     var service_http: plugin.service.HttpTransport = .init(arena, io);
     defer service_http.deinit();
     var settings_stack = settings_layers.empty_stack();
-    const global_settings_path = std.fs.path.join(arena, &.{ options.state, "settings.json" }) catch return;
+    const global_settings_path = std.fs.path.join(
+        arena,
+        &.{ options.state, "settings.json" },
+    ) catch return;
     if (files.read_layer(arena, io, .cwd(), global_settings_path)) |read| {
         settings_stack.set(.global, read.values);
     } else |_| {}
-    const overrides = BackendDriver.BackendOverrides.from_stack(arena, &settings_stack) catch return;
+    const overrides = BackendDriver.BackendOverrides.from_stack(
+        arena,
+        &settings_stack,
+    ) catch return;
     const built_in = arena.alloc([]const u8, descriptor_module.BUILT_IN.len) catch return;
     for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    const plugins_dir = std.fs.path.join(
+        arena,
+        &.{ options.state, plugin.Host.PLUGINS_FOLDER },
+    ) catch return;
+    const store_path = std.fs.path.join(
+        arena,
+        &.{ options.state, plugin.consent.STORE_FILE },
+    ) catch return;
     var plugins = plugin.Host.init(arena, io, .{
-        .plugins_dir = std.fs.path.join(arena, &.{ options.state, plugin.Host.PLUGINS_FOLDER }) catch return,
-        .store_path = std.fs.path.join(arena, &.{ options.state, plugin.consent.STORE_FILE }) catch return,
+        .plugins_dir = plugins_dir,
+        .store_path = store_path,
         .root = options.root,
         .built_in_providers = built_in,
         .services = .{ .transport = service_http.transport(), .credentials = .of_environ(&env) },
@@ -4455,7 +4469,7 @@ const Models = struct {
     openai_catalog_shown: ?model_catalog.Shown = null,
     /// Disk-backed plugin catalogs in memory, indexed by plugin descriptor entry.
     plugin_catalogs_shown: [plugin.descriptor.DESCRIPTORS_MAX]?model_catalog.Shown = @splat(null),
-    /// Cached `claude_backend_ready` probe result so `model/list` does not spawn `claude auth status` repeatedly.
+    /// Cached `claude_backend_ready` probe result so `model/list` avoids repeated probes.
     claude_ready_state: ClaudeReadyState = .unknown,
     /// Targets found due during the most recent `model_rows` call.
     last_refresh_due: CatalogRefreshSet = .empty,
@@ -5618,7 +5632,9 @@ fn run_catalog_refresh_all(
                 now_ms,
                 lock_now_ms,
                 .due,
-            ) catch {};
+            ) catch |err| {
+                std.log.debug("model catalog: openai refresh skipped: {t}", .{err});
+            };
         }
     }
 
@@ -5668,7 +5684,9 @@ fn run_catalog_refresh_all(
             .now_ms = now_ms,
             .lock_now_ms = lock_now_ms,
             .mode = .due,
-        }) catch {};
+        }) catch |err| {
+            std.log.debug("model catalog: openai-codex refresh skipped: {t}", .{err});
+        };
     }
 
     if (targets.contains(.plugins)) {
@@ -5684,7 +5702,9 @@ fn run_catalog_refresh_all(
                     const config = (plugin_model_of(arena, provider, "", env) catch continue) orelse
                         continue;
                     var credential = config.secret;
-                    if (credential.len == 0 and provider.credential_strategy == .@"claude-subscription") {
+                    if (credential.len == 0 and
+                        provider.credential_strategy == .@"claude-subscription")
+                    {
                         if (claude_login) |login| {
                             if (login.read(arena) catch null) |res| switch (res) {
                                 .token => |tok| credential = tok,
@@ -5702,12 +5722,19 @@ fn run_catalog_refresh_all(
                         undefined;
                     if (provider.credential_strategy == .@"chatgpt-oauth") {
                         if (chatgpt) |login| {
-                            credential = login.token_now(.{ .secret = credential }, &token_buffer).secret;
+                            const kept = login.token_now(.{ .secret = credential }, &token_buffer);
+                            credential = kept.secret;
                         }
                     }
                     if (config.descriptor.key_env.len > 0 and credential.len == 0) continue;
-                    const prior = model_catalog.read(arena, io, catalogs_dir, provider.id) catch null;
-                    const prior_list: ?*const model_catalog.List = if (prior) |*p| &p.list else null;
+                    const prior = model_catalog.read(
+                        arena,
+                        io,
+                        catalogs_dir,
+                        provider.id,
+                    ) catch null;
+                    const prior_list: ?*const model_catalog.List =
+                        if (prior) |*p| &p.list else null;
                     if (model_catalog.refresh_due(
                         prior_list,
                         now_ms,
@@ -5733,7 +5760,9 @@ fn run_catalog_refresh_all(
                             .http_status,
                             now_ms,
                             lock_now_ms,
-                        ) catch {};
+                        ) catch |err| {
+                            std.log.debug("model catalog: plugin failure not saved: {t}", .{err});
+                        };
                         continue;
                     };
                     provider_catalog.save_disk_cache(
@@ -5746,7 +5775,9 @@ fn run_catalog_refresh_all(
                         null,
                         now_ms,
                         lock_now_ms,
-                    ) catch {};
+                    ) catch |err| {
+                        std.log.debug("model catalog: plugin list not saved: {t}", .{err});
+                    };
                 }
             }
         }
@@ -5783,7 +5814,9 @@ fn run_catalog_refresh_all(
                         ready.exe_path,
                         env,
                         BackendDriver.ANTIGRAVITY_MODELS_TIMEOUT_MS,
-                    ) catch {},
+                    ) catch |err| {
+                        std.log.debug("model catalog: antigravity refresh skipped: {t}", .{err});
+                    },
                     .not_found, .too_old, .probe_failed => {},
                 }
             }
