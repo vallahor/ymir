@@ -34,6 +34,9 @@ pub const Options = struct {
 const ArgKey = enum {
     db,
     from,
+    sql,
+    schema,
+    args,
     where,
     select,
     group,
@@ -725,7 +728,8 @@ fn run_single(
         }
     }
 
-    // Route: omitted/null `db` -> Ymir entities; string `db` -> generic SQLite engine.
+    // Route: omitted/null `db` -> Ymir entities; string `db` -> generic SQLite engine
+    // (declarative `from=`, or read-only raw SQL / schema via `sql=` / `schema=true`).
     const db_val = effective_obj.get("db");
     const is_ymir = (db_val == null or db_val.? == .null);
     const db_name = if (db_val) |dv| (if (dv == .string) dv.string else "") else "";
@@ -733,6 +737,100 @@ fn run_single(
         (if (fv == .string) fv.string else "")
     else
         "";
+
+    const schema_val = effective_obj.get("schema");
+    const sql_val = effective_obj.get("sql");
+    const args_val = effective_obj.get("args");
+    if (schema_val) |sv| {
+        if (sv != .null and sv != .bool) return .{
+            .failed = true,
+            .text = try format_error_prompt(
+                arena,
+                "query: schema is true or false",
+                "query{db=\"project\", schema=true}",
+            ),
+        };
+    }
+    if (sql_val) |sv| {
+        if (sv != .null and sv != .string) return .{
+            .failed = true,
+            .text = try format_error_prompt(
+                arena,
+                "query: sql must be a string",
+                "query{db=\"project\", sql=\"SELECT id, state FROM run LIMIT 5\"}",
+            ),
+        };
+    }
+    if (args_val) |av| {
+        if (av != .null and av != .array and !(av == .object and av.object.count() == 0)) return .{
+            .failed = true,
+            .text = try format_error_prompt(
+                arena,
+                "query: args must be a list of values",
+                "query{db=\"app.db\", sql=\"SELECT * FROM items WHERE id = ?\", args={1}}",
+            ),
+        };
+    }
+    const schema_true = if (schema_val) |sv| (sv == .bool and sv.bool) else false;
+    const has_sql = sql_val != null and sql_val.? != .null;
+    const has_args = args_val != null and args_val.? != .null;
+    if (schema_true or has_sql or has_args) {
+        if (is_ymir) {
+            return .{
+                .failed = true,
+                .text = try format_error_prompt(
+                    arena,
+                    "query: sql/schema requires db=\"project\"|\"planner\"|\"session\"|" ++
+                        "\"ymir\"|id|path",
+                    "query{db=\"project\", schema=true}",
+                ),
+            };
+        }
+        if (db_val.? != .string or db_val.?.string.len == 0) {
+            return .{
+                .failed = true,
+                .text = try format_error_prompt(
+                    arena,
+                    "query: db must be a non-empty database name or path",
+                    "query{db=\"project\", schema=true}",
+                ),
+            };
+        }
+        return run_raw_db(place, io, arena, db_val.?.string, effective_obj, opts);
+    }
+
+    if (!is_ymir) {
+        if (db_val.? != .string or db_val.?.string.len == 0) {
+            return .{
+                .failed = true,
+                .text = try format_error_prompt(
+                    arena,
+                    "query: db must be a non-empty database name or path",
+                    "query{db=\"project\", from=\"run\", limit=20}",
+                ),
+            };
+        }
+        if (effective_obj.get("from") == null) {
+            const qdb = try file_query.quote_lua_string(arena, db_val.?.string);
+            return .{
+                .failed = true,
+                .text = try format_error_prompt(
+                    arena,
+                    "query: missing from, schema=true, or sql for db=",
+                    try arena.print("query{{db={s}, schema=true}}", .{qdb}),
+                ),
+            };
+        }
+    } else if (effective_obj.get("from") == null) {
+        return .{
+            .failed = true,
+            .text = try format_error_prompt(
+                arena,
+                "query: give from=\"entity\", or db=... with schema=true or sql=\"SELECT ...\"",
+                "query{from=\"runs\", limit=20}",
+            ),
+        };
+    }
 
     // Normalize forgiving where operators, order syntax, and safe field aliases.
     const norm_res = try normalize_query_object(arena, effective_obj, from_name, is_ymir);
@@ -785,16 +883,6 @@ fn run_single(
         }
         break :blk res;
     } else blk: {
-        if (db_val.? != .string or db_val.?.string.len == 0) {
-            break :blk Result{
-                .failed = true,
-                .text = try format_error_prompt(
-                    arena,
-                    "query: db must be a non-empty database name or path",
-                    "query{db=\"project\", from=\"run\", limit=20}",
-                ),
-            };
-        }
         break :blk try run_generic_db(
             place,
             io,
@@ -2024,6 +2112,106 @@ fn valid_ident(name: []const u8) bool {
     }
     return true;
 }
+fn run_raw_db(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    db_name: []const u8,
+    obj: std.json.ObjectMap,
+    opts: Options,
+) Allocator.Error!Result {
+    if (obj.get("from")) |fv| {
+        if (fv != .null) {
+            const qdb = try file_query.quote_lua_string(arena, db_name);
+            return .{
+                .failed = true,
+                .text = try format_error_prompt(
+                    arena,
+                    "query: do not combine from= with sql= or schema=true",
+                    try arena.print("query{{db={s}, schema=true}}", .{qdb}),
+                ),
+            };
+        }
+    }
+    const RawAllowed = enum { db, sql, schema, args, limit, project, partial };
+    for (try sorted_object_keys(arena, obj)) |key| {
+        if (std.meta.stringToEnum(RawAllowed, key) == null) {
+            const val = obj.get(key) orelse .null;
+            if (val == .null) continue;
+            const qdb = try file_query.quote_lua_string(arena, db_name);
+            return .{
+                .failed = true,
+                .text = try format_error_prompt(
+                    arena,
+                    try arena.print(
+                        "query: field '{s}' cannot be combined with sql= or schema=true",
+                        .{key},
+                    ),
+                    try arena.print("query{{db={s}, schema=true}}", .{qdb}),
+                ),
+            };
+        }
+    }
+    const schema_true = if (obj.get("schema")) |sv| (sv == .bool and sv.bool) else false;
+    const sql_str: []const u8 = if (obj.get("sql")) |sv|
+        (if (sv == .string) sv.string else "")
+    else
+        "";
+    if (!schema_true and std.mem.trim(u8, sql_str, " \t\r\n").len == 0) {
+        const qdb = try file_query.quote_lua_string(arena, db_name);
+        return .{
+            .failed = true,
+            .text = try format_error_prompt(
+                arena,
+                "query: give from=\"table\", schema=true, or sql=\"SELECT ...\" with db=",
+                try arena.print("query{{db={s}, schema=true}}", .{qdb}),
+            ),
+        };
+    }
+    if (obj.get("project")) |pv| {
+        if (pv != .null and pv != .string) return .{
+            .failed = true,
+            .text = "query: project is a project id or absolute root path",
+        };
+    }
+    if (obj.get("limit")) |lv| {
+        if (lv != .null and (lv != .integer or lv.integer < 1 or lv.integer > db_read.ROWS_MAX)) {
+            return .{
+                .failed = true,
+                .text = "query: limit is an integer from 1 to 2000",
+            };
+        }
+    }
+    var req: std.json.ObjectMap = .empty;
+    try req.put(arena, "name", .{ .string = db_name });
+    if (sql_str.len > 0) try req.put(arena, "sql", .{ .string = sql_str });
+    if (schema_true) try req.put(arena, "schema", .{ .bool = true });
+    if (obj.get("args")) |av| {
+        if (av == .array) try req.put(arena, "args", av);
+    }
+    if (obj.get("limit")) |lv| {
+        if (lv == .integer) try req.put(arena, "limit", lv);
+    }
+    if (obj.get("project")) |pv| {
+        if (pv == .string and pv.string.len > 0) try req.put(arena, "project", pv);
+    }
+    const req_json = try serialize_object(arena, req);
+    var local_stop: std.atomic.Value(bool) = .init(false);
+    const notes: db_read.Notes = .{
+        .root = Query.peer_root(place),
+        .project_path = place.project.filename(),
+        .planner_path = place.planner.filename(),
+    };
+    return db_read.db(
+        place,
+        io,
+        arena,
+        req_json,
+        opts.stop orelse &local_stop,
+        opts.deadline_ms,
+        notes,
+    );
+}
 
 fn run_generic_db(
     place: Query.Place,
@@ -2231,7 +2419,7 @@ fn run_generic_db(
                 .text = try arena.print(
                     "Error: query: sqlite_master cannot be combined with data tables on this " ++
                         "database; inspect schema separately.\n" ++
-                        "Next step: db{{name={s}, schema=true}} or " ++
+                        "Next step: query{{db={s}, schema=true}} or " ++
                         "query{{db={s}, from=\"sqlite_master\", limit=20}}",
                     .{ qdb, qdb },
                 ),
@@ -3335,6 +3523,118 @@ test "query_sql: gte, lte, one_of, any_of normalize cleanly and detect conflicti
     try testing.expectEqual(Query.Operator.le, SqlWhereOp.lte.to_operator());
     try testing.expectEqual(Query.Operator.in, SqlWhereOp.one_of.to_operator());
     try testing.expectEqual(Query.Operator.in, SqlWhereOp.any_of.to_operator());
+}
+
+test "query_sql: unified raw db schema=true, sql= read-only, write refusal, missing-mode" {
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    try tmp.dir.createDirPath(io, ".ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/notes.json",
+        .data = "{\"db\":[{\"name\":\"app.db\",\"tables\":{\"items\":\"widget catalog\"}}]}",
+    });
+
+    const proj_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const plan_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    const app_path = try std.fs.path.joinZ(arena, &.{ root, "app.db" });
+    var proj_db = try sqlite.Db.open(proj_path, .read_write_create);
+    defer proj_db.close();
+    var plan_db = try sqlite.Db.open(plan_path, .read_write_create);
+    defer plan_db.close();
+    var app_db = try sqlite.Db.open(app_path, .read_write_create);
+    try app_db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, api_key TEXT);" ++
+        "INSERT INTO items VALUES (1, 'alpha', 'secret'), (2, 'beta', 'hidden');");
+    app_db.close();
+
+    const place: Query.Place = .{
+        .project = proj_db,
+        .planner = plan_db,
+        .session = "",
+        .caller = .{ .cwd = root, .session = "s_test", .id = "sup:s_test" },
+        .io = io,
+        .root = root,
+    };
+
+    // 1. schema=true lists tables, columns, and .ymir/notes.json note.
+    const schema_res = try run_sql_query(
+        place,
+        io,
+        arena,
+        "{\"db\":\"app.db\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!schema_res.failed);
+    try testing.expect(std.mem.find(u8, schema_res.text, "items") != null);
+    try testing.expect(std.mem.find(u8, schema_res.text, "widget catalog") != null);
+
+    // 2. sql= runs read-only SELECT with bound args and returns {columns, rows, count, more}.
+    const sel_res = try run_sql_query(
+        place,
+        io,
+        arena,
+        "{\"db\":\"app.db\",\"sql\":\"SELECT id, name FROM items WHERE id = ?\",\"args\":[2]}",
+        .{},
+    );
+    try testing.expect(!sel_res.failed);
+    try testing.expect(
+        std.mem.find(u8, sel_res.details_json, "\"columns\":[\"id\",\"name\"]") != null,
+    );
+    try testing.expect(std.mem.find(u8, sel_res.details_json, "\"name\":\"beta\"") != null);
+    try testing.expect(std.mem.find(u8, sel_res.details_json, "\"count\":1") != null);
+
+    // 3. Writes and credential columns are refused.
+    const write_res = try run_sql_query(
+        place,
+        io,
+        arena,
+        "{\"db\":\"app.db\",\"sql\":\"DELETE FROM items WHERE id = 1\"}",
+        .{},
+    );
+    try testing.expect(write_res.failed);
+    try testing.expect(std.mem.find(u8, write_res.text, "only one SELECT") != null);
+
+    const cred_res = try run_sql_query(
+        place,
+        io,
+        arena,
+        "{\"db\":\"app.db\",\"sql\":\"SELECT api_key FROM items\"}",
+        .{},
+    );
+    try testing.expect(cred_res.failed);
+
+    // 4. Declarative query{db=..., from=...} continues working unchanged.
+    const decl_res = try run_sql_query(
+        place,
+        io,
+        arena,
+        "{\"db\":\"app.db\",\"from\":\"items\",\"select\":[\"id\",\"name\"],\"limit\":5}",
+        .{},
+    );
+    try testing.expect(!decl_res.failed);
+    try testing.expect(std.mem.find(u8, decl_res.text, "alpha") != null);
+
+    // 5. Omitting from, schema=true, and sql returns a clear error naming all three.
+    const missing_res = try run_sql_query(
+        place,
+        io,
+        arena,
+        "{\"db\":\"app.db\"}",
+        .{},
+    );
+    try testing.expect(missing_res.failed);
+    try testing.expect(std.mem.find(u8, missing_res.text, "from") != null);
+    try testing.expect(std.mem.find(u8, missing_res.text, "schema=true") != null);
+    try testing.expect(std.mem.find(u8, missing_res.text, "sql") != null);
 }
 
 test {

@@ -892,9 +892,10 @@ const Runner = struct {
     /// The confirmation line of the report the script filed (REPORT_FILED and the result's
     /// line); empty: none.
     filed: []const u8 = "",
-    /// Status lines returned by successful `skill{...}` calls: appended to the output if not
-    /// already present.
-    skill_notes: std.ArrayList([]const u8) = .empty,
+    /// Status/receipt lines returned by bare-callable control/receipt helpers (`skill{}`,
+    /// `wait{mail=true}`, `plan{}`, `backlog{}`, `msg{}`, `decision{}`, `lesson{}`,
+    /// `subagent.cancel{}`): emitted automatically if not already present in the script output.
+    auto_notes: std.ArrayList([]const u8) = .empty,
     /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
     /// A wait for subagents ended for mail: the script's later waits raise, so the mail is not
@@ -3022,7 +3023,6 @@ fn setup(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "wait", wait);
     try setup_subagent(ev, wait_any, subagent_list);
     try setup_agent(ev);
-    try setup_db(ev);
     try setup_http(ev);
     try entry_helpers(ev);
     try attach_global_dispatch(ev, stdlib_keys_len);
@@ -4141,8 +4141,32 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         try record_bash_verification(ev.arena, runner, args_json, result);
     }
     const out = try give_result(ev, runner, target, result, form);
-    if (std.mem.eql(u8, tool.name, "skill") and !result.failed and result.text.len > 0) {
-        try runner.skill_notes.append(runner.arena, try runner.arena.dupe(u8, result.text));
+    if (!result.failed and result.text.len > 0) {
+        const AutoTool = enum { skill, plan, msg, lesson_store };
+        if (std.meta.stringToEnum(AutoTool, tool.name)) |at| switch (at) {
+            .skill => try runner.auto_notes.append(
+                runner.arena,
+                try runner.arena.dupe(u8, result.text),
+            ),
+            .plan => try record_auto_note(runner, ev, result.text),
+            .msg => {
+                const is_read = if (fields.kind == .table) blk: {
+                    const action = value.raw_get_str(&ev.o, fields.u.t, "action");
+                    break :blk action.kind == .string and
+                        std.mem.eql(u8, value.as_str(&ev.o, action), "read");
+                } else false;
+                if (!is_read) try record_auto_note(runner, ev, result.text);
+            },
+            .lesson_store => if (fields.kind == .table) {
+                const action = value.raw_get_str(&ev.o, fields.u.t, "action");
+                if (action.kind == .string and
+                    std.mem.eql(u8, value.as_str(&ev.o, action), "write"))
+                {
+                    const note = extract_json_text_field(ev.arena, result.text) orelse result.text;
+                    try record_auto_note(runner, ev, note);
+                }
+            },
+        };
     }
     if (discarded_write and !result.failed) {
         const call = runner.calls.items[runner.calls.items.len - 1 ..];
@@ -5925,7 +5949,11 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     // db{} and transcript{} read through the db_query tool: the summary counts that call, and
     // its failure is the tool's error.
-    const db_query = helper == .db or helper == .transcript;
+    const db_query = helper == .db or helper == .transcript or
+        (helper == .query and fields.kind == .table and
+            value.raw_get_str(&ev.o, fields.u.t, "db").kind != .nil and
+            (value.raw_get_str(&ev.o, fields.u.t, "sql").kind != .nil or
+                value.truthy(value.raw_get_str(&ev.o, fields.u.t, "schema"))));
     if (db_query and runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
         runner.arena,
         .{
@@ -6019,6 +6047,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
     }
     if (helper == .subagent_cancel or helper == .subagent_handoff) {
+        if (helper == .subagent_cancel) try record_auto_note(runner, ev, result.text);
         if (result.details_json.len > 0) {
             const payload = try json.decode(
                 ev,
@@ -6051,6 +6080,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (native_wait and helper == .wait and !wait_for_runs(ev, fields)) {
         const details = try detail_object(ev.arena, result.details_json);
         const text = try value.str_copy(&ev.o, ev.arena, result.text);
+        try record_auto_note(runner, ev, result.text);
         const Outcome = enum { Timeout, timeout };
         if (details != .object) return lib.ret1(ev, text);
         const status = details.object.get("outcome") orelse return lib.ret1(ev, text);
@@ -6081,11 +6111,17 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         result.details_json,
         "{\"outcome\":\"timeout\"}",
     )) {
+        try record_auto_note(runner, ev, result.text);
         if (ev.protected == 0) try record_last_call_text(runner, result.text);
         return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
     }
+    if (helper == .wait and !wait_for_runs(ev, fields)) {
+        try record_auto_note(runner, ev, result.text);
+    }
     switch (helper) {
+        .plan, .backlog, .msg => try record_auto_note(runner, ev, result.text),
         .decision => {
+            try record_auto_note(runner, ev, result.text);
             const details = if (result.details_json.len > 0)
                 try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json))
             else
@@ -6232,12 +6268,29 @@ fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
     return std.mem.concat(runner.arena, u8, &.{ text, "\n", runner.filed });
 }
 
-/// `text` with each successful `skill{...}` status line that is not already present: replaces
+/// Records a status/receipt line for a bare-callable control/receipt helper (skipped inside pcall).
+fn record_auto_note(runner: *Runner, ev: *Eval, raw: []const u8) Allocator.Error!void {
+    if (ev.protected != 0 or !ev.call_discard) return;
+    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return;
+    try runner.auto_notes.append(runner.arena, try runner.arena.dupe(u8, raw));
+}
+
+/// Extracts the string `"text"` field from a JSON object payload (used for `lesson_store` write
+/// receipts), or null when `raw` is not a JSON object with a non-empty string `"text"`.
+fn extract_json_text_field(arena: Allocator, raw: []const u8) ?[]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
+    if (parsed != .object) return null;
+    const tv = parsed.object.get("text") orelse return null;
+    if (tv != .string or tv.string.len == 0) return null;
+    return tv.string;
+}
+
+/// `text` with each recorded control/receipt status line that is not already present: replaces
 /// empty or "(no output)" with the first note, otherwise appends on a new line.
-fn skill_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
-    if (runner.skill_notes.items.len == 0) return text;
+fn auto_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
+    if (runner.auto_notes.items.len == 0) return text;
     var out = text;
-    for (runner.skill_notes.items) |note| {
+    for (runner.auto_notes.items) |note| {
         if (std.mem.find(u8, out, note) != null) continue;
         const empty = out.len == 0 or std.mem.eql(u8, out, "(no output)");
         out = if (empty) note else try std.mem.concat(runner.arena, u8, &.{ out, "\n", note });
@@ -8359,9 +8412,9 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
         try part(&w, arena, "", try t.text(arena, ending));
     }
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
+    text = try auto_note(runner, text);
     text = try mail_note(runner, text);
     text = try report_note(runner, text);
-    text = try skill_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);
     if (runner.explore_block.len > 0) {
@@ -13224,52 +13277,6 @@ fn lua_callable_forward(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]
     const target = vals[0].u.func;
     const builtin = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(target))];
     const forwarded = if (args.len > 0) args[1..] else &.{};
-    return builtin(ev, forwarded, target);
-}
-
-/// Bind callable `db` table: `db{...}` via `__call` plus `db.query{...}` and `db.schema{...}`.
-fn setup_db(ev: *Eval) LuaFailure!void {
-    const db_fn = value.raw_get_str(&ev.o, ev.globals, "db");
-    if (db_fn.kind != .function) return;
-    const db_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
-    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
-    const call_fn = try lib.builtin(ev, "db", lua_callable_forward);
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(call_fn.u.func))] =
-        try ev.arena.dupe(Value, &.{db_fn});
-    try value.raw_set_str(&ev.o, ev.arena, mt, "__call", call_fn);
-    ev.o.tables.items(.mt)[@backingInt(db_tbl)] = mt;
-    try value.raw_set_str(&ev.o, ev.arena, db_tbl, "query", db_fn);
-    const schema_fn = try lib.builtin(ev, "db.schema", lua_db_schema);
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(schema_fn.u.func))] =
-        try ev.arena.dupe(Value, &.{db_fn});
-    try value.raw_set_str(&ev.o, ev.arena, db_tbl, "schema", schema_fn);
-    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "db", value.table_value(db_tbl));
-}
-
-/// `db.schema{name?}` / `db.schema("ymir")`: forwards to `db{..., schema=true}`.
-fn lua_db_schema(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    const target = vals[0].u.func;
-    const builtin = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(target))];
-    const given = lib.arg(args, 0);
-    const tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-    switch (given.kind) {
-        .nil => {},
-        .string => try set_val(ev, tbl, "name", given),
-        .table => {
-            var key = NIL;
-            while (value.table_next(&ev.o, given.u.t, key)) |next| {
-                if (next.k.kind == .nil) break;
-                key = next.k;
-                try value.raw_set(&ev.o, ev.arena, tbl, next.k, next.v);
-            }
-        },
-        else => return builtin(ev, args, target),
-    }
-    if (value.raw_get_str(&ev.o, tbl, "schema").kind == .nil) {
-        try set_val(ev, tbl, "schema", value.bool_value(true));
-    }
-    const forwarded = try ev.arena.dupe(Value, &.{value.table_value(tbl)});
     return builtin(ev, forwarded, target);
 }
 

@@ -10,12 +10,11 @@ const prompts = @import("../prompts/hints.zig").codemode;
 /// The helpers a hint names, in this order: the closest names and the full list of a name
 /// that is near none. A fixed text list: it is what the model reads, not the helper table.
 pub const HELPERS = [_][]const u8{
-    "text",     "print",      "store",    "load",      "claim",
-    "check",    "tests",      "headless", "steps",     "gate",
-    "git",      "stacks",     "wait_for", "procs",     "search",
-    "decision", "me",         "parent",   "siblings",  "db",
-    "query",    "transcript", "lines",    "signature", "outcome",
-    "fmt",
+    "text",       "print",  "store",     "load",     "claim",
+    "check",      "tests",  "headless",  "steps",    "gate",
+    "git",        "stacks", "wait_for",  "procs",    "search",
+    "decision",   "me",     "parent",    "siblings", "query",
+    "transcript", "lines",  "signature", "outcome",  "fmt",
 };
 
 /// Additional bare globals checked for close typos without altering the recorded HELPERS list.
@@ -424,8 +423,9 @@ pub fn hint_for(
 /// Hints for indexing non-table / multi-return helpers (`wait`, `skill`, `decision`,
 /// `subagent.list`, `agent.status`, `claim`) and for querying Ymir planner entities via `db{}`.
 fn non_table_index_hint(code: []const u8, msg: []const u8) ?[]const u8 {
-    // db{name="planner", sql="... backlog|requests|lessons ..."}
-    const is_db_ctx = has(code, "db{") or has(code, "db.query{") or has(msg, "db_query");
+    // query{db="planner", sql="... backlog|requests|lessons ..."} or legacy db{}
+    const is_db_ctx = has(code, "db{") or has(code, "db.query{") or
+        has(code, "db=\"planner\"") or has(code, "db='planner'") or has(msg, "db_query");
     const is_db_err = has(msg, "no such table") or has(msg, "refused") or
         has(msg, "not allowed") or has(msg, "db_query");
     if (is_db_ctx and is_db_err and (has(code, "backlog") or has(code, "requests") or
@@ -1285,7 +1285,7 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
     try testing.expectEqualStrings(
         "there is no zzqqxxyyww: built-in helpers include text, print, store, load, claim, " ++
             "check, tests, headless, steps, gate, git, stacks, wait_for, procs, search, " ++
-            "decision, me, parent, siblings, db, query, transcript, lines, signature, outcome, " ++
+            "decision, me, parent, siblings, query, transcript, lines, signature, outcome, " ++
             "fmt; call help(\"...\") to search all calls.",
         try hint(
             arena,

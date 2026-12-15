@@ -80,7 +80,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "call?:boolean, reply?:integer, urgent?:boolean} -> {resumed?:string, text}: " ++
         "alias for msg{}; to an ended child resumes it with text." },
     .{ "subagent.cancel", "subagent.cancel{id:string, force?:boolean, reason?:string} -> " ++
-        "{text}: cancels a running subagent." },
+        "{text}: cancels a running subagent (bare call auto-outputs receipt)." },
     .{ "subagent.status", "subagent.status{id?:string, activity?:boolean, brief?:boolean, " ++
         "minutes?:number (20)} -> {..., text}: default returns status of `id`; " ++
         "activity=true returns live progress (optional `id`, `minutes`); " ++
@@ -142,11 +142,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "issues={\"gui test not run\"}, not_checked={\"zig build gui_test\"}}" },
     .{ "msg", "msg{to?:string (default: your parent), text:string, call?:boolean, reply?:integer, " ++
         "urgent?:boolean} -> {resumed?:string, text}: to an ended child of yours resumes it " ++
-        "with the text (resumed is its id)." },
+        "with the text (resumed is its id; bare call auto-outputs receipt)." },
     .{ "wait", "wait{mail=true, seconds?:number, call?:integer} -> string | (nil, reason), not " ++
-        "a table (use local m, why = wait{mail=true}; text(m or why), or bare wait{mail=true}; " ++
-        "untimed, default 30, max 120); call=N: only the answer to your call #N. " ++
-        "To wait for subagents, use subagent.wait{ids={...}, seconds?}." },
+        "a table (bare wait{mail=true} auto-outputs mail or timeout reason; or local m, why = " ++
+        "wait{mail=true}; text(m or why); untimed, default 30, max 120); call=N: only the " ++
+        "answer to your call #N. To wait for subagents, use subagent.wait{ids={...}, seconds?}." },
     .{ "changes", "changes{since?:cursor|ms, limit?:integer (max 50)} -> " ++
         "{items, cursor, cut, text}: commits, ended child runs, mail and checks in your " ++
         "subtree since your cursor, oldest first. Default calls advance the stored cursor " ++
@@ -160,11 +160,12 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "enclosing definition of an error; source: the checker); " ++
         "diagnostics do not raise." },
 
-    .{ "decision", "decision{what:string, why:string, evidence:string (commit sha, file:line, doc path, " ++
-        "bench row or URL), result?:string, step?:integer, plan?:integer} -> 2 values, not a " ++
-        "table: local id, out = decision{...}. id:integer, out:string. decision{id=N, " ++
-        "result=\"kept\"|\"reverted in <sha>\"} sets the result later; refusal raises. Shown by " ++
-        "plan show, found by search{}." },
+    .{ "decision", "decision{what:string, why:string, evidence:string (commit sha, file:line, " ++
+        "doc path, bench row or URL), result?:string, step?:integer, plan?:integer} -> 2 " ++
+        "values, " ++
+        "not a table: local id, out = decision{...} (bare call auto-outputs receipt). " ++
+        "id:integer, out:string. decision{id=N, result=\"kept\"|\"reverted in <sha>\"} sets the " ++
+        "result later; refusal raises. Shown by plan show, found by search{}." },
     .{ "me", "me() -> {id, name, state, kind=\"subagent\", phase, reason, plan, step} of " ++
         "this subagent; " ++
         "in a main session {id=\"sup:<session>\", name=\"main\", state=\"session\", " ++
@@ -332,23 +333,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "helper's own check, and the result of each mode; an unknown part says unknown. " ++
         "tostring gives one line per part." },
 
-    .{ "db", "db{name?:\"project\"|\"session\"|\"planner\"|\"ymir\"|id|path (project), " ++
-        "sql:string, args?:any[], limit?:integer (200, max 2000), schema?:boolean, " ++
-        "project?:string} -> {columns, rows={{col=value}}, " ++
-        "count, more, text}: one read-only SELECT (or PRAGMA table_info); a session or run " ++
-        "id opens its session.db, also another session's unless its settings lock it. Tables " ++
-        "and columns that hold credentials are refused. project and planner show only your " ++
-        "session tree (your session and its runs): run, event, mail, kv, run_result, " ++
-        "run_test, run_summary and planner tables read through views of it; other tables of " ++
-        "project.db and planner.db, main.<table> and EXPLAIN are refused (use query{}). " ++
-        "ymir is the state folder's ymir.db: kv (the values as text), model_price, and the " ++
-        "queue, ask_log and usage_ledger rows of your session tree. " ++
-        "Cells past 4000 bytes are cut. tostring gives a tab table. schema=true (no sql): " ++
-        "every table with its columns and the project's db notes (.ymir/notes.json); rows " ++
-        "{table, columns, note}." },
-    .{ "query", "query{from:entity|table|qid, db?:string, path?:string|qid, " ++
-        "paths?:string[]|qid, files?:string[], glob?:string, lang?:string, " ++
-        "where?:{field=value|{eq,ne,gt,lt,ge,le,like,[\"in\"],not_in,null,contains," ++
+    .{ "query", "query{from?:entity|table|qid, db?:string, schema?:boolean, sql?:string, " ++
+        "args?:any[], path?:string|qid, paths?:string[]|qid, files?:string[], glob?:string, " ++
+        "lang?:string, where?:{field=value|{eq,ne,gt,lt,ge,le,like,[\"in\"],not_in,null," ++
+        "contains," ++
         "icontains,prefix,suffix,between,any,not}}, select?:field|field[], " ++
         "group?:field|field[], agg?:{alias={count|sum|avg|min|max}}, having?:{...}, " ++
         "order?:field|field[] (\"field\", \"-field\", \"+field\", \"field asc|desc\"), " ++
@@ -361,7 +349,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "base?:string, staged?:boolean, window?:integer, symbol?:string, from_line?:integer, " ++
         "to_line?:integer, callee?:string, tail?:integer|bool, to?:table, pipe?:table, " ++
         "on?:\"same\"|\"under\"|\"mentions\", keep?:column|column[]} -> " ++
-        "{rows, count, more, qid, text}: unified declarative query across Repo/AST, " ++
+        "{rows, count, more, qid?, columns?, text}: unified query across Repo/AST, " ++
         "structured files, dep/call graph, Git, observability, Ymir data, and SQLite DBs.\n" ++
         "Backends & Entities:\n" ++
         "- Repo & AST (path/paths/glob/lang/match or repo entity): files, symbols, calls, " ++
@@ -385,9 +373,13 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "plan_runs, plan_sessions, reports, checks, projects, sessions, branches, reviews, " ++
         "created, backlog, requests, commitments, commitment_parts, strategies. Dot-paths " ++
         "traverse relations (runs: plan.title); of= reads another session/run.\n" ++
-        "- Generic SQLite (db=\"project\"|\"planner\"|\"session\"|<run_id>|\"path/to.db\"): " ++
-        "from=\"<table>\" (or \"tables\"/\"schema\"); auto-FK dot-path LEFT JOINs; " ++
-        "with={cte={...}}; queries={a={...},b={...}} named batch.\n" ++
+        "- Generic SQLite (db=\"project\"|\"planner\"|\"session\"|\"ymir\"|id|\"path.db\"): " ++
+        "declarative from=\"<table>\" (auto-FK dot-path LEFT JOINs, with={cte={...}}, " ++
+        "queries={...}), OR read-only raw SQL / schema: query{db=\"app.db\", schema=true} " ++
+        "(lists tables, columns, " ++
+        "and .ymir/notes.json notes) and query{db=\"app.db\", sql=\"SELECT ...\", args?={...}, " ++
+        "limit?=200} (max 2000; one SELECT or PRAGMA table_info; writes and credential tables/" ++
+        "columns refused; cells past 4000B cut; returns {columns, rows, count, more, text}).\n" ++
         "Operators & Safe Aliases:\n" ++
         "- Canonical keys (do not use table/filter/fields/sort): from (not table), " ++
         "where (not filter), select (not fields), order (not sort; supports \"-field\" or " ++
@@ -546,7 +538,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "not run again." },
     .{ "backlog", "backlog{add?:string, kind?:\"task\"|\"question\", id?:integer, " ++
         "done?:string, blocked?:string, state?:string, answer?:string} -> {id, state, text}: " ++
-        "adds or updates a session backlog item." },
+        "adds or updates a session backlog item (bare call auto-outputs receipt)." },
     .{ "branch", "branch{run:string, disposition:\"held_for_user\"|\"rejected\"|" ++
         "\"superseded\", reason:string} | branch{prune:true, run?:string, runs?:string[], " ++
         "confirm?:boolean} -> {..., text}: records branch disposition or prunes branches." },
@@ -562,7 +554,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "state?:\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", brief?:string, " ++
         "accept?:string[], checks?:table[], notes?:string, action?:\"show\"|\"list\"|\"drop\"|" ++
         "\"decide\", plan?:integer} -> {plan?, text}: creates or updates a live session plan " ++
-        "(persisted in planner.db and re-injected across folds)." },
+        "(persisted in planner.db and re-injected across folds; bare call auto-outputs receipt)." },
     .{ "skill", "skill{load?:string | drop?:string | select?:string | deselect?:string} -> " ++
         "string: call bare as skill{load=\"name\"} (auto-outputs status & injects skill text " ++
         "when not already loaded; warns if already loaded; raises on missing/unreadable file; " ++
@@ -620,12 +612,6 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         .{
             .fields = &.{ "since", "limit" },
             .required = &.{},
-        },
-    } } },
-    .{ "db", Arguments{ .variants = &.{
-        .{
-            .fields = &.{ "name", "sql", "args", "limit", "schema", "project" },
-            .required = null,
         },
     } } },
     .{ "ask_user", Arguments{ .variants = &.{
@@ -929,6 +915,10 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
                 "of",      "project", "format", "slice", "full", "partial",
             },
             .required = &.{"queries"},
+        },
+        .{
+            .fields = &.{ "db", "sql", "schema", "args", "limit", "project" },
+            .required = null,
         },
     } } },
 

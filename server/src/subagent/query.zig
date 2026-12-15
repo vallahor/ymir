@@ -967,7 +967,7 @@ pub const Place = struct {
     ymir: ?sqlite.Db = null,
 };
 
-/// The databases that db{} and query{db=} read by name. Another name is a session or run id,
+/// The databases that query{db=} reads by name. Another name is a session or run id,
 /// or the path of a .db file.
 pub const NamedDb = enum { project, planner, session, ymir };
 

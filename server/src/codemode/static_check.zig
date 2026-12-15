@@ -34,11 +34,6 @@ const HELPER_MEANT = [_]Meant{
     .{ .helper = .git, .field = "cached", .fix = "staged=true" },
     .{ .helper = .git, .field = "command", .fix = "git.<verb>{...}" },
     .{ .helper = .git, .field = "cmd", .fix = "git.<verb>{...}" },
-    .{
-        .helper = .query,
-        .field = "sql",
-        .fix = "db{name=\"session\"|\"project\"|\"ymir\", sql=...} or query{from=...}",
-    },
     .{ .helper = .tests, .field = "test", .fix = "names" },
     .{ .helper = .tests, .field = "tests", .fix = "names" },
     .{
@@ -1219,11 +1214,11 @@ test "codemode static check: a missing required helper field" {
             "too); fields: to, text, call, reply, urgent",
         (try check_source(arena, &parser, "msg{text='a', txet='b'}")).?,
     );
-    // db needs no sql with schema=true; a helper with no required field passes an empty table,
-    // also with an options table.
+    // query accepts db + schema=true or sql=; a helper with no required field passes an empty
+    // table, also with an options table.
     try testing.expectEqual(
         @as(?[]const u8, null),
-        try check_source(arena, &parser, "db{schema=true} git({}, {expect='any'})"),
+        try check_source(arena, &parser, "query{db='app.db', schema=true} git({}, {expect='any'})"),
     );
 }
 
@@ -1425,8 +1420,7 @@ test "codemode static check: lane1 region table, grep/read parity, and revived a
                 "tests{filter='a'} tests{only='a'} tests{run='a'} " ++
                 "tests{filters={'a'}, timeout=60} " ++
                 "headless{timeout=30} gate{timeout=30} " ++
-                "db{query='SELECT 1'} db{q='SELECT 1', db='state', params={1}} " ++
-                "db{path='a.db', sql='SELECT 1'} " ++
+                "query{db='app.db', sql='SELECT 1', args={1}} query{db='app.db', schema=true} " ++
                 "query{table='files', filter={lang='zig'}, fields={'path'}, " ++
                 "sort='path', max=10, skip=0} " ++
                 "query{table='files', cols={'path'}, order_by='path', take=5} " ++
@@ -1548,10 +1542,12 @@ test "codemode static check: git cmd and query sql guide to the right calls" {
         (try check_bare_source(arena, &parser, "git{cmd='log -n 5'}")).?,
         "unknown field cmd (did you mean git.<verb>{...}?)",
     ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        (try check_bare_source(arena, &parser, "query{sql='SELECT 1'}")).?,
-        "unknown field sql (did you mean db{name=\"session\"|\"project\"|\"ymir\", sql=...} " ++
-            "or query{from=...}?)",
-    ) != null);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(
+            arena,
+            &parser,
+            "query{db='app.db', sql='SELECT 1', schema=false, args={1}}",
+        ),
+    );
 }
