@@ -723,7 +723,8 @@ test "data helpers: pick and count" {
 test "data helpers: uniq and group_by" {
     try expect_output(
         \\print(table.concat(uniq({3, "a", 3, 1.5, "a", 1.5, 3.0, true, true}), ","))
-        \\local rows = {{k = "b", n = 1}, {k = "a", n = 2}, {k = "b", n = 3}, {n = 4}, {k = 7, n = 5}}
+        \\local rows = {{k = "b", n = 1}, {k = "a", n = 2}, {k = "b", n = 3}, {n = 4},
+        \\  {k = 7, n = 5}}
         \\print(table.concat(map(uniq(rows, "k"), "n"), ","))
         \\print(table.concat(map(uniq(rows, function(r) return r.n % 2 end), "n"), ","))
         \\local groups = group_by(rows, "k")
@@ -744,7 +745,8 @@ test "data helpers: uniq and group_by" {
 
 test "data helpers: sort_by, keys and split" {
     try expect_output(
-        \\local rows = {{k = "b", n = 2}, {k = "a", n = 10}, {n = 0}, {k = "c", n = 2.5}, {k = "a", n = 2}}
+        \\local rows = {{k = "b", n = 2}, {k = "a", n = 10}, {n = 0}, {k = "c", n = 2.5},
+        \\  {k = "a", n = 2}}
         \\print(table.concat(map(sort_by(rows, "n"), "n"), ","))
         \\print(table.concat(map(sort_by(rows, "n", true), "n"), ","))
         \\print(table.concat(map(sort_by(rows, "k"), "n"), ","))
