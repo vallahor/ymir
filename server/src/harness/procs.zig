@@ -1663,6 +1663,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
         for (procs.slots[0..MODEL_POOL_MAX], 0..) |slot, index| {
             if (slot.plain != plain or !slot.pooled or slot.phase != .warm) continue;
             if (slot.profile != request.profile) continue;
+            if (!procs.slot_current(&slot)) continue;
             if (chosen == null or slot.idle_order > order) {
                 chosen = index;
                 order = slot.idle_order;
@@ -3273,9 +3274,7 @@ fn pool_idle(procs: *Procs, index: usize) bool {
         return false;
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
-    if (procs.env_next != null or slot.env_generation != procs.env_generation) return false;
-    if (procs.profiles_next != null or slot.profile_generation != procs.profile_generation)
-        return false;
+    if (!procs.slot_current(slot)) return false;
     var idle: u32 = 0;
     for (procs.slots[0..MODEL_POOL_MAX]) |other| {
         if (other.phase == .warm and other.pooled and other.profile == slot.profile and
@@ -3312,7 +3311,42 @@ fn pool_rest(procs: *Procs, index: usize) void {
     slot.pool_reset();
     procs.pool_order += 1;
     slot.idle_order = procs.pool_order;
-    slot.phase = .warm;
+    // A change that came while `pool_idle` let go of the mutex: the shell goes.
+    slot.phase = if (procs.slot_current(slot)) .warm else .releasing;
+}
+
+/// Whether the shell of `slot` has the environment and the profiles in force: no change waits
+/// and none came since it started. The caller holds the mutex.
+fn slot_current(procs: *const Procs, slot: *const Slot) bool {
+    if (procs.env_next != null or slot.env_generation != procs.env_generation) return false;
+    if (procs.profiles_next != null) return false;
+    return slot.profile_generation == procs.profile_generation;
+}
+
+test "harness procs: live sandbox: a shell of an older environment or profile is not current" {
+    const gpa = std.testing.allocator;
+    const procs = try gpa.create(Procs);
+    defer gpa.destroy(procs);
+    const slot = try gpa.create(Slot);
+    defer gpa.destroy(slot);
+    procs.env_next = null;
+    procs.profiles_next = null;
+    procs.env_generation = 3;
+    procs.profile_generation = 5;
+    slot.env_generation = 3;
+    slot.profile_generation = 5;
+    try std.testing.expect(procs.slot_current(slot));
+    // Profiles that the thread put in force after the shell came back.
+    procs.profile_generation = 6;
+    try std.testing.expect(!procs.slot_current(slot));
+    procs.profile_generation = 5;
+    // Profiles that wait for the thread.
+    procs.profiles_next = .{ .profiles = &.{}, .proxy = null, .allow_inherited_sandbox = false };
+    try std.testing.expect(!procs.slot_current(slot));
+    procs.profiles_next = null;
+    // A new environment.
+    procs.env_generation = 4;
+    try std.testing.expect(!procs.slot_current(slot));
 }
 
 /// Sends the slot's command to its pooled shell with a new token.

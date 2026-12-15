@@ -21,7 +21,8 @@ const Stream = Io.net.Stream;
 const net = @import("net.zig");
 const NetMode = @import("profile.zig").NetMode;
 
-list: *net.Allowlist,
+/// The list and the mode, shared with the server's downloads and replaced by a live reload.
+network: *net.Shared,
 options: Options,
 servers: [2]Io.net.Server,
 /// The Unix socket of the relay (Linux); null: none.
@@ -29,8 +30,6 @@ unix: ?Io.net.Server = null,
 http_port: u16,
 socks_port: u16,
 mutex: Io.Mutex = .init,
-/// Guards `list` and `options.mode`: a live reload replaces them while connections decide.
-list_mutex: Io.Mutex = .init,
 tokens: [TOKENS_MAX][TOKEN_LEN]u8 = undefined,
 live: [TOKENS_MAX]bool = @splat(false),
 connections: std.atomic.Value(u32) = .init(0),
@@ -73,7 +72,6 @@ pub const Decider = struct {
 };
 
 pub const Options = struct {
-    mode: NetMode = .allowlist,
     ask_mode: bool = false,
     decider: ?Decider = null,
 };
@@ -86,15 +84,15 @@ const Listener = enum(u2) { http, socks, unix };
 /// The first byte of a SOCKS5 greeting; an HTTP request starts with a letter.
 const SOCKS_VERSION: u8 = 5;
 
-/// Listens on two free ports of 127.0.0.1. `list` must outlive the proxy.
-pub fn init(io: Io, list: *net.Allowlist, options: Options) !Proxy {
+/// Listens on two free ports of 127.0.0.1. `network` must outlive the proxy.
+pub fn init(io: Io, network: *net.Shared, options: Options) !Proxy {
     const address = try IpAddress.parseIp4("127.0.0.1", 0);
     var http = try address.listen(io, .{});
     errdefer http.deinit(io);
     var socks = try address.listen(io, .{});
     errdefer socks.deinit(io);
     return .{
-        .list = list,
+        .network = network,
         .options = options,
         .servers = .{ http, socks },
         .http_port = http.socket.address.getPort(),
@@ -166,15 +164,6 @@ pub fn remove_token(proxy: *Proxy, io: Io, shell: u32) void {
     proxy.live[shell] = false;
 }
 
-/// Puts `next` and `mode` in force from the next decision on: a live settings reload. `next`
-/// gets the old list, which the caller frees; a decision in progress ends with the old one.
-pub fn replace_list(proxy: *Proxy, io: Io, next: *net.Allowlist, mode: NetMode) void {
-    proxy.list_mutex.lockUncancelable(io);
-    defer proxy.list_mutex.unlock(io);
-    std.mem.swap(net.Allowlist, proxy.list, next);
-    proxy.options.mode = mode;
-}
-
 fn shell_of(proxy: *Proxy, io: Io, password: []const u8) ?u32 {
     if (password.len != TOKEN_LEN) return null;
     proxy.mutex.lockUncancelable(io);
@@ -194,15 +183,14 @@ fn verdict(proxy: *Proxy, io: Io, request: Request) net.Verdict {
     const decider = proxy.options.decider;
     const rule: net.RuleDecision = if (decider) |d| d.rule_fn(d.context, request) else null;
     // The card below may block on the user: the list lock is not held across it.
-    var result = blk: {
-        proxy.list_mutex.lockUncancelable(io);
-        defer proxy.list_mutex.unlock(io);
-        break :blk net.decide(proxy.list, .{
-            .mode = proxy.options.mode,
-            .rule = rule,
-            .ask_mode = proxy.options.ask_mode,
-        }, request.host, request.port);
-    };
+    var result = proxy.network.verdict(
+        io,
+        .proxy,
+        rule,
+        proxy.options.ask_mode,
+        request.host,
+        request.port,
+    );
     if (result.decision == .ask) {
         const yes = if (decider) |d| d.ask_fn(d.context, request) else false;
         result.decision = if (yes) .allow else .deny;
@@ -771,7 +759,8 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
         &.{ try std.mem.print(&entry_buffer, "127.0.0.1:{d}", .{echo_port}), "localhost:*" },
     );
     var fake: FakeDecider = .{};
-    var proxy = try Proxy.init(io, &list, .{ .decider = fake.decider() });
+    var network: net.Shared = .{ .list = list };
+    var proxy = try Proxy.init(io, &network, .{ .decider = fake.decider() });
     defer proxy.deinit(io);
     try proxy.start(io);
     const shell = try proxy.add_token(io);
@@ -904,7 +893,8 @@ test "sandbox proxy: the Unix socket serves HTTP and SOCKS5 by the first byte" {
     defer list.deinit(gpa);
     var entry_buffer: [32]u8 = undefined;
     try list.add_texts(gpa, &.{try std.mem.print(&entry_buffer, "127.0.0.1:{d}", .{echo_port})});
-    var proxy = try Proxy.init(io, &list, .{});
+    var network: net.Shared = .{ .list = list };
+    var proxy = try Proxy.init(io, &network, .{});
     defer proxy.deinit(io);
     var path_buffer: [48]u8 = undefined;
     const path = socket_path(io, &path_buffer);
@@ -969,7 +959,8 @@ test "sandbox proxy: SOCKS5 with the token, the ask mode and a closed network" {
     var entry_buffer: [32]u8 = undefined;
     try list.add_texts(gpa, &.{try std.mem.print(&entry_buffer, "127.0.0.1:{d}", .{echo_port})});
     var fake: FakeDecider = .{};
-    var proxy = try Proxy.init(io, &list, .{ .decider = fake.decider(), .ask_mode = true });
+    var network: net.Shared = .{ .list = list };
+    var proxy = try Proxy.init(io, &network, .{ .decider = fake.decider(), .ask_mode = true });
     defer proxy.deinit(io);
     try proxy.start(io);
     const shell = try proxy.add_token(io);
@@ -1029,7 +1020,8 @@ test "sandbox proxy: SOCKS5 with the token, the ask mode and a closed network" {
     }
 
     // A closed network (`localhost`): the proxy allows nothing, even on the list.
-    var closed = try Proxy.init(io, &list, .{ .mode = .localhost, .decider = fake.decider() });
+    var closed_network: net.Shared = .{ .list = list, .proxy_mode = .localhost };
+    var closed = try Proxy.init(io, &closed_network, .{ .decider = fake.decider() });
     defer closed.deinit(io);
     try closed.start(io);
     const closed_shell = try closed.add_token(io);
@@ -1074,10 +1066,10 @@ test "sandbox proxy: authorities and the basic password" {
 test "sandbox proxy: a replaced list and mode hold from the next decision" {
     const io = testing.io;
     const gpa = testing.allocator;
-    var list: net.Allowlist = .{};
-    defer list.deinit(gpa);
-    try list.add_texts(gpa, &.{"old.example"});
-    var proxy = try Proxy.init(io, &list, .{});
+    var network: net.Shared = .{};
+    defer network.list.deinit(gpa);
+    try network.list.add_texts(gpa, &.{"old.example"});
+    var proxy = try Proxy.init(io, &network, .{});
     defer proxy.deinit(io);
     const old: Request = .{ .shell = 0, .host = "old.example", .port = 443 };
     const new: Request = .{ .shell = 0, .host = "new.example", .port = 443 };
@@ -1087,18 +1079,27 @@ test "sandbox proxy: a replaced list and mode hold from the next decision" {
     var next: net.Allowlist = .{};
     defer next.deinit(gpa);
     try next.add_texts(gpa, &.{"new.example"});
-    proxy.replace_list(io, &next, .allowlist);
+    network.replace(io, &next, .allowlist, .allowlist);
     try testing.expectEqual(net.Decision.deny, proxy.verdict(io, old).decision);
     try testing.expectEqual(net.Decision.allow, proxy.verdict(io, new).decision);
     // The caller gets the old list back to free.
     try testing.expect(next.allows("old.example", 443));
 
-    // A closed network refuses even a listed host.
+    // The sandbox off or an open network: the proxy refuses even a listed host, and the
+    // downloads keep the session's mode.
     var closed: net.Allowlist = .{};
     defer closed.deinit(gpa);
     try closed.add_texts(gpa, &.{"new.example"});
-    proxy.replace_list(io, &closed, .off);
+    network.replace(io, &closed, .on, .off);
     const refused = proxy.verdict(io, new);
     try testing.expectEqual(net.Decision.deny, refused.decision);
     try testing.expectEqual(net.Reason.closed, refused.reason);
+    const download = network.verdict(io, .download, null, false, "other.example", 443);
+    try testing.expectEqual(net.Decision.allow, download.decision);
+
+    // A failed reload closes both.
+    network.close(io);
+    const closed_download = network.verdict(io, .download, null, false, "new.example", 443);
+    try testing.expectEqual(net.Decision.deny, closed_download.decision);
+    try testing.expectEqual(net.Reason.closed, proxy.verdict(io, new).reason);
 }

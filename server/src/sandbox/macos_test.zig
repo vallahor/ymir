@@ -689,7 +689,8 @@ test "sandbox macos: the network is closed, or open only through the proxy" {
     var list: net.Allowlist = .{};
     defer list.deinit(gpa);
     try list.add_texts(gpa, &.{try arena.print("127.0.0.1:{d}", .{port})});
-    var proxy = try Proxy.init(io, &list, .{});
+    var network: net.Shared = .{ .list = list };
+    var proxy = try Proxy.init(io, &network, .{});
     defer proxy.deinit(io);
     try proxy.start(io);
     const shell = try proxy.add_token(io);

@@ -83,10 +83,9 @@ pub const Inputs = struct {
     /// The PATH project checkers are looked for in.
     path_env: []const u8,
     guard: guard_module.Guard,
-    /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
-    /// pass it. Null: an empty list.
-    net_mode: Profile.NetMode = .allowlist,
-    allowlist: ?*const net.Allowlist = null,
+    /// The session's network (`sandbox_net` and its allowlist), replaced by a live settings
+    /// reload: a grammar download host must pass it. Null: an empty list.
+    network: ?*net.Shared = null,
     /// The `auto_download` setting: off, nothing downloads or compiles by itself.
     auto_download: bool = false,
     session: []const u8,
@@ -171,8 +170,7 @@ pub const SessionCatalog = struct {
             .guard = inputs.guard,
             .env = inputs.env,
             .path_env = inputs.path_env,
-            .net_mode = inputs.net_mode,
-            .allowlist = inputs.allowlist,
+            .shared_net = inputs.network,
             .rules = if (inputs.policy) |gate| .{
                 .context = gate,
                 .decide = gate_net_rule,
@@ -1561,8 +1559,8 @@ test "session catalog: a grammar download host meets the session's net policy ru
         @as(net.RuleDecision, .deny),
         gate_net_rule(&gate, "raw.githubusercontent.com", 443),
     );
-    var list: net.Allowlist = try .init_default(testing.allocator);
-    defer list.deinit(testing.allocator);
+    var network: net.Shared = .{ .list = try .init_default(testing.allocator) };
+    defer network.list.deinit(testing.allocator);
     var install: InstallTools = .{
         .gpa = testing.allocator,
         .io = testing.io,
@@ -1570,7 +1568,7 @@ test "session catalog: a grammar download host meets the session's net policy ru
         .guard = .{ .kind = .passthrough, .available = false },
         .env = &.{},
         .path_env = "",
-        .allowlist = &list,
+        .shared_net = &network,
         .rules = .{ .context = &gate, .decide = gate_net_rule },
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

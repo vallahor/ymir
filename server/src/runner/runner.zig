@@ -1225,17 +1225,22 @@ fn store_setting_json(runner: *Runner, key: []const u8, json_value: []const u8) 
     _ = try statement.step();
 }
 
+/// An access-control setting synchronized between layered JSON files and `session.db`. A key
+/// with `clear` loses its row when no file holds it: a stale row would keep a removed rule or
+/// host.
+const SyncedKey = struct { name: []const u8, clear: bool = false };
+
 /// Effective access-control settings synchronized between layered JSON files and `session.db`.
-const SYNCED_ACCESS_KEYS = [_][]const u8{
-    "policy_enabled",
-    "policy_default",
-    "sandbox",
-    "sandbox_level",
-    "sandbox_net",
-    "mode",
-    "policy",
-    "net_allow",
-    "sandbox_bash",
+const SYNCED_ACCESS_KEYS = [_]SyncedKey{
+    .{ .name = "policy_enabled" },
+    .{ .name = "policy_default" },
+    .{ .name = "sandbox" },
+    .{ .name = "sandbox_level" },
+    .{ .name = "sandbox_net" },
+    .{ .name = "mode" },
+    .{ .name = "policy", .clear = true },
+    .{ .name = "net_allow", .clear = true },
+    .{ .name = "sandbox_bash" },
 };
 
 /// Synchronizes the effective merged access-control settings into `session.db` whenever a value
@@ -1244,14 +1249,25 @@ fn sync_access_settings_to_db(runner: *Runner) !void {
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for (SYNCED_ACCESS_KEYS) |key| {
-        const merged = try layers.merge(arena, &runner.settings.stack, key);
-        const value = merged.value orelse continue;
-        if (try runner.setting_row(arena, key)) |existing| {
-            if (std.mem.eql(u8, existing, value)) continue;
+    for (SYNCED_ACCESS_KEYS) |synced| {
+        const merged = try layers.merge(arena, &runner.settings.stack, synced.name);
+        const existing = try runner.setting_row(arena, synced.name);
+        const value = merged.value orelse {
+            if (synced.clear and existing != null) try runner.delete_setting_row(synced.name);
+            continue;
+        };
+        if (existing) |row| {
+            if (std.mem.eql(u8, row, value)) continue;
         }
-        try runner.store_setting_json(key, value);
+        try runner.store_setting_json(synced.name, value);
     }
+}
+
+fn delete_setting_row(runner: *Runner, key: []const u8) !void {
+    var statement = try runner.writer.db.prepare("DELETE FROM setting WHERE key = ?");
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    _ = try statement.step();
 }
 fn count_turns(runner: *Runner) !i64 {
     var statement = try runner.writer.db.prepare(

@@ -13,8 +13,10 @@ setting: ?Setting = null,
 pub fn select(owner: *Admission) ?*const Profile {
     // A request admitted OFF stays OFF even if the switch changes before spawn.
     if (owner.setting) |*live| {
-        if (!live.on()) return null;
-        if (live.reloaded()) |profile| return profile;
+        // One snapshot: the level and the profile of the same swap.
+        const now = live.snapshot();
+        if (now.level == .off) return null;
+        if (now.profile) |profile| return profile;
     }
     return if (owner.base) |*base| base else null;
 }
@@ -49,31 +51,38 @@ pub const Setting = struct {
         return setting.level() != .off;
     }
 
-    /// Synchronizes the cached OS sandbox level and file stamps immediately after a settings swap.
-    pub fn sync(setting: *Setting, level_in: Level, stamps: files.Stamps) void {
+    /// Puts a settings swap in force as one: the level, the stamps of the files it read and
+    /// the profile of a live reload (null: the profile in force stays).
+    pub fn publish(setting: *Setting, level_in: Level, profile: ?*const Profile) void {
+        const fresh: ?files.Stamps = files.stamps_of(
+            setting.io,
+            std.Io.Dir.cwd(),
+            setting.files,
+        ) catch null;
         setting.mutex.lockUncancelable(setting.io);
         defer setting.mutex.unlock(setting.io);
         setting.level_now = level_in;
-        setting.stamps = stamps;
+        if (fresh) |stamps| setting.stamps = stamps;
+        if (profile) |next| setting.profile = next;
     }
 
-    /// Puts the profile of a live reload in force for the next child that starts.
-    pub fn put_profile(setting: *Setting, profile: *const Profile) void {
-        setting.mutex.lockUncancelable(setting.io);
-        defer setting.mutex.unlock(setting.io);
-        setting.profile = profile;
-    }
+    pub const Snapshot = struct { level: Level, profile: ?*const Profile };
 
-    fn reloaded(setting: *Setting) ?*const Profile {
+    /// The level and the profile in force, read under one lock.
+    pub fn snapshot(setting: *Setting) Snapshot {
         setting.mutex.lockUncancelable(setting.io);
         defer setting.mutex.unlock(setting.io);
-        return setting.profile;
+        return .{ .level = setting.level_locked(), .profile = setting.profile };
     }
 
     /// The sandbox level in force; a file that does not read or parse keeps the last one.
     pub fn level(setting: *Setting) Level {
         setting.mutex.lockUncancelable(setting.io);
         defer setting.mutex.unlock(setting.io);
+        return setting.level_locked();
+    }
+
+    fn level_locked(setting: *Setting) Level {
         const now = files.stamps_of(
             setting.io,
             std.Io.Dir.cwd(),

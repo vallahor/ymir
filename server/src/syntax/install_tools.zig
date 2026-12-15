@@ -27,10 +27,9 @@ guard: guard_module.Guard,
 env: []const []const u8,
 /// The PATH the compilers are looked for in.
 path_env: []const u8,
-/// The session's network (`sandbox_net` and its allowlist): a download host must pass it.
-net_mode: profile_module.NetMode = .allowlist,
-/// Null: an empty list.
-allowlist: ?*const net.Allowlist = null,
+/// The session's network (`sandbox_net` and its allowlist), shared with the proxy and replaced
+/// by a live settings reload: a download host must pass it. Null: an empty list.
+shared_net: ?*net.Shared = null,
 /// The session's `net` policy rules; null: none.
 rules: ?NetRules = null,
 
@@ -81,11 +80,10 @@ pub fn refusal(
         host,
         443,
     ) else null;
-    const verdict = net.decide(tools.allowlist orelse &empty, .{
-        .mode = tools.net_mode,
-        .rule = rule,
-        .ask_mode = false,
-    }, host, 443);
+    const verdict = if (tools.shared_net) |shared|
+        shared.verdict(tools.io, .download, rule, false, host, 443)
+    else
+        net.decide(&empty, .{ .mode = .allowlist, .rule = rule, .ask_mode = false }, host, 443);
     if (verdict.decision == .allow) return null;
     var line: Io.Writer.Allocating = .init(arena);
     net.write_refusal(&line.writer, host, 443, verdict.reason) catch return error.OutOfMemory;
@@ -328,12 +326,12 @@ test "syntax install tools: a download is one curl with the fetch limits, to an 
         (try tools.refusal(arena, url)).?,
     );
     // The default list allows it (*.githubusercontent.com).
-    var list: net.Allowlist = try .init_default(testing.allocator);
-    defer list.deinit(testing.allocator);
-    tools.allowlist = &list;
+    var shared: net.Shared = .{ .list = try .init_default(testing.allocator) };
+    defer shared.list.deinit(testing.allocator);
+    tools.shared_net = &shared;
     try testing.expectEqual(@as(?[]const u8, null), try tools.refusal(arena, url));
     // A closed network refuses every host.
-    tools.net_mode = .off;
+    shared.mode = .off;
     try testing.expectEqualStrings(
         "ymir sandbox: raw.githubusercontent.com:443 is refused: the sandbox network is closed " ++
             "(sandbox_net).",
@@ -354,8 +352,8 @@ test "syntax install tools: a net policy rule decides a download host before the
         }
     };
     var fake: Fake = .{ .decision = .deny };
-    var list: net.Allowlist = try .init_default(testing.allocator);
-    defer list.deinit(testing.allocator);
+    var shared: net.Shared = .{ .list = try .init_default(testing.allocator) };
+    defer shared.list.deinit(testing.allocator);
     var tools: InstallTools = .{
         .gpa = testing.allocator,
         .io = testing.io,
@@ -363,7 +361,7 @@ test "syntax install tools: a net policy rule decides a download host before the
         .guard = .{ .kind = .passthrough, .available = false },
         .env = &.{},
         .path_env = "",
-        .allowlist = &list,
+        .shared_net = &shared,
         .rules = .{ .context = &fake, .decide = Fake.decide },
     };
     // A deny rule refuses a host the list allows.
@@ -377,7 +375,7 @@ test "syntax install tools: a net policy rule decides a download host before the
         "net policy rule.", (try tools.refusal(arena, url)).?);
     // An allow rule passes a host off the list.
     fake.decision = .allow;
-    tools.allowlist = null;
+    tools.shared_net = null;
     try testing.expectEqual(@as(?[]const u8, null), try tools.refusal(arena, url));
     // No rule: the list decides.
     fake.decision = null;
