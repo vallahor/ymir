@@ -3304,8 +3304,18 @@ pub const App = struct {
         }
         app.palette.schema.take_layer(key, value, setting.scope);
         app.sandbox_view.take_setting(app.gpa, setting);
-        const Setting = enum { subagent_bar_bottom, theme };
+        const Setting = enum { policy_enabled, subagent_bar_bottom, theme };
         switch (std.meta.stringToEnum(Setting, key) orelse return) {
+            .policy_enabled => {
+                if (setting.chain.len == 0 and setting.scope != null) {
+                    const eff = app.sandbox_view.combine_layers().policy_enabled;
+                    app.status.policy_enabled = switch (eff) {
+                        .off => .off,
+                        .on => .on,
+                    };
+                }
+                return;
+            },
             .subagent_bar_bottom => {
                 if (value == .bool) app.subagent_bar_bottom = value.bool;
                 return;

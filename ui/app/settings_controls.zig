@@ -34,7 +34,6 @@ pub fn px(ctx: *const Context, pixels: f32, cells: f32) f32 {
 }
 
 /// Available inner width of the active Settings content column (0 in cell mode).
-/// Available inner width of the active Settings content column (0 in cell mode).
 pub fn column_width(ctx: *const Context) f32 {
     if (ctx.metrics.unit != .pixel) return 0;
     const scale = ctx.metrics.line / 20;
