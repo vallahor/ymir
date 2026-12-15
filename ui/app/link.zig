@@ -3260,11 +3260,12 @@ fn btw_leave(app: *App, client: *Client, arena: Allocator) Error!void {
 fn btw_close(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const current = app.current() orelse return;
     const parent = try arena.dupe(u8, app.btw.parent_of(current));
-    const closed = app.btw.close(parent) orelse return;
-    const side = try arena.dupe(u8, closed.side());
+    const side_open = app.btw.side_of(parent) orelse return;
+    const side = try arena.dupe(u8, side_open);
     if (std.mem.eql(u8, current, side)) {
         try open(app, client, arena, parent);
     }
+    const closed = app.btw.close(parent) orelse return;
     _ = app.warm_sessions.evict(side);
     _ = app.close_open(side);
     if (client.delivered_seq(side) != null) {
@@ -5430,7 +5431,7 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
             if (app.btw.is_side(event.session)) {
                 if (data != null and data.?.status == .failed) {
                     app.btw.set_failed(event.session, true);
-                } else {
+                } else if (done_status == .idle) {
                     app.btw.set_unread(event.session, true);
                 }
             }
@@ -5458,7 +5459,7 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
             q.awaiting_steer = false;
             q.due = false;
             app.set_status(event.session, .interrupted);
-            if (app.btw.is_side(event.session)) app.btw.set_failed(event.session, true);
+            if (app.btw.is_side(event.session)) app.btw.set_attention(event.session, false, true);
             var exit_buf: [256]u8 = undefined;
             const exit_msg = App.ymir_exit_text(
                 &exit_buf,
@@ -5501,7 +5502,7 @@ fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Chan
             if (app.btw.is_side(event.session)) {
                 if (data != null and data.?.status == .failed) {
                     app.btw.set_failed(event.session, true);
-                } else {
+                } else if (done_status == .idle) {
                     app.btw.set_unread(event.session, true);
                 }
             }
@@ -5526,7 +5527,7 @@ fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Chan
                 return .ignored;
             if (status.busy or status.@"x-ymir/exit" == null) return .ignored;
             app.set_status(event.session, .interrupted);
-            if (app.btw.is_side(event.session)) app.btw.set_failed(event.session, true);
+            if (app.btw.is_side(event.session)) app.btw.set_attention(event.session, false, true);
         },
         .@"subagent.updated" => {
             const owner = app.btw.parent_of(event.session);

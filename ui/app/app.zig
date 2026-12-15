@@ -4230,6 +4230,7 @@ pub const App = struct {
                 owner_choice = app.crumb_menu.input(
                     ctx,
                     app.subagent_count(),
+                    app.btw_active(),
                     parent_info,
                     project_entries,
                 );

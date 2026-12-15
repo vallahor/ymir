@@ -144,6 +144,7 @@ pub const Menu = struct {
         menu: *Menu,
         ctx: *Context,
         subagent_count: u32,
+        btw_active: bool,
         parent: ?ParentInfo,
         project_entries: []const ProjectEntry,
     ) ?Choice {
@@ -178,7 +179,9 @@ pub const Menu = struct {
                         .enter => switch (menu.kind) {
                             .none => {},
                             .subagents => {
-                                if (subagent_count != 0 or (parent != null and menu.cursor > 0)) {
+                                if (subagent_count != 0 or btw_active or
+                                    (parent != null and menu.cursor > 0))
+                                {
                                     return menu.pick_subagent(
                                         ctx,
                                         menu.cursor,

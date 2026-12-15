@@ -2279,10 +2279,8 @@ pub fn jump_to_waiting_item(app: *App, item: WaitingItem) void {
             app.selected = idx;
             app.side.pending = null;
             if (app.is_current(idx)) {
-                if (app.active_subagent_tab() != null) {
-                    app.activate_subagent_tab(null);
-                    if (app.btw_active()) app.ask(.btw_leave);
-                }
+                if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
+                if (app.btw_active()) app.ask(.btw_leave);
             } else {
                 app.intent = .{ .open = idx };
             }
@@ -2290,10 +2288,8 @@ pub fn jump_to_waiting_item(app: *App, item: WaitingItem) void {
             return;
         }
     }
-    if (app.active_subagent_tab() != null) {
-        app.activate_subagent_tab(null);
-        if (app.btw_active()) app.ask(.btw_leave);
-    }
+    if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
+    if (app.btw_active()) app.ask(.btw_leave);
     app.focus = .composer;
 }
 
@@ -2678,7 +2674,11 @@ fn draw_assoc_popover_post(app: *App, ctx: *Context) Error!bool {
                 }
             } else if (pop.owner < app.session_count()) {
                 app.selected = pop.owner;
-                if (!app.is_current(pop.owner)) app.intent = .{ .open = pop.owner };
+                if (!app.is_current(pop.owner)) {
+                    app.intent = .{ .open = pop.owner };
+                } else if (app.btw_active()) {
+                    app.ask(.btw_leave);
+                }
             }
             app.focus = .composer;
         }
