@@ -46,6 +46,9 @@ pub const RANGES_MAX: usize = 64;
 const BATCH_PARALLEL_MIN: usize = 4;
 /// Files a parallel batch loads at once. It bounds the loads past an early budget stop.
 const BATCH_WAVE_MAX: usize = 8;
+/// Least bytes of the budget that one `.batch` file gets. A batch too large for this share
+/// stops early and names the count of files that it shows.
+const BATCH_FILE_BYTES_MIN: usize = 256;
 
 /// Inclusive 1-based line range (`lines={a,b}` or `lines={{a,b},{c,d}}`).
 pub const LineRange = struct {
@@ -3040,9 +3043,14 @@ fn run_batch(
         // A serial or failed load runs here, so its error and detail match a serial batch.
         const loaded = preloaded orelse try load_file(arena, ctx, root_dir, raw_path, want);
         const remaining = soft_cap -| out.items.len;
+        // A fair share: a large file must not use the budget of the files after it. The share
+        // that a short file does not use stays in `remaining` for the next files.
+        const files_left = files_limit - idx;
+        assert(files_left > 0);
+        const file_cap = @min(remaining, @max(remaining / files_left, BATCH_FILE_BYTES_MIN));
 
         if (req.outline) {
-            const sub = try run_outline(arena, ctx, loaded, req.ranges, @max(remaining, 128));
+            const sub = try run_outline(arena, ctx, loaded, req.ranges, @max(file_cap, 128));
             if (idx > 0 and out.items.len + sub.text.len > soft_cap) {
                 truncated = true;
                 break;
@@ -3081,7 +3089,7 @@ fn run_batch(
 
         var actual_last: u32 = 0;
         var file_trunc = target_last < total and first > 0;
-        const body_cap = soft_cap -| (out.items.len + header.len);
+        const body_cap = file_cap -| header.len;
         const body = try format_numbered_range(
             arena,
             loaded,
@@ -3481,6 +3489,48 @@ test "unified_read: batch multi-file read with budget cap and qid handle resolut
         error.UnknownHandle,
         execute(arena, &c, .{ .qid = "q99-zz" }),
     );
+}
+
+test "unified_read: batch gives each requested file a share of a tight budget" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    // 64 bytes per line: 144 lines are 9 KiB and 16 lines are 1 KiB.
+    const row = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    comptime assert(row.len == 64);
+    var big: [144 * row.len]u8 = undefined;
+    for (0..144) |i| @memcpy(big[i * row.len ..][0..row.len], row);
+    try fx.write_ws("big.txt", &big);
+    try fx.write_ws("small.txt", big[0 .. 16 * row.len]);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var c = fx.ctx();
+    c.max_output_bytes = 8 * 1024;
+
+    // The large first file is cut by lines and the file after it is still read.
+    const r = try execute(arena, &c, .{ .paths = &.{ "big.txt", "small.txt" } });
+    try testing.expectEqual(ReadMode.batch, r.mode);
+    try testing.expect(r.truncated);
+    try testing.expectEqual(2, r.entries.len);
+    try testing.expectEqualStrings("big.txt", r.entries[0].path);
+    try testing.expect(r.entries[0].truncated);
+    try testing.expect(r.entries[0].last < 144);
+    try testing.expectEqualStrings("small.txt", r.entries[1].path);
+    try testing.expect(!r.entries[1].truncated);
+    try testing.expectEqual(16, r.entries[1].last);
+    const next_step = "Next step: read{path=\"big.txt\", lines={";
+    try testing.expect(std.mem.find(u8, r.text, next_step) != null);
+    try testing.expect(std.mem.find(u8, r.text, "truncated batch read") == null);
+    try testing.expect(r.text.len <= 8 * 1024);
+
+    // The budget that a short file does not use goes to the files after it.
+    const rev = try execute(arena, &c, .{ .paths = &.{ "small.txt", "big.txt" } });
+    try testing.expectEqual(2, rev.entries.len);
+    try testing.expectEqual(16, rev.entries[0].last);
+    try testing.expect(rev.entries[1].last > r.entries[0].last);
+    try testing.expect(rev.text.len <= 8 * 1024);
 }
 
 test "unified_read: unconfined reads, missing file Next step, and invalid combinations" {

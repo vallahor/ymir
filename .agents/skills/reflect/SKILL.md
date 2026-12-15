@@ -62,8 +62,8 @@ Reading a result:
 - `runs.error` with a quota or usage text is a provider limit, not code friction.
 - A count is a lead. Read the rows behind it before you call it a pattern.
 - `query{}` cannot read the `checks` entity here (it raised `no such table: run_test`) and
-  `of=` works only for messages and session settings. Use `query{db="project", sql=...}` or
-  the files instead.
+  `of=` works only for messages and session settings. Use `query{db="project", sql=...}`
+  instead.
 
 ## 3. Score each candidate
 
