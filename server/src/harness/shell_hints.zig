@@ -11,6 +11,7 @@ const line_finder = @import("../scout/line_finder.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const bash_known = @import("bash_known.zig");
 const prompts = @import("../prompts/hints.zig").shell;
+const shell_redirect = @import("../policy/shell_redirect.zig");
 
 /// The files the last bash calls wrote with >, for a later call that reads one back.
 pub const LOGS_MAX: u32 = 8;
@@ -19,51 +20,7 @@ pub const LOG_BYTES_MAX: u32 = 256;
 /// The segments, pipeline parts and words of one command the hints look at.
 const PARTS_MAX: u32 = 256;
 
-const ShellCommand = enum {
-    tail,
-    head,
-    cat,
-    grep,
-    less,
-    wc,
-    sed,
-    awk,
-    echo,
-    git,
-    find,
-    fd,
-    rg,
-    jq,
-    stat,
-    df,
-    ls,
-    ps,
-    pgrep,
-    sleep,
-    other,
-};
-const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
-    .{ "find", .find },
-    .{ "fd", .fd },
-    .{ "rg", .rg },
-    .{ "jq", .jq },
-    .{ "stat", .stat },
-    .{ "df", .df },
-    .{ "ls", .ls },
-    .{ "ps", .ps },
-    .{ "pgrep", .pgrep },
-    .{ "sleep", .sleep },
-    .{ "tail", .tail },
-    .{ "head", .head },
-    .{ "cat", .cat },
-    .{ "grep", .grep },
-    .{ "less", .less },
-    .{ "wc", .wc },
-    .{ "sed", .sed },
-    .{ "awk", .awk },
-    .{ "echo", .echo },
-    .{ "git", .git },
-});
+const ShellCommand = shell_redirect.ShellCommand;
 
 pub const GitRead = prompts.GitRead;
 
@@ -370,7 +327,7 @@ pub fn bash_nav(arena: Allocator, command: []const u8) Allocator.Error![]const u
 fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8 {
     const w = try nav_words(arena, segment);
     if (w.len < 2) return "";
-    const name = SHELL_COMMANDS.get(w[0]) orelse .other;
+    const name = ShellCommand.parse(w[0]);
     switch (name) {
         .sed => {
             // sed -n A,Bp FILE
@@ -445,23 +402,7 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
                 .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) },
             );
         },
-        .less,
-        .wc,
-        .awk,
-        .echo,
-        .git,
-        .find,
-        .fd,
-        .rg,
-        .jq,
-        .stat,
-        .df,
-        .ls,
-        .ps,
-        .pgrep,
-        .sleep,
-        .other,
-        => return "",
+        else => return "",
     }
 }
 
@@ -568,7 +509,7 @@ fn segment_inline_lua(arena: Allocator, segment: []const u8) Allocator.Error![]c
         }
         return prompts.INLINE_PYTHON_TEXT.get(.generic);
     }
-    const cmd = SHELL_COMMANDS.get(w[0]) orelse .other;
+    const cmd = ShellCommand.parse(w[0]);
     switch (cmd) {
         .jq => {
             const path = first_file_arg(w, true);
@@ -650,7 +591,7 @@ pub fn native_read_of(arena: Allocator, command: []const u8) Allocator.Error!?Na
         const segment = split_end(command, start);
         const seg = command[start..segment.end];
         const w = try nav_words(arena, seg);
-        if (w.len > 0) switch (SHELL_COMMANDS.get(w[0]) orelse .other) {
+        if (w.len > 0) switch (ShellCommand.parse(w[0])) {
             .find, .fd => return .find,
             .ls => return .ls,
             .rg => return .grep,
@@ -663,7 +604,7 @@ pub fn native_read_of(arena: Allocator, command: []const u8) Allocator.Error!?Na
             .cat, .head, .tail, .sed => |c| if (!from_pipe and has_read_file_arg(c, w, seg)) {
                 return .read;
             },
-            .less, .wc, .awk, .echo, .git, .other => {},
+            else => {},
         };
         if (segment.width == 0) break;
         from_pipe = segment.width == 1 and command[segment.end] == '|';
@@ -710,7 +651,7 @@ fn git_subcommand_of(arena: Allocator, segment: []const u8) Allocator.Error!?Git
     const w = try nav_words(arena, segment);
     assert(w.len <= PARTS_MAX);
     if (w.len < 2) return null;
-    if ((SHELL_COMMANDS.get(w[0]) orelse .other) != .git) return null;
+    if (ShellCommand.parse(w[0]) != .git) return null;
     var index: usize = 1;
     while (index < w.len and index < PARTS_MAX) : (index += 1) {
         const word = w[index];
@@ -869,7 +810,7 @@ pub fn habit_of(
             }
             const w = words.items;
             if (w.len == 0) continue;
-            const name = SHELL_COMMANDS.get(std.mem.trim(u8, w[0], "'\"(")) orelse .other;
+            const name = ShellCommand.parse(w[0]);
             const pipe_reader = switch (name) {
                 .tail, .head => true,
                 else => false,
@@ -899,20 +840,7 @@ pub fn habit_of(
                             }
                         }
                     },
-                    .echo,
-                    .git,
-                    .find,
-                    .fd,
-                    .rg,
-                    .jq,
-                    .stat,
-                    .df,
-                    .ls,
-                    .ps,
-                    .pgrep,
-                    .sleep,
-                    .other,
-                    => {},
+                    else => {},
                 }
             }
             if (habit == .log_file) continue;

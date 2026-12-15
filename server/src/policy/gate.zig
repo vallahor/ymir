@@ -22,6 +22,7 @@ const agent_module = @import("../runner/agent.zig");
 const Clock = @import("../clock.zig").Clock;
 const Procs = @import("../harness/procs.zig");
 const bash_parse = @import("bash.zig");
+const shell_redirect = @import("shell_redirect.zig");
 const rules_module = @import("rules.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const checks_lint = @import("../checks/config.zig");
@@ -634,7 +635,6 @@ fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
 
 fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .allow;
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
 }
 
@@ -644,7 +644,6 @@ fn check_bound_call(
     call: agent_module.ToolCall,
 ) agent_module.BoundResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .{ .result = .allow };
     return gate.decide_bound(arena, call, .model) catch .{
         .result = .{ .deny = OUT_OF_MEMORY_TEXT },
     };
@@ -656,7 +655,6 @@ fn post_call(
     call: agent_module.ToolCall,
 ) agent_module.Posted {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .{ .result = .allow };
     return gate.post(arena, call) catch .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } };
 }
 
@@ -666,10 +664,85 @@ fn post_bound_call(
     call: agent_module.ToolCall,
 ) agent_module.BoundPosted {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .{ .result = .{ .result = .allow } };
     return gate.post_bound(arena, call) catch .{
         .result = .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } },
     };
+}
+
+/// Always-on security floor active even when `policy_enabled=off`: decodes the shell command
+/// of a bash call (`command`, `cmd`, or `argv`, with its `cwd`) and blocks any form that reaches
+/// `~/.ymir/env*` after unquoting; records an audit row when `gate.db` is available.
+fn check_always_on_env_lock(gate: *PolicyGate, call: agent_module.ToolCall) ?[]const u8 {
+    if (!check_module.is_bash(call.name)) return null;
+    if (call.args.len == 0) return null;
+    var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const shell = shell_call_of(arena, call.args, gate.roots.workspace) catch
+        return OUT_OF_MEMORY_TEXT;
+    const command = shell.command orelse return null;
+    const hit = (shell_redirect.check_ymir_env_lock(arena, command, .{
+        .cwd = shell.cwd,
+        .home = gate.roots.home,
+        .io = gate.io,
+    }) catch return OUT_OF_MEMORY_TEXT) orelse return null;
+    if (gate.db) |db| {
+        const subject = arena.print("exec {s}", .{command}) catch command;
+        _ = audit.write_env_lock(db, .{
+            .at_ms = gate.clock.wall_ms(),
+            .run = gate.run,
+            .call_id = call.id,
+            .tool = call.name,
+            .action = subject,
+            .reason = hit.reason,
+        }) catch |err| std.log.warn("policy: no env_lock row: {t}", .{err});
+    }
+    return shell_redirect.env_lock_why(hit.reason);
+}
+
+const ShellCall = struct { command: ?[]const u8 = null, cwd: []const u8 };
+
+/// The decoded shell command and working folder of bash call arguments (JSON).
+fn shell_call_of(
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+    workspace: []const u8,
+) std.mem.Allocator.Error!ShellCall {
+    const fallback: ShellCall = .{ .cwd = workspace };
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return fallback,
+        };
+    const obj = switch (root) {
+        .object => |o| o,
+        else => return fallback,
+    };
+    var out = fallback;
+    for ([_][]const u8{ "cwd", "dir" }) |key| {
+        const v = obj.get(key) orelse continue;
+        if (v != .string or v.string.len == 0) continue;
+        out.cwd = if (std.fs.path.isAbsolute(v.string) or workspace.len == 0)
+            v.string
+        else
+            try std.fs.path.join(arena, &.{ workspace, v.string });
+        break;
+    }
+    for ([_][]const u8{ "command", "cmd" }) |key| {
+        const v = obj.get(key) orelse continue;
+        if (v == .string and v.string.len > 0) {
+            out.command = v.string;
+            return out;
+        }
+    }
+    const argv_v = obj.get("argv") orelse return out;
+    if (argv_v != .array) return out;
+    var argv: std.ArrayList([]const u8) = .empty;
+    for (argv_v.array.items) |item| {
+        if (item == .string) try argv.append(arena, item.string);
+    }
+    if (argv.items.len > 0) out.command = try shell_redirect.argv_command(arena, argv.items);
+    return out;
 }
 
 fn settle_call(
@@ -834,7 +907,10 @@ pub fn decide(
     tool_call: agent_module.ToolCall,
     caller: Caller,
 ) std.mem.Allocator.Error!agent_module.GateResult {
-    if (!gate.is_enabled()) return .allow;
+    if (!gate.is_enabled()) {
+        if (gate.check_always_on_env_lock(tool_call)) |why| return .{ .deny = why };
+        return .allow;
+    }
     var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch_state.deinit();
     const bound = try gate.decide_inner(scratch_state.allocator(), null, tool_call, caller);
@@ -848,7 +924,10 @@ pub fn decide_bound(
     tool_call: agent_module.ToolCall,
     caller: Caller,
 ) std.mem.Allocator.Error!agent_module.BoundResult {
-    if (!gate.is_enabled()) return .{ .result = .allow };
+    if (!gate.is_enabled()) {
+        if (gate.check_always_on_env_lock(tool_call)) |why| return .{ .result = .{ .deny = why } };
+        return .{ .result = .allow };
+    }
     var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch_state.deinit();
     return gate.decide_inner(scratch_state.allocator(), target_arena, tool_call, caller);
@@ -907,7 +986,10 @@ pub fn post(
     arena: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.Posted {
-    if (!gate.is_enabled()) return .{ .result = .allow };
+    if (!gate.is_enabled()) {
+        if (gate.check_always_on_env_lock(tool_call)) |why| return .{ .result = .{ .deny = why } };
+        return .{ .result = .allow };
+    }
     return switch (try gate.post_inner(arena, null, tool_call)) {
         .result => |bound| .{ .result = bound.result },
         .pending => |pending| .{ .pending = pending },
@@ -919,7 +1001,12 @@ pub fn post_bound(
     arena: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.BoundPosted {
-    if (!gate.is_enabled()) return .{ .result = .{ .result = .allow } };
+    if (!gate.is_enabled()) {
+        if (gate.check_always_on_env_lock(tool_call)) |why| {
+            return .{ .result = .{ .result = .{ .deny = why } } };
+        }
+        return .{ .result = .{ .result = .allow } };
+    }
     return gate.post_inner(arena, arena, tool_call);
 }
 

@@ -12730,6 +12730,11 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         );
     }
 
+    const guard_ctx: run_dispatch.GuardContext = .{
+        .cwd = runner.options.root,
+        .home = if (runner.options.env) |*env| env.get("HOME") orelse "" else "",
+        .io = runner.options.io,
+    };
     var shell_cmd_opt: ?[]const u8 = null;
     if (cmd_opt != null or argv_opt != null) {
         const input: run_dispatch.RunInput = if (argv_opt) |av|
@@ -12740,11 +12745,34 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
             try quote_argv_for_shell(ev.arena, av)
         else
             cmd_opt.?;
-        shell_cmd_opt = shell_cmd;
+        const effective_cmd = if (tbl_opt) |tbl|
+            if (has_cwd or has_env)
+                try compose_run_command(ev, shell_cmd, tbl)
+            else
+                shell_cmd
+        else
+            shell_cmd;
+        shell_cmd_opt = effective_cmd;
         const root_opt: ?[]const u8 = if (runner.options.root.len > 0)
             runner.options.root
         else
             null;
+        const guard_input: run_dispatch.RunInput = if (has_cwd or has_env)
+            .{ .command = effective_cmd }
+        else
+            input;
+        if (try run_dispatch.check_env_lock(ev.arena, guard_input, guard_ctx)) |env_hit| {
+            const gate_json = try std.json.Stringify.valueAlloc(
+                ev.arena,
+                .{ .command = effective_cmd },
+                .{},
+            );
+            if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
+            return eval.throw(
+                ev,
+                try run_dispatch.format_pre_run_refusal(ev.arena, .{ .ymir_env_lock = env_hit }),
+            );
+        }
         const plan = try run_dispatch.classify_in_root(ev.arena, input, root_opt);
         const has_root = runner.options.root.len > 0 and runner.options.io != null;
         switch (plan) {
@@ -12791,7 +12819,17 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                     }
                 }
             },
-            .shell_fallback => {},
+            // Order: env lock, native fast path (gate first), then the redirect guard on a
+            // shell fallback (not `.outside_root`), then the catalog shell tool (gate inside).
+            // A native plan that cannot run natively (cwd, env, background) keeps its shell run.
+            .shell_fallback => |fallback| {
+                if (try run_dispatch.check_shell_redirect(ev.arena, fallback)) |hit| {
+                    return eval.throw(
+                        ev,
+                        try run_dispatch.format_pre_run_refusal(ev.arena, .{ .redirect = hit }),
+                    );
+                }
+            },
         }
     }
 
@@ -12817,7 +12855,7 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         false;
     var unknown_keys: std.ArrayList([]const u8) = .empty;
     const bash_args = try value.new_table(&ev.o, ev.arena, 0, .object);
-    var final_cmd_opt = shell_cmd_opt;
+    const final_cmd_opt = shell_cmd_opt;
     if (tbl_opt) |tbl| {
         const consumed = [_][]const u8{ "cmd", "command", "argv", "cwd", "dir", "env" };
         var iter_key = NIL;
@@ -12846,10 +12884,8 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
             }
             if (!is_consumed) try set_val(ev, bash_args, k, entry.v);
         }
-        if (has_cwd or has_env) {
-            const raw_cmd = final_cmd_opt orelse
-                return eval.throw_at_caller(ev, "run: cwd/dir and env require cmd or argv");
-            final_cmd_opt = try compose_run_command(ev, raw_cmd, tbl);
+        if ((has_cwd or has_env) and final_cmd_opt == null) {
+            return eval.throw_at_caller(ev, "run: cwd/dir and env require cmd or argv");
         }
     }
     if (final_cmd_opt) |shell_cmd| try set_str(ev, bash_args, "command", shell_cmd);
