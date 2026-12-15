@@ -428,6 +428,8 @@ pub const Args = struct {
     pos_is_lines: bool = false,
     pos_first: u32 = 0,
     pos_last: u32 = 0,
+    pos_first_tag: ?[2]u8 = null,
+    pos_last_tag: ?[2]u8 = null,
     /// Positional operation (`replace`, `before`, `after`) when mode == .patch or .patch_edit.
     pos_op: ?PosOp = null,
     pos_text: []const u8 = "",
@@ -588,6 +590,11 @@ fn parse_run_id(run: []const u8) ?u32 {
     return id;
 }
 
+const LineRef = struct {
+    line: u32,
+    tag: ?[2]u8 = null,
+};
+
 fn parse_pos_u32(tree: *const Ast, item: NodeId) ?u32 {
     return switch (tree.nodes.items(.kind)[item]) {
         .int => blk: {
@@ -596,9 +603,8 @@ fn parse_pos_u32(tree: *const Ast, item: NodeId) ?u32 {
             break :blk @intCast(iv);
         },
         .string => blk: {
-            const raw = tree.str_text(@intCast(tree.get(item, .v)));
-            const digits = if (std.mem.findScalar(u8, raw, '#')) |hash| raw[0..hash] else raw;
-            const v = std.fmt.parseInt(u32, digits, 10) catch break :blk null;
+            const raw = std.mem.trim(u8, tree.str_text(@intCast(tree.get(item, .v))), " \t\r\n");
+            const v = std.fmt.parseInt(u32, raw, 10) catch break :blk null;
             if (v == 0) break :blk null;
             break :blk v;
         },
@@ -606,18 +612,48 @@ fn parse_pos_u32(tree: *const Ast, item: NodeId) ?u32 {
     };
 }
 
-fn parse_lines_pair(tree: *const Ast, tbl: NodeId) ?[2]u32 {
+fn parse_line_ref(tree: *const Ast, item: NodeId) ?LineRef {
+    return switch (tree.nodes.items(.kind)[item]) {
+        .int => blk: {
+            const iv: i64 = @bitCast(tree.get(item, .v));
+            if (iv < 1 or iv > std.math.maxInt(u32)) break :blk null;
+            break :blk .{ .line = @intCast(iv), .tag = null };
+        },
+        .string => blk: {
+            const raw = std.mem.trim(u8, tree.str_text(@intCast(tree.get(item, .v))), " \t\r\n");
+            if (std.mem.findAny(u8, raw, "#:")) |sep| {
+                const digits = raw[0..sep];
+                const tag_s = raw[sep + 1 ..];
+                if (digits.len == 0) break :blk null;
+                const v = std.fmt.parseInt(u32, digits, 10) catch break :blk null;
+                if (v == 0) break :blk null;
+                if (tag_s.len != 2 or !std.ascii.isHex(tag_s[0]) or !std.ascii.isHex(tag_s[1])) {
+                    break :blk null;
+                }
+                break :blk .{
+                    .line = v,
+                    .tag = .{ std.ascii.toLower(tag_s[0]), std.ascii.toLower(tag_s[1]) },
+                };
+            }
+            const v = std.fmt.parseInt(u32, raw, 10) catch break :blk null;
+            if (v == 0) break :blk null;
+            break :blk .{ .line = v, .tag = null };
+        },
+        else => null,
+    };
+}
+
+fn parse_lines_pair(tree: *const Ast, tbl: NodeId) ?[2]LineRef {
     if (tree.nodes.items(.kind)[tbl] != .table) return null;
     const values = tree.span_ids(tree.get(tbl, .list));
     const keys = tree.span_ids(tree.get(tbl, .list2));
     if (values.len != 2 or keys.len != 2) return null;
     if (keys[0] != 0 or keys[1] != 0) return null;
-    const a = parse_pos_u32(tree, values[0]) orelse return null;
-    const b = parse_pos_u32(tree, values[1]) orelse return null;
-    if (b < a) return null;
+    const a = parse_line_ref(tree, values[0]) orelse return null;
+    const b = parse_line_ref(tree, values[1]) orelse return null;
+    if (b.line < a.line) return null;
     return .{ a, b };
 }
-
 fn args_of(
     arena: Allocator,
     tree: *const Ast,
@@ -640,9 +676,9 @@ fn args_of(
     var has_lines = false;
     var has_line = false;
     var has_last = false;
-    var line_num: u32 = 0;
-    var last_num: u32 = 0;
-    var lines_pair: [2]u32 = .{ 0, 0 };
+    var line_ref: LineRef = .{ .line = 0 };
+    var last_ref: LineRef = .{ .line = 0 };
+    var lines_pair: [2]LineRef = .{ .{ .line = 0 }, .{ .line = 0 } };
     var has_replace = false;
     var replace_text: []const u8 = "";
     var has_before = false;
@@ -662,11 +698,11 @@ fn args_of(
                 has_lines = true;
             },
             .line => {
-                line_num = parse_pos_u32(tree, item) orelse return .usage;
+                line_ref = parse_line_ref(tree, item) orelse return .usage;
                 has_line = true;
             },
             .last => {
-                last_num = parse_pos_u32(tree, item) orelse return .usage;
+                last_ref = parse_line_ref(tree, item) orelse return .usage;
                 has_last = true;
             },
             .run, .code, .replace, .before, .after => {
@@ -713,18 +749,22 @@ fn args_of(
         },
         .resume_call => {
             if (has_lines and (has_line or has_last)) return .usage;
-            if (has_last and (!has_line or last_num < line_num)) return .usage;
+            if (has_last and (!has_line or last_ref.line < line_ref.line)) return .usage;
             const has_pos_range = has_lines or has_line;
             if (has_lines) {
                 args.has_pos_range = true;
                 args.pos_is_lines = true;
-                args.pos_first = lines_pair[0];
-                args.pos_last = lines_pair[1];
+                args.pos_first = lines_pair[0].line;
+                args.pos_last = lines_pair[1].line;
+                args.pos_first_tag = lines_pair[0].tag;
+                args.pos_last_tag = lines_pair[1].tag;
             } else if (has_line) {
                 args.has_pos_range = true;
                 args.pos_is_lines = false;
-                args.pos_first = line_num;
-                args.pos_last = if (has_last) last_num else line_num;
+                args.pos_first = line_ref.line;
+                args.pos_last = if (has_last) last_ref.line else line_ref.line;
+                args.pos_first_tag = line_ref.tag;
+                args.pos_last_tag = if (has_last) last_ref.tag else line_ref.tag;
             }
             const op_count: u8 = @as(u8, @intFromBool(has_replace)) +
                 @as(u8, @intFromBool(has_before)) +
@@ -1358,6 +1398,11 @@ pub fn failed_edit_index(
     return 1;
 }
 
+fn format_line_ref(arena: Allocator, line: u32, tag: ?[2]u8) Allocator.Error![]const u8 {
+    if (tag) |t| return arena.print("\"{d}#{s}\"", .{ line, &t });
+    return arena.print("{d}", .{line});
+}
+
 fn patch_edit_source(
     arena: Allocator,
     memory: Allocator,
@@ -1482,10 +1527,17 @@ fn patch_edit_source(
                 .{ args.edit_index, run_id },
             ),
         };
-        const range_text = if (args.pos_is_lines or args.pos_first != args.pos_last)
-            try arena.print("lines={{{d}, {d}}}", .{ args.pos_first, args.pos_last })
-        else
-            try arena.print("line={d}", .{args.pos_first});
+        const range_text = if (args.pos_is_lines or
+            args.pos_first != args.pos_last or
+            !std.meta.eql(args.pos_first_tag, args.pos_last_tag))
+        blk: {
+            const first_s = try format_line_ref(arena, args.pos_first, args.pos_first_tag);
+            const last_s = try format_line_ref(arena, args.pos_last, args.pos_last_tag);
+            break :blk try arena.print("lines={{{s}, {s}}}", .{ first_s, last_s });
+        } else blk: {
+            const first_s = try format_line_ref(arena, args.pos_first, args.pos_first_tag);
+            break :blk try arena.print("line={s}", .{first_s});
+        };
         patches[patch_len] = .{
             .span = .{
                 .start = span.start + tokens[range_toks.key].start,
@@ -2342,4 +2394,89 @@ test "codemode resume: ring enforces KEEP_ARENA_MAX total budget by evicting old
     try testing.expectEqual(@as(?*Kept, null), slot.find(1));
     try testing.expectEqual(@as(u32, 2), slot.kept.?.id);
     try testing.expect(slot.total_arena_bytes() <= KEEP_ARENA_MAX);
+}
+
+test "codemode resume: edit patch preserves line#tag and rejects malformed tags" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Parses valid 2-hex tags (lowercased) and rejects malformed tags as .usage.
+    const tagged = (try form(
+        testing.allocator,
+        arena,
+        "resume{run=\"r1\", edit=1, lines={\"2#ab\", \"4#CD\"}}",
+    )).args;
+    try testing.expectEqual(@as(u32, 2), tagged.pos_first);
+    try testing.expectEqual(@as(u32, 4), tagged.pos_last);
+    try testing.expectEqualStrings("ab", &tagged.pos_first_tag.?);
+    try testing.expectEqualStrings("cd", &tagged.pos_last_tag.?);
+
+    const line_tagged = (try form(
+        testing.allocator,
+        arena,
+        "resume{run=\"r1\", edit=1, line=\"3#EF\"}",
+    )).args;
+    try testing.expectEqual(@as(u32, 3), line_tagged.pos_first);
+    try testing.expectEqualStrings("ef", &line_tagged.pos_first_tag.?);
+
+    try testing.expectEqual(
+        Form.usage,
+        try form(
+            testing.allocator,
+            arena,
+            "resume{run=\"r1\", edit=1, lines={\"2#zz\", \"4#cd\"}}",
+        ),
+    );
+    try testing.expectEqual(
+        Form.usage,
+        try form(testing.allocator, arena, "resume{run=\"r1\", edit=1, line=\"3#123\"}"),
+    );
+
+    // patch_edit_source emits quoted "N#xx" when tags are present and bare N when absent.
+    const old_src = "edit{path='a.txt', lines={1, 2}, replace='x'}\n";
+    const span: ast_module.TopSpan = .{ .start = 0, .end = old_src.len };
+    const patched_tags = (try patch_edit_source(
+        arena,
+        arena,
+        old_src,
+        span,
+        1,
+        tagged,
+    )).source;
+    try testing.expectEqualStrings(
+        "edit{path='a.txt', lines={\"2#ab\", \"4#cd\"}, replace='x'}\n",
+        patched_tags,
+    );
+
+    const patched_line_tag = (try patch_edit_source(
+        arena,
+        arena,
+        old_src,
+        span,
+        1,
+        line_tagged,
+    )).source;
+    try testing.expectEqualStrings(
+        "edit{path='a.txt', line=\"3#ef\", replace='x'}\n",
+        patched_line_tag,
+    );
+
+    const untagged = (try form(
+        testing.allocator,
+        arena,
+        "resume{run=\"r1\", edit=1, lines={2, 4}}",
+    )).args;
+    const patched_bare = (try patch_edit_source(
+        arena,
+        arena,
+        old_src,
+        span,
+        1,
+        untagged,
+    )).source;
+    try testing.expectEqualStrings(
+        "edit{path='a.txt', lines={2, 4}, replace='x'}\n",
+        patched_bare,
+    );
 }

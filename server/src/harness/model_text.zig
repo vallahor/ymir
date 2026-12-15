@@ -104,7 +104,20 @@ pub fn read(
     total: u32,
     lines: []const []const u8,
 ) Writer.Error!void {
-    return read_as(w, path, path, first, total, lines);
+    return read_as_tagged(w, path, path, first, total, lines, null);
+}
+
+/// `read` with optional caller-supplied per-line tags (used when `lines` contains clipped display
+/// text so each tag still hashes the full disk line).
+pub fn read_tagged(
+    w: *Writer,
+    path: []const u8,
+    first: u32,
+    total: u32,
+    lines: []const []const u8,
+    tags: ?[]const [2]u8,
+) Writer.Error!void {
+    return read_as_tagged(w, path, path, first, total, lines, tags);
 }
 
 /// `read` with the quotes of the path line decided on `quote_by`: a path under a library root
@@ -117,6 +130,20 @@ pub fn read_as(
     total: u32,
     lines: []const []const u8,
 ) Writer.Error!void {
+    return read_as_tagged(w, path, quote_by, first, total, lines, null);
+}
+
+/// `read_as` with optional caller-supplied per-line tags (must match `lines.len` when non-null).
+pub fn read_as_tagged(
+    w: *Writer,
+    path: []const u8,
+    quote_by: []const u8,
+    first: u32,
+    total: u32,
+    lines: []const []const u8,
+    tags: ?[]const [2]u8,
+) Writer.Error!void {
+    if (tags) |t| assert(t.len == lines.len);
     try w.writeAll("path: ");
     if (needs_quotes(quote_by)) try key(w, path) else try w.writeAll(path);
     if (lines.len == 0) return w.print("\nlines: none of {d}\n", .{total});
@@ -126,7 +153,7 @@ pub fn read_as(
         .{ first, last, total, lines.len },
     );
     for (lines, 0..) |line, index| {
-        const tag = line_tag(line);
+        const tag = if (tags) |t| t[index] else line_tag(line);
         try w.print("  {d}#{s}\t", .{ first + index, &tag });
         try w.writeAll(line);
         try w.writeByte('\n');
@@ -855,4 +882,23 @@ test "reference test_model_text_sanitized: cleaner" {
     try testing.expect(!malformed.binary);
     try testing.expect(std.unicode.utf8ValidateSlice(malformed.text));
     try testing.expect((try clean(arena, "ELF\x00\x01\x02")).binary);
+}
+
+test "harness model text: read_tagged and read_as_tagged emit caller tags on clipped lines" {
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const xs: [64]u8 = @splat('x');
+    const full_line = "prefix-" ++ xs ++ "-suffix";
+    const clipped_line = "prefix-xxx...";
+    const tags = [_][2]u8{ line_tag("short"), line_tag(full_line) };
+    try read_tagged(&out.writer, "a.txt", 1, 2, &.{ "short", clipped_line }, &tags);
+    const expected = try std.fmt.allocPrint(
+        testing.allocator,
+        "path: a.txt\nlines: 1-2 of 2\ntext[2\t]{{line\ttext:raw}}:\n" ++
+            "  1#{s}\tshort\n  2#{s}\t{s}\n",
+        .{ &tags[0], &tags[1], clipped_line },
+    );
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, out.written());
+    try testing.expect(!std.mem.eql(u8, &tags[1], &line_tag(clipped_line)));
 }

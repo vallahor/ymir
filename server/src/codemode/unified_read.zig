@@ -1804,10 +1804,12 @@ fn format_numbered_range(
     var line_num = first_1;
     var shown: u32 = 0;
     while (line_num <= last_1 and line_num <= lines.len) : (line_num += 1) {
+        const line_text = lines[line_num - 1];
+        const tag = model_text.line_tag(line_text);
         const formatted = try std.fmt.allocPrint(
             arena,
-            "{d}\t{s}\n",
-            .{ line_num, lines[line_num - 1] },
+            "{d}#{s}\t{s}\n",
+            .{ line_num, &tag, line_text },
         );
         if (shown > 0 and out.items.len + formatted.len > budget) {
             truncated.* = true;
@@ -2449,10 +2451,12 @@ fn run_tail(
     var shown: usize = 0;
 
     for (kept) |line_num| {
+        const line_text = loaded.lines[line_num - 1];
+        const tag = model_text.line_tag(line_text);
         const formatted = try std.fmt.allocPrint(
             arena,
-            "{d}\t{s}\n",
-            .{ line_num, loaded.lines[line_num - 1] },
+            "{d}#{s}\t{s}\n",
+            .{ line_num, &tag, line_text },
         );
         if (shown > 0 and out.items.len + formatted.len > cap) {
             truncated = true;
@@ -2536,10 +2540,11 @@ fn run_match(
                 break;
             }
             const line_num: u32 = @intCast(ln_usize);
+            const tag = model_text.line_tag(line_text);
             const formatted = try std.fmt.allocPrint(
                 arena,
-                "{d}\t{s}\n",
-                .{ line_num, line_text },
+                "{d}#{s}\t{s}\n",
+                .{ line_num, &tag, line_text },
             );
             if (shown > 0 and out.items.len + formatted.len > cap) {
                 truncated = true;
@@ -2853,7 +2858,12 @@ test "unified_read: slice, whole, and lines modes" {
     try testing.expectEqual(@as(u32, 3), r_slice.entries[0].last);
     try testing.expectEqual(@as(u32, 5), r_slice.entries[0].total);
     try testing.expect(r_slice.truncated);
-    try testing.expect(std.mem.find(u8, r_slice.text, "2\tline2") != null);
+    const line2_expected = try std.fmt.allocPrint(
+        arena,
+        "2#{s}\tline2",
+        .{model_text.line_tag("line2")},
+    );
+    try testing.expect(std.mem.find(u8, r_slice.text, line2_expected) != null);
     try testing.expect(std.mem.find(u8, r_slice.text, "Next step:") != null);
 
     // Whole mode returns full raw content.
@@ -3353,8 +3363,18 @@ test "unified_read: standalone match without tail and specific InvalidCombinatio
     const r_lit = try execute(arena, &c, .{ .path = "build.log", .match = "FAIL" });
     try testing.expectEqual(ReadMode.match, r_lit.mode);
     try testing.expect(!r_lit.truncated);
-    try testing.expect(std.mem.find(u8, r_lit.text, "2\tFAIL: test_a\n") != null);
-    try testing.expect(std.mem.find(u8, r_lit.text, "5\tFAIL: test_c\n") != null);
+    const fail_a = try std.fmt.allocPrint(
+        arena,
+        "2#{s}\tFAIL: test_a\n",
+        .{model_text.line_tag("FAIL: test_a")},
+    );
+    const fail_c = try std.fmt.allocPrint(
+        arena,
+        "5#{s}\tFAIL: test_c\n",
+        .{model_text.line_tag("FAIL: test_c")},
+    );
+    try testing.expect(std.mem.find(u8, r_lit.text, fail_a) != null);
+    try testing.expect(std.mem.find(u8, r_lit.text, fail_c) != null);
     try testing.expect(std.mem.find(u8, r_lit.text, "ok: test_b") == null);
 
     // 2. Standalone regex match with offset + limit.
@@ -3367,8 +3387,13 @@ test "unified_read: standalone match without tail and specific InvalidCombinatio
     });
     try testing.expectEqual(ReadMode.match, r_re.mode);
     try testing.expect(r_re.truncated);
-    try testing.expect(std.mem.find(u8, r_re.text, "4\terror: bad token\n") != null);
-    try testing.expect(std.mem.find(u8, r_re.text, "5\tFAIL: test_c\n") == null);
+    const err_tok = try std.fmt.allocPrint(
+        arena,
+        "4#{s}\terror: bad token\n",
+        .{model_text.line_tag("error: bad token")},
+    );
+    try testing.expect(std.mem.find(u8, r_re.text, err_tok) != null);
+    try testing.expect(std.mem.find(u8, r_re.text, fail_c) == null);
 
     // 3. Specific InvalidCombination error messages name the exact conflicting options.
     const e_modes = try format_request_error(
@@ -3557,4 +3582,31 @@ test "unified_read: directory returns IsDir with query guidance; images report m
         const img_err = try format_error(arena, error.BinaryFile, tc.path);
         try testing.expectEqualStrings(tc.want, img_err);
     }
+}
+
+test "unified_read: numbered range, tail, and match emit line#tag" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("lines.txt", "alpha\nbeta needle\ngamma\ndelta needle\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    const t_beta = model_text.line_tag("beta needle");
+    const t_delta = model_text.line_tag("delta needle");
+    const want_beta = try std.fmt.allocPrint(arena, "2#{s}\tbeta needle\n", .{&t_beta});
+    const want_delta = try std.fmt.allocPrint(arena, "4#{s}\tdelta needle\n", .{&t_delta});
+
+    const ranged = try execute(arena, &c, .{ .path = "lines.txt", .offset = 2, .limit = 2 });
+    try testing.expect(std.mem.find(u8, ranged.text, want_beta) != null);
+
+    const tailed = try execute(arena, &c, .{ .path = "lines.txt", .tail = 2 });
+    try testing.expect(std.mem.find(u8, tailed.text, want_delta) != null);
+
+    const matched = try execute(arena, &c, .{ .path = "lines.txt", .match = "needle" });
+    try testing.expect(std.mem.find(u8, matched.text, want_beta) != null);
+    try testing.expect(std.mem.find(u8, matched.text, want_delta) != null);
 }

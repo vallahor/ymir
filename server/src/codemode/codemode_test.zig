@@ -8641,8 +8641,21 @@ test "codemode grep: context=0, max=N, expect=any return table with rows, paths,
         \\text(read{path="alpha.zig", match="needle_"})
     );
     try testing.expect(!r_match.is_error);
-    try expect_has(r_match.text, "1\tconst needle_one = 1;\n");
-    try expect_has(r_match.text, "3\tconst needle_two = 3;\n");
+    const model_text = @import("../harness/model_text.zig");
+    var m1_buf: [64]u8 = undefined;
+    var m3_buf: [64]u8 = undefined;
+    const m1 = try std.fmt.bufPrint(
+        &m1_buf,
+        "1#{s}\tconst needle_one = 1;\n",
+        .{model_text.line_tag("const needle_one = 1;")},
+    );
+    const m3 = try std.fmt.bufPrint(
+        &m3_buf,
+        "3#{s}\tconst needle_two = 3;\n",
+        .{model_text.line_tag("const needle_two = 3;")},
+    );
+    try expect_has(r_match.text, m1);
+    try expect_has(r_match.text, m3);
     try testing.expect(std.mem.find(u8, r_match.text, "other") == null);
 
     const r_bad = try tree.run(
@@ -11804,8 +11817,17 @@ test "codemode read: batch lines expose item.text and jsonl exposes both rows an
         \\local r = read{paths={"a.txt","b.txt"}, lines={1,1}}
         \\for _, it in ipairs(r.items) do text(it.path .. "=" .. it.text .. "\n") end
     );
-    try expect_has(batch.text, "a.txt=1\tone");
-    try expect_has(batch.text, "b.txt=1\talpha");
+    const model_text = @import("../harness/model_text.zig");
+    var a_buf: [32]u8 = undefined;
+    var b_buf: [32]u8 = undefined;
+    const a_exp = try std.fmt.bufPrint(&a_buf, "a.txt=1#{s}\tone", .{model_text.line_tag("one")});
+    const b_exp = try std.fmt.bufPrint(
+        &b_buf,
+        "b.txt=1#{s}\talpha",
+        .{model_text.line_tag("alpha")},
+    );
+    try expect_has(batch.text, a_exp);
+    try expect_has(batch.text, b_exp);
     const jl = try tree.run(
         \\local r = read{path="ev.jsonl", jsonl=true}
         \\text("rows=" .. #r.rows .. " items=" .. #r.items .. " v=" .. r.items[2].n)
@@ -12143,4 +12165,89 @@ test "codemode: bare control helpers auto-emit receipts without duplicating expl
     );
     try testing.expect(!cap_l.failed);
     try testing.expectEqualStrings("len=40", cap_l.text);
+}
+
+test "codemode edit: clipped long line in read emits full-line tag accepted by edit" {
+    const model_text = @import("../harness/model_text.zig");
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+
+    const as: [2100]u8 = @splat('a');
+    const long_line = "prefix-" ++ as ++ "-suffix";
+    const body = "first\n" ++ long_line ++ "\nlast\n";
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "long.txt", .data = body });
+
+    const rd = try tree.run("text(read{path='long.txt'})");
+    try testing.expect(!rd.is_error);
+    try expect_has(rd.text, "[line cut:");
+
+    const full_tag = model_text.line_tag(long_line);
+    const want_row = try std.fmt.allocPrint(
+        testing.allocator,
+        "  2#{s}\tprefix-",
+        .{&full_tag},
+    );
+    defer testing.allocator.free(want_row);
+    try expect_has(rd.text, want_row);
+
+    const edit_code = try std.fmt.allocPrint(
+        testing.allocator,
+        "text(edit{{path='long.txt', line='2#{s}', replace='shortened'}})",
+        .{&full_tag},
+    );
+    defer testing.allocator.free(edit_code);
+    const ed = try tree.run(edit_code);
+    try testing.expect(!ed.is_error);
+    const after = try tree.tmp.dir.readFileAlloc(io, "long.txt", testing.allocator, .limited(4096));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings("first\nshortened\nlast\n", after);
+}
+
+test "codemode resume: edit=1 preserves lines#tag and fails on wrong tag" {
+    const model_text = @import("../harness/model_text.zig");
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const io = testing.io;
+
+    try tree.tmp.dir.writeFile(io, .{
+        .sub_path = "tag_resume.txt",
+        .data = "alpha\nbeta\ngamma\n",
+    });
+    const xs: [1060]u8 = @splat('x');
+    const pad = " -- " ++ xs ++ "\n";
+
+    _ = try tree.run("text(read{path='tag_resume.txt', lines={1, 3}})");
+    const script =
+        "local marker = 'ok'\n" ++
+        "edit{path='tag_resume.txt', lines={9, 10}, replace='BETA'}\n" ++
+        "text(marker .. '|' .. read{path='tag_resume.txt', whole=true})\n" ++
+        pad;
+    const failed = try tree.run(script);
+    try testing.expect(failed.is_error);
+
+    const t_beta = model_text.line_tag("beta");
+    const wrong_tag: [2]u8 = if (std.mem.eql(u8, &t_beta, "00")) .{ 'f', 'f' } else .{ '0', '0' };
+    const bad_resume_code = try std.fmt.allocPrint(
+        testing.allocator,
+        "resume{{run=\"r1\", edit=1, lines={{\"2#{s}\", \"2#{s}\"}}}}",
+        .{ &wrong_tag, &wrong_tag },
+    );
+    defer testing.allocator.free(bad_resume_code);
+    const bad_resumed = try tree.run(bad_resume_code);
+    try testing.expect(bad_resumed.is_error);
+    try expect_has(bad_resumed.text, "tag mismatch");
+
+    // Failed resumed run is kept as r2; patching with the real tag succeeds.
+    const good_resume_code = try std.fmt.allocPrint(
+        testing.allocator,
+        "resume{{run=\"r2\", edit=1, lines={{\"2#{s}\", \"2#{s}\"}}}}",
+        .{ &t_beta, &t_beta },
+    );
+    defer testing.allocator.free(good_resume_code);
+    const good_resumed = try tree.run(good_resume_code);
+    try testing.expect(!good_resumed.is_error);
+    try expect_has(good_resumed.text, "ok|alpha\nBETA\ngamma\n");
 }

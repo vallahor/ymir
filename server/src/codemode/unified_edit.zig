@@ -1051,6 +1051,7 @@ pub fn format_disk_lines(
     }
 
     var bounded: [RECOVERY_LINES_MAX][]const u8 = undefined;
+    var bounded_tags: [RECOVERY_LINES_MAX][2]u8 = undefined;
     var shown_count: usize = 0;
     var used_body: usize = 0;
     const body_budget = RECOVERY_BYTES_MAX -| header_overhead;
@@ -1062,6 +1063,7 @@ pub fn format_disk_lines(
         if (used_body + row_fixed >= body_budget) {
             break;
         }
+        bounded_tags[shown_count] = model_text.line_tag(line_raw);
         const avail = body_budget - used_body - row_fixed;
         if (line_raw.len <= avail) {
             bounded[shown_count] = line_raw;
@@ -1086,7 +1088,14 @@ pub fn format_disk_lines(
     if (shown_last < clamped_last) truncated = true;
 
     var out: std.Io.Writer.Allocating = .init(arena);
-    model_text.read(&out.writer, path, win_first, total, bounded[0..shown_count]) catch
+    model_text.read_tagged(
+        &out.writer,
+        path,
+        win_first,
+        total,
+        bounded[0..shown_count],
+        bounded_tags[0..shown_count],
+    ) catch
         return error.OutOfMemory;
     return .{
         .text = out.written(),
