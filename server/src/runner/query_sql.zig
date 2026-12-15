@@ -3007,6 +3007,7 @@ const HANDOFF_COLUMNS = [_][]const u8{
 const HANDOFF_COLUMN_NAMES = "run, status, summary, body, issues, not_checked, created";
 const HANDOFF_NEXT = "query{from=\"handoffs\", where={run=\"<run id>\"}, full=true}";
 const HANDOFF_ROWS_DEFAULT: u32 = 20;
+const HANDOFF_SCOPE_LINE = "scope: " ++ Query.SCOPE_TREE_TEXT;
 
 const HandoffWhereKey = enum { run, status };
 
@@ -3042,9 +3043,10 @@ fn handoff_list_count(list: Value) usize {
     };
 }
 
-/// Serves query{from="handoffs"}: the filed handoffs of the project db, newest first, with
-/// where={run=..., status=...} and limit. The body is cut at `body_bytes_max` unless
-/// full=true, which gives the whole body in the rows and in the text.
+/// Serves query{from="handoffs"}: the filed handoffs of the caller's session tree, newest
+/// first, with where={run=..., status=...} and limit. The tree is the tree of `reports`: a
+/// handoff of another session of the project is not a row. The body is cut at
+/// `body_bytes_max` unless full=true, which gives the whole body in the rows and in the text.
 fn run_handoffs(
     place: Query.Place,
     arena: Allocator,
@@ -3101,7 +3103,10 @@ fn run_handoffs(
         else => return handoffs_refusal(arena, "query: limit is a whole number"),
     };
     const full = if (obj.get("full")) |given| given == .bool and given.bool else false;
-    const handoffs = db_module.handoff_list(place.project, arena, filter) catch |err| switch (err) {
+    const handoffs = db_module.handoff_list(place.project, arena, .{
+        .id = place.caller.id,
+        .session = place.caller.session,
+    }, filter) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return handoffs_refusal(
             arena,
@@ -3112,7 +3117,7 @@ fn run_handoffs(
     var text: Writer.Allocating = .init(arena);
     const w = &text.writer;
     w.print(
-        "handoffs[{d}]{{run,status,created,issues,not_checked}}:\n",
+        HANDOFF_SCOPE_LINE ++ "\nhandoffs[{d}]{{run,status,created,issues,not_checked}}:\n",
         .{handoffs.len},
     ) catch return error.OutOfMemory;
     for (handoffs, rows) |handoff, *row| {
@@ -3145,6 +3150,7 @@ fn run_handoffs(
     return .{
         .text = std.mem.trimEnd(u8, text.written(), "\n"),
         .details_json = try std.json.Stringify.valueAlloc(arena, .{
+            .scope = HANDOFF_SCOPE_LINE,
             .columns = HANDOFF_COLUMNS,
             .rows = rows,
             .count = rows.len,

@@ -9,6 +9,7 @@ const sqlite = @import("../store/sqlite.zig");
 const store = @import("../store/store.zig");
 const run_module = @import("run.zig");
 const Bus = @import("bus.zig");
+const query_module = @import("query.zig");
 const lifeline = @import("../platform/lifeline.zig");
 const Run = run_module.Run;
 
@@ -402,21 +403,36 @@ pub const HandoffFilter = struct {
     limit: u32 = 20,
 };
 
-/// The handoffs that `filter` keeps, newest first, copied into `arena`.
+/// The reader of a handoff list: its address and its session, as the trusted caller has them.
+pub const HandoffReader = struct {
+    id: []const u8,
+    session: []const u8,
+};
+
+const HANDOFF_LIST_SQL = query_module.TREE_WITH ++
+    "SELECT h.run, h.status, h.summary, h.body, h.issues_json, h.not_checked_json, " ++
+    "h.artifacts_json, h.created_at FROM handoffs AS h WHERE " ++
+    query_module.run_part_scope_sql("h") ++
+    " AND (?3 = '' OR h.run = ?3) AND (?4 = '' OR h.status = ?4) " ++
+    "ORDER BY h.created_at DESC, h.run LIMIT ?5";
+
+/// The handoffs of the session tree of `reader` that `filter` keeps, newest first, copied into
+/// `arena`. The tree rule is the rule of `reports` (`query.zig`): a handoff of another session
+/// is not a row, with or without a filter on its run.
 pub fn handoff_list(
     db: Db,
     arena: std.mem.Allocator,
+    reader: HandoffReader,
     filter: HandoffFilter,
 ) Error![]const Handoff {
     if (!try handoff_table_exists(db)) return &.{};
-    var statement = try db.prepare("SELECT run, status, summary, body, issues_json, " ++
-        "not_checked_json, artifacts_json, created_at FROM handoffs " ++
-        "WHERE (?1 = '' OR run = ?1) AND (?2 = '' OR status = ?2) " ++
-        "ORDER BY created_at DESC, run LIMIT ?3");
+    var statement = try db.prepare(HANDOFF_LIST_SQL);
     defer statement.finalize();
-    try statement.bind_text(1, filter.run);
-    try statement.bind_text(2, if (filter.status) |status| @tagName(status) else "");
-    try statement.bind_int(3, @min(filter.limit, HANDOFF_LIST_ROWS_MAX));
+    try statement.bind_text(1, reader.id);
+    try statement.bind_text(2, reader.session);
+    try statement.bind_text(3, filter.run);
+    try statement.bind_text(4, if (filter.status) |status| @tagName(status) else "");
+    try statement.bind_int(5, @min(filter.limit, HANDOFF_LIST_ROWS_MAX));
     var rows: std.ArrayList(Handoff) = .empty;
     // The LIMIT of the statement bounds this loop.
     while (try statement.step()) {
@@ -3183,7 +3199,8 @@ test "subagents db: a handoff keeps the whole body and the newest one answers" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expect(try handoff_latest(t.db, arena, "yw_a") == null);
-    try testing.expectEqual(0, (try handoff_list(t.db, arena, .{})).len);
+    const reader: HandoffReader = .{ .id = "sup:s_a", .session = "s_a" };
+    try testing.expectEqual(0, (try handoff_list(t.db, arena, reader, .{})).len);
     // A read makes no table: a read-only connection reads a file that has none.
     try testing.expect(!try handoff_table_exists(t.db));
     const filler: [9000]u8 = @splat('x');

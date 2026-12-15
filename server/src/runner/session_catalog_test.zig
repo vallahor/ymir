@@ -5112,11 +5112,9 @@ test "reference: settings file refreshes the prepared catalog for each role" {
             const cm = try ledger_schema(schemas, "codemode");
             try testing.expectEqualStrings(full, cm.description);
             try testing.expectEqualStrings(AgentTool.SCHEMA, cm.schema);
-            const delegates = std.mem.find(
-                u8,
-                cm.description,
-                "\nDelegation: ",
-            ) != null;
+            // The main form: "\nDelegation (orchestrator > ...): "; the orchestrator form:
+            // "\nDelegation: ". A subagent gets neither.
+            const delegates = std.mem.find(u8, cm.description, "\nDelegation") != null;
             try testing.expectEqual(form != .subagent, delegates);
             for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine| {
                 try testing.expect(std.mem.find(u8, cm.description, machine) == null);

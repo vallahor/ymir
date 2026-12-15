@@ -1423,10 +1423,10 @@ fn chmod_lock(parser: *Parser, args: []const []const u8) void {
 /// How the model reads ymir's state instead of opening it.
 pub const SSH_AWS_LOCK = "touches ~/.ssh or ~/.aws";
 /// The hint of a state file that is none of `StateDatabase`.
-pub const STATE_HINT = "; read it with db{name=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+pub const STATE_HINT = "; read it with query{db=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
     "sql=\"SELECT ...\"} or transcript{}";
 
-/// The databases of ymir's state that db{} reads by name.
+/// The databases of ymir's state that query{db=...} reads by name.
 pub const StateDatabase = enum {
     project,
     planner,
@@ -1451,9 +1451,9 @@ pub const StateDatabase = enum {
     /// The call that reads the database, for the text of a lock on its file.
     pub fn hint(database: StateDatabase) []const u8 {
         return switch (database) {
-            .session => "; read it with db{name=\"session\", sql=\"SELECT ...\"} or " ++
-                "transcript{} (db{name=ID} or transcript{id=ID} reads another session or run)",
-            inline .project, .planner, .ymir => |tag| "; read it with db{name=\"" ++
+            .session => "; read it with query{db=\"session\", sql=\"SELECT ...\"} or " ++
+                "transcript{} (query{db=ID} or transcript{id=ID} reads another session or run)",
+            inline .project, .planner, .ymir => |tag| "; read it with query{db=\"" ++
                 @tagName(tag) ++ "\", sql=\"SELECT ...\"}",
         };
     }
@@ -2069,9 +2069,9 @@ test "bash parse: the git, chmod, sqlite and find hard locks" {
         "chmod 755 x",             "chmod -R 755 x",       "git restore --staged .",
     };
     for (free) |command| try testing.expect((try parse(a, command, project)).hard_lock == null);
-    const hint = "; read it with db{name=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+    const hint = "; read it with query{db=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
         "sql=\"SELECT ...\"} or transcript{}";
-    const project_hint = "; read it with db{name=\"project\", sql=\"SELECT ...\"}";
+    const project_hint = "; read it with query{db=\"project\", sql=\"SELECT ...\"}";
     const worktree: Context = .{ .cwd = "/w/proj/.ymir/local/worktrees/yw_x", .home = "/u/me" };
     const state = [_]Case{
         .{
@@ -2086,13 +2086,13 @@ test "bash parse: the git, chmod, sqlite and find hard locks" {
         .{
             .command = "sqlite3 ~/.ymir/planner.db",
             .text = "touches ymir's own state (planner.db); " ++
-                "read it with db{name=\"planner\", sql=\"SELECT ...\"}",
+                "read it with query{db=\"planner\", sql=\"SELECT ...\"}",
         },
         .{
             .command = "sqlite3 -readonly \"file:$HOME/.ymir/ymir.db?mode=ro\" " ++
                 "\"select value from kv where key='state'\"",
             .text = "touches ymir's own state (ymir.db); " ++
-                "read it with db{name=\"ymir\", sql=\"SELECT ...\"}",
+                "read it with query{db=\"ymir\", sql=\"SELECT ...\"}",
         },
         .{
             .command = "bash -c 'sqlite3 ../../project.db x'",
@@ -2101,8 +2101,8 @@ test "bash parse: the git, chmod, sqlite and find hard locks" {
         .{
             .command = "sqlite3 -readonly /w/proj/.ymir/local/runs/yw_a/session.db",
             .text = "touches ymir's own state (session.db); read it with " ++
-                "db{name=\"session\", sql=\"SELECT ...\"} or transcript{} " ++
-                "(db{name=ID} or transcript{id=ID} reads another session or run)",
+                "query{db=\"session\", sql=\"SELECT ...\"} or transcript{} " ++
+                "(query{db=ID} or transcript{id=ID} reads another session or run)",
         },
         .{
             .command = "sqlite3 /w/proj/.ymir/local/worktrees/yw_y/x.db",
@@ -2240,7 +2240,7 @@ test "bash parse: sqlite3 allows own worktree db, locks cross-worktree and inter
         );
         try testing.expectEqualStrings(
             "touches ymir's own state (project.db); " ++
-                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
+                "read it with query{db=\"project\", sql=\"SELECT ...\"}",
             parsed.hard_lock orelse "(none)",
         );
     }
@@ -2290,7 +2290,7 @@ test "bash parse: sqlite3 locks file URIs, percent-encoding, nested .ymir, ~user
         const parsed = try parse(a, command, worktree);
         try testing.expectEqualStrings(
             "touches ymir's own state (project.db); " ++
-                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
+                "read it with query{db=\"project\", sql=\"SELECT ...\"}",
             parsed.hard_lock orelse "(none)",
         );
     }

@@ -7064,7 +7064,29 @@ fn handoff_save(
         .created_at = built.at_ms,
     });
 }
+/// What done{} adds to its line when the handoff row was not saved. The result stands.
+const HANDOFF_NOT_SAVED_FMT = " (note: the whole handoff text was not saved ({t}); " ++
+    "query{{from=\"handoffs\"}} has no row of this result and a reader gets its one " ++
+    "report line)";
 
+/// Saves the handoff of run `me`. Empty when the row is saved; else the note for the done{}
+/// line, so that a failure of the db is not silent.
+fn handoff_note(
+    coordination: *Coordination,
+    arena: Allocator,
+    me: []const u8,
+    args: DoneArgs,
+    built: @FieldType(ValidatedReport, "ok"),
+) Allocator.Error![]const u8 {
+    coordination.handoff_save(arena, me, args, built) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |rest| {
+            std.log.warn("subagents: the handoff of {s} was not saved: {t}", .{ me, rest });
+            return arena.print(HANDOFF_NOT_SAVED_FMT, .{rest});
+        },
+    };
+    return "";
+}
 /// The whole text of a handoff: the summary, then the text and the answer when they say
 /// more, then each list of the typed result as lines.
 fn handoff_body(
@@ -7113,26 +7135,50 @@ fn handoff_body_write(
     }
 }
 
-/// True when a pass of this run needs no check for the files of its checkout: its kind only
-/// reads, or the run has no commit since the base and its transcript holds no edit call. The
-/// uncommitted files of a shared checkout then belong to other runs.
+/// What the transcript of a run proves about the edits of the run.
+const EditProof = enum { no_transcript, no_edit, edited };
+
+/// True when a pass needs no check for the files of the checkout. A review and an investigate
+/// run only read: they are read-only unless the transcript holds an edit call. Each other
+/// kind writes files, design and docs too: it is read-only only with no commit since the base
+/// and a transcript that holds no edit call.
+fn read_only_of(
+    task_kind: run_module.TaskKind,
+    git: ?git_facts.GitFacts,
+    proof: EditProof,
+) bool {
+    switch (task_kind) {
+        .review, .investigate => return switch (proof) {
+            .no_transcript, .no_edit => true,
+            .edited => false,
+        },
+        .design, .docs, .code, .fix, .integrate, .eval, .summarize => {
+            const facts = git orelse return false;
+            if ((facts.ahead orelse 0) != 0) return false;
+            return switch (proof) {
+                .no_edit => true,
+                // No transcript: nothing proves that the run made no edit.
+                .no_transcript, .edited => false,
+            };
+        },
+    }
+}
+
+/// True when a pass of this run needs no check for the files of its checkout: `read_only_of`
+/// with the proof of this run's transcript. The uncommitted files of a shared checkout then
+/// belong to other runs.
 fn run_is_read_only(
     coordination: *Coordination,
     arena: Allocator,
     task_kind: run_module.TaskKind,
     git: ?git_facts.GitFacts,
 ) Allocator.Error!bool {
-    switch (task_kind) {
-        .review, .investigate, .design, .docs => return true,
-        .code, .fix, .integrate, .eval, .summarize => {},
-    }
-    const facts = git orelse return false;
-    if ((facts.ahead orelse 0) != 0) return false;
     const rows = try coordination.look_rows(arena, coordination.coordinator.caller.id);
-    // No transcript: nothing proves that the run made no edit.
-    if (rows.len == 0) return false;
-    const scan = try look_module.scan(arena, rows, 0);
-    return scan.edits == 0 and scan.last_edit == 0;
+    const proof: EditProof = if (rows.len == 0) .no_transcript else blk: {
+        const scan = try look_module.scan(arena, rows, 0);
+        break :blk if (scan.edits == 0 and scan.last_edit == 0) .no_edit else .edited;
+    };
+    return read_only_of(task_kind, git, proof);
 }
 fn done_inner(
     coordination: *Coordination,
@@ -7214,10 +7260,7 @@ fn done_inner(
         .{reply.@"error"},
     );
     const me = coordination.coordinator.caller.id;
-    coordination.handoff_save(arena, me, args, built) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => std.log.warn("subagents: the handoff of {s} was not saved: {t}", .{ me, err }),
-    };
+    const handoff_warning = try coordination.handoff_note(arena, me, args, built);
     if (db_module.result_put(coordination.db, me, built.at_ms, built.data)) |_| {
         coordination.report_end.store(.filed, .release);
         if (task_kind == .summarize and built.status == .pass and summarize_facts_json.len > 0) {
@@ -7255,8 +7298,8 @@ fn done_inner(
         );
     };
     coordination.record_autofill_applied(arena, "done", built.autofilled);
-    const reply_text = if (built.note.len > 0)
-        try std.mem.concat(arena, u8, &.{ built.line, built.note })
+    const reply_text = if (built.note.len > 0 or handoff_warning.len > 0)
+        try std.mem.concat(arena, u8, &.{ built.line, built.note, handoff_warning })
     else
         built.line;
     return .{ .text = reply_text, .details_json = built.data };
@@ -21184,7 +21227,9 @@ test "query reference: database classification by file" {
     const other = try fixture.db(
         \\{"name":".ymir/local/other.db","sql":"SELECT * FROM t"}
     );
-    if (!other.failed or std.mem.find(u8, other.text, "db{} does not read") == null) {
+    if (!other.failed or
+        std.mem.find(u8, other.text, "query{db=...} does not read") == null)
+    {
         std.debug.print("other.db: {s}\n", .{other.text});
         pass = false;
     }
@@ -29426,7 +29471,7 @@ test "runner coordination: a filed handoff keeps the whole summary and body in t
         .findings = try std.json.parseFromSliceLeaky(std.json.Value, arena, "[\"f1\",\"f2\"]", .{}),
         .notes = try std.json.parseFromSliceLeaky(std.json.Value, arena, "\"one note\"", .{}),
     };
-    try coordination.handoff_save(arena, "yw_child", args, .{
+    const built: @FieldType(ValidatedReport, "ok") = .{
         .status = .issues,
         .summary = "Changed the parser.",
         .git = null,
@@ -29438,7 +29483,18 @@ test "runner coordination: a filed handoff keeps the whole summary and body in t
         .data = "{}",
         .issues = &.{ "issue one", "issue \"two\"" },
         .not_checked = &.{"the GUI"},
-    });
+    };
+    try testing.expectEqualStrings("", try coordination.handoff_note(arena, "yw_child", args, built));
+    // A handoff that the table refuses is not silent: done{} gets the note, and no row is made.
+    const large = try arena.alloc(u8, db_module.HANDOFF_BODY_BYTES_MAX + 1);
+    @memset(large, 'z');
+    try testing.expectEqualStrings(
+        " (note: the whole handoff text was not saved (HandoffTooLarge); " ++
+            "query{from=\"handoffs\"} has no row of this result and a reader gets its one " ++
+            "report line)",
+        try coordination.handoff_note(arena, "yw_large", .{ .summary = large }, built),
+    );
+    try testing.expect(try db_module.handoff_latest(coordination.db, arena, "yw_large") == null);
     const filed = try db_module.handoff_latest(coordination.db, arena, "yw_child") orelse
         return error.TestNoHandoff;
     try testing.expectEqual(run_module.Report.issues, filed.status);
@@ -29451,7 +29507,7 @@ test "runner coordination: a filed handoff keeps the whole summary and body in t
     try testing.expectEqual(77, filed.created_at);
 }
 
-test "runner coordination: a read-only kind passes with no check in a dirty checkout" {
+test "runner coordination: a kind that only reads passes with no check; the others need proof" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -29467,14 +29523,27 @@ test "runner coordination: a read-only kind passes with no check in a dirty chec
     // Seven files of other runs are dirty in the shared checkout; this run has no commit.
     const dirty: git_facts.GitFacts = .{ .ahead = 0, .dirty = 7 };
     try testing.expect(!dirty.no_changes());
-    for ([_]run_module.TaskKind{ .review, .investigate, .design, .docs }) |kind| {
+    for ([_]run_module.TaskKind{ .review, .investigate }) |kind| {
         try testing.expect(try coordination.run_is_read_only(arena, kind, dirty));
+        try testing.expect(read_only_of(kind, dirty, .no_edit));
+        try testing.expect(read_only_of(kind, null, .no_transcript));
+        // An edit call in its transcript: the run changed files, whatever its kind.
+        try testing.expect(!read_only_of(kind, dirty, .edited));
     }
-    // A code run with no transcript, or with a commit of its own, has no proof: not read-only.
-    try testing.expect(!try coordination.run_is_read_only(arena, .code, dirty));
-    try testing.expect(!try coordination.run_is_read_only(arena, .code, null));
+    // A design, docs or code run with no transcript, or with a commit of its own, has no
+    // proof: not read-only. Its kind writes files.
     const committed: git_facts.GitFacts = .{ .ahead = 1, .dirty = 7 };
-    try testing.expect(!try coordination.run_is_read_only(arena, .fix, committed));
+    for ([_]run_module.TaskKind{ .design, .docs, .code, .fix }) |kind| {
+        try testing.expect(!try coordination.run_is_read_only(arena, kind, dirty));
+        try testing.expect(!try coordination.run_is_read_only(arena, kind, null));
+        try testing.expect(!try coordination.run_is_read_only(arena, kind, committed));
+        try testing.expect(!read_only_of(kind, dirty, .no_transcript));
+        try testing.expect(!read_only_of(kind, dirty, .edited));
+        try testing.expect(!read_only_of(kind, committed, .no_edit));
+        try testing.expect(!read_only_of(kind, null, .no_edit));
+        // The proof: no commit since the base and a transcript with no edit call.
+        try testing.expect(read_only_of(kind, dirty, .no_edit));
+    }
 }
 test {
     _ = @import("query_dispatch_test.zig");

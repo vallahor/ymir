@@ -980,6 +980,21 @@ const WriteError = Allocator.Error || Writer.Error;
 const BuildError = WriteError || error{InvalidQuery};
 pub const ReadError = WriteError || sqlite.Error;
 const TREE = "SELECT id FROM tree";
+/// The session tree of the caller as a statement head: ?1 is the caller's id and ?2 its
+/// session. The tree holds the session, its `sup:` address and each run of the session.
+pub const TREE_WITH = "WITH root(id) AS (SELECT " ++ tree_root_sql("main") ++
+    "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
+    "SELECT id FROM main.run WHERE session IN root UNION SELECT ?1 UNION SELECT ?2) ";
+/// The rows of table {0s} that a run of the tree filed: `run` is a run of the tree, or a part
+/// of one ("<run>/<part>"). {1s} is `TREE`. `reports` and `handoffs` have this one rule.
+const RUN_PART_SCOPE_FMT = "({0s}.run IN ({1s}) OR EXISTS (SELECT 1 FROM tree WHERE " ++
+    "substr({0s}.run, 1, length(tree.id) + 1) = tree.id || '/'))";
+/// `RUN_PART_SCOPE_FMT` for the table `alias` of a statement that starts with `TREE_WITH`.
+pub fn run_part_scope_sql(comptime alias: []const u8) []const u8 {
+    return std.fmt.comptimePrint(RUN_PART_SCOPE_FMT, .{ alias, TREE });
+}
+/// What a read of the caller's session tree prints after "scope: ".
+pub const SCOPE_TREE_TEXT = "your session tree";
 const RUN_SCOPE = "(id IN (" ++ TREE ++ ") OR session IN (" ++ TREE ++ "))";
 const PLAN_SCOPE = "SELECT id FROM planner.plan AS p WHERE p.session IN (" ++ TREE ++ ") " ++
     "OR EXISTS (SELECT 1 FROM tree WHERE substr(tree.id,1,3)='yw_' AND " ++
@@ -998,11 +1013,7 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
             "{s}.run IN ({s})",
             .{ alias, TREE },
         ),
-        .reports => try arena.print(
-            "({0s}.run IN ({1s}) OR EXISTS (SELECT 1 FROM tree WHERE " ++
-                "substr({0s}.run, 1, length(tree.id) + 1) = tree.id || '/'))",
-            .{ alias, TREE },
-        ),
+        .reports => try arena.print(RUN_PART_SCOPE_FMT, .{ alias, TREE }),
         // Scheduler request and reply rows use mail for transport, not for messages.
         .mail => try arena.print(
             "({0s}.sender IN ({1s}) OR {0s}.recipient IN ({1s}))" ++
@@ -2103,10 +2114,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
                 "(SELECT id FROM temp.ymir_unlocked)) SELECT ",
         );
     } else {
-        try sql.writer.writeAll("WITH root(id) AS (SELECT " ++ (comptime tree_root_sql("main")) ++
-            "), tree(id) AS (SELECT id FROM root UNION SELECT 'sup:'||id FROM root UNION " ++
-            "SELECT id FROM main.run WHERE session IN root UNION SELECT ?1 UNION SELECT ?2) " ++
-            "SELECT ");
+        try sql.writer.writeAll(TREE_WITH ++ "SELECT ");
         try builder.bind(.{ .string = builder.caller.id });
         try builder.bind(.{ .string = builder.caller.session });
     }
@@ -2180,7 +2188,7 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     if (builder.scope_text.len == 0) builder.scope_text = if (condition_text == null)
         "project-wide"
     else
-        "your session tree";
+        SCOPE_TREE_TEXT;
     const where = if (args.where) |value| switch (value) {
         .object => value.object,
         else => return builder.invalid("query: where is a table of field = value or " ++

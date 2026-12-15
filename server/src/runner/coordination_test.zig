@@ -569,6 +569,18 @@ fn workflow_run_of(arena: std.mem.Allocator, db: db_module.Db, json: []const u8)
     return (try db_module.run_get(db, arena, id)) orelse error.TestUnexpectedResult;
 }
 
+/// Ends the raw code lane `run` in the project db, as the host does when its agent ends. A
+/// main session runs one raw code lane at a time: the next direct code start of a test needs
+/// the lane before it ended.
+fn lane_end(arena: std.mem.Allocator, db: db_module.Db, run: run_module.Run) !void {
+    try testing.expect(run.state.live());
+    var ended = run;
+    ended.state = .done;
+    const session = try db_module.run_session(db, arena, run.id) orelse
+        return error.TestUnexpectedResult;
+    try db_module.run_put(db, arena, &ended, session, null);
+}
+
 test "workflow plan: workflow.start writes plan steps with kind and child done{} closes them" {
     // skip: requires POSIX (not supported on Windows), as the done{} fixture above.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -1930,6 +1942,7 @@ test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, an
     const compat_row = try workflow_run_of(arena, host.db, r_compat.details_json);
     try testing.expectEqual(run_module.Role.subagent, compat_row.role);
     try testing.expectEqual(@as(?run_module.NativeWorkflow, null), compat_row.native_workflow);
+    try lane_end(arena, host.db, compat_row);
 
     // 2. Explicit strategy="plain": starts direct .subagent and includes formatted strategy line.
     const r_plain = try call_with_host(
@@ -1948,6 +1961,7 @@ test "coordination strategy.resolve: explicit, mapping, needs_skill, unknown, an
     ) != null);
     const plain_row = try workflow_run_of(arena, host.db, r_plain.details_json);
     try testing.expectEqual(run_module.Role.subagent, plain_row.role);
+    try lane_end(arena, host.db, plain_row);
 
     // 3. Explicit strategy="lane": dispatches native .lane workflow with strategy line.
     const r_lane = try call_with_host(
@@ -2135,6 +2149,7 @@ test "coordination strategy.resolve: trial alone, unmapped compat, and plain.lua
     ) != null);
     const exp_row = try workflow_run_of(arena, host.db, r_exp.details_json);
     try testing.expectEqual(run_module.Role.subagent, exp_row.role);
+    try lane_end(arena, host.db, exp_row);
 
     // Start 3 (non-explicit): counter becomes 3 (not 4), confirming explicit did not increment it.
     const r_t3 = try call_with_host(

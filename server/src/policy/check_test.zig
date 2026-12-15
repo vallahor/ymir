@@ -145,7 +145,7 @@ test "Windows review: PowerShell hard locks precede command approval" {
         .{
             "cat .ymir/local/project.db",
             "Blocked by a hard lock: touches ymir's own state (project.db); " ++
-                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
+                "read it with query{db=\"project\", sql=\"SELECT ...\"}",
         },
     });
     for (cases) |pair| {
@@ -435,12 +435,12 @@ test "one check: a floor hard lock denies with the hard-lock text; the audit row
         .{
             .command = "sqlite3 /p/.ymir/project.db .dump",
             .text = "touches ymir's own state (project.db); " ++
-                "read it with db{name=\"project\", sql=\"SELECT ...\"}",
+                "read it with query{db=\"project\", sql=\"SELECT ...\"}",
         },
         .{
             .command = "find /p/.ymir -name '*.db' -delete",
             .text = "touches ymir's own state (find -exec or -delete in .ymir); " ++
-                "read it with db{name=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+                "read it with query{db=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
                 "sql=\"SELECT ...\"} or transcript{}",
         },
     };
@@ -526,9 +526,9 @@ test "one check: a floor path deny names the path in the hard-lock text, the row
     });
     defer policy.deinit();
     const a = arena.allocator();
-    const hint = "; read it with db{name=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+    const hint = "; read it with query{db=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
         "sql=\"SELECT ...\"} or transcript{}";
-    const project_hint = "; read it with db{name=\"project\", sql=\"SELECT ...\"}";
+    const project_hint = "; read it with query{db=\"project\", sql=\"SELECT ...\"}";
     const secrets_read = "deny file.read @secrets";
     const secrets_write = "deny file.write @secrets";
     const state_write = "deny file.write @ymir_state";
@@ -1231,7 +1231,7 @@ test "one check: ymir's own state and the secrets are locked for every tool and 
         .args = "{\"path\":\"../../project.db\"}",
     }, .main, .{}, .{});
     if (std.mem.find(u8, reason.text, "project.db") == null or
-        std.mem.find(u8, reason.text, "db{name=\"project\", sql=\"SELECT ...\"}") == null)
+        std.mem.find(u8, reason.text, "query{db=\"project\", sql=\"SELECT ...\"}") == null)
     {
         try out.print(a, "read ../../project.db: no clear reason: {s}\n", .{reason.text});
     }

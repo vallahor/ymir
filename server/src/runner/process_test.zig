@@ -268,7 +268,7 @@ test "runner process: first request gets git; resumed gets interrupted output" {
             .lines = "file missing.md: cannot read (Not_Exist)\n" ++
                 "file .ymir/local/project.db: read refused: Blocked by a hard lock: " ++
                 "reads ymir's own state (project.db); read it with " ++
-                "db{name=\"project\", sql=\"SELECT ...\"}\n" ++
+                "query{db=\"project\", sql=\"SELECT ...\"}\n" ++
                 "signatures.subagent must be an array of names: ignored\n",
         },
         .{
@@ -597,7 +597,7 @@ test "runner process: an orchestrator on a plan step starts and ends its first t
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const checkout = try @import("../subagent/git_facts.zig").test_repo(arena, io, &tmp);
-    const root = std.fs.path.dirname(checkout).?;
+    const root = std.fs.path.dirname(checkout) orelse return error.TestUnexpectedResult;
     try tmp.dir.createDirPath(io, "repo/.ymir/local");
     var refusal: store.Refusal = .{};
     var db = try store.open(.project, try arena.printSentinel(

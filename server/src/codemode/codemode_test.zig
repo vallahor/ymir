@@ -7616,7 +7616,7 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
         \\[script error]
         \\[string "codemode"]:1: Error: file not found: missing.txt
         \\Nearest folder that exists: .. It has: a.txt, b.zig.
-        \\Next step: run query{from="files", depth=1} to list files in the workspace.
+        \\Next step: read a path made from the folder and the names above.
         \\>    1 | text(read{path='missing.txt', whole=true})
         \\summary: the script failed at line 1 after 0 calls; 0 ok; 1 not run
         \\not_run[1]{line,code:raw}:

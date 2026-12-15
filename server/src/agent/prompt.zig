@@ -593,7 +593,7 @@ test "agent prompt: read-only heads carry no edit, claim or delegation text" {
     const forbidden = [_][]const u8{
         "claim{}",
         "seen=true",
-        "Delegate slices",
+        "Delegate work",
         "Done when:",
         "edit{paths=r.qid}",
     };
@@ -606,8 +606,12 @@ test "agent prompt: read-only heads carry no edit, claim or delegation text" {
     const sub = head_of(.subagent, .initOne(.guide));
     try testing.expect(std.mem.find(u8, sub, "seen=true") != null);
     try testing.expect(std.mem.find(u8, sub, "Done when:") != null);
-    try testing.expect(std.mem.find(u8, sub, "Delegate slices") == null);
-    try testing.expect(std.mem.find(u8, HEAD_MAIN, "Delegate slices") != null);
+    try testing.expect(std.mem.find(u8, sub, "Delegate work") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_MAIN,
+        "Delegate work with many steps or lanes via subagent.orchestrator{}",
+    ) != null);
     try testing.expect(std.mem.find(u8, HEAD_MAIN, "Do not duplicate child work") != null);
     try testing.expect(std.mem.find(
         u8,

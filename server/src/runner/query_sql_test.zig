@@ -1740,6 +1740,12 @@ test "query_sql: handoffs gives the filed handoff; full=true gives the whole bod
     const arena = f.arena_state.allocator();
     const filler: [9000]u8 = @splat('x');
     const body = "the summary line\n\nfindings:\n- one\n" ++ filler ++ "\nthe last line";
+    // The runs that file the handoffs are runs of the caller's session.
+    try f.project.exec(
+        \\INSERT INTO run(id, name, state, parent, session, created) VALUES
+        \\  ('yw_h1', 'h1', 'done', 'sup:s_one', 's_one', 600),
+        \\  ('yw_h2', 'h2', 'done', 'sup:s_one', 's_one', 610);
+    );
     try db_module.handoff_put(f.project, .{
         .run = "yw_h1",
         .status = .issues,
@@ -1814,6 +1820,94 @@ test "query_sql: handoffs gives the filed handoff; full=true gives the whole bod
             "Next step: query{from=\"handoffs\", where={run=\"<run id>\"}, full=true}",
         refused.text,
     );
+}
+
+test "query_sql: handoffs gives the caller's session tree only, never another session" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    // Session s_one has the run yw_h1; session s_two has the run yw_other.
+    try f.project.exec(
+        \\INSERT INTO run(id, name, state, parent, session, created) VALUES
+        \\  ('yw_h1', 'h1', 'done', 'sup:s_one', 's_one', 600),
+        \\  ('yw_other', 'other', 'done', 'sup:s_two', 's_two', 610);
+    );
+    try db_module.handoff_put(f.project, .{
+        .run = "yw_h1",
+        .status = .pass,
+        .summary = "ours",
+        .body = "the body of session one",
+        .created_at = 700,
+    });
+    try db_module.handoff_put(f.project, .{
+        .run = "yw_other",
+        .status = .pass,
+        .summary = "theirs",
+        .body = "the secret body of session two",
+        .created_at = 800,
+    });
+    // A part of a run ("<run>/<part>") follows its run, as in `reports`.
+    try db_module.handoff_put(f.project, .{
+        .run = "yw_other/part",
+        .status = .issues,
+        .summary = "their part",
+        .body = "the secret part of session two",
+        .created_at = 810,
+    });
+    const place_one = f.place();
+    var place_two = f.place();
+    place_two.caller.id = "sup:s_two";
+    place_two.caller.session = "s_two";
+    var place_child = f.place();
+    place_child.caller.id = "yw_h1";
+    place_child.caller.role = .subagent;
+
+    const requests = [_][]const u8{
+        "{\"from\":\"handoffs\"}",
+        "{\"from\":\"handoffs\",\"full\":true,\"limit\":200}",
+        "{\"from\":\"handoffs\",\"where\":{\"run\":\"yw_other\"},\"full\":true}",
+        "{\"from\":\"handoffs\",\"where\":{\"run\":\"yw_other/part\"}}",
+        "{\"from\":\"handoffs\",\"where\":{\"status\":\"issues\"}}",
+    };
+    // Session one, as its main agent and as its subagent, never reads a row of session two.
+    for ([_]Query.Place{ place_one, place_child }) |place| {
+        for (requests) |request| {
+            const res = try query_sql.run_sql_query(place, testing.io, arena, request, .{});
+            try testing.expect(!res.failed);
+            try testing.expect(std.mem.startsWith(u8, res.text, "scope: your session tree\n"));
+            try testing.expect(std.mem.find(u8, res.text, "yw_other") == null);
+            try testing.expect(std.mem.find(u8, res.text, "secret") == null);
+            try testing.expect(std.mem.find(u8, res.details_json, "yw_other") == null);
+            try testing.expect(std.mem.find(u8, res.details_json, "secret") == null);
+        }
+        const own = try query_sql.run_sql_query(place, testing.io, arena, requests[0], .{});
+        try testing.expectEqualStrings(
+            "scope: your session tree\n" ++
+                "handoffs[1]{run,status,created,issues,not_checked}:\n" ++
+                "  yw_h1,pass,700,0,0\n" ++
+                "body yw_h1 @700:\nthe body of session one",
+            own.text,
+        );
+        const other = try query_sql.run_sql_query(place, testing.io, arena, requests[2], .{});
+        try testing.expectEqualStrings(
+            "scope: your session tree\n" ++
+                "handoffs[0]{run,status,created,issues,not_checked}:\n(no handoff)",
+            other.text,
+        );
+    }
+    // Session two reads its own two rows and never the row of session one.
+    const theirs = try query_sql.run_sql_query(place_two, testing.io, arena, requests[0], .{});
+    const details = (try parse_details(arena, theirs)).object;
+    const scope = details.get("scope") orelse return error.TestNoScope;
+    try testing.expectEqualStrings("scope: your session tree", scope.string);
+    const rows = (details.get("rows") orelse return error.TestNoRows).array.items;
+    try testing.expectEqual(2, rows.len);
+    const first = rows[0].object.get("run") orelse return error.TestNoRun;
+    const second = rows[1].object.get("run") orelse return error.TestNoRun;
+    try testing.expectEqualStrings("yw_other/part", first.string);
+    try testing.expectEqualStrings("yw_other", second.string);
+    try testing.expect(std.mem.find(u8, theirs.text, "yw_h1") == null);
 }
 
 test "query_sql: an unknown field of a neighbour entity names that entity" {
