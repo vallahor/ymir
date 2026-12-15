@@ -1809,6 +1809,7 @@ const SharedPolicyField = enum {
     deny_dirs,
     deny_cmds,
     deny_net,
+    deny_caps,
 };
 
 comptime {
@@ -1866,7 +1867,7 @@ fn write_policy_narrow(
         try codec.write_string(w, entry.name);
         try w.writeByte(':');
         switch (field) {
-            .deny_dirs, .deny_cmds, .deny_net => try document.encode(w, entry.value),
+            .deny_dirs, .deny_cmds, .deny_net, .deny_caps => try document.encode(w, entry.value),
             .rules => try write_narrow_rules(document, entry.value, w, ignored, arena),
         }
         written_fields += 1;
@@ -3089,6 +3090,7 @@ test "settings shared file: policy keeps only deny and ask rules and drops allow
         "{\"allow_dirs\":[\"secrets\"],\"deny_dirs\":[\"keys\"]," ++
         "\"allow_cmds\":[\"rm *\"],\"deny_cmds\":[\"curl *\"]," ++
         "\"allow_net\":[\"evil.com\"],\"deny_net\":[\"bad.com\"]," ++
+        "\"deny_caps\":[\"exec\",\"net\"]," ++
         "\"unattended\":\"wait\",\"ask_timeout_s\":999," ++
         "\"rules\":[{\"allow\":\"exec ls\"},{\"deny\":\"exec rm *\"}," ++
         "{\"ask\":\"exec git push *\"}]}";
@@ -3101,6 +3103,7 @@ test "settings shared file: policy keeps only deny and ask rules and drops allow
     try testing.expectEqual(@as(usize, 1), out.members.len);
     try testing.expectEqualStrings(
         "{\"deny_dirs\":[\"keys\"],\"deny_cmds\":[\"curl *\"],\"deny_net\":[\"bad.com\"]," ++
+            "\"deny_caps\":[\"exec\",\"net\"]," ++
             "\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}",
         out.members[0].value,
     );

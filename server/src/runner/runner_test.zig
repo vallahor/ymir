@@ -9796,9 +9796,9 @@ test "runner: layered settings JSON <-> DB live sync on write and external disk 
         (try read_db_setting(arena, db_file, "policy_default")).?,
     );
     try testing.expectEqualStrings("\"off\"", (try read_db_setting(arena, db_file, "sandbox")).?);
-    // 2. External actor edits <project>/.ymir/settings.json: enable sandbox, disable policy.
+    // 2. External actor edits <project>/.ymir/local/settings.json: enable sandbox, disable policy.
     try fixture.tmp.dir.writeFile(io, .{
-        .sub_path = ".ymir/settings.json",
+        .sub_path = ".ymir/local/settings.json",
         .data = "{\"sandbox\":\"on\",\"sandbox_level\":\"guarded\",\"policy_enabled\":\"off\"}",
     });
 
@@ -9823,9 +9823,9 @@ test "runner: layered settings JSON <-> DB live sync on write and external disk 
         (try read_db_setting(arena, db_file, "sandbox_level")).?,
     );
 
-    // 3. External actor edits project JSON back to policy_enabled=on -> turn/start reloads it.
+    // 3. External actor edits local JSON back to policy_enabled=on -> turn/start reloads it.
     try fixture.tmp.dir.writeFile(io, .{
-        .sub_path = ".ymir/settings.json",
+        .sub_path = ".ymir/local/settings.json",
         .data = "{\"sandbox\":\"off\",\"policy_enabled\":\"on\"," ++
             "\"policy\":{\"deny_cmds\":[\"curl *\"]}}",
     });
