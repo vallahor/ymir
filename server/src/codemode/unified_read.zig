@@ -2887,10 +2887,10 @@ fn load_wave(
     const shared = locked.allocator();
     var group: Io.Group = .init;
     for (paths[1..], slots[1..]) |path, *slot| {
-        group.concurrent(ctx.io, load_slot, .{ shared, ctx, root_dir, path, want, slot }) catch |err|
-            switch (err) {
-                error.ConcurrencyUnavailable => load_slot(shared, ctx, root_dir, path, want, slot),
-            };
+        const args = .{ shared, ctx, root_dir, path, want, slot };
+        group.concurrent(ctx.io, load_slot, args) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => load_slot(shared, ctx, root_dir, path, want, slot),
+        };
     }
     load_slot(shared, ctx, root_dir, paths[0], want, &slots[0]);
     group.await(ctx.io) catch |err| switch (err) {
@@ -4031,7 +4031,9 @@ test "unified_read: windowed line load matches the full split" {
     const alphabet = "ab\r\n\n";
     for (&random_bufs, inputs[fixed.len..]) |*buf, *input| {
         const len = prng.random().uintAtMost(usize, buf.len);
-        for (buf[0..len]) |*byte| byte.* = alphabet[prng.random().uintLessThan(usize, alphabet.len)];
+        for (buf[0..len]) |*byte| {
+            byte.* = alphabet[prng.random().uintLessThan(usize, alphabet.len)];
+        }
         input.* = buf[0..len];
     }
     for (inputs) |bytes| {
@@ -4108,7 +4110,8 @@ test "unified_read: windowed modes render the same bytes as a full split" {
     const json_req: ReadRequest = .{ .path = "f.json", .json = true };
     const json_mode = try json_req.resolve_mode();
     const json_whole = try split_loaded(arena, "f.json", json_bytes, .all);
-    const json_window = try split_loaded(arena, "f.json", json_bytes, line_want(json_mode, json_req));
+    const json_want = line_want(json_mode, json_req);
+    const json_window = try split_loaded(arena, "f.json", json_bytes, json_want);
     try testing.expectEqual(0, json_window.lines.len);
     try expect_same_result(
         try run_mode(arena, &c, json_whole, json_mode, json_req, 1 << 20),
@@ -4182,8 +4185,12 @@ test "unified_read: parallel batch matches the serial batch" {
         try fx.write_ws(name.*, body.items);
     }
     const good = [_][]const u8{ "a.txt", "b.txt", "c.txt", "d.zig" } ++ many;
-    const missing_mid = [_][]const u8{ "a.txt", "b.txt", "c.txt", "d.zig", "m0.txt", "m1.txt", "nope.txt", "m2.txt" };
-    const missing_last = [_][]const u8{ "a.txt", "m0.txt", "m1.txt", "m2.txt", "m3.txt", "m4.txt", "nope.txt" };
+    const missing_mid = [_][]const u8{
+        "a.txt", "b.txt", "c.txt", "d.zig", "m0.txt", "m1.txt", "nope.txt", "m2.txt",
+    };
+    const missing_last = [_][]const u8{
+        "a.txt", "m0.txt", "m1.txt", "m2.txt", "m3.txt", "m4.txt", "nope.txt",
+    };
     const binary = [_][]const u8{ "a.txt", "b.txt", "bin.dat", "c.txt", "d.zig" };
     const folder = [_][]const u8{ "a.txt", "b.txt", "c.txt", ".", "d.zig" };
 
@@ -4208,7 +4215,8 @@ test "unified_read: parallel batch matches the serial batch" {
     for (0..2) |_| {
         for (shapes) |req| {
             for ([_]usize{ 1 << 20, 2000, 300 }) |budget| {
-                try testing.expectEqual(null, try expect_same_batch(arena, &c, root_dir, req, budget));
+                const err = try expect_same_batch(arena, &c, root_dir, req, budget);
+                try testing.expectEqual(null, err);
             }
         }
     }

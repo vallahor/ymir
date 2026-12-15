@@ -500,7 +500,12 @@ test "script file cache: concurrent keep and get keep the index whole" {
         const ROUNDS = 300;
         const KEYS = 48;
 
-        fn run(cache: *Cache, stat: Io.File.Stat, seed: usize, failures: *std.atomic.Value(u32)) void {
+        fn run(
+            cache: *Cache,
+            stat: Io.File.Stat,
+            seed: usize,
+            failures: *std.atomic.Value(u32),
+        ) void {
             var buffer: [256]u8 = undefined;
             var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
             for (0..ROUNDS) |round| {
