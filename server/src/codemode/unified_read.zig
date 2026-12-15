@@ -2981,6 +2981,94 @@ fn load_slot_file(
     );
     return split_loaded(arena, raw_path, bytes, want);
 }
+const BATCH_CUT_NOTE = "[truncated: {s} shows lines {d}-{d} of {d}]\n" ++
+    "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} for the rest.\n";
+
+/// The lines of one `.batch` file. `default_cut` is set when only the default line cap
+/// ends the span before the end of the file.
+const BatchSpan = struct { first: u32, last: u32, default_cut: bool };
+
+fn batch_span(req: ReadRequest, total: u32, offset: u32, limit: u32) BatchSpan {
+    const first: u32 = if (total == 0)
+        0
+    else if (req.tail) |tail_n| blk: {
+        const count = @max(tail_n, 1);
+        break :blk if (count >= total) 1 else total - count + 1;
+    } else if (offset > total)
+        0
+    else
+        offset;
+    const last: u32 = if (first == 0)
+        0
+    else if (req.tail != null)
+        total
+    else
+        @min(total, first +| limit -| 1);
+    assert(last <= total);
+    const default_cut = req.ranges.len == 0 and req.limit == null and req.tail == null and
+        last < total;
+    return .{ .first = first, .last = last, .default_cut = default_cut };
+}
+
+/// The most bytes that the next step of a cut `.batch` file uses.
+fn batch_cut_note_max(loaded: LoadedFile) usize {
+    const path = loaded.display_path;
+    const total = loaded.total;
+    return std.fmt.count(BATCH_CUT_NOTE, .{ path, total, total, total, path, total, total });
+}
+
+/// The bytes that one `.batch` file adds when no byte budget cuts it.
+fn batch_lines_need(loaded: LoadedFile, span: BatchSpan) usize {
+    const path = loaded.display_path;
+    var need: usize = std.fmt.count("=== {s} ({d} lines) ===\n", .{ path, loaded.total });
+    if (span.default_cut) need += batch_cut_note_max(loaded);
+    if (loaded.lines.len == 0 or span.first == 0) return need;
+    assert(span.first > loaded.base);
+    const end_1: u32 = @intCast(loaded.base + loaded.lines.len);
+    const tag_len = model_text.line_tag("").len;
+    var line_num = span.first;
+    while (line_num <= span.last and line_num <= end_1) : (line_num += 1) {
+        // The row is `<line>#<tag>\t<text>\n`.
+        need += std.fmt.count("{d}", .{line_num}) + tag_len + 3 + loaded.line(line_num).len;
+    }
+    return need;
+}
+
+/// Gives each file of a wave its cap. When `needs` fit in `budget`, each cap is the need, so
+/// no cap cuts a file. If not, the files at or below the even share keep their need, and the
+/// larger files split the rest evenly, with a floor of `BATCH_FILE_BYTES_MIN`. The caps do
+/// not depend on the order of the files.
+fn fill_caps(needs: []const usize, budget: usize, caps: []usize) void {
+    assert(needs.len == caps.len);
+    assert(needs.len > 0 and needs.len <= BATCH_WAVE_MAX);
+    @memcpy(caps, needs);
+    var total: usize = 0;
+    for (needs) |need| total +|= need;
+    if (total <= budget) return;
+
+    var settled: [BATCH_WAVE_MAX]bool = @splat(false);
+    var left = budget;
+    var open = needs.len;
+    // Each pass but the last settles a file, so `needs.len` passes are enough.
+    for (0..needs.len) |_| {
+        const share = left / open;
+        var changed = false;
+        for (needs, 0..) |need, i| {
+            if (settled[i] or need > share) continue;
+            settled[i] = true;
+            left -= need;
+            open -= 1;
+            changed = true;
+        }
+        // The needs are larger than the budget, so one file or more stays open.
+        assert(open > 0);
+        if (!changed) break;
+    }
+    const share = @max(left / open, BATCH_FILE_BYTES_MIN);
+    for (settled[0..needs.len], caps) |is_settled, *cap| {
+        if (!is_settled) cap.* = share;
+    }
+}
 
 fn run_batch(
     arena: Allocator,
@@ -3022,6 +3110,9 @@ fn run_batch(
         .{ .span = .{ .first = per_file_offset, .count = per_file_limit } };
     const parallel = load == .parallel and files_limit >= BATCH_PARALLEL_MIN;
     var wave: [BATCH_WAVE_MAX]BatchSlot = undefined;
+    var needs: [BATCH_WAVE_MAX]usize = @splat(0);
+    var caps: [BATCH_WAVE_MAX]usize = @splat(0);
+    var outlines: [BATCH_WAVE_MAX]?ReadResult = @splat(null);
     var wave_start: usize = 0;
     var files_noted: u32 = 0;
     var wave_len: usize = 0;
@@ -3030,27 +3121,63 @@ fn run_batch(
             truncated = true;
             break;
         }
-        if (parallel and idx == wave_start + wave_len) {
+        if (idx == wave_start + wave_len) {
             wave_start = idx;
             wave_len = @min(BATCH_WAVE_MAX, files_limit - idx);
             const wave_paths = raw_paths[idx..][0..wave_len];
-            try load_wave(arena, ctx, root_dir, wave_paths, want, wave[0..wave_len]);
+            const slots = wave[0..wave_len];
+            if (parallel) {
+                try load_wave(arena, ctx, root_dir, wave_paths, want, slots);
+            } else {
+                for (wave_paths, slots) |path, *slot| {
+                    load_slot(arena, ctx, root_dir, path, want, slot);
+                }
+            }
+            // The caps bind only when the wave is larger than the budget that is left. Each
+            // file of a later wave keeps the least share.
+            const wave_remaining = soft_cap -| out.items.len;
+            const later_files = files_limit - (idx + wave_len);
+            for (slots, needs[0..wave_len], outlines[0..wave_len]) |slot, *need, *outline| {
+                need.* = 0;
+                outline.* = null;
+                const preloaded = switch (slot) {
+                    .loaded => |preloaded| preloaded,
+                    .failed => continue,
+                };
+                if (req.outline) {
+                    const outline_cap = @max(wave_remaining, 128);
+                    const sub = try run_outline(arena, ctx, preloaded, req.ranges, outline_cap);
+                    need.* = if (sub.truncated) wave_remaining +| 1 else sub.text.len;
+                    if (!sub.truncated) outline.* = sub;
+                } else {
+                    const span = batch_span(req, preloaded.total, per_file_offset, per_file_limit);
+                    need.* = batch_lines_need(preloaded, span);
+                }
+            }
+            fill_caps(
+                needs[0..wave_len],
+                wave_remaining -| later_files * BATCH_FILE_BYTES_MIN,
+                caps[0..wave_len],
+            );
         }
-        const preloaded: ?LoadedFile = if (parallel) switch (wave[idx - wave_start]) {
-            .loaded => |loaded| loaded,
-            .failed => null,
-        } else null;
-        // A serial or failed load runs here, so its error and detail match a serial batch.
-        const loaded = preloaded orelse try load_file(arena, ctx, root_dir, raw_path, want);
+        const slot = idx - wave_start;
+        assert(slot < wave_len);
+        // A failed load runs again here, so its error and detail are those of this file.
+        const loaded = switch (wave[slot]) {
+            .loaded => |preloaded| preloaded,
+            .failed => try load_file(arena, ctx, root_dir, raw_path, want),
+        };
         const remaining = soft_cap -| out.items.len;
-        // A fair share: a large file must not use the budget of the files after it. The share
-        // that a short file does not use stays in `remaining` for the next files.
-        const files_left = files_limit - idx;
-        assert(files_left > 0);
-        const file_cap = @min(remaining, @max(remaining / files_left, BATCH_FILE_BYTES_MIN));
+        const cut = caps[slot] < needs[slot];
+        const file_cap = if (cut)
+            @min(remaining, @max(caps[slot], BATCH_FILE_BYTES_MIN))
+        else
+            remaining;
 
         if (req.outline) {
-            const sub = try run_outline(arena, ctx, loaded, req.ranges, @max(file_cap, 128));
+            const whole: ?ReadResult = if (cut) null else outlines[slot];
+            const sub = whole orelse
+                try run_outline(arena, ctx, loaded, req.ranges, @max(file_cap, 128));
             if (idx > 0 and out.items.len + sub.text.len > soft_cap) {
                 truncated = true;
                 break;
@@ -3062,21 +3189,9 @@ fn run_batch(
         }
 
         const total = loaded.total;
-        const first: u32 = if (total == 0)
-            0
-        else if (req.tail) |tail_n| blk: {
-            const count = @max(tail_n, 1);
-            break :blk if (count >= total) 1 else total - count + 1;
-        } else if (per_file_offset > total)
-            0
-        else
-            per_file_offset;
-        const target_last: u32 = if (first == 0)
-            0
-        else if (req.tail != null)
-            total
-        else
-            @min(total, first +| per_file_limit -| 1);
+        const span = batch_span(req, total, per_file_offset, per_file_limit);
+        const first = span.first;
+        const target_last = span.last;
         const header = try std.fmt.allocPrint(
             arena,
             "=== {s} ({d} lines) ===\n",
@@ -3089,7 +3204,11 @@ fn run_batch(
 
         var actual_last: u32 = 0;
         var file_trunc = target_last < total and first > 0;
-        const body_cap = file_cap -| header.len;
+        // A cut file keeps room for its own next step, so the files after it stay whole.
+        const body_cap = if (cut)
+            file_cap -| (header.len + batch_cut_note_max(loaded))
+        else
+            file_cap -| header.len;
         const body = try format_numbered_range(
             arena,
             loaded,
@@ -3104,18 +3223,13 @@ fn run_batch(
         try out.appendSlice(arena, header);
         try out.appendSlice(arena, body);
         // A file that the default line cap or the byte budget cut says so, with the next read.
-        const cap_cut = req.ranges.len == 0 and req.limit == null and req.tail == null and
-            target_last < total;
-        if (actual_last > 0 and actual_last < total and (cap_cut or actual_last < target_last)) {
-            try out.print(
-                arena,
-                "[truncated: {s} shows lines {d}-{d} of {d}]\n" ++
-                    "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} for the rest.\n",
-                .{
-                    loaded.display_path, first,           actual_last, total,
-                    loaded.display_path, actual_last + 1, total,
-                },
-            );
+        if (actual_last > 0 and actual_last < total and
+            (span.default_cut or actual_last < target_last))
+        {
+            try out.print(arena, BATCH_CUT_NOTE, .{
+                loaded.display_path, first,           actual_last, total,
+                loaded.display_path, actual_last + 1, total,
+            });
             files_noted += 1;
         }
         try entries.append(arena, .{
@@ -3517,6 +3631,8 @@ test "unified_read: batch gives each requested file a share of a tight budget" {
     try testing.expectEqualStrings("big.txt", r.entries[0].path);
     try testing.expect(r.entries[0].truncated);
     try testing.expect(r.entries[0].last < 144);
+    // The large file gets what the short file leaves, not an even half of the budget.
+    try testing.expect(r.entries[0].last > 80);
     try testing.expectEqualStrings("small.txt", r.entries[1].path);
     try testing.expect(!r.entries[1].truncated);
     try testing.expectEqual(16, r.entries[1].last);
@@ -3525,12 +3641,45 @@ test "unified_read: batch gives each requested file a share of a tight budget" {
     try testing.expect(std.mem.find(u8, r.text, "truncated batch read") == null);
     try testing.expect(r.text.len <= 8 * 1024);
 
-    // The budget that a short file does not use goes to the files after it.
+    // The order of the files does not change the lines that each file shows.
     const rev = try execute(arena, &c, .{ .paths = &.{ "small.txt", "big.txt" } });
     try testing.expectEqual(2, rev.entries.len);
+    try testing.expect(!rev.entries[0].truncated);
     try testing.expectEqual(16, rev.entries[0].last);
-    try testing.expect(rev.entries[1].last > r.entries[0].last);
+    try testing.expectEqual(r.entries[0].last, rev.entries[1].last);
     try testing.expect(rev.text.len <= 8 * 1024);
+}
+
+test "unified_read: batch that fits the budget stays whole in each order" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    // 64 bytes per line: 80 lines are 5 KiB and 16 lines are 1 KiB. The large file is
+    // more than an even half of the 8 KiB budget, and the two files fit in it.
+    const row = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    comptime assert(row.len == 64);
+    var big: [80 * row.len]u8 = undefined;
+    for (0..80) |i| @memcpy(big[i * row.len ..][0..row.len], row);
+    try fx.write_ws("big.txt", &big);
+    try fx.write_ws("small.txt", big[0 .. 16 * row.len]);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var c = fx.ctx();
+    c.max_output_bytes = 8 * 1024;
+
+    const orders: [2][2][]const u8 = .{ .{ "big.txt", "small.txt" }, .{ "small.txt", "big.txt" } };
+    for (orders, [2]usize{ 0, 1 }) |order, big_at| {
+        const r = try execute(arena, &c, .{ .paths = &order });
+        try testing.expect(!r.truncated);
+        try testing.expectEqual(2, r.entries.len);
+        try testing.expect(!r.entries[big_at].truncated);
+        try testing.expectEqual(80, r.entries[big_at].last);
+        try testing.expect(!r.entries[1 - big_at].truncated);
+        try testing.expectEqual(16, r.entries[1 - big_at].last);
+        try testing.expect(std.mem.find(u8, r.text, "truncated") == null);
+    }
 }
 
 test "unified_read: unconfined reads, missing file Next step, and invalid combinations" {
