@@ -297,7 +297,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Start, run, resume, or patch durable Lua workflows.",
         .signature = "workflow.start|run{code|path|name, args?} | " ++
             "workflow.resume{ref} | workflow.patch{run, code}",
-        .example = "local w = workflow.start{name=\"code_review\", args={base=\"main\"}}; " ++
+        .example = "local w = workflow.start{name=\"lane\", args={task=\"...\"}}; " ++
             "text(w.text)",
         .tags = &.{ "workflow", "orchestration", "fanout", "durable", "resume", "patch" },
         .args = &.{ "code", "path", "name", "args", "ref", "run" },

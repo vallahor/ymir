@@ -424,7 +424,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     try testing.expect(std.mem.find(u8, direct_main, "ask_user{questions=") != null);
     try testing.expect(std.mem.find(u8, direct_main, "|orchestrator") != null);
     try testing.expect(std.mem.find(u8, direct_main, "query={{clone=r.qid}}") != null);
-    try testing.expect(std.mem.find(u8, direct_main, "handoff{of=\"<run>\"}") != null);
+    try testing.expect(std.mem.find(u8, direct_main, "subagent.handoff{id=\"<run>\"}") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_orch,

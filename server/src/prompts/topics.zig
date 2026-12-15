@@ -176,7 +176,7 @@ pub fn card(topic: Topic) Card {
             \\  subagent.fix{issue="#42"|pr="#88", task?, accept?}
             \\  subagent.review{of="<run_id>", task?}
             \\  subagent.eval{of="<run_id>", task?, accept?}
-            \\  subagent.handoff{id} / handoff{of="<run>"}
+            \\  subagent.handoff{id} (restart=true, text="..." for continuation/rework)
             \\  subagent.cleanup{ids?|filters?, dry?, expect?, discard?}
             \\  Manage: subagent.list{}, .status{id?}, .wait{ids}, .msg{to, text}, .cancel{id}
             \\Returns: {run, role, text}

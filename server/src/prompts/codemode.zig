@@ -428,7 +428,7 @@ pub const DIRECT_DELEGATE_MAIN =
     "skip re-discovery (or query_skip). " ++
     "Do not duplicate child work; review delegated code diffs before merging " ++
     "(subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review). " ++
-    "Deterministic continuation/rework: handoff{of=\"<run>\"}.\n" ++
+    "Deterministic continuation/rework: subagent.handoff{id=\"<run>\"}.\n" ++
     "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
     "Pipelines: workflow.start{name|code, args?}. " ++
     "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}.\n" ++
