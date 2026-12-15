@@ -1326,6 +1326,8 @@ test "backend_fold: summary prompt and handoff preserve user language and warn a
         "",
     );
     try testing.expect(std.mem.find(u8, handoff, "user's language") != null);
-    try testing.expect(std.mem.find(u8, handoff, "Pre-fold line numbers and #tags are stale") != null);
+    try testing.expect(
+        std.mem.find(u8, handoff, "Pre-fold line numbers and #tags are stale") != null,
+    );
     try testing.expect(std.mem.find(u8, handoff, "User language: Portuguese") != null);
 }

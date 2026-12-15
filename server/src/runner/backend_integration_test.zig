@@ -2273,7 +2273,7 @@ test "backend_integration: cross-backend handoff stays bounded at HANDOFF_CONTEX
     try testing.expect(std.unicode.utf8ValidateSlice(agy_driver.session.pending_handoff));
 }
 
-test "backend_integration: cross-backend handoff respects latest fold_keep and keeps recent turns intact" {
+test "backend_integration: cross-backend handoff respects fold_keep and recent turns" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2326,7 +2326,13 @@ test "backend_integration: cross-backend handoff respects latest fold_keep and k
             at_ms: i64,
         ) !i64 {
             const blocks = [_]types.Block{.{ .text = body }};
-            const rows = try transcript.rows_of(a, .{ .role = role, .blocks = &blocks }, null, mark, at_ms);
+            const rows = try transcript.rows_of(
+                a,
+                .{ .role = role, .blocks = &blocks },
+                null,
+                mark,
+                at_ms,
+            );
             var last_n: i64 = 0;
             for (rows) |r| {
                 if (l.append_fn.?(l.context, at_ms, r, 0)) |n| last_n = n;

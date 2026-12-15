@@ -1804,7 +1804,9 @@ test "fold: should_prefold and warm-cache idle_compact_due boundaries" {
 test "fold note and summary prompt preserve user language and warn that pre-fold tags are stale" {
     try testing.expect(std.mem.find(u8, SUMMARY_PROMPT, "User language:") != null);
     try testing.expect(std.mem.find(u8, NOTE_PREFIX, "user's language") != null);
-    try testing.expect(std.mem.find(u8, NOTE_PREFIX, "Pre-fold line numbers and #tags are stale") != null);
+    try testing.expect(
+        std.mem.find(u8, NOTE_PREFIX, "Pre-fold line numbers and #tags are stale") != null,
+    );
     try testing.expect(std.mem.find(u8, NOTE_PREFIX, "read{}") != null);
     try testing.expect(std.mem.find(u8, NOTE_PREFIX, "edit{}") != null);
 }

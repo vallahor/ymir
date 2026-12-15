@@ -11666,7 +11666,7 @@ test "codemode edit: end-line tag mismatch shows disk window around the end line
     try testing.expect(std.mem.find(u8, bad.text, "line_1\n") == null);
 }
 
-test "codemode edit: post-fold stale tag mismatch tells model to re-read and fold clears read lease" {
+test "codemode edit: post-fold stale tag mismatch prompts re-read and clears lease" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -11681,7 +11681,7 @@ test "codemode edit: post-fold stale tag mismatch tells model to re-read and fol
     const rd_before = try tree.run("text(read{path='stale.txt'})");
     try testing.expect(!rd_before.is_error);
     try expect_has(rd_before.text, "two");
-    // Fold clears read_history; model tries to edit using a stale/remembered #tag without re-reading.
+    // Fold clears read_history; edit uses a stale #tag without re-reading.
     tree.session.codemode.session_store.on_fold(io);
 
     const model_text = @import("../harness/model_text.zig");
@@ -11695,7 +11695,7 @@ test "codemode edit: post-fold stale tag mismatch tells model to re-read and fol
     try expect_has(bad.text, "line 2 tag mismatch");
     try expect_has(bad.text, "read{path=\"stale.txt\", lines={2, 2}}");
 
-    // Fold invalidated read_history, so a fresh fold + read returns full content (not compact dedup).
+    // Fold invalidated read_history, so a fresh read returns full content.
     tree.session.codemode.session_store.on_fold(io);
     const rd_after = try tree.run("text(read{path='stale.txt'})");
     try testing.expect(!rd_after.is_error);
