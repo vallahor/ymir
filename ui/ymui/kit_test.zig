@@ -2719,7 +2719,8 @@ test "kit: Markdown Document tables render header code, fill, and hbar scroll" {
         "| `HeaderCode` | ColTwo | ColThree | ColFour | " ++
             "ColFive | ColSix | ColSeven | ColEight |\n" ++
             "|---|---|---|---|---|---|---|---|\n" ++
-            "| val1 | val2 | val3 | val4 | val5 | val6 | val7 | val8 |\n",
+            "| val1 | val2 | val3 | val4 | val5 | val6 | val7 | val8 |\n" ++
+            "| row2a | row2b | row2c | row2d | row2e | row2f | row2g | row2h |\n",
         &.{},
     );
     _ = try t.settle(ctx, &screen);
@@ -2730,24 +2731,81 @@ test "kit: Markdown Document tables render header code, fill, and hbar scroll" {
     try expect(std.mem.find(u8, t.recorded(), "color=raised") != null);
     try expect(std.mem.find(u8, t.recorded(), "color=surface") != null);
 
+    const table_before = try box_of(ctx, "markdown_table");
+    const names = [_][]const u8{
+        "val1", "val2", "val3", "val4", "val5", "val6", "val7", "val8",
+    };
+    const needles = [_][]const u8{
+        "\"val1\"", "\"val2\"", "\"val3\"", "\"val4\"",
+        "\"val5\"", "\"val6\"", "\"val7\"", "\"val8\"",
+    };
+    var before_boxes: [names.len]?metrics.Rect = undefined;
+    for (needles, 0..) |needle, i| before_boxes[i] = text_box(&t, needle) catch null;
+    try expect(before_boxes[0] != null);
+    try expect(before_boxes[names.len - 1] == null);
+
     // Wide 8-column table scrolls horizontally via table_hbar drag without creating selection.
     try t.push(.{ .motion = .{ .position = .{ .x = 80, .y = 30 } } });
     _ = try t.settle(ctx, &screen);
     const hbar = try box_of(ctx, "table_hbar");
     const start: metrics.Point = .{ .x = hbar.x + 8, .y = hbar.center().y };
-    const dest: metrics.Point = .{ .x = start.x + 40, .y = start.y };
+    const dest: metrics.Point = .{ .x = start.x + 100, .y = start.y };
     try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
     try t.push(.{ .motion = .{ .button = .left, .position = dest } });
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = dest } });
     _ = try t.settle(ctx, &screen);
 
-    var scrolled = false;
+    var scroll_offset: f32 = 0;
     var it = screen.doc.table_scrolls.valueIterator();
     while (it.next()) |ts| {
-        if (ts.offset > 0) scrolled = true;
+        if (ts.offset > 0) scroll_offset = ts.offset;
     }
-    try expect(scrolled);
+    try expect(scroll_offset > 0);
     try expect(screen.doc.selection.anchor == null);
+
+    // Painted geometry of the table and cells shifts left by scroll_offset.
+    const table_after = try box_of(ctx, "markdown_table");
+    try expect(@abs((table_after.x - table_before.x) + scroll_offset) <= 1.0);
+
+    // Mouse selection at a scrolled-in cell's painted coordinates hits that cell's text.
+    var shifted_cells: usize = 0;
+    var picked_name: ?[]const u8 = null;
+    var picked_box: metrics.Rect = undefined;
+    const view_left = table_before.x + 1;
+    const view_right = table_before.x + 259;
+    for (names, needles, before_boxes) |name, needle, before_opt| {
+        const after = text_box(&t, needle) catch continue;
+        if (before_opt) |before| {
+            try expect(@abs((after.x - before.x) + scroll_offset) <= 1.0);
+            shifted_cells += 1;
+        } else if (picked_name == null and
+            after.x >= view_left and after.x + after.width <= view_right)
+        {
+            picked_name = name;
+            picked_box = after;
+        }
+    }
+    try expect(shifted_cells > 0);
+    const target_name = picked_name orelse return error.ScrolledCellNotVisible;
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = picked_box.x + 1, .y = picked_box.center().y },
+    } });
+    try t.push(.{ .motion = .{
+        .button = .left,
+        .position = .{ .x = picked_box.x + picked_box.width, .y = picked_box.center().y },
+    } });
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = picked_box.x + picked_box.width, .y = picked_box.center().y },
+    } });
+    _ = try t.settle(ctx, &screen);
+    const body = screen.doc.source.items;
+    const a = screen.doc.selection.anchor orelse return error.NoSelection;
+    const b = screen.doc.selection.end orelse return error.NoSelection;
+    try std.testing.expectEqualStrings(target_name, body[@min(a, b)..@max(a, b)]);
 }
 
 test "kit: Markdown Document and standalone tables handle ragged rows safely" {
@@ -2819,4 +2877,160 @@ test "kit: Markdown Document and standalone tables handle ragged rows safely" {
     try expect(std.mem.find(u8, rec2, "\"c02\"") != null);
     try expect(std.mem.find(u8, rec2, "\"dropped3\"") == null);
     try expect(std.mem.find(u8, rec2, "\"c18\"") == null);
+}
+
+test "kit: Markdown Document and standalone tables honor GFM column alignments and header code" {
+    const aligned_md =
+        "| `LeftCol` | `CenterColumn` | `RightColumn` |\n" ++
+        "|:---|:---:|---:|\n" ++
+        "| L | C | R |\n" ++
+        "| LeftLongerText | CenterLongerText | RightLongerText |\n";
+
+    const Helper = struct {
+        const Command = @import("command.zig").Command;
+        fn find_text(c: *const Context, needle: []const u8) !metrics.Rect {
+            for (c.commands.items) |cmd| {
+                if (cmd.kind != .text) continue;
+                const span = cmd.kind.text.text;
+                const slice = c.text.items[span.start..][0..span.len];
+                if (std.mem.eql(u8, slice, needle)) return cmd.box;
+            }
+            return error.MissingText;
+        }
+        fn find_rules(cmds: []const Command, table: metrics.Rect) ![2]f32 {
+            var rules: [2]f32 = undefined;
+            var n: usize = 0;
+            for (cmds) |cmd| {
+                if (cmd.kind != .rectangle or cmd.box.width > 2) continue;
+                if (@abs(cmd.box.height - table.height) > 1) continue;
+                if (cmd.box.x <= table.x or cmd.box.x >= table.x + table.width) continue;
+                if (n < 2) rules[n] = cmd.box.x;
+                n += 1;
+            }
+            try expect_equal(@as(usize, 2), n);
+            if (rules[0] > rules[1]) std.mem.swap(f32, &rules[0], &rules[1]);
+            return rules;
+        }
+    };
+
+    // Document mode (draw_doc_table).
+    const DocScreen = struct {
+        doc: Markdown.Document = .{},
+        pub fn run(s: *@This(), c: *Context) Error!void {
+            _ = try element.box_begin(c, @src(), .{
+                .direction = .column,
+                .width = .{ .fixed = 560 },
+                .height = .{ .fixed = 260 },
+            });
+            defer element.box_end(c);
+            s.doc.draw(gpa, c, 560, 260, .{}) catch |err| switch (err) {
+                error.OutOfMemory => unreachable,
+                else => |e| return e,
+            };
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 600, .height = 300 }, 1));
+    defer t.deinit();
+    var screen: DocScreen = .{};
+    defer screen.doc.deinit(gpa);
+    try screen.doc.set_source(gpa, aligned_md, &.{});
+    _ = try t.settle(ctx, &screen);
+
+    const rec = t.recorded();
+    try expect(std.mem.find(u8, rec, "\"LeftCol\"") != null);
+    try expect(std.mem.find(u8, rec, "`LeftCol`") == null);
+    try expect(std.mem.find(u8, rec, "\"RightColumn\"") != null);
+    try expect(std.mem.find(u8, rec, "`RightColumn`") == null);
+    try expect(std.mem.find(u8, rec, "color=raised") != null);
+
+    const table = try box_of(ctx, "markdown_table");
+    const rules = try Helper.find_rules(ctx.commands.items, table);
+    const pad_x = metrics.RichText.TABLE_PAD_X * Markdown.rich_scale(ctx);
+    const left_short = try Helper.find_text(ctx, "L");
+    const left_long = try Helper.find_text(ctx, "LeftLongerText");
+    const center_short = try Helper.find_text(ctx, "C");
+    const center_long = try Helper.find_text(ctx, "CenterLongerText");
+    const right_short = try Helper.find_text(ctx, "R");
+    const right_long = try Helper.find_text(ctx, "RightLongerText");
+
+    try expect(@abs(left_short.x - left_long.x) <= 0.5);
+    try expect(@abs((left_short.x - table.x) - pad_x) <= 1.0);
+    const col1_mid = (rules[0] + rules[1]) * 0.5;
+    try expect(@abs(center_short.center().x - col1_mid) <= 1.5);
+    try expect(@abs(center_short.center().x - center_long.center().x) <= 1.5);
+    try expect(center_short.x > rules[0] + pad_x + 2);
+    try expect(
+        @abs((right_short.x + right_short.width) - (right_long.x + right_long.width)) <= 1.5,
+    );
+    try expect(
+        @abs(((table.x + table.width) - (right_short.x + right_short.width)) - pad_x) <= 2.0,
+    );
+    try expect(right_short.x > (rules[1] + table.x + table.width) * 0.5);
+
+    // Standalone mode (draw_standalone_table).
+    const StandaloneScreen = struct {
+        pub fn run(_: *@This(), c: *Context) Error!void {
+            _ = try element.box_begin(c, @src(), .{
+                .direction = .column,
+                .width = .{ .fixed = 560 },
+                .height = .{ .fixed = 260 },
+            });
+            defer element.box_end(c);
+            _ = try Markdown.draw(c, @src(), aligned_md, .{ .width = 560 });
+        }
+    };
+    const ctx2 = try Context.create(gpa, .{});
+    defer ctx2.destroy(gpa);
+    var t2: Testing = .init(gpa, .pixels(.{ .width = 600, .height = 300 }, 1));
+    defer t2.deinit();
+    var standalone: StandaloneScreen = .{};
+    _ = try t2.settle(ctx2, &standalone);
+
+    const rec2 = t2.recorded();
+    try expect(std.mem.find(u8, rec2, "\"LeftCol\"") != null);
+    try expect(std.mem.find(u8, rec2, "`LeftCol`") == null);
+    try expect(std.mem.find(u8, rec2, "color=raised") != null);
+
+    const table2 = try box_of(ctx2, "markdown_table");
+    const rules2 = try Helper.find_rules(ctx2.commands.items, table2);
+    const sl = try Helper.find_text(ctx2, "L");
+    const sc = try Helper.find_text(ctx2, "C");
+    const sr = try Helper.find_text(ctx2, "R");
+    try expect(@abs((sl.x - table2.x) - pad_x) <= 1.0);
+    try expect(@abs(sc.center().x - (rules2[0] + rules2[1]) * 0.5) <= 1.5);
+    try expect(@abs(((table2.x + table2.width) - (sr.x + sr.width)) - pad_x) <= 2.0);
+}
+
+test "kit: Markdown Document renders multiple wide scrollable tables without duplicate ids" {
+    const MultiScreen = struct {
+        doc: Markdown.Document = .{},
+        pub fn run(s: *@This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{
+                .direction = .column,
+                .width = .{ .fixed = 260 },
+                .height = .{ .fixed = 400 },
+            });
+            defer element.box_end(ctx);
+            s.doc.draw(gpa, ctx, 260, 400, .{}) catch |err| switch (err) {
+                error.OutOfMemory => unreachable,
+                else => |e| return e,
+            };
+        }
+    };
+    const wide =
+        "| ColOne | ColTwo | ColThree | ColFour | ColFive | ColSix | ColSeven | ColEight |\n" ++
+        "|---|---|---|---|---|---|---|---|\n" ++
+        "| v1 | v2 | v3 | v4 | v5 | v6 | v7 | v8 |\n";
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 300, .height = 420 }, 1));
+    defer t.deinit();
+    var screen: MultiScreen = .{};
+    defer screen.doc.deinit(gpa);
+    try screen.doc.set_source(gpa, wide ++ "\n" ++ wide, &.{});
+    _ = try t.settle(ctx, &screen);
+    try std.testing.expectEqual(@as(u32, 0), ctx.duplicate_ids);
 }
