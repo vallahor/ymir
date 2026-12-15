@@ -91,6 +91,9 @@ consultant: bool = false,
 /// The initial preference and the last setting published during the session.
 bash_preferred: bool = true,
 bash_preferred_next: std.atomic.Value(enum(u8) { initial, off, on }) = .init(.initial),
+/// The capabilities the policy and the sandbox network deny, as a `CapabilitySet` mask. A
+/// settings swap stores it from any thread; 0 (none) with the policy and the sandbox off.
+disabled_caps_now: std.atomic.Value(u8) = .init(0),
 
 pub const NAME = "codemode";
 
@@ -697,6 +700,17 @@ fn spec_start_run(tool: *AgentTool, edits: []const []const u8, gen: u64) Allocat
     });
 }
 
+/// The capabilities codemode projects out from the next run (any thread).
+pub fn set_disabled_caps(tool: *AgentTool, caps: codemode.CapabilitySet) void {
+    comptime assert(@bitSizeOf(@FieldType(codemode.CapabilitySet, "bits")) <= 8);
+    tool.disabled_caps_now.store(caps.bits.mask, .release);
+}
+
+/// The capabilities in force: one atomic load, no lock.
+pub fn disabled_caps(tool: *const AgentTool) codemode.CapabilitySet {
+    return .{ .bits = .{ .mask = @intCast(tool.disabled_caps_now.load(.acquire)) } };
+}
+
 pub fn bash_preference(tool: *const AgentTool) bool {
     return switch (tool.bash_preferred_next.load(.acquire)) {
         .initial => tool.bash_preferred,
@@ -825,6 +839,7 @@ fn run_script(
         .explore = &tool.explore,
         .outcome = tool.outcome,
         .bash_preferred = tool.bash_preference(),
+        .disabled_caps = tool.disabled_caps(),
     }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
     tool.note_run(brake_key, result);
     return tool.result_with_details(

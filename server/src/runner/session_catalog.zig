@@ -546,6 +546,7 @@ pub const SessionCatalog = struct {
         var full = options;
         full.powershell = session.harness.powershell_version() != null;
         full.tree_sitter = session.covers(.tree_sitter);
+        full.disabled_caps.setUnion(session.codemode.disabled_caps());
         if (full.form == .oracle or
             (session.codemode.catalog.find("edit") == null and
                 session.codemode.catalog.find("write") == null))
@@ -587,6 +588,12 @@ pub const SessionCatalog = struct {
     /// sends the codemode description without the direct-call clause. Any thread.
     pub fn set_tools_only(session: *SessionCatalog, tools_only: bool) void {
         session.agent_tools.set_tools_only(tools_only);
+    }
+
+    /// The capabilities the policy and the sandbox network deny: codemode projects them out
+    /// from its next run, and the next request sends the descriptions without them. Any thread.
+    pub fn set_disabled_caps(session: *SessionCatalog, caps: codemode_module.CapabilitySet) void {
+        session.codemode.set_disabled_caps(caps);
     }
 
     /// The tooling recheck of the agent: the listed file types against the probe now.
@@ -846,7 +853,9 @@ const AgentTools = struct {
         var next = now;
         next.preferred = agent_tools.codemode.bash_preference();
         next.tools_only = asked(agent_tools.tools_only_next.load(.acquire)) orelse now.tools_only;
-        if (next.preferred == now.preferred and next.tools_only == now.tools_only) return;
+        next.disabled_caps = agent_tools.codemode.disabled_caps();
+        if (next.preferred == now.preferred and next.tools_only == now.tools_only and
+            next.disabled_caps.eql(now.disabled_caps)) return;
         agent_tools.describe(next) catch |err| switch (err) {
             error.OutOfMemory => {},
         };
@@ -2118,4 +2127,66 @@ test "session catalog: a native tool reads the cached sandbox level, never the s
     // The live read (a bash command) reads the file, and the cache follows it.
     try testing.expect(!setting.on());
     try testing.expect(!sandbox_cached_on(&setting));
+}
+
+test "session catalog: disabled_caps follow the live policy gate, none with the policy off" {
+    const gpa = testing.allocator;
+    const toon = @import("../policy/toon_context.zig");
+    const stack_layers = @import("../settings/layers.zig");
+    const rules_layers = @import("../policy/layers.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var echo: sc_test.EchoCatalog = .{ .arena = .init(gpa) };
+    defer echo.arena.deinit();
+    var codemode: AgentTool = .{ .gpa = gpa, .io = testing.io, .catalog = echo.catalog() };
+    defer codemode.deinit();
+    var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{
+        .name = "bash",
+        .description = "Runs a command.",
+        .schema = "{}",
+    }}, .entries = &.{}, .refused = &.{} };
+    var agent_tools: AgentTools = try .init(gpa, &set, &codemode, null);
+    defer agent_tools.deinit(gpa);
+    const roots: rules_layers.Roots = .{ .workspace = "/repo" };
+    var base = try rules_layers.Policy.load(gpa, &.{}, roots);
+    base.enabled = .off;
+    var clock: FakeClock = .{ .wall = 100 };
+    var gate = PolicyGate.init(gpa, testing.io, base, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    // The policy off holds deny_caps: with the sandbox off too, none reach codemode.
+    var off_stack = stack_layers.empty_stack();
+    off_stack.set(.session, .{ .members = &.{
+        .{ .key = "policy", .value = "{\"deny_caps\":[\"subagent\",\"git\"]}" },
+    } });
+    try gate.swap_settings(&off_stack, false);
+    try testing.expect(!gate.is_enabled());
+    codemode.set_disabled_caps(toon.disabled_caps_of(&gate.policy, .off));
+    try testing.expectEqual(0, codemode.disabled_caps().count());
+    try agent_tools.describe(.{ .form = .main });
+    const plain = try description.build(arena, .{ .form = .main });
+    try testing.expectEqualStrings(plain, agent_tools.tools().schemas()[1].description);
+    // The policy on: its deny_caps reach codemode and the next request's description.
+    var on_stack = stack_layers.empty_stack();
+    on_stack.set(.session, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
+        .{ .key = "policy", .value = "{\"deny_caps\":[\"subagent\",\"git\"]}" },
+    } });
+    try gate.swap_settings(&on_stack, false);
+    const denied = toon.disabled_caps_of(&gate.policy, .off);
+    try testing.expect(denied.contains(.subagent));
+    try testing.expect(denied.contains(.git));
+    try testing.expect(!denied.contains(.http));
+    codemode.set_disabled_caps(denied);
+    try testing.expect(codemode.disabled_caps().eql(denied));
+    const projected = try description.build(arena, .{ .form = .main, .disabled_caps = denied });
+    try testing.expect(!std.mem.eql(u8, plain, projected));
+    try testing.expectEqualStrings(projected, agent_tools.tools().schemas()[1].description);
+    // The policy off again: none, and the next request sends the plain description.
+    gate.set_enabled(.off);
+    codemode.set_disabled_caps(toon.disabled_caps_of(&gate.policy, .off));
+    try testing.expectEqual(0, codemode.disabled_caps().count());
+    try testing.expectEqualStrings(plain, agent_tools.tools().schemas()[1].description);
 }

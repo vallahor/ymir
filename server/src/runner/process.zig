@@ -1236,6 +1236,11 @@ pub fn run(
     );
     defer session_catalog.deinit();
     session_catalog.codemode.env = try codemode_run.capture_env(arena, init.environ_map);
+    // The capabilities the policy and the sandbox network deny; none with both off.
+    session_catalog.set_disabled_caps(toon_context.disabled_caps_of(
+        &gate.policy,
+        session_tools.harness.admission.setting.?.level(),
+    ));
     // The items' code takes its colours from the built-in grammars and the store's.
     var highlighter: highlight_module.Highlighter = .init(gpa, io, &session_catalog.store);
     defer highlighter.deinit();
@@ -3568,6 +3573,7 @@ const PolicyFeed = struct {
             feed.section_on,
         );
         errdefer feed.models.gpa.free(block);
+        const disabled_caps = toon_context.disabled_caps_of(&next, os_level);
         const settings: ?claude_settings.Settings = if (feed.claude != null)
             try claude_settings.build(feed.models.gpa, &next, attribution)
         else
@@ -3589,6 +3595,7 @@ const PolicyFeed = struct {
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| {
             catalog.set_preferred(preferred);
+            catalog.set_disabled_caps(disabled_caps);
             catalog.harness.test_reuse.configure(catalog.io, reuse);
             catalog.harness.library_roots.set_file(roots_file);
         }
@@ -4688,7 +4695,8 @@ const Models = struct {
 
     /// The system text of a bridged backend: the parts the native agent sends, in its order
     /// (agent.zig `system_of`): the head, the tail (working directory, date, project
-    /// instructions, skills), the code tooling block and the policy block.
+    /// instructions, skills), the code tooling block, the policy block and the TOON access
+    /// block (0 bytes with the policy and the sandbox off).
     fn bridge_system(models: *const Models, arena: std.mem.Allocator) error{OutOfMemory}![]u8 {
         var parts = models.base.parts;
         if (models.base.parts_source) |source| try source.fresh_fn(source.context, arena, &parts);
@@ -4698,6 +4706,7 @@ const Models = struct {
         prompt.write_tail(w, parts) catch return error.OutOfMemory;
         w.writeAll(models.tooling_text) catch return error.OutOfMemory;
         w.writeAll(models.base.policy_block) catch return error.OutOfMemory;
+        w.writeAll(models.base.access_block) catch return error.OutOfMemory;
         return out.written();
     }
 
@@ -15855,6 +15864,44 @@ test "runner process: a backend with no usage counts 1 call per prompt" {
     try testing.expectEqual(@as(i64, 3), acc3.known);
     try testing.expectEqual(@as(i64, 0), acc3.estimates);
     try testing.expectEqual(@as(i64, 0), acc3.unknown);
+}
+
+test "runner process: a bridged backend gets the TOON access block, none with both off" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var system_clock: SystemClock = .init(testing.io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var models: Models = .init(gpa, testing.io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .head = "You are the agent.",
+        .parts = .{ .cwd = "/p", .date = "2026-12-03" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const off = try models.bridge_system(arena);
+    try testing.expect(std.mem.find(u8, off, toon_context.OPEN) == null);
+    // The policy on with deny_caps: the system text ends with the block that lists them.
+    var policy = try policy_layers.Policy.load(
+        gpa,
+        &.{"{\"deny_caps\":[\"git\"]}"},
+        .{ .workspace = "/p" },
+    );
+    defer policy.deinit();
+    policy.enabled = .on;
+    const block = try toon_context.render(gpa, .{ .policy_enabled = .on, .policy = &policy });
+    models.set_access_block(block);
+    const on = try models.bridge_system(arena);
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ off, block }), on);
+    try testing.expect(std.mem.find(u8, on, "disabled_caps[1]: git\n") != null);
+    // The policy and the sandbox off: 0 bytes, the system text of before.
+    models.set_access_block(try toon_context.render(gpa, .{ .policy = &policy }));
+    try testing.expectEqualStrings(off, try models.bridge_system(arena));
 }
 
 // no reference test: the reference's Claude Code route (src/agent/claude.odin:471 at a0301b53d)

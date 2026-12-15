@@ -89,6 +89,18 @@ pub fn from_stack(
     });
 }
 
+/// The capabilities codemode projects out: the `disabled_caps` the block lists for `policy`
+/// and `os_level`. Empty in O(1) when both the policy and the sandbox are off.
+pub fn disabled_caps_of(
+    policy: *const layers.Policy,
+    os_level: sandbox_level.Level,
+) layers.CapabilitySet {
+    if (policy.enabled == .off and os_level == .off) return .empty;
+    const net_off = os_level != .off and
+        effective_sandbox_net(os_level, policy.sandbox_net) == .off;
+    return policy.disabled_capabilities(net_off);
+}
+
 /// Renders the segmented TOON block for `input`. Returns 0 bytes when both policy and sandbox
 /// are off (or when `input.on == false`).
 pub fn render(gpa: std.mem.Allocator, input: Input) std.mem.Allocator.Error![]u8 {

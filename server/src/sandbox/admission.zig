@@ -31,6 +31,8 @@ pub const Setting = struct {
     io: std.Io,
     files: files.Files,
     stamps: files.Stamps,
+    /// Written only under `mutex` with `@atomicStore`: a native tool reads it with no lock
+    /// (`@atomicLoad`), the readers under `mutex` read it plainly.
     level_now: Level,
     /// The shells of the tools and the runner ask from their own threads.
     mutex: std.Io.Mutex = .init,
@@ -61,7 +63,7 @@ pub const Setting = struct {
         ) catch null;
         setting.mutex.lockUncancelable(setting.io);
         defer setting.mutex.unlock(setting.io);
-        setting.level_now = level_in;
+        @atomicStore(Level, &setting.level_now, level_in, .monotonic);
         if (fresh) |stamps| setting.stamps = stamps;
         if (profile) |next| setting.profile = next;
     }
@@ -100,10 +102,11 @@ pub const Setting = struct {
         // The stamps of a bad file too: it is read again only after its next change.
         setting.stamps = loaded.stamps;
         if (loaded.bad.len > 0) return setting.level_now;
-        setting.level_now = settings_layers.sandbox_os_level_of(
+        const fresh = settings_layers.sandbox_os_level_of(
             scratch.allocator(),
             &loaded.stack,
         ) catch return setting.level_now;
-        return setting.level_now;
+        @atomicStore(Level, &setting.level_now, fresh, .monotonic);
+        return fresh;
     }
 };
