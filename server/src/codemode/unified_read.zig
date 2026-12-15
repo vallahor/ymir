@@ -1804,10 +1804,12 @@ fn format_numbered_range(
     var line_num = first_1;
     var shown: u32 = 0;
     while (line_num <= last_1 and line_num <= lines.len) : (line_num += 1) {
+        const line_text = lines[line_num - 1];
+        const tag = model_text.line_tag(line_text);
         const formatted = try std.fmt.allocPrint(
             arena,
-            "{d}\t{s}\n",
-            .{ line_num, lines[line_num - 1] },
+            "{d}#{s}\t{s}\n",
+            .{ line_num, &tag, line_text },
         );
         if (shown > 0 and out.items.len + formatted.len > budget) {
             truncated.* = true;
@@ -2449,10 +2451,12 @@ fn run_tail(
     var shown: usize = 0;
 
     for (kept) |line_num| {
+        const line_text = loaded.lines[line_num - 1];
+        const tag = model_text.line_tag(line_text);
         const formatted = try std.fmt.allocPrint(
             arena,
-            "{d}\t{s}\n",
-            .{ line_num, loaded.lines[line_num - 1] },
+            "{d}#{s}\t{s}\n",
+            .{ line_num, &tag, line_text },
         );
         if (shown > 0 and out.items.len + formatted.len > cap) {
             truncated = true;
@@ -2536,10 +2540,11 @@ fn run_match(
                 break;
             }
             const line_num: u32 = @intCast(ln_usize);
+            const tag = model_text.line_tag(line_text);
             const formatted = try std.fmt.allocPrint(
                 arena,
-                "{d}\t{s}\n",
-                .{ line_num, line_text },
+                "{d}#{s}\t{s}\n",
+                .{ line_num, &tag, line_text },
             );
             if (shown > 0 and out.items.len + formatted.len > cap) {
                 truncated = true;
@@ -3557,4 +3562,31 @@ test "unified_read: directory returns IsDir with query guidance; images report m
         const img_err = try format_error(arena, error.BinaryFile, tc.path);
         try testing.expectEqualStrings(tc.want, img_err);
     }
+}
+
+test "unified_read: numbered range, tail, and match emit line#tag" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("lines.txt", "alpha\nbeta needle\ngamma\ndelta needle\n");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    const t_beta = model_text.line_tag("beta needle");
+    const t_delta = model_text.line_tag("delta needle");
+    const want_beta = try std.fmt.allocPrint(arena, "2#{s}\tbeta needle\n", .{&t_beta});
+    const want_delta = try std.fmt.allocPrint(arena, "4#{s}\tdelta needle\n", .{&t_delta});
+
+    const ranged = try execute(arena, &c, .{ .path = "lines.txt", .offset = 2, .limit = 2 });
+    try testing.expect(std.mem.find(u8, ranged.text, want_beta) != null);
+
+    const tailed = try execute(arena, &c, .{ .path = "lines.txt", .tail = 2 });
+    try testing.expect(std.mem.find(u8, tailed.text, want_delta) != null);
+
+    const matched = try execute(arena, &c, .{ .path = "lines.txt", .match = "needle" });
+    try testing.expect(std.mem.find(u8, matched.text, want_beta) != null);
+    try testing.expect(std.mem.find(u8, matched.text, want_delta) != null);
 }

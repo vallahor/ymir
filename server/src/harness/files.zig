@@ -1088,12 +1088,15 @@ pub fn read(
     const first: u32 = if (clamped) (total -| limit) + 1 else offset;
 
     var shown: std.ArrayList([]const u8) = .empty;
+    var shown_tags: std.ArrayList([2]u8) = .empty;
     var text_bytes: usize = 0;
     var long_lines: u32 = 0;
     var cut = false;
     var index: u32 = first - 1;
     while (index < total and shown.items.len < limit and !cut) : (index += 1) {
-        var line = all.items[index];
+        const raw_line = all.items[index];
+        const tag = model_text.line_tag(raw_line);
+        var line = raw_line;
         if (line.len > LINE_BYTES_MAX) {
             const kept = utf8_prefix(line, LINE_BYTES_MAX);
             line = try arena.print(
@@ -1105,6 +1108,7 @@ pub fn read(
         // A row's bytes as the text numbers it: the line and about 8 bytes of number and tab.
         text_bytes += line.len + 8;
         try shown.append(arena, line);
+        try shown_tags.append(arena, tag);
         cut = text_bytes > READ_TEXT_MAX;
     }
     var out: Io.Writer.Allocating = .init(arena);
@@ -1119,6 +1123,7 @@ pub fn read(
         first,
         total,
         shown.items,
+        shown_tags.items,
         long_lines,
         cut and last < total,
     ) catch return error.OutOfMemory;
@@ -1165,6 +1170,7 @@ fn write_page(
     first: u32,
     total: u32,
     lines: []const []const u8,
+    tags: []const [2]u8,
     long_lines: u32,
     cut: bool,
 ) Io.Writer.Error!void {
@@ -1172,7 +1178,7 @@ fn write_page(
         "[offset {d} clamped: the file has {d} lines; its last lines follow]\n",
         .{ offset, total },
     );
-    try model_text.read_as(w, shown_path, quote_by, first, total, lines);
+    try model_text.read_as_tagged(w, shown_path, quote_by, first, total, lines, tags);
     if (long_lines > 0) try w.print(
         "[{d} long lines cut at {d} bytes; codemode read{{path=..., whole=true}} gives the exact bytes]\n",
         .{ long_lines, LINE_BYTES_MAX },

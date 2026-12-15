@@ -3,6 +3,7 @@ const std = @import("std");
 const testing = std.testing;
 const helpers = @import("file_helpers.zig");
 const unified_edit = @import("unified_edit.zig");
+const model_text = @import("../harness/model_text.zig");
 
 const Allocator = std.mem.Allocator;
 /// Files in memory: reads give the text, find gives every path that holds the pattern's
@@ -442,7 +443,23 @@ test "unified_edit: disk recovery context bounds lines and bytes without showing
     try testing.expect(win.truncated);
     try testing.expect(win.last - win.first + 1 <= unified_edit.RECOVERY_LINES_MAX);
     try testing.expect(std.unicode.utf8ValidateSlice(win.text));
-    try testing.expect(std.mem.find(u8, win.text, "  5\tline-05:") != null);
+    var line5_buf: std.ArrayList(u8) = .empty;
+    try line5_buf.appendSlice(arena, "line-05: ");
+    for (0..80) |_| try line5_buf.appendSlice(arena, "é");
+    const line5_tag = model_text.line_tag(line5_buf.items);
+    const want_line5 = try std.fmt.allocPrint(arena, "  5#{s}\tline-05:", .{&line5_tag});
+    try testing.expect(std.mem.find(u8, win.text, want_line5) != null);
+
+    // 1b. Clipped single long line in format_disk_lines still emits tag of full disk line.
+    const zs: [2400]u8 = @splat('z');
+    const huge_line = "huge-" ++ zs ++ "-end";
+    const huge_disk = try std.fmt.allocPrint(arena, "{s}\n", .{huge_line});
+    const huge_win = try unified_edit.format_disk_context(arena, "src/huge.zig", huge_disk, 1, 1);
+    try testing.expect(huge_win.truncated);
+    try testing.expect(std.mem.find(u8, huge_win.text, "...") != null);
+    const huge_tag = model_text.line_tag(huge_line);
+    const want_huge = try std.fmt.allocPrint(arena, "  1#{s}\thuge-", .{&huge_tag});
+    try testing.expect(std.mem.find(u8, huge_win.text, want_huge) != null);
 
     // 2. Out-of-range focus clamps to end of file and shows up to 9 trailing disk lines.
     const small_disk = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
@@ -455,8 +472,9 @@ test "unified_edit: disk recovery context bounds lines and bytes without showing
     );
     try testing.expectEqual(@as(u32, 4), tail_win.first);
     try testing.expectEqual(@as(u32, 12), tail_win.last);
-    try testing.expect(std.mem.find(u8, tail_win.text, "  12\tl12\n") != null);
-
+    const l12_tag = model_text.line_tag("l12");
+    const want_l12 = try std.fmt.allocPrint(arena, "  12#{s}\tl12\n", .{&l12_tag});
+    try testing.expect(std.mem.find(u8, tail_win.text, want_l12) != null);
     // 3. Ambiguous bulk find (expect mismatch) includes disk lines, not replacement bytes.
     var amb_fake: Fake = .{
         .arena = arena,

@@ -2861,16 +2861,19 @@ fn format_context_text(
         }
         for (row.before) |ctx| {
             if (ctx.line <= last_line) continue;
-            try hunk.print(arena, "  {d}-{s}\n", .{ ctx.line, clip_preview(ctx.text) });
+            const tag = model_text.line_tag(ctx.text);
+            try hunk.print(arena, "  {d}#{s}-{s}\n", .{ ctx.line, &tag, clip_preview(ctx.text) });
             last_line = ctx.line;
         }
         if (row.line > last_line) {
-            try hunk.print(arena, "  {d}:{s}\n", .{ row.line, clip_preview(row.text) });
+            const tag = model_text.line_tag(row.text);
+            try hunk.print(arena, "  {d}#{s}:{s}\n", .{ row.line, &tag, clip_preview(row.text) });
             last_line = row.line;
         }
         for (row.after) |ctx| {
             if (ctx.line <= last_line) continue;
-            try hunk.print(arena, "  {d}-{s}\n", .{ ctx.line, clip_preview(ctx.text) });
+            const tag = model_text.line_tag(ctx.text);
+            try hunk.print(arena, "  {d}#{s}-{s}\n", .{ ctx.line, &tag, clip_preview(ctx.text) });
             last_line = ctx.line;
         }
         if (shown > 0 and body.items.len + hunk.items.len > soft_cap) break;
@@ -3721,4 +3724,39 @@ test "unified_grep: patterns over cap report limit and limit over cap clamps" {
     try testing.expect(std.mem.find(u8, ctx_err, "context") != null);
     try testing.expect(std.mem.find(u8, ctx_err, "10") != null);
     try testing.expect(std.mem.find(u8, ctx_err, "99") != null);
+}
+
+test "unified_grep: context=N emits full-line #tag on context and match lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const before_line = "const before_ctx = 1;";
+    const as: [320]u8 = @splat('a');
+    const long_match = "needle " ++ as ++ " tail";
+    const after_line = "const after_ctx = 2;";
+    const before_ctx = [_]ContextLine{.{ .line = 1, .text = before_line }};
+    const after_ctx = [_]ContextLine{.{ .line = 3, .text = after_line }};
+    const rows = [_]ContentRow{.{
+        .path = "src/sample.zig",
+        .line = 2,
+        .col = 1,
+        .text = long_match,
+        .role = .ref,
+        .before = &before_ctx,
+        .after = &after_ctx,
+    }};
+    var truncated = false;
+    const out = try format_context_text(arena, "needle", &rows, 1, 1, 4096, &truncated);
+
+    const t1 = model_text.line_tag(before_line);
+    const t2 = model_text.line_tag(long_match);
+    const t3 = model_text.line_tag(after_line);
+    const want1 = try std.fmt.allocPrint(arena, "  1#{s}-{s}\n", .{ &t1, before_line });
+    const want2 = try std.fmt.allocPrint(arena, "  2#{s}:{s}\n", .{ &t2, clip_preview(long_match) });
+    const want3 = try std.fmt.allocPrint(arena, "  3#{s}-{s}\n", .{ &t3, after_line });
+    try testing.expect(std.mem.find(u8, out, want1) != null);
+    try testing.expect(std.mem.find(u8, out, want2) != null);
+    try testing.expect(std.mem.find(u8, out, want3) != null);
+    try testing.expect(!std.mem.eql(u8, &t2, &model_text.line_tag(clip_preview(long_match))));
 }

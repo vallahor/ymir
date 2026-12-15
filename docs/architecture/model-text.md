@@ -115,9 +115,12 @@ Each kind names its renderer, a short example and the shape that a script reads 
 
 ### Read page
 
-Renderer: `harness/model_text.zig:read` and `harness/model_text.zig:read_as`. Rows are tab-delimited and every row
-has its line number plus a 2-char lowercase hex content tag (`<line>#<tag>`, from `harness/model_text.zig:line_tag`)
-so positional `edit{}` calls can anchor line bounds against off-by-1 mistakes. No line shown gives `lines: none of T`.
+Renderer: `harness/model_text.zig:read`, `read_tagged`, `read_as`, and `read_as_tagged`. Rows are tab-delimited and
+every row has its line number plus a 2-char lowercase hex content tag (`<line>#<tag>`, from
+`harness/model_text.zig:line_tag`, computed from the full untruncated disk line even when long lines are cut) so
+positional `edit{}` calls can anchor line bounds against off-by-1 mistakes. Numbered line modes in
+`codemode/unified_read.zig` (`format_numbered_range`, `run_tail`, `run_match`) emit `{line}#{tag}\t{text}` with the
+same tag; `whole=true`, `json`, `jsonl`, and `outline` stay untagged. No line shown gives `lines: none of T`.
 
 ```text
 path: src/a.go
@@ -155,7 +158,9 @@ as `{line:>6}#{tag}\t{text}`, with the tag of a read page (`harness/read_defs.zi
 Renderer: `harness/model_text.zig:grep`, with `harness/model_text.zig:Hit` (`path, line, text, role, enclosing,
 col, tag`). The line cell is `<line>#<tag>` with the content tag of a read page (from the whole line, also when the
 text is cut), so a positional `edit{}` can anchor on a hit. The rows have no column: the structured items keep it.
-Only the bench's control arm shows it (`YMIR_GREP_COL=1`). The context form (`context=N`) has no tags.
+Only the bench's control arm shows it (`YMIR_GREP_COL=1`). The context form (`context=N` in
+`codemode/unified_grep.zig:format_context_text`) emits `  {line}#{tag}-{text}` for context lines and
+`  {line}#{tag}:{text}` for match lines, hashing the full untruncated line before clipping.
 
 ```text
 summary: 7 occurrences of model_text.key in 7 files
