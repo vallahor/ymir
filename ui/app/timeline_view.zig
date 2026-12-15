@@ -8186,7 +8186,7 @@ fn cell_content(layout: Layout, width: f32) f32 {
     return (@ceil(width * layout.density - 0.01) + rich.TABLE_BEARING) / layout.density;
 }
 
-/// The runs of a table cell as `draw_grid` draws them: inline spans with bold base weight in headers.
+/// The runs of a table cell as `draw_grid` draws them: inline spans with bold weight in headers.
 fn cell_runs(
     layout: Layout,
     bytes: []const u8,
