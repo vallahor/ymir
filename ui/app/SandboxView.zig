@@ -1,27 +1,39 @@
-//! Settings > Security sandbox layers: global, shared project (narrowing only), local project,
-//! and session effective resolution, source layer attribution, scoped editing, secret grants
-//! revocation, and `/ymir-sandbox on|off` command parsing.
+//! Settings > Security access configuration: decoupled optional Policy (agent rules) and
+//! OS Sandbox (shell isolation), both OFF by default, synced across Global, Project, and
+//! Session layers via `settings/write`, plus secret grants revocation and `/ymir-sandbox`.
 const SandboxView = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
 const controls = @import("settings_controls.zig");
+const SectionHeader = ymui.components.SectionHeader;
 const SettingsRow = ymui.components.SettingsRow;
+const Select = ymui.components.Select;
+const elements = ymui.elements;
+const div = elements.div;
 
 const Context = ymui.Context;
 const Error = ymui.context.Error;
+const Allocator = std.mem.Allocator;
 
 pub const GRANTS_MAX = 32;
 pub const GRANT_PATH_BYTES_MAX = 512;
+pub const RULE_TEXT_BYTES_MAX = 256;
 
 pub const Key = enum(u8) {
+    policy_enabled,
+    policy_default,
     sandbox,
+    sandbox_level,
     sandbox_net,
     sandbox_bash,
 
     pub fn wire_key(key: Key) []const u8 {
         return switch (key) {
+            .policy_enabled => "policy_enabled",
+            .policy_default => "policy_default",
             .sandbox => "sandbox",
+            .sandbox_level => "sandbox_level",
             .sandbox_net => "sandbox_net",
             .sandbox_bash => "sandbox_bash",
         };
@@ -47,11 +59,13 @@ pub const Layer = enum(u8) {
 };
 
 pub const TargetScope = enum(u8) {
+    global,
     project,
     session,
 
     pub fn write_scope(scope: TargetScope) wire.WriteScope {
         return switch (scope) {
+            .global => .global,
             .project => .project,
             .session => .session,
         };
@@ -59,8 +73,133 @@ pub const TargetScope = enum(u8) {
 
     pub fn layer(scope: TargetScope) Layer {
         return switch (scope) {
+            .global => .global,
             .project => .project,
             .session => .session,
+        };
+    }
+
+    pub fn label(scope: TargetScope) []const u8 {
+        return switch (scope) {
+            .global => "Global",
+            .project => "Project",
+            .session => "Session",
+        };
+    }
+
+    pub fn storage_label(scope: TargetScope) []const u8 {
+        return switch (scope) {
+            .global => "~/.ymir/settings.json",
+            .project => ".ymir/local/settings.json",
+            .session => "Session DB override",
+        };
+    }
+
+    /// `net_allow` uses `PROJECT_TOO` on the server (global, project_shared, project; not session).
+    pub fn allows_net_allow(scope: TargetScope) bool {
+        return switch (scope) {
+            .global, .project => true,
+            .session => false,
+        };
+    }
+
+    /// `secret_grants` uses `PROJECT_AND_SESSION` on the server.
+    pub fn allows_secret_grants(scope: TargetScope) bool {
+        return switch (scope) {
+            .project, .session => true,
+            .global => false,
+        };
+    }
+
+    pub fn from_wire_layer(layer_id: wire.SettingLayer) ?TargetScope {
+        return switch (layer_id) {
+            .global => .global,
+            .project => .project,
+            .session => .session,
+            .default, .project_shared => null,
+        };
+    }
+};
+
+pub const PolicySwitch = enum(u8) {
+    off,
+    on,
+
+    pub fn parse(text: []const u8) ?PolicySwitch {
+        return std.meta.stringToEnum(PolicySwitch, text);
+    }
+
+    pub fn wire_str(mode: PolicySwitch) []const u8 {
+        return @tagName(mode);
+    }
+
+    pub fn label(mode: PolicySwitch) []const u8 {
+        return switch (mode) {
+            .off => "OFF",
+            .on => "ON",
+        };
+    }
+};
+
+pub const PolicyDefault = enum(u8) {
+    ask,
+    deny,
+
+    pub fn parse(text: []const u8) ?PolicyDefault {
+        return std.meta.stringToEnum(PolicyDefault, text);
+    }
+
+    pub fn wire_str(default: PolicyDefault) []const u8 {
+        return @tagName(default);
+    }
+
+    pub fn label(default: PolicyDefault) []const u8 {
+        return switch (default) {
+            .ask => "Ask",
+            .deny => "Deny",
+        };
+    }
+
+    /// Lower rank is stricter (shared project files may only narrow).
+    fn strictness(default: PolicyDefault) u8 {
+        return switch (default) {
+            .deny => 0,
+            .ask => 1,
+        };
+    }
+};
+
+pub const SimpleRuleList = enum(u8) {
+    allow_dirs,
+    deny_dirs,
+    allow_cmds,
+    deny_cmds,
+    allow_net,
+    deny_net,
+
+    pub fn wire_key(list: SimpleRuleList) []const u8 {
+        return @tagName(list);
+    }
+
+    pub fn label(list: SimpleRuleList) []const u8 {
+        return switch (list) {
+            .allow_dirs => "Allow dirs",
+            .deny_dirs => "Deny dirs",
+            .allow_cmds => "Allow cmds",
+            .deny_cmds => "Deny cmds",
+            .allow_net => "Allow net",
+            .deny_net => "Deny net",
+        };
+    }
+
+    pub fn placeholder(list: SimpleRuleList) []const u8 {
+        return switch (list) {
+            .allow_dirs => "/path/to/dir or src/**",
+            .deny_dirs => "/path/to/secret or ~/.ssh",
+            .allow_cmds => "git status or zig build",
+            .deny_cmds => "rm -rf or curl",
+            .allow_net => "api.example.com or *.github.com",
+            .deny_net => "blocked.example.com",
         };
     }
 };
@@ -86,9 +225,47 @@ pub const SandboxMode = enum(u8) {
 
     pub fn label(mode: SandboxMode) []const u8 {
         return switch (mode) {
-            .on => "On",
-            .off => "Off",
+            .on => "ON",
+            .off => "OFF",
         };
+    }
+};
+
+/// Exact `sandbox_level` words accepted by `server/src/sandbox/level.zig`, in slider order.
+pub const SandboxLevel = enum(u8) {
+    off,
+    floor_state,
+    floor_secrets,
+    floor_startup,
+    open,
+    standard,
+    guarded,
+    locked,
+
+    pub fn parse(text: []const u8) ?SandboxLevel {
+        return std.meta.stringToEnum(SandboxLevel, text);
+    }
+
+    pub fn wire_str(level: SandboxLevel) []const u8 {
+        return @tagName(level);
+    }
+
+    pub fn label(level: SandboxLevel) []const u8 {
+        return switch (level) {
+            .off => "Off",
+            .floor_state => "Floor state",
+            .floor_secrets => "Floor secrets",
+            .floor_startup => "Floor startup",
+            .open => "Open",
+            .standard => "Standard",
+            .guarded => "Guarded",
+            .locked => "Locked",
+        };
+    }
+
+    /// Higher rank is stricter (shared project files may only narrow).
+    fn rank(level: SandboxLevel) u8 {
+        return @backingInt(level);
     }
 };
 
@@ -160,16 +337,39 @@ pub const BashPolicy = enum(u8) {
     }
 };
 
+pub const RuleText = struct {
+    bytes: [RULE_TEXT_BYTES_MAX]u8 = undefined,
+    len: u16 = 0,
+
+    pub fn slice(self: *const RuleText) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    pub fn init(raw: []const u8) ?RuleText {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0 or trimmed.len > RULE_TEXT_BYTES_MAX) return null;
+        var out: RuleText = .{ .len = @intCast(trimmed.len) };
+        @memcpy(out.bytes[0..trimmed.len], trimmed);
+        return out;
+    }
+};
+
 pub const Value = union(enum) {
     inherit,
+    policy_enabled: PolicySwitch,
+    policy_default: PolicyDefault,
     sandbox: SandboxMode,
+    sandbox_level: SandboxLevel,
     net: NetPolicy,
     bash: BashPolicy,
 
     pub fn wire_value(val: Value) wire.Value {
         return switch (val) {
             .inherit => .null,
+            .policy_enabled => |p| .{ .string = p.wire_str() },
+            .policy_default => |d| .{ .string = d.wire_str() },
             .sandbox => |m| .{ .string = m.wire_str() },
+            .sandbox_level => |l| .{ .string = l.wire_str() },
             .net => |p| .{ .string = p.wire_str() },
             .bash => |p| .{ .string = p.wire_str() },
         };
@@ -182,6 +382,24 @@ pub const Edit = union(enum) {
         key: Key,
         value: Value,
     },
+    add_policy_rule: struct {
+        scope: TargetScope,
+        list: SimpleRuleList,
+        text: RuleText,
+    },
+    remove_policy_rule: struct {
+        scope: TargetScope,
+        list: SimpleRuleList,
+        index: u16,
+    },
+    add_net_allow: struct {
+        scope: TargetScope,
+        host: RuleText,
+    },
+    remove_net_allow: struct {
+        scope: TargetScope,
+        index: u16,
+    },
     revoke_grant: struct {
         scope: TargetScope,
         index: u8,
@@ -189,9 +407,15 @@ pub const Edit = union(enum) {
 };
 
 pub const Effective = struct {
-    sandbox: SandboxMode = .on,
+    policy_enabled: PolicySwitch = .off,
+    policy_enabled_from: Layer = .default,
+    policy_default: PolicyDefault = .ask,
+    policy_default_from: Layer = .default,
+    sandbox: SandboxMode = .off,
     sandbox_from: Layer = .default,
-    net: NetPolicy = .on,
+    sandbox_level: SandboxLevel = .standard,
+    sandbox_level_from: Layer = .default,
+    net: NetPolicy = .allowlist,
     net_from: Layer = .default,
     bash: BashPolicy = .all,
     bash_from: Layer = .default,
@@ -251,10 +475,254 @@ pub const GrantList = struct {
     }
 };
 
+/// One scope's `policy` JSON object: 6 editable simple rule lists plus serialized preservation
+/// of any other keys (`rules`, `escalate`, etc.) so writes never drop custom rules.
+pub const PolicyScopeData = struct {
+    lists: std.EnumArray(SimpleRuleList, std.ArrayList([]u8)) = .initFill(.empty),
+    /// Compact JSON object holding non-simple keys (e.g. `{"rules":[...]}`), or null if none.
+    extra_json: ?[]u8 = null,
+    has_raw_rules: bool = false,
+
+    pub fn clear(self: *PolicyScopeData, gpa: Allocator) void {
+        for (std.enums.values(SimpleRuleList)) |kind| {
+            const list = self.lists.getPtr(kind);
+            for (list.items) |item| gpa.free(item);
+            list.clearRetainingCapacity();
+        }
+        if (self.extra_json) |buf| gpa.free(buf);
+        self.extra_json = null;
+        self.has_raw_rules = false;
+    }
+
+    pub fn deinit(self: *PolicyScopeData, gpa: Allocator) void {
+        self.clear(gpa);
+        for (std.enums.values(SimpleRuleList)) |kind| {
+            self.lists.getPtr(kind).deinit(gpa);
+        }
+    }
+
+    pub fn items_of(self: *const PolicyScopeData, kind: SimpleRuleList) []const []u8 {
+        return self.lists.getPtrConst(kind).items;
+    }
+
+    pub fn total_simple_rules(self: *const PolicyScopeData) usize {
+        var total: usize = 0;
+        for (std.enums.values(SimpleRuleList)) |kind| {
+            total += self.lists.getPtrConst(kind).items.len;
+        }
+        return total;
+    }
+
+    pub fn add_item(
+        self: *PolicyScopeData,
+        gpa: Allocator,
+        kind: SimpleRuleList,
+        raw: []const u8,
+    ) Allocator.Error!bool {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return false;
+        const list = self.lists.getPtr(kind);
+        for (list.items) |existing| {
+            if (std.mem.eql(u8, existing, trimmed)) return false;
+        }
+        const copy = try gpa.dupe(u8, trimmed);
+        errdefer gpa.free(copy);
+        try list.append(gpa, copy);
+        return true;
+    }
+
+    pub fn remove_item(
+        self: *PolicyScopeData,
+        gpa: Allocator,
+        kind: SimpleRuleList,
+        index: u16,
+    ) bool {
+        const list = self.lists.getPtr(kind);
+        if (index >= list.items.len) return false;
+        const removed = list.orderedRemove(index);
+        gpa.free(removed);
+        return true;
+    }
+
+    pub fn load_value(self: *PolicyScopeData, gpa: Allocator, val: wire.Value) void {
+        self.clear(gpa);
+        const obj = switch (val) {
+            .object => |o| o,
+            else => return,
+        };
+        var extras: std.json.ObjectMap = .empty;
+        defer extras.deinit(gpa);
+        var it = obj.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (std.meta.stringToEnum(SimpleRuleList, key)) |kind| {
+                if (entry.value_ptr.* == .array) {
+                    for (entry.value_ptr.array.items) |elem| {
+                        if (elem != .string) continue;
+                        _ = self.add_item(gpa, kind, elem.string) catch |err| {
+                            std.log.warn("access: rule load: {s}", .{@errorName(err)});
+                            return;
+                        };
+                    }
+                }
+            } else {
+                const RawKey = enum { rules };
+                if (std.meta.stringToEnum(RawKey, key) == .rules) self.has_raw_rules = true;
+                extras.put(gpa, key, entry.value_ptr.*) catch |err| {
+                    std.log.warn("access: policy extra load failed: {s}", .{@errorName(err)});
+                    return;
+                };
+            }
+        }
+        if (extras.count() > 0) {
+            self.extra_json = std.json.Stringify.valueAlloc(
+                gpa,
+                wire.Value{ .object = extras },
+                .{},
+            ) catch null;
+        }
+    }
+
+    /// Build the wire JSON object for `settings/write` (`key = "policy"`), preserving all
+    /// non-simple keys (`rules`, etc.). Returns `.null` when completely empty.
+    pub fn build_wire_value(
+        self: *const PolicyScopeData,
+        arena: Allocator,
+    ) Allocator.Error!wire.Value {
+        var obj: std.json.ObjectMap = .empty;
+        if (self.extra_json) |raw_json| {
+            const parsed = std.json.parseFromSliceLeaky(
+                wire.Value,
+                arena,
+                raw_json,
+                .{},
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (parsed) |val| {
+                if (val == .object) {
+                    var it = val.object.iterator();
+                    while (it.next()) |entry| {
+                        const key_name = entry.key_ptr.*;
+                        if (std.meta.stringToEnum(SimpleRuleList, key_name) != null) continue;
+                        try obj.put(arena, try arena.dupe(u8, key_name), entry.value_ptr.*);
+                    }
+                }
+            }
+        }
+        for (std.enums.values(SimpleRuleList)) |kind| {
+            const items = self.lists.getPtrConst(kind).items;
+            if (items.len == 0) continue;
+            var arr = std.json.Array.init(arena);
+            for (items) |item| {
+                try arr.append(.{ .string = try arena.dupe(u8, item) });
+            }
+            try obj.put(arena, kind.wire_key(), .{ .array = arr });
+        }
+        if (obj.count() == 0) return .null;
+        return .{ .object = obj };
+    }
+};
+
+/// One scope's `net_allow` host list (`global` or `project`).
+pub const HostList = struct {
+    items: std.ArrayList([]u8) = .empty,
+
+    pub fn clear(self: *HostList, gpa: Allocator) void {
+        for (self.items.items) |host| gpa.free(host);
+        self.items.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *HostList, gpa: Allocator) void {
+        self.clear(gpa);
+        self.items.deinit(gpa);
+    }
+
+    pub fn add(self: *HostList, gpa: Allocator, raw: []const u8) Allocator.Error!bool {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return false;
+        for (self.items.items) |existing| {
+            if (std.mem.eql(u8, existing, trimmed)) return false;
+        }
+        const copy = try gpa.dupe(u8, trimmed);
+        errdefer gpa.free(copy);
+        try self.items.append(gpa, copy);
+        return true;
+    }
+
+    pub fn remove_at(self: *HostList, gpa: Allocator, index: u16) bool {
+        if (index >= self.items.items.len) return false;
+        const removed = self.items.orderedRemove(index);
+        gpa.free(removed);
+        return true;
+    }
+
+    pub fn load_value(self: *HostList, gpa: Allocator, val: wire.Value) void {
+        self.clear(gpa);
+        const arr = switch (val) {
+            .array => |a| a,
+            else => return,
+        };
+        for (arr.items) |elem| {
+            if (elem != .string) continue;
+            _ = self.add(gpa, elem.string) catch |err| {
+                std.log.warn("access: net_allow load failed: {s}", .{@errorName(err)});
+                return;
+            };
+        }
+    }
+
+    pub fn build_wire_value(self: *const HostList, arena: Allocator) Allocator.Error!wire.Value {
+        if (self.items.items.len == 0) return .null;
+        var arr = std.json.Array.init(arena);
+        for (self.items.items) |host| {
+            try arr.append(.{ .string = try arena.dupe(u8, host) });
+        }
+        return .{ .array = arr };
+    }
+};
+
+selected_scope: TargetScope = .global,
+selected_rule_list: SimpleRuleList = .allow_dirs,
+policy_input_bytes: [RULE_TEXT_BYTES_MAX]u8 = @splat(0),
+policy_input_len: u16 = 0,
+net_allow_input_bytes: [RULE_TEXT_BYTES_MAX]u8 = @splat(0),
+net_allow_input_len: u16 = 0,
+
+policy_enabled_layers: std.EnumArray(Layer, ?PolicySwitch) = .initFill(null),
+policy_default_layers: std.EnumArray(Layer, ?PolicyDefault) = .initFill(null),
 sandbox_layers: std.EnumArray(Layer, ?SandboxMode) = .initFill(null),
+sandbox_level_layers: std.EnumArray(Layer, ?SandboxLevel) = .initFill(null),
 net_layers: std.EnumArray(Layer, ?NetPolicy) = .initFill(null),
 bash_layers: std.EnumArray(Layer, ?BashPolicy) = .initFill(null),
+policy_scopes: std.EnumArray(TargetScope, PolicyScopeData) = .initFill(.{}),
+net_allow_scopes: std.EnumArray(TargetScope, HostList) = .initFill(.{}),
 grants: std.EnumArray(TargetScope, GrantList) = .initFill(.{}),
+
+pub fn deinit(self: *SandboxView, gpa: Allocator) void {
+    for (std.enums.values(TargetScope)) |scope| {
+        self.policy_scopes.getPtr(scope).deinit(gpa);
+        self.net_allow_scopes.getPtr(scope).deinit(gpa);
+    }
+}
+
+/// Clears cached server settings (scalar layers, policy rules, allowed hosts, and grants).
+/// Call on session switch and before applying a full `settings/read` snapshot because omitted
+/// keys mean unset in every layer.
+pub fn clear_settings(self: *SandboxView, gpa: Allocator) void {
+    self.policy_enabled_layers = .initFill(null);
+    self.policy_default_layers = .initFill(null);
+    self.sandbox_layers = .initFill(null);
+    self.sandbox_level_layers = .initFill(null);
+    self.net_layers = .initFill(null);
+    self.bash_layers = .initFill(null);
+    for (std.enums.values(TargetScope)) |scope| {
+        self.policy_scopes.getPtr(scope).clear(gpa);
+        self.net_allow_scopes.getPtr(scope).clear(gpa);
+        self.grants.getPtr(scope).clear();
+    }
+}
 
 /// Parse `/ymir-sandbox on|off` typed in the composer.
 pub fn parse_command(text: []const u8) CommandResult {
@@ -268,7 +736,7 @@ pub fn parse_command(text: []const u8) CommandResult {
     return .{ .set = mode };
 }
 
-/// Name the layer that supplied a value (src/i18n/i18n.odin set_layer_*).
+/// Name the layer that supplied a value.
 pub fn layer_name(layer: Layer) []const u8 {
     return switch (layer) {
         .default => "the default",
@@ -279,45 +747,96 @@ pub fn layer_name(layer: Layer) []const u8 {
     };
 }
 
-/// Read sandbox values, full layer chains, and secret grants from a host `SettingValue`.
-pub fn take_setting(self: *SandboxView, setting: wire.SettingValue) void {
-    const Known = enum { sandbox, sandbox_net, sandbox_bash, secret_grants };
+/// Read policy, sandbox, net_allow, and secret grants (with full layer chains) from `SettingValue`.
+pub fn take_setting(self: *SandboxView, gpa: Allocator, setting: wire.SettingValue) void {
+    const Known = enum {
+        policy_enabled,
+        policy_default,
+        policy,
+        sandbox,
+        sandbox_level,
+        sandbox_net,
+        net_allow,
+        sandbox_bash,
+        secret_grants,
+    };
     const which = std.meta.stringToEnum(Known, setting.key) orelse return;
     switch (which) {
-        .sandbox => {
+        .policy_enabled => load_scalar_layers(
+            PolicySwitch,
+            &self.policy_enabled_layers,
+            setting,
+            parse_policy_switch_val,
+        ),
+        .policy_default => load_scalar_layers(
+            PolicyDefault,
+            &self.policy_default_layers,
+            setting,
+            parse_policy_default_val,
+        ),
+        .sandbox => load_scalar_layers(
+            SandboxMode,
+            &self.sandbox_layers,
+            setting,
+            parse_sandbox_val,
+        ),
+        .sandbox_level => load_scalar_layers(
+            SandboxLevel,
+            &self.sandbox_level_layers,
+            setting,
+            parse_sandbox_level_val,
+        ),
+        .sandbox_net => load_scalar_layers(
+            NetPolicy,
+            &self.net_layers,
+            setting,
+            parse_net_val,
+        ),
+        .sandbox_bash => load_scalar_layers(
+            BashPolicy,
+            &self.bash_layers,
+            setting,
+            parse_bash_val,
+        ),
+        .policy => {
             if (setting.chain.len > 0) {
-                self.sandbox_layers = .initFill(null);
+                for (std.enums.values(TargetScope)) |scope| {
+                    self.policy_scopes.getPtr(scope).clear(gpa);
+                }
                 for (setting.chain) |entry| {
                     if (entry.refused) continue;
-                    const layer = Layer.from_wire(entry.scope);
-                    self.sandbox_layers.set(layer, parse_sandbox_val(entry.value));
+                    const scope = TargetScope.from_wire_layer(entry.scope) orelse continue;
+                    self.policy_scopes.getPtr(scope).load_value(gpa, entry.value);
                 }
-            } else if (setting.scope) |scope| {
-                self.sandbox_layers.set(Layer.from_wire(scope), parse_sandbox_val(setting.value));
+            } else if (setting.scope) |wire_scope| {
+                if (TargetScope.from_wire_layer(wire_scope)) |scope| {
+                    self.policy_scopes.getPtr(scope).load_value(gpa, setting.value);
+                }
+            } else if (setting.value == .null) {
+                for (std.enums.values(TargetScope)) |scope| {
+                    self.policy_scopes.getPtr(scope).clear(gpa);
+                }
             }
         },
-        .sandbox_net => {
+        .net_allow => {
             if (setting.chain.len > 0) {
-                self.net_layers = .initFill(null);
+                self.net_allow_scopes.getPtr(.global).clear(gpa);
+                self.net_allow_scopes.getPtr(.project).clear(gpa);
                 for (setting.chain) |entry| {
                     if (entry.refused) continue;
-                    const layer = Layer.from_wire(entry.scope);
-                    self.net_layers.set(layer, parse_net_val(entry.value));
+                    const scope = TargetScope.from_wire_layer(entry.scope) orelse continue;
+                    if (!scope.allows_net_allow()) continue;
+                    self.net_allow_scopes.getPtr(scope).load_value(gpa, entry.value);
                 }
-            } else if (setting.scope) |scope| {
-                self.net_layers.set(Layer.from_wire(scope), parse_net_val(setting.value));
-            }
-        },
-        .sandbox_bash => {
-            if (setting.chain.len > 0) {
-                self.bash_layers = .initFill(null);
-                for (setting.chain) |entry| {
-                    if (entry.refused) continue;
-                    const layer = Layer.from_wire(entry.scope);
-                    self.bash_layers.set(layer, parse_bash_val(entry.value));
+            } else if (setting.scope) |wire_scope| {
+                if (TargetScope.from_wire_layer(wire_scope)) |scope| {
+                    if (scope.allows_net_allow()) {
+                        self.net_allow_scopes.getPtr(scope).load_value(gpa, setting.value);
+                    }
                 }
-            } else if (setting.scope) |scope| {
-                self.bash_layers.set(Layer.from_wire(scope), parse_bash_val(setting.value));
+            } else if (setting.value == .null) {
+                self.net_allow_scopes.getPtr(.global).clear(gpa);
+                self.net_allow_scopes.getPtr(.project).clear(gpa);
             }
         },
         .secret_grants => {
@@ -349,7 +868,24 @@ pub fn take_setting(self: *SandboxView, setting: wire.SettingValue) void {
     }
 }
 
-/// Update one scoped layer locally right after a successful `settings/write`.
+fn load_scalar_layers(
+    comptime T: type,
+    target: *std.EnumArray(Layer, ?T),
+    setting: wire.SettingValue,
+    parse_fn: fn (wire.Value) ?T,
+) void {
+    if (setting.chain.len > 0) {
+        target.* = .initFill(null);
+        for (setting.chain) |entry| {
+            if (entry.refused) continue;
+            target.set(Layer.from_wire(entry.scope), parse_fn(entry.value));
+        }
+    } else if (setting.scope) |scope| {
+        target.set(Layer.from_wire(scope), parse_fn(setting.value));
+    }
+}
+
+/// Update one scoped scalar layer locally right after a successful `settings/write`.
 pub fn apply_write(
     self: *SandboxView,
     scope: TargetScope,
@@ -358,8 +894,20 @@ pub fn apply_write(
 ) void {
     const layer = scope.layer();
     switch (key) {
+        .policy_enabled => self.policy_enabled_layers.set(layer, switch (value) {
+            .policy_enabled => |p| p,
+            else => null,
+        }),
+        .policy_default => self.policy_default_layers.set(layer, switch (value) {
+            .policy_default => |d| d,
+            else => null,
+        }),
         .sandbox => self.sandbox_layers.set(layer, switch (value) {
             .sandbox => |m| m,
+            else => null,
+        }),
+        .sandbox_level => self.sandbox_level_layers.set(layer, switch (value) {
+            .sandbox_level => |l| l,
             else => null,
         }),
         .sandbox_net => self.net_layers.set(layer, switch (value) {
@@ -373,14 +921,83 @@ pub fn apply_write(
     }
 }
 
+pub fn apply_policy_add(
+    self: *SandboxView,
+    gpa: Allocator,
+    scope: TargetScope,
+    list: SimpleRuleList,
+    text: []const u8,
+) Allocator.Error!bool {
+    return self.policy_scopes.getPtr(scope).add_item(gpa, list, text);
+}
+
+pub fn apply_policy_remove(
+    self: *SandboxView,
+    gpa: Allocator,
+    scope: TargetScope,
+    list: SimpleRuleList,
+    index: u16,
+) bool {
+    return self.policy_scopes.getPtr(scope).remove_item(gpa, list, index);
+}
+
+pub fn build_policy_value(
+    self: *const SandboxView,
+    arena: Allocator,
+    scope: TargetScope,
+) Allocator.Error!wire.Value {
+    return self.policy_scopes.getPtrConst(scope).build_wire_value(arena);
+}
+
+pub fn apply_net_allow_add(
+    self: *SandboxView,
+    gpa: Allocator,
+    scope: TargetScope,
+    host: []const u8,
+) Allocator.Error!bool {
+    if (!scope.allows_net_allow()) return false;
+    return self.net_allow_scopes.getPtr(scope).add(gpa, host);
+}
+
+pub fn apply_net_allow_remove(
+    self: *SandboxView,
+    gpa: Allocator,
+    scope: TargetScope,
+    index: u16,
+) bool {
+    if (!scope.allows_net_allow()) return false;
+    return self.net_allow_scopes.getPtr(scope).remove_at(gpa, index);
+}
+
+pub fn build_net_allow_value(
+    self: *const SandboxView,
+    arena: Allocator,
+    scope: TargetScope,
+) Allocator.Error!wire.Value {
+    std.debug.assert(scope.allows_net_allow());
+    return self.net_allow_scopes.getPtrConst(scope).build_wire_value(arena);
+}
+
 /// Combine default -> global -> project_shared (narrowing only) -> project -> session.
 pub fn combine_layers(self: *const SandboxView) Effective {
     var eff: Effective = .{};
 
     // 1. Default layer
+    if (self.policy_enabled_layers.get(.default)) |v| {
+        eff.policy_enabled = v;
+        eff.policy_enabled_from = .default;
+    }
+    if (self.policy_default_layers.get(.default)) |v| {
+        eff.policy_default = v;
+        eff.policy_default_from = .default;
+    }
     if (self.sandbox_layers.get(.default)) |v| {
         eff.sandbox = v;
         eff.sandbox_from = .default;
+    }
+    if (self.sandbox_level_layers.get(.default)) |v| {
+        eff.sandbox_level = v;
+        eff.sandbox_level_from = .default;
     }
     if (self.net_layers.get(.default)) |v| {
         eff.net = v;
@@ -392,9 +1009,21 @@ pub fn combine_layers(self: *const SandboxView) Effective {
     }
 
     // 2. Global layer
+    if (self.policy_enabled_layers.get(.global)) |v| {
+        eff.policy_enabled = v;
+        eff.policy_enabled_from = .global;
+    }
+    if (self.policy_default_layers.get(.global)) |v| {
+        eff.policy_default = v;
+        eff.policy_default_from = .global;
+    }
     if (self.sandbox_layers.get(.global)) |v| {
         eff.sandbox = v;
         eff.sandbox_from = .global;
+    }
+    if (self.sandbox_level_layers.get(.global)) |v| {
+        eff.sandbox_level = v;
+        eff.sandbox_level_from = .global;
     }
     if (self.net_layers.get(.global)) |v| {
         eff.net = v;
@@ -405,11 +1034,29 @@ pub fn combine_layers(self: *const SandboxView) Effective {
         eff.bash_from = .global;
     }
 
-    // 3. Shared project layer: may only narrow (turn sandbox on, tighten net/bash).
+    // 3. Shared project layer: may only narrow.
+    if (self.policy_enabled_layers.get(.project_shared)) |v| {
+        if (v == .on and eff.policy_enabled == .off) {
+            eff.policy_enabled = .on;
+            eff.policy_enabled_from = .project_shared;
+        }
+    }
+    if (self.policy_default_layers.get(.project_shared)) |v| {
+        if (v.strictness() < eff.policy_default.strictness()) {
+            eff.policy_default = v;
+            eff.policy_default_from = .project_shared;
+        }
+    }
     if (self.sandbox_layers.get(.project_shared)) |v| {
         if (v == .on and eff.sandbox == .off) {
             eff.sandbox = .on;
             eff.sandbox_from = .project_shared;
+        }
+    }
+    if (self.sandbox_level_layers.get(.project_shared)) |v| {
+        if (v.rank() > eff.sandbox_level.rank()) {
+            eff.sandbox_level = v;
+            eff.sandbox_level_from = .project_shared;
         }
     }
     if (self.net_layers.get(.project_shared)) |v| {
@@ -426,9 +1073,21 @@ pub fn combine_layers(self: *const SandboxView) Effective {
     }
 
     // 4. Local project layer
+    if (self.policy_enabled_layers.get(.project)) |v| {
+        eff.policy_enabled = v;
+        eff.policy_enabled_from = .project;
+    }
+    if (self.policy_default_layers.get(.project)) |v| {
+        eff.policy_default = v;
+        eff.policy_default_from = .project;
+    }
     if (self.sandbox_layers.get(.project)) |v| {
         eff.sandbox = v;
         eff.sandbox_from = .project;
+    }
+    if (self.sandbox_level_layers.get(.project)) |v| {
+        eff.sandbox_level = v;
+        eff.sandbox_level_from = .project;
     }
     if (self.net_layers.get(.project)) |v| {
         eff.net = v;
@@ -440,9 +1099,21 @@ pub fn combine_layers(self: *const SandboxView) Effective {
     }
 
     // 5. Session layer
+    if (self.policy_enabled_layers.get(.session)) |v| {
+        eff.policy_enabled = v;
+        eff.policy_enabled_from = .session;
+    }
+    if (self.policy_default_layers.get(.session)) |v| {
+        eff.policy_default = v;
+        eff.policy_default_from = .session;
+    }
     if (self.sandbox_layers.get(.session)) |v| {
         eff.sandbox = v;
         eff.sandbox_from = .session;
+    }
+    if (self.sandbox_level_layers.get(.session)) |v| {
+        eff.sandbox_level = v;
+        eff.sandbox_level_from = .session;
     }
     if (self.net_layers.get(.session)) |v| {
         eff.net = v;
@@ -456,190 +1127,566 @@ pub fn combine_layers(self: *const SandboxView) Effective {
     return eff;
 }
 
-/// Draw the project and session sandbox controls, effective attribution lines, and secret grants.
+/// Format the concise effective status banner shown at the top of Access settings.
+pub fn format_effective_banner(eff: Effective, buf: []u8) []const u8 {
+    if (eff.policy_enabled == .off and eff.sandbox == .off) {
+        return std.mem.print(
+            buf,
+            "Effective: Policy OFF · OS Sandbox OFF (fast default)",
+            .{},
+        ) catch "Effective: Policy OFF · OS Sandbox OFF (fast default)";
+    }
+    var pol_buf: [96]u8 = undefined;
+    const pol_part = if (eff.policy_enabled == .on)
+        std.mem.print(
+            &pol_buf,
+            "Policy ON ({s}, from {s})",
+            .{ eff.policy_default.wire_str(), layer_name(eff.policy_enabled_from) },
+        ) catch "Policy ON"
+    else
+        "Policy OFF";
+
+    var sb_buf: [128]u8 = undefined;
+    const sb_part = if (eff.sandbox == .on)
+        std.mem.print(
+            &sb_buf,
+            "OS Sandbox ON ({s}, net {s}, from {s})",
+            .{
+                eff.sandbox_level.wire_str(),
+                eff.net.wire_str(),
+                layer_name(eff.sandbox_from),
+            },
+        ) catch "OS Sandbox ON"
+    else
+        "OS Sandbox OFF";
+
+    return std.mem.print(buf, "Effective: {s} · {s}", .{ pol_part, sb_part }) catch
+        "Effective: custom access";
+}
+
+/// Draw the decoupled Policy + OS Sandbox Access view with Global / Project / Session scopes.
 pub fn draw(
-    self: *const SandboxView,
+    self: *SandboxView,
     ctx: *Context,
     has_project: bool,
     has_session: bool,
 ) Error!?Edit {
     var edit: ?Edit = null;
-    const layer_note = "The session's choice wins over the project's, the project's over " ++
-        "the global one. A change reaches the agent's next command; commands already running " ++
-        "keep the sandbox they started with";
+    const eff = self.combine_layers();
 
-    const scopes = [_]TargetScope{ .project, .session };
-    for (scopes) |scope| {
-        if (scope == .project and !has_project) continue;
-        if (scope == .session and !has_session) continue;
-        const layer = scope.layer();
+    // Ensure selected scope is available.
+    if (self.selected_scope == .session and !has_session) {
+        self.selected_scope = if (has_project) .project else .global;
+    }
+    if (self.selected_scope == .project and !has_project) {
+        self.selected_scope = .global;
+    }
 
-        // OS sandbox
-        {
-            const title = switch (scope) {
-                .project => "OS sandbox for this project",
-                .session => "OS sandbox for this session",
-            };
-            const cur = self.sandbox_layers.get(layer);
-            const at: u32 = if (cur) |m| switch (m) {
-                .on => 1,
-                .off => 2,
-            } else 0;
-            const opts = [_][]const u8{ "Inherit", "On", "Off" };
-            const row = try SettingsRow.new(title)
-                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 0 })
-                .description(layer_note)
-                .dirty(at != 0)
-                .begin(ctx, @src());
-            defer SettingsRow.end(ctx);
-            if (row.reset and edit == null) {
-                edit = .{ .set = .{ .scope = scope, .key = .sandbox, .value = .inherit } };
-            }
-            const tag = switch (scope) {
-                .project => "sandbox_0_0",
-                .session => "sandbox_1_0",
-            };
-            var picked = at;
-            if (try ymui.Segmented.new(&picked, &opts)
-                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 0 })
-                .tag(tag)
-                .show(ctx, @src()) and picked != at and edit == null)
-            {
-                const val: Value = switch (picked) {
-                    0 => .inherit,
-                    1 => .{ .sandbox = .on },
-                    else => .{ .sandbox = .off },
-                };
-                edit = .{ .set = .{ .scope = scope, .key = .sandbox, .value = val } };
-            }
+    // 0. Effective summary banner
+    {
+        var banner_buf: [256]u8 = undefined;
+        const banner_text = format_effective_banner(eff, &banner_buf);
+        const active_any = eff.policy_enabled == .on or eff.sandbox == .on;
+        var tree = elements.open(ctx);
+        defer tree.close();
+        try tree.lower(
+            ctx,
+            div()
+                .at(@src())
+                .tag("access_effective_banner")
+                .w(.grow)
+                .px(.md)
+                .py(.sm)
+                .bg(.surface)
+                .border(.thin)
+                .border_color(if (active_any) .accent else .border)
+                .rounded(.round)
+                .child(elements.text(banner_text)
+                .text_role(.small)
+                .text_color(if (active_any) .text else .muted)),
+        );
+    }
+
+    // Scope selector: Global / Project / Session
+    {
+        var scopes_buf: [3]TargetScope = undefined;
+        var labels_buf: [3][]const u8 = undefined;
+        var count: usize = 0;
+        scopes_buf[count] = .global;
+        labels_buf[count] = TargetScope.global.label();
+        count += 1;
+        if (has_project) {
+            scopes_buf[count] = .project;
+            labels_buf[count] = TargetScope.project.label();
+            count += 1;
         }
-
-        // Sandbox network
-        {
-            const title = switch (scope) {
-                .project => "Sandbox network for this project",
-                .session => "Sandbox network for this session",
-            };
-            const cur = self.net_layers.get(layer);
-            const has_allowlist = cur == .allowlist;
-            const at: u32 = if (cur) |p| switch (p) {
-                .on => 1,
-                .off => 2,
-                .localhost => 3,
-                .allowlist => 4,
-            } else 0;
-            const opts_4 = [_][]const u8{ "Inherit", "On", "Off", "Localhost" };
-            const opts_5 = [_][]const u8{ "Inherit", "On", "Off", "Localhost", "Allowlist" };
-            const opts: []const []const u8 = if (has_allowlist) &opts_5 else &opts_4;
-            const row = try SettingsRow.new(title)
-                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 1 })
-                .dirty(at != 0)
-                .begin(ctx, @src());
-            defer SettingsRow.end(ctx);
-            if (row.reset and edit == null) {
-                edit = .{ .set = .{ .scope = scope, .key = .sandbox_net, .value = .inherit } };
-            }
-            const tag = switch (scope) {
-                .project => "sandbox_0_1",
-                .session => "sandbox_1_1",
-            };
-            var picked = at;
-            if (try ymui.Segmented.new(&picked, opts)
-                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 1 })
-                .tag(tag)
-                .show(ctx, @src()) and picked != at and edit == null)
-            {
-                const val: Value = switch (picked) {
-                    0 => .inherit,
-                    1 => .{ .net = .on },
-                    2 => .{ .net = .off },
-                    3 => .{ .net = .localhost },
-                    else => .{ .net = .allowlist },
-                };
-                edit = .{ .set = .{ .scope = scope, .key = .sandbox_net, .value = val } };
-            }
+        if (has_session) {
+            scopes_buf[count] = .session;
+            labels_buf[count] = TargetScope.session.label();
+            count += 1;
         }
-
-        // Sandbox bash
+        var picked: u32 = 0;
+        for (scopes_buf[0..count], 0..) |s, idx| {
+            if (s == self.selected_scope) picked = @intCast(idx);
+        }
+        var desc_buf: [160]u8 = undefined;
+        const scope_desc = std.mem.print(
+            &desc_buf,
+            "Editing {s} ({s}). Session overrides Project; Project overrides Global.",
+            .{ self.selected_scope.label(), self.selected_scope.storage_label() },
+        ) catch self.selected_scope.storage_label();
+        _ = try SettingsRow.new("Configuration scope")
+            .description(scope_desc)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (try ymui.Segmented.new(&picked, labels_buf[0..count])
+            .tag("access_scope_selector")
+            .show(ctx, @src()))
         {
-            const title = switch (scope) {
-                .project => "Bash without asking for this project",
-                .session => "Bash without asking for this session",
-            };
-            const cur = self.bash_layers.get(layer);
-            const at: u32 = if (cur) |p| switch (p) {
-                .ask => 1,
-                .read => 2,
-                .all => 3,
-            } else 0;
-            const opts = [_][]const u8{ "Inherit", "Ask", "Read-only", "All" };
-            const row = try SettingsRow.new(title)
-                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 2 })
-                .dirty(at != 0)
-                .begin(ctx, @src());
-            defer SettingsRow.end(ctx);
-            if (row.reset and edit == null) {
-                edit = .{ .set = .{ .scope = scope, .key = .sandbox_bash, .value = .inherit } };
-            }
-            const tag = switch (scope) {
-                .project => "sandbox_0_2",
-                .session => "sandbox_1_2",
-            };
-            var picked = at;
-            if (try ymui.Segmented.new(&picked, &opts)
-                .key(.{ .number = @as(u64, @backingInt(scope)) * 4 + 2 })
-                .tag(tag)
-                .show(ctx, @src()) and picked != at and edit == null)
-            {
-                const val: Value = switch (picked) {
-                    0 => .inherit,
-                    1 => .{ .bash = .ask },
-                    2 => .{ .bash = .read },
-                    else => .{ .bash = .all },
-                };
-                edit = .{ .set = .{ .scope = scope, .key = .sandbox_bash, .value = val } };
+            if (picked < count) {
+                self.selected_scope = scopes_buf[picked];
+                ctx.refresh(@src());
             }
         }
     }
 
-    // Effective summary with layer attribution
-    const eff = self.combine_layers();
-    var eff_buf: [256]u8 = undefined;
-    const eff_line = std.mem.print(
-        &eff_buf,
-        "Now: sandbox {s} (from {s}), network {s} (from {s})",
-        .{
-            eff.sandbox.label(),
-            layer_name(eff.sandbox_from),
-            eff.net.wire_str(),
-            layer_name(eff.net_from),
-        },
-    ) catch "";
-    _ = try ymui.label(ctx, @src(), eff_line, .{
-        .tag = "sandbox_effective",
-        .role = .small,
-        .color = .muted,
-    });
-    var bash_buf: [160]u8 = undefined;
-    const bash_line = std.mem.print(
-        &bash_buf,
-        "Bash without asking: {s} (from {s})",
-        .{ eff.bash.wire_str(), layer_name(eff.bash_from) },
-    ) catch "";
-    _ = try ymui.label(ctx, @src(), bash_line, .{
-        .tag = "sandbox_bash_effective",
-        .role = .small,
-        .color = .muted,
-    });
+    const scope = self.selected_scope;
+    const layer = scope.layer();
 
-    // Secret grants (each revocable)
+    // 1. Policy (Agent rules) card/section — default OFF
+    try SectionHeader.new("Policy (Agent rules)").tag("access_policy_section").show(ctx, @src());
+    {
+        const cur = self.policy_enabled_layers.get(layer);
+        const at: u32 = if (cur) |p| switch (p) {
+            .off => 1,
+            .on => 2,
+        } else 0;
+        var desc_buf: [160]u8 = undefined;
+        const desc = std.mem.print(
+            &desc_buf,
+            "Evaluate policy rules on tool calls (off by default). Effective: {s} (from {s}).",
+            .{ eff.policy_enabled.label(), layer_name(eff.policy_enabled_from) },
+        ) catch "Evaluate policy rules on tool calls (off by default).";
+        const row = try SettingsRow.new("Policy gate")
+            .key(.{ .number = 10 })
+            .description(desc)
+            .dirty(at != 0)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (row.reset and edit == null) {
+            edit = .{ .set = .{ .scope = scope, .key = .policy_enabled, .value = .inherit } };
+        }
+        const opts = [_][]const u8{ "Inherit", "Off", "On" };
+        var picked = at;
+        if (try ymui.Segmented.new(&picked, &opts)
+            .key(.{ .number = 10 })
+            .tag("access_policy_enabled")
+            .show(ctx, @src()) and picked != at and edit == null)
+        {
+            const val: Value = switch (picked) {
+                0 => .inherit,
+                1 => .{ .policy_enabled = .off },
+                else => .{ .policy_enabled = .on },
+            };
+            edit = .{ .set = .{ .scope = scope, .key = .policy_enabled, .value = val } };
+        }
+    }
+    {
+        const cur = self.policy_default_layers.get(layer);
+        const at: u32 = if (cur) |d| switch (d) {
+            .ask => 1,
+            .deny => 2,
+        } else 0;
+        var desc_buf: [180]u8 = undefined;
+        const active_hint = if (eff.policy_enabled == .on) "Active" else "Used when Policy is ON";
+        const desc = std.mem.print(
+            &desc_buf,
+            "Fallback when no rule matches ({s}). Effective: {s} (from {s}).",
+            .{ active_hint, eff.policy_default.wire_str(), layer_name(eff.policy_default_from) },
+        ) catch "Fallback decision when no rule matches.";
+        const row = try SettingsRow.new("Policy default")
+            .key(.{ .number = 11 })
+            .description(desc)
+            .dirty(at != 0)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (row.reset and edit == null) {
+            edit = .{ .set = .{ .scope = scope, .key = .policy_default, .value = .inherit } };
+        }
+        const opts = [_][]const u8{ "Inherit", "Ask", "Deny" };
+        var picked = at;
+        if (try ymui.Segmented.new(&picked, &opts)
+            .key(.{ .number = 11 })
+            .tag("access_policy_default")
+            .show(ctx, @src()) and picked != at and edit == null)
+        {
+            const val: Value = switch (picked) {
+                0 => .inherit,
+                1 => .{ .policy_default = .ask },
+                else => .{ .policy_default = .deny },
+            };
+            edit = .{ .set = .{ .scope = scope, .key = .policy_default, .value = val } };
+        }
+    }
+
+    // Simple policy rule lists for the selected scope
+    {
+        const policy_data = self.policy_scopes.getPtrConst(scope);
+        var list_labels: [6][]const u8 = undefined;
+        for (std.enums.values(SimpleRuleList), 0..) |kind, idx| {
+            list_labels[idx] = kind.label();
+        }
+        var rule_desc_buf: [192]u8 = undefined;
+        const rule_desc = std.mem.print(
+            &rule_desc_buf,
+            "Add simple allow/deny rules to {s} policy (preserves any existing custom rules).",
+            .{scope.label()},
+        ) catch "Add simple allow/deny rules to policy.";
+        _ = try SettingsRow.new("Policy rules")
+            .key(.{ .number = 12 })
+            .description(rule_desc)
+            .control_below(true)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+
+        const controls_row = try elements.open(ctx).begin_and_close(
+            ctx,
+            div().at(@src()).w(.grow).gap(.sm).items_center(),
+        );
+        defer controls_row.end(ctx);
+
+        var list_idx: u32 = @backingInt(self.selected_rule_list);
+        if ((try Select.new(&list_idx, &list_labels)
+            .tag("access_policy_list_kind")
+            .width(controls.px(ctx, 130, 14))
+            .tab_navigates(true)
+            .show(ctx, @src())).changed)
+        {
+            self.selected_rule_list = @fromBackingInt(@as(u8, @intCast(list_idx)));
+            ctx.refresh(@src());
+        }
+
+        var input_buf: ymui.TextField.TextBuffer = .{
+            .bytes = &self.policy_input_bytes,
+            .len = self.policy_input_len,
+        };
+        const input = try ymui.TextField.new(.none)
+            .value(&input_buf)
+            .tag("access_policy_rule_input")
+            .label("Policy rule entry")
+            .placeholder(self.selected_rule_list.placeholder())
+            .enter(.submit)
+            .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+            .show(ctx, @src());
+        self.policy_input_len = @intCast(input_buf.len);
+        const trimmed = std.mem.trim(u8, input_buf.text(), " \t\r\n");
+        const add_click = try ymui.Button.wide(ctx, @src(), "Add", .{
+            .tag = "access_policy_rule_add",
+            .disabled = trimmed.len == 0,
+        });
+        if (trimmed.len > 0 and (add_click or input.submitted) and edit == null) {
+            if (RuleText.init(trimmed)) |rule_text| {
+                edit = .{ .add_policy_rule = .{
+                    .scope = scope,
+                    .list = self.selected_rule_list,
+                    .text = rule_text,
+                } };
+                self.policy_input_len = 0;
+                ctx.refresh(@src());
+            }
+        }
+
+        if (policy_data.has_raw_rules) {
+            try controls.note(
+                ctx,
+                @src(),
+                "Custom raw `rules` entries exist in this scope and are preserved on write.",
+                .{ .tag = "access_policy_raw_preserved" },
+            );
+        }
+    }
+    // Render existing simple rule entries for the selected scope
+    {
+        const policy_data = self.policy_scopes.getPtrConst(scope);
+        for (std.enums.values(SimpleRuleList)) |kind| {
+            const items = policy_data.items_of(kind);
+            for (items, 0..) |item, idx| {
+                var title_buf: [RULE_TEXT_BYTES_MAX + 24]u8 = undefined;
+                const title = std.mem.print(
+                    &title_buf,
+                    "{s}: {s}",
+                    .{ kind.label(), item },
+                ) catch item;
+                const key_num: u64 = 10_000 + @as(u64, @backingInt(kind)) * 10_000 + idx;
+                _ = try SettingsRow.new(title)
+                    .key(.{ .number = key_num })
+                    .begin(ctx, @src());
+                defer SettingsRow.end(ctx);
+                var tag_buf: [48]u8 = undefined;
+                const tag = std.mem.print(
+                    &tag_buf,
+                    "access_policy_rm_{s}_{d}",
+                    .{ kind.wire_key(), idx },
+                ) catch "access_policy_rm";
+                if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+                    .key = .{ .number = key_num },
+                    .tag = tag,
+                    .variant = .secondary,
+                }) and edit == null) {
+                    edit = .{ .remove_policy_rule = .{
+                        .scope = scope,
+                        .list = kind,
+                        .index = @intCast(idx),
+                    } };
+                }
+            }
+        }
+    }
+
+    // 2. OS Sandbox (Shell isolation) card/section — default OFF
+    try SectionHeader.new("OS Sandbox (Shell isolation)")
+        .tag("access_sandbox_section")
+        .show(ctx, @src());
+    {
+        const cur = self.sandbox_layers.get(layer);
+        const at: u32 = if (cur) |m| switch (m) {
+            .off => 1,
+            .on => 2,
+        } else 0;
+        var desc_buf: [160]u8 = undefined;
+        const desc = std.mem.print(
+            &desc_buf,
+            "Isolate agent shells at the OS level (off by default). Effective: {s} (from {s}).",
+            .{ eff.sandbox.label(), layer_name(eff.sandbox_from) },
+        ) catch "Isolate agent shells at the OS level (off by default).";
+        const row = try SettingsRow.new("OS sandbox")
+            .key(.{ .number = 20 })
+            .description(desc)
+            .dirty(at != 0)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (row.reset and edit == null) {
+            edit = .{ .set = .{ .scope = scope, .key = .sandbox, .value = .inherit } };
+        }
+        const opts = [_][]const u8{ "Inherit", "Off", "On" };
+        var picked = at;
+        if (try ymui.Segmented.new(&picked, &opts)
+            .key(.{ .number = 20 })
+            .tag("access_sandbox_enabled")
+            .show(ctx, @src()) and picked != at and edit == null)
+        {
+            const val: Value = switch (picked) {
+                0 => .inherit,
+                1 => .{ .sandbox = .off },
+                else => .{ .sandbox = .on },
+            };
+            edit = .{ .set = .{ .scope = scope, .key = .sandbox, .value = val } };
+        }
+    }
+    {
+        const cur = self.sandbox_level_layers.get(layer);
+        const at: u32 = if (cur) |l| @as(u32, @backingInt(l)) + 1 else 0;
+        var desc_buf: [160]u8 = undefined;
+        const desc = std.mem.print(
+            &desc_buf,
+            "Strictness of the OS sandbox. Effective: {s} (from {s}).",
+            .{ eff.sandbox_level.wire_str(), layer_name(eff.sandbox_level_from) },
+        ) catch "Strictness of the OS sandbox.";
+        const row = try SettingsRow.new("Sandbox level")
+            .key(.{ .number = 21 })
+            .description(desc)
+            .dirty(at != 0)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (row.reset and edit == null) {
+            edit = .{ .set = .{ .scope = scope, .key = .sandbox_level, .value = .inherit } };
+        }
+        const level_labels = [_][]const u8{
+            "Inherit",
+            "Off",
+            "Floor state",
+            "Floor secrets",
+            "Floor startup",
+            "Open",
+            "Standard",
+            "Guarded",
+            "Locked",
+        };
+        var picked = at;
+        if ((try Select.new(&picked, &level_labels)
+            .tag("access_sandbox_level")
+            .width(controls.px(ctx, 160, 16))
+            .tab_navigates(true)
+            .show(ctx, @src())).changed and picked != at and edit == null)
+        {
+            const val: Value = if (picked == 0)
+                .inherit
+            else
+                .{ .sandbox_level = @fromBackingInt(@as(u8, @intCast(picked - 1))) };
+            edit = .{ .set = .{ .scope = scope, .key = .sandbox_level, .value = val } };
+        }
+    }
+    {
+        const cur = self.net_layers.get(layer);
+        const at: u32 = if (cur) |p| switch (p) {
+            .off => 1,
+            .localhost => 2,
+            .allowlist => 3,
+            .on => 4,
+        } else 0;
+        var desc_buf: [160]u8 = undefined;
+        const desc = std.mem.print(
+            &desc_buf,
+            "Network access for sandboxed shells. Effective: {s} (from {s}).",
+            .{ eff.net.wire_str(), layer_name(eff.net_from) },
+        ) catch "Network access for sandboxed shells.";
+        const row = try SettingsRow.new("Sandbox network")
+            .key(.{ .number = 22 })
+            .description(desc)
+            .dirty(at != 0)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (row.reset and edit == null) {
+            edit = .{ .set = .{ .scope = scope, .key = .sandbox_net, .value = .inherit } };
+        }
+        const opts = [_][]const u8{ "Inherit", "Off", "Localhost", "Allowlist", "On" };
+        var picked = at;
+        if (try ymui.Segmented.new(&picked, &opts)
+            .key(.{ .number = 22 })
+            .tag("access_sandbox_net")
+            .show(ctx, @src()) and picked != at and edit == null)
+        {
+            const val: Value = switch (picked) {
+                0 => .inherit,
+                1 => .{ .net = .off },
+                2 => .{ .net = .localhost },
+                3 => .{ .net = .allowlist },
+                else => .{ .net = .on },
+            };
+            edit = .{ .set = .{ .scope = scope, .key = .sandbox_net, .value = val } };
+        }
+    }
+
+    // net_allow host allowlist (Global & Project scopes ONLY — server forbids session scope)
+    if (scope.allows_net_allow()) {
+        _ = try SettingsRow.new("Allowed hosts (net_allow)")
+            .key(.{ .number = 23 })
+            .description("Hosts reachable when Sandbox network is allowlist (host or host:port).")
+            .control_below(true)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+
+        const row = try elements.open(ctx).begin_and_close(
+            ctx,
+            div().at(@src()).w(.grow).gap(.sm).items_center(),
+        );
+        defer row.end(ctx);
+
+        var host_buf: ymui.TextField.TextBuffer = .{
+            .bytes = &self.net_allow_input_bytes,
+            .len = self.net_allow_input_len,
+        };
+        const input = try ymui.TextField.new(.none)
+            .value(&host_buf)
+            .tag("access_net_allow_input")
+            .label("Allowed host")
+            .placeholder("api.github.com or *.example.com:443")
+            .enter(.submit)
+            .height(.{ .fixed = ctx.metrics.control_height(.medium) })
+            .show(ctx, @src());
+        self.net_allow_input_len = @intCast(host_buf.len);
+        const trimmed = std.mem.trim(u8, host_buf.text(), " \t\r\n");
+        const add_click = try ymui.Button.wide(ctx, @src(), "Add", .{
+            .tag = "access_net_allow_add",
+            .disabled = trimmed.len == 0,
+        });
+        if (trimmed.len > 0 and (add_click or input.submitted) and edit == null) {
+            if (RuleText.init(trimmed)) |host_text| {
+                edit = .{ .add_net_allow = .{ .scope = scope, .host = host_text } };
+                self.net_allow_input_len = 0;
+                ctx.refresh(@src());
+            }
+        }
+    } else {
+        try controls.note(
+            ctx,
+            @src(),
+            "Allowed hosts (net_allow) apply to Global or Project scope; switch scope to edit.",
+            .{ .tag = "access_net_allow_scope_note" },
+        );
+    }
+    if (scope.allows_net_allow()) {
+        const hosts = self.net_allow_scopes.getPtrConst(scope).items.items;
+        for (hosts, 0..) |host, idx| {
+            const key_num: u64 = 1200 + idx;
+            _ = try SettingsRow.new(host)
+                .key(.{ .number = key_num })
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
+            var tag_buf: [32]u8 = undefined;
+            const tag = std.mem.print(&tag_buf, "access_net_allow_rm_{d}", .{idx}) catch
+                "access_net_allow_rm";
+            if (try ymui.Button.wide(ctx, @src(), "Remove", .{
+                .key = .{ .number = key_num },
+                .tag = tag,
+                .variant = .secondary,
+            }) and edit == null) {
+                edit = .{ .remove_net_allow = .{
+                    .scope = scope,
+                    .index = @intCast(idx),
+                } };
+            }
+        }
+    }
+
+    // Sandbox bash
+    {
+        const cur = self.bash_layers.get(layer);
+        const at: u32 = if (cur) |p| switch (p) {
+            .ask => 1,
+            .read => 2,
+            .all => 3,
+        } else 0;
+        var desc_buf: [160]u8 = undefined;
+        const desc = std.mem.print(
+            &desc_buf,
+            "In ask mode, sandboxed bash calls skipping cards. Effective: {s} (from {s}).",
+            .{ eff.bash.wire_str(), layer_name(eff.bash_from) },
+        ) catch "In ask mode, sandboxed bash calls skipping cards.";
+        const row = try SettingsRow.new("Bash without asking")
+            .key(.{ .number = 24 })
+            .description(desc)
+            .dirty(at != 0)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (row.reset and edit == null) {
+            edit = .{ .set = .{ .scope = scope, .key = .sandbox_bash, .value = .inherit } };
+        }
+        const opts = [_][]const u8{ "Inherit", "Ask", "Read-only", "All" };
+        var picked = at;
+        if (try ymui.Segmented.new(&picked, &opts)
+            .key(.{ .number = 24 })
+            .tag("access_sandbox_bash")
+            .show(ctx, @src()) and picked != at and edit == null)
+        {
+            const val: Value = switch (picked) {
+                0 => .inherit,
+                1 => .{ .bash = .ask },
+                2 => .{ .bash = .read },
+                else => .{ .bash = .all },
+            };
+            edit = .{ .set = .{ .scope = scope, .key = .sandbox_bash, .value = val } };
+        }
+    }
+
+    // Secret grants (each revocable, project & session scopes)
     const grant_note = "A hidden path (only its owner can read it) the user allowed from " ++
         "the agent's card. Revoke hides it again from the next command";
-    for (scopes) |scope| {
-        const list = self.grants.getPtrConst(scope);
+    for ([_]TargetScope{ .project, .session }) |grant_scope| {
+        const list = self.grants.getPtrConst(grant_scope);
         for (list.slice(), 0..) |grant, idx| {
             var title_buf: [GRANT_PATH_BYTES_MAX + 40]u8 = undefined;
-            const title = switch (scope) {
+            const title = switch (grant_scope) {
                 .project => std.mem.print(
                     &title_buf,
                     "Allowed for this project: {s}",
@@ -650,8 +1697,9 @@ pub fn draw(
                     "Allowed for this session: {s}",
                     .{grant.slice()},
                 ) catch grant.slice(),
+                .global => unreachable,
             };
-            const key_num: u64 = 100 + @as(u64, @backingInt(scope)) * GRANTS_MAX + idx;
+            const key_num: u64 = 1500 + @as(u64, @backingInt(grant_scope)) * GRANTS_MAX + idx;
             _ = try SettingsRow.new(title)
                 .key(.{ .number = key_num })
                 .description(grant_note)
@@ -661,7 +1709,7 @@ pub fn draw(
             const tag = std.mem.print(
                 &tag_buf,
                 "secret_grant_{d}_{d}",
-                .{ @backingInt(scope), idx },
+                .{ @backingInt(grant_scope), idx },
             ) catch "secret_grant";
             if (try ymui.Button.wide(ctx, @src(), "Revoke", .{
                 .key = .{ .number = key_num },
@@ -669,7 +1717,10 @@ pub fn draw(
                 .variant = .secondary,
             })) {
                 if (edit == null) {
-                    edit = .{ .revoke_grant = .{ .scope = scope, .index = @intCast(idx) } };
+                    edit = .{ .revoke_grant = .{
+                        .scope = grant_scope,
+                        .index = @intCast(idx),
+                    } };
                 }
             }
         }
@@ -678,10 +1729,32 @@ pub fn draw(
     return edit;
 }
 
+fn parse_policy_switch_val(value: wire.Value) ?PolicySwitch {
+    return switch (value) {
+        .string => |s| PolicySwitch.parse(s),
+        .bool => |b| if (b) .on else .off,
+        else => null,
+    };
+}
+
+fn parse_policy_default_val(value: wire.Value) ?PolicyDefault {
+    return switch (value) {
+        .string => |s| PolicyDefault.parse(s),
+        else => null,
+    };
+}
+
 fn parse_sandbox_val(value: wire.Value) ?SandboxMode {
     return switch (value) {
         .string => |s| SandboxMode.parse(s),
         .bool => |b| if (b) .on else .off,
+        else => null,
+    };
+}
+
+fn parse_sandbox_level_val(value: wire.Value) ?SandboxLevel {
+    return switch (value) {
+        .string => |s| SandboxLevel.parse(s),
         else => null,
     };
 }
@@ -700,11 +1773,12 @@ fn parse_bash_val(value: wire.Value) ?BashPolicy {
     };
 }
 
-fn load_grants(list: *GrantList, value: wire.Value) void {
-    switch (value) {
-        .array => |arr| for (arr.items) |item| {
-            if (item == .string) list.add(item.string);
-        },
-        else => {},
+fn load_grants(dst: *GrantList, value: wire.Value) void {
+    const arr = switch (value) {
+        .array => |a| a,
+        else => return,
+    };
+    for (arr.items) |elem| {
+        if (elem == .string) dst.add(elem.string);
     }
 }

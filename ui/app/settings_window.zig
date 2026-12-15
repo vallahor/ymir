@@ -464,7 +464,7 @@ pub const Window = struct {
         themes: *WindowThemes,
         profiles: *SubagentProfiles,
         subagent_opts: *SubagentProfiles.PageOptions,
-        sandbox_view: *const SandboxView,
+        sandbox_view: *SandboxView,
         code_checks: *CodeChecks,
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
@@ -1075,7 +1075,7 @@ pub const Window = struct {
         themes: *WindowThemes,
         profiles: *SubagentProfiles,
         subagent_opts: *SubagentProfiles.PageOptions,
-        sandbox_view: *const SandboxView,
+        sandbox_view: *SandboxView,
         code_checks: *CodeChecks,
         storage_page: *StoragePage,
         install_skills: *@import("InstallSkills.zig"),
@@ -1300,9 +1300,11 @@ pub const Window = struct {
             else
                 try window.schema_rows(ctx, palette, status, page),
             .security => blk: {
-                _ = sandbox_view;
                 const schema_action = try window.schema_rows(ctx, palette, status, page);
+                const has_project = subagent_opts.project_root.len > 0 or main_session;
+                const sb_edit = try sandbox_view.draw(ctx, has_project, main_session);
                 if (pixel) try SettingsPages.draw_security_local(ctx, client_settings);
+                if (sb_edit) |edit| break :blk @as(?Action, .{ .chosen = .{ .sandbox = edit } });
                 break :blk schema_action;
             },
             .models => blk: {

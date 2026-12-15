@@ -513,7 +513,8 @@ test "oneshot: an approval is answered no; the run goes on and exits 0" {
     const settings_path = try std.mem.print(&settings_buffer, "{s}/settings.json", .{fixture.state_dir()});
     try std.Io.Dir.cwd().writeFile(testing.io, .{
         .sub_path = settings_path,
-        .data = "{\"tools_mode\":\"all\",\"sandbox_bash\":\"ask\"}",
+        .data = "{\"tools_mode\":\"all\",\"policy_enabled\":\"on\"," ++
+            "\"sandbox\":\"on\",\"sandbox_bash\":\"ask\"}",
     });
 
     var ran = try run_in(&fixture, .{ .prompt = "make a file", .format = .@"stream-json", .mode = .ask });

@@ -2685,6 +2685,143 @@ fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height:
     }
 }
 
+fn layout_access_popup(lines: *Lines, app: *const App, height: u16) !void {
+    const ap = &app.access_popup;
+    const eff = ap.combine_layers();
+    var banner_buf: [256]u8 = undefined;
+    const banner = popup.AccessPopup.format_effective_banner(eff, &banner_buf);
+
+    try lines.put("Settings / Access & Security", lines.s_bold(), false);
+    try lines.newline();
+    try lines.put(banner, lines.s_dim(), false);
+    try lines.newline();
+    if (ap.editing) |target| {
+        const prompt_label: []const u8 = switch (target) {
+            .policy_rule => |list| list.label(),
+            .net_allow => "net_allow",
+        };
+        try lines.put("Add to ", lines.s_bold(), false);
+        try lines.put(prompt_label, lines.s_bold(), false);
+        try lines.put(" (", lines.s_dim(), false);
+        try lines.put(popup.AccessPopup.scope_label(ap.scope), lines.s_dim(), false);
+        try lines.put("): ", lines.s_dim(), false);
+        try lines.put(ap.input_text(), lines.s_normal(), false);
+        try lines.put("_", lines.s_bold(), false);
+        try lines.newline();
+        try lines.put("Enter: save  Esc: cancel", lines.s_dim(), false);
+        try lines.newline();
+    } else {
+        try lines.put(
+            "Tab: scope  Up/Down: row  Left/Right/Enter: edit  a: add  x/r: remove  Esc: close",
+            lines.s_dim(),
+            false,
+        );
+        try lines.newline();
+    }
+
+    const total = ap.row_count();
+    const header_lines: u16 = if (ap.editing != null) 4 else 3;
+    const page = height -| header_lines;
+    if (page == 0 or total == 0) return;
+    const first = ap.selected -| (page -| 1);
+    const last = @min(total, first + page);
+
+    for (first..last) |idx_usize| {
+        const idx: u32 = @intCast(idx_usize);
+        const chosen = idx == ap.selected;
+        const style: Style = if (chosen) lines.s_bold() else lines.s_normal();
+        try lines.put(if (chosen) "> " else "  ", style, false);
+        switch (ap.row_at(idx)) {
+            .scope => {
+                try lines.put("Scope: ", style, false);
+                for ([_]wire.WriteScope{ .global, .project, .session }) |sc| {
+                    if (sc == ap.scope) {
+                        try lines.put("[", lines.s_bold(), false);
+                        try lines.put(popup.AccessPopup.scope_label(sc), lines.s_bold(), false);
+                        try lines.put("] ", lines.s_bold(), false);
+                    } else {
+                        try lines.put(popup.AccessPopup.scope_label(sc), lines.s_dim(), false);
+                        try lines.put(" ", lines.s_dim(), false);
+                    }
+                }
+                try lines.put("(", lines.s_dim(), false);
+                try lines.put(popup.AccessPopup.scope_storage(ap.scope), lines.s_dim(), false);
+                try lines.put(")", lines.s_dim(), false);
+            },
+            .scalar => |skey| {
+                const scoped = ap.scoped_scalar_text(ap.scope, skey);
+                const eff_word: []const u8 = switch (skey) {
+                    .policy_enabled => eff.policy_enabled.wire_str(),
+                    .policy_default => eff.policy_default.wire_str(),
+                    .sandbox => eff.sandbox.wire_str(),
+                    .sandbox_level => eff.sandbox_level.wire_str(),
+                    .sandbox_net => eff.sandbox_net.wire_str(),
+                    .sandbox_bash => eff.sandbox_bash.wire_str(),
+                };
+                const eff_from = switch (skey) {
+                    .policy_enabled => eff.policy_enabled_from,
+                    .policy_default => eff.policy_default_from,
+                    .sandbox => eff.sandbox_from,
+                    .sandbox_level => eff.sandbox_level_from,
+                    .sandbox_net => eff.sandbox_net_from,
+                    .sandbox_bash => eff.sandbox_bash_from,
+                };
+                try lines.put(skey.label(), style, false);
+                try lines.put(": ", style, false);
+                try lines.put(scoped orelse "inherit", style, false);
+                var attr_buf: [96]u8 = undefined;
+                const attr = std.mem.print(
+                    &attr_buf,
+                    "  (effective: {s}, {s})",
+                    .{ eff_word, eff_from.label() },
+                ) catch "";
+                try lines.put(attr, lines.s_dim(), false);
+            },
+            .policy_add => |list| {
+                const count = ap.policy_scopes.getPtrConst(ap.scope).items_of(list).len;
+                var buf: [96]u8 = undefined;
+                const line = std.mem.print(
+                    &buf,
+                    "Policy {s} ({d})  [Enter/a to add]",
+                    .{ list.label(), count },
+                ) catch list.label();
+                try lines.put(line, style, false);
+            },
+            .policy_item => |it| {
+                const item = ap.policy_scopes.getPtrConst(ap.scope).items_of(it.list)[it.index];
+                try lines.put("  - ", lines.s_dim(), false);
+                try lines.put(item, style, false);
+                try lines.put("  [x to remove]", lines.s_dim(), false);
+            },
+            .net_allow_add => {
+                if (popup.AccessPopup.allows_net_allow(ap.scope)) {
+                    const count = ap.net_allow_scopes.getPtrConst(ap.scope).items.items.len;
+                    var buf: [96]u8 = undefined;
+                    const line = std.mem.print(
+                        &buf,
+                        "OS Sandbox net_allow ({d})  [Enter/a to add]",
+                        .{count},
+                    ) catch "OS Sandbox net_allow";
+                    try lines.put(line, style, false);
+                } else {
+                    try lines.put(
+                        "OS Sandbox net_allow (Global or Project scope only)",
+                        lines.s_dim(),
+                        false,
+                    );
+                }
+            },
+            .net_allow_item => |item_idx| {
+                const host = ap.net_allow_scopes.getPtrConst(ap.scope).items.items[item_idx];
+                try lines.put("  - ", lines.s_dim(), false);
+                try lines.put(host, style, false);
+                try lines.put("  [x to remove]", lines.s_dim(), false);
+            },
+        }
+        try lines.newline();
+    }
+}
+
 fn layout_model_picker(lines: *Lines, app: *App, height: u16) !void {
     const picker = &app.model_picker;
     try lines.put("Models", lines.s_bold(), false);
@@ -2887,7 +3024,12 @@ fn layout_command_popup(
     const dim_bg: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
     if (total == 0) {
         const none: []const u8 = switch (cmd.listing) {
-            .commands, .mode_values, .thinking_values, .theme_values => "  No matching commands",
+            .commands,
+            .mode_values,
+            .thinking_values,
+            .theme_values,
+            .access_values,
+            => "  No matching commands",
             .files => "  No matching files",
             .symbols => "  No matching definitions",
         };
@@ -3426,7 +3568,7 @@ pub fn draw(
     var popup_rows: u16 = 0;
     const overlay_open = app.setting != null or app.status.usage.shown or
         app.resume_picker.open or app.model_picker.open or app.fork_picker.open or
-        app.help_overlay.open or app.subagents.open;
+        app.access_popup.open or app.help_overlay.open or app.subagents.open;
     const card = if (overlay_open) null else app.open_request();
     var card_cursor: ?Position = null;
     if (card) |head| {
@@ -3495,6 +3637,14 @@ pub fn draw(
     } else if (app.fork_picker.open) {
         chat.width = width;
         try layout_fork_picker(&chat, app, text_rows);
+        paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+    } else if (app.access_popup.open) {
+        chat.width = width;
+        try layout_access_popup(&chat, app, text_rows);
+        if (app.notice().len > 0) {
+            try chat.put(app.notice(), chat.s_dim(), false);
+            try chat.newline();
+        }
         paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else if (app.setting) |setting| {
         try layout_settings(&chat, app, setting, text_rows);
@@ -4132,4 +4282,71 @@ test "tui screen: live and redacted reasoning rows render without dropping empty
     const out = lines.output.writer.buffered();
     try testing.expect(std.mem.find(u8, out, "▸ Thinking (6s)") != null);
     try testing.expect(std.mem.find(u8, out, "Thinking (3s)") != null);
+}
+
+test "tui screen: AccessPopup header layout in normal and edit modes" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const strip_ansi = struct {
+        fn run(alloc: Allocator, raw: []const u8) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i < raw.len) {
+                if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '[') {
+                    i += 2;
+                    while (i < raw.len and !(raw[i] >= '@' and raw[i] <= '~')) : (i += 1) {}
+                    if (i < raw.len) i += 1;
+                    continue;
+                }
+                try out.append(alloc, raw[i]);
+                i += 1;
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    }.run;
+
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    app.access_popup.show();
+
+    const pal = theme.palette(app.theme_preset);
+
+    // Normal mode: title (0), banner (1), normal hint (2), row 0 Scope (3).
+    var normal = Lines.init(arena, 90, .grapheme_cluster, .truecolor, pal);
+    try layout_access_popup(&normal, &app, 12);
+    try testing.expect(normal.lines.items.len >= 4);
+    const norm_row0 = try strip_ansi(arena, normal.row_text(0));
+    const norm_row1 = try strip_ansi(arena, normal.row_text(1));
+    const norm_row2 = try strip_ansi(arena, normal.row_text(2));
+    const norm_row3 = try strip_ansi(arena, normal.row_text(3));
+    try testing.expectEqualStrings("Settings / Access & Security", norm_row0);
+    try testing.expect(std.mem.find(u8, norm_row1, "Effective: Policy OFF") != null);
+    try testing.expect(std.mem.find(u8, norm_row2, "Tab: scope") != null);
+    try testing.expect(std.mem.find(u8, norm_row2, "Scope:") == null);
+    try testing.expect(std.mem.find(u8, norm_row3, "Scope:") != null);
+
+    // Edit mode: title (0), banner (1), edit prompt (2), edit hint (3), row 0 Scope (4).
+    app.access_popup.editing = .{ .policy_rule = .allow_dirs };
+    @memcpy(app.access_popup.input_bytes[0..3], "src");
+    app.access_popup.input_len = 3;
+    app.access_popup.input_cursor = 3;
+
+    var editing = Lines.init(arena, 90, .grapheme_cluster, .truecolor, pal);
+    try layout_access_popup(&editing, &app, 12);
+    try testing.expect(editing.lines.items.len >= 5);
+    const edit_row0 = try strip_ansi(arena, editing.row_text(0));
+    const edit_row1 = try strip_ansi(arena, editing.row_text(1));
+    const edit_row2 = try strip_ansi(arena, editing.row_text(2));
+    const edit_row3 = try strip_ansi(arena, editing.row_text(3));
+    const edit_row4 = try strip_ansi(arena, editing.row_text(4));
+    try testing.expectEqualStrings("Settings / Access & Security", edit_row0);
+    try testing.expect(std.mem.find(u8, edit_row1, "Effective: Policy OFF") != null);
+    try testing.expectEqualStrings("Add to allow_dirs (Session): src_", edit_row2);
+    try testing.expectEqualStrings("Enter: save  Esc: cancel", edit_row3);
+    try testing.expect(std.mem.find(u8, edit_row4, "Scope:") != null);
+    try testing.expect(std.mem.find(u8, edit_row4, "Tab: scope") == null);
 }

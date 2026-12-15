@@ -156,6 +156,10 @@ const SettingsHiddenKey = enum {
     tools_mode_models,
     codemode_preferred,
     codemode_stream,
+    policy_enabled,
+    policy_default,
+    policy,
+    net_allow,
 };
 
 /// Returns true for retired host setting keys that no longer appear in Settings or palette.

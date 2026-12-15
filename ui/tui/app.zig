@@ -22,6 +22,17 @@ pub const Error = client_file.timeline.Error || client_file.client.Error || erro
 pub const PROMPT_BYTES_MAX = Editor.BYTES_MAX;
 /// The settings the footer shows.
 const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "theme" };
+/// The keys the Access & Security view reads and syncs across Global / Project / Session.
+const ACCESS_SETTING_KEYS: []const []const u8 = &.{
+    "policy_enabled",
+    "policy_default",
+    "policy",
+    "sandbox",
+    "sandbox_level",
+    "sandbox_net",
+    "net_allow",
+    "sandbox_bash",
+};
 /// The session that the launch opens: until it loads, its failure ends the program.
 pub const StartState = enum { opening, open, failed };
 
@@ -195,6 +206,7 @@ choice: u32 = 0,
 resume_picker: popup.ResumePicker,
 model_picker: popup.ModelPicker = .{},
 fork_picker: popup.ForkPicker,
+access_popup: popup.AccessPopup,
 command_popup: popup.CommandPopup,
 help_overlay: popup.HelpOverlay = .{},
 subagents: Subagents,
@@ -239,6 +251,7 @@ pub fn init(
         .models_arena = .init(gpa),
         .resume_picker = .init(gpa),
         .fork_picker = .init(gpa),
+        .access_popup = .init(gpa),
         .command_popup = .init(gpa),
         .subagents = .init(gpa),
         .queue_arena = .init(gpa),
@@ -257,6 +270,7 @@ pub fn deinit(app: *App) void {
     app.resume_picker.deinit();
     app.model_picker.deinit(app.gpa);
     app.fork_picker.deinit();
+    app.access_popup.deinit();
     app.models_arena.deinit();
     app.pastes.deinit(app.gpa);
     app.timeline.deinit();
@@ -626,6 +640,8 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.resume_picker.close();
         app.model_picker.close();
         app.fork_picker.close();
+        app.access_popup.close();
+        app.access_popup.clear_settings();
         app.help_overlay.close();
         app.subagents.reset();
         app.command_popup.set_served(client.served);
@@ -735,7 +751,7 @@ fn find_mentions(app: *App, client: *Client) Error!void {
     if (app.session_len == 0) return;
     const find = app.command_popup.find_wanted() orelse return;
     switch (find.listing) {
-        .commands, .mode_values, .thinking_values, .theme_values => unreachable,
+        .commands, .mode_values, .thinking_values, .theme_values, .access_values => unreachable,
         .files => {
             if (!client.serves(.@"x-ymir/files/find")) return;
             if (app.loading.get(.files_find)) |id| client.cancel_async_id(id);
@@ -858,6 +874,7 @@ fn create(app: *App, client: *Client, arena: Allocator) Error!void {
 
 fn apply_setting(app: *App, value: wire.SettingValue) void {
     app.status.set_setting(value);
+    app.access_popup.take_setting(value);
     app.command_popup.set_thinking_options(app.status.thinking_options());
     const ExtraKey = enum { theme };
     if (std.meta.stringToEnum(ExtraKey, value.key) == .theme) {
@@ -1380,6 +1397,7 @@ fn run_command(
         .clone => try app.clone_session(client, arena),
         .resume_session => try app.open_resume(client, arena),
         .settings => try app.open_settings(client, arena),
+        .access => try app.run_access(client, arena, argument),
         .compact => try app.compact(client, arena, argument),
         .name => try app.rename(client, arena, argument),
         .session => try app.show_session(client, arena),
@@ -1623,6 +1641,7 @@ fn open_fork(app: *App) Error!void {
     app.status.usage.shown = false;
     app.resume_picker.close();
     app.model_picker.close();
+    app.access_popup.close();
     app.help_overlay.close();
     app.subagents.close();
     app.command_popup.close();
@@ -1679,6 +1698,7 @@ fn open_model_picker(app: *App, client: *Client, arena: Allocator) Error!void {
     app.status.usage.shown = false;
     app.resume_picker.close();
     app.fork_picker.close();
+    app.access_popup.close();
     app.help_overlay.close();
     app.subagents.close();
     app.command_popup.close();
@@ -1917,7 +1937,7 @@ pub fn input(
                 }
             } else if (app.setting == null and !app.status.usage.shown and
                 !app.resume_picker.open and !app.model_picker.open and !app.fork_picker.open and
-                !app.help_overlay.open and !app.subagents.open)
+                !app.access_popup.open and !app.help_overlay.open and !app.subagents.open)
             {
                 try app.insert_paste(events.text(paste.text));
                 try app.command_popup.sync_editor(app.editor.text());
@@ -1938,7 +1958,7 @@ pub fn input(
     }
     const usage = &app.status.usage;
     if (key.code == .f3 and app.setting == null and !app.resume_picker.open and
-        !app.model_picker.open and !app.fork_picker.open and
+        !app.model_picker.open and !app.fork_picker.open and !app.access_popup.open and
         !app.help_overlay.open and !app.subagents.open and usage.available())
     {
         if (key.action == .press) usage.shown = !usage.shown;
@@ -1967,8 +1987,13 @@ pub fn input(
         try app.fork_input(client, arena, key);
         return .stay;
     }
+    if (app.access_popup.open) {
+        try app.access_input(client, arena, key);
+        return .stay;
+    }
     if (app.setting) |setting| {
         if (key.code == .escape) {
+            app.setting = null;
             return .stay;
         }
         try app.settings_input(client, arena, setting, key);
@@ -2148,6 +2173,7 @@ fn open_help(app: *App) void {
     app.resume_picker.close();
     app.model_picker.close();
     app.fork_picker.close();
+    app.access_popup.close();
     app.command_popup.close();
     app.help_overlay.show();
 }
@@ -2165,6 +2191,7 @@ fn open_subagents(app: *App, client: *Client, arena: Allocator) Error!void {
     app.resume_picker.close();
     app.model_picker.close();
     app.fork_picker.close();
+    app.access_popup.close();
     app.command_popup.close();
     app.subagents.show();
     const result = client.call(arena, .@"subagents/list", .{ .session = app.session() }) catch |err|
@@ -2203,6 +2230,7 @@ fn open_resume(app: *App, client: *Client, arena: Allocator) Error!void {
     app.help_overlay.close();
     app.model_picker.close();
     app.fork_picker.close();
+    app.access_popup.close();
     app.command_popup.close();
     app.resume_picker.reset_open();
     if (!client.serves(.@"project/sessions")) {
@@ -2324,6 +2352,7 @@ fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     app.help_overlay.close();
     app.model_picker.close();
     app.fork_picker.close();
+    app.access_popup.close();
     app.command_popup.close();
     if (app.session_len == 0) try app.create(client, arena);
     try app.read_settings(client, arena);
@@ -2334,6 +2363,270 @@ fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     });
     app.models = list.models[0..@min(list.models.len, MODELS_MAX)];
     app.select_setting(.model);
+}
+
+fn read_access_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"settings/read")) return;
+    const read = try client.call(arena, .@"settings/read", .{
+        .session = app.session(),
+        .keys = ACCESS_SETTING_KEYS,
+    });
+    app.access_popup.clear_settings();
+    app.take_settings(read.settings);
+}
+
+fn open_access(app: *App, client: *Client, arena: Allocator) Error!void {
+    app.setting = null;
+    app.status.usage.shown = false;
+    app.help_overlay.close();
+    app.resume_picker.close();
+    app.model_picker.close();
+    app.fork_picker.close();
+    app.subagents.close();
+    app.command_popup.close();
+    if (app.session_len == 0) try app.create(client, arena);
+    try app.read_access_settings(client, arena);
+    app.access_popup.show();
+}
+
+fn run_access(app: *App, client: *Client, arena: Allocator, argument: []const u8) Error!void {
+    switch (popup.parse_access_command(argument)) {
+        .open_popup => try app.open_access(client, arena),
+        .invalid => app.set_notice(
+            "Usage: /access [global|project|session] policy on|off | default ask|deny | " ++
+                "sandbox on|off | level <lvl> | net <mode> | allow-dir|deny-dir|allow-cmd|" ++
+                "deny-cmd|allow-net|deny-net|net-allow <val>",
+        ),
+        .net_allow_session_forbidden => app.set_notice(
+            "net_allow is only supported on global or project scope (not session)",
+        ),
+        .set_scalar => |cmd| {
+            if (app.session_len == 0) try app.create(client, arena);
+            try app.write_access_scalar(client, arena, cmd.scope, cmd.key, cmd.value);
+        },
+        .add_policy_rule => |cmd| {
+            if (app.session_len == 0) try app.create(client, arena);
+            try app.read_access_settings(client, arena);
+            const added = try app.access_popup.policy_scopes.getPtr(cmd.scope).add_item(
+                app.gpa,
+                cmd.list,
+                cmd.text,
+            );
+            if (!added) {
+                app.set_notice("Rule already present");
+                return;
+            }
+            try app.write_access_policy(client, arena, cmd.scope, cmd.list, cmd.text, true);
+        },
+        .remove_policy_rule => |cmd| {
+            if (app.session_len == 0) try app.create(client, arena);
+            try app.read_access_settings(client, arena);
+            if (!app.access_popup.policy_scopes.getPtr(cmd.scope).remove_by_value(
+                app.gpa,
+                cmd.list,
+                cmd.text,
+            )) {
+                app.set_notice("Rule not found in that scope");
+                return;
+            }
+            try app.write_access_policy(client, arena, cmd.scope, cmd.list, cmd.text, false);
+        },
+        .add_net_allow => |cmd| {
+            if (!popup.AccessPopup.allows_net_allow(cmd.scope)) {
+                app.set_notice("net_allow is only supported on global or project scope");
+                return;
+            }
+            if (app.session_len == 0) try app.create(client, arena);
+            try app.read_access_settings(client, arena);
+            const added = try app.access_popup.net_allow_scopes.getPtr(cmd.scope).add(
+                app.gpa,
+                cmd.host,
+            );
+            if (!added) {
+                app.set_notice("Host already in net_allow");
+                return;
+            }
+            try app.write_access_net_allow(client, arena, cmd.scope, cmd.host, true);
+        },
+        .remove_net_allow => |cmd| {
+            if (!popup.AccessPopup.allows_net_allow(cmd.scope)) {
+                app.set_notice("net_allow is only supported on global or project scope");
+                return;
+            }
+            if (app.session_len == 0) try app.create(client, arena);
+            try app.read_access_settings(client, arena);
+            if (!app.access_popup.net_allow_scopes.getPtr(cmd.scope).remove_by_value(
+                app.gpa,
+                cmd.host,
+            )) {
+                app.set_notice("Host not found in net_allow");
+                return;
+            }
+            try app.write_access_net_allow(client, arena, cmd.scope, cmd.host, false);
+        },
+    }
+}
+
+fn access_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Error!void {
+    switch (app.access_popup.handle_key(key)) {
+        .none, .close => {},
+        .write_scalar => |w| {
+            try app.write_access_scalar(client, arena, w.scope, w.key, w.value);
+        },
+        .add_policy_rule => |add| {
+            const added = try app.access_popup.policy_scopes.getPtr(add.scope).add_item(
+                app.gpa,
+                add.list,
+                add.text.slice(),
+            );
+            if (!added) return;
+            try app.write_access_policy(client, arena, add.scope, add.list, add.text.slice(), true);
+        },
+        .remove_policy_rule => |rem| {
+            const items = app.access_popup.policy_scopes.getPtrConst(rem.scope).items_of(rem.list);
+            if (rem.index >= items.len) return;
+            const saved = try arena.dupe(u8, items[rem.index]);
+            _ = app.access_popup.policy_scopes.getPtr(rem.scope).remove_item(
+                app.gpa,
+                rem.list,
+                rem.index,
+            );
+            app.access_popup.clamp_selection();
+            try app.write_access_policy(client, arena, rem.scope, rem.list, saved, false);
+        },
+        .add_net_allow => |add| {
+            if (!popup.AccessPopup.allows_net_allow(add.scope)) return;
+            const added = try app.access_popup.net_allow_scopes.getPtr(add.scope).add(
+                app.gpa,
+                add.host.slice(),
+            );
+            if (!added) return;
+            try app.write_access_net_allow(client, arena, add.scope, add.host.slice(), true);
+        },
+        .remove_net_allow => |rem| {
+            if (!popup.AccessPopup.allows_net_allow(rem.scope)) return;
+            const hosts = app.access_popup.net_allow_scopes.getPtrConst(rem.scope).items.items;
+            if (rem.index >= hosts.len) return;
+            const saved = try arena.dupe(u8, hosts[rem.index]);
+            _ = app.access_popup.net_allow_scopes.getPtr(rem.scope).remove_at(app.gpa, rem.index);
+            app.access_popup.clamp_selection();
+            try app.write_access_net_allow(client, arena, rem.scope, saved, false);
+        },
+    }
+}
+
+fn write_access_scalar(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    scope: wire.WriteScope,
+    key: popup.AccessPopup.ScalarKey,
+    value: ?[]const u8,
+) Error!void {
+    const wire_val: wire.Value = if (value) |v| .{ .string = v } else .null;
+    _ = client.call(arena, .@"settings/write", .{
+        .session = app.session(),
+        .scope = scope,
+        .key = key.wire_key(),
+        .value = wire_val,
+    }) catch |err| switch (err) {
+        error.Remote => return app.report(client, err),
+        else => |other| return other,
+    };
+    app.access_popup.apply_scalar(scope, key, value);
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    const shown = value orelse "inherit";
+    app.set_notice(std.mem.print(
+        &note,
+        "{s}: {s} ({s})",
+        .{ key.wire_key(), shown, popup.AccessPopup.scope_label(scope) },
+    ) catch "Access setting updated");
+}
+
+fn write_access_policy(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    scope: wire.WriteScope,
+    list: popup.AccessPopup.SimpleRuleList,
+    text: []const u8,
+    added: bool,
+) Error!void {
+    const val = try app.access_popup.policy_scopes.getPtrConst(scope).build_wire_value(arena);
+    _ = client.call(arena, .@"settings/write", .{
+        .session = app.session(),
+        .scope = scope,
+        .key = "policy",
+        .value = val,
+    }) catch |err| switch (err) {
+        error.Remote => {
+            if (added) {
+                _ = app.access_popup.policy_scopes.getPtr(scope).remove_by_value(
+                    app.gpa,
+                    list,
+                    text,
+                );
+            } else {
+                _ = try app.access_popup.policy_scopes.getPtr(scope).add_item(
+                    app.gpa,
+                    list,
+                    text,
+                );
+            }
+            app.access_popup.clamp_selection();
+            return app.report(client, err);
+        },
+        else => |other| return other,
+    };
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(
+        &note,
+        "policy.{s}: {s} {s} ({s})",
+        .{
+            list.wire_key(),
+            if (added) "added" else "removed",
+            text,
+            popup.AccessPopup.scope_label(scope),
+        },
+    ) catch "Policy updated");
+}
+
+fn write_access_net_allow(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    scope: wire.WriteScope,
+    host: []const u8,
+    added: bool,
+) Error!void {
+    const val = try app.access_popup.net_allow_scopes.getPtrConst(scope).build_wire_value(arena);
+    _ = client.call(arena, .@"settings/write", .{
+        .session = app.session(),
+        .scope = scope,
+        .key = "net_allow",
+        .value = val,
+    }) catch |err| switch (err) {
+        error.Remote => {
+            if (added) {
+                _ = app.access_popup.net_allow_scopes.getPtr(scope).remove_by_value(app.gpa, host);
+            } else {
+                _ = try app.access_popup.net_allow_scopes.getPtr(scope).add(app.gpa, host);
+            }
+            app.access_popup.clamp_selection();
+            return app.report(client, err);
+        },
+        else => |other| return other,
+    };
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(
+        &note,
+        "net_allow: {s} {s} ({s})",
+        .{
+            if (added) "added" else "removed",
+            host,
+            popup.AccessPopup.scope_label(scope),
+        },
+    ) catch "net_allow updated");
 }
 
 fn select_setting(app: *App, setting: Setting) void {
@@ -2394,10 +2687,14 @@ fn settings_input(
     switch (key.code) {
         .tab, .left, .right => {
             const reverse = key.code == .left or key.mods.shift;
+            if ((setting == .mode and !reverse) or (setting == .model and reverse)) {
+                try app.open_access(client, arena);
+                return;
+            }
             const next: Setting = switch (setting) {
-                .model => if (reverse) .mode else .effort,
+                .model => .effort,
                 .effort => if (reverse) .model else .mode,
-                .mode => if (reverse) .effort else .model,
+                .mode => .effort,
             };
             app.select_setting(next);
         },

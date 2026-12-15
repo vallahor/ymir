@@ -1578,7 +1578,7 @@ test "tui u1: 80x24 hint line, / fuzzy popup, and /help overlay" {
     try write_all(pty.master, "/");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Show key bindings");
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 18");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 19");
     // Typing "he" fuzzy-filters to /help; Enter opens the keymap overlay.
     try write_all(pty.master, "he");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "/quit");
@@ -3711,10 +3711,10 @@ test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill"
     const arena = rig.arena_state.allocator();
     const master = rig.pty.master;
 
-    // The popup lists the built-ins the host serves: 12 of 19, with 5 server commands and
+    // The popup lists the built-ins the host serves: 13 of 20, with 5 server commands and
     // 1 skill. No `/fork`, `/clone`, `/compact`, `/export`, `/undo`, `/login` or `/logout`.
     try write_all(master, "/");
-    try rig.wait_for("1-8 of 18");
+    try rig.wait_for("1-8 of 19");
     try write_all(master, "na");
     try expect_prompt(&rig, "/na");
     try rig.wait_gone("/help");
@@ -4104,5 +4104,170 @@ test "tui autocomplete: Alt+Enter applies @ mention completion before queueing" 
     try expect_prompt(&rig, "a");
     try write_all(master, "\x15");
     try expect_prompt(&rig, "");
+    try rig.quit();
+}
+
+test "tui access: /access completion, popup toggles across scopes, and policy rule writes" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // 1. `/access` alone opens the interactive Access & Security popup showing default-OFF state.
+    try write_all(master, "/access\r");
+    const r_pop = try request(rig.peer, arena, .@"settings/read");
+    try respond(rig.peer, r_pop.id, "{\"settings\":[]}");
+    try rig.wait_for("Settings / Access & Security");
+    try rig.wait_for("Effective: Policy OFF · OS Sandbox OFF (fast default)");
+
+    // Switch scope (Tab: Session -> Global), move to Sandbox level (row 4), step right -> off.
+    try write_all(master, "\t\x1b[B\x1b[B\x1b[B\x1b[B\x1b[C");
+    const w_lvl = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("sandbox_level", w_lvl.params.object.get("key").?.string);
+    try testing.expectEqualStrings("global", w_lvl.params.object.get("scope").?.string);
+    try testing.expectEqualStrings("off", w_lvl.params.object.get("value").?.string);
+    try respond(rig.peer, w_lvl.id, "{\"rev\":1,\"seq\":2}");
+
+    // Move to Sandbox net (row 5), step right -> off.
+    try write_all(master, "\x1b[B\x1b[C");
+    const w_net = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("sandbox_net", w_net.params.object.get("key").?.string);
+    try testing.expectEqualStrings("global", w_net.params.object.get("scope").?.string);
+    try testing.expectEqualStrings("off", w_net.params.object.get("value").?.string);
+    try respond(rig.peer, w_net.id, "{\"rev\":2,\"seq\":3}");
+
+    // Close popup with Esc.
+    try write_all(master, "\x1b");
+    try rig.wait_gone("Settings / Access & Security");
+
+    // 2. `/access` quick subcommand writes policy_enabled=on on session scope.
+    try write_all(master, "/access policy on\r");
+    const w_pol = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("policy_enabled", w_pol.params.object.get("key").?.string);
+    try testing.expectEqualStrings("session", w_pol.params.object.get("scope").?.string);
+    try testing.expectEqualStrings("on", w_pol.params.object.get("value").?.string);
+    try respond(rig.peer, w_pol.id, "{\"rev\":3,\"seq\":4}");
+    try rig.wait_for("policy_enabled: on (Session)");
+
+    // 3. `/access project default deny` writes policy_default=deny on project scope.
+    try write_all(master, "/access project default deny\r");
+    const w_def = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("policy_default", w_def.params.object.get("key").?.string);
+    try testing.expectEqualStrings("project", w_def.params.object.get("scope").?.string);
+    try testing.expectEqualStrings("deny", w_def.params.object.get("value").?.string);
+    try respond(rig.peer, w_def.id, "{\"rev\":4,\"seq\":5}");
+    try rig.wait_for("policy_default: deny (Project)");
+
+    // 4. `/access global sandbox on` writes sandbox=on on global scope.
+    try write_all(master, "/access global sandbox on\r");
+    const w_sb = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("sandbox", w_sb.params.object.get("key").?.string);
+    try testing.expectEqualStrings("global", w_sb.params.object.get("scope").?.string);
+    try testing.expectEqualStrings("on", w_sb.params.object.get("value").?.string);
+    try respond(rig.peer, w_sb.id, "{\"rev\":5,\"seq\":6}");
+    try rig.wait_for("sandbox: on (Global)");
+
+    // 5. `/access allow-dir src` reads existing policy (keeping raw `rules`) and writes `policy`.
+    try write_all(master, "/access allow-dir src\r");
+    const r_pol = try request(rig.peer, arena, .@"settings/read");
+    try respond(
+        rig.peer,
+        r_pol.id,
+        "{\"settings\":[{\"key\":\"policy\",\"value\":{},\"chain\":[{\"scope\":\"session\"," ++
+            "\"value\":{\"rules\":[{\"match\":\"exec:git status\",\"decision\":\"allow\"," ++
+            "\"why\":\"ok\"}]}}]}]}",
+    );
+    const w_rule = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("policy", w_rule.params.object.get("key").?.string);
+    try testing.expectEqualStrings("session", w_rule.params.object.get("scope").?.string);
+    const pol_obj = w_rule.params.object.get("value").?.object;
+    try testing.expect(pol_obj.get("rules") != null);
+    try testing.expectEqualStrings("src", pol_obj.get("allow_dirs").?.array.items[0].string);
+    try respond(rig.peer, w_rule.id, "{\"rev\":6,\"seq\":7}");
+    try rig.wait_for("policy.allow_dirs: added src (Session)");
+
+    // 6. `/access remove-allow-dir src` removes the simple rule while preserving raw `rules`.
+    try write_all(master, "/access remove-allow-dir src\r");
+    const r_pol2 = try request(rig.peer, arena, .@"settings/read");
+    try respond(
+        rig.peer,
+        r_pol2.id,
+        "{\"settings\":[{\"key\":\"policy\",\"value\":{},\"chain\":[{\"scope\":\"session\"," ++
+            "\"value\":{\"rules\":[{\"match\":\"exec:git status\",\"decision\":\"allow\"," ++
+            "\"why\":\"ok\"}],\"allow_dirs\":[\"src\"]}}]}]}",
+    );
+    const w_rem = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("policy", w_rem.params.object.get("key").?.string);
+    const rem_obj = w_rem.params.object.get("value").?.object;
+    try testing.expect(rem_obj.get("rules") != null);
+    try testing.expect(rem_obj.get("allow_dirs") == null);
+    try respond(rig.peer, w_rem.id, "{\"rev\":7,\"seq\":8}");
+    try rig.wait_for("policy.allow_dirs: removed src (Session)");
+
+    try rig.quit();
+}
+
+test "tui access: rejected net_allow add rolls back and empty settings/read clears stale state" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // 1. Open popup and load a stale policy rule + net_allow host.
+    try write_all(master, "/access\r");
+    const r_init = try request(rig.peer, arena, .@"settings/read");
+    try respond(
+        rig.peer,
+        r_init.id,
+        "{\"settings\":[{\"key\":\"policy\",\"value\":{},\"chain\":[{\"scope\":\"session\"," ++
+            "\"value\":{\"allow_dirs\":[\"stale_dir\"]}}]}," ++
+            "{\"key\":\"net_allow\",\"value\":[],\"chain\":[{\"scope\":\"project\"," ++
+            "\"value\":[\"stale.example.com\"]}]}]}",
+    );
+    try rig.wait_for("stale_dir");
+    try write_all(master, "\x1b");
+    try rig.wait_gone("Settings / Access & Security");
+
+    // 2. Re-open popup with an empty settings/read response (external removal / fresh session):
+    // stale policy and net_allow entries must be cleared.
+    try write_all(master, "/access\r");
+    const r_empty = try request(rig.peer, arena, .@"settings/read");
+    try respond(rig.peer, r_empty.id, "{\"settings\":[]}");
+    try rig.wait_for("Settings / Access & Security");
+    try rig.wait_gone("stale_dir");
+
+    // 3. Switch to Project scope, move to net_allow row, add a host that the server rejects.
+    // Tab (Session -> Global), Tab (Global -> Project), rows: 0=Scope, 1=Policy, 2=Default,
+    // 3=Sandbox, 4=Level, 5=Net, 6=Bash, 7..12=6 rule lists, 13=net_allow.
+    try write_all(master, "\t\t");
+    for (0..13) |_| try write_all(master, "\x1b[B");
+    try write_all(master, "abad.host\r");
+    const w_bad = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("net_allow", w_bad.params.object.get("key").?.string);
+    try testing.expectEqualStrings("project", w_bad.params.object.get("scope").?.string);
+    const bad_arr = w_bad.params.object.get("value").?.array.items;
+    try testing.expectEqual(@as(usize, 1), bad_arr.len);
+    try testing.expectEqualStrings("bad.host", bad_arr[0].string);
+    try respond_error(rig.peer, w_bad.id, "invalid_params", "invalid host");
+    try rig.wait_for("invalid host");
+
+    // 4. Add a valid host immediately without re-reading: bad.host must have been rolled back.
+    try write_all(master, "agood.example.com\r");
+    const w_good = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("net_allow", w_good.params.object.get("key").?.string);
+    try testing.expectEqualStrings("project", w_good.params.object.get("scope").?.string);
+    const good_arr = w_good.params.object.get("value").?.array.items;
+    try testing.expectEqual(@as(usize, 1), good_arr.len);
+    try testing.expectEqualStrings("good.example.com", good_arr[0].string);
+    try respond(rig.peer, w_good.id, "{\"rev\":2,\"seq\":3}");
+
+    try write_all(master, "\x1b");
+    try rig.wait_gone("Settings / Access & Security");
     try rig.quit();
 }
