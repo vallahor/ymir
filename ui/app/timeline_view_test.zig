@@ -5471,23 +5471,31 @@ test "markdown table: wide 8-column table scrolls horizontally inside chat bound
         "| `ColOne` | ColTwo | ColThree | ColFour | " ++
         "ColFive | ColSix | ColSeven | ColEight |\n" ++
         "|---|---|---|---|---|---|---|---|\n" ++
-        "| val1 | val2 | val3 | val4 | val5 | val6 | val7 | val8 |";
+        "| val1 | val2 | val3 | val4 | val5 | val6 | val7 | val8 |\n" ++
+        "| row2a | row2b | row2c | row2d | row2e | row2f | row2g | row2h |";
     var f = try MarkdownFrame.init("Intro\n\n" ++ source ++ "\n\nafter");
     defer f.deinit();
     f.select = true;
     f.renderer.frame_metrics.size.width = 420;
     f.renderer.frame_metrics.size.height = 600;
     f.lines = 30;
-    _ = try f.record();
+    const drawn_before = try f.frame();
 
     const list = try tag_box(&f, "timeline");
-    const table = try tag_box(&f, "markdown_table");
+    const table_before = try tag_box(&f, "markdown_table");
+    const names = [_][]const u8{
+        "val1", "val2", "val3", "val4", "val5", "val6", "val7", "val8",
+    };
+    var before_boxes: [names.len]?ymui.metrics.Rect = undefined;
+    for (names, 0..) |name, i| before_boxes[i] = label_box(&drawn_before, name) catch null;
+    try testing.expect(before_boxes[0] != null);
+    try testing.expect(before_boxes[names.len - 1] == null);
     // Columns keep readable minimums wider than the chat viewport instead of crushing.
-    try testing.expect(table.width > list.width + 20);
+    try testing.expect(table_before.width > list.width + 20);
 
     // Hovering inside the visible viewport reveals table_hbar and Copy buttons within chat bounds.
     try f.renderer.push(.{ .motion = .{
-        .position = .{ .x = list.x + 40, .y = table.y + 12 },
+        .position = .{ .x = list.x + 40, .y = table_before.y + 12 },
     } });
     _ = try f.record();
     const hbar = try tag_box(&f, "table_hbar");
@@ -5497,19 +5505,78 @@ test "markdown table: wide 8-column table scrolls horizontally inside chat bound
 
     // Dragging table_hbar scrolls the wide table horizontally without starting text selection.
     const start: ymui.metrics.Point = .{ .x = hbar.x + 8, .y = hbar.center().y };
-    const dest: ymui.metrics.Point = .{ .x = start.x + 60, .y = start.y };
+    const dest: ymui.metrics.Point = .{ .x = start.x + 80, .y = start.y };
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
     try f.renderer.push(.{ .motion = .{ .button = .left, .position = dest } });
     try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = dest } });
-    _ = try f.record();
+    const drawn_after = try f.frame();
 
-    var scrolled = false;
+    var scroll_offset: f32 = 0;
     var it = f.view.code_scrolls.valueIterator();
     while (it.next()) |entry| {
-        if (entry.scroll.offset > 0) scrolled = true;
+        if (entry.scroll.offset > 0) scroll_offset = entry.scroll.offset;
     }
-    try testing.expect(scrolled);
+    try testing.expect(scroll_offset > 0);
     try testing.expect(f.view.selection.anchor == null);
+
+    // Painted geometry of the table card and its cells actually shifts left by scroll_offset.
+    const table_after = try tag_box(&f, "markdown_table");
+    try testing.expect(@abs((table_after.x - table_before.x) + scroll_offset) <= 1.0);
+
+    var shifted_cells: usize = 0;
+    var picked_name: ?[]const u8 = null;
+    var picked_box: ymui.metrics.Rect = undefined;
+    for (names, before_boxes) |name, before_opt| {
+        const after = label_box(&drawn_after, name) catch continue;
+        if (before_opt) |before| {
+            try testing.expect(@abs((after.x - before.x) + scroll_offset) <= 1.0);
+            shifted_cells += 1;
+        } else if (picked_name == null and
+            after.x >= list.x + 1 and after.x + after.width <= list.x + list.width - 1)
+        {
+            picked_name = name;
+            picked_box = after;
+        }
+    }
+    try testing.expect(shifted_cells > 0);
+    const target_name = picked_name orelse return error.ScrolledCellNotVisible;
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = picked_box.x + 1, .y = picked_box.center().y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .button = .left,
+        .position = .{ .x = picked_box.x + picked_box.width, .y = picked_box.center().y },
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = picked_box.x + picked_box.width, .y = picked_box.center().y },
+    } });
+    _ = try f.frame();
+    const sel = f.view.selection.ordered(f.view.selection_sources(&f.timeline)) orelse
+        return error.NoSelection;
+    const body = f.timeline.row(@backingInt(sel[0].row)).body;
+    try testing.expectEqualStrings(target_name, body[sel[0].byte..sel[1].byte]);
+}
+
+test "markdown table: multiple narrow and wide scrollable tables render without duplicate ids" {
+    const narrow = "| A | B |\n|---|---|\n| 1 | 2 |";
+    const wide =
+        "| ColOne | ColTwo | ColThree | ColFour | ColFive | ColSix | ColSeven | ColEight |\n" ++
+        "|---|---|---|---|---|---|---|---|\n" ++
+        "| v1 | v2 | v3 | v4 | v5 | v6 | v7 | v8 |";
+    var f = try MarkdownFrame.init(
+        narrow ++ "\n\n" ++ wide ++ "\n\n" ++ narrow ++ "\n\n" ++ wide,
+    );
+    defer f.deinit();
+    f.select = true;
+    f.renderer.frame_metrics.size.width = 420;
+    f.renderer.frame_metrics.size.height = 900;
+    f.lines = 60;
+    _ = try f.frame();
+    try testing.expectEqual(@as(u32, 0), f.ctx.duplicate_ids);
 }
 
 fn load_turn_items(f: *MarkdownFrame, items_json: []const u8) !void {

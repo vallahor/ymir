@@ -3190,7 +3190,7 @@ pub const Document = struct {
             const view_id = try ctx.make_id(@src(), .{ .number = first });
             view_target = ctx.target_of(view_id);
             view_hovered = if (view_target) |target| ctx.hovered(target) else false;
-            table_bar_id = try ctx.make_id(@src(), .none);
+            table_bar_id = try ctx.make_id(@src(), .{ .number = first });
             const gop = try doc.table_scrolls.getOrPutValue(gpa, key, .{});
             gop.value_ptr.view_width = width;
             gop.value_ptr.content_width = grid.total;
@@ -3218,6 +3218,7 @@ pub const Document = struct {
             shift_tree = try elements.open(ctx).begin_and_close(
                 ctx,
                 div().w(.{ .fixed = width }).h(.{ .fixed = total_h })
+                    .overflow_x_hidden()
                     .child_offset(-table_scroll.offset, 0),
             );
             copy_anchor = view_id;

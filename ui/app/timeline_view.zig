@@ -8329,7 +8329,7 @@ fn draw_grid(
         const view_id = try ctx.make_id(@src(), .{ .number = first });
         view_target = ctx.target_of(view_id);
         view_hovered = if (view_target) |target| ctx.hovered(target) else false;
-        table_bar_id = try ctx.make_id(@src(), .none);
+        table_bar_id = try ctx.make_id(@src(), .{ .number = first });
         const scroll = try view.code_scroll(gpa, key);
         scroll.view_width = layout.width;
         scroll.content_width = grid.total;
@@ -8368,6 +8368,7 @@ fn draw_grid(
         shift_tree = try elements.open(ctx).begin_and_close(
             ctx,
             div().w(.{ .fixed = layout.width }).h(.{ .fixed = height })
+                .overflow_x_hidden()
                 .child_offset(-table_scroll.offset, 0),
         );
         copy_anchor = view_id;
@@ -8376,7 +8377,10 @@ fn draw_grid(
         if (layout.width > 0 and grid.total < layout.width - 0.5) {
             center_tree = try elements.open(ctx).begin_and_close(
                 ctx,
-                div().w(.{ .fixed = layout.width }).h(.{ .fixed = height }).justify_center(),
+                div().with_id(try ctx.make_id(@src(), .{ .number = first }))
+                    .w(.{ .fixed = layout.width })
+                    .h(.{ .fixed = height })
+                    .justify_center(),
             );
         }
     }
