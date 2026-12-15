@@ -5524,7 +5524,7 @@ test "runner: skill commands and skills/set share durable context without a turn
     );
 }
 
-test "runner: busy skills/set defers flush on native turns, flushes idle and CLI turns immediately" {
+test "runner: busy skills/set defers native flush, flushes idle and CLI turns" {
     const MessageLog = @import("message_log.zig");
     const transcript = @import("../agent/transcript.zig");
     const store = @import("../store/store.zig");
@@ -5588,7 +5588,7 @@ test "runner: busy skills/set defers flush on native turns, flushes idle and CLI
         _ = log.log().append_fn.?(&log, T0, row, 0) orelse return error.NotStored;
     }
 
-    // 1. Busy native turn: skills/set must NOT flush mid-turn (keeps tool_call/tool_result adjacent).
+    // 1. Busy native turn: skills/set defers flush (keeps tool_call/tool_result adjacent).
     const start_reply = try send(
         fixture,
         &runner,

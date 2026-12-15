@@ -1462,7 +1462,8 @@ test "backend_fold: preserves verbatim goal, active skills, and runtime state wi
     try sess.open();
     try fold.on_line("READY:s-1");
     try sess.prompt("p1", &.{.{
-        .text = "<skill name=\"zig-lang\">Use Zig 0.17.</skill>\nShip cache-preserving fold survival.",
+        .text = "<skill name=\"zig-lang\">Use Zig 0.17.</skill>\n" ++
+            "Ship cache-preserving fold survival.",
     }});
     try fold.on_line("TEXT:working");
     try fold.on_line("CONTEXT:120000,1000000");
