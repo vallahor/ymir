@@ -183,9 +183,10 @@ pub fn parts_hint(ev: *Eval, n: usize) Error![]const u8 {
 }
 
 /// A string as it is, nil as "nil", a text-like table by its text, a table with __tostring or
-/// __name as tostring gives it, an array of like objects as a TOON table, else its JSON
-/// (show_cut when json.encode refuses a table). The text is in `buf`, a literal, the byte store
-/// or `ev.json_buf`: use it before the next show.
+/// __name as tostring gives it, a list or a named map of text-like tables as their texts in
+/// sections (show_sections), an array of like objects as a TOON table, else its JSON
+/// (show_cut when json.encode refuses a table). The text is in `buf`, a literal, the byte store,
+/// the run arena or `ev.json_buf`: use it before the next show.
 pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const u8 {
     switch (v.kind) {
         .string => return value.as_str(&ev.o, v),
@@ -203,6 +204,7 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
                 try meta.tostring_value(ev, v),
             );
             if (meta.has_tostring(ev, v)) return value.as_str(&ev.o, try meta.tostring_meta(ev, v));
+            if (try show_sections(ev, v.u.t)) |sections| return sections;
         },
         .thread, .pending => return json.encode(ev, &.{v}),
     }
@@ -219,6 +221,90 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
         }
     }
     return s;
+}
+
+/// The most texts one sectioned display joins; a longer table shows as JSON.
+pub const SECTIONS_MAX: usize = 64;
+
+const Section = struct {
+    key: []const u8,
+    v: Value,
+
+    fn before(_: void, a: Section, b: Section) bool {
+        return std.mem.lessThan(u8, a.key, b.key);
+    }
+};
+
+/// The display of a plain table that holds text-like tables (tool results), or null when `t`
+/// is not such a table. A list (keys 1..n) of text-like tables and strings gives the texts with
+/// an empty line between them. A map with string keys of text-like tables and scalars gives a
+/// `=== key ===` section per key, the keys in byte order. Each needs one text-like table.
+fn show_sections(ev: *Eval, t: TableId) Error!?[]const u8 {
+    if (ev.o.tables.items(.meta)[@backingInt(t)] != .none) return null;
+    var sections: [SECTIONS_MAX]Section = undefined;
+    var count: usize = 0;
+    var texts: usize = 0;
+    var named: usize = 0;
+    var scalars: usize = 0;
+    var entries: json.Entries = .{};
+    while (entries.next(&ev.o, t)) |entry| {
+        if (count == SECTIONS_MAX) return null;
+        switch (entry.v.kind) {
+            .table => {
+                if (ev.o.tables.items(.meta)[@backingInt(entry.v.u.t)] != .text) return null;
+                texts += 1;
+            },
+            .string => {},
+            .bool, .int, .float => scalars += 1,
+            .nil, .function, .thread, .pending => return null,
+        }
+        switch (entry.k.kind) {
+            .string => {
+                sections[count] = .{ .key = value.as_str(&ev.o, entry.k), .v = entry.v };
+                named += 1;
+            },
+            .int => {
+                // Keys 1..n, each one time: the item goes to its place in the list.
+                if (entry.k.u.i < 1 or entry.k.u.i > SECTIONS_MAX) return null;
+                sections[count] = .{ .key = "", .v = entry.v };
+            },
+            else => return null,
+        }
+        count += 1;
+    }
+    if (texts == 0) return null;
+    const list = named == 0;
+    if (!list and named != count) return null;
+    if (list) {
+        if (scalars > 0) return null;
+        for (0..count) |index| {
+            const item = value.raw_get(&ev.o, t, value.int_value(@intCast(index + 1)));
+            if (item.kind == .nil) return null;
+            sections[index].v = item;
+        }
+    } else {
+        std.mem.sort(Section, sections[0..count], {}, Section.before);
+    }
+    assert(count > 0);
+
+    var joined: std.ArrayList(u8) = .empty;
+    var number: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    for (sections[0..count], 0..) |section, index| {
+        if (index > 0) try joined.appendSlice(ev.arena, "\n\n");
+        if (!list) {
+            try joined.appendSlice(ev.arena, "=== ");
+            try joined.appendSlice(ev.arena, section.key);
+            try joined.appendSlice(ev.arena, " ===\n");
+        }
+        const text = switch (section.v.kind) {
+            .bool => if (section.v.u.b) "true" else "false",
+            .int => value.int_text(&number, section.v.u.i),
+            .float => cm_json.json_float_text(&number, section.v.u.f) orelse return null,
+            else => value.as_str(&ev.o, try meta.tostring_value(ev, section.v)),
+        };
+        try joined.appendSlice(ev.arena, text);
+    }
+    return joined.items;
 }
 
 /// The deepest nesting the TOON shape check follows.

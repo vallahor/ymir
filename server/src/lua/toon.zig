@@ -564,6 +564,103 @@ test "the cells stop at the TOON depth limit" {
     try std.testing.expect(!try cells(&ev, &out, t, t, .{}, &first, host.TOON_DEPTH_MAX + 1));
 }
 
+/// A table tagged as a tool result with `text` as its text.
+fn text_result(ev: *Eval, text: []const u8) !Value {
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, t, "text", try value.str_copy(&ev.o, ev.arena, text));
+    try value.raw_set_str(&ev.o, ev.arena, t, "ok", value.bool_value(true));
+    ev.o.tables.items(.meta)[@backingInt(t)] = .text;
+    return value.table_value(t);
+}
+
+test "a list of tool results shows their texts with no JSON escapes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var ev: Eval = undefined;
+    try test_eval(arena_state.allocator(), &ev, &sink.writer);
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+
+    const list = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const items = [_]Value{
+        try text_result(&ev, "a.zig\n1\tconst a = \"x\";"),
+        try value.str_copy(&ev.o, ev.arena, "note"),
+        try text_result(&ev, "b.zig\n1\tb"),
+    };
+    for (items, 1..) |item, index| {
+        try value.raw_set(&ev.o, ev.arena, list, value.int_value(@intCast(index)), item);
+    }
+    try std.testing.expectEqualStrings(
+        "a.zig\n1\tconst a = \"x\";\n\nnote\n\nb.zig\n1\tb",
+        try host.show(&ev, value.table_value(list), &buf),
+    );
+
+    // A list with a value that is not a text stays JSON.
+    try value.raw_set(&ev.o, ev.arena, list, value.int_value(4), value.int_value(7));
+    const mixed = try host.show(&ev, value.table_value(list), &buf);
+    try std.testing.expect(std.mem.startsWith(u8, mixed, "[{"));
+
+    // A list of strings only stays JSON.
+    const strings = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set(&ev.o, ev.arena, strings, value.int_value(1), items[1]);
+    try std.testing.expectEqualStrings(
+        "[\"note\"]",
+        try host.show(&ev, value.table_value(strings), &buf),
+    );
+}
+
+test "a named map of tool results shows sorted sections with no JSON escapes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var ev: Eval = undefined;
+    try test_eval(arena_state.allocator(), &ev, &sink.writer);
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+
+    const map = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const status = try text_result(&ev, " M \"a b\".zig\n?? c.zig");
+    try value.raw_set_str(&ev.o, ev.arena, map, "status", status);
+    try value.raw_set_str(&ev.o, ev.arena, map, "files", try text_result(&ev, "a.zig\nb.zig"));
+    try value.raw_set_str(&ev.o, ev.arena, map, "count", value.int_value(2));
+    try value.raw_set_str(&ev.o, ev.arena, map, "ok", value.bool_value(true));
+    try std.testing.expectEqualStrings(
+        "=== count ===\n2\n\n=== files ===\na.zig\nb.zig\n\n=== ok ===\ntrue\n\n" ++
+            "=== status ===\n M \"a b\".zig\n?? c.zig",
+        try host.show(&ev, value.table_value(map), &buf),
+    );
+
+    // A map with a plain table as a value stays JSON.
+    const plain = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, map, "plain", value.table_value(plain));
+    const json_text = try host.show(&ev, value.table_value(map), &buf);
+    try std.testing.expect(std.mem.startsWith(u8, json_text, "{\"count\":2,"));
+}
+
+test "plain tables keep the TOON table and the compact JSON" {
+    const engine = @import("engine.zig");
+    const gpa = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var console: std.Io.Writer.Allocating = .init(gpa);
+    defer console.deinit();
+    const script =
+        \\print({{n = 1, name = "a"}, {n = 2, name = "b"}})
+        \\print({a = 1, b = {2, 3}, c = "x"})
+        \\print({name = "a", ok = true})
+        \\print({"a", "b"})
+    ;
+    _ = try engine.run_to(gpa, script, &out.writer, &console.writer);
+    try std.testing.expectEqualStrings(
+        \\[2]{n,name}:
+        \\  1,a
+        \\  2,b
+        \\{"a":1,"b":[2,3],"c":"x"}
+        \\{"name":"a","ok":true}
+        \\["a","b"]
+        \\
+    , out.written());
+}
+
 // reference: src/toon/encode_test.odin:127
 test "reference contract: TOON rejects an encoded surrogate" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
