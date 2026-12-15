@@ -728,7 +728,7 @@ test "subagents info: from_run ignores stale phase on parked sleeping and reacti
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Parked sleeping run whose cached phase still says running/stalled projects as idle/waiting_children.
+    // Parked sleeping run with stale running/stalled phase projects as idle/waiting_children.
     const parked: Run = .{
         .id = "yw_parked",
         .parent = "sup:s_1",
@@ -744,7 +744,7 @@ test "subagents info: from_run ignores stale phase on parked sleeping and reacti
     try testing.expect(!parked_info.paused);
     try testing.expectEqualStrings("", parked_info.held_by);
 
-    // Reactivated queued run whose cached phase still says idle/waiting_message projects as queued/resume.
+    // Reactivated queued run with stale idle/waiting_message phase projects as queued/resume.
     const waking: Run = .{
         .id = "yw_waking",
         .parent = "sup:s_1",

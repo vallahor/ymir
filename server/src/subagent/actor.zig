@@ -3277,7 +3277,7 @@ test "subagents actor: deduplicates repeated wakes and assignments while preserv
     try testing.expectEqual(State.queued, f.state(o));
     try testing.expectEqualStrings("[ymir wake] yw_c1 ended", f.actor.get(o).resume_text);
 
-    // Duplicate wake for c1 while `o` is already `.queued` is a no-op (no duplicate text or persist).
+    // Duplicate wake for c1 while `o` is already `.queued` is a no-op (no duplicate text).
     var dup_out: Effects = .{};
     try f.actor.wake(o, .{ .subagent_ended = "yw_c1" }, &dup_out);
     try testing.expectEqual(@as(u32, 0), dup_out.len);
@@ -3297,7 +3297,7 @@ test "subagents actor: deduplicates repeated wakes and assignments while preserv
         f.actor.get(o).resume_text,
     );
 
-    // Distinct board assignment via `.resume` is preserved; duplicate identical assignment is ignored.
+    // Distinct board assignment via `.resume` is kept; duplicate identical assignment is ignored.
     try f.send(.{ .@"resume" = .{ .run = o, .text = "assign step 4" } });
     try testing.expect(f.has(.{ .persist = o }));
     try testing.expect(f.actor.get(o).resume_task);
@@ -3322,17 +3322,22 @@ test "subagents actor: deduplicates repeated wakes and assignments while preserv
         f.actor.get(o).resume_text,
     );
 
-    // Once `o` spawns and is `.running`, duplicate `wake()` or `.typed_wake` does not requeue or panic.
+    // Once `o` spawns and is `.running`, duplicate `wake()` or `.typed_wake` is a safe no-op.
     try f.send(.{ .pause = .{ .run = busy } });
     try testing.expectEqual(State.running, f.state(o));
     var running_out: Effects = .{};
     try f.actor.wake(o, .children_ended, &running_out);
     try testing.expectEqual(@as(u32, 0), running_out.len);
     try testing.expectEqual(State.running, f.state(o));
-    try f.send(.{ .typed_wake = .{ .run = o, .text = "[ymir wake] typed", .arg = "{}", .keep_wait = false } });
+    try f.send(.{ .typed_wake = .{
+        .run = o,
+        .text = "[ymir wake] typed",
+        .arg = "{}",
+        .keep_wait = false,
+    } });
     try testing.expectEqual(State.running, f.state(o));
 
-    // Typed wake while `.sleeping` -> `.queued` deduplicates identical triggers and preserves distinct ones.
+    // Typed wake while `.sleeping` -> `.queued` deduplicates identical wakes and keeps new ones.
     try f.send(.{ .turn_ended = .{
         .run = o,
         .end = .{ .wait = .{ .kind = .typed, .arg = "{\"k\":1}", .until_ms = f.now_ms + 60_000 } },
@@ -3366,7 +3371,7 @@ test "subagents actor: deduplicates repeated wakes and assignments while preserv
     try testing.expectEqual(@as(i64, 0), f.actor.get(o).wait_until);
 }
 
-test "subagents actor: parked sleeping run clears stale flags and reactivates without false alarms" {
+test "subagents actor: parked sleeping run clears stale flags and reactivates cleanly" {
     var f = Fixture.init(.{ .nudge_report = false, .idle_alarm_min = 10 });
     defer f.deinit();
 
