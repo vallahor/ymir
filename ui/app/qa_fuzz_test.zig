@@ -1034,7 +1034,8 @@ const RICH_TIMELINE_JSON =
     "| Key | Value |\\n|---|---|\\n| seed | 42 |\\n| scale | 1.5x |\\n\\n" ++
     "| Col A | Col B | Col C | Col D | Col E | Col F |\\n" ++
     "|---|---|---|---|---|---|\\n" ++
-    "| alpha-long-token | beta-metrics | gamma-1280 | delta-guard | epsilon-clip | zeta-hover |\\n" ++
+    "| alpha-long-token | beta-metrics | gamma-1280 | " ++
+    "delta-guard | epsilon-clip | zeta-hover |\\n" ++
     "| row2-alpha | row2-beta | row2-gamma | row2-delta | row2-epsilon | row2-zeta |\\n\\n" ++
     "```zig\\npub fn audit_check(w: f32, h: f32) bool {\\n" ++
     "    return w > 0 and h > 0;\\n}\\n```\\n\\n" ++
