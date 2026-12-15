@@ -5183,6 +5183,50 @@ test "markdown table: a table that fits keeps one line per row" {
     try testing.expect(texts >= 6);
 }
 
+test "markdown table: ragged short, wide, and over-16-cell rows keep header column count" {
+    const ragged =
+        "| ColA | ColB |\n" ++
+        "|---|---|\n" ++
+        "| short_only |\n" ++
+        "| wide1 | wide2 | dropped3 | dropped4 |\n" ++
+        "| c01 | c02 | c03 | c04 | c05 | c06 | c07 | c08 | c09 | " ++
+        "c10 | c11 | c12 | c13 | c14 | c15 | c16 | c17 | c18 |\n\nafter";
+    var f = try MarkdownFrame.init(ragged);
+    defer f.deinit();
+    const result = try f.frame();
+    const box = try tag_box(&f, "markdown_table");
+
+    // Header has 2 columns -> exactly 1 interior vertical rule.
+    var rule_count: usize = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .rectangle or cmd.box.width > 2) continue;
+        if (@abs(cmd.box.height - box.height) > 1) continue;
+        if (cmd.box.x <= box.x or cmd.box.x >= box.x + box.width) continue;
+        rule_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), rule_count);
+
+    var saw_short = false;
+    var saw_wide1 = false;
+    var saw_wide2 = false;
+    var saw_c01 = false;
+    var saw_c02 = false;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (cmd.box.y < box.y or cmd.box.y >= box.y + box.height) continue;
+        try testing.expect(cmd.box.x >= box.x and
+            cmd.box.x + cmd.box.width <= box.x + box.width + 0.5);
+        const cell_text = result.bytes(cmd.kind.text.text);
+        if (std.mem.eql(u8, cell_text, "short_only")) saw_short = true;
+        if (std.mem.eql(u8, cell_text, "wide1")) saw_wide1 = true;
+        if (std.mem.eql(u8, cell_text, "wide2")) saw_wide2 = true;
+        if (std.mem.eql(u8, cell_text, "c01")) saw_c01 = true;
+        if (std.mem.eql(u8, cell_text, "c02")) saw_c02 = true;
+        try testing.expect(!std.mem.eql(u8, cell_text, "dropped3"));
+        try testing.expect(!std.mem.eql(u8, cell_text, "c18"));
+    }
+    try testing.expect(saw_short and saw_wide1 and saw_wide2 and saw_c01 and saw_c02);
+}
 /// A press and a release on the element with `tag` with the timeline selection on, as in the
 /// app: the button must stay drawn while it is held, and the release must copy.
 fn click_held(f: *MarkdownFrame, tag: []const u8) !void {

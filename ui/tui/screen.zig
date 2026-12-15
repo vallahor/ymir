@@ -15,6 +15,7 @@ const diff = @import("diff.zig");
 const theme = @import("theme.zig");
 const tty = @import("tty.zig");
 const activity = @import("activity.zig");
+const table_render = @import("table_render.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Color = cells.Color;
@@ -78,20 +79,20 @@ const Spool = union(enum) {
     after: Key,
 };
 
-const LinkSpan = struct {
+pub const LinkSpan = struct {
     start: u32,
     end: u32,
     url: []const u8,
 };
 
-const StyledText = struct {
+pub const StyledText = struct {
     bytes: []const u8,
     plain: Style,
     styles: []const Style = &.{},
     links: []const LinkSpan = &.{},
     base_offset: usize = 0,
 
-    fn slice(text: StyledText, start: usize, end: usize) StyledText {
+    pub fn slice(text: StyledText, start: usize, end: usize) StyledText {
         return .{
             .bytes = text.bytes[start..end],
             .plain = text.plain,
@@ -101,7 +102,7 @@ const StyledText = struct {
         };
     }
 
-    fn link_at(text: StyledText, local_offset: usize) []const u8 {
+    pub fn link_at(text: StyledText, local_offset: usize) []const u8 {
         if (text.links.len == 0) return "";
         const pos = text.base_offset + local_offset;
         for (text.links) |span| {
@@ -111,7 +112,7 @@ const StyledText = struct {
     }
 };
 
-const Lines = struct {
+pub const Lines = struct {
     output: Writer.Allocating,
     lines: std.ArrayList(Line) = .empty,
     text_bytes: std.ArrayList(u8) = .empty,
@@ -129,7 +130,7 @@ const Lines = struct {
     width: u16,
     column: u16 = 0,
     key: Key = .{ .item = 0, .part = 0 },
-    fn init(
+    pub fn init(
         arena: Allocator,
         width: u16,
         method: cells.WidthMethod,
@@ -228,7 +229,7 @@ const Lines = struct {
         lines.style = try theme.write_sgr(&lines.output.writer, lines.style, style, lines.depth);
     }
 
-    fn apply_link(lines: *Lines, url: []const u8) !void {
+    pub fn apply_link(lines: *Lines, url: []const u8) UsageError!void {
         if (std.mem.eql(u8, lines.active_link, url)) return;
         const w = &lines.output.writer;
         if (lines.active_link.len > 0) try theme.write_link_close(w);
@@ -236,7 +237,7 @@ const Lines = struct {
         lines.active_link = url;
     }
 
-    fn newline(lines: *Lines) !void {
+    pub fn newline(lines: *Lines) UsageError!void {
         const w = &lines.output.writer;
         if (lines.active_link.len > 0) {
             try theme.write_link_close(w);
@@ -263,7 +264,7 @@ const Lines = struct {
         try lines.newline();
     }
 
-    fn put_spaces(lines: *Lines, count: u16, style: Style) !void {
+    pub fn put_spaces(lines: *Lines, count: u16, style: Style) UsageError!void {
         const limit = @min(count, lines.width -| lines.column);
         if (limit == 0) return;
         try lines.apply_style(style);
@@ -274,7 +275,12 @@ const Lines = struct {
         lines.column += limit;
     }
 
-    fn put_repeat(lines: *Lines, glyph: []const u8, count: u16, style: Style) !void {
+    pub fn put_repeat(
+        lines: *Lines,
+        glyph: []const u8,
+        count: u16,
+        style: Style,
+    ) UsageError!void {
         const limit = @min(count, lines.width -| lines.column);
         if (limit == 0) return;
         try lines.apply_style(style);
@@ -314,7 +320,7 @@ const Lines = struct {
         return .{ .x = lines.column, .y = @intCast(lines.lines.items.len) };
     }
 
-    fn put(lines: *Lines, bytes: []const u8, style: Style, wrap: bool) !void {
+    pub fn put(lines: *Lines, bytes: []const u8, style: Style, wrap: bool) UsageError!void {
         try lines.put_run(.{ .bytes = bytes, .plain = style }, if (wrap) 0 else null);
     }
 
@@ -426,7 +432,11 @@ const Lines = struct {
         }
     }
 
-    fn put_grapheme(lines: *Lines, grapheme: *const cells.Grapheme, style: Style) !void {
+    pub fn put_grapheme(
+        lines: *Lines,
+        grapheme: *const cells.Grapheme,
+        style: Style,
+    ) UsageError!void {
         const w = &lines.output.writer;
         try lines.apply_style(style);
         if (grapheme.too_long) {
@@ -2323,27 +2333,8 @@ fn draw_agent_block(
                 try lines.put_words_styled(display, hang, "│", bar_s, .default);
                 try lines.newline();
             },
-            .table_head, .table_body => {
-                const tcells = markdown.table_cells(bytes);
-                const cell_style: Style = if (line.kind == .table_head)
-                    .{ .fg = lines.palette.strong, .mods = .{ .bold = true } }
-                else
-                    prose_style;
-                for (tcells.values[0..tcells.count], 0..) |cell, idx| {
-                    if (idx > 0) try lines.put(" │ ", .{ .fg = lines.palette.border }, false);
-                    const display = try lines.style_text(cell, cell_style);
-                    try lines.put_run(display, null);
-                }
-                try lines.newline();
-                if (line.kind == .table_head) {
-                    const rule_len = @max(
-                        @min(lines.width, @as(u16, tcells.count) * 10),
-                        @min(lines.width, 16),
-                    );
-                    try lines.put_repeat("─", rule_len, .{ .fg = lines.palette.border });
-                    try lines.newline();
-                }
-            },
+            .table_head => try table_render.draw(lines, &content, line, prose_style),
+            .table_body => {},
             .text => {
                 if (bytes.len > 0) {
                     const display = try lines.style_text(bytes, prose_style);
@@ -3271,7 +3262,7 @@ fn put_clipped(lines: *Lines, text: []const u8, style: Style, end_column: u16) !
     }
 }
 
-const UsageError = std.mem.Allocator.Error || Writer.Error;
+pub const UsageError = std.mem.Allocator.Error || Writer.Error;
 
 fn layout_usage(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
@@ -3761,7 +3752,13 @@ pub fn draw(
 }
 
 /// Puts the lines `first` to `end` in `back` from `row` down; rows past the screen clip.
-fn paint_lines(back: *cells.Buffer, lines: *const Lines, first: usize, end: usize, row: u16) void {
+pub fn paint_lines(
+    back: *cells.Buffer,
+    lines: *const Lines,
+    first: usize,
+    end: usize,
+    row: u16,
+) void {
     const back_cells = back.cells.slice();
     const texts = back_cells.items(.text);
     const widths = back_cells.items(.width);

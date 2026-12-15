@@ -1527,9 +1527,9 @@ fn draw_standalone_table(
 
     var widths: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0);
     for (rows[0..row_count], 0..) |ln, r| {
-        const cells = markdown.table_cells(lines.bytes(ln));
+        const cells = markdown.table_cells_for(lines.bytes(ln), cols);
         const role: TextRole = if (r == 0 and ln.kind == .table_head) .bold else .ui;
-        for (cells.values[0..@min(cells.count, cols)], 0..) |cell, c| {
+        for (cells.values[0..cells.count], 0..) |cell, c| {
             const w = ctx.text_advance(role, markdown.clip_utf8(cell, LINE_BYTES_MAX)) + 2 * pad_x;
             widths[c] = @max(widths[c], w);
         }
@@ -1559,8 +1559,8 @@ fn draw_standalone_table(
         var line_box = try tree.begin(ctx, div().key(r).h(.{ .fixed = row_h }));
         defer line_box.end(ctx);
         const is_head = r == 0 and ln.kind == .table_head;
-        const cells = markdown.table_cells(lines.bytes(ln));
-        for (cells.values[0..@min(cells.count, cols)], 0..) |cell, c| {
+        const cells = markdown.table_cells_for(lines.bytes(ln), cols);
+        for (cells.values[0..cells.count], 0..) |cell, c| {
             const col_id = try ctx.make_id(@src(), .{ .number = c });
             var cell_box = try line_box.begin(ctx, div().with_id(col_id)
                 .w(.{ .fixed = widths[c] }).h(.grow).overflow_x_hidden().items_center());
@@ -1703,8 +1703,8 @@ const DocBand = struct {
 const DocGrid = struct {
     widths: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
     minimums: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
+    columns: u8 = 0,
     total: f32 = 0,
-
     fn measure(
         grid: *DocGrid,
         cells: *const markdown.TableCells,
@@ -1731,6 +1731,7 @@ const DocGrid = struct {
     }
 
     fn fit(grid: *DocGrid, count: u8, width: f32) void {
+        grid.columns = count;
         const widths = grid.widths[0..count];
         const minimums = grid.minimums[0..count];
         var natural: f32 = 0;
@@ -2458,7 +2459,7 @@ pub const Document = struct {
                         for (0..DOC_LINES_MAX) |_| {
                             const next = scan.next() orelse break;
                             if (next.kind != .table_body) break;
-                            const values = markdown.table_cells(scan.bytes(next));
+                            const values = markdown.table_cells_for(scan.bytes(next), cells.count);
                             if (scale > 0) {
                                 grid.measure(
                                     &values,
@@ -2602,7 +2603,7 @@ pub const Document = struct {
         part: []const u8,
         head: bool,
     ) std.mem.Allocator.Error!u16 {
-        const cells = markdown.table_cells(part);
+        const cells = markdown.table_cells_for(part, grid.columns);
         var tallest: usize = 1;
         for (cells.values[0..cells.count], 0..) |cell, col| {
             const clipped = markdown.clip_utf8(cell, LINE_BYTES_MAX);
@@ -3138,7 +3139,7 @@ pub const Document = struct {
         const initial = doc.lines.items[first];
         const key = initial.block_start;
         const grid = doc.grids.get(key) orelse return first;
-        const columns = markdown.table_cells(doc.line_bytes(initial)).count;
+        const columns = grid.columns;
         const scale = rich_scale(ctx);
         const measure = ctx.measure orelse return first;
         var stop = first + 1;
@@ -3220,7 +3221,7 @@ pub const Document = struct {
             if (head) row_el = row_el.bg(.raised);
             var line_box = try tree.begin(ctx, row_el);
             defer line_box.end(ctx);
-            const cells = markdown.table_cells(doc.line_bytes(doc.lines.items[i]));
+            const cells = markdown.table_cells_for(doc.line_bytes(doc.lines.items[i]), columns);
             for (cells.values[0..cells.count], 0..) |cell, j| {
                 const col_id = try ctx.make_id(@src(), .{ .number = j });
                 var cell_box = try line_box.begin(ctx, div().with_id(col_id)

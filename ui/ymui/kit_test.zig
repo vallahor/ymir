@@ -2749,3 +2749,74 @@ test "kit: Markdown Document tables render header code, fill, and hbar scroll" {
     try expect(scrolled);
     try expect(screen.doc.selection.anchor == null);
 }
+
+test "kit: Markdown Document and standalone tables handle ragged rows safely" {
+    const ragged_md =
+        "| HeadA | HeadB |\n" ++
+        "|---|---|\n" ++
+        "| short_only |\n" ++
+        "| wide1 | wide2 | dropped3 | dropped4 |\n" ++
+        "| c01 | c02 | c03 | c04 | c05 | c06 | c07 | c08 | c09 | " ++
+        "c10 | c11 | c12 | c13 | c14 | c15 | c16 | c17 | c18 |\n";
+
+    // Document mode (pixel) with ragged short, wide, and >16-cell rows + scrolled past header.
+    const DocScreen = struct {
+        doc: Markdown.Document = .{},
+        pub fn run(s: *@This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{
+                .direction = .column,
+                .width = .{ .fixed = 360 },
+                .height = .{ .fixed = 220 },
+            });
+            defer element.box_end(ctx);
+            s.doc.draw(gpa, ctx, 360, 220, .{}) catch |err| switch (err) {
+                error.OutOfMemory => unreachable,
+                else => |e| return e,
+            };
+        }
+    };
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, PIXELS);
+    defer t.deinit();
+    var screen: DocScreen = .{};
+    defer screen.doc.deinit(gpa);
+    try screen.doc.set_source(gpa, ragged_md, &.{});
+    _ = try t.settle(ctx, &screen);
+
+    const rec = t.recorded();
+    try expect(std.mem.find(u8, rec, "\"short_only\"") != null);
+    try expect(std.mem.find(u8, rec, "\"wide1\"") != null);
+    try expect(std.mem.find(u8, rec, "\"wide2\"") != null);
+    try expect(std.mem.find(u8, rec, "\"c01\"") != null);
+    try expect(std.mem.find(u8, rec, "\"c02\"") != null);
+    try expect(std.mem.find(u8, rec, "\"dropped3\"") == null);
+    try expect(std.mem.find(u8, rec, "\"c18\"") == null);
+
+    // Standalone Markdown.draw with the same ragged rows.
+    const StandaloneScreen = struct {
+        pub fn run(_: *@This(), c: *Context) Error!void {
+            _ = try element.box_begin(c, @src(), .{
+                .direction = .column,
+                .width = .{ .fixed = 360 },
+                .height = .{ .fixed = 220 },
+            });
+            defer element.box_end(c);
+            _ = try Markdown.draw(c, @src(), ragged_md, .{ .width = 360 });
+        }
+    };
+    const ctx2 = try Context.create(gpa, .{});
+    defer ctx2.destroy(gpa);
+    var t2: Testing = .init(gpa, PIXELS);
+    defer t2.deinit();
+    var standalone: StandaloneScreen = .{};
+    _ = try t2.settle(ctx2, &standalone);
+
+    const rec2 = t2.recorded();
+    try expect(std.mem.find(u8, rec2, "\"short_only\"") != null);
+    try expect(std.mem.find(u8, rec2, "\"c01\"") != null);
+    try expect(std.mem.find(u8, rec2, "\"c02\"") != null);
+    try expect(std.mem.find(u8, rec2, "\"dropped3\"") == null);
+    try expect(std.mem.find(u8, rec2, "\"c18\"") == null);
+}
