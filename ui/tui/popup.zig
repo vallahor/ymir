@@ -783,8 +783,8 @@ pub const Command = enum {
         },
         .settings = .{
             .name = "/settings",
-            .description = "Change model, effort, access mode, and policy/sandbox",
-            .method = .@"model/list",
+            .description = "Open settings (General, Model, Policy, Sandbox, Account)",
+            .method = .@"settings/read",
         },
         .access = .{
             .name = "/access",
@@ -2205,6 +2205,31 @@ pub const AccessPopup = struct {
         }
     };
 
+    /// High-level capability classes that `policy.deny_caps` can disable when policy is enabled.
+    pub const Capability = enum(u8) {
+        shell,
+        write,
+        http,
+        git,
+        subagent,
+        mcp,
+
+        pub fn wire_name(cap: Capability) []const u8 {
+            return @tagName(cap);
+        }
+
+        pub fn label(cap: Capability) []const u8 {
+            return switch (cap) {
+                .shell => "Deny shell",
+                .write => "Deny write",
+                .http => "Deny http",
+                .git => "Deny git",
+                .subagent => "Deny subagent",
+                .mcp => "Deny mcp",
+            };
+        }
+    };
+
     pub const ScalarKey = enum(u8) {
         policy_enabled,
         policy_default,
@@ -2306,6 +2331,7 @@ pub const AccessPopup = struct {
 
     pub const PolicyScopeData = struct {
         lists: std.EnumArray(SimpleRuleList, std.ArrayList([]u8)) = .initFill(.empty),
+        deny_caps: std.EnumSet(Capability) = .empty,
         extra_json: ?[]u8 = null,
         has_raw_rules: bool = false,
 
@@ -2315,9 +2341,19 @@ pub const AccessPopup = struct {
                 for (list.items) |item| gpa.free(item);
                 list.clearRetainingCapacity();
             }
+            self.deny_caps = .empty;
             if (self.extra_json) |buf| gpa.free(buf);
             self.extra_json = null;
             self.has_raw_rules = false;
+        }
+
+        pub fn toggle_cap(self: *PolicyScopeData, cap: Capability) bool {
+            if (self.deny_caps.contains(cap)) {
+                self.deny_caps.remove(cap);
+                return false;
+            }
+            self.deny_caps.insert(cap);
+            return true;
         }
 
         pub fn deinit(self: *PolicyScopeData, gpa: Allocator) void {
@@ -2387,6 +2423,7 @@ pub const AccessPopup = struct {
             var extras: std.json.ObjectMap = .empty;
             defer extras.deinit(gpa);
             var it = obj.iterator();
+            const SpecialKey = enum { deny_caps, rules };
             while (it.next()) |entry| {
                 const key = entry.key_ptr.*;
                 if (std.meta.stringToEnum(SimpleRuleList, key)) |kind| {
@@ -2399,9 +2436,17 @@ pub const AccessPopup = struct {
                             };
                         }
                     }
+                } else if (std.meta.stringToEnum(SpecialKey, key) == .deny_caps) {
+                    if (entry.value_ptr.* == .array) {
+                        for (entry.value_ptr.array.items) |elem| {
+                            if (elem != .string) continue;
+                            if (std.meta.stringToEnum(Capability, elem.string)) |cap| {
+                                self.deny_caps.insert(cap);
+                            }
+                        }
+                    }
                 } else {
-                    const RawKey = enum { rules };
-                    if (std.meta.stringToEnum(RawKey, key) == .rules) self.has_raw_rules = true;
+                    if (std.meta.stringToEnum(SpecialKey, key) == .rules) self.has_raw_rules = true;
                     extras.put(gpa, key, entry.value_ptr.*) catch |err| {
                         std.log.warn("access: policy extra load: {s}", .{@errorName(err)});
                         return;
@@ -2435,8 +2480,11 @@ pub const AccessPopup = struct {
                 if (parsed) |val| {
                     if (val == .object) {
                         var it = val.object.iterator();
+                        const SkipKey = enum { deny_caps };
                         while (it.next()) |entry| {
-                            if (std.meta.stringToEnum(SimpleRuleList, entry.key_ptr.*) != null) {
+                            if (std.meta.stringToEnum(SimpleRuleList, entry.key_ptr.*) != null or
+                                std.meta.stringToEnum(SkipKey, entry.key_ptr.*) == .deny_caps)
+                            {
                                 continue;
                             }
                             try obj.put(
@@ -2447,6 +2495,15 @@ pub const AccessPopup = struct {
                         }
                     }
                 }
+            }
+            if (self.deny_caps.count() > 0) {
+                var arr = std.json.Array.init(arena);
+                for (std.enums.values(Capability)) |cap| {
+                    if (self.deny_caps.contains(cap)) {
+                        try arr.append(.{ .string = cap.wire_name() });
+                    }
+                }
+                try obj.put(arena, "deny_caps", .{ .array = arr });
             }
             for (std.enums.values(SimpleRuleList)) |kind| {
                 const items = self.lists.getPtrConst(kind).items;
@@ -3065,7 +3122,7 @@ pub const AccessPopup = struct {
         };
     }
 
-    fn step_scalar(self: *const AccessPopup, key: ScalarKey, reverse: bool) Action {
+    pub fn step_scalar(self: *const AccessPopup, key: ScalarKey, reverse: bool) Action {
         const cur = self.scoped_scalar_text(self.scope, key);
         const choices: []const []const u8 = switch (key) {
             .policy_enabled, .sandbox => &.{ "off", "on" },
@@ -3236,6 +3293,1050 @@ pub const AccessPopup = struct {
             .string => |s| SandboxBash.parse(s),
             else => null,
         };
+    }
+};
+
+/// Closed set of tabs for the unified TUI `/settings` & `/access` overlay.
+pub const SettingsTab = enum(u8) {
+    general,
+    model,
+    policy,
+    sandbox,
+    account,
+
+    pub const COUNT: u8 = @intCast(std.enums.values(SettingsTab).len);
+
+    pub fn number(tab: SettingsTab) u8 {
+        return @as(u8, @backingInt(tab)) + 1;
+    }
+
+    pub fn label(tab: SettingsTab) []const u8 {
+        return switch (tab) {
+            .general => "General",
+            .model => "Model",
+            .policy => "Policy",
+            .sandbox => "Sandbox",
+            .account => "Account",
+        };
+    }
+
+    pub fn short_label(tab: SettingsTab) []const u8 {
+        return switch (tab) {
+            .general => "Gen",
+            .model => "Mod",
+            .policy => "Pol",
+            .sandbox => "Sbx",
+            .account => "Acc",
+        };
+    }
+
+    pub fn next(tab: SettingsTab) SettingsTab {
+        return switch (tab) {
+            .general => .model,
+            .model => .policy,
+            .policy => .sandbox,
+            .sandbox => .account,
+            .account => .general,
+        };
+    }
+
+    pub fn prev(tab: SettingsTab) SettingsTab {
+        return switch (tab) {
+            .general => .account,
+            .model => .general,
+            .policy => .model,
+            .sandbox => .policy,
+            .account => .sandbox,
+        };
+    }
+
+    pub fn from_digit(ch: u8) ?SettingsTab {
+        return switch (ch) {
+            '1' => .general,
+            '2' => .model,
+            '3' => .policy,
+            '4' => .sandbox,
+            '5' => .account,
+            else => null,
+        };
+    }
+};
+
+/// Unified keyboard-first tabbed Settings overlay (`/settings` and `/access`).
+/// Absorbs Policy & OS Sandbox controls from `AccessPopup` plus General, Model, and Account/Auth.
+pub const SettingsOverlay = struct {
+    pub const INPUT_BYTES_MAX: u16 = 512;
+    pub const PROVIDERS_MAX: u8 = 32;
+
+    pub const EffortEscalate = enum(u8) {
+        off,
+        on,
+        force,
+
+        pub fn parse(text: []const u8) ?EffortEscalate {
+            return std.meta.stringToEnum(EffortEscalate, text);
+        }
+
+        pub fn wire_str(val: EffortEscalate) []const u8 {
+            return @tagName(val);
+        }
+
+        pub fn next(val: EffortEscalate) EffortEscalate {
+            return switch (val) {
+                .off => .on,
+                .on => .force,
+                .force => .off,
+            };
+        }
+    };
+
+    pub const KeepAwake = enum(u8) {
+        when_working,
+        never,
+
+        pub fn parse(text: []const u8) ?KeepAwake {
+            return std.meta.stringToEnum(KeepAwake, text);
+        }
+
+        pub fn wire_str(val: KeepAwake) []const u8 {
+            return @tagName(val);
+        }
+
+        pub fn next(val: KeepAwake) KeepAwake {
+            return switch (val) {
+                .when_working => .never,
+                .never => .when_working,
+            };
+        }
+    };
+
+    pub const SessionStart = enum(u8) {
+        launch_folder,
+        git_root,
+
+        pub fn parse(text: []const u8) ?SessionStart {
+            return std.meta.stringToEnum(SessionStart, text);
+        }
+
+        pub fn wire_str(val: SessionStart) []const u8 {
+            return @tagName(val);
+        }
+
+        pub fn next(val: SessionStart) SessionStart {
+            return switch (val) {
+                .launch_folder => .git_root,
+                .git_root => .launch_folder,
+            };
+        }
+    };
+
+    pub const GrammarOffer = enum(u8) {
+        ask,
+        never,
+
+        pub fn parse(text: []const u8) ?GrammarOffer {
+            return std.meta.stringToEnum(GrammarOffer, text);
+        }
+
+        pub fn wire_str(val: GrammarOffer) []const u8 {
+            return @tagName(val);
+        }
+
+        pub fn next(val: GrammarOffer) GrammarOffer {
+            return switch (val) {
+                .ask => .never,
+                .never => .ask,
+            };
+        }
+    };
+
+    pub const GeneralRow = enum(u8) {
+        mode,
+        theme,
+        thinking,
+        show_thinking,
+        tools_expanded,
+        codemode_stream,
+        search,
+        test_reuse,
+        keep_awake,
+        session_start,
+        grammar_offer,
+
+        pub fn label(row: GeneralRow) []const u8 {
+            return switch (row) {
+                .mode => "Access mode",
+                .theme => "Theme",
+                .thinking => "Thinking effort",
+                .show_thinking => "Show thinking",
+                .tools_expanded => "Tool output",
+                .codemode_stream => "Codemode stream",
+                .search => "Search backend",
+                .test_reuse => "Test reuse",
+                .keep_awake => "Keep awake",
+                .session_start => "Session start",
+                .grammar_offer => "Grammar offer",
+            };
+        }
+    };
+
+    pub const ModelRow = enum(u8) {
+        model,
+        provider,
+        thinking,
+        effort_escalate,
+        tools_mode,
+        codemode_preferred,
+        fallback,
+
+        pub fn label(row: ModelRow) []const u8 {
+            return switch (row) {
+                .model => "Model",
+                .provider => "Provider",
+                .thinking => "Thinking effort",
+                .effort_escalate => "Effort escalate",
+                .tools_mode => "Tools mode",
+                .codemode_preferred => "Prefer codemode",
+                .fallback => "Fallback model",
+            };
+        }
+    };
+
+    pub const AccountRow = union(enum) {
+        active_login,
+        active_logout,
+        refresh,
+        provider: u8,
+        claude_info,
+    };
+
+    pub const Row = union(enum) {
+        general: GeneralRow,
+        model: ModelRow,
+        scope,
+        scalar: AccessPopup.ScalarKey,
+        deny_cap: AccessPopup.Capability,
+        policy_add: AccessPopup.SimpleRuleList,
+        policy_item: struct { list: AccessPopup.SimpleRuleList, index: u16 },
+        net_allow_add,
+        net_allow_item: u16,
+        account: AccountRow,
+    };
+
+    pub const EditTarget = union(enum) {
+        policy_rule: AccessPopup.SimpleRuleList,
+        net_allow,
+        provider_key: u8,
+
+        pub fn is_secret(target: EditTarget) bool {
+            return switch (target) {
+                .provider_key => true,
+                .policy_rule, .net_allow => false,
+            };
+        }
+    };
+
+    pub const KeyText = struct {
+        bytes: [INPUT_BYTES_MAX]u8 = undefined,
+        len: u16 = 0,
+
+        pub fn slice(self: *const KeyText) []const u8 {
+            return self.bytes[0..self.len];
+        }
+
+        pub fn init(raw: []const u8) ?KeyText {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0 or trimmed.len > INPUT_BYTES_MAX) return null;
+            var out: KeyText = .{ .len = @intCast(trimmed.len) };
+            @memcpy(out.bytes[0..trimmed.len], trimmed);
+            return out;
+        }
+    };
+
+    pub const Action = union(enum) {
+        none,
+        close,
+        tab_changed: SettingsTab,
+        open_model_picker,
+        toggle_show_thinking,
+        toggle_tools_expanded,
+        cycle_general: GeneralRow,
+        cycle_model: ModelRow,
+        clear_fallback,
+        write_access_scalar: struct {
+            scope: wire.WriteScope,
+            key: AccessPopup.ScalarKey,
+            value: ?[]const u8,
+        },
+        toggle_deny_cap: struct {
+            scope: wire.WriteScope,
+            cap: AccessPopup.Capability,
+        },
+        add_policy_rule: struct {
+            scope: wire.WriteScope,
+            list: AccessPopup.SimpleRuleList,
+            text: AccessPopup.RuleText,
+        },
+        remove_policy_rule: struct {
+            scope: wire.WriteScope,
+            list: AccessPopup.SimpleRuleList,
+            index: u16,
+        },
+        add_net_allow: struct {
+            scope: wire.WriteScope,
+            host: AccessPopup.RuleText,
+        },
+        remove_net_allow: struct {
+            scope: wire.WriteScope,
+            index: u16,
+        },
+        signin: struct {
+            /// null = active provider of current model.
+            provider_index: ?u8 = null,
+            action: wire.SigninAction,
+        },
+        set_provider_key: struct {
+            provider_index: u8,
+            key: KeyText,
+        },
+        remove_provider_key: u8,
+        refresh_providers,
+    };
+
+    pub const GeneralState = struct {
+        mode_layer: AccessPopup.Layer = .default,
+        theme_layer: AccessPopup.Layer = .default,
+        thinking_layer: AccessPopup.Layer = .default,
+        model_layer: AccessPopup.Layer = .default,
+        tools_mode_layer: AccessPopup.Layer = .default,
+        codemode_stream_layer: AccessPopup.Layer = .default,
+        search_layer: AccessPopup.Layer = .default,
+        codemode_preferred: bool = true,
+        codemode_preferred_layer: AccessPopup.Layer = .default,
+        effort_escalate: EffortEscalate = .off,
+        effort_escalate_layer: AccessPopup.Layer = .default,
+        test_reuse: AccessPopup.PolicySwitch = .on,
+        test_reuse_layer: AccessPopup.Layer = .default,
+        keep_awake: KeepAwake = .when_working,
+        keep_awake_layer: AccessPopup.Layer = .default,
+        session_start: SessionStart = .launch_folder,
+        session_start_layer: AccessPopup.Layer = .default,
+        grammar_offer: GrammarOffer = .ask,
+        grammar_offer_layer: AccessPopup.Layer = .default,
+        fallback_bytes: [128]u8 = @splat(0),
+        fallback_len: u8 = 0,
+        fallback_layer: AccessPopup.Layer = .default,
+
+        pub fn fallback(self: *const GeneralState) []const u8 {
+            return self.fallback_bytes[0..self.fallback_len];
+        }
+
+        pub fn set_fallback(self: *GeneralState, text: []const u8, layer: AccessPopup.Layer) void {
+            const len: u8 = @intCast(@min(text.len, self.fallback_bytes.len));
+            @memcpy(self.fallback_bytes[0..len], text[0..len]);
+            self.fallback_len = len;
+            self.fallback_layer = layer;
+        }
+    };
+
+    pub const ProviderEntry = struct {
+        id_bytes: [48]u8 = @splat(0),
+        id_len: u8 = 0,
+        name_bytes: [64]u8 = @splat(0),
+        name_len: u8 = 0,
+        key_env_bytes: [64]u8 = @splat(0),
+        key_env_len: u8 = 0,
+        key: wire.KeySource = .none,
+        sign_in: bool = false,
+        verify: bool = false,
+
+        pub fn id(self: *const ProviderEntry) []const u8 {
+            return self.id_bytes[0..self.id_len];
+        }
+
+        pub fn name(self: *const ProviderEntry) []const u8 {
+            return if (self.name_len > 0) self.name_bytes[0..self.name_len] else self.id();
+        }
+
+        pub fn key_env(self: *const ProviderEntry) []const u8 {
+            return self.key_env_bytes[0..self.key_env_len];
+        }
+
+        pub fn status_label(self: *const ProviderEntry) []const u8 {
+            return switch (self.key) {
+                .shell => "key (shell)",
+                .file => if (self.sign_in) "signed in" else "key (env file)",
+                .none => if (self.sign_in) "signed out" else "no key",
+            };
+        }
+    };
+
+    pub const ClaudeState = struct {
+        known: bool = false,
+        logged_in: bool = false,
+        plan_bytes: [48]u8 = @splat(0),
+        plan_len: u8 = 0,
+        email_bytes: [96]u8 = @splat(0),
+        email_len: u8 = 0,
+
+        pub fn plan(self: *const ClaudeState) []const u8 {
+            return self.plan_bytes[0..self.plan_len];
+        }
+
+        pub fn email(self: *const ClaudeState) []const u8 {
+            return self.email_bytes[0..self.email_len];
+        }
+    };
+
+    pub const ProvidersState = struct {
+        loaded: bool = false,
+        entries: [PROVIDERS_MAX]ProviderEntry = @splat(.{}),
+        count: u8 = 0,
+        env_file_bytes: [256]u8 = @splat(0),
+        env_file_len: u16 = 0,
+        signin_phase: wire.SigninPhase = .none,
+        signin_message_bytes: [256]u8 = @splat(0),
+        signin_message_len: u16 = 0,
+        claude: ClaudeState = .{},
+
+        pub fn env_file(self: *const ProvidersState) []const u8 {
+            return self.env_file_bytes[0..self.env_file_len];
+        }
+
+        pub fn signin_message(self: *const ProvidersState) []const u8 {
+            return self.signin_message_bytes[0..self.signin_message_len];
+        }
+
+        pub fn find(self: *const ProvidersState, provider_id: []const u8) ?*const ProviderEntry {
+            for (self.entries[0..self.count]) |*entry| {
+                if (std.mem.eql(u8, entry.id(), provider_id)) return entry;
+            }
+            return null;
+        }
+
+        pub fn load(self: *ProvidersState, result: wire.ProvidersResult) void {
+            self.loaded = true;
+            const n: u8 = @intCast(@min(result.providers.len, PROVIDERS_MAX));
+            self.count = n;
+            for (result.providers[0..n], 0..) |src, i| {
+                var dst: ProviderEntry = .{
+                    .key = src.key,
+                    .sign_in = src.sign_in,
+                    .verify = src.verify,
+                };
+                copy_bounded_u8(&dst.id_bytes, &dst.id_len, src.id);
+                copy_bounded_u8(&dst.name_bytes, &dst.name_len, src.name);
+                copy_bounded_u8(&dst.key_env_bytes, &dst.key_env_len, src.key_env);
+                self.entries[i] = dst;
+            }
+            copy_bounded_u16(&self.env_file_bytes, &self.env_file_len, result.env_file);
+            self.signin_phase = result.signin.phase;
+            const msg = if (result.signin.message.len > 0)
+                result.signin.message
+            else
+                result.message;
+            copy_bounded_u16(&self.signin_message_bytes, &self.signin_message_len, msg);
+            if (result.claude.known) {
+                self.claude.known = true;
+                self.claude.logged_in = result.claude.logged_in;
+                copy_bounded_u8(&self.claude.plan_bytes, &self.claude.plan_len, result.claude.plan);
+                copy_bounded_u8(
+                    &self.claude.email_bytes,
+                    &self.claude.email_len,
+                    result.claude.email,
+                );
+            }
+        }
+    };
+
+    const POLICY_SCALARS = [_]AccessPopup.ScalarKey{ .policy_enabled, .policy_default };
+    const SANDBOX_SCALARS = [_]AccessPopup.ScalarKey{
+        .sandbox,
+        .sandbox_level,
+        .sandbox_net,
+        .sandbox_bash,
+    };
+
+    open: bool = false,
+    tab: SettingsTab = .general,
+    selected: std.EnumArray(SettingsTab, u32) = .initFill(0),
+    scroll: std.EnumArray(SettingsTab, u32) = .initFill(0),
+    editing: ?EditTarget = null,
+    input_bytes: [INPUT_BYTES_MAX]u8 = @splat(0),
+    input_len: u16 = 0,
+    input_cursor: u16 = 0,
+    general: GeneralState = .{},
+    access: AccessPopup,
+    providers: ProvidersState = .{},
+
+    pub fn init(gpa: Allocator) SettingsOverlay {
+        return .{ .access = .init(gpa) };
+    }
+
+    pub fn deinit(self: *SettingsOverlay) void {
+        self.access.deinit();
+        self.* = undefined;
+    }
+
+    pub fn show(self: *SettingsOverlay, tab: SettingsTab) void {
+        self.open = true;
+        self.tab = tab;
+        self.editing = null;
+        self.input_len = 0;
+        self.input_cursor = 0;
+        self.clamp_selection();
+    }
+
+    pub fn show_row(self: *SettingsOverlay, tab: SettingsTab, row: u32) void {
+        self.show(tab);
+        self.selected.set(tab, row);
+        self.clamp_selection();
+    }
+
+    pub fn close(self: *SettingsOverlay) void {
+        self.open = false;
+        self.editing = null;
+        self.input_len = 0;
+        self.input_cursor = 0;
+    }
+
+    pub fn clear_settings(self: *SettingsOverlay) void {
+        self.general = .{};
+        self.access.clear_settings();
+        self.clamp_selection();
+    }
+
+    pub fn clear_providers(self: *SettingsOverlay) void {
+        self.providers = .{};
+        self.clamp_selection();
+    }
+
+    pub fn input_text(self: *const SettingsOverlay) []const u8 {
+        return self.input_bytes[0..self.input_len];
+    }
+
+    pub fn paste(self: *SettingsOverlay, text: []const u8) void {
+        if (self.editing == null) return;
+        paste_insert(&self.input_bytes, &self.input_len, &self.input_cursor, text);
+    }
+
+    pub fn current_selected(self: *const SettingsOverlay) u32 {
+        return self.selected.get(self.tab);
+    }
+
+    pub fn current_scroll_ptr(self: *SettingsOverlay) *u32 {
+        return self.scroll.getPtr(self.tab);
+    }
+
+    pub fn take_setting(self: *SettingsOverlay, setting: wire.SettingValue) void {
+        self.access.take_setting(setting);
+        const eff_layer = effective_layer_of(setting);
+        const Known = enum {
+            mode,
+            theme,
+            thinking,
+            model,
+            fallback,
+            tools_mode,
+            codemode_stream,
+            codemode_preferred,
+            effort_escalate,
+            search,
+            test_reuse,
+            keep_awake,
+            session_start,
+            grammar_offer,
+        };
+        const which = std.meta.stringToEnum(Known, setting.key) orelse return;
+        switch (which) {
+            .mode => self.general.mode_layer = eff_layer,
+            .theme => self.general.theme_layer = eff_layer,
+            .thinking => self.general.thinking_layer = eff_layer,
+            .model => self.general.model_layer = eff_layer,
+            .tools_mode => self.general.tools_mode_layer = eff_layer,
+            .codemode_stream => self.general.codemode_stream_layer = eff_layer,
+            .search => self.general.search_layer = eff_layer,
+            .fallback => switch (setting.value) {
+                .string => |s| self.general.set_fallback(s, eff_layer),
+                .null => self.general.set_fallback("", .default),
+                else => {},
+            },
+            .codemode_preferred => switch (setting.value) {
+                .bool => |b| {
+                    self.general.codemode_preferred = b;
+                    self.general.codemode_preferred_layer = eff_layer;
+                },
+                else => {},
+            },
+            .effort_escalate => if (setting.value == .string) {
+                if (EffortEscalate.parse(setting.value.string)) |v| {
+                    self.general.effort_escalate = v;
+                    self.general.effort_escalate_layer = eff_layer;
+                }
+            },
+            .test_reuse => if (setting.value == .string) {
+                if (AccessPopup.PolicySwitch.parse(setting.value.string)) |v| {
+                    self.general.test_reuse = v;
+                    self.general.test_reuse_layer = eff_layer;
+                }
+            },
+            .keep_awake => if (setting.value == .string) {
+                if (KeepAwake.parse(setting.value.string)) |v| {
+                    self.general.keep_awake = v;
+                    self.general.keep_awake_layer = eff_layer;
+                }
+            },
+            .session_start => if (setting.value == .string) {
+                if (SessionStart.parse(setting.value.string)) |v| {
+                    self.general.session_start = v;
+                    self.general.session_start_layer = eff_layer;
+                }
+            },
+            .grammar_offer => if (setting.value == .string) {
+                if (GrammarOffer.parse(setting.value.string)) |v| {
+                    self.general.grammar_offer = v;
+                    self.general.grammar_offer_layer = eff_layer;
+                }
+            },
+        }
+    }
+
+    pub fn row_count(self: *const SettingsOverlay) u32 {
+        return switch (self.tab) {
+            .general => @intCast(std.enums.values(GeneralRow).len),
+            .model => @intCast(std.enums.values(ModelRow).len),
+            .policy => blk: {
+                var count: u32 = 1 + POLICY_SCALARS.len +
+                    @as(u32, @intCast(std.enums.values(AccessPopup.Capability).len));
+                const policy_data = self.access.policy_scopes.getPtrConst(self.access.scope);
+                for (std.enums.values(AccessPopup.SimpleRuleList)) |kind| {
+                    count += 1 + @as(u32, @intCast(policy_data.items_of(kind).len));
+                }
+                break :blk count;
+            },
+            .sandbox => blk: {
+                var count: u32 = 1 + SANDBOX_SCALARS.len + 1;
+                if (AccessPopup.allows_net_allow(self.access.scope)) {
+                    const hosts = self.access.net_allow_scopes.getPtrConst(
+                        self.access.scope,
+                    ).items.items;
+                    count += @as(u32, @intCast(hosts.len));
+                }
+                break :blk count;
+            },
+            .account => 3 + @as(u32, self.providers.count) +
+                @as(u32, @intFromBool(self.providers.claude.known)),
+        };
+    }
+
+    pub fn row_at(self: *const SettingsOverlay, target: u32) Row {
+        switch (self.tab) {
+            .general => {
+                const rows = std.enums.values(GeneralRow);
+                return .{ .general = rows[@min(target, rows.len - 1)] };
+            },
+            .model => {
+                const rows = std.enums.values(ModelRow);
+                return .{ .model = rows[@min(target, rows.len - 1)] };
+            },
+            .policy => {
+                if (target == 0) return .scope;
+                var cursor: u32 = 1;
+                if (target < cursor + POLICY_SCALARS.len) {
+                    return .{ .scalar = POLICY_SCALARS[target - cursor] };
+                }
+                cursor += POLICY_SCALARS.len;
+                const caps = std.enums.values(AccessPopup.Capability);
+                if (target < cursor + caps.len) {
+                    return .{ .deny_cap = caps[target - cursor] };
+                }
+                cursor += caps.len;
+                const policy_data = self.access.policy_scopes.getPtrConst(self.access.scope);
+                for (std.enums.values(AccessPopup.SimpleRuleList)) |kind| {
+                    if (target == cursor) return .{ .policy_add = kind };
+                    cursor += 1;
+                    const items = policy_data.items_of(kind);
+                    if (target < cursor + items.len) {
+                        return .{ .policy_item = .{
+                            .list = kind,
+                            .index = @intCast(target - cursor),
+                        } };
+                    }
+                    cursor += @intCast(items.len);
+                }
+                return .{ .policy_add = .deny_net };
+            },
+            .sandbox => {
+                if (target == 0) return .scope;
+                var cursor: u32 = 1;
+                if (target < cursor + SANDBOX_SCALARS.len) {
+                    return .{ .scalar = SANDBOX_SCALARS[target - cursor] };
+                }
+                cursor += SANDBOX_SCALARS.len;
+                if (target == cursor) return .net_allow_add;
+                cursor += 1;
+                return .{ .net_allow_item = @intCast(target - cursor) };
+            },
+            .account => {
+                if (target == 0) return .{ .account = .active_login };
+                if (target == 1) return .{ .account = .active_logout };
+                if (target == 2) return .{ .account = .refresh };
+                const idx = target - 3;
+                if (idx < self.providers.count) {
+                    return .{ .account = .{ .provider = @intCast(idx) } };
+                }
+                return .{ .account = .claude_info };
+            },
+        }
+    }
+
+    pub fn clamp_selection(self: *SettingsOverlay) void {
+        const total = self.row_count();
+        const sel = self.selected.getPtr(self.tab);
+        if (total == 0) {
+            sel.* = 0;
+        } else if (sel.* >= total) {
+            sel.* = total - 1;
+        }
+    }
+
+    fn switch_tab(self: *SettingsOverlay, next_tab: SettingsTab) Action {
+        if (self.tab == next_tab) return .none;
+        self.tab = next_tab;
+        self.clamp_selection();
+        return .{ .tab_changed = next_tab };
+    }
+
+    pub fn handle_key(
+        self: *SettingsOverlay,
+        key: event.Key,
+        page_rows: u32,
+        login_pending: bool,
+    ) Action {
+        if (self.editing) |target| return self.handle_edit_key(target, key);
+        const total = self.row_count();
+        const sel = self.selected.getPtr(self.tab);
+
+        switch (key.code) {
+            .escape => {
+                self.close();
+                return .close;
+            },
+            .tab => return self.switch_tab(
+                if (key.mods.shift) self.tab.prev() else self.tab.next(),
+            ),
+            .left => return self.switch_tab(self.tab.prev()),
+            .right => return self.switch_tab(self.tab.next()),
+            .up => {
+                sel.* -|= 1;
+                return .none;
+            },
+            .down => {
+                if (total > 0) sel.* = @min(sel.* + 1, total - 1);
+                return .none;
+            },
+            .page_up => {
+                sel.* -|= @max(1, page_rows);
+                return .none;
+            },
+            .page_down => {
+                if (total > 0) sel.* = @min(sel.* +| @max(1, page_rows), total - 1);
+                return .none;
+            },
+            .enter => return self.activate_row(login_pending),
+            .backspace, .delete => return self.handle_remove_or_reset(),
+            .codepoint => if (!key.mods.ctrl and !key.mods.alt and !key.mods.super) {
+                const cp = key.codepoint;
+                if (cp >= '1' and cp <= '5') {
+                    if (SettingsTab.from_digit(@intCast(cp))) |next_tab| {
+                        return self.switch_tab(next_tab);
+                    }
+                }
+                switch (cp) {
+                    ' ' => return self.activate_row(login_pending),
+                    'j' => {
+                        if (total > 0) sel.* = @min(sel.* + 1, total - 1);
+                        return .none;
+                    },
+                    'k' => {
+                        sel.* -|= 1;
+                        return .none;
+                    },
+                    's', 'S' => {
+                        if (self.tab == .policy or self.tab == .sandbox) {
+                            self.cycle_scope(cp == 'S');
+                        }
+                        return .none;
+                    },
+                    'a' => {
+                        switch (self.row_at(sel.*)) {
+                            .policy_add => |list| self.start_edit(.{ .policy_rule = list }),
+                            .policy_item => |it| self.start_edit(.{ .policy_rule = it.list }),
+                            .net_allow_add, .net_allow_item => {
+                                if (AccessPopup.allows_net_allow(self.access.scope)) {
+                                    self.start_edit(.net_allow);
+                                }
+                            },
+                            else => {},
+                        }
+                        return .none;
+                    },
+                    'r' => {
+                        if (self.tab == .account) return .refresh_providers;
+                        return self.handle_remove_or_reset();
+                    },
+                    'x' => return self.handle_remove_or_reset(),
+                    else => return .none,
+                }
+            },
+            else => return .none,
+        }
+        return .none;
+    }
+
+    fn cycle_scope(self: *SettingsOverlay, reverse: bool) void {
+        self.access.scope = switch (self.access.scope) {
+            .global => if (reverse) .session else .project,
+            .project => if (reverse) .global else .session,
+            .session => if (reverse) .project else .global,
+        };
+        self.clamp_selection();
+    }
+
+    fn start_edit(self: *SettingsOverlay, target: EditTarget) void {
+        self.editing = target;
+        self.input_len = 0;
+        self.input_cursor = 0;
+    }
+
+    fn activate_row(self: *SettingsOverlay, login_pending: bool) Action {
+        const row = self.row_at(self.selected.get(self.tab));
+        return switch (row) {
+            .general => |g| switch (g) {
+                .show_thinking => .toggle_show_thinking,
+                .tools_expanded => .toggle_tools_expanded,
+                else => .{ .cycle_general = g },
+            },
+            .model => |m| switch (m) {
+                .model => .open_model_picker,
+                .provider => self.switch_tab(.account),
+                .fallback => .none,
+                else => .{ .cycle_model = m },
+            },
+            .scope => {
+                self.cycle_scope(false);
+                return .none;
+            },
+            .scalar => |skey| switch (self.access.step_scalar(skey, false)) {
+                .write_scalar => |ws| .{ .write_access_scalar = .{
+                    .scope = ws.scope,
+                    .key = ws.key,
+                    .value = ws.value,
+                } },
+                else => .none,
+            },
+            .deny_cap => |cap| .{ .toggle_deny_cap = .{
+                .scope = self.access.scope,
+                .cap = cap,
+            } },
+            .policy_add => |list| {
+                self.start_edit(.{ .policy_rule = list });
+                return .none;
+            },
+            .policy_item => |it| {
+                self.start_edit(.{ .policy_rule = it.list });
+                return .none;
+            },
+            .net_allow_add, .net_allow_item => {
+                if (AccessPopup.allows_net_allow(self.access.scope)) {
+                    self.start_edit(.net_allow);
+                }
+                return .none;
+            },
+            .account => |acct| switch (acct) {
+                .active_login => .{ .signin = .{
+                    .provider_index = null,
+                    .action = if (login_pending) .cancel else .sign_in,
+                } },
+                .active_logout => .{ .signin = .{
+                    .provider_index = null,
+                    .action = .sign_out,
+                } },
+                .refresh => .refresh_providers,
+                .provider => |idx| blk: {
+                    if (idx >= self.providers.count) break :blk .none;
+                    const entry = self.providers.entries[idx];
+                    if (entry.sign_in) {
+                        const waiting = login_pending or self.providers.signin_phase == .waiting;
+                        break :blk .{ .signin = .{
+                            .provider_index = idx,
+                            .action = if (waiting) .cancel else .sign_in,
+                        } };
+                    }
+                    self.start_edit(.{ .provider_key = idx });
+                    break :blk .none;
+                },
+                .claude_info => .none,
+            },
+        };
+    }
+
+    fn handle_remove_or_reset(self: *SettingsOverlay) Action {
+        const row = self.row_at(self.selected.get(self.tab));
+        return switch (row) {
+            .model => |m| if (m == .fallback and self.general.fallback_len > 0)
+                .clear_fallback
+            else
+                .none,
+            .scalar => |skey| .{ .write_access_scalar = .{
+                .scope = self.access.scope,
+                .key = skey,
+                .value = null,
+            } },
+            .policy_item => |it| .{ .remove_policy_rule = .{
+                .scope = self.access.scope,
+                .list = it.list,
+                .index = it.index,
+            } },
+            .net_allow_item => |idx| if (AccessPopup.allows_net_allow(self.access.scope))
+                .{ .remove_net_allow = .{ .scope = self.access.scope, .index = idx } }
+            else
+                .none,
+            .account => |acct| switch (acct) {
+                .provider => |idx| blk: {
+                    if (idx >= self.providers.count) break :blk .none;
+                    const entry = self.providers.entries[idx];
+                    if (entry.sign_in) {
+                        break :blk .{ .signin = .{
+                            .provider_index = idx,
+                            .action = .sign_out,
+                        } };
+                    }
+                    if (entry.key == .file) break :blk .{ .remove_provider_key = idx };
+                    break :blk .none;
+                },
+                else => .none,
+            },
+            else => .none,
+        };
+    }
+
+    fn handle_edit_key(self: *SettingsOverlay, target: EditTarget, key: event.Key) Action {
+        switch (key.code) {
+            .escape => {
+                self.editing = null;
+                self.input_len = 0;
+                self.input_cursor = 0;
+                return .none;
+            },
+            .enter => {
+                const raw = self.input_text();
+                self.editing = null;
+                self.input_len = 0;
+                self.input_cursor = 0;
+                return switch (target) {
+                    .policy_rule => |list| blk: {
+                        const text = AccessPopup.RuleText.init(raw) orelse break :blk .none;
+                        break :blk .{ .add_policy_rule = .{
+                            .scope = self.access.scope,
+                            .list = list,
+                            .text = text,
+                        } };
+                    },
+                    .net_allow => blk: {
+                        const host = AccessPopup.RuleText.init(raw) orelse break :blk .none;
+                        break :blk .{ .add_net_allow = .{
+                            .scope = self.access.scope,
+                            .host = host,
+                        } };
+                    },
+                    .provider_key => |idx| blk: {
+                        const key_text = KeyText.init(raw) orelse break :blk .none;
+                        break :blk .{ .set_provider_key = .{
+                            .provider_index = idx,
+                            .key = key_text,
+                        } };
+                    },
+                };
+            },
+            .left => self.input_cursor = prev_utf8(&self.input_bytes, self.input_cursor),
+            .right => self.input_cursor = next_utf8(
+                &self.input_bytes,
+                self.input_len,
+                self.input_cursor,
+            ),
+            .home => self.input_cursor = 0,
+            .end => self.input_cursor = self.input_len,
+            .backspace => {
+                if (self.input_cursor > 0) {
+                    const prev = prev_utf8(&self.input_bytes, self.input_cursor);
+                    const tail = self.input_len - self.input_cursor;
+                    std.mem.copyForwards(
+                        u8,
+                        self.input_bytes[prev .. prev + tail],
+                        self.input_bytes[self.input_cursor..self.input_len],
+                    );
+                    self.input_len -= self.input_cursor - prev;
+                    self.input_cursor = prev;
+                }
+            },
+            .delete => {
+                if (self.input_cursor < self.input_len) {
+                    const next = next_utf8(&self.input_bytes, self.input_len, self.input_cursor);
+                    const tail = self.input_len - next;
+                    std.mem.copyForwards(
+                        u8,
+                        self.input_bytes[self.input_cursor .. self.input_cursor + tail],
+                        self.input_bytes[next..self.input_len],
+                    );
+                    self.input_len -= next - self.input_cursor;
+                }
+            },
+            .codepoint => if (!key.mods.ctrl and !key.mods.alt and !key.mods.super and
+                key.codepoint >= 0x20)
+            {
+                var buf: [4]u8 = undefined;
+                const encoded = std.unicode.utf8Encode(key.codepoint, &buf) catch return .none;
+                if (self.input_len + encoded <= INPUT_BYTES_MAX) {
+                    std.mem.copyBackwards(
+                        u8,
+                        self.input_bytes[self.input_cursor + encoded .. self.input_len + encoded],
+                        self.input_bytes[self.input_cursor..self.input_len],
+                    );
+                    @memcpy(
+                        self.input_bytes[self.input_cursor .. self.input_cursor + encoded],
+                        buf[0..encoded],
+                    );
+                    self.input_len += @intCast(encoded);
+                    self.input_cursor += @intCast(encoded);
+                }
+            },
+            else => {},
+        }
+        return .none;
+    }
+
+    fn effective_layer_of(setting: wire.SettingValue) AccessPopup.Layer {
+        if (setting.scope) |sc| return AccessPopup.Layer.from_wire(sc);
+        var best: AccessPopup.Layer = .default;
+        for (setting.chain) |entry| {
+            if (entry.refused or entry.value == .null) continue;
+            const layer = AccessPopup.Layer.from_wire(entry.scope);
+            if (@backingInt(layer) >= @backingInt(best)) best = layer;
+        }
+        return best;
+    }
+
+    fn copy_bounded_u8(dst: []u8, len_out: *u8, src: []const u8) void {
+        const n: u8 = @intCast(@min(src.len, dst.len));
+        @memcpy(dst[0..n], src[0..n]);
+        len_out.* = n;
+    }
+
+    fn copy_bounded_u16(dst: []u8, len_out: *u16, src: []const u8) void {
+        const n: u16 = @intCast(@min(src.len, dst.len));
+        @memcpy(dst[0..n], src[0..n]);
+        len_out.* = n;
     }
 };
 
@@ -3491,7 +4592,12 @@ test "tui u1: command popup merges builtins, server commands, skills, and fuzzy 
     // A host with no method for the built-ins: only the ones that need none show.
     cmd.set_served(.empty);
     try testing.expectEqual(@as(u32, 5), cmd.total_count());
-    cmd.set_served(.initMany(&.{ .@"project/sessions", .@"session/create", .@"model/list" }));
+    cmd.set_served(.initMany(&.{
+        .@"project/sessions",
+        .@"session/create",
+        .@"model/list",
+        .@"settings/read",
+    }));
 
     try cmd.set_remote(.{
         .commands = &.{
@@ -3854,4 +4960,85 @@ test "tui popup: ModelPicker UTF-8 backspace and paste keep valid UTF-8 and scro
     try testing.expectEqual(@as(u32, 1), scroll);
     adjust_scroll(&scroll, 3, 20, 5);
     try testing.expectEqual(@as(u32, 1), scroll);
+}
+
+test "tui popup: SettingsOverlay tabs, deny_caps round-trip, and provider key edit" {
+    var ov = SettingsOverlay.init(testing.allocator);
+    defer ov.deinit();
+
+    // Tab navigation: Tab, Shift+Tab, Left, Right, and 1..5 direct jumps.
+    ov.show(.general);
+    try testing.expectEqual(SettingsTab.general, ov.tab);
+    try testing.expectEqual(
+        SettingsTab.model,
+        ov.handle_key(.{ .code = .tab }, 10, false).tab_changed,
+    );
+    try testing.expectEqual(
+        SettingsTab.policy,
+        ov.handle_key(.{ .code = .right }, 10, false).tab_changed,
+    );
+    try testing.expectEqual(
+        SettingsTab.model,
+        ov.handle_key(.{ .code = .left }, 10, false).tab_changed,
+    );
+    try testing.expectEqual(
+        SettingsTab.general,
+        ov.handle_key(.{ .code = .tab, .mods = .{ .shift = true } }, 10, false).tab_changed,
+    );
+    try testing.expectEqual(
+        SettingsTab.account,
+        ov.handle_key(.{ .code = .codepoint, .codepoint = '5' }, 10, false).tab_changed,
+    );
+    try testing.expectEqual(
+        SettingsTab.policy,
+        ov.handle_key(.{ .code = .codepoint, .codepoint = '3' }, 10, false).tab_changed,
+    );
+
+    // Policy tab: s switches scope, deny_caps toggles emit clean wire JSON.
+    try testing.expectEqual(wire.WriteScope.session, ov.access.scope);
+    _ = ov.handle_key(.{ .code = .codepoint, .codepoint = 's' }, 10, false);
+    try testing.expectEqual(wire.WriteScope.global, ov.access.scope);
+    // Row 0 = scope, 1 = policy_enabled, 2 = policy_default, 3 = deny_cap(.shell).
+    _ = ov.handle_key(.{ .code = .codepoint, .codepoint = 'j' }, 10, false);
+    _ = ov.handle_key(.{ .code = .codepoint, .codepoint = 'j' }, 10, false);
+    _ = ov.handle_key(.{ .code = .codepoint, .codepoint = 'j' }, 10, false);
+    const cap_act = ov.handle_key(.{ .code = .enter }, 10, false);
+    try testing.expectEqual(wire.WriteScope.global, cap_act.toggle_deny_cap.scope);
+    try testing.expectEqual(AccessPopup.Capability.shell, cap_act.toggle_deny_cap.cap);
+    try testing.expect(ov.access.policy_scopes.getPtr(.global).toggle_cap(.shell));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const wire_pol = try ov.access.policy_scopes.getPtrConst(.global).build_wire_value(arena);
+    try testing.expect(wire_pol == .object);
+    const caps_arr = wire_pol.object.get("deny_caps").?.array.items;
+    try testing.expectEqual(@as(usize, 1), caps_arr.len);
+    try testing.expectEqualStrings("shell", caps_arr[0].string);
+
+    // Account tab: API-key provider opens secret edit and routes paste.
+    ov.providers.load(.{
+        .providers = &.{
+            .{
+                .id = "anthropic",
+                .name = "Anthropic",
+                .key_env = "ANTHROPIC_API_KEY",
+                .key = .none,
+            },
+            .{ .id = "openai-chatgpt", .name = "ChatGPT", .sign_in = true, .key = .none },
+        },
+        .signin = .{ .phase = .none },
+    });
+    _ = ov.handle_key(.{ .code = .codepoint, .codepoint = '5' }, 10, false);
+    // Rows: 0=active_login, 1=active_logout, 2=refresh, 3=anthropic, 4=openai-chatgpt.
+    _ = ov.handle_key(.{ .code = .down }, 10, false);
+    _ = ov.handle_key(.{ .code = .down }, 10, false);
+    _ = ov.handle_key(.{ .code = .down }, 10, false);
+    _ = ov.handle_key(.{ .code = .enter }, 10, false);
+    try testing.expect(ov.editing != null);
+    try testing.expect(ov.editing.?.is_secret());
+    ov.paste("sk-test-secret\nignored");
+    const key_act = ov.handle_key(.{ .code = .enter }, 10, false);
+    try testing.expectEqual(@as(u8, 0), key_act.set_provider_key.provider_index);
+    try testing.expectEqualStrings("sk-test-secret", key_act.set_provider_key.key.slice());
 }

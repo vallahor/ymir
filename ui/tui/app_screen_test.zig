@@ -702,10 +702,14 @@ fn drive_keys(
 
     try write_all(pty.master, "/settings\r");
     try exchange(peer, arena, .@"settings/read", SETTINGS);
+    try screen.wait_for_text(stream, pty, tui, "[1 General]");
+    try write_all(pty.master, "2");
+    try screen.wait_for_text(stream, pty, tui, "[2 Model]");
+    try write_all(pty.master, "\r");
     const models = "{\"models\":[{\"provider\":\"fake\",\"id\":\"alpha\"}," ++
         "{\"provider\":\"fake\",\"id\":\"beta\"}]}";
     try exchange(peer, arena, .@"model/list", models);
-    try screen.wait_for_text(stream, pty, tui, "Settings / Model");
+    try screen.wait_for_text(stream, pty, tui, "Models");
     try write_all(pty.master, "\x1b[B\r");
     const settings = try request(peer, arena, .@"settings/write");
     const params = settings.params.object;
@@ -4145,33 +4149,34 @@ test "tui access: /access completion, popup toggles across scopes, and policy ru
     const arena = rig.arena_state.allocator();
     const master = rig.pty.master;
 
-    // 1. `/access` alone opens the interactive Access & Security popup showing default-OFF state.
+    // 1. `/access` alone opens the unified SettingsOverlay on the Policy tab (default-OFF).
     try write_all(master, "/access\r");
     const r_pop = try request(rig.peer, arena, .@"settings/read");
     try respond(rig.peer, r_pop.id, "{\"settings\":[]}");
-    try rig.wait_for("Settings / Access & Security");
-    try rig.wait_for("Effective: Policy OFF · OS Sandbox OFF (fast default)");
+    try rig.wait_for("[3 Policy]");
+    try rig.wait_for("Policy OFF");
 
-    // Switch scope (Tab: Session -> Global), move to Sandbox level (row 4), step right -> off.
-    try write_all(master, "\t\x1b[B\x1b[B\x1b[B\x1b[B\x1b[C");
+    // Jump to Sandbox tab (`4`), switch scope (`s`: Session -> Global), move to Sandbox level
+    // (row 2: 0=Scope, 1=OS Sandbox, 2=Sandbox level), Enter steps inherit -> off.
+    try write_all(master, "4s\x1b[B\x1b[B\r");
     const w_lvl = try request(rig.peer, arena, .@"settings/write");
     try testing.expectEqualStrings("sandbox_level", w_lvl.params.object.get("key").?.string);
     try testing.expectEqualStrings("global", w_lvl.params.object.get("scope").?.string);
     try testing.expectEqualStrings("off", w_lvl.params.object.get("value").?.string);
     try respond(rig.peer, w_lvl.id, "{\"rev\":1,\"seq\":2}");
+    try rig.wait_for("sandbox_level: off (Global)");
 
-    // Move to Sandbox net (row 5), step right -> off.
-    try write_all(master, "\x1b[B\x1b[C");
+    // Move to Sandbox net (row 3), Enter steps inherit -> off.
+    try write_all(master, "\x1b[B\r");
     const w_net = try request(rig.peer, arena, .@"settings/write");
     try testing.expectEqualStrings("sandbox_net", w_net.params.object.get("key").?.string);
     try testing.expectEqualStrings("global", w_net.params.object.get("scope").?.string);
     try testing.expectEqualStrings("off", w_net.params.object.get("value").?.string);
     try respond(rig.peer, w_net.id, "{\"rev\":2,\"seq\":3}");
-
-    // Close popup with Esc.
+    try rig.wait_for("sandbox_net: off (Global)");
+    // Close overlay with Esc.
     try write_all(master, "\x1b");
-    try rig.wait_gone("Settings / Access & Security");
-
+    try rig.wait_gone("[4 Sandbox]");
     // 2. `/access` quick subcommand writes policy_enabled=on on session scope.
     try write_all(master, "/access policy on\r");
     const w_pol = try request(rig.peer, arena, .@"settings/write");
@@ -4261,21 +4266,20 @@ test "tui access: rejected net_allow add rolls back and empty settings/read clea
     );
     try rig.wait_for("stale_dir");
     try write_all(master, "\x1b");
-    try rig.wait_gone("Settings / Access & Security");
+    try rig.wait_gone("[3 Policy]");
 
-    // 2. Re-open popup with an empty settings/read response (external removal / fresh session):
+    // 2. Re-open overlay with an empty settings/read response (external removal / fresh session):
     // stale policy and net_allow entries must be cleared.
     try write_all(master, "/access\r");
     const r_empty = try request(rig.peer, arena, .@"settings/read");
     try respond(rig.peer, r_empty.id, "{\"settings\":[]}");
-    try rig.wait_for("Settings / Access & Security");
+    try rig.wait_for("[3 Policy]");
     try rig.wait_gone("stale_dir");
 
-    // 3. Switch to Project scope, move to net_allow row, add a host that the server rejects.
-    // Tab (Session -> Global), Tab (Global -> Project), rows: 0=Scope, 1=Policy, 2=Default,
-    // 3=Sandbox, 4=Level, 5=Net, 6=Bash, 7..12=6 rule lists, 13=net_allow.
-    try write_all(master, "\t\t");
-    for (0..13) |_| try write_all(master, "\x1b[B");
+    // 3. Switch to Sandbox tab (`4`), switch to Project scope (`ss`: Session -> Global -> Project),
+    // move to net_allow row (row 5: 0=Scope, 1=Sandbox, 2=Level, 3=Net, 4=Bash, 5=net_allow),
+    // and add a host that the server rejects.
+    try write_all(master, "4ss\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B");
     try write_all(master, "abad.host\r");
     const w_bad = try request(rig.peer, arena, .@"settings/write");
     try testing.expectEqualStrings("net_allow", w_bad.params.object.get("key").?.string);
@@ -4297,7 +4301,7 @@ test "tui access: rejected net_allow add rolls back and empty settings/read clea
     try respond(rig.peer, w_good.id, "{\"rev\":2,\"seq\":3}");
 
     try write_all(master, "\x1b");
-    try rig.wait_gone("Settings / Access & Security");
+    try rig.wait_gone("[4 Sandbox]");
     try rig.quit();
 }
 
@@ -4331,18 +4335,101 @@ test "tui controls: Esc closes /settings, Ctrl+C interrupts before quit, unknown
     // 4. Open /settings, then Esc cleanly closes it (returning to the main screen).
     try write_all(master, "/settings\r");
     try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
-    try exchange(
-        rig.peer,
-        arena,
-        .@"model/list",
-        "{\"models\":[{\"provider\":\"fake\",\"id\":\"alpha\",\"name\":\"Alpha\"}]}",
-    );
-    try rig.wait_for("Settings / Model");
+    try rig.wait_for("[1 General]");
     try write_all(master, "\x1b");
-    try rig.wait_gone("Settings / Model");
+    try rig.wait_gone("[1 General]");
 
     // 5. Ctrl+C when idle and empty quits cleanly with exit 0.
     try write_all(master, "\x03");
     try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rig.tui.term());
+}
+
+test "tui settings: tabbed SettingsOverlay 5-tab nav, deny_caps, and /login auth UX" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start_with(.{
+        .methods = ",\"x-ymir/providers/signin\",\"x-ymir/providers/list\"",
+    });
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // 1. Open /settings -> tab bar renders on [1 General] and switches via Tab / Shift+Tab / 1..5.
+    try write_all(master, "/settings\r");
+    try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+    try rig.wait_for("[1 General]");
+    try rig.wait_for("2 Model");
+    try rig.wait_for("3 Policy");
+    try rig.wait_for("4 Sandbox");
+    try rig.wait_for("5 Account");
+
+    // Tab -> Model, Right -> Policy, Tab -> Sandbox, Shift+Tab -> Policy.
+    try write_all(master, "\t");
+    try rig.wait_for("[2 Model]");
+    try write_all(master, "\x1b[C");
+    try rig.wait_for("[3 Policy]");
+    try write_all(master, "\t");
+    try rig.wait_for("[4 Sandbox]");
+    try write_all(master, "\x1b[Z");
+    try rig.wait_for("[3 Policy]");
+
+    // Toggle Policy deny_caps (.shell at row 3: 0=Scope, 1=Policy, 2=Policy default, 3=Deny shell).
+    try write_all(master, "jjj ");
+    const w_cap = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("policy", w_cap.params.object.get("key").?.string);
+    try testing.expectEqualStrings("session", w_cap.params.object.get("scope").?.string);
+    const cap_arr = w_cap.params.object.get("value").?.object.get("deny_caps").?.array.items;
+    try testing.expectEqual(@as(usize, 1), cap_arr.len);
+    try testing.expectEqualStrings("shell", cap_arr[0].string);
+    try respond(rig.peer, w_cap.id, "{\"rev\":2,\"seq\":3}");
+    try rig.wait_for("DENIED");
+
+    // Jump straight to Account tab via `5` -> loads x-ymir/providers/list.
+    try write_all(master, "5");
+    try exchange(
+        rig.peer,
+        arena,
+        .@"x-ymir/providers/list",
+        "{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\",\"sign_in\":true,\"key\":\"none\"}]," ++
+            "\"signin\":{\"phase\":\"none\"}}",
+    );
+    try rig.wait_for("[5 Account]");
+    try rig.wait_for("signed out");
+
+    // Esc closes overlay cleanly.
+    try write_all(master, "\x1b");
+    try rig.wait_gone("[5 Account]");
+
+    // 2. `/login` initiates sign-in and opens Account tab with inline pending URL & status.
+    try write_all(master, "/login\r");
+    const req_login = try request(rig.peer, arena, .@"x-ymir/providers/signin");
+    try testing.expectEqualStrings("fake", req_login.params.object.get("provider").?.string);
+    try testing.expectEqualStrings("sign_in", req_login.params.object.get("action").?.string);
+    try respond(
+        rig.peer,
+        req_login.id,
+        "{\"url\":\"https://auth.example.test/device?code=ABCD\"," ++
+            "\"list\":{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\"," ++
+            "\"sign_in\":true,\"key\":\"none\"}]," ++
+            "\"signin\":{\"phase\":\"waiting\",\"message\":\"Waiting for browser\"}}}",
+    );
+    try rig.wait_for("[5 Account]");
+    try rig.wait_for("Waiting for sign-in");
+    try rig.wait_for("https://auth.example.test/device?code=ABCD");
+
+    // Pressing `r` refreshes provider status and clears pending state when signed in.
+    try write_all(master, "r");
+    try exchange(
+        rig.peer,
+        arena,
+        .@"x-ymir/providers/list",
+        "{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\",\"sign_in\":true,\"key\":\"file\"}]," ++
+            "\"signin\":{\"phase\":\"signed_in\"}}",
+    );
+    try rig.wait_for("signed in");
+    try write_all(master, "\x1b");
+    try rig.wait_gone("[5 Account]");
+    try rig.quit();
 }

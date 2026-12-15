@@ -3075,116 +3075,578 @@ fn overlay_footer(
     }
 }
 
-fn layout_settings(lines: *Lines, app: *App, setting: App.Setting, height: u16) !void {
-    const margin = overlay_margin(lines.width);
-    const label: []const u8 = switch (setting) {
-        .model => "Model",
-        .effort => "Effort",
-        .mode => "Access mode",
-    };
-    if (margin > 0) try lines.put_spaces(margin, .{});
-    try lines.put("Settings / ", lines.s_bold(), false);
-    try lines.put(label, lines.s_bold(), false);
-    try lines.newline();
-    try overlay_rule(lines, margin);
-    const spacious = height >= 7;
-    if (spacious) try lines.newline();
-
-    const notice = app.notice();
-    const chrome: u16 = 2 + (if (spacious) @as(u16, 2) else 0) + 1 + @intFromBool(notice.len > 0);
-    const page: u16 = height -| chrome;
-    app.page_rows = @max(1, page);
-    const count = app.choice_count(setting);
-    if (count == 0) {
-        if (margin > 0) try lines.put_spaces(margin, .{});
-        try lines.put("No choices", lines.s_dim(), false);
-        try lines.newline();
-    } else if (page > 0) {
-        popup.adjust_scroll(&app.setting_scroll, app.choice, count, page);
-        const first = app.setting_scroll;
-        for (first..@min(count, first + page)) |index| {
-            var buffer: [256]u8 = undefined;
-            const chosen = index == app.choice;
-            const bg: Color = if (chosen) lines.palette.selection else .default;
-            const style: Style = if (chosen) overlay_sel_style(lines) else lines.s_normal();
-            if (margin > 0) try lines.put_spaces(margin, .{ .bg = bg });
-            try lines.put(if (chosen) "▸ " else "  ", style, false);
-            try lines.put(app.choice_value(&buffer, setting, @intCast(index)), style, false);
-            try lines.fill_row(bg);
-        }
+fn settings_hint(tab: popup.SettingsTab, editing: bool, inner_w: u16) []const u8 {
+    if (editing) {
+        return if (inner_w >= 24) "Enter save · Esc cancel" else "Enter · Esc";
     }
-    try overlay_footer(
-        lines,
-        margin,
-        "Tab: field  Up/Down: choice  Enter: apply  Esc: close",
-        notice,
-        spacious,
-    );
+    return switch (tab) {
+        .general, .model => if (inner_w >= 46)
+            "Tab switch · ↑↓ move · Enter edit · Esc close"
+        else
+            "Tab · ↑↓ · Enter · Esc",
+        .policy, .sandbox => if (inner_w >= 66)
+            "Tab switch · ↑↓ move · Enter edit · s scope · a/x rule · Esc close"
+        else if (inner_w >= 55)
+            "Tab switch · ↑↓ move · Enter edit · s scope · Esc close"
+        else
+            "Tab · ↑↓ · Enter · s · Esc",
+        .account => if (inner_w >= 62)
+            "Tab switch · ↑↓ move · Enter login/key · r refresh · Esc close"
+        else if (inner_w >= 52)
+            "Tab switch · ↑↓ move · Enter edit · r refresh · Esc"
+        else
+            "Tab · ↑↓ · Enter · r · Esc",
+    };
 }
 
-fn layout_access_popup(lines: *Lines, app: *App, height: u16) !?Position {
+fn put_settings_tab_bar(lines: *Lines, margin: u16, active: popup.SettingsTab) !void {
+    const inner_w = lines.width -| (margin * 2);
+    const compact = inner_w < 54;
+    if (margin > 0) try lines.put_spaces(margin, .{});
+    for (std.enums.values(popup.SettingsTab), 0..) |tab, i| {
+        if (i > 0) try lines.put(if (compact) " " else "  ", lines.s_dim(), false);
+        const name = if (compact) tab.short_label() else tab.label();
+        var buf: [24]u8 = undefined;
+        if (tab == active) {
+            const text = std.mem.print(&buf, "[{d} {s}]", .{ tab.number(), name }) catch name;
+            try lines.put(text, .{
+                .fg = lines.palette.accent,
+                .mods = .{ .bold = true },
+            }, false);
+        } else {
+            const text = std.mem.print(&buf, "{d} {s}", .{ tab.number(), name }) catch name;
+            try lines.put(text, lines.s_dim(), false);
+        }
+    }
+    try lines.newline();
+}
+
+fn put_kv_row(
+    lines: *Lines,
+    margin: u16,
+    chosen: bool,
+    label: []const u8,
+    label_w: u16,
+    value: []const u8,
+    value_fg: ?Color,
+    value_bold: bool,
+    meta: []const u8,
+) !void {
+    const bg: Color = if (chosen) lines.palette.selection else .default;
+    const label_s: Style = if (chosen) overlay_sel_style(lines) else lines.s_normal();
+    const dim_s: Style = if (chosen) overlay_sel_dim(lines) else lines.s_dim();
+    const val_s: Style = .{
+        .fg = value_fg orelse (if (chosen) lines.palette.strong else lines.palette.text),
+        .bg = bg,
+        .mods = .{ .bold = chosen or value_bold, .selection = chosen },
+    };
+    if (margin > 0) try lines.put_spaces(margin, .{ .bg = bg });
+    try lines.put(if (chosen) "▸ " else "  ", label_s, false);
+    const start_col = lines.column;
+    try lines.put(label, label_s, false);
+    const used = lines.column -| start_col;
+    const pad: u16 = if (label_w > used) label_w - used else 2;
+    try lines.put_spaces(pad, .{ .bg = bg });
+    try lines.put(value, val_s, false);
+    if (meta.len > 0) {
+        try lines.put("  ", dim_s, false);
+        try lines.put(meta, dim_s, false);
+    }
+    try lines.fill_row(bg);
+}
+
+fn format_layer_meta(buf: *[32]u8, layer: popup.AccessPopup.Layer) []const u8 {
+    return if (layer == .default) "" else (std.mem.print(buf, "({s})", .{layer.label()}) catch "");
+}
+
+fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
     const margin = overlay_margin(lines.width);
-    const ap = &app.access_popup;
+    const inner_w = lines.width -| (margin * 2);
+    const ov = &app.settings_overlay;
+    const ap = &ov.access;
     const eff = ap.combine_layers();
-    var banner_buf: [256]u8 = undefined;
-    const banner = popup.AccessPopup.format_effective_banner(eff, &banner_buf);
     var cursor: ?Position = null;
 
-    if (margin > 0) try lines.put_spaces(margin, .{});
-    try lines.put("Settings / Access & Security", lines.s_bold(), false);
-    try lines.newline();
-    if (margin > 0) try lines.put_spaces(margin, .{});
-    try lines.put(banner, lines.s_dim(), false);
-    try lines.newline();
+    // Row 0: crisp tab bar with active accent highlight.
+    try put_settings_tab_bar(lines, margin, ov.tab);
+    // Row 1: separator rule.
     try overlay_rule(lines, margin);
     const spacious = height >= 9;
     if (spacious) try lines.newline();
 
-    if (ap.editing) |target| {
-        const prompt_label: []const u8 = switch (target) {
-            .policy_rule => |list| list.label(),
-            .net_allow => "net_allow",
-        };
+    // Contextual status banner on Policy, Sandbox, and Account tabs.
+    var banner_rows: u16 = 0;
+    switch (ov.tab) {
+        .policy => {
+            banner_rows = 1;
+            if (margin > 0) try lines.put_spaces(margin, .{});
+            if (eff.policy_enabled == .on) {
+                try lines.put("Policy ON", .{
+                    .fg = lines.palette.success,
+                    .mods = .{ .bold = true },
+                }, false);
+                var bbuf: [96]u8 = undefined;
+                const detail = std.mem.print(
+                    &bbuf,
+                    "  (default: {s}, {s})",
+                    .{ eff.policy_default.wire_str(), eff.policy_enabled_from.label() },
+                ) catch "";
+                try lines.put(detail, lines.s_dim(), false);
+            } else {
+                try lines.put("Policy OFF", .{
+                    .fg = lines.palette.muted,
+                    .mods = .{ .bold = true },
+                }, false);
+                const suffix = if (inner_w >= 54)
+                    "  (fast default · tool calls not gated)"
+                else
+                    "  (fast default)";
+                try lines.put(suffix, lines.s_dim(), false);
+            }
+            try lines.newline();
+        },
+        .sandbox => {
+            banner_rows = 1;
+            if (margin > 0) try lines.put_spaces(margin, .{});
+            if (eff.sandbox == .on) {
+                try lines.put("OS Sandbox ON", .{
+                    .fg = lines.palette.success,
+                    .mods = .{ .bold = true },
+                }, false);
+                var bbuf: [112]u8 = undefined;
+                const detail = std.mem.print(
+                    &bbuf,
+                    "  ({s}, net {s}, {s})",
+                    .{
+                        eff.sandbox_level.wire_str(),
+                        eff.sandbox_net.wire_str(),
+                        eff.sandbox_from.label(),
+                    },
+                ) catch "";
+                try lines.put(detail, lines.s_dim(), false);
+            } else {
+                try lines.put("OS Sandbox OFF", .{
+                    .fg = lines.palette.muted,
+                    .mods = .{ .bold = true },
+                }, false);
+                try lines.put("  (fast default)", lines.s_dim(), false);
+            }
+            try lines.newline();
+        },
+        .account => {
+            banner_rows = 1;
+            const prov = app.provider_name();
+            if (margin > 0) try lines.put_spaces(margin, .{});
+            try lines.put("Provider: ", lines.s_dim(), false);
+            try lines.put(if (prov.len > 0) prov else "(none)", lines.s_bold(), false);
+            try lines.put("  ", lines.s_dim(), false);
+            if (app.login_pending or ov.providers.signin_phase == .waiting) {
+                try lines.put("Waiting for sign-in…", .{
+                    .fg = lines.palette.warning,
+                    .mods = .{ .bold = true },
+                }, false);
+            } else if (ov.providers.find(prov)) |entry| {
+                const ok = entry.key != .none;
+                try lines.put(entry.status_label(), .{
+                    .fg = if (ok) lines.palette.success else lines.palette.danger,
+                    .mods = .{ .bold = true },
+                }, false);
+            } else if (app.status.no_key) {
+                try lines.put("Missing key", .{
+                    .fg = lines.palette.danger,
+                    .mods = .{ .bold = true },
+                }, false);
+            } else if (prov.len > 0) {
+                try lines.put("Ready", .{
+                    .fg = lines.palette.success,
+                    .mods = .{ .bold = true },
+                }, false);
+            } else {
+                try lines.put("No active model", lines.s_dim(), false);
+            }
+            try lines.newline();
+
+            if (app.login_pending or ov.providers.signin_phase == .waiting) {
+                banner_rows += 1;
+                if (margin > 0) try lines.put_spaces(margin, .{});
+                if (app.login_url().len > 0) {
+                    try lines.put("Open URL: ", .{ .fg = lines.palette.warning }, false);
+                    try lines.put(app.login_url(), .{
+                        .fg = lines.palette.accent,
+                        .mods = .{ .bold = true },
+                    }, false);
+                } else if (app.login_message().len > 0) {
+                    try lines.put(app.login_message(), .{ .fg = lines.palette.warning }, false);
+                } else if (ov.providers.signin_message().len > 0) {
+                    try lines.put(
+                        ov.providers.signin_message(),
+                        .{ .fg = lines.palette.warning },
+                        false,
+                    );
+                } else {
+                    try lines.put(
+                        "Complete sign-in in browser, then press r to refresh",
+                        .{ .fg = lines.palette.warning },
+                        false,
+                    );
+                }
+                try lines.newline();
+            } else if (ov.providers.signin_phase == .failed and
+                (app.login_message().len > 0 or ov.providers.signin_message().len > 0))
+            {
+                banner_rows += 1;
+                if (margin > 0) try lines.put_spaces(margin, .{});
+                const reason = if (app.login_message().len > 0)
+                    app.login_message()
+                else
+                    ov.providers.signin_message();
+                try lines.put("Auth error: ", .{ .fg = lines.palette.danger }, false);
+                try lines.put(reason, .{ .fg = lines.palette.danger }, false);
+                try lines.newline();
+            }
+        },
+        .general, .model => {},
+    }
+
+    if (ov.editing) |target| {
         if (margin > 0) try lines.put_spaces(margin, .{});
-        try lines.put("Add to ", lines.s_bold(), false);
-        try lines.put(prompt_label, lines.s_bold(), false);
-        try lines.put(" (", lines.s_dim(), false);
-        try lines.put(popup.AccessPopup.scope_label(ap.scope), lines.s_dim(), false);
-        try lines.put("): ", lines.s_dim(), false);
-        const text = ap.input_text();
-        const cut = @min(ap.input_cursor, text.len);
-        try lines.put(text[0..cut], lines.s_normal(), false);
-        cursor = lines.position();
-        try lines.put(text[cut..], lines.s_normal(), false);
+        switch (target) {
+            .policy_rule => |list| {
+                try lines.put("Add to ", lines.s_bold(), false);
+                try lines.put(list.label(), lines.s_bold(), false);
+                try lines.put(" (", lines.s_dim(), false);
+                try lines.put(popup.AccessPopup.scope_label(ap.scope), lines.s_dim(), false);
+                try lines.put("): ", lines.s_dim(), false);
+            },
+            .net_allow => {
+                try lines.put("Add to net_allow (", lines.s_bold(), false);
+                try lines.put(popup.AccessPopup.scope_label(ap.scope), lines.s_dim(), false);
+                try lines.put("): ", lines.s_dim(), false);
+            },
+            .provider_key => |idx| {
+                const entry = if (idx < ov.providers.count)
+                    ov.providers.entries[idx]
+                else
+                    popup.SettingsOverlay.ProviderEntry{};
+                try lines.put("Set ", lines.s_bold(), false);
+                try lines.put(
+                    if (entry.key_env().len > 0) entry.key_env() else entry.name(),
+                    lines.s_bold(),
+                    false,
+                );
+                try lines.put(": ", lines.s_dim(), false);
+            },
+        }
+        const text = ov.input_text();
+        const cut = @min(ov.input_cursor, text.len);
+        if (target.is_secret()) {
+            const before_n: u16 = @intCast(@min(cut, 32));
+            const after_n: u16 = @intCast(@min(text.len - cut, 32));
+            try lines.put_repeat("•", before_n, lines.s_normal());
+            cursor = lines.position();
+            try lines.put_repeat("•", after_n, lines.s_normal());
+        } else {
+            try lines.put(text[0..cut], lines.s_normal(), false);
+            cursor = lines.position();
+            try lines.put(text[cut..], lines.s_normal(), false);
+        }
         try lines.newline();
     }
 
     const notice = app.notice();
-    const edit_rows: u16 = @intFromBool(ap.editing != null);
-    const chrome: u16 = 3 + edit_rows + (if (spacious) @as(u16, 2) else 0) + 1 +
-        @intFromBool(notice.len > 0);
+    const edit_rows: u16 = @intFromBool(ov.editing != null);
+    const chrome: u16 = 2 + banner_rows + edit_rows +
+        (if (spacious) @as(u16, 2) else 0) + 1 + @intFromBool(notice.len > 0);
     const page: u16 = height -| chrome;
     app.page_rows = @max(1, page);
-    const total = ap.row_count();
+    const total = ov.row_count();
+    const label_w: u16 = if (inner_w >= 54) 20 else if (inner_w >= 38) 16 else 12;
+
     if (page > 0 and total > 0) {
-        popup.adjust_scroll(&ap.scroll, ap.selected, total, page);
-        const first = ap.scroll;
+        const scroll_ptr = ov.current_scroll_ptr();
+        const sel = ov.current_selected();
+        popup.adjust_scroll(scroll_ptr, sel, total, page);
+        const first = scroll_ptr.*;
         const last = @min(total, first + page);
         for (first..last) |idx_usize| {
             const idx: u32 = @intCast(idx_usize);
-            const chosen = idx == ap.selected;
+            const chosen = idx == sel;
             const bg: Color = if (chosen) lines.palette.selection else .default;
             const style: Style = if (chosen) overlay_sel_style(lines) else lines.s_normal();
             const dim_s: Style = if (chosen) overlay_sel_dim(lines) else lines.s_dim();
-            if (margin > 0) try lines.put_spaces(margin, .{ .bg = bg });
-            try lines.put(if (chosen) "▸ " else "  ", style, false);
-            switch (ap.row_at(idx)) {
+            switch (ov.row_at(idx)) {
+                .general => |grow| {
+                    var mbuf: [32]u8 = undefined;
+                    switch (grow) {
+                        .mode => {
+                            const val = app.setting_value(.mode);
+                            const fg: ?Color = if (app.is_full_mode())
+                                lines.palette.warning
+                            else
+                                null;
+                            try put_kv_row(
+                                lines,
+                                margin,
+                                chosen,
+                                grow.label(),
+                                label_w,
+                                val,
+                                fg,
+                                app.is_full_mode(),
+                                format_layer_meta(&mbuf, ov.general.mode_layer),
+                            );
+                        },
+                        .theme => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            grow.label(),
+                            label_w,
+                            @tagName(app.theme_preset),
+                            null,
+                            false,
+                            format_layer_meta(&mbuf, ov.general.theme_layer),
+                        ),
+                        .thinking => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            grow.label(),
+                            label_w,
+                            app.setting_value(.effort),
+                            null,
+                            false,
+                            format_layer_meta(&mbuf, ov.general.thinking_layer),
+                        ),
+                        .show_thinking => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            grow.label(),
+                            label_w,
+                            if (app.thinking_shown) "expanded" else "compact",
+                            if (app.thinking_shown) lines.palette.success else lines.palette.muted,
+                            false,
+                            "(Ctrl+T)",
+                        ),
+                        .tools_expanded => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            grow.label(),
+                            label_w,
+                            if (app.tools_expanded) "expanded" else "compact",
+                            if (app.tools_expanded) lines.palette.success else lines.palette.muted,
+                            false,
+                            "(Ctrl+O)",
+                        ),
+                        .codemode_stream => {
+                            const s_idx = status_file.setting_index("codemode_stream");
+                            const val = if (s_idx) |si|
+                                app.status.value_name(si) orelse "on"
+                            else
+                                "on";
+                            try put_kv_row(
+                                lines,
+                                margin,
+                                chosen,
+                                grow.label(),
+                                label_w,
+                                val,
+                                null,
+                                false,
+                                format_layer_meta(&mbuf, ov.general.codemode_stream_layer),
+                            );
+                        },
+                        .search => {
+                            const s_idx = status_file.setting_index("search");
+                            const val = if (s_idx) |si|
+                                app.status.value_name(si) orelse "fff"
+                            else
+                                "fff";
+                            try put_kv_row(
+                                lines,
+                                margin,
+                                chosen,
+                                grow.label(),
+                                label_w,
+                                val,
+                                null,
+                                false,
+                                format_layer_meta(&mbuf, ov.general.search_layer),
+                            );
+                        },
+                        .test_reuse => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            grow.label(),
+                            label_w,
+                            ov.general.test_reuse.wire_str(),
+                            if (ov.general.test_reuse == .on)
+                                lines.palette.success
+                            else
+                                lines.palette.muted,
+                            false,
+                            format_layer_meta(&mbuf, ov.general.test_reuse_layer),
+                        ),
+                        .keep_awake => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            grow.label(),
+                            label_w,
+                            ov.general.keep_awake.wire_str(),
+                            null,
+                            false,
+                            "(global)",
+                        ),
+                        .session_start => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            grow.label(),
+                            label_w,
+                            ov.general.session_start.wire_str(),
+                            null,
+                            false,
+                            "(global)",
+                        ),
+                        .grammar_offer => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            grow.label(),
+                            label_w,
+                            ov.general.grammar_offer.wire_str(),
+                            null,
+                            false,
+                            "(global)",
+                        ),
+                    }
+                },
+                .model => |mrow| {
+                    var mbuf: [32]u8 = undefined;
+                    switch (mrow) {
+                        .model => {
+                            const cur = app.setting_value(.model);
+                            try put_kv_row(
+                                lines,
+                                margin,
+                                chosen,
+                                mrow.label(),
+                                label_w,
+                                if (cur.len > 0) cur else "(none)",
+                                lines.palette.strong,
+                                true,
+                                "[Enter: pick]",
+                            );
+                        },
+                        .provider => {
+                            const prov = app.provider_name();
+                            const badge: []const u8 = if (app.login_pending)
+                                "waiting · [Enter: Account]"
+                            else if (ov.providers.find(prov)) |e|
+                                e.status_label()
+                            else if (app.status.no_key)
+                                "missing key · [Enter: Account]"
+                            else
+                                "[Enter: Account]";
+                            const fg: ?Color = if (app.status.no_key)
+                                lines.palette.danger
+                            else if (app.login_pending)
+                                lines.palette.warning
+                            else
+                                lines.palette.accent;
+                            try put_kv_row(
+                                lines,
+                                margin,
+                                chosen,
+                                mrow.label(),
+                                label_w,
+                                if (prov.len > 0) prov else "(none)",
+                                fg,
+                                false,
+                                badge,
+                            );
+                        },
+                        .thinking => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            mrow.label(),
+                            label_w,
+                            app.setting_value(.effort),
+                            null,
+                            false,
+                            format_layer_meta(&mbuf, ov.general.thinking_layer),
+                        ),
+                        .effort_escalate => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            mrow.label(),
+                            label_w,
+                            ov.general.effort_escalate.wire_str(),
+                            null,
+                            false,
+                            format_layer_meta(&mbuf, ov.general.effort_escalate_layer),
+                        ),
+                        .tools_mode => {
+                            const all = app.tools_mode_all();
+                            try put_kv_row(
+                                lines,
+                                margin,
+                                chosen,
+                                mrow.label(),
+                                label_w,
+                                if (all) "all" else "codemode",
+                                if (all) lines.palette.warning else lines.palette.success,
+                                all,
+                                if (all)
+                                    "[tools:all]"
+                                else
+                                    format_layer_meta(&mbuf, ov.general.tools_mode_layer),
+                            );
+                        },
+                        .codemode_preferred => try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            mrow.label(),
+                            label_w,
+                            if (ov.general.codemode_preferred) "true" else "false",
+                            null,
+                            false,
+                            format_layer_meta(&mbuf, ov.general.codemode_preferred_layer),
+                        ),
+                        .fallback => {
+                            const fb = ov.general.fallback();
+                            try put_kv_row(
+                                lines,
+                                margin,
+                                chosen,
+                                mrow.label(),
+                                label_w,
+                                if (fb.len > 0) fb else "none",
+                                if (fb.len > 0) null else lines.palette.muted,
+                                false,
+                                if (fb.len > 0) "[x: clear]" else "",
+                            );
+                        },
+                    }
+                },
                 .scope => {
-                    try lines.put("Scope: ", style, false);
+                    if (margin > 0) try lines.put_spaces(margin, .{ .bg = bg });
+                    try lines.put(if (chosen) "▸ " else "  ", style, false);
+                    const start_col = lines.column;
+                    try lines.put("Scope", style, false);
+                    const used = lines.column -| start_col;
+                    try lines.put_spaces(if (label_w > used) label_w - used else 2, .{ .bg = bg });
                     for ([_]wire.WriteScope{ .global, .project, .session }) |sc| {
                         if (sc == ap.scope) {
                             const active_s: Style = .{
-                                .fg = lines.palette.strong,
+                                .fg = lines.palette.accent,
                                 .bg = bg,
                                 .mods = .{ .bold = true, .selection = chosen },
                             };
@@ -3196,9 +3658,12 @@ fn layout_access_popup(lines: *Lines, app: *App, height: u16) !?Position {
                             try lines.put(" ", dim_s, false);
                         }
                     }
-                    try lines.put("(", dim_s, false);
-                    try lines.put(popup.AccessPopup.scope_storage(ap.scope), dim_s, false);
-                    try lines.put(")", dim_s, false);
+                    if (inner_w >= 64) {
+                        try lines.put("(", dim_s, false);
+                        try lines.put(popup.AccessPopup.scope_storage(ap.scope), dim_s, false);
+                        try lines.put(")", dim_s, false);
+                    }
+                    try lines.fill_row(bg);
                 },
                 .scalar => |skey| {
                     const scoped = ap.scoped_scalar_text(ap.scope, skey);
@@ -3218,65 +3683,214 @@ fn layout_access_popup(lines: *Lines, app: *App, height: u16) !?Position {
                         .sandbox_net => eff.sandbox_net_from,
                         .sandbox_bash => eff.sandbox_bash_from,
                     };
-                    try lines.put(skey.label(), style, false);
-                    try lines.put(": ", style, false);
-                    try lines.put(scoped orelse "inherit", style, false);
-                    var attr_buf: [96]u8 = undefined;
+                    var attr_buf: [64]u8 = undefined;
                     const attr = std.mem.print(
                         &attr_buf,
-                        "  (effective: {s}, {s})",
+                        "(effective: {s}, {s})",
                         .{ eff_word, eff_from.label() },
                     ) catch "";
-                    try lines.put(attr, dim_s, false);
+                    const is_on = if (scoped) |s|
+                        popup.AccessPopup.PolicySwitch.parse(s) == .on
+                    else
+                        false;
+                    const val_fg: ?Color = if (scoped == null)
+                        lines.palette.muted
+                    else if (is_on)
+                        lines.palette.success
+                    else
+                        null;
+                    try put_kv_row(
+                        lines,
+                        margin,
+                        chosen,
+                        skey.label(),
+                        label_w,
+                        scoped orelse "inherit",
+                        val_fg,
+                        is_on,
+                        attr,
+                    );
+                },
+                .deny_cap => |cap| {
+                    const denied = ap.policy_scopes.getPtrConst(ap.scope).deny_caps.contains(cap);
+                    var mbuf: [24]u8 = undefined;
+                    const meta = std.mem.print(
+                        &mbuf,
+                        "({s})",
+                        .{popup.AccessPopup.scope_label(ap.scope)},
+                    ) catch "";
+                    try put_kv_row(
+                        lines,
+                        margin,
+                        chosen,
+                        cap.label(),
+                        label_w,
+                        if (denied) "DENIED" else "allowed",
+                        if (denied) lines.palette.danger else lines.palette.muted,
+                        denied,
+                        meta,
+                    );
                 },
                 .policy_add => |list| {
                     const count = ap.policy_scopes.getPtrConst(ap.scope).items_of(list).len;
-                    var buf: [96]u8 = undefined;
-                    const line = std.mem.print(
-                        &buf,
-                        "Policy {s} ({d})  [Enter/a to add]",
-                        .{ list.label(), count },
-                    ) catch list.label();
-                    try lines.put(line, style, false);
+                    var lbuf: [40]u8 = undefined;
+                    const ltxt = std.mem.print(&lbuf, "{s} ({d})", .{ list.label(), count }) catch
+                        list.label();
+                    try put_kv_row(
+                        lines,
+                        margin,
+                        chosen,
+                        ltxt,
+                        label_w,
+                        "[Enter/a: add]",
+                        lines.palette.muted,
+                        false,
+                        "",
+                    );
                 },
                 .policy_item => |it| {
                     const item = ap.policy_scopes.getPtrConst(ap.scope).items_of(it.list)[it.index];
-                    try lines.put("  - ", dim_s, false);
+                    if (margin > 0) try lines.put_spaces(margin, .{ .bg = bg });
+                    try lines.put(if (chosen) "▸ " else "  ", style, false);
+                    try lines.put("  · ", dim_s, false);
                     try lines.put(item, style, false);
-                    try lines.put("  [x to remove]", dim_s, false);
+                    try lines.put("  [x: remove]", dim_s, false);
+                    try lines.fill_row(bg);
                 },
                 .net_allow_add => {
                     if (popup.AccessPopup.allows_net_allow(ap.scope)) {
                         const count = ap.net_allow_scopes.getPtrConst(ap.scope).items.items.len;
-                        var buf: [96]u8 = undefined;
-                        const line = std.mem.print(
-                            &buf,
-                            "OS Sandbox net_allow ({d})  [Enter/a to add]",
-                            .{count},
-                        ) catch "OS Sandbox net_allow";
-                        try lines.put(line, style, false);
-                    } else {
-                        try lines.put(
-                            "OS Sandbox net_allow (Global or Project scope only)",
-                            dim_s,
+                        var lbuf: [40]u8 = undefined;
+                        const ltxt = std.mem.print(&lbuf, "net_allow ({d})", .{count}) catch
+                            "net_allow";
+                        try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            ltxt,
+                            label_w,
+                            "[Enter/a: add]",
+                            lines.palette.muted,
                             false,
+                            "",
+                        );
+                    } else {
+                        try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            "net_allow",
+                            label_w,
+                            "Global/Project only",
+                            lines.palette.muted,
+                            false,
+                            "",
                         );
                     }
                 },
                 .net_allow_item => |item_idx| {
                     const host = ap.net_allow_scopes.getPtrConst(ap.scope).items.items[item_idx];
-                    try lines.put("  - ", dim_s, false);
+                    if (margin > 0) try lines.put_spaces(margin, .{ .bg = bg });
+                    try lines.put(if (chosen) "▸ " else "  ", style, false);
+                    try lines.put("  · ", dim_s, false);
                     try lines.put(host, style, false);
-                    try lines.put("  [x to remove]", dim_s, false);
+                    try lines.put("  [x: remove]", dim_s, false);
+                    try lines.fill_row(bg);
+                },
+                .account => |acct| switch (acct) {
+                    .active_login => {
+                        const prov = app.provider_name();
+                        try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            if (app.login_pending) "Cancel sign-in" else "Sign in (/login)",
+                            label_w,
+                            if (prov.len > 0) prov else "(no provider)",
+                            if (app.login_pending) lines.palette.warning else lines.palette.accent,
+                            true,
+                            "[Enter]",
+                        );
+                    },
+                    .active_logout => {
+                        const prov = app.provider_name();
+                        try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            "Sign out (/logout)",
+                            label_w,
+                            if (prov.len > 0) prov else "(no provider)",
+                            lines.palette.muted,
+                            false,
+                            "[Enter]",
+                        );
+                    },
+                    .refresh => try put_kv_row(
+                        lines,
+                        margin,
+                        chosen,
+                        "Refresh auth",
+                        label_w,
+                        if (ov.providers.loaded) "re-check providers" else "load providers",
+                        lines.palette.muted,
+                        false,
+                        "[r]",
+                    ),
+                    .provider => |pidx| {
+                        const entry = ov.providers.entries[pidx];
+                        const is_active = std.mem.eql(u8, entry.id(), app.provider_name());
+                        var lbuf: [72]u8 = undefined;
+                        const pname = if (is_active)
+                            (std.mem.print(&lbuf, "{s} *", .{entry.name()}) catch entry.name())
+                        else
+                            entry.name();
+                        const ok = entry.key != .none;
+                        const meta: []const u8 = if (entry.sign_in)
+                            (if (ok) "[Enter: sign in · x: out]" else "[Enter: sign in]")
+                        else if (entry.key == .file)
+                            "[Enter: key · x: rm]"
+                        else
+                            "[Enter: set key]";
+                        try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            pname,
+                            label_w,
+                            entry.status_label(),
+                            if (ok) lines.palette.success else lines.palette.danger,
+                            is_active,
+                            meta,
+                        );
+                    },
+                    .claude_info => {
+                        const c = ov.providers.claude;
+                        var mbuf: [160]u8 = undefined;
+                        const detail: []const u8 = if (c.plan().len > 0 and c.email().len > 0)
+                            (std.mem.print(&mbuf, "{s} · {s}", .{ c.plan(), c.email() }) catch "")
+                        else if (c.email().len > 0)
+                            c.email()
+                        else
+                            c.plan();
+                        try put_kv_row(
+                            lines,
+                            margin,
+                            chosen,
+                            "Claude Code",
+                            label_w,
+                            if (c.logged_in) "signed in" else "not signed in",
+                            if (c.logged_in) lines.palette.success else lines.palette.muted,
+                            false,
+                            detail,
+                        );
+                    },
                 },
             }
-            try lines.fill_row(bg);
         }
     }
-    const hint: []const u8 = if (ap.editing != null)
-        "Enter: save  Esc: cancel"
-    else
-        "Tab: scope  Up/Down: row  Left/Right/Enter: edit  a: add  x/r: remove  Esc: close";
+
+    const hint = settings_hint(ov.tab, ov.editing != null, inner_w);
     try overlay_footer(lines, margin, hint, notice, spacious);
     return cursor;
 }
@@ -3964,6 +4578,7 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     // Measure right-hand chips so cwd + branch + title never overwrite them.
     var chips_buf: [160]u8 = undefined;
     var cw: Writer = .fixed(&chips_buf);
+    if (app.login_pending) buf_write(&cw, "[login]  ");
     if (is_btw) buf_write(&cw, "[btw]  ");
     if (tools_all) buf_write(&cw, "[tools:all]  ");
     if (sub_badge.len > 0) buf_print(&cw, "{s}  ", .{sub_badge});
@@ -4002,6 +4617,14 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
         const target = inner_right - chips_width;
         if (lines.column < target) {
             try lines.put_spaces(target - lines.column, .{ .bg = bg });
+        }
+        if (app.login_pending) {
+            try lines.put(
+                "[login]",
+                .{ .fg = lines.palette.warning, .bg = bg, .mods = .{ .bold = true } },
+                false,
+            );
+            try lines.put("  ", .{ .bg = bg }, false);
         }
         if (is_btw) {
             try lines.put(
@@ -4291,13 +4914,9 @@ pub fn draw(
         chat.width = width;
         try layout_fork_picker(&chat, app, text_rows);
         paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
-    } else if (app.access_popup.open) {
+    } else if (app.settings_overlay.open) {
         chat.width = width;
-        overlay_cursor = try layout_access_popup(&chat, app, text_rows);
-        paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
-    } else if (app.setting) |setting| {
-        chat.width = width;
-        try layout_settings(&chat, app, setting, text_rows);
+        overlay_cursor = try layout_settings_overlay(&chat, app, text_rows);
         paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else {
         const allow_spool_layout = popup_rows == 0 and app.page_offset == 0;
@@ -4956,63 +5575,65 @@ test "tui screen: live and redacted reasoning rows render without dropping empty
     try testing.expect(std.mem.find(u8, out, "Thinking (3s)") != null);
 }
 
-test "tui screen: AccessPopup header layout in normal and edit modes" {
+test "tui screen: SettingsOverlay tabs, edit cursor, Account login pending, and 60-col safety" {
     const testing = std.testing;
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const strip_ansi = struct {
-        fn run(alloc: Allocator, raw: []const u8) ![]u8 {
-            var out: std.ArrayList(u8) = .empty;
-            var i: usize = 0;
-            while (i < raw.len) {
-                if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '[') {
-                    i += 2;
-                    while (i < raw.len and !(raw[i] >= '@' and raw[i] <= '~')) : (i += 1) {}
-                    if (i < raw.len) i += 1;
-                    continue;
-                }
-                try out.append(alloc, raw[i]);
-                i += 1;
-            }
-            return out.toOwnedSlice(alloc);
-        }
-    }.run;
-
     var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
     defer app.deinit();
-    app.access_popup.show();
-
     const pal = theme.palette(app.theme_preset);
 
-    // Normal mode: title, banner, rule, blank, rows, blank, footer hint.
-    var normal = Lines.init(arena, 90, .grapheme_cluster, .truecolor, pal);
-    const norm_cursor = try layout_access_popup(&normal, &app, 14);
+    // 1. Policy tab normal mode: tab bar, status banner, rule, Scope, adaptive hint.
+    app.settings_overlay.show(.policy);
+    var normal = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    const norm_cursor = try layout_settings_overlay(&normal, &app, 16);
     try testing.expectEqual(@as(?Position, null), norm_cursor);
     try testing.expect(normal.lines.items.len >= 6);
-    const norm_all = try strip_ansi(arena, normal.output.writer.buffered());
-    try testing.expect(std.mem.find(u8, norm_all, "Settings / Access & Security") != null);
-    try testing.expect(std.mem.find(u8, norm_all, "Effective: Policy OFF") != null);
+    const norm_all = try test_strip_ansi(arena, normal.output.writer.buffered());
+    try testing.expect(std.mem.find(u8, norm_all, "1 General") != null);
+    try testing.expect(std.mem.find(u8, norm_all, "[3 Policy]") != null);
+    try testing.expect(std.mem.find(u8, norm_all, "Policy OFF") != null);
     try testing.expect(std.mem.find(u8, norm_all, "─") != null);
-    try testing.expect(std.mem.find(u8, norm_all, "Scope:") != null);
-    try testing.expect(std.mem.find(u8, norm_all, "Tab: scope") != null);
+    try testing.expect(std.mem.find(u8, norm_all, "Scope") != null);
+    try testing.expect(std.mem.find(u8, norm_all, "Tab switch") != null);
 
-    // Edit mode: exposes cursor position on the edit prompt and shows edit hint.
-    app.access_popup.editing = .{ .policy_rule = .allow_dirs };
-    @memcpy(app.access_popup.input_bytes[0..3], "src");
-    app.access_popup.input_len = 3;
-    app.access_popup.input_cursor = 3;
-
-    var editing = Lines.init(arena, 90, .grapheme_cluster, .truecolor, pal);
-    const edit_cursor = try layout_access_popup(&editing, &app, 14);
+    // 2. Policy tab edit mode: exposes cursor position on edit prompt and shows edit hint.
+    app.settings_overlay.editing = .{ .policy_rule = .allow_dirs };
+    @memcpy(app.settings_overlay.input_bytes[0..3], "src");
+    app.settings_overlay.input_len = 3;
+    app.settings_overlay.input_cursor = 3;
+    var editing = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    const edit_cursor = try layout_settings_overlay(&editing, &app, 16);
     try testing.expect(edit_cursor != null);
-    const edit_all = try strip_ansi(arena, editing.output.writer.buffered());
+    const edit_all = try test_strip_ansi(arena, editing.output.writer.buffered());
     try testing.expect(std.mem.find(u8, edit_all, "Add to allow_dirs (Session): src") != null);
-    try testing.expect(std.mem.find(u8, edit_all, "Enter: save  Esc: cancel") != null);
-    try testing.expect(std.mem.find(u8, edit_all, "Scope:") != null);
-    try testing.expect(std.mem.find(u8, edit_all, "Tab: scope") == null);
+    try testing.expect(std.mem.find(u8, edit_all, "Enter save · Esc cancel") != null);
+
+    // 3. Account tab with pending login displays inline URL & status cleanly at 60 cols.
+    app.settings_overlay.editing = null;
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "openai-chatgpt/gpt-5" } });
+    app.login_pending = true;
+    const url = "https://auth.example.test/login?code=1234";
+    @memcpy(app.login_url_bytes[0..url.len], url);
+    app.login_url_len = @intCast(url.len);
+    app.settings_overlay.show(.account);
+    var narrow = Lines.init(arena, 60, .grapheme_cluster, .truecolor, pal);
+    _ = try layout_settings_overlay(&narrow, &app, 14);
+    const narrow_all = try test_strip_ansi(arena, narrow.output.writer.buffered());
+    try testing.expect(std.mem.find(u8, narrow_all, "[5 Account]") != null);
+    try testing.expect(std.mem.find(u8, narrow_all, "Waiting for sign-in") != null);
+    try testing.expect(std.mem.find(u8, narrow_all, url) != null);
+    try testing.expect(std.mem.find(u8, narrow_all, "Tab switch") != null);
+
+    // 4. 1x1 viewport safety across every tab: never panics.
+    for (std.enums.values(popup.SettingsTab)) |tab| {
+        app.settings_overlay.show(tab);
+        var tiny = Lines.init(arena, 1, .grapheme_cluster, .truecolor, pal);
+        _ = try layout_settings_overlay(&tiny, &app, 1);
+    }
 }
 fn test_strip_ansi(alloc: Allocator, raw: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;

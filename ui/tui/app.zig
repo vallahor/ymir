@@ -22,8 +22,33 @@ pub const Error = client_file.timeline.Error || client_file.client.Error || erro
 pub const PROMPT_BYTES_MAX = Editor.BYTES_MAX;
 /// The settings the footer shows.
 const SETTING_KEYS: []const []const u8 = &.{ "thinking", "mode", "theme" };
-/// The keys the Access & Security view reads and syncs across Global / Project / Session.
+/// The keys the Access & Security CLI commands read and sync across Global / Project / Session.
 const ACCESS_SETTING_KEYS: []const []const u8 = &.{
+    "policy_enabled",
+    "policy_default",
+    "policy",
+    "sandbox",
+    "sandbox_level",
+    "sandbox_net",
+    "net_allow",
+    "sandbox_bash",
+};
+/// All keys read when opening the unified tabbed Settings overlay.
+const ALL_SETTINGS_KEYS: []const []const u8 = &.{
+    "model",
+    "fallback",
+    "thinking",
+    "mode",
+    "theme",
+    "tools_mode",
+    "codemode_stream",
+    "codemode_preferred",
+    "effort_escalate",
+    "search",
+    "test_reuse",
+    "keep_awake",
+    "session_start",
+    "grammar_offer",
     "policy_enabled",
     "policy_default",
     "policy",
@@ -201,13 +226,10 @@ kill_ring: Editor.KillRing = .{},
 /// The text of the large pastes that the prompt shows as tokens.
 pastes: Pastes = .{},
 recall_index: ?u32 = null,
-setting: ?Setting = null,
-choice: u32 = 0,
-setting_scroll: u32 = 0,
 resume_picker: popup.ResumePicker,
 model_picker: popup.ModelPicker = .{},
 fork_picker: popup.ForkPicker,
-access_popup: popup.AccessPopup,
+settings_overlay: popup.SettingsOverlay,
 command_popup: popup.CommandPopup,
 help_overlay: popup.HelpOverlay = .{},
 subagents: Subagents,
@@ -239,6 +261,12 @@ request_choice: u32 = 0,
 request_editor: Editor = .{},
 /// Waiting on an external browser/provider login flow initiated by `/login`.
 login_pending: bool = false,
+login_url_bytes: [512]u8 = @splat(0),
+login_url_len: u16 = 0,
+login_provider_bytes: [64]u8 = @splat(0),
+login_provider_len: u8 = 0,
+login_message_bytes: [256]u8 = @splat(0),
+login_message_len: u16 = 0,
 /// The host sent `x-ymir/host/closing`: the frame loop ends.
 host_closing: bool = false,
 /// The prompts the host holds for the running turn, oldest first; the arena owns the text.
@@ -256,7 +284,7 @@ pub fn init(
         .models_arena = .init(gpa),
         .resume_picker = .init(gpa),
         .fork_picker = .init(gpa),
-        .access_popup = .init(gpa),
+        .settings_overlay = .init(gpa),
         .command_popup = .init(gpa),
         .subagents = .init(gpa),
         .queue_arena = .init(gpa),
@@ -275,7 +303,7 @@ pub fn deinit(app: *App) void {
     app.resume_picker.deinit();
     app.model_picker.deinit(app.gpa);
     app.fork_picker.deinit();
-    app.access_popup.deinit();
+    app.settings_overlay.deinit();
     app.models_arena.deinit();
     app.pastes.deinit(app.gpa);
     app.timeline.deinit();
@@ -332,6 +360,43 @@ pub fn blocked_kind(app: *const App) ?renderer.BlockedKind {
     return null;
 }
 
+pub fn login_url(app: *const App) []const u8 {
+    return app.login_url_bytes[0..app.login_url_len];
+}
+
+pub fn login_provider(app: *const App) []const u8 {
+    return app.login_provider_bytes[0..app.login_provider_len];
+}
+
+pub fn login_message(app: *const App) []const u8 {
+    return app.login_message_bytes[0..app.login_message_len];
+}
+
+fn clear_login_state(app: *App) void {
+    app.login_pending = false;
+    app.login_url_len = 0;
+    app.login_provider_len = 0;
+    app.login_message_len = 0;
+}
+
+fn set_login_url(app: *App, url: []const u8) void {
+    const n: u16 = @intCast(@min(url.len, app.login_url_bytes.len));
+    @memcpy(app.login_url_bytes[0..n], url[0..n]);
+    app.login_url_len = n;
+}
+
+fn set_login_provider(app: *App, provider: []const u8) void {
+    const n: u8 = @intCast(@min(provider.len, app.login_provider_bytes.len));
+    @memcpy(app.login_provider_bytes[0..n], provider[0..n]);
+    app.login_provider_len = n;
+}
+
+fn set_login_message(app: *App, message: []const u8) void {
+    const n: u16 = @intCast(@min(message.len, app.login_message_bytes.len));
+    @memcpy(app.login_message_bytes[0..n], message[0..n]);
+    app.login_message_len = n;
+}
+
 fn raise(app: *App, alert: Alert) void {
     if (!app.focused) app.alert = alert;
 }
@@ -359,19 +424,17 @@ pub fn is_btw_session(app: *const App) bool {
 }
 
 pub fn has_open_overlay(app: *const App) bool {
-    return app.setting != null or app.status.usage.shown or
+    return app.settings_overlay.open or app.status.usage.shown or
         app.resume_picker.open or app.model_picker.open or app.fork_picker.open or
-        app.access_popup.open or app.help_overlay.open or app.subagents.open;
+        app.help_overlay.open or app.subagents.open;
 }
 
 pub fn close_overlays(app: *App) void {
-    app.setting = null;
-    app.setting_scroll = 0;
+    app.settings_overlay.close();
     app.status.usage.shown = false;
     app.resume_picker.close();
     app.model_picker.close();
     app.fork_picker.close();
-    app.access_popup.close();
     app.help_overlay.close();
     app.subagents.close();
     app.command_popup.close();
@@ -670,12 +733,12 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.workflow_session_len = 0;
         app.editor = .{};
         app.draft = .{};
-        app.setting = null;
         app.resume_picker.close();
         app.model_picker.close();
         app.fork_picker.close();
-        app.access_popup.close();
-        app.access_popup.clear_settings();
+        app.settings_overlay.close();
+        app.settings_overlay.clear_settings();
+        app.settings_overlay.clear_providers();
         app.help_overlay.close();
         app.subagents.reset();
         app.command_popup.set_served(client.served);
@@ -685,7 +748,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.cost_unknown = false;
         app.raw_cost = null;
         app.turns = 0;
-        app.login_pending = false;
+        app.clear_login_state();
         app.status.usage.select(.quota);
         app.status.clear();
         app.status.usage.enabled = client.serves(client_file.provider_usage.METHOD);
@@ -908,7 +971,7 @@ fn create(app: *App, client: *Client, arena: Allocator) Error!void {
 
 fn apply_setting(app: *App, value: wire.SettingValue) void {
     app.status.set_setting(value);
-    app.access_popup.take_setting(value);
+    app.settings_overlay.take_setting(value);
     app.command_popup.set_thinking_options(app.status.thinking_options());
     const ExtraKey = enum { theme };
     if (std.meta.stringToEnum(ExtraKey, value.key) == .theme) {
@@ -1016,7 +1079,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
     switch (update.type) {
         .@"turn.started" => {
             app.busy = true;
-            app.login_pending = false;
+            app.clear_login_state();
             if (!app.host_closing) app.set_notice("");
         },
         .@"turn.completed" => {
@@ -1081,7 +1144,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
                 .value = data.value,
                 .scope = data.scope.layer(),
             });
-            if (!app.status.no_key) app.login_pending = false;
+            if (!app.status.no_key) app.clear_login_state();
         },
         .@"subagent.updated" => {
             const data = std.json.parseFromValueLeaky(
@@ -1572,8 +1635,12 @@ fn show_session(app: *App, client: *Client, arena: Allocator) Error!void {
 /// `/mode <mode>` writes the mode; `/mode` alone opens the mode picker.
 fn set_mode(app: *App, client: *Client, arena: Allocator, name: []const u8) Error!void {
     if (name.len == 0) {
-        try app.open_settings(client, arena);
-        app.select_setting(.mode);
+        try app.open_settings_tab(
+            client,
+            arena,
+            .general,
+            @backingInt(popup.SettingsOverlay.GeneralRow.mode),
+        );
         return;
     }
     for (MODE_NAMES) |mode_name| {
@@ -1590,8 +1657,12 @@ fn set_mode(app: *App, client: *Client, arena: Allocator, name: []const u8) Erro
 /// `/thinking <level>` writes the thinking effort; `/thinking` alone opens the effort picker.
 fn set_thinking(app: *App, client: *Client, arena: Allocator, name: []const u8) Error!void {
     if (name.len == 0) {
-        try app.open_settings(client, arena);
-        app.select_setting(.effort);
+        try app.open_settings_tab(
+            client,
+            arena,
+            .model,
+            @backingInt(popup.SettingsOverlay.ModelRow.thinking),
+        );
         return;
     }
     const aliases = std.StaticStringMap(status_file.Thinking).initComptime(.{
@@ -1660,27 +1731,85 @@ fn sign_in(app: *App, client: *Client, arena: Allocator, action: wire.SigninActi
         app.set_notice("No provider in the model setting");
         return;
     }
+    try app.sign_in_provider(client, arena, provider, action, true);
+}
+
+fn sign_in_provider(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    provider: []const u8,
+    action: wire.SigninAction,
+    open_account_on_pending: bool,
+) Error!void {
+    if (!client.serves(.@"x-ymir/providers/signin")) {
+        app.set_notice("This host does not support provider sign-in");
+        return;
+    }
     if (app.session_len == 0) try app.create(client, arena);
-    const signed = try client.call(arena, .@"x-ymir/providers/signin", .{
+    const signed = client.call(arena, .@"x-ymir/providers/signin", .{
         .session = app.session(),
         .provider = provider,
         .action = action,
-    });
+    }) catch |err| switch (err) {
+        error.Remote => {
+            app.clear_login_state();
+            app.report(client, err);
+            return;
+        },
+        else => |other| return other,
+    };
+    if (signed.list.providers.len > 0 or signed.list.signin.phase != .none or
+        signed.list.message.len > 0 or signed.list.claude.known)
+    {
+        app.settings_overlay.providers.load(signed.list);
+    }
     var note: [NOTICE_BYTES_MAX]u8 = undefined;
     switch (action) {
         .sign_in => if (signed.url) |url| {
             app.login_pending = true;
+            app.set_login_url(url);
+            app.set_login_provider(provider);
+            const msg = if (signed.list.signin.message.len > 0)
+                signed.list.signin.message
+            else
+                "Waiting for browser sign-in…";
+            app.set_login_message(msg);
             app.set_notice(std.mem.print(
                 &note,
                 "Open {s} to sign in to {s}",
                 .{ url, provider },
             ) catch url);
+            if (open_account_on_pending and !app.settings_overlay.open) {
+                app.close_overlays();
+                app.settings_overlay.show(.account);
+            }
+        } else if (signed.list.signin.phase == .failed) {
+            app.clear_login_state();
+            const reason = if (signed.list.signin.message.len > 0)
+                signed.list.signin.message
+            else
+                "Sign-in failed";
+            app.set_login_message(reason);
+            app.set_notice(reason);
         } else {
-            app.login_pending = false;
-            app.set_notice(std.mem.print(&note, "Signed in to {s}", .{provider}) catch "Signed in");
+            app.clear_login_state();
+            const msg = if (signed.list.signin.message.len > 0)
+                signed.list.signin.message
+            else
+                std.mem.print(&note, "Signed in to {s}", .{provider}) catch "Signed in";
+            app.set_notice(msg);
         },
-        .sign_out, .cancel => {
-            app.login_pending = false;
+        .cancel => {
+            app.clear_login_state();
+            app.set_notice(std.mem.print(
+                &note,
+                "Cancelled sign-in for {s}",
+                .{provider},
+            ) catch "Cancelled sign-in");
+        },
+        .sign_out => {
+            app.clear_login_state();
             app.set_notice(std.mem.print(
                 &note,
                 "Signed out of {s}",
@@ -1748,11 +1877,19 @@ fn set_theme(app: *App, client: *Client, arena: Allocator, name: []const u8) Err
     app.theme_preset = next_preset;
     const preset_name = @tagName(next_preset);
     if (app.session_len > 0 and client.serves(.@"settings/write")) {
-        _ = try client.call(arena, .@"settings/write", .{
+        _ = client.call(arena, .@"settings/write", .{
             .session = app.session(),
             .scope = .session,
             .key = "theme",
             .value = .{ .string = preset_name },
+        }) catch |err| switch (err) {
+            error.Remote => return app.report(client, err),
+            else => |other| return other,
+        };
+        app.apply_setting(.{
+            .key = "theme",
+            .value = .{ .string = preset_name },
+            .scope = .session,
         });
     }
     var note: [NOTICE_BYTES_MAX]u8 = undefined;
@@ -2041,8 +2178,8 @@ pub fn input(
                 app.resume_picker.paste(pasted);
             } else if (app.model_picker.open) {
                 try app.model_picker.paste(app.gpa, app.models, pasted);
-            } else if (app.access_popup.open) {
-                app.access_popup.paste(pasted);
+            } else if (app.settings_overlay.open) {
+                app.settings_overlay.paste(pasted);
             } else if (app.has_open_overlay()) {
                 // Other overlays have no text input.
             } else if (app.open_request()) |head| {
@@ -2134,16 +2271,8 @@ pub fn input(
         try app.fork_input(client, arena, key);
         return .stay;
     }
-    if (app.access_popup.open) {
-        try app.access_input(client, arena, key);
-        return .stay;
-    }
-    if (app.setting) |setting| {
-        if (key.code == .escape) {
-            app.setting = null;
-            return .stay;
-        }
-        try app.settings_input(client, arena, setting, key);
+    if (app.settings_overlay.open) {
+        try app.settings_overlay_input(client, arena, key);
         return .stay;
     }
     if (app.request_count > 0) {
@@ -2512,43 +2641,132 @@ fn resume_input(
     }
 }
 
-fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+fn read_all_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"settings/read")) return;
     const read = try client.call(arena, .@"settings/read", .{
         .session = app.session(),
-        .keys = SETTING_KEYS,
+        .keys = ALL_SETTINGS_KEYS,
     });
+    app.settings_overlay.clear_settings();
     app.take_settings(read.settings);
 }
 
 fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+    try app.open_settings_tab(client, arena, .general, null);
+}
+
+fn open_settings_tab(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    tab: popup.SettingsTab,
+    row: ?u32,
+) Error!void {
     app.close_overlays();
     if (app.session_len == 0) try app.create(client, arena);
-    try app.read_settings(client, arena);
-    app.models = &.{};
-    _ = app.models_arena.reset(.retain_capacity);
-    const list = try client.call(app.models_arena.allocator(), .@"model/list", .{
-        .session = app.session(),
-    });
-    app.models = list.models[0..@min(list.models.len, MODELS_MAX)];
-    app.select_setting(.model);
+    try app.read_all_settings(client, arena);
+    if (tab == .account) try app.refresh_providers(client, arena, false);
+    if (row) |r| {
+        app.settings_overlay.show_row(tab, r);
+    } else {
+        app.settings_overlay.show(tab);
+    }
 }
+
 fn read_access_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     if (!client.serves(.@"settings/read")) return;
     const read = try client.call(arena, .@"settings/read", .{
         .session = app.session(),
         .keys = ACCESS_SETTING_KEYS,
     });
-    app.access_popup.clear_settings();
+    app.settings_overlay.access.clear_settings();
     app.take_settings(read.settings);
 }
 
 fn open_access(app: *App, client: *Client, arena: Allocator) Error!void {
-    app.close_overlays();
-    if (app.session_len == 0) try app.create(client, arena);
-    try app.read_access_settings(client, arena);
-    app.access_popup.show();
+    try app.open_settings_tab(client, arena, .policy, null);
 }
+
+fn refresh_providers(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    notify: bool,
+) Error!void {
+    if (!client.serves(.@"x-ymir/providers/list")) {
+        if (notify) app.set_notice("This host does not support provider status");
+        return;
+    }
+    if (app.session_len == 0) try app.create(client, arena);
+    const listed = client.call(arena, .@"x-ymir/providers/list", .{
+        .session = app.session(),
+    }) catch |err| switch (err) {
+        error.Remote => {
+            if (notify) app.report(client, err);
+            return;
+        },
+        else => |other| return other,
+    };
+    app.settings_overlay.providers.load(listed);
+    switch (listed.signin.phase) {
+        .signed_in => {
+            app.clear_login_state();
+            if (notify) app.set_notice("Signed in");
+        },
+        .failed => {
+            app.clear_login_state();
+            if (listed.signin.message.len > 0) {
+                app.set_login_message(listed.signin.message);
+                if (notify) app.set_notice(listed.signin.message);
+            } else if (notify) {
+                app.set_notice("Sign-in failed");
+            }
+        },
+        .waiting => {
+            if (listed.signin.message.len > 0) app.set_login_message(listed.signin.message);
+            if (notify) app.set_notice("Still waiting for browser sign-in…");
+        },
+        .none => if (notify) app.set_notice("Provider auth status refreshed"),
+    }
+    app.settings_overlay.clamp_selection();
+}
+
+fn write_provider_key(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    provider_index: u8,
+    key_value: ?[]const u8,
+) Error!void {
+    if (!client.serves(.@"x-ymir/providers/key")) {
+        app.set_notice("This host does not support saving API keys");
+        return;
+    }
+    if (provider_index >= app.settings_overlay.providers.count) return;
+    if (app.session_len == 0) try app.create(client, arena);
+    const entry = app.settings_overlay.providers.entries[provider_index];
+    const result = client.call(arena, .@"x-ymir/providers/key", .{
+        .session = app.session(),
+        .provider = entry.id(),
+        .key = key_value,
+    }) catch |err| switch (err) {
+        error.Remote => return app.report(client, err),
+        else => |other| return other,
+    };
+    app.settings_overlay.providers.load(result);
+    if (key_value != null) app.clear_login_state();
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    const msg = if (result.message.len > 0)
+        result.message
+    else if (key_value != null)
+        (std.mem.print(&note, "Saved key for {s}", .{entry.name()}) catch "API key saved")
+    else
+        (std.mem.print(&note, "Removed key for {s}", .{entry.name()}) catch "API key removed");
+    app.set_notice(msg);
+}
+
 fn run_access(app: *App, client: *Client, arena: Allocator, argument: []const u8) Error!void {
+    const ap = &app.settings_overlay.access;
     switch (popup.parse_access_command(argument)) {
         .open_popup => try app.open_access(client, arena),
         .invalid => app.set_notice(
@@ -2566,7 +2784,7 @@ fn run_access(app: *App, client: *Client, arena: Allocator, argument: []const u8
         .add_policy_rule => |cmd| {
             if (app.session_len == 0) try app.create(client, arena);
             try app.read_access_settings(client, arena);
-            const added = try app.access_popup.policy_scopes.getPtr(cmd.scope).add_item(
+            const added = try ap.policy_scopes.getPtr(cmd.scope).add_item(
                 app.gpa,
                 cmd.list,
                 cmd.text,
@@ -2580,7 +2798,7 @@ fn run_access(app: *App, client: *Client, arena: Allocator, argument: []const u8
         .remove_policy_rule => |cmd| {
             if (app.session_len == 0) try app.create(client, arena);
             try app.read_access_settings(client, arena);
-            if (!app.access_popup.policy_scopes.getPtr(cmd.scope).remove_by_value(
+            if (!ap.policy_scopes.getPtr(cmd.scope).remove_by_value(
                 app.gpa,
                 cmd.list,
                 cmd.text,
@@ -2597,7 +2815,7 @@ fn run_access(app: *App, client: *Client, arena: Allocator, argument: []const u8
             }
             if (app.session_len == 0) try app.create(client, arena);
             try app.read_access_settings(client, arena);
-            const added = try app.access_popup.net_allow_scopes.getPtr(cmd.scope).add(
+            const added = try ap.net_allow_scopes.getPtr(cmd.scope).add(
                 app.gpa,
                 cmd.host,
             );
@@ -2614,7 +2832,7 @@ fn run_access(app: *App, client: *Client, arena: Allocator, argument: []const u8
             }
             if (app.session_len == 0) try app.create(client, arena);
             try app.read_access_settings(client, arena);
-            if (!app.access_popup.net_allow_scopes.getPtr(cmd.scope).remove_by_value(
+            if (!ap.net_allow_scopes.getPtr(cmd.scope).remove_by_value(
                 app.gpa,
                 cmd.host,
             )) {
@@ -2626,14 +2844,48 @@ fn run_access(app: *App, client: *Client, arena: Allocator, argument: []const u8
     }
 }
 
-fn access_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Error!void {
-    switch (app.access_popup.handle_key(key)) {
+fn settings_overlay_input(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    key: event.Key,
+) Error!void {
+    const ov = &app.settings_overlay;
+    const ap = &ov.access;
+    switch (ov.handle_key(key, app.page_rows, app.login_pending)) {
         .none, .close => {},
-        .write_scalar => |w| {
+        .tab_changed => |next_tab| {
+            if (next_tab == .account and !ov.providers.loaded) {
+                try app.refresh_providers(client, arena, false);
+            }
+        },
+        .open_model_picker => try app.open_model_picker(client, arena),
+        .toggle_show_thinking => {
+            app.thinking_shown = !app.thinking_shown;
+            app.set_notice(if (app.thinking_shown)
+                "Show thinking: expanded"
+            else
+                "Show thinking: compact");
+        },
+        .toggle_tools_expanded => {
+            app.tools_expanded = !app.tools_expanded;
+            app.set_notice(if (app.tools_expanded)
+                "Tool output: expanded"
+            else
+                "Tool output: compact");
+        },
+        .cycle_general => |row| try app.cycle_general_setting(client, arena, row),
+        .cycle_model => |row| try app.cycle_model_setting(client, arena, row),
+        .clear_fallback => try app.write_wire_setting(client, arena, .session, "fallback", .null),
+        .write_access_scalar => |w| {
             try app.write_access_scalar(client, arena, w.scope, w.key, w.value);
         },
+        .toggle_deny_cap => |tc| {
+            const denied = ap.policy_scopes.getPtr(tc.scope).toggle_cap(tc.cap);
+            try app.write_access_policy_cap(client, arena, tc.scope, tc.cap, denied);
+        },
         .add_policy_rule => |add| {
-            const added = try app.access_popup.policy_scopes.getPtr(add.scope).add_item(
+            const added = try ap.policy_scopes.getPtr(add.scope).add_item(
                 app.gpa,
                 add.list,
                 add.text.slice(),
@@ -2642,20 +2894,20 @@ fn access_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Er
             try app.write_access_policy(client, arena, add.scope, add.list, add.text.slice(), true);
         },
         .remove_policy_rule => |rem| {
-            const items = app.access_popup.policy_scopes.getPtrConst(rem.scope).items_of(rem.list);
+            const items = ap.policy_scopes.getPtrConst(rem.scope).items_of(rem.list);
             if (rem.index >= items.len) return;
             const saved = try arena.dupe(u8, items[rem.index]);
-            _ = app.access_popup.policy_scopes.getPtr(rem.scope).remove_item(
+            _ = ap.policy_scopes.getPtr(rem.scope).remove_item(
                 app.gpa,
                 rem.list,
                 rem.index,
             );
-            app.access_popup.clamp_selection();
+            ov.clamp_selection();
             try app.write_access_policy(client, arena, rem.scope, rem.list, saved, false);
         },
         .add_net_allow => |add| {
             if (!popup.AccessPopup.allows_net_allow(add.scope)) return;
-            const added = try app.access_popup.net_allow_scopes.getPtr(add.scope).add(
+            const added = try ap.net_allow_scopes.getPtr(add.scope).add(
                 app.gpa,
                 add.host.slice(),
             );
@@ -2664,13 +2916,188 @@ fn access_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Er
         },
         .remove_net_allow => |rem| {
             if (!popup.AccessPopup.allows_net_allow(rem.scope)) return;
-            const hosts = app.access_popup.net_allow_scopes.getPtrConst(rem.scope).items.items;
+            const hosts = ap.net_allow_scopes.getPtrConst(rem.scope).items.items;
             if (rem.index >= hosts.len) return;
             const saved = try arena.dupe(u8, hosts[rem.index]);
-            _ = app.access_popup.net_allow_scopes.getPtr(rem.scope).remove_at(app.gpa, rem.index);
-            app.access_popup.clamp_selection();
+            _ = ap.net_allow_scopes.getPtr(rem.scope).remove_at(app.gpa, rem.index);
+            ov.clamp_selection();
             try app.write_access_net_allow(client, arena, rem.scope, saved, false);
         },
+        .signin => |s| {
+            const provider: []const u8 = if (s.provider_index) |idx| blk: {
+                if (idx >= ov.providers.count) return;
+                break :blk ov.providers.entries[idx].id();
+            } else blk: {
+                const active = app.provider_name();
+                if (active.len == 0) {
+                    app.set_notice("No provider in the model setting");
+                    return;
+                }
+                break :blk active;
+            };
+            try app.sign_in_provider(client, arena, provider, s.action, false);
+        },
+        .set_provider_key => |sk| {
+            try app.write_provider_key(client, arena, sk.provider_index, sk.key.slice());
+        },
+        .remove_provider_key => |idx| {
+            try app.write_provider_key(client, arena, idx, null);
+        },
+        .refresh_providers => try app.refresh_providers(client, arena, true),
+    }
+}
+
+fn write_wire_setting(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    scope: wire.WriteScope,
+    key: []const u8,
+    value: wire.Value,
+) Error!void {
+    if (!client.serves(.@"settings/write")) {
+        app.set_notice("This host does not support changing settings");
+        return;
+    }
+    _ = client.call(arena, .@"settings/write", .{
+        .session = app.session(),
+        .scope = scope,
+        .key = key,
+        .value = value,
+    }) catch |err| switch (err) {
+        error.Remote => return app.report(client, err),
+        else => |other| return other,
+    };
+    app.apply_setting(.{
+        .key = key,
+        .value = value,
+        .scope = scope.layer(),
+    });
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    const shown: []const u8 = switch (value) {
+        .string => |s| s,
+        .bool => |b| if (b) "true" else "false",
+        .null => "default",
+        else => "updated",
+    };
+    app.set_notice(std.mem.print(
+        &note,
+        "{s}: {s}",
+        .{ key, shown },
+    ) catch "Setting updated");
+}
+
+fn cycle_general_setting(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    row: popup.SettingsOverlay.GeneralRow,
+) Error!void {
+    const g = &app.settings_overlay.general;
+    switch (row) {
+        .mode => {
+            const cur = app.setting_value(.mode);
+            var next_idx: usize = 0;
+            for (MODE_NAMES, 0..) |m, i| {
+                if (std.mem.eql(u8, m, cur)) {
+                    next_idx = (i + 1) % MODE_NAMES.len;
+                    break;
+                }
+            }
+            try app.write_wire_setting(client, arena, .session, "mode", .{
+                .string = MODE_NAMES[next_idx],
+            });
+        },
+        .theme => try app.set_theme(client, arena, ""),
+        .thinking => try app.cycle_thinking(client, arena),
+        .show_thinking, .tools_expanded => {},
+        .codemode_stream => {
+            const idx = status_file.setting_index("codemode_stream") orelse return;
+            const choices = status_file.SETTINGS[idx].values;
+            const cur = app.status.value_name(idx) orelse "on";
+            var next_idx: usize = 0;
+            for (choices, 0..) |c, i| {
+                if (std.mem.eql(u8, c, cur)) {
+                    next_idx = (i + 1) % choices.len;
+                    break;
+                }
+            }
+            try app.write_wire_setting(client, arena, .session, "codemode_stream", .{
+                .string = choices[next_idx],
+            });
+        },
+        .search => {
+            const idx = status_file.setting_index("search") orelse return;
+            const choices = status_file.SETTINGS[idx].values;
+            const cur = app.status.value_name(idx) orelse "fff";
+            var next_idx: usize = 0;
+            for (choices, 0..) |c, i| {
+                if (std.mem.eql(u8, c, cur)) {
+                    next_idx = (i + 1) % choices.len;
+                    break;
+                }
+            }
+            try app.write_wire_setting(client, arena, .session, "search", .{
+                .string = choices[next_idx],
+            });
+        },
+        .test_reuse => {
+            const next_val: popup.AccessPopup.PolicySwitch = switch (g.test_reuse) {
+                .on => .off,
+                .off => .on,
+            };
+            try app.write_wire_setting(client, arena, .session, "test_reuse", .{
+                .string = next_val.wire_str(),
+            });
+        },
+        .keep_awake => {
+            const next_val = g.keep_awake.next();
+            try app.write_wire_setting(client, arena, .global, "keep_awake", .{
+                .string = next_val.wire_str(),
+            });
+        },
+        .session_start => {
+            const next_val = g.session_start.next();
+            try app.write_wire_setting(client, arena, .global, "session_start", .{
+                .string = next_val.wire_str(),
+            });
+        },
+        .grammar_offer => {
+            const next_val = g.grammar_offer.next();
+            try app.write_wire_setting(client, arena, .global, "grammar_offer", .{
+                .string = next_val.wire_str(),
+            });
+        },
+    }
+}
+
+fn cycle_model_setting(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    row: popup.SettingsOverlay.ModelRow,
+) Error!void {
+    const g = &app.settings_overlay.general;
+    switch (row) {
+        .thinking => try app.cycle_thinking(client, arena),
+        .effort_escalate => {
+            const next_val = g.effort_escalate.next();
+            try app.write_wire_setting(client, arena, .session, "effort_escalate", .{
+                .string = next_val.wire_str(),
+            });
+        },
+        .tools_mode => {
+            const next_str: []const u8 = if (app.tools_mode_all()) "codemode" else "all";
+            try app.write_wire_setting(client, arena, .session, "tools_mode", .{
+                .string = next_str,
+            });
+        },
+        .codemode_preferred => {
+            try app.write_wire_setting(client, arena, .session, "codemode_preferred", .{
+                .bool = !g.codemode_preferred,
+            });
+        },
+        .model, .provider, .fallback => {},
     }
 }
 
@@ -2692,7 +3119,7 @@ fn write_access_scalar(
         error.Remote => return app.report(client, err),
         else => |other| return other,
     };
-    app.access_popup.apply_scalar(scope, key, value);
+    app.settings_overlay.access.apply_scalar(scope, key, value);
     var note: [NOTICE_BYTES_MAX]u8 = undefined;
     const shown = value orelse "inherit";
     app.set_notice(std.mem.print(
@@ -2700,6 +3127,40 @@ fn write_access_scalar(
         "{s}: {s} ({s})",
         .{ key.wire_key(), shown, popup.AccessPopup.scope_label(scope) },
     ) catch "Access setting updated");
+}
+
+fn write_access_policy_cap(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    scope: wire.WriteScope,
+    cap: popup.AccessPopup.Capability,
+    denied: bool,
+) Error!void {
+    const ap = &app.settings_overlay.access;
+    const val = try ap.policy_scopes.getPtrConst(scope).build_wire_value(arena);
+    _ = client.call(arena, .@"settings/write", .{
+        .session = app.session(),
+        .scope = scope,
+        .key = "policy",
+        .value = val,
+    }) catch |err| switch (err) {
+        error.Remote => {
+            _ = ap.policy_scopes.getPtr(scope).toggle_cap(cap);
+            return app.report(client, err);
+        },
+        else => |other| return other,
+    };
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(
+        &note,
+        "policy.deny_caps: {s} {s} ({s})",
+        .{
+            cap.wire_name(),
+            if (denied) "denied" else "allowed",
+            popup.AccessPopup.scope_label(scope),
+        },
+    ) catch "Policy updated");
 }
 
 fn write_access_policy(
@@ -2711,7 +3172,8 @@ fn write_access_policy(
     text: []const u8,
     added: bool,
 ) Error!void {
-    const val = try app.access_popup.policy_scopes.getPtrConst(scope).build_wire_value(arena);
+    const ap = &app.settings_overlay.access;
+    const val = try ap.policy_scopes.getPtrConst(scope).build_wire_value(arena);
     _ = client.call(arena, .@"settings/write", .{
         .session = app.session(),
         .scope = scope,
@@ -2720,19 +3182,19 @@ fn write_access_policy(
     }) catch |err| switch (err) {
         error.Remote => {
             if (added) {
-                _ = app.access_popup.policy_scopes.getPtr(scope).remove_by_value(
+                _ = ap.policy_scopes.getPtr(scope).remove_by_value(
                     app.gpa,
                     list,
                     text,
                 );
             } else {
-                _ = try app.access_popup.policy_scopes.getPtr(scope).add_item(
+                _ = try ap.policy_scopes.getPtr(scope).add_item(
                     app.gpa,
                     list,
                     text,
                 );
             }
-            app.access_popup.clamp_selection();
+            app.settings_overlay.clamp_selection();
             return app.report(client, err);
         },
         else => |other| return other,
@@ -2758,7 +3220,8 @@ fn write_access_net_allow(
     host: []const u8,
     added: bool,
 ) Error!void {
-    const val = try app.access_popup.net_allow_scopes.getPtrConst(scope).build_wire_value(arena);
+    const ap = &app.settings_overlay.access;
+    const val = try ap.net_allow_scopes.getPtrConst(scope).build_wire_value(arena);
     _ = client.call(arena, .@"settings/write", .{
         .session = app.session(),
         .scope = scope,
@@ -2767,11 +3230,11 @@ fn write_access_net_allow(
     }) catch |err| switch (err) {
         error.Remote => {
             if (added) {
-                _ = app.access_popup.net_allow_scopes.getPtr(scope).remove_by_value(app.gpa, host);
+                _ = ap.net_allow_scopes.getPtr(scope).remove_by_value(app.gpa, host);
             } else {
-                _ = try app.access_popup.net_allow_scopes.getPtr(scope).add(app.gpa, host);
+                _ = try ap.net_allow_scopes.getPtr(scope).add(app.gpa, host);
             }
-            app.access_popup.clamp_selection();
+            app.settings_overlay.clamp_selection();
             return app.report(client, err);
         },
         else => |other| return other,
@@ -2788,92 +3251,12 @@ fn write_access_net_allow(
     ) catch "net_allow updated");
 }
 
-fn select_setting(app: *App, setting: Setting) void {
-    app.setting = setting;
-    app.choice = 0;
-    app.setting_scroll = 0;
-    for (0..app.choice_count(setting)) |index| {
-        var buffer: [256]u8 = undefined;
-        const value = app.choice_value(&buffer, setting, @intCast(index));
-        if (std.mem.eql(u8, value, app.setting_value(setting))) {
-            app.choice = @intCast(index);
-            break;
-        }
-    }
-}
 pub fn setting_value(app: *const App, setting: Setting) []const u8 {
     return switch (setting) {
         .model => app.status.model(),
         .effort => app.status.value_name(EFFORT) orelse "adaptive",
         .mode => app.status.value_name(MODE) orelse "?",
     };
-}
-
-pub fn choice_count(app: *const App, setting: Setting) u32 {
-    return switch (setting) {
-        .model => @intCast(app.models.len),
-        .effort => @intCast(app.status.thinking_options().count()),
-        .mode => MODE_NAMES.len,
-    };
-}
-
-pub fn choice_value(app: *const App, buffer: *[256]u8, setting: Setting, index: u32) []const u8 {
-    std.debug.assert(index < app.choice_count(setting));
-    switch (setting) {
-        .model => {
-            const model = app.models[index];
-            return std.mem.print(buffer, "{s}/{s}", .{ model.provider, model.id }) catch "";
-        },
-        .effort => {
-            var options = app.status.thinking_options().iterator();
-            for (0..EFFORT_NAMES.len) |at| {
-                const option = options.next() orelse unreachable;
-                if (at == index) return EFFORT_NAMES[@backingInt(option)];
-            }
-            unreachable;
-        },
-        .mode => return MODE_NAMES[index],
-    }
-}
-
-fn settings_input(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    setting: Setting,
-    key: event.Key,
-) Error!void {
-    switch (key.code) {
-        .escape => {
-            app.setting = null;
-            app.setting_scroll = 0;
-        },
-        .tab, .left, .right => {
-            const reverse = key.code == .left or key.mods.shift;
-            if ((setting == .mode and !reverse) or (setting == .model and reverse)) {
-                try app.open_access(client, arena);
-                return;
-            }
-            const next: Setting = switch (setting) {
-                .model => .effort,
-                .effort => if (reverse) .model else .mode,
-                .mode => .effort,
-            };
-            app.select_setting(next);
-        },
-        .up => app.choice -|= 1,
-        .down => app.choice = @min(app.choice + 1, app.choice_count(setting) -| 1),
-        .enter => {
-            if (app.choice >= app.choice_count(setting)) return;
-            var buffer: [256]u8 = undefined;
-            const value = app.choice_value(&buffer, setting, app.choice);
-            if (value.len == 0) return;
-            try app.write_setting(client, arena, setting, value);
-            app.setting = null;
-            app.setting_scroll = 0;
-        },
-        else => {},
-    }
 }
 
 fn write_setting(
@@ -2890,12 +3273,11 @@ fn write_setting(
         .key = name,
         .value = .{ .string = value },
     });
-    app.status.set_setting(.{
+    app.apply_setting(.{
         .key = name,
         .value = .{ .string = value },
         .scope = .session,
     });
-    app.command_popup.set_thinking_options(app.status.thinking_options());
 }
 
 test "tui: workflow line formats from subagent info and drops empty parts" {
