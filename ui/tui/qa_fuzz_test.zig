@@ -1816,7 +1816,10 @@ test "qa_fuzz: overlay wheel isolation, chat tool toggle, composer click, and re
             .status = .completed,
             .data = try parse_json(
                 fa,
-                "{\"text\":\"line1\\nline2\\nline3\\nline4\\nline5\\nline6\\nline7\\nline8\\nline9\\nline10\\nline11\\nline12\\nline13\\nline14\\nline15\\nline16\\nline17\\nline18\\nline19\\nline20\"}",
+                "{\"text\":\"line1\\nline2\\nline3\\nline4\\nline5\\nline6\\n" ++
+                    "line7\\nline8\\nline9\\nline10\\nline11\\nline12\\n" ++
+                    "line13\\nline14\\nline15\\nline16\\nline17\\nline18\\n" ++
+                    "line19\\nline20\"}",
             ),
         }},
         .next = null,

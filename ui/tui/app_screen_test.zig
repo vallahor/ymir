@@ -4460,7 +4460,7 @@ fn send_sgr_wheel(master: posix.fd_t, col: u16, row: u16, down: bool) !void {
     try write_all(master, seq);
 }
 
-test "tui mouse: SettingsOverlay SGR tab clicks (80x24 & 52x20), row toggle, wheel, and [login] chip" {
+test "tui mouse: SettingsOverlay SGR tab clicks, row toggle, wheel, and [login] chip" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     {
@@ -4500,7 +4500,8 @@ test "tui mouse: SettingsOverlay SGR tab clicks (80x24 & 52x20), row toggle, whe
             rig.peer,
             arena,
             .@"x-ymir/providers/list",
-            "{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\",\"sign_in\":true,\"key\":\"none\"}]," ++
+            "{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\"," ++
+                "\"sign_in\":true,\"key\":\"none\"}]," ++
                 "\"signin\":{\"phase\":\"none\"}}",
         );
         try rig.wait_for("[5 Account]");
@@ -4549,7 +4550,8 @@ test "tui mouse: SettingsOverlay SGR tab clicks (80x24 & 52x20), row toggle, whe
             rig.peer,
             arena,
             .@"x-ymir/providers/list",
-            "{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\",\"sign_in\":true,\"key\":\"none\"}]," ++
+            "{\"providers\":[{\"id\":\"fake\",\"name\":\"Fake\"," ++
+                "\"sign_in\":true,\"key\":\"none\"}]," ++
                 "\"signin\":{\"phase\":\"waiting\",\"message\":\"Waiting\"}}",
         );
         try rig.wait_for("[5 Account]");

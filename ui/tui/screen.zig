@@ -5297,7 +5297,13 @@ pub fn draw(
             popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
         }
     } else if (app.command_popup.open and area_above_prompt > 0 and !overlay_open) {
-        try layout_command_popup(&cmd_lines, app, &app.command_popup, area_above_prompt, &popup_hits);
+        try layout_command_popup(
+            &cmd_lines,
+            app,
+            &app.command_popup,
+            area_above_prompt,
+            &popup_hits,
+        );
         popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
     } else if (app.queue.len > 0 and area_above_prompt > 0 and !overlay_open) {
         try layout_queue(&cmd_lines, app.queue, area_above_prompt);
