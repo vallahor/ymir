@@ -63,19 +63,19 @@ fn parse_args(args: []const []const u8) ParseError!CliOptions {
             .no_hover => opts.sweep_hover = false,
             .strict => opts.strict = true,
             .seed => {
-                const text = inline_val orelse next_arg(args, &idx) orelse return error.MissingValue;
+                const text = try require_value(inline_val, args, &idx);
                 opts.seed = std.fmt.parseInt(u64, text, 0) catch return error.InvalidNumber;
             },
             .steps => {
-                const text = inline_val orelse next_arg(args, &idx) orelse return error.MissingValue;
+                const text = try require_value(inline_val, args, &idx);
                 opts.steps = std.fmt.parseInt(u32, text, 10) catch return error.InvalidNumber;
             },
             .max_hover => {
-                const text = inline_val orelse next_arg(args, &idx) orelse return error.MissingValue;
+                const text = try require_value(inline_val, args, &idx);
                 opts.max_hover = std.fmt.parseInt(u32, text, 10) catch return error.InvalidNumber;
             },
             .scenario => {
-                const text = inline_val orelse next_arg(args, &idx) orelse return error.MissingValue;
+                const text = try require_value(inline_val, args, &idx);
                 opts.scenario = std.meta.stringToEnum(qa.Scenario, text) orelse
                     return error.UnknownScenario;
             },
@@ -84,8 +84,13 @@ fn parse_args(args: []const []const u8) ParseError!CliOptions {
     return opts;
 }
 
-fn next_arg(args: []const []const u8, idx: *usize) ?[]const u8 {
-    if (idx.* + 1 >= args.len) return null;
+fn require_value(
+    inline_val: ?[]const u8,
+    args: []const []const u8,
+    idx: *usize,
+) ParseError![]const u8 {
+    if (inline_val) |val| return val;
+    if (idx.* + 1 >= args.len) return error.MissingValue;
     idx.* += 1;
     return args[idx.*];
 }

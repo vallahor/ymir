@@ -465,9 +465,14 @@ fn resolve_layer(ctx: *const Context, id: Id) Layer {
 }
 
 fn format_source(buf: *[SOURCE_TEXT_MAX]u8, src: std.lang.SourceLocation) u8 {
-    var w: std.Io.Writer = .fixed(buf);
-    w.print("{s}:{d}:{d}", .{ src.file, src.line, src.column }) catch {};
-    return @intCast(w.buffered().len);
+    const out = std.fmt.bufPrint(buf, "{s}:{d}:{d}", .{
+        src.file,
+        src.line,
+        src.column,
+    }) catch |err| switch (err) {
+        error.NoSpaceLeft => buf[0..],
+    };
+    return @intCast(out.len);
 }
 
 /// Inspect the last rendered frame held in `ctx` for structural layout invariants:
@@ -1024,9 +1029,17 @@ const RICH_TIMELINE_JSON =
     \\  {"id":"u_1","kind":"user_message","status":"completed","data":{
     \\    "text":"Audit the layout engine, markdown tables, code fences, and approval dialogs."
     \\  }},
-    \\  {"id":"a_1","kind":"agent_message","status":"completed","data":{
-    \\    "text":"# Layout Audit Overview\n\n## Narrow & Wide Tables\n\n| Key | Value |\n|---|---|\n| seed | 42 |\n| scale | 1.5x |\n\n| Column A | Column B | Column C | Column D | Column E | Column F |\n|---|---|---|---|---|---|\n| alpha-long-token-value | beta-metrics-entry | gamma-viewport-1280 | delta-overflow-guard | epsilon-clip-axis | zeta-hover-sweep |\n| row2-alpha | row2-beta | row2-gamma | row2-delta | row2-epsilon | row2-zeta |\n\n```zig\npub fn audit_check(width: f32, height: f32) bool {\n    return width > 0 and height > 0;\n}\n```\n\n- First checklist item with `inline_code`\n- Second checklist item verifying wrap bounds"
-    \\  }},
+    \\  {"id":"a_1","kind":"agent_message","status":"completed","data":{"text":"
+++ "# Layout Audit Overview\\n\\n## Narrow & Wide Tables\\n\\n" ++
+    "| Key | Value |\\n|---|---|\\n| seed | 42 |\\n| scale | 1.5x |\\n\\n" ++
+    "| Col A | Col B | Col C | Col D | Col E | Col F |\\n" ++
+    "|---|---|---|---|---|---|\\n" ++
+    "| alpha-long-token | beta-metrics | gamma-1280 | delta-guard | epsilon-clip | zeta-hover |\\n" ++
+    "| row2-alpha | row2-beta | row2-gamma | row2-delta | row2-epsilon | row2-zeta |\\n\\n" ++
+    "```zig\\npub fn audit_check(w: f32, h: f32) bool {\\n" ++
+    "    return w > 0 and h > 0;\\n}\\n```\\n\\n" ++
+    "- First checklist item with `inline_code`\\n- Second item verifying wrap bounds" ++
+    \\"}},
     \\  {"id":"t_1","kind":"tool_call","status":"completed","data":{
     \\    "tool":"read","args":{"path":"ui/gui/headless.zig"},
     \\    "output":"const CommandKind = enum(u8) { audit_frame };\n// ok"
@@ -1169,9 +1182,9 @@ fn populate_right_dock(h: *Harness) !void {
         .updates = &.{.{ .plan = plan, .stamp = 1 }},
     });
     const right_leaf = h.app.dock.find(.views).leaf;
-    h.app.dock.open(.files, right_leaf) catch {};
-    h.app.dock.open(.file, right_leaf) catch {};
-    h.app.dock.open(.plan, right_leaf) catch {};
+    inline for ([_]ymir_app.dock.Item{ .files, .file, .plan }) |item| {
+        if (!h.app.dock.contains(item)) try h.app.dock.open(item, right_leaf);
+    }
 }
 
 /// Apply one deterministic scenario fixture to `h`.
@@ -1511,12 +1524,16 @@ pub fn run_suite(gpa: Allocator, config: FuzzConfig) !FuzzSummary {
                 }
 
                 var sub_buf: [TAG_TEXT_MAX]u8 = undefined;
-                var w: std.Io.Writer = .fixed(&sub_buf);
-                w.print("fuzz#{d}:{t}", .{ step_idx, action }) catch {};
+                const sub_text = std.fmt.bufPrint(&sub_buf, "fuzz#{d}:{t}", .{
+                    step_idx,
+                    action,
+                }) catch |err| switch (err) {
+                    error.NoSpaceLeft => sub_buf[0..],
+                };
                 const rep = try audit_frame(gpa, h.ctx, h.t.frame_metrics, config.audit);
                 summary.record_report(
                     scenario,
-                    w.buffered(),
+                    sub_text,
                     cur_vp,
                     cur_scale,
                     &rep,

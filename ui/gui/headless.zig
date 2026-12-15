@@ -557,7 +557,7 @@ pub const Command = union(enum) {
     audit_frame,
     /// `audit-hover-sweep [MAX]`: sweep pointer over every visible interactive target.
     audit_hover_sweep: u32,
-    /// `audit-matrix [MAX_HOVER]`: sweep canonical viewports and densities with frame + hover audit.
+    /// `audit-matrix [MAX_HOVER]`: sweep canonical viewports and densities with frame/hover audit.
     audit_matrix: u32,
     unsupported: Unsupported,
 };
