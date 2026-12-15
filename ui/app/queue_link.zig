@@ -217,7 +217,16 @@ pub fn finish_turn_start(
                 break :blk local_q.find(key).?;
             };
             if (pending) |pend| {
-                try take_raced_prompt(app, client, arena, session, pend, local_q, idx, started.item);
+                try take_raced_prompt(
+                    app,
+                    client,
+                    arena,
+                    session,
+                    pend,
+                    local_q,
+                    idx,
+                    started.item,
+                );
             }
         }
         return true;

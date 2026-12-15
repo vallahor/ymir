@@ -1894,8 +1894,10 @@ test "backlog: steered said rows and their triaged children stay scoped to ownin
     }, 2)).ok;
 
     // Session-scoped keeper reads only the owning session's untriaged said rows.
-    try testing.expectEqual(@as(u32, 1), try untriaged_said_count_for_session(t.db, "p1", "s_main_a"));
-    try testing.expectEqual(@as(u32, 0), try untriaged_said_count_for_session(t.db, "p1", "yw_sub_1"));
+    const count_a = try untriaged_said_count_for_session(t.db, "p1", "s_main_a");
+    const count_sub = try untriaged_said_count_for_session(t.db, "p1", "yw_sub_1");
+    try testing.expectEqual(@as(u32, 1), count_a);
+    try testing.expectEqual(@as(u32, 0), count_sub);
     const rows_a = try untriaged_said_for_session(t.db, arena, "p1", "s_main_a", LIST_MAX);
     try testing.expectEqual(@as(usize, 1), rows_a.len);
     try testing.expectEqual(main_a, rows_a[0].id);
