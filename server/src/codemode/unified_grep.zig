@@ -56,6 +56,15 @@ pub const LINE_PREVIEW_BYTES_MAX: usize = 240;
 const FFF_FILES_FETCH_MAX: u32 = 4096;
 /// Default deadline for in-process `libfff_c` queries (ms).
 const FFF_DEADLINE_MS: u64 = 5_000;
+/// Most files of fff's index listed for one content prefilter: a larger index narrows nothing.
+const FFF_PREFILTER_INDEX_MAX: u32 = WALK_FILES_MAX;
+/// Most matched files (one hit a file) of one fff content prefilter: more narrows nothing.
+const FFF_PREFILTER_HITS_MAX: u32 = WALK_FILES_MAX;
+/// Shortest required literal worth an fff prefilter: shorter ones are in nearly every file.
+const FFF_PREFILTER_LITERAL_MIN: usize = 2;
+/// Seconds a file's mtime must lie in the past before fff's content of it may drop it: a write
+/// in the second fff read the file would keep the same mtime second as fff's copy.
+const FFF_SETTLE_S: i64 = 2;
 /// Minimum candidate files before splitting content/count scans across concurrent workers.
 const PARALLEL_FILES_MIN: usize = 16;
 /// Maximum concurrent worker tasks per `grep{}` scan.
@@ -789,31 +798,39 @@ pub fn execute(
             false;
         break :blk switch (mode) {
             .files => try run_files_mode(arena, candidates, max_rows, out_budget),
-            .content => try run_content_mode(
-                arena,
-                scratch_gpa,
-                ctx,
-                root_dir,
-                candidates,
-                effective_req,
-                try matcher_of(arena, effective_req.pattern.?, effective_req.regex),
-                ignore_case,
-                &regex_cache,
-                max_rows,
-                out_budget,
-            ),
-            .count => try run_count_mode(
-                arena,
-                scratch_gpa,
-                ctx,
-                root_dir,
-                candidates,
-                try matcher_of(arena, effective_req.pattern.?, effective_req.regex),
-                ignore_case,
-                &regex_cache,
-                max_rows,
-                out_budget,
-            ),
+            .content => content: {
+                const pattern = effective_req.pattern.?;
+                const matcher = try matcher_of(arena, pattern, effective_req.regex);
+                break :content try run_content_mode(
+                    arena,
+                    scratch_gpa,
+                    ctx,
+                    root_dir,
+                    try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ignore_case),
+                    effective_req,
+                    matcher,
+                    ignore_case,
+                    &regex_cache,
+                    max_rows,
+                    out_budget,
+                );
+            },
+            .count => count: {
+                const pattern = effective_req.pattern.?;
+                const matcher = try matcher_of(arena, pattern, effective_req.regex);
+                break :count try run_count_mode(
+                    arena,
+                    scratch_gpa,
+                    ctx,
+                    root_dir,
+                    try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ignore_case),
+                    matcher,
+                    ignore_case,
+                    &regex_cache,
+                    max_rows,
+                    out_budget,
+                );
+            },
         };
     };
     if (regex_fallback) {
@@ -916,13 +933,14 @@ fn run_multi_pattern(
         sub_req.pattern = pat;
         sub_req.patterns = &.{};
         const matcher = try matcher_of(arena, pat, req.regex);
+        const narrowed = try fff_prefilter(arena, ctx, root_dir, candidates, matcher, ic);
         const sub = switch (mode) {
             .content => try run_content_mode(
                 arena,
                 scratch_gpa,
                 ctx,
                 root_dir,
-                candidates,
+                narrowed,
                 sub_req,
                 matcher,
                 ic,
@@ -935,7 +953,7 @@ fn run_multi_pattern(
                 scratch_gpa,
                 ctx,
                 root_dir,
-                candidates,
+                narrowed,
                 matcher,
                 ic,
                 regex_cache,
@@ -1208,6 +1226,172 @@ fn try_fff_discover(
     }
     std.mem.sortUnstable(CandidateFile, out.items, {}, candidate_less);
     return out.items;
+}
+
+/// The candidates that may hold a match of `matcher`: a subset of `candidates`, in their order.
+/// fff's content index only narrows the list; the scan still opens each kept file through
+/// `confine` and the read gate, and reads its live bytes. A candidate is left out only when
+/// fff's index of the root lists it as a text file, a complete fff grep of literals that
+/// every match holds found no line in it, and the live file still has the size and mtime of
+/// fff's copy (see `fff_copy_current`). A path fff spells another way, a file fff calls binary,
+/// has not indexed yet, or holds an older copy of, stays. fff not ready, another root, no
+/// provable literal (see `prefilter_literals`), an index or answer past its limit, or a failed
+/// call keeps every candidate.
+fn fff_prefilter(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    matcher: Matcher,
+    ignore_case: bool,
+) GrepError![]const CandidateFile {
+    // Below the parallel cut a scan costs less than the index calls.
+    if (candidates.len < PARALLEL_FILES_MIN) return candidates;
+    const searcher = ctx.searcher orelse return candidates;
+    const literals = try prefilter_literals(arena, matcher, ignore_case) orelse
+        return candidates;
+    assert(literals.len > 0);
+    // A scope under fff's root goes through fff's path grammar: only the root itself is sound.
+    if (!std.mem.eql(u8, searcher.root, ctx.root_path)) return candidates;
+    // A scan or a rescan still running (or a tool's write not yet rescanned) has no full index.
+    if (!searcher.fff_ready()) return candidates;
+    const stop = make_stop(ctx);
+    // An empty query at the root lists every indexed file with the size and mtime fff read.
+    const indexed = searcher.search_files(
+        arena,
+        ctx.root_path,
+        "",
+        FFF_PREFILTER_INDEX_MAX,
+        stop,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        // fff's own deadline: the full scan answers; check_limits keeps the call's deadline.
+        error.Timeout => return candidates,
+    } orelse return candidates;
+    if (indexed.total_matched > indexed.files.len) return candidates;
+    const options: fff.GrepOptions = .{
+        .mode = .plain,
+        .limit = FFF_PREFILTER_HITS_MAX,
+        .per_file = 1,
+        // The literals are in lower case when the case is ignored: smart case then folds.
+        .smart_case = ignore_case,
+    };
+    const found_or_error = if (literals.len == 1)
+        searcher.grep_ex(arena, ctx.root_path, literals[0], options, stop)
+    else
+        searcher.multi_grep(arena, ctx.root_path, literals, null, options, stop);
+    const found = found_or_error catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.Timeout => return candidates,
+    } orelse return candidates;
+    if (!found.complete or found.regex_error != null) return candidates;
+    const now_s = Io.Timestamp.now(ctx.io, .real).toSeconds();
+    return narrow_candidates(
+        arena,
+        ctx.io,
+        root_dir,
+        candidates,
+        indexed.files,
+        found.hits,
+        now_s,
+    );
+}
+
+/// The literals of which every line that `matcher` matches holds one; null when none is
+/// provable, one is too short or spans lines, or the case is ignored on a regex or on a
+/// literal with a non-ASCII byte. Under ignored case each literal comes back in ASCII lower
+/// case: fff's smart case then ignores the case, a fold at least as wide as the scan's ASCII
+/// fold. A regex's own fold is not proved ASCII-only, so it gets no prefilter then.
+fn prefilter_literals(
+    arena: Allocator,
+    matcher: Matcher,
+    ignore_case: bool,
+) Allocator.Error!?[]const []const u8 {
+    const literals: []const []const u8 = switch (matcher) {
+        .literal, .word => |literal| try arena.dupe([]const u8, &.{literal}),
+        .literals => |literals| literals,
+        .regex => |pattern| if (!ignore_case and pattern.prefilter.len > 0)
+            try arena.dupe([]const u8, &.{pattern.prefilter})
+        else
+            return null,
+    };
+    if (literals.len == 0 or literals.len > LITERALS_MAX) return null;
+    for (literals) |literal| {
+        if (literal.len < FFF_PREFILTER_LITERAL_MIN) return null;
+        if (!single_line_literal(literal) or !Searcher.fff_multi_literal(literal)) return null;
+    }
+    if (!ignore_case) return literals;
+    const lowered = try arena.alloc([]const u8, literals.len);
+    for (literals, lowered) |literal, *out| {
+        for (literal) |byte| {
+            if (!std.ascii.isAscii(byte)) return null;
+        }
+        out.* = try lower_copy(arena, literal);
+    }
+    return lowered;
+}
+
+/// `candidates` without each one that `indexed` lists as a text file, no hit names, and whose
+/// live file is still fff's copy at `now_s`. Only removes: a hit or an indexed path that is
+/// not a candidate adds nothing.
+fn narrow_candidates(
+    arena: Allocator,
+    io: Io,
+    root_dir: Io.Dir,
+    candidates: []const CandidateFile,
+    indexed: []const fff.FileHit,
+    hits: []const fff.Hit,
+    now_s: i64,
+) GrepError![]const CandidateFile {
+    assert(indexed.len <= FFF_PREFILTER_INDEX_MAX);
+    var text_files: std.StringHashMapUnmanaged(FffCopy) = .empty;
+    try text_files.ensureTotalCapacity(arena, @intCast(indexed.len));
+    for (indexed) |file| {
+        if (!file.is_binary) text_files.putAssumeCapacity(
+            file.relative_path,
+            .{ .size = file.size, .modified_s = file.modified },
+        );
+    }
+    var matched: std.StringHashMapUnmanaged(void) = .empty;
+    try matched.ensureTotalCapacity(arena, @intCast(hits.len));
+    for (hits) |hit| matched.putAssumeCapacity(hit.path, {});
+    var kept: std.ArrayList(CandidateFile) = try .initCapacity(arena, candidates.len);
+    for (candidates) |cand| {
+        if (!matched.contains(cand.rel_path)) {
+            if (text_files.get(cand.rel_path)) |copy| {
+                if (try fff_copy_current(io, root_dir, cand.rel_path, copy, now_s)) continue;
+            }
+        }
+        kept.appendAssumeCapacity(cand);
+    }
+    assert(kept.items.len <= candidates.len);
+    return kept.items;
+}
+
+/// The size and the mtime second of the file content fff's index holds.
+const FffCopy = struct { size: u64, modified_s: u64 };
+
+/// True when the live file at `rel_path` has the size and mtime second of fff's copy and that
+/// second ended FFF_SETTLE_S ago: a write fff's watcher has not read yet changes the mtime (or
+/// lands in the settle window), so its file stays a candidate. Only metadata is read here;
+/// the scan opens a kept file through `confine` and the read gate. A failed stat keeps it.
+fn fff_copy_current(
+    io: Io,
+    root_dir: Io.Dir,
+    rel_path: []const u8,
+    copy: FffCopy,
+    now_s: i64,
+) GrepError!bool {
+    const stat = root_dir.statFile(io, rel_path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    if (stat.kind != .file or stat.size != copy.size) return false;
+    const mtime_s = stat.mtime.toSeconds();
+    if (mtime_s < 0 or mtime_s > now_s - FFF_SETTLE_S) return false;
+    return @as(u64, @intCast(mtime_s)) == copy.modified_s;
 }
 
 const WalkFrame = struct {
@@ -3937,4 +4121,321 @@ test "unified_grep: context=N emits full-line #tag on context and match lines" {
     try testing.expect(std.mem.find(u8, out, want2) != null);
     try testing.expect(std.mem.find(u8, out, want3) != null);
     try testing.expect(!std.mem.eql(u8, &t2, &model_text.line_tag(clip_preview(long_match))));
+}
+
+test "unified_grep: the fff prefilter drops only indexed text files with no hit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const names = [_][]const u8{ "a.zig", "b.zig", "c.zig", "d.bin", "e.zig", "f.zig", "g.zig" };
+    for (names) |name| try fixture.write(name, "fn plain() void {}\n");
+    const mtime_s = (try fixture.tmp.dir.statFile(io, "b.zig", .{})).mtime.toSeconds();
+    const size: u64 = "fn plain() void {}\n".len;
+    const modified: u64 = @intCast(mtime_s);
+    const settled = mtime_s + FFF_SETTLE_S;
+    var candidates: [names.len]CandidateFile = undefined;
+    for (names, &candidates) |name, *cand| cand.* = .{ .rel_path = name, .size = size };
+    candidates[4].rel_path = "./e.zig";
+    // `b.zig` alone is an indexed text file without a hit whose live file is fff's copy;
+    // `c.zig` is not indexed yet, fff calls `d.bin` binary, fff spells `./e.zig` another way,
+    // and fff's copies of `f.zig` (another size) and `g.zig` (another mtime) are older. A gated
+    // `.env` or `secrets` hit is no candidate and must not come back.
+    const indexed = [_]fff.FileHit{
+        test_indexed_file("a.zig", size, modified, false),
+        test_indexed_file("b.zig", size, modified, false),
+        test_indexed_file("d.bin", size, modified, true),
+        test_indexed_file("e.zig", size, modified, false),
+        test_indexed_file("f.zig", size - 1, modified, false),
+        test_indexed_file("g.zig", size, modified - 1, false),
+        test_indexed_file(".env", size, modified, false),
+        test_indexed_file("secrets/key.zig", size, modified, false),
+    };
+    const hits = [_]fff.Hit{
+        .{ .path = "a.zig", .line = 1, .column = 0, .text = "needle" },
+        .{ .path = ".env", .line = 1, .column = 0, .text = "needle" },
+        .{ .path = "secrets/key.zig", .line = 1, .column = 0, .text = "needle" },
+    };
+    const root_dir = fixture.tmp.dir;
+    const kept = try narrow_candidates(arena, io, root_dir, &candidates, &indexed, &hits, settled);
+    try testing.expectEqual(@as(usize, 6), kept.len);
+    try testing.expectEqualStrings("a.zig", kept[0].rel_path);
+    try testing.expectEqualStrings("c.zig", kept[1].rel_path);
+    try testing.expectEqualStrings("d.bin", kept[2].rel_path);
+    try testing.expectEqualStrings("./e.zig", kept[3].rel_path);
+    try testing.expectEqualStrings("f.zig", kept[4].rel_path);
+    try testing.expectEqualStrings("g.zig", kept[5].rel_path);
+    // A write in the settle window keeps the file even when the mtime second still matches.
+    const fresh = try narrow_candidates(
+        arena,
+        io,
+        root_dir,
+        &candidates,
+        &indexed,
+        &hits,
+        settled - 1,
+    );
+    try testing.expectEqual(candidates.len, fresh.len);
+
+    const literal = (try prefilter_literals(arena, .{ .literal = "needle" }, false)).?;
+    try testing.expectEqual(@as(usize, 1), literal.len);
+    try testing.expectEqualStrings("needle", literal[0]);
+    const alternatives = (try prefilter_literals(
+        arena,
+        try matcher_of(arena, "alpha|beta", true),
+        false,
+    )).?;
+    try testing.expectEqual(@as(usize, 2), alternatives.len);
+    const required = (try prefilter_literals(arena, regex_matcher("ne+dle"), false)).?;
+    try testing.expectEqualStrings("dle", required[0]);
+    // No provable literal, ignored case, a line break or a one-byte literal: no prefilter.
+    try testing.expect((try prefilter_literals(arena, regex_matcher(".*"), false)) == null);
+    try testing.expect((try prefilter_literals(arena, regex_matcher("a|b+"), false)) == null);
+    const folded = (try prefilter_literals(arena, .{ .literal = "NeEdle" }, true)).?;
+    try testing.expectEqualStrings("needle", folded[0]);
+    const accented: Matcher = .{ .literal = "n\xc3\xa9edle" };
+    try testing.expect((try prefilter_literals(arena, accented, true)) == null);
+    try testing.expect((try prefilter_literals(arena, regex_matcher("ne+dle"), true)) == null);
+    try testing.expect((try prefilter_literals(arena, .{ .literal = "a\nb" }, false)) == null);
+    try testing.expect((try prefilter_literals(arena, .{ .literal = "a" }, false)) == null);
+}
+
+fn test_indexed_file(path: []const u8, size: u64, modified: u64, binary: bool) fff.FileHit {
+    return .{
+        .relative_path = path,
+        .size = size,
+        .modified = modified,
+        .total_frecency = 0,
+        .access_frecency = 0,
+        .modification_frecency = 0,
+        .git_status = "",
+        .is_binary = binary,
+    };
+}
+
+fn expect_same_grep(full: GrepResult, fast: GrepResult) !void {
+    try testing.expectEqualStrings(full.text, fast.text);
+    try testing.expectEqual(full.total, fast.total);
+    try testing.expectEqual(full.truncated, fast.truncated);
+    try testing.expectEqual(full.unique_paths.len, fast.unique_paths.len);
+    for (full.unique_paths, fast.unique_paths) |want, got| {
+        try testing.expectEqualStrings(want, got);
+    }
+    try testing.expectEqual(full.rows.len(), fast.rows.len());
+    switch (full.rows) {
+        .content => |want_rows| for (want_rows, fast.rows.content) |want, got| {
+            try testing.expectEqualStrings(want.path, got.path);
+            try testing.expectEqual(want.line, got.line);
+            try testing.expectEqual(want.col, got.col);
+            try testing.expectEqualStrings(want.text, got.text);
+        },
+        .count => |want_rows| for (want_rows, fast.rows.count) |want, got| {
+            try testing.expectEqualStrings(want.path, got.path);
+            try testing.expectEqual(want.count, got.count);
+        },
+        .files => return error.TestUnexpectedResult,
+    }
+}
+
+const PREFILTER_REQUESTS = [_][]const u8{
+    "{\"pattern\":\"needle\",\"regex\":false}",
+    "{\"pattern\":\"needle\",\"regex\":false,\"count\":true}",
+    "{\"pattern\":\"needle\",\"context\":1}",
+    "{\"patterns\":[\"alpha\",\"beta\"]}",
+    "{\"patterns\":[\"alpha\",\"beta\"],\"count\":true}",
+    "{\"pattern\":\"alpha|beta\"}",
+    "{\"pattern\":\"ne+dle\"}",
+    "{\"pattern\":\"\\\\bneedle\\\\b\"}",
+    "{\"pattern\":\"NEEDLE\",\"case\":\"insensitive\"}",
+    "{\"patterns\":[\"needle\",\"beta\"],\"regex\":false}",
+    "{\"pattern\":\"Needle\",\"regex\":false}",
+    "{\"pattern\":\"n.edle\"}",
+};
+
+/// 40 files under `src` (10 hold `needle`), and `needle` in a denied, a hidden and a `.env` file.
+/// Each mtime is a minute old, past FFF_SETTLE_S, so fff's copies may narrow the scan.
+fn write_prefilter_tree(fixture: *TestFixture, arena: Allocator) !void {
+    const io = testing.io;
+    const past: Io.Timestamp = .fromNanoseconds(
+        Io.Timestamp.now(io, .real).toNanoseconds() - 60 * std.time.ns_per_s,
+    );
+    var names: std.ArrayList([]const u8) = .empty;
+    for (0..40) |n| {
+        const name = try std.fmt.allocPrint(arena, "src/f{d:0>2}.zig", .{n});
+        const data: []const u8 = switch (n % 4) {
+            0 => "const needle = 1;\nalpha();\n",
+            1 => "// beta here\nconst x = 2;\n",
+            2 => "fn plain() void {}\n",
+            else => "const Needle = 3;\nneeeedle\n",
+        };
+        try fixture.write(name, data);
+        try names.append(arena, name);
+    }
+    try fixture.write("secrets/key.zig", "const needle = 9;\nalpha beta\n");
+    try fixture.write("private/note.zig", "const needle = 8;\nalpha beta\n");
+    try fixture.write(".env", "needle=7\nalpha beta\n");
+    try names.appendSlice(arena, &.{ "secrets/key.zig", "private/note.zig", ".env" });
+    for (names.items) |name| {
+        const file = try fixture.tmp.dir.openFile(io, name, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = past } });
+    }
+}
+
+test "unified_grep: an absent fff index keeps every candidate and the full scan's answer" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try write_prefilter_tree(&fixture, arena);
+    const missing = try std.fs.path.join(arena, &.{ fixture.root_path, "missing-libfff" });
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.root_path);
+    defer searcher.deinit();
+    try searcher.configure(.{ .rg = "", .fff = .{ .override = missing } });
+
+    const plain = fixture.ctx();
+    var with_fff = fixture.ctx();
+    with_fff.searcher = &searcher;
+    for (PREFILTER_REQUESTS) |json| {
+        const request = try parse_request_json(arena, json);
+        const full = try execute(arena, &plain, request);
+        try expect_same_grep(full, try execute(arena, &with_fff, request));
+    }
+    try testing.expect(!searcher.fff_ready());
+    var root_dir = try Io.Dir.openDirAbsolute(testing.io, fixture.root_path, .{});
+    defer root_dir.close(testing.io);
+    const request = try parse_request_json(arena, PREFILTER_REQUESTS[0]);
+    const candidates = try collect_candidates_single(arena, &with_fff, root_dir, "", request);
+    try testing.expect(candidates.len >= PARALLEL_FILES_MIN);
+    const kept = try fff_prefilter(
+        arena,
+        &with_fff,
+        root_dir,
+        candidates,
+        .{ .literal = "needle" },
+        false,
+    );
+    try testing.expectEqual(candidates.ptr, kept.ptr);
+    try testing.expectEqual(candidates.len, kept.len);
+}
+
+test "unified_grep: fff prefilter equals the full scan and keeps the read gate (YMIR_FFF_LIB)" {
+    const capability = @import("capability.zig");
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        // skip: missing YMIR_FFF_LIB shared library.
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    var fixture: TestFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try write_prefilter_tree(&fixture, arena);
+    var searcher: Searcher = .init(testing.allocator, io, fixture.root_path);
+    defer searcher.deinit();
+    try searcher.configure(.{ .rg = "", .fff = .{ .override = library } });
+
+    // The policy denies `secrets` (deny_dirs) and the sandbox hides `private`.
+    const DenyDirs = struct {
+        fn allows(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error!bool {
+            return std.mem.find(u8, path, "/secrets/") == null;
+        }
+    };
+    var deny_context: u8 = 0;
+    const hide_tree = try std.fs.path.join(arena, &.{ fixture.root_path, "private" });
+    const filter: capability.ReadFilter = try .init(arena, .{
+        .cwd = fixture.root_path,
+        .sandbox = .{ .hide = &.{.{ .path = hide_tree, .tree = true }} },
+        .on = true,
+    }, .{ .context = &deny_context, .allows_fn = DenyDirs.allows });
+    const Gate = struct {
+        fn allows(
+            context: *const anyopaque,
+            scratch: Allocator,
+            path: []const u8,
+        ) Allocator.Error!bool {
+            const read_filter: *const capability.ReadFilter = @ptrCast(@alignCast(context));
+            return read_filter.allows(scratch, path);
+        }
+    };
+    var plain = fixture.ctx();
+    plain.allows_read = .{ .context = &filter, .allows_fn = Gate.allows };
+    var with_fff = plain;
+    with_fff.searcher = &searcher;
+
+    // The first search opens fff's index and waits for its scan.
+    const warm_request = try parse_request_json(arena, PREFILTER_REQUESTS[0]);
+    _ = try execute(arena, &with_fff, warm_request);
+    try testing.expect(searcher.fff_ready());
+    for (PREFILTER_REQUESTS) |json| {
+        const request = try parse_request_json(arena, json);
+        const full = try execute(arena, &plain, request);
+        const fast = try execute(arena, &with_fff, request);
+        try expect_same_grep(full, fast);
+        for (fast.unique_paths) |path| {
+            try testing.expect(std.mem.startsWith(u8, path, "src/"));
+        }
+    }
+
+    // fff narrows the root's 40 candidates to the 10 files that hold the literal.
+    var root_dir = try Io.Dir.openDirAbsolute(io, fixture.root_path, .{});
+    defer root_dir.close(io);
+    const candidates = try filter_readable(
+        arena,
+        &with_fff,
+        try collect_candidates_single(arena, &with_fff, root_dir, "", warm_request),
+    );
+    try testing.expectEqual(@as(usize, 40), candidates.len);
+    const kept = try fff_prefilter(
+        arena,
+        &with_fff,
+        root_dir,
+        candidates,
+        .{ .literal = "needle" },
+        false,
+    );
+    try testing.expectEqual(@as(usize, 10), kept.len);
+    for (kept) |cand| try testing.expect(std.mem.startsWith(u8, cand.rel_path, "src/f"));
+    // Under ignored case fff keeps the 10 files with `Needle` too.
+    const folded = try fff_prefilter(
+        arena,
+        &with_fff,
+        root_dir,
+        candidates,
+        .{ .literal = "NEEDLE" },
+        true,
+    );
+    try testing.expectEqual(@as(usize, 20), folded.len);
+
+    // A file written or changed after the scan (no tool reported it) stays a candidate: fff
+    // either has not indexed it yet or its grep finds the literal in the live bytes.
+    try fixture.write("src/new.zig", "const needle = 4;\n");
+    try fixture.write("src/f02.zig", "fn plain() void {}\nconst needle = 5;\n");
+    var later: std.ArrayList(CandidateFile) = .empty;
+    try later.appendSlice(arena, candidates);
+    try later.append(arena, .{ .rel_path = "src/new.zig", .size = 0 });
+    const kept_later = try fff_prefilter(
+        arena,
+        &with_fff,
+        root_dir,
+        later.items,
+        .{ .literal = "needle" },
+        false,
+    );
+    var saw_new = false;
+    var saw_changed = false;
+    for (kept_later) |cand| {
+        if (std.mem.eql(u8, cand.rel_path, "src/new.zig")) saw_new = true;
+        if (std.mem.eql(u8, cand.rel_path, "src/f02.zig")) saw_changed = true;
+    }
+    try testing.expect(saw_new);
+    try testing.expect(saw_changed);
 }
