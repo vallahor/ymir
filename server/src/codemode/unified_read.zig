@@ -2858,7 +2858,12 @@ test "unified_read: slice, whole, and lines modes" {
     try testing.expectEqual(@as(u32, 3), r_slice.entries[0].last);
     try testing.expectEqual(@as(u32, 5), r_slice.entries[0].total);
     try testing.expect(r_slice.truncated);
-    try testing.expect(std.mem.find(u8, r_slice.text, "2\tline2") != null);
+    const line2_expected = try std.fmt.allocPrint(
+        arena,
+        "2#{s}\tline2",
+        .{model_text.line_tag("line2")},
+    );
+    try testing.expect(std.mem.find(u8, r_slice.text, line2_expected) != null);
     try testing.expect(std.mem.find(u8, r_slice.text, "Next step:") != null);
 
     // Whole mode returns full raw content.
@@ -3358,8 +3363,18 @@ test "unified_read: standalone match without tail and specific InvalidCombinatio
     const r_lit = try execute(arena, &c, .{ .path = "build.log", .match = "FAIL" });
     try testing.expectEqual(ReadMode.match, r_lit.mode);
     try testing.expect(!r_lit.truncated);
-    try testing.expect(std.mem.find(u8, r_lit.text, "2\tFAIL: test_a\n") != null);
-    try testing.expect(std.mem.find(u8, r_lit.text, "5\tFAIL: test_c\n") != null);
+    const fail_a = try std.fmt.allocPrint(
+        arena,
+        "2#{s}\tFAIL: test_a\n",
+        .{model_text.line_tag("FAIL: test_a")},
+    );
+    const fail_c = try std.fmt.allocPrint(
+        arena,
+        "5#{s}\tFAIL: test_c\n",
+        .{model_text.line_tag("FAIL: test_c")},
+    );
+    try testing.expect(std.mem.find(u8, r_lit.text, fail_a) != null);
+    try testing.expect(std.mem.find(u8, r_lit.text, fail_c) != null);
     try testing.expect(std.mem.find(u8, r_lit.text, "ok: test_b") == null);
 
     // 2. Standalone regex match with offset + limit.
@@ -3372,8 +3387,13 @@ test "unified_read: standalone match without tail and specific InvalidCombinatio
     });
     try testing.expectEqual(ReadMode.match, r_re.mode);
     try testing.expect(r_re.truncated);
-    try testing.expect(std.mem.find(u8, r_re.text, "4\terror: bad token\n") != null);
-    try testing.expect(std.mem.find(u8, r_re.text, "5\tFAIL: test_c\n") == null);
+    const err_tok = try std.fmt.allocPrint(
+        arena,
+        "4#{s}\terror: bad token\n",
+        .{model_text.line_tag("error: bad token")},
+    );
+    try testing.expect(std.mem.find(u8, r_re.text, err_tok) != null);
+    try testing.expect(std.mem.find(u8, r_re.text, fail_c) == null);
 
     // 3. Specific InvalidCombination error messages name the exact conflicting options.
     const e_modes = try format_request_error(

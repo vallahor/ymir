@@ -8641,8 +8641,21 @@ test "codemode grep: context=0, max=N, expect=any return table with rows, paths,
         \\text(read{path="alpha.zig", match="needle_"})
     );
     try testing.expect(!r_match.is_error);
-    try expect_has(r_match.text, "1\tconst needle_one = 1;\n");
-    try expect_has(r_match.text, "3\tconst needle_two = 3;\n");
+    const model_text = @import("../harness/model_text.zig");
+    var m1_buf: [64]u8 = undefined;
+    var m3_buf: [64]u8 = undefined;
+    const m1 = try std.fmt.bufPrint(
+        &m1_buf,
+        "1#{s}\tconst needle_one = 1;\n",
+        .{model_text.line_tag("const needle_one = 1;")},
+    );
+    const m3 = try std.fmt.bufPrint(
+        &m3_buf,
+        "3#{s}\tconst needle_two = 3;\n",
+        .{model_text.line_tag("const needle_two = 3;")},
+    );
+    try expect_has(r_match.text, m1);
+    try expect_has(r_match.text, m3);
     try testing.expect(std.mem.find(u8, r_match.text, "other") == null);
 
     const r_bad = try tree.run(
@@ -11804,8 +11817,17 @@ test "codemode read: batch lines expose item.text and jsonl exposes both rows an
         \\local r = read{paths={"a.txt","b.txt"}, lines={1,1}}
         \\for _, it in ipairs(r.items) do text(it.path .. "=" .. it.text .. "\n") end
     );
-    try expect_has(batch.text, "a.txt=1\tone");
-    try expect_has(batch.text, "b.txt=1\talpha");
+    const model_text = @import("../harness/model_text.zig");
+    var a_buf: [32]u8 = undefined;
+    var b_buf: [32]u8 = undefined;
+    const a_exp = try std.fmt.bufPrint(&a_buf, "a.txt=1#{s}\tone", .{model_text.line_tag("one")});
+    const b_exp = try std.fmt.bufPrint(
+        &b_buf,
+        "b.txt=1#{s}\talpha",
+        .{model_text.line_tag("alpha")},
+    );
+    try expect_has(batch.text, a_exp);
+    try expect_has(batch.text, b_exp);
     const jl = try tree.run(
         \\local r = read{path="ev.jsonl", jsonl=true}
         \\text("rows=" .. #r.rows .. " items=" .. #r.items .. " v=" .. r.items[2].n)

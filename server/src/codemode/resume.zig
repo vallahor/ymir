@@ -1527,7 +1527,10 @@ fn patch_edit_source(
                 .{ args.edit_index, run_id },
             ),
         };
-        const range_text = if (args.pos_is_lines or args.pos_first != args.pos_last) blk: {
+        const range_text = if (args.pos_is_lines or
+            args.pos_first != args.pos_last or
+            !std.meta.eql(args.pos_first_tag, args.pos_last_tag))
+        blk: {
             const first_s = try format_line_ref(arena, args.pos_first, args.pos_first_tag);
             const last_s = try format_line_ref(arena, args.pos_last, args.pos_last_tag);
             break :blk try arena.print("lines={{{s}, {s}}}", .{ first_s, last_s });

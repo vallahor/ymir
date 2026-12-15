@@ -492,7 +492,12 @@ test "unified_edit: disk recovery context bounds lines and bytes without showing
     );
     try testing.expect(amb_out.failed);
     try testing.expect(std.mem.find(u8, amb_out.text, "expected 1 replacements, found 2") != null);
-    try testing.expect(std.mem.find(u8, amb_out.text, "  1\tconst x = DISK_OLD;\n") != null);
+    const disk_old_line = try std.fmt.allocPrint(
+        arena,
+        "  1#{s}\tconst x = DISK_OLD;\n",
+        .{model_text.line_tag("const x = DISK_OLD;")},
+    );
+    try testing.expect(std.mem.find(u8, amb_out.text, disk_old_line) != null);
     try testing.expect(std.mem.find(u8, amb_out.text, "STAGED_NEW") == null);
     try testing.expectEqual(@as(usize, 0), amb_fake.written.items.len);
 
@@ -513,7 +518,12 @@ test "unified_edit: disk recovery context bounds lines and bytes without showing
     );
     try testing.expect(step_out.failed);
     try testing.expect(std.mem.find(u8, step_out.text, "expected 1 changes, found 2") != null);
-    try testing.expect(std.mem.find(u8, step_out.text, "  1\tconst a = ORIGINAL_DISK;\n") != null);
+    const orig_disk_line = try std.fmt.allocPrint(
+        arena,
+        "  1#{s}\tconst a = ORIGINAL_DISK;\n",
+        .{model_text.line_tag("const a = ORIGINAL_DISK;")},
+    );
+    try testing.expect(std.mem.find(u8, step_out.text, orig_disk_line) != null);
     try testing.expect(std.mem.find(u8, step_out.text, "STAGED_MUTATION") == null);
     try testing.expectEqual(@as(usize, 0), step_fake.written.items.len);
 }
