@@ -2281,7 +2281,8 @@ test "policy capability: PolicyGate enforces deny_caps across action.Kind with O
         try testing.expect(disabled.contains(cap));
     }
 
-    // git capability blocks `bash` running git via `.git` and `git_op`.
+    // git capability blocks `bash` running git, read-only `git_op`, `git`, and `git_state`
+    // via `deny_caps git` (not argument validation).
     var git_only_stack = settings_layers.empty_stack();
     git_only_stack.set(.session, .{ .members = &.{
         .{ .key = "policy_enabled", .value = "\"on\"" },
@@ -2289,23 +2290,32 @@ test "policy capability: PolicyGate enforces deny_caps across action.Kind with O
         .{ .key = "policy", .value = "{\"deny_caps\":[\"git\"]}" },
     } });
     try gate.swap_settings(&git_only_stack, false);
-    try testing.expect(gate.agent_gate().check(.{
-        .id = "cap-git-bash",
-        .name = "bash",
-        .args = "{\"command\":\"git status\"}",
-    }) == .deny);
-    try testing.expect(gate.agent_gate().check(.{
-        .id = "cap-git-op",
-        .name = "git_op",
-        .args = "{\"action\":\"status\"}",
-    }) == .deny);
+    const git_cases = [_]struct {
+        id: []const u8,
+        name: []const u8,
+        args: []const u8,
+    }{
+        .{ .id = "cap-git-bash", .name = "bash", .args = "{\"command\":\"git status\"}" },
+        .{ .id = "cap-git-op", .name = "git_op", .args = "{\"verb\":\"status\"}" },
+        .{ .id = "cap-git", .name = "git", .args = "{}" },
+        .{ .id = "cap-git-state", .name = "git_state", .args = "{\"audit\":true}" },
+    };
+    for (git_cases) |tc| {
+        const res = gate.agent_gate().check(.{ .id = tc.id, .name = tc.name, .args = tc.args });
+        switch (res) {
+            .deny => |msg| {
+                try testing.expect(std.mem.find(u8, msg, "deny_caps git") != null);
+                try testing.expect(std.mem.find(u8, msg, "arguments") == null);
+            },
+            .allow, .ask => return error.TestExpectedDeny,
+        }
+    }
     // Non-git bash still allowed when only git is denied.
     try testing.expect(gate.agent_gate().check(.{
         .id = "cap-non-git-bash",
         .name = "bash",
         .args = "{\"command\":\"echo hi\"}",
     }) == .allow);
-
     // All 6 capabilities enforced across their action kinds.
     try gate.swap_settings(&stack, false);
     try testing.expect(gate.agent_gate().check(.{
@@ -2353,4 +2363,33 @@ test "policy capability: PolicyGate enforces deny_caps across action.Kind with O
         .name = "bash",
         .args = "{\"command\":\"git status\"}",
     }) == .allow);
+}
+
+test "policy capability: PolicyGate.layered returns true for a deny_caps-only policy" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const roots: layers.Roots = .{ .workspace = "/repo" };
+    var base = try Policy.load(gpa, &.{}, roots);
+    base.enabled = .on;
+    var clock: FakeClock = .{ .wall = 100 };
+    var gate = PolicyGate.init(gpa, io, base, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+
+    // Enabled with no rules and no deny_caps -> not layered.
+    try testing.expect(!gate.layered());
+
+    // Enabled with only deny_caps -> layered (so streamed codemode holds effectful statements).
+    var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
+        .{ .key = "policy", .value = "{\"deny_caps\":[\"git\"]}" },
+    } });
+    try gate.swap_settings(&stack, false);
+    try testing.expect(gate.layered());
+
+    // Disabled policy gate -> not layered.
+    gate.set_enabled(.off);
+    try testing.expect(!gate.layered());
 }

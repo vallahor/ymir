@@ -472,9 +472,11 @@ pub const Policy = struct {
             if (rule.decision != .allow and
                 rule.decision.stronger(result.decision)) result = rule_verdict(rule);
         }
-        if (policy.deny_caps_all.count() > 0) {
-            if (Capability.from_action_kind(action_in.kind)) |cap| {
-                if (policy.deny_caps_all.contains(cap) and result.decision != .deny) {
+        if (policy.deny_caps_all.count() > 0 and result.decision != .deny) {
+            if (policy.deny_caps_all.contains(.git) and is_git_exec(action_in)) {
+                result = deny_cap_verdict(.git, policy.deny_cap_layer(.git) orelse .global);
+            } else if (Capability.from_action_kind(action_in.kind)) |cap| {
+                if (policy.deny_caps_all.contains(cap)) {
                     result = deny_cap_verdict(cap, policy.deny_cap_layer(cap) orelse .global);
                 }
             }
@@ -978,6 +980,13 @@ fn deny_cap_verdict(cap: Capability, layer: Layer) Verdict {
         .layer = layer,
         .why = CAP_DENY_WHYS.get(cap),
     };
+}
+
+fn is_git_exec(action_in: Action) bool {
+    if (action_in.kind != .exec) return false;
+    var words = std.mem.tokenizeAny(u8, action_in.target, " \t");
+    const program = basename(words.next() orelse return false);
+    return Program.of(program) == .git;
 }
 
 fn is_wildcard_pattern(kind: Kind, pattern: []const u8) bool {

@@ -335,7 +335,7 @@ fn remove_prefixed_line(
 ) Allocator.Error![]const u8 {
     var cur = text;
     while (std.mem.find(u8, cur, prefix)) |start| {
-        const line_end = std.mem.indexOfScalarPos(u8, cur, start + 1, '\n') orelse cur.len;
+        const line_end = std.mem.findScalarPos(u8, cur, start + 1, '\n') orelse cur.len;
         const head = cur[0..start];
         const tail = cur[line_end..];
         cur = try std.mem.concat(arena, u8, &.{ head, tail });

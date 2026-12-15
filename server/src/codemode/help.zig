@@ -7,20 +7,36 @@ const policy_layers = @import("../policy/layers.zig");
 pub const Capability = policy_layers.Capability;
 pub const CapabilitySet = policy_layers.CapabilitySet;
 
+/// Closed classification for codemode global, dotted namespace, or topic root names that participate
+/// in access-policy projection.
+pub const NameTarget = union(enum) {
+    capability: Capability,
+    help,
+};
+
+/// Classifies a codemode global, dotted namespace helper, or topic name at the string boundary.
+pub fn classify_name(name: []const u8) ?NameTarget {
+    const trimmed = std.mem.trim(u8, name, " \t");
+    if (trimmed.len == 0) return null;
+    const root = if (std.mem.findScalar(u8, trimmed, '.')) |dot| trimmed[0..dot] else trimmed;
+    const Root = enum { http, run, procs, edit, write, git, subagent, workflow, mcp, help };
+    return switch (std.meta.stringToEnum(Root, root) orelse return null) {
+        .http => .{ .capability = .http },
+        .run, .procs => .{ .capability = .shell },
+        .edit, .write => .{ .capability = .write },
+        .git => .{ .capability = .git },
+        .subagent, .workflow => .{ .capability = .subagent },
+        .mcp => .{ .capability = .mcp },
+        .help => .help,
+    };
+}
+
 /// Maps a codemode global, dotted namespace helper, or topic name to its governing access
 /// capability, or `null` when not restricted by any capability.
 pub fn capability_for_name(name: []const u8) ?Capability {
-    const trimmed = std.mem.trim(u8, name, " \t");
-    if (trimmed.len == 0) return null;
-    const root = if (std.mem.indexOfScalar(u8, trimmed, '.')) |dot| trimmed[0..dot] else trimmed;
-    const Root = enum { http, run, procs, edit, write, git, subagent, workflow, mcp };
-    return switch (std.meta.stringToEnum(Root, root) orelse return null) {
-        .http => .http,
-        .run, .procs => .shell,
-        .edit, .write => .write,
-        .git => .git,
-        .subagent, .workflow => .subagent,
-        .mcp => .mcp,
+    return switch (classify_name(name) orelse return null) {
+        .capability => |cap| cap,
+        .help => null,
     };
 }
 

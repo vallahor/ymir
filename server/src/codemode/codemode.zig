@@ -15118,16 +15118,16 @@ fn lua_help(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
                 try catalog.appendSlice(ev.arena, &capability_search.BUILTIN_CAPABILITIES);
             } else {
                 for (&capability_search.BUILTIN_CAPABILITIES) |entry| {
-                    if (help.is_name_disabled(entry.name, disabled_caps)) continue;
                     var adjusted = entry;
-                    if (disabled_caps.contains(.http) and
-                        std.mem.eql(u8, entry.name, "help"))
-                    {
-                        adjusted.summary =
-                            "Fuzzy capability finder and on-demand topic loader " ++
-                            "(help{topics=true}).";
-                        adjusted.example = "text(help{topics=true})";
-                    }
+                    if (help.classify_name(entry.name)) |target| switch (target) {
+                        .capability => |cap| if (disabled_caps.contains(cap)) continue,
+                        .help => if (disabled_caps.contains(.http)) {
+                            adjusted.summary =
+                                "Fuzzy capability finder and on-demand topic loader " ++
+                                "(help{topics=true}).";
+                            adjusted.example = "text(help{topics=true})";
+                        },
+                    };
                     try catalog.append(ev.arena, adjusted);
                 }
             }

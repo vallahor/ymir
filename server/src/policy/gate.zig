@@ -415,11 +415,13 @@ fn chain_of(
     return gate.subagent_chain(arena, own, diagnostics);
 }
 
-/// True when a policy layer has rules or does not parse; the floor does not count.
+/// True when a policy layer has rules, denied capabilities, or does not parse; the floor does not
+/// count.
 pub fn layered(gate: *PolicyGate) bool {
     if (!gate.is_enabled()) return false;
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
+    if (gate.policy.deny_caps_all.count() > 0) return true;
     for (action.TEXT_LAYERS) |layer| {
         if (gate.policy.ranges.get(layer).count > 0 or gate.policy.closed.contains(layer))
             return true;
