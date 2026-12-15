@@ -7200,7 +7200,10 @@ test "codemode git: a small diff carries its patch, show spec takes paths, name-
         "git -C repo commit -q -m 'initial commit'";
     const init = try private_shell(arena, base_dir, init_cmd);
     try testing.expect(!init.failed);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/a.txt", .data = "line1\nline2\nextra\n" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "repo/a.txt", .data = "line1\nline2\nextra\n" },
+    );
 
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena, .git_root = repo, .tools = &GIT_TOOLS };
@@ -7229,7 +7232,7 @@ test "codemode git: a small diff carries its patch, show spec takes paths, name-
         \\assert(long.text:sub(-#mark) == mark, "a cut show says so: " .. long.text:sub(-80))
         \\local rest = git.show{spec="HEAD:long.txt", from=401}
         \\assert(rest.text:sub(1, 4) == "401\n" and rest.text:find("\n450", 1, true), rest.text)
-        \\assert(rest.text:find("(lines ", 1, true) == nil, "the last part has no mark: " .. rest.text)
+        \\assert(rest.text:find("(lines ", 1, true) == nil, "no mark at the end: " .. rest.text)
         \\local st = git.stash{message="wip", expect="any"}
         \\local why = type(st) == "table" and st.text or st
         \\assert(why:find("git.stash: message needs action=\"push\"", 1, true) ~= nil, why)
