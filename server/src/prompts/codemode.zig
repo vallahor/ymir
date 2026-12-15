@@ -396,7 +396,7 @@ pub const DIRECT_CORE_EDIT =
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). wait->str|nil,why; skill->str " ++
     "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
+    "([==[...]==] if text has ]=]/[=[, [===[...]===] if it has ]==]; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
@@ -417,7 +417,7 @@ pub const DIRECT_CORE_RO =
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). wait->str|nil,why; skill->str " ++
     "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
+    "([==[...]==] if text has ]=]/[=[, [===[...]===] if it has ]==]; no [[...]] on ]]).";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
