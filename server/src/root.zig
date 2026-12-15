@@ -275,6 +275,7 @@ test {
     _ = @import("codemode/decl_lines.zig");
     _ = @import("codemode/helpers_test.zig");
     _ = @import("codemode/contract_parity_test.zig");
+    _ = @import("codemode/data_helpers.zig");
     _ = @import("codemode/codemode_perf_test.zig");
     _ = @import("codemode/trim.zig");
     _ = @import("codemode/loop_brake.zig");
