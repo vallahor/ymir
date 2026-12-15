@@ -552,6 +552,9 @@ pub fn discover_files(
     // Mode 2: path_spec (single file, directory, or glob)
     const spec = if (path_spec.len == 0) "." else path_spec;
     const is_glob = has_glob_meta(spec);
+    if (is_glob) {
+        if (repo_query.glob_brace_error(spec)) |why| return .{ .error_text = why };
+    }
 
     // Validate path text before any filesystem access. For globs, check the static prefix AND
     // check every path component for `..`, leading `/`, NUL bytes, or Windows drive letters.
@@ -677,7 +680,7 @@ fn validate_spec_text(spec: []const u8) ?[]const u8 {
 }
 
 fn has_glob_meta(s: []const u8) bool {
-    return std.mem.findAny(u8, s, "*?[") != null;
+    return std.mem.findAny(u8, s, "*?[{") != null;
 }
 
 fn trim_leading_dot_slash(s: []const u8) []const u8 {
@@ -688,7 +691,7 @@ fn trim_leading_dot_slash(s: []const u8) []const u8 {
 
 fn glob_static_prefix(spec: []const u8) []const u8 {
     const clean = trim_leading_dot_slash(spec);
-    const meta = std.mem.findAny(u8, clean, "*?[") orelse return clean;
+    const meta = std.mem.findAny(u8, clean, "*?[{") orelse return clean;
     const slash = std.mem.lastIndexOfScalar(u8, clean[0..meta], '/') orelse return "";
     return clean[0..slash];
 }

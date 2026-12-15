@@ -1140,7 +1140,7 @@ pub const ReadRequest = struct {
         const active_modes = [_]struct { active: bool, name: []const u8 }{
             .{ .active = self.whole, .name = "whole" },
             .{ .active = self.lines, .name = "lines=true" },
-            .{ .active = has_ranges, .name = "lines={...}" },
+            .{ .active = has_ranges and !self.outline, .name = "lines={...}" },
             .{ .active = self.json, .name = "json" },
             .{ .active = self.jsonl, .name = "jsonl" },
             .{ .active = self.outline, .name = "outline" },
@@ -1203,7 +1203,8 @@ pub const ReadRequest = struct {
         if (has_paths or has_qid) return .batch;
         if (self.whole) return .whole;
         if (self.lines) return .lines;
-        if (self.ranges.len > 0) return .ranges;
+        // An outline with lines={...} is the outline of those lines.
+        if (self.ranges.len > 0 and !self.outline) return .ranges;
         if (self.json) return .json;
         if (self.jsonl) return .jsonl;
         if (self.outline) return .outline;
@@ -1414,6 +1415,16 @@ pub fn format_error(
         error.MissingFile => blk: {
             const hint = last_error_detail.take(error.MissingFile, target) orelse "";
             const parent = std.fs.path.dirname(target) orelse "";
+            // The hint names the nearest folder that exists and what it holds. A step that
+            // lists the folder of the path would list a folder that can be missing too.
+            if (hint.len > 0) {
+                break :blk std.fmt.allocPrint(
+                    arena,
+                    "Error: file not found: {s}{s}\n" ++
+                        "Next step: read a path made from the folder and the names above.",
+                    .{ target, hint },
+                );
+            }
             if (parent.len > 0) {
                 break :blk std.fmt.allocPrint(
                     arena,
@@ -1680,7 +1691,7 @@ fn run_mode(
         .ranges => run_ranges(arena, loaded, req.ranges, budget),
         .json => run_json(arena, loaded, budget),
         .jsonl => run_jsonl(arena, loaded, req, budget),
-        .outline => run_outline(arena, ctx, loaded, budget),
+        .outline => run_outline(arena, ctx, loaded, req.ranges, budget),
         .symbol => run_symbol(arena, ctx, loaded, req, budget),
         .region => run_region(arena, ctx, loaded, req.region.?, budget),
         .tail => run_tail(arena, loaded, req, budget),
@@ -2354,24 +2365,36 @@ fn extract_defs(
     return read_defs.entries_of(arena, loaded.display_path, defs, 0);
 }
 
+/// True when no range is given, or a range holds a line of `first..last`.
+fn ranges_overlap(ranges: []const LineRange, first: u32, last: u32) bool {
+    if (ranges.len == 0) return true;
+    for (ranges) |range| {
+        if (range.first <= last and first <= range.last) return true;
+    }
+    return false;
+}
+
+/// The outline of the file; with `ranges`, only the definitions that hold one of their lines.
 fn run_outline(
     arena: Allocator,
     ctx: *const ReadContext,
     loaded: LoadedFile,
+    ranges: []const LineRange,
     budget: usize,
 ) Allocator.Error!ReadResult {
     const def_entries = try extract_defs(arena, ctx, loaded);
-    const items = try arena.alloc(OutlineItem, def_entries.len);
+    var kept: std.ArrayList(OutlineItem) = try .initCapacity(arena, def_entries.len);
     // An outline load keeps no line text: split once, only when a signature is missing.
     var whole_lines: ?[]const []const u8 = null;
-    for (def_entries, items) |entry, *dst| {
+    for (def_entries) |entry| {
+        if (!ranges_overlap(ranges, entry.first, entry.last)) continue;
         const sig = if (entry.signature.len > 0)
             entry.signature
         else sig: {
             if (whole_lines == null) whole_lines = try loaded.whole_lines(arena);
             break :sig read_defs.signature(whole_lines.?, entry.first);
         };
-        dst.* = .{
+        kept.appendAssumeCapacity(.{
             .name = entry.name,
             .kind = @tagName(entry.kind),
             .first = entry.first,
@@ -2379,14 +2402,19 @@ fn run_outline(
             .depth = entry.depth,
             .parent = if (entry.parent.len > 0) entry.parent else null,
             .signature = sig,
-        };
+        });
     }
+    const items = kept.items;
 
     var out: std.ArrayList(u8) = .empty;
-    const header = try std.fmt.allocPrint(
+    const header = if (ranges.len == 0) try std.fmt.allocPrint(
         arena,
         "outline: {s} ({d} symbols, {d} lines)\n",
         .{ loaded.display_path, items.len, loaded.total },
+    ) else try std.fmt.allocPrint(
+        arena,
+        "outline: {s} ({d} of {d} symbols in the lines asked, {d} lines)\n",
+        .{ loaded.display_path, items.len, def_entries.len, loaded.total },
     );
     try out.appendSlice(arena, header);
 
@@ -2984,6 +3012,7 @@ fn run_batch(
     const parallel = load == .parallel and files_limit >= BATCH_PARALLEL_MIN;
     var wave: [BATCH_WAVE_MAX]BatchSlot = undefined;
     var wave_start: usize = 0;
+    var files_noted: u32 = 0;
     var wave_len: usize = 0;
     for (raw_paths[0..files_limit], 0..) |raw_path, idx| {
         if (idx > 0 and out.items.len >= soft_cap) {
@@ -3005,7 +3034,7 @@ fn run_batch(
         const remaining = soft_cap -| out.items.len;
 
         if (req.outline) {
-            const sub = try run_outline(arena, ctx, loaded, @max(remaining, 128));
+            const sub = try run_outline(arena, ctx, loaded, req.ranges, @max(remaining, 128));
             if (idx > 0 and out.items.len + sub.text.len > soft_cap) {
                 truncated = true;
                 break;
@@ -3058,6 +3087,21 @@ fn run_batch(
 
         try out.appendSlice(arena, header);
         try out.appendSlice(arena, body);
+        // A file that the default line cap or the byte budget cut says so, with the next read.
+        const cap_cut = req.ranges.len == 0 and req.limit == null and req.tail == null and
+            target_last < total;
+        if (actual_last > 0 and actual_last < total and (cap_cut or actual_last < target_last)) {
+            try out.print(
+                arena,
+                "[truncated: {s} shows lines {d}-{d} of {d}]\n" ++
+                    "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} for the rest.\n",
+                .{
+                    loaded.display_path, first,           actual_last, total,
+                    loaded.display_path, actual_last + 1, total,
+                },
+            );
+            files_noted += 1;
+        }
         try entries.append(arena, .{
             .path = loaded.display_path,
             .first = first,
@@ -3068,7 +3112,8 @@ fn run_batch(
         });
     }
 
-    if (truncated) {
+    // The note counts files: it is for files left out, or for a cut that no file line names.
+    if (truncated and (entries.items.len < raw_paths.len or files_noted == 0)) {
         const note = try std.fmt.allocPrint(
             arena,
             "[truncated batch read: showing {d} of {d} files within budget]\n" ++

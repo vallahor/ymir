@@ -144,7 +144,16 @@ pub const Verb = enum {
                 "names",
                 "flags",
             },
-            .blame => &.{ "dir", "path", "from", "to", "rev", "ignore_space", "flags" },
+            .blame => &.{
+                "dir",
+                "path",
+                "paths",
+                "from",
+                "to",
+                "rev",
+                "ignore_space",
+                "flags",
+            },
             .rev_parse => &.{
                 "dir",
                 "ref",
@@ -236,13 +245,13 @@ pub const Verb = enum {
                 " {ok, exit, action, files, add, del, items, hunks?, stdout," ++
                 " stderr, text}",
             .log => "git.log{dir?, base?, rev?, range?, paths?, limit?," ++
-                " files?, grep?, author?, since?, until?, stat?, no_merges?," ++
+                " files?, grep?, author?, since?, before?, stat?, no_merges?," ++
                 " first_parent?, all?, pickaxe?, flags?} -> {ok, exit, action," ++
                 " commits={{hash, subject, files?}}, more, stdout, stderr, text}",
             .show => "git.show{dir?, spec?=\"REV:PATH\"|rev?, path?, paths?," ++
                 " from?, stat?, hunks?, names?, flags?} -> {ok, exit, action," ++
                 " rev?, path?, stdout, stderr, text}",
-            .blame => "git.blame{dir?, path, from?, to?, rev?, ignore_space?," ++
+            .blame => "git.blame{dir?, path|paths={one}, from?, to?, rev?, ignore_space?," ++
                 " flags?} -> {ok, exit, action, path, items={{line, last," ++
                 " commit, author, date, text}}, stdout, stderr, text}",
             .rev_parse => "git.rev_parse{dir?, ref?=\"HEAD\", short?, verify?," ++
@@ -1694,6 +1703,12 @@ pub const Input = struct {
     from: ?i64 = null,
     to: ?i64 = null,
     index: ?i64 = null,
+
+    /// The one file of git.blame: `path`, or the single entry of `paths`.
+    fn blame_path(in: Input) []const u8 {
+        if (in.path.len > 0) return in.path;
+        return if (in.paths.len == 1) in.paths[0] else "";
+    }
 };
 
 pub const StatusItem = struct {
@@ -2083,19 +2098,27 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                     "Next step: git.show{rev=\"HEAD\", paths={\"src/main.zig\"}}" };
             }
             const target_spec: []const u8 = blk: {
-                if (in.spec.len > 0) break :blk in.spec;
-                if (in.rev.len > 0 and in.path.len > 0) {
-                    if (try validate_ref(arena, in.verb, "rev", in.rev)) |w| return .{ .err = w };
+                const has_path = in.path.len > 0;
+                if (has_path) {
                     if (try path_flag_error(arena, in.verb, in.path)) |w| return .{ .err = w };
                     if (try validate_path(arena, in.verb, in.path, false)) |w| return .{ .err = w };
-                    break :blk try arena.print("{s}:{s}", .{ in.rev, in.path });
                 }
-                if (in.rev.len > 0) {
-                    if (try validate_ref(arena, in.verb, "rev", in.rev)) |w| return .{ .err = w };
-                    break :blk in.rev;
+                if (in.spec.len > 0) {
+                    if (!has_path) break :blk in.spec;
+                    // A spec with its own path and a path field name two files: refuse, never
+                    // drop one of them.
+                    if (std.mem.findScalar(u8, in.spec, ':') != null) {
+                        return .{ .err = "Error: git.show: spec already names a path; path " ++
+                            "cannot be combined with it.\nNext step: git.show{rev=\"HEAD\", " ++
+                            "path=\"src/main.zig\"}" };
+                    }
+                    break :blk try arena.print("{s}:{s}", .{ in.spec, in.path });
                 }
-                return .{ .err = "Error: git.show: give spec=\"REV:PATH\" or rev=\"SHA\" " ++
-                    "(with optional path).\nNext step: git.show{spec=\"HEAD:src/main.zig\"}" };
+                // With no commit named, the commit is HEAD.
+                const rev = if (in.rev.len > 0) in.rev else "HEAD";
+                if (try validate_ref(arena, in.verb, "rev", rev)) |w| return .{ .err = w };
+                if (has_path) break :blk try arena.print("{s}:{s}", .{ rev, in.path });
+                break :blk rev;
             };
             if (try validate_ref(arena, in.verb, "spec", target_spec)) |w| return .{ .err = w };
             try argv.appendSlice(arena, &.{
@@ -2134,12 +2157,21 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
         },
 
         .blame => {
-            if (in.path.len == 0) {
+            if (in.path.len > 0 and in.paths.len > 0) {
+                return .{ .err = "Error: git.blame: path cannot be combined with paths.\n" ++
+                    "Next step: git.blame{path=\"src/main.zig\", from=1, to=40}" };
+            }
+            if (in.paths.len > 1) {
+                return .{ .err = "Error: git.blame: paths takes one file.\nNext step: " ++
+                    "git.blame{path=\"src/main.zig\", from=1, to=40}" };
+            }
+            const blame_file = in.blame_path();
+            if (blame_file.len == 0) {
                 return .{ .err = "Error: git.blame: path is required.\nNext step: " ++
                     "git.blame{path=\"src/main.zig\", from=1, to=40}" };
             }
-            if (try path_flag_error(arena, in.verb, in.path)) |w| return .{ .err = w };
-            if (try validate_path(arena, in.verb, in.path, false)) |w| return .{ .err = w };
+            if (try path_flag_error(arena, in.verb, blame_file)) |w| return .{ .err = w };
+            if (try validate_path(arena, in.verb, blame_file, false)) |w| return .{ .err = w };
             if (in.rev.len > 0) if (try validate_ref(arena, in.verb, "rev", in.rev)) |w|
                 return .{ .err = w };
             try argv.appendSlice(arena, &.{ "blame", "--porcelain" });
@@ -2153,7 +2185,7 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
             }
             try argv.appendSlice(arena, &.{ "-L", try arena.print("{d},{d}", .{ from_l, to_l }) });
             if (in.rev.len > 0) try argv.append(arena, in.rev);
-            try argv.appendSlice(arena, &.{ "--", in.path });
+            try argv.appendSlice(arena, &.{ "--", blame_file });
             return .{
                 .ok = .{
                     .verb = in.verb,
@@ -3204,7 +3236,7 @@ fn populate_success(
         },
         .log => try parse_log(arena, plan.limit, res),
         .show => try parse_show(arena, plan.from_line, in, res),
-        .blame => try parse_blame(arena, in.path, res),
+        .blame => try parse_blame(arena, in.blame_path(), res),
         .rev_parse => {
             const val = trimmed(res.stdout);
             res.sha = val;
@@ -3487,6 +3519,9 @@ fn parse_diff(
     res.text = buf.items;
 }
 
+/// The most file lines of one commit that the text of git.log shows.
+const LOG_FILE_LINES_MAX = 40;
+
 fn parse_log(arena: Allocator, limit: usize, res: *OpResult) Allocator.Error!void {
     var commits: std.ArrayList(CommitItem) = .empty;
     var more = false;
@@ -3515,6 +3550,14 @@ fn parse_log(arena: Allocator, limit: usize, res: *OpResult) Allocator.Error!voi
     for (commits.items, 0..) |c, i| {
         if (i > 0) try buf.append(arena, '\n');
         try buf.print(arena, "{s} {s}", .{ c.hash, c.subject });
+        // files=true and stat=true: the file lines of the commit, under its line.
+        for (c.files, 0..) |file, shown| {
+            if (shown == LOG_FILE_LINES_MAX) {
+                try buf.print(arena, "\n  ... {d} more", .{c.files.len - shown});
+                break;
+            }
+            try buf.print(arena, "\n  {s}", .{std.mem.trimStart(u8, file, " \t")});
+        }
     }
     if (more) try buf.print(arena, "\n(showing {d}, more available)", .{commits.items.len});
     res.text = buf.items;
@@ -3798,6 +3841,44 @@ test "git ops: closed enum validation and flag-injection rejection" {
     const bad_add = try validate(arena, .{ .verb = .add, .paths = &.{".git/config"} });
     try testing.expect(bad_add == .err);
     try testing.expect(std.mem.find(u8, bad_add.err, ".git/") != null);
+}
+
+test "git ops: show reads HEAD by default and keeps path; blame takes paths" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bare = try validate(arena, .{ .verb = .show });
+    try testing.expect(bare == .ok);
+    try testing.expectEqualStrings("HEAD", bare.ok.argv[bare.ok.argv.len - 2]);
+
+    const head_file = try validate(arena, .{ .verb = .show, .path = "src/main.zig" });
+    try testing.expect(head_file == .ok);
+    try testing.expectEqualStrings(
+        "HEAD:src/main.zig",
+        head_file.ok.argv[head_file.ok.argv.len - 2],
+    );
+
+    const spec_file = try validate(arena, .{ .verb = .show, .spec = "abc123", .path = "a.zig" });
+    try testing.expect(spec_file == .ok);
+    try testing.expectEqualStrings("abc123:a.zig", spec_file.ok.argv[spec_file.ok.argv.len - 2]);
+
+    const two_files = try validate(
+        arena,
+        .{ .verb = .show, .spec = "HEAD:a.zig", .path = "b.zig" },
+    );
+    try testing.expect(two_files == .err);
+    try testing.expect(std.mem.find(u8, two_files.err, "spec already names a path") != null);
+
+    const blame = try validate(arena, .{ .verb = .blame, .paths = &.{"src/main.zig"} });
+    try testing.expect(blame == .ok);
+    try testing.expectEqualStrings("src/main.zig", blame.ok.argv[blame.ok.argv.len - 1]);
+    const blame_two = try validate(arena, .{ .verb = .blame, .paths = &.{ "a.zig", "b.zig" } });
+    try testing.expect(blame_two == .err);
+    try testing.expect(std.mem.find(u8, blame_two.err, "paths takes one file") != null);
+
+    try testing.expect(std.mem.find(u8, Verb.log.signature_line(), "until?") == null);
+    try testing.expect(std.mem.find(u8, Verb.log.signature_line(), "before?") != null);
 }
 
 test {

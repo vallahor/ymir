@@ -1055,6 +1055,23 @@ fn execute_single(
         }
 
         const glob_pat = if (obj.get("glob")) |v| (if (v == .string) v.string else "") else "";
+        if (glob_brace_error(glob_pat)) |why| {
+            return .{
+                .entity_name = from_name,
+                .request = request,
+                .failed = true,
+                .error_text = try format_error_prompt(
+                    arena,
+                    why,
+                    try std.fmt.allocPrint(
+                        arena,
+                        "query{{from=\"{s}\", glob=\"src/{{a,b}}/*.zig\", limit=20}}",
+                        .{from_name},
+                    ),
+                ),
+                .issues = issues.items,
+            };
+        }
         const lang_filter = if (obj.get("lang")) |v| (if (v == .string) v.string else "") else "";
 
         // Collect literal pre-filters from `where` + `contains` + `literal` + `match`
@@ -3214,6 +3231,8 @@ fn extract_where_max_depth(where_val: JsonValue) ?u32 {
 fn has_prunable_glob(glob_pat: []const u8) bool {
     if (glob_pat.len == 0) return false;
     if (std.mem.find(u8, glob_pat, "**") != null) return false;
+    // Alternatives are matched on the whole path: a segment of one cannot prune a directory.
+    if (std.mem.findScalar(u8, glob_pat, '{') != null) return false;
     return std.mem.findScalar(u8, glob_pat, '/') != null;
 }
 
@@ -4030,7 +4049,12 @@ fn format_rendered_text(
     }
     fw.writeAll(")\n") catch return error.OutOfMemory;
     if (outcome.total == 0) {
-        fw.writeAll("shown: none\n") catch return error.OutOfMemory;
+        // No row: the line says so in words, and says when the result has no qid to pass on.
+        fw.writeAll(if (qid.len > 0)
+            "shown: none (0 rows matched)\n"
+        else
+            "shown: none (0 rows matched; no qid, so .qid is nil)\n") catch
+            return error.OutOfMemory;
     } else if (!outcome.more and outcome.offset == 0 and outcome.page_rows.len == outcome.total) {
         fw.writeAll("shown: all\n") catch return error.OutOfMemory;
     } else if (outcome.next_offset) |no| {
@@ -5146,7 +5170,10 @@ fn put_wide_cells(
 }
 
 fn trim_depth_root(root: []const u8) []const u8 {
-    var s = std.mem.trim(u8, root, "/");
+    // An absolute root keeps its first '/': the paths under it start with it too. Without
+    // it no path is under the root, and each depth counts from the top of the disk.
+    var s = std.mem.trimEnd(u8, root, "/");
+    if (!std.fs.path.isAbsolute(root)) s = std.mem.trimStart(u8, s, "/");
     if (std.mem.startsWith(u8, s, "./")) s = s[2..];
     if (std.mem.eql(u8, s, ".")) return "";
     return s;
@@ -5154,7 +5181,7 @@ fn trim_depth_root(root: []const u8) []const u8 {
 
 /// 1-based entry depth relative to `root` (matching `grep{depth=N}`): direct children have
 /// depth 1, their children depth 2, and so on.
-fn path_depth(root: []const u8, path: []const u8) u32 {
+pub fn path_depth(root: []const u8, path: []const u8) u32 {
     const norm_root = trim_depth_root(root);
     const rel = if (norm_root.len > 0 and
         std.mem.startsWith(u8, path, norm_root) and
@@ -5451,9 +5478,115 @@ fn lang_matches(info: universal.LangInfo, filter: []const u8) bool {
     return false;
 }
 
-/// Glob matcher supporting `*`, `**`, and `?` over slash-separated paths.
+/// The most `{a,b}` groups in one glob.
+pub const GLOB_BRACE_GROUPS_MAX = 4;
+/// The most patterns the `{a,b}` groups of one glob expand to.
+pub const GLOB_BRACE_PATTERNS_MAX = 64;
+/// The most bytes of a glob, also of each pattern its groups expand to.
+const GLOB_PATTERN_BYTES_MAX = 256;
+
+const GlobBraceError = error{ BraceNested, BraceTooMany };
+
+/// The `{a,b}` groups of a glob. A `{` with no `}` after it is a literal byte.
+const GlobBraces = struct {
+    opens: [GLOB_BRACE_GROUPS_MAX]u32 = @splat(0),
+    closes: [GLOB_BRACE_GROUPS_MAX]u32 = @splat(0),
+    choices: [GLOB_BRACE_GROUPS_MAX]u32 = @splat(1),
+    group_count: u32 = 0,
+    pattern_count: u32 = 1,
+
+    fn parse(pattern: []const u8) GlobBraceError!GlobBraces {
+        var braces: GlobBraces = .{};
+        var open: ?u32 = null;
+        var commas: u32 = 0;
+        for (pattern, 0..) |byte, at| {
+            if (at >= GLOB_PATTERN_BYTES_MAX) break;
+            switch (byte) {
+                '{' => {
+                    if (open != null) return error.BraceNested;
+                    if (std.mem.findScalarPos(u8, pattern, at, '}') == null) break;
+                    open = @intCast(at);
+                    commas = 0;
+                },
+                ',' => commas += 1,
+                '}' => if (open) |start| {
+                    if (braces.group_count == GLOB_BRACE_GROUPS_MAX) return error.BraceTooMany;
+                    braces.opens[braces.group_count] = start;
+                    braces.closes[braces.group_count] = @intCast(at);
+                    braces.choices[braces.group_count] = commas + 1;
+                    braces.group_count += 1;
+                    braces.pattern_count *= commas + 1;
+                    if (braces.pattern_count > GLOB_BRACE_PATTERNS_MAX) return error.BraceTooMany;
+                    open = null;
+                },
+                else => {},
+            }
+        }
+        return braces;
+    }
+
+    /// Pattern `index` of `pattern_count`, written to `buffer`; null when it does not fit.
+    fn expand(
+        braces: *const GlobBraces,
+        pattern: []const u8,
+        index: u32,
+        buffer: *[GLOB_PATTERN_BYTES_MAX]u8,
+    ) ?[]const u8 {
+        assert(index < braces.pattern_count);
+        var out: std.ArrayList(u8) = .initBuffer(buffer);
+        var rest = index;
+        var copied: usize = 0;
+        for (0..braces.group_count) |group| {
+            const open = braces.opens[group];
+            const close = braces.closes[group];
+            const choice = rest % braces.choices[group];
+            rest /= braces.choices[group];
+            out.appendSliceBounded(pattern[copied..open]) catch return null;
+            var alternatives = std.mem.splitScalar(u8, pattern[open + 1 .. close], ',');
+            var chosen: []const u8 = "";
+            var seen: u32 = 0;
+            while (alternatives.next()) |alternative| : (seen += 1) {
+                if (seen == choice) chosen = alternative;
+            }
+            out.appendSliceBounded(chosen) catch return null;
+            copied = close + 1;
+        }
+        out.appendSliceBounded(pattern[copied..]) catch return null;
+        return out.items;
+    }
+};
+
+/// Why the `{a,b}` groups of `pattern` cannot be read; null when they can.
+pub fn glob_brace_error(pattern: []const u8) ?[]const u8 {
+    _ = GlobBraces.parse(pattern) catch |err| return switch (err) {
+        error.BraceNested => "glob: a {a,b} group inside a {a,b} group is not supported; " ++
+            "write each alternative in one group",
+        error.BraceTooMany => std.fmt.comptimePrint(
+            "glob: the {{a,b}} groups give more than {d} patterns or more than {d} groups; " ++
+                "use fewer alternatives, or one query for each",
+            .{ GLOB_BRACE_PATTERNS_MAX, GLOB_BRACE_GROUPS_MAX },
+        ),
+    };
+    return null;
+}
+
+/// Glob matcher supporting `*`, `**`, `?` and `{a,b}` over slash-separated paths.
 /// A pattern without `/` matches either the full path or the basename (like `*.zig`).
+/// A glob whose groups `glob_brace_error` refuses matches no path.
 pub fn glob_match(pattern: []const u8, path: []const u8) bool {
+    if (std.mem.findScalar(u8, pattern, '{') == null) return glob_match_plain(pattern, path);
+    const braces = GlobBraces.parse(pattern) catch return false;
+    if (braces.group_count == 0) return glob_match_plain(pattern, path);
+    var buffer: [GLOB_PATTERN_BYTES_MAX]u8 = undefined;
+    var index: u32 = 0;
+    while (index < braces.pattern_count) : (index += 1) {
+        const expanded = braces.expand(pattern, index, &buffer) orelse continue;
+        if (glob_match_plain(expanded, path)) return true;
+    }
+    return false;
+}
+
+fn glob_match_plain(pattern: []const u8, path: []const u8) bool {
     if (std.mem.findScalar(u8, pattern, '/') == null) {
         const base = if (std.mem.findScalarLast(u8, path, '/')) |i| path[i + 1 ..] else path;
         if (glob_match_raw(pattern, base)) return true;

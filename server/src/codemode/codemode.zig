@@ -6104,7 +6104,23 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ev,
             try value.str_copy(&ev.o, ev.arena, "[]"),
         );
-        return lib.ret2(ev, rows, try value.str_copy(&ev.o, ev.arena, result.text));
+        const text = try value.str_copy(&ev.o, ev.arena, result.text);
+        if (rows.kind == .table) {
+            // The rows also answer as one result: .text, .count and .rows are never nil. The
+            // row list of .rows is a second table, so the result holds no cycle.
+            const count = value.raw_len(&ev.o, rows.u.t);
+            const list = try value.new_table(&ev.o, ev.arena, 0, .array);
+            var index: i64 = 1;
+            while (index <= count) : (index += 1) {
+                const key = value.int_value(index);
+                const row = value.raw_get(&ev.o, rows.u.t, key);
+                try value.raw_set(&ev.o, ev.arena, list, key, row);
+            }
+            try value.raw_set_str(&ev.o, ev.arena, rows.u.t, "text", text);
+            try value.raw_set_str(&ev.o, ev.arena, rows.u.t, "count", value.int_value(count));
+            try value.raw_set_str(&ev.o, ev.arena, rows.u.t, "rows", value.table_value(list));
+        }
+        return lib.ret2(ev, rows, text);
     }
     if (helper == .subagent_status) {
         if (result.details_json.len > 0) {
@@ -7544,7 +7560,6 @@ fn structured_value(
         try value.raw_set_str(&ev.o, ev.arena, t, field, NIL);
     }
     try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
-    const direct_grep = form.grep_fields != null and !result.failed;
     if (kept == .find or kept == .ls) {
         // The public list has items, not the native details' paths or entries.
         // reference: src/native_eval/host.odin:607,625
@@ -7557,7 +7572,7 @@ fn structured_value(
     }
     if (form.raw_read_path != null and !result.failed) {
         t = try raw_read_result(ev, form.raw_read_path.?, result.text, outcome);
-    } else if (!direct_grep and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
+    } else if (value.raw_get_str(&ev.o, t, "text").kind == .nil) {
         try value.raw_set_str(
             &ev.o,
             ev.arena,
@@ -8334,11 +8349,18 @@ fn report(runner: *Runner, engine_end: engine.End, source: []const u8) Allocator
     const miss = runner.miss;
     // The unread failure is the run's last printed text: one line feed after the others.
     if (miss.set and !(miss.implicit and miss.handled)) {
-        const line = if (miss.tail.len > 0)
-            try arena.print("[outcome] line {d}: {s}\n{s}", .{ miss.line, miss.text, miss.tail })
+        // A tail that the run already printed is not printed again below the outcome line.
+        const shown = [_][]const u8{ texts, runner.console.items, runner.returned };
+        const tail = if (outcome_tail_shown(miss.tail, &shown)) "" else miss.tail;
+        const line = if (tail.len > 0)
+            try arena.print("[outcome] line {d}: {s}\n{s}", .{ miss.line, miss.text, tail })
         else
             try arena.print("[outcome] line {d}: {s}", .{ miss.line, miss.text });
-        texts = if (texts.len > 0) try std.mem.concat(arena, u8, &.{ texts, "\n", line }) else line;
+        if (texts.len == 0) {
+            texts = line;
+        } else if (!std.mem.endsWith(u8, texts, line)) {
+            texts = try std.mem.concat(arena, u8, &.{ texts, "\n", line });
+        }
     }
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
     const has_explicit_output =
@@ -9938,6 +9960,52 @@ fn parse_outline_or_symbol_items(
     return items;
 }
 
+/// The failed call's output is already in what the run prints: the outcome line needs no tail.
+fn outcome_tail_shown(tail: []const u8, shown: []const []const u8) bool {
+    const body = if (std.mem.startsWith(u8, tail, "...")) tail[3..] else tail;
+    if (body.len == 0) return false;
+    for (shown) |text| {
+        if (std.mem.find(u8, text, body) != null) return true;
+    }
+    return false;
+}
+
+/// A symbol or outline read also gives the line count of its file: `total` is never nil.
+/// Without a file to count, it is the last line of the last definition.
+fn set_definition_read_total(
+    ev: *Eval,
+    runner: *Runner,
+    out: TableId,
+    raw_path: []const u8,
+) LuaFailure!void {
+    var total: i64 = 0;
+    const items = value.raw_get_str(&ev.o, out, "items");
+    if (items.kind == .table) {
+        const count = value.raw_len(&ev.o, items.u.t);
+        var index: i64 = 1;
+        while (index <= count) : (index += 1) {
+            const item = value.raw_get(&ev.o, items.u.t, value.int_value(index));
+            if (item.kind != .table) continue;
+            const last = value.raw_get_str(&ev.o, item.u.t, "last");
+            if (last.kind == .int) total = @max(total, last.u.i);
+        }
+    }
+    if (runner.options.io) |io| {
+        if (runner.options.root.len > 0 and raw_path.len > 0) {
+            var scratch: std.heap.ArenaAllocator = .init(runner.gpa orelse runner.arena);
+            defer scratch.deinit();
+            const identity = try unified_read.load_file_identity(
+                scratch.allocator(),
+                io,
+                runner.options.root,
+                raw_path,
+            );
+            if (identity) |id| total = @intCast(id.lines.len);
+        }
+    }
+    try set_val(ev, out, "total", value.int_value(total));
+}
+
 fn wrap_delegated_read_text(
     ev: *Eval,
     raw_path: []const u8,
@@ -10120,6 +10188,7 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                         out_vals[0],
                         is_def_read,
                     );
+                    if (is_def_read) try set_definition_read_total(ev, runner, wrapped.u.t, raw_p);
                     return lib.ret1(ev, wrapped);
                 }
                 return out_vals;
@@ -10549,6 +10618,20 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                 if (res.mode == .whole) {
                     const list = try line_list(ev, s);
                     try set_val(ev, et, "lines", try recent_text.lines_list(ev, list.table));
+                } else if (res.mode == .tail or res.mode == .match) {
+                    // The text numbers each line (N#tag, a tab, the line): the list holds
+                    // the lines.
+                    const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+                    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, s, "\n"), '\n');
+                    var li: usize = 0;
+                    while (it.next()) |numbered| {
+                        if (s.len == 0) break;
+                        const tab = std.mem.findScalar(u8, numbered, '\t');
+                        li += 1;
+                        const plain = if (tab) |at| numbered[at + 1 ..] else numbered;
+                        try set_idx_str(ev, ltbl, li, plain);
+                    }
+                    try set_val(ev, et, "lines", try recent_text.lines_list(ev, ltbl));
                 }
             },
             .lines => |ls| {
@@ -12387,11 +12470,14 @@ fn scan_deadline_ms(runner: *const Runner) ?i64 {
     return runner.clock.deadline;
 }
 
+/// Records the lines a native search showed. `from_text`: the script sees the result as its
+/// text, so the lines come from the text and not from the details.
 fn record_native_grep_shown(
     ev: *Eval,
     runner: *Runner,
     fields_tbl: TableId,
     out: []const Value,
+    from_text: bool,
 ) LuaFailure!void {
     const is_list = value.truthy(value.raw_get_str(&ev.o, fields_tbl, "list"));
     if (is_list or out.len == 0) return;
@@ -12400,12 +12486,16 @@ fn record_native_grep_shown(
     const backing = runner.gpa orelse runner.arena;
     var g_scratch: std.heap.ArenaAllocator = .init(backing);
     defer g_scratch.deinit();
-    if (out[0].kind == .string) {
+    const shown_text = if (out[0].kind == .table and from_text)
+        value.raw_get_str(&ev.o, out[0].u.t, "text")
+    else
+        out[0];
+    if (shown_text.kind == .string) {
         try record_shown_from_text(
             runner,
             g_scratch.allocator(),
             def_p,
-            value.as_str(&ev.o, out[0]),
+            value.as_str(&ev.o, shown_text),
             true,
             .edit_only,
         );
@@ -12435,68 +12525,176 @@ fn copy_table_without(ev: *Eval, src: TableId, omit: []const u8) LuaFailure!Tabl
     return dst;
 }
 
-/// Runs native `grep` (supporting `body=true`) once per entry in `patterns={...}` and joins
-/// outputs.
-fn run_native_grep_patterns(
+/// The most native searches one grep{} call runs: one for each pattern and path.
+const NATIVE_GREP_CALLS_MAX = 64;
+
+/// The paths of grep{paths=...}: a list, the qid of an earlier result, or one path. Null with
+/// no paths field.
+fn grep_paths(ev: *Eval, runner: *Runner, paths_v: Value) LuaFailure!?[]const []const u8 {
+    if (paths_v.kind == .table) return try lua_string_list(ev, paths_v.u.t);
+    if (paths_v.kind != .string) return null;
+    const named = value.as_str(&ev.o, paths_v);
+    if (runner.handle_store_const()) |store| {
+        if (store.get(named)) |handle| return handle.paths;
+    }
+    if (looks_like_qid(named)) return eval.throw_at_caller(
+        ev,
+        try ev.arena.print("grep: unknown handle '{s}'", .{named}),
+    );
+    const one = try ev.arena.alloc([]const u8, 1);
+    one[0] = try ev.arena.dupe(u8, named);
+    return one;
+}
+
+/// One native search (it gives `body=true` and context lines), as the call gave it. The
+/// lines it showed are recorded.
+fn native_grep_call(
     ev: *Eval,
     runner: *Runner,
     grep_fn: Value,
     fields_tbl: TableId,
-    patterns_tbl: TableId,
     args: []const Value,
-) LuaFailure![]const Value {
-    const len = value.raw_len(&ev.o, patterns_tbl);
-    if (len <= 0) {
-        return eval.throw_at_caller(ev, "grep: patterns must be a non-empty list of strings");
+) LuaFailure!Value {
+    const native = try native_grep_fields(ev, fields_tbl);
+    var fwd: [3]Value = undefined;
+    var n: usize = 1;
+    fwd[0] = value.table_value(native.fields);
+    if (args.len > 1) {
+        for (args[1..@min(args.len, 3)]) |a| {
+            fwd[n] = a;
+            n += 1;
+        }
     }
-    const count: usize = @intCast(len);
-    if (count > unified_grep.PATTERNS_MAX) {
-        return eval.throw_at_caller(
-            ev,
-            try std.fmt.allocPrint(
-                ev.arena,
-                "grep: patterns exceeds maximum of {d} (got {d})",
-                .{ unified_grep.PATTERNS_MAX, count },
-            ),
-        );
+    const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
+    try record_native_grep_shown(ev, runner, fields_tbl, out, false);
+    return lib.arg(out, 0);
+}
+
+/// True when the other route takes every field of `fields`: only then can it give the rows.
+fn unified_grep_takes(ev: *Eval, fields: TableId) bool {
+    if (has_native_grep_options(ev, fields)) return false;
+    var key = NIL;
+    while (value.table_next(&ev.o, fields, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) return false;
+        const name = value.as_str(&ev.o, next.k);
+        const known = for (unified_grep.REQUEST_FIELDS) |field| {
+            if (std.mem.eql(u8, field, name)) break true;
+        } else false;
+        if (!known) return false;
+    }
+    return true;
+}
+
+/// The native search gave `shown` as its text. The result is a table that prints as that
+/// text. Its rows, paths, total and qid come from one search on the other route without
+/// `body` and `context`, when that route takes the fields of the call; without it the table
+/// has only the text.
+fn native_grep_table(
+    ev: *Eval,
+    fields: TableId,
+    shown: []const u8,
+    func: FuncId,
+) LuaFailure!Value {
+    const plain = try copy_table_without(ev, fields, "body");
+    try value.raw_set_str(&ev.o, ev.arena, plain, "context", NIL);
+    if (unified_grep_takes(ev, plain)) {
+        // `plain` has no native option and the call has one argument, so this call does not
+        // come back here: the depth is 1.
+        const found = try lua_unified_grep(ev, &.{value.table_value(plain)}, func);
+        const first = lib.arg(found, 0);
+        if (first.kind == .table) {
+            try set_str(ev, first.u.t, "text", shown);
+            return first;
+        }
+    }
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try set_str(ev, out, "text", shown);
+    return helpers.text_result(ev, out);
+}
+
+/// Runs the native search (it gives `body=true`) once for each pattern and each path of
+/// `paths`, and joins the texts.
+fn run_native_grep_each(
+    ev: *Eval,
+    runner: *Runner,
+    grep_fn: Value,
+    fields_tbl: TableId,
+    args: []const Value,
+) LuaFailure![]const u8 {
+    const o = &ev.o;
+    const patterns_v = value.raw_get_str(o, fields_tbl, "patterns");
+    const listed = patterns_v.kind == .table;
+    var pattern_count: usize = 1;
+    if (listed) {
+        const len = value.raw_len(o, patterns_v.u.t);
+        if (len <= 0) {
+            return eval.throw_at_caller(ev, "grep: patterns must be a non-empty list of strings");
+        }
+        pattern_count = @intCast(len);
+        if (pattern_count > unified_grep.PATTERNS_MAX) {
+            return eval.throw_at_caller(
+                ev,
+                try std.fmt.allocPrint(
+                    ev.arena,
+                    "grep: patterns exceeds maximum of {d} (got {d})",
+                    .{ unified_grep.PATTERNS_MAX, pattern_count },
+                ),
+            );
+        }
+    }
+    const scoped = try grep_paths(ev, runner, value.raw_get_str(o, fields_tbl, "paths"));
+    const path_count: usize = if (scoped) |paths| paths.len else 1;
+    if (pattern_count * path_count > NATIVE_GREP_CALLS_MAX) {
+        return eval.throw_at_caller(ev, try ev.arena.print(
+            "grep: body=true runs one search for each pattern and path: {d} searches are " ++
+                "more than {d}; give fewer paths or patterns, or drop body and read the hits",
+            .{ pattern_count * path_count, NATIVE_GREP_CALLS_MAX },
+        ));
     }
     var combined: std.ArrayList(u8) = .empty;
-    for (1..count + 1) |idx| {
-        const pat = value.raw_get(&ev.o, patterns_tbl, value.int_value(@intCast(idx)));
-        if (pat.kind != .string or value.as_str(&ev.o, pat).len == 0) {
+    for (0..pattern_count) |pattern_index| {
+        const pat = if (listed)
+            value.raw_get(o, patterns_v.u.t, value.int_value(@intCast(pattern_index + 1)))
+        else
+            value.raw_get_str(o, fields_tbl, "pattern");
+        if (pat.kind != .string or value.as_str(o, pat).len == 0) {
             return eval.throw_at_caller(
                 ev,
                 "grep: every entry in patterns must be a non-empty string",
             );
         }
-        const single = try copy_table_without(ev, fields_tbl, "patterns");
-        try set_val(ev, single, "pattern", pat);
-        const native = try native_grep_fields(ev, single);
-        var fwd: [3]Value = undefined;
-        var n: usize = 1;
-        fwd[0] = value.table_value(native.fields);
-        for (args[1..@min(args.len, 3)]) |a| {
-            fwd[n] = a;
-            n += 1;
+        var headed = !listed;
+        for (0..path_count) |path_index| {
+            const single = try copy_table_without(ev, fields_tbl, "patterns");
+            try set_val(ev, single, "pattern", pat);
+            if (scoped) |paths| {
+                try value.raw_set_str(o, ev.arena, single, "paths", NIL);
+                try set_str(ev, single, "path", paths[path_index]);
+            }
+            const got = try native_grep_call(ev, runner, grep_fn, single, args);
+            const piece = switch (got.kind) {
+                .string => value.as_str(o, got),
+                .table => text: {
+                    const text = value.raw_get_str(o, got.u.t, "text");
+                    break :text if (text.kind == .string) value.as_str(o, text) else "";
+                },
+                else => "",
+            };
+            if (piece.len == 0) continue;
+            if (combined.items.len > 0) try combined.append(ev.arena, '\n');
+            if (!headed) {
+                try combined.print(ev.arena, "=== {s} ===\n", .{value.as_str(o, pat)});
+                headed = true;
+            }
+            try combined.appendSlice(ev.arena, piece);
         }
-        const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
-        try record_native_grep_shown(ev, runner, single, out);
-        if (out.len == 0) continue;
-        const piece = switch (out[0].kind) {
-            .string => value.as_str(&ev.o, out[0]),
-            .table => blk: {
-                const tv = value.raw_get_str(&ev.o, out[0].u.t, "text");
-                break :blk if (tv.kind == .string) value.as_str(&ev.o, tv) else "";
-            },
-            else => "",
-        };
-        if (piece.len == 0) continue;
-        if (combined.items.len > 0) try combined.append(ev.arena, '\n');
-        try combined.print(ev.arena, "=== {s} ===\n{s}", .{ value.as_str(&ev.o, pat), piece });
     }
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, combined.items));
+    return combined.items;
 }
-fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+
+fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const given = lib.arg(args, 0);
     var fields_val = given;
@@ -12514,54 +12712,50 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     const has_pattern = value.raw_get_str(&ev.o, fields_val.u.t, "pattern").kind != .nil;
     const patterns_v = value.raw_get_str(&ev.o, fields_val.u.t, "patterns");
     const body_v = value.raw_get_str(&ev.o, fields_val.u.t, "body");
-    if (!has_multi_paths and (args.len > 1 or has_native_grep_options(ev, fields_val.u.t))) {
-        if (has_pattern) {
-            if (runner.helper_tools) |ht| {
-                const grep_fn = value.raw_get_str(&ev.o, ht, "grep");
-                if (grep_fn.kind == .function) {
-                    var fwd: [3]Value = undefined;
-                    var n: usize = 1;
-                    const native = try native_grep_fields(ev, fields_val.u.t);
-                    fwd[0] = value.table_value(native.fields);
-                    for (args[1..@min(args.len, 3)]) |a| {
-                        fwd[n] = a;
-                        n += 1;
-                    }
-                    if (!native.count) {
-                        const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
-                        try record_native_grep_shown(ev, runner, fields_val.u.t, out);
-                        return out;
-                    }
-                    // A count is a table on both routes: the native search gives its details
-                    // when the call asks for them.
-                    const options = lib.arg(args, 1);
-                    const asked = options.kind == .table and
-                        value.raw_get_str(&ev.o, options.u.t, "structured").kind != .nil;
-                    if (!asked) try set_val(ev, native.fields, "structured", value.TRUE);
-                    const spec = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
-                    const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
-                    return lib.ret1(ev, try native_count_result(ev, lib.arg(out, 0), spec));
+    var native_text: ?[]const u8 = null;
+    if (args.len > 1 or has_native_grep_options(ev, fields_val.u.t)) {
+        const grep_fn = if (runner.helper_tools) |ht|
+            value.raw_get_str(&ev.o, ht, "grep")
+        else
+            NIL;
+        // body=true with patterns or paths: one native search for each of them.
+        const each = value.truthy(body_v) and
+            (patterns_v.kind == .table or (has_pattern and has_multi_paths));
+        if (grep_fn.kind == .function and has_pattern and !has_multi_paths) {
+            const native = try native_grep_fields(ev, fields_val.u.t);
+            if (!native.count) {
+                const got = try native_grep_call(ev, runner, grep_fn, fields_val.u.t, args);
+                // A call that asks for the details gets them, as before.
+                if (got.kind != .string) return lib.ret1(ev, got);
+                native_text = value.as_str(&ev.o, got);
+            } else {
+                var fwd: [3]Value = undefined;
+                var n: usize = 1;
+                fwd[0] = value.table_value(native.fields);
+                for (args[1..@min(args.len, 3)]) |a| {
+                    fwd[n] = a;
+                    n += 1;
                 }
+                // A count is a table on both routes: the native search gives its details
+                // when the call asks for them.
+                const options = lib.arg(args, 1);
+                const asked = options.kind == .table and
+                    value.raw_get_str(&ev.o, options.u.t, "structured").kind != .nil;
+                if (!asked) try set_val(ev, native.fields, "structured", value.TRUE);
+                const spec = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
+                const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
+                return lib.ret1(ev, try native_count_result(ev, lib.arg(out, 0), spec));
             }
-        } else if (patterns_v.kind == .table and value.truthy(body_v)) {
-            if (runner.helper_tools) |ht| {
-                const grep_fn = value.raw_get_str(&ev.o, ht, "grep");
-                if (grep_fn.kind == .function) {
-                    return try run_native_grep_patterns(
-                        ev,
-                        runner,
-                        grep_fn,
-                        fields_val.u.t,
-                        patterns_v.u.t,
-                        args,
-                    );
-                }
-            }
+        } else if (grep_fn.kind == .function and each) {
+            native_text = try run_native_grep_each(ev, runner, grep_fn, fields_val.u.t, args);
         }
     }
-    // Falsy `body=false` is a no-op on the unified route; strip it so strict request validation
-    // does not reject it as an unknown field.
-    if (body_v.kind == .bool and !body_v.u.b) {
+    if (native_text) |shown| {
+        return lib.ret1(ev, try native_grep_table(ev, fields_val.u.t, shown, func));
+    }
+    // The other route has no `body`: strip it, so strict request validation does not reject
+    // it as an unknown field.
+    if (body_v.kind != .nil) {
         fields_val = value.table_value(try copy_table_without(ev, fields_val.u.t, "body"));
     }
     var form: CallForm = .{};
@@ -12638,20 +12832,9 @@ fn execute_unified_grep(
     var effective_fields = fields_val;
     const paths_v = value.raw_get_str(&ev.o, fields_val.u.t, "paths");
     if (paths_v.kind == .string) {
-        const qid = value.as_str(&ev.o, paths_v);
-        const hstore = runner.handle_store_const() orelse {
-            return eval.throw_at_caller(
-                ev,
-                try ev.arena.print("grep: unknown handle '{s}'", .{qid}),
-            );
-        };
-        const handle = hstore.get(qid) orelse {
-            return eval.throw_at_caller(
-                ev,
-                try ev.arena.print("grep: unknown handle '{s}'", .{qid}),
-            );
-        };
-        if (handle.paths.len == 0) {
+        // A qid of an earlier result, or one path.
+        const listed = (try grep_paths(ev, runner, paths_v)) orelse &.{};
+        if (listed.len == 0) {
             const store = runner.handle_store();
             const out_qid = try ev.arena.print("q{d}-gr", .{store.next_seq()});
             const empty_res: unified_grep.GrepResult = .{
@@ -12673,7 +12856,7 @@ fn execute_unified_grep(
             try value.raw_set(&ev.o, ev.arena, copy, entry.k, entry.v);
         }
         const resolved_paths = try value.new_table(&ev.o, ev.arena, 0, .array);
-        for (handle.paths, 0..) |p, idx| try set_idx_str(ev, resolved_paths, idx + 1, p);
+        for (listed, 0..) |p, idx| try set_idx_str(ev, resolved_paths, idx + 1, p);
         try set_val(ev, copy, "paths", value.table_value(resolved_paths));
         effective_fields = value.table_value(copy);
     }

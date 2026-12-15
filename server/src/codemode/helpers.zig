@@ -1462,8 +1462,9 @@ pub fn subagent_wait_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!
     return value.table_value(fields);
 }
 
-/// The structured status/activity/brief table has no top-level null fields. A brief (or an
-/// activity list) displays its text field; a single activity row has a line field instead.
+/// The structured status/activity/brief table has no top-level null fields, and its text is
+/// never nil: a brief (or an activity list) displays its text field; a single activity row
+/// has a line field, which is its text too; with neither, the text is empty.
 pub fn status_look_result(ev: *Eval, details: Value) LuaFailure!Value {
     if (!is_table(ev, details)) return eval.throw(ev, try ev.arena.print(
         "bad argument #1 to 'for iterator' (table expected, got {s})",
@@ -1477,7 +1478,15 @@ pub fn status_look_result(ev: *Eval, details: Value) LuaFailure!Value {
         if (next.v.kind == .table and next.v.u.t == ev.json_null) continue;
         try value.raw_set(&ev.o, ev.arena, out, next.k, next.v);
     }
-    return if (get(ev, out, "text").kind == .string) text_result(ev, out) else value.table_value(out);
+    if (get(ev, out, "text").kind != .string) {
+        const line = get(ev, out, "line");
+        if (line.kind == .string) {
+            try put(ev, out, "text", line);
+        } else {
+            try put_text(ev, out, "text", "");
+        }
+    }
+    return text_result(ev, out);
 }
 
 /// db{} and query{} rows hold no null fields: a SQL NULL reads as nil, not json.null, so
@@ -5853,7 +5862,12 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                         path_env,
                     );
                     const report = try test_report.parse(arena, .zig, res.output);
-                    const step_ok = res.ok and report.failed == 0 and report.leaks.len == 0;
+                    // A name filter that matched no test ran nothing: exit 0 is not a pass.
+                    const none_ran = res.ok and filters.items.len > 0 and
+                        report.passed == 0 and report.failed == 0 and
+                        report.ok_uncounted == 0 and report.cached == 0;
+                    const step_ok = res.ok and !none_ran and
+                        report.failed == 0 and report.leaks.len == 0;
                     const failed_count: u32 = if (!step_ok and report.failed == 0)
                         1
                     else
@@ -5873,7 +5887,16 @@ fn lua_steps_lane(c: Call, list_t: TableId) LuaFailure![]const Value {
                     try put(ev, counts, "cached", value.int_value(@intCast(report.cached)));
                     try put(ev, counts, "leaks", value.int_value(@intCast(report.leaks.len)));
                     try put(ev, row, "counts", value.table_value(counts));
-                    const flines = if (!step_ok)
+                    const flines = if (none_ran) none: {
+                        const why = try arena.print("0 tests ran: {s}: {s}", .{
+                            test_report.NO_MATCH,
+                            try std.mem.join(arena, ", ", filters.items),
+                        });
+                        try put_text(ev, row, "error", why);
+                        const one = try arena.alloc([]const u8, 1);
+                        one[0] = why;
+                        break :none one;
+                    } else if (!step_ok)
                         try steps_lane.failure_lines_of_report(arena, report, res.output)
                     else
                         &.{};

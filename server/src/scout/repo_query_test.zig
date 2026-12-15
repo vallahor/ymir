@@ -556,6 +556,40 @@ test "repo_query: recursive glob_match (** followed by *)" {
     try std.testing.expect(glob_match("src/**/foo.zig", "src/bar/foo.zig"));
 }
 
+test "repo_query: glob_match expands {a,b} groups within the limits" {
+    try std.testing.expect(glob_match("src/{a,b}/*.zig", "src/a/main.zig"));
+    try std.testing.expect(glob_match("src/{a,b}/*.zig", "src/b/main.zig"));
+    try std.testing.expect(!glob_match("src/{a,b}/*.zig", "src/c/main.zig"));
+    try std.testing.expect(glob_match("*.{zig,zon}", "build.zig.zon"));
+    try std.testing.expect(glob_match("**/*.{zig,md}", "docs/a/readme.md"));
+    try std.testing.expect(!glob_match("**/*.{zig,md}", "docs/a/readme.txt"));
+    try std.testing.expect(glob_match("{src,docs}/{a,b}.zig", "docs/b.zig"));
+    try std.testing.expect(!glob_match("{src,docs}/{a,b}.zig", "docs/c.zig"));
+    // A `{` with no `}` is a literal byte.
+    try std.testing.expect(glob_match("a{b.zig", "a{b.zig"));
+    try std.testing.expectEqual(null, repo_query.glob_brace_error("src/{a,b}/*.zig"));
+
+    // A group inside a group, and more patterns than the limit, are errors and match no path.
+    const nested = repo_query.glob_brace_error("src/{a,{b,c}}/*.zig") orelse
+        return error.TestExpectedError;
+    try std.testing.expect(std.mem.find(u8, nested, "inside a {a,b} group") != null);
+    try std.testing.expect(!glob_match("src/{a,{b,c}}/*.zig", "src/a/main.zig"));
+    const wide = "{a,b,c,d,e}{a,b,c,d,e}{a,b,c,d,e}";
+    const many = repo_query.glob_brace_error(wide) orelse return error.TestExpectedError;
+    try std.testing.expect(std.mem.find(u8, many, "more than 64 patterns") != null);
+    try std.testing.expect(!glob_match(wide, "aaa"));
+}
+
+test "repo_query: path_depth counts from an absolute root as from a relative one" {
+    try std.testing.expectEqual(1, repo_query.path_depth("docs", "docs/a.md"));
+    try std.testing.expectEqual(2, repo_query.path_depth("docs/", "docs/api/a.md"));
+    try std.testing.expectEqual(1, repo_query.path_depth(".", "a.md"));
+    // A root outside the project is absolute, and so are the paths under it.
+    try std.testing.expectEqual(1, repo_query.path_depth("/opt/lib", "/opt/lib/a.md"));
+    try std.testing.expectEqual(2, repo_query.path_depth("/opt/lib/", "/opt/lib/api/a.md"));
+    try std.testing.expectEqual(1, repo_query.path_depth("/", "/opt"));
+}
+
 test "repo_query: from=files reports non-zero bytes and lines for where, order, and agg" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

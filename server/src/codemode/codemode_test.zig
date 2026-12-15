@@ -9297,6 +9297,29 @@ test "codemode edit: grep shown lines and unshown notice behave per FT-2/FT-3" {
     try testing.expect(std.mem.find(u8, e_sym.text, "not previously read") == null);
 }
 
+test "codemode grep: body, context and paths give one table with text, rows and paths" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const result = try tree.run(
+        \\local out = {}
+        \\for _, r in ipairs({
+        \\  grep{pattern='alpha', path='a.txt', body=true},
+        \\  grep{pattern='alpha', path='a.txt', context=1},
+        \\  grep{patterns={'alpha', 'Alpha'}, path='a.txt', body=true},
+        \\  grep{pattern='alpha', paths={'a.txt', 'b.zig'}, body=true},
+        \\  grep{pattern='alpha', paths='a.txt'},
+        \\}) do
+        \\  out[#out+1] = '<' .. type(r.text) .. ' ' .. type(r.rows) .. ' ' ..
+        \\    type(r.paths) .. ' ' .. type(r.total) .. ' ' .. type(r.qid) .. '>'
+        \\end
+        \\return table.concat(out, '\n')
+    );
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(5, std.mem.count(u8, result.text, "<string table table number string>"));
+}
+
 test "codemode edit and grep: scoped read invalidation, refusal retry, and grep rows alias" {
     var tree: GrepTree = undefined;
     try tree.init();
