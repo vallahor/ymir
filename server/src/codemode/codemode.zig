@@ -775,6 +775,8 @@ const Runner = struct {
     catalog: Catalog,
     options: Options,
     tools: []const Tool,
+    /// The parsed schema of each strict tool `call_tool` checked, by index in `tools`.
+    schema_cache: tool_fields.SchemaCache = .{},
     texts: std.ArrayList(u8) = .empty,
     console: std.ArrayList(u8) = .empty,
     returned: []const u8 = "",
@@ -4178,10 +4180,11 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     var dropped: []const []const u8 = &.{};
     // The field check sees a table or no argument; another value is ignored.
     if (tool.strict and (given.kind == .nil or given.kind == .table)) {
-        const fixed = try tool_fields.check(
+        const schema = try runner.schema_cache.get(runner.arena, @intCast(index), tool.schema_json);
+        const fixed = try tool_fields.check_schema(
             ev,
             tool.name,
-            tool.schema_json,
+            schema,
             if (fields.kind == .table) fields.u.t else null,
         );
         form.note = fixed.note;
@@ -4586,9 +4589,10 @@ fn begin_nested(
     }
     const track_tree = needs_tree_check(runner, target);
     const print = if (track_tree) try shared_before_print(runner, target, args_json) else null;
+    // One parse gives the path to the trace and to the call record.
+    const path = try call_path(runner.arena, args_json);
     var traced: ?u32 = null;
     if (runner.trace) |*t| {
-        const path = try call_path(runner.arena, args_json);
         traced = try t.call_start_opts(
             runner.arena,
             at_of(ev),
@@ -4601,7 +4605,6 @@ fn begin_nested(
     }
     runner.gate_refused = false;
     const untimed_from = runner.clock.untimed_mark();
-    const path = try call_path(runner.arena, args_json);
     const number = runner.observed + 1;
     if (runner.options.parent_call_id.len > 0 and target == .builtin) {
         try runner.retained_patches.start(ev.arena, number, target.builtin, args_json);

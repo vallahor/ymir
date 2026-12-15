@@ -1130,6 +1130,94 @@ test "codemode: a strict tool with a value that is no table runs with no argumen
     );
 }
 
+test "codemode: a strict tool's second call checks its fields like the first" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &.{.{
+        .name = "look",
+        .description = "",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},
+        \\"mode":{"type":"string","enum":["fast","full"]}},"required":["path","mode"]}
+        ,
+        .effect = .read,
+        .strict = true,
+    }};
+    try r.go(
+        \\local _, a = pcall(look, {pth="x"})
+        \\local _, b = pcall(look, {pth="x"})
+        \\print(a == b)
+        \\print(b)
+        \\look{pth="y", mode="fast", colour="red"}
+        \\look{pth="y", mode="fast", colour="red"}
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "true\n"));
+    try testing.expect(std.mem.find(
+        u8,
+        r.result.text,
+        "look: mode is required (fast, full); fields: mode, path",
+    ) != null);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    for (r.fake.calls.items) |call| {
+        try testing.expectEqualStrings("look {\"mode\":\"fast\",\"path\":\"y\"}", call);
+    }
+}
+
+/// A strict tool schema of ten fields: the field check reads it on each call.
+const BENCH_SCHEMA =
+    \\{"type":"object","properties":{"path":{"type":"string"},"lines":{"type":"integer"},
+    \\"line":{"type":"integer"},"whole":{"type":"boolean"},"mode":{"type":"string",
+    \\"enum":["fast","full"]},"limit":{"type":"integer"},"offset":{"type":"integer"},
+    \\"tail":{"type":"integer"},"match":{"type":"string"},"json":{"type":"boolean"}},
+    \\"required":["path"]}
+;
+const BENCH_CALLS = 500;
+const BENCH_ROUNDS = 5;
+
+test "codemode: 500 strict nested calls send the same fields as unchecked calls" {
+    var r: Run = .init();
+    defer r.deinit();
+    const source = "for i = 1, 500 do look{path=\"a.zig\", line=i, mode=\"fast\"} end";
+    var best_us: [2]u64 = @splat(std.math.maxInt(u64));
+    for ([_]bool{ true, false }, &best_us) |strict, *best| {
+        const tools = [_]Tool{.{
+            .name = "look",
+            .description = "",
+            .schema_json = BENCH_SCHEMA,
+            .effect = .read,
+            .strict = strict,
+        }};
+        r.fake.tools = &tools;
+        for (0..BENCH_ROUNDS) |_| {
+            const start = std.Io.Timestamp.now(testing.io, .awake);
+            try r.go(source, r.opts());
+            const elapsed = start.untilNow(testing.io, .awake);
+            try testing.expect(!r.result.failed);
+            best.* = @min(best.*, @as(u64, @intCast(elapsed.toMicroseconds())));
+        }
+    }
+    const half = BENCH_ROUNDS * BENCH_CALLS;
+    try testing.expectEqual(@as(usize, 2 * half), r.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "look {\"line\":1,\"mode\":\"fast\",\"path\":\"a.zig\"}",
+        r.fake.calls.items[0],
+    );
+    // The field check changes no byte of a valid call.
+    for (r.fake.calls.items[0..half], r.fake.calls.items[half..]) |checked, unchecked| {
+        try testing.expectEqualStrings(unchecked, checked);
+    }
+    if (@import("build_options").memory_timing) std.debug.print(
+        "STRICT_CALLS calls={d} strict_us={d} unchecked_us={d} check_ns_per_call={d}\n",
+        .{
+            BENCH_CALLS,
+            best_us[0],
+            best_us[1],
+            (best_us[0] -| best_us[1]) * 1000 / BENCH_CALLS,
+        },
+    );
+}
+
 test "codemode: an unread structured failure stops the next call with an effect; reads still run" {
     var r: Run = .init();
     defer r.deinit();
