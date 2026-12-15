@@ -345,7 +345,10 @@ test "title strip: compact muted separator and symmetric crumb_part insets at s1
                 break;
             }
         }
-        try testing.expectEqual(ymui.command.ColorToken.muted, sep_color orelse return error.MissingSep);
+        try testing.expectEqual(
+            ymui.command.ColorToken.muted,
+            sep_color orelse return error.MissingSep,
+        );
 
         // P1 / M4: symmetric Space.sm insets on crumb_project with zero trailing slack.
         const proj = try s.box("crumb_project");

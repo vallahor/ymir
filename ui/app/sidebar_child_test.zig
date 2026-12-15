@@ -3129,7 +3129,7 @@ test "sidebar subagent tree: nested child row draws ancestor continuation rail" 
     try T.expectApproxEqAbs(sub2_row.y, rail.y + rail.height, 0.01);
 }
 
-test "sidebar pills: assoc and branch chips keep symmetric density-independent insets at s1 and s2" {
+test "sidebar pills: assoc and branch chips keep symmetric md insets at s1 and s2" {
     const sidebar = @import("sidebar.zig");
     for ([_]f32{ 1, 2 }) |density| {
         var s = try Screen.init();

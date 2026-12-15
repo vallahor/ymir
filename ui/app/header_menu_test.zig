@@ -393,7 +393,8 @@ test "header: duplicate-named projects disambiguate with branch, tooltip, and me
     try t.click_tag(ctx, "crumb_project");
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("crumb_project_header") != null);
-    const path_box = ctx.box_of(ctx.find_tag("crumb_project_path") orelse return error.MissingPath).?;
+    const path_id = ctx.find_tag("crumb_project_path") orelse return error.MissingPath;
+    const path_box = ctx.box_of(path_id).?;
     const branch_box = ctx.box_of(
         ctx.find_tag("crumb_project_branch_info") orelse return error.MissingBranch,
     ).?;
