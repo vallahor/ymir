@@ -26,6 +26,7 @@ const hit_role = @import("../harness/hit_role.zig");
 const model_text = @import("../harness/model_text.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const context_budget = @import("context_budget.zig");
+const surface = @import("surface.zig");
 const query_session = @import("../runner/query_session.zig");
 
 /// Maximum results returned in a single unified `grep{}` call.
@@ -94,10 +95,7 @@ pub const CaseMode = enum {
 
 /// The fields of a grep{} request in the order an error lists them: the names of `RequestField`
 /// without the call options.
-pub const REQUEST_FIELDS = [_][]const u8{
-    "pattern", "patterns", "path",  "paths", "glob",  "ext",     "regex",
-    "case",    "count",    "depth", "max",   "limit", "context",
-};
+pub const REQUEST_FIELDS = surface.GREP_REQUEST_FIELDS;
 
 comptime {
     for (REQUEST_FIELDS) |name| assert(@hasField(RequestField, name));

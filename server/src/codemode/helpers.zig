@@ -13,6 +13,7 @@ const meta = @import("../lua/meta.zig");
 const json = @import("../lua/json.zig");
 const catalog_module = @import("catalog.zig");
 const help = @import("help.zig");
+const surface = @import("surface.zig");
 const discovery = @import("discovery.zig");
 const file_helpers = @import("file_helpers.zig");
 const check_items = @import("check_items.zig");
@@ -1024,7 +1025,7 @@ fn lua_workflow_action(
     if (problems.items.len > 0) {
         return eval.throw(
             ev,
-            try tool_fields.refusal(ev.arena, fn_name, problems.items, allowed),
+            try tool_fields.refusal_named(ev.arena, fn_name, problems.items, allowed),
         );
     }
     const req_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -1864,6 +1865,20 @@ pub fn text_result(ev: *Eval, t: TableId) Value {
     ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     ev.o.tables.items(.mt)[@backingInt(t)] = ev.string_mt;
     return value.table_value(t);
+}
+
+/// `text_result` for a result with a contract: each key of `surface.result_keys(shape)` holds
+/// a value. A key without one is a fault of the route that made the table. The call fails and
+/// names the key: a script does not get a table whose contract key reads as nil.
+pub fn checked_result(ev: *Eval, t: TableId, shape: surface.Shape) LuaFailure!Value {
+    for (surface.result_keys(shape)) |key| {
+        if (value.raw_get_str(&ev.o, t, @tagName(key)).kind != .nil) continue;
+        return eval.throw(ev, try ev.arena.print(
+            "internal: a {t} result has no `{t}` key",
+            .{ shape, key },
+        ));
+    }
+    return text_result(ev, t);
 }
 
 fn is_table(ev: *const Eval, v: Value) bool {
@@ -6891,7 +6906,12 @@ fn facts_path(ev: *Eval, args: []const Value, facts: Facts) LuaFailure![]const u
             }
             return eval.throw(
                 ev,
-                try tool_fields.refusal(ev.arena, @tagName(facts), problems.items, &FACTS_FIELDS),
+                try tool_fields.refusal_named(
+                    ev.arena,
+                    @tagName(facts),
+                    problems.items,
+                    &FACTS_FIELDS,
+                ),
             );
         }
     }

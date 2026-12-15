@@ -35,6 +35,7 @@ const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const policy_layers = @import("../policy/layers.zig");
 const help = @import("help.zig");
+const surface = @import("surface.zig");
 const catalog_module = @import("catalog.zig");
 
 pub const Capability = policy_layers.Capability;
@@ -9868,7 +9869,7 @@ fn build_delegated_read_table(
     const joined = try std.mem.join(ev.arena, "\n", line_slice);
     try set_str(ev, out, "content", joined);
     try set_str(ev, out, "text", text_bytes);
-    return helpers.text_result(ev, out);
+    return helpers.checked_result(ev, out, .read_slice);
 }
 fn parse_outline_or_symbol_items(
     ev: *Eval,
@@ -10079,7 +10080,7 @@ fn wrap_delegated_read_text(
                     try set_val(ev, out, "lines", try recent_text.lines_list(ev, ltbl));
                     try set_str(ev, out, "content", content_buf.items);
                     try set_val(ev, out, "text", text_val);
-                    return helpers.text_result(ev, out);
+                    return helpers.checked_result(ev, out, .read_slice);
                 }
             }
         }
@@ -10095,7 +10096,7 @@ fn wrap_delegated_read_text(
     try set_val(ev, out, "lines", try recent_text.lines_list(ev, list.table));
     try set_val(ev, out, "content", text_val);
     try set_val(ev, out, "text", text_val);
-    return helpers.text_result(ev, out);
+    return helpers.checked_result(ev, out, .read_slice);
 }
 
 fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
@@ -10188,7 +10189,14 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                         out_vals[0],
                         is_def_read,
                     );
-                    if (is_def_read) try set_definition_read_total(ev, runner, wrapped.u.t, raw_p);
+                    if (is_def_read) {
+                        // The total comes after the wrap, so the shape is checked here. A
+                        // read by `region`, `kinds` or `body` gives the keys of a symbol read.
+                        try set_definition_read_total(ev, runner, wrapped.u.t, raw_p);
+                        const shape: surface.Shape =
+                            if (is_outline) .read_outline else .read_symbol;
+                        return lib.ret1(ev, try helpers.checked_result(ev, wrapped.u.t, shape));
+                    }
                     return lib.ret1(ev, wrapped);
                 }
                 return out_vals;
@@ -10237,7 +10245,7 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
             try set_val(ev, err_tbl, "ok", value.bool_value(false));
             try set_val(ev, err_tbl, "text", message);
             try set_val(ev, err_tbl, "error", message);
-            return lib.ret1(ev, helpers.text_result(ev, err_tbl));
+            return lib.ret1(ev, try helpers.checked_result(ev, err_tbl, .failure));
         }
         return lib.ret1(ev, message);
     };
@@ -10258,7 +10266,7 @@ fn execute_unified_read(
     try tool_fields.unknown_fields(ev, tbl, &unified_read.ACCEPTED_FIELDS, &problems);
     if (problems.items.len > 0) return eval.throw_at_caller(
         ev,
-        try tool_fields.refusal(ev.arena, "read", problems.items, &unified_read.REQUEST_FIELDS),
+        try tool_fields.refusal(ev.arena, .read, problems.items, &unified_read.REQUEST_FIELDS),
     );
     var req: unified_read.ReadRequest = .{};
     const path_v = value.raw_get_str(&ev.o, tbl, "path");
@@ -10588,9 +10596,45 @@ fn execute_unified_read(
         }
         try set_str(ev, out, "content", rf.content);
         try set_str(ev, out, "text", rf.content);
+        // A catalog without a root gives the bytes only. This route counts no lines, so its
+        // result has no shape of `surface.Shape`.
         return lib.ret1(ev, helpers.text_result(ev, out));
     }
     return eval.throw_at_caller(ev, "read: workspace root is unavailable for batch/qid reads");
+}
+
+/// The contract shape of the result of each read mode. The switch has no `else`: a new mode
+/// does not compile before its result keys are decided.
+fn read_shape(mode: unified_read.ReadMode) surface.Shape {
+    return switch (mode) {
+        .whole => .read_whole,
+        .slice, .lines => .read_slice,
+        .ranges => .read_ranges,
+        .tail => .read_tail,
+        .match => .read_match,
+        .region => .read_region,
+        .outline => .read_outline,
+        .symbol => .read_symbol,
+        .json => .read_json,
+        .jsonl => .read_jsonl,
+        .batch => .read_batch,
+    };
+}
+
+fn outline_items_to_lua(ev: *Eval, items: []const unified_read.OutlineItem) LuaFailure!TableId {
+    const itbl = try value.new_table(&ev.o, ev.arena, 0, .array);
+    for (items, 0..) |it, ii| {
+        const row = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try set_str(ev, row, "name", it.name);
+        try set_str(ev, row, "kind", it.kind);
+        try set_val(ev, row, "first", value.int_value(@intCast(it.first)));
+        try set_val(ev, row, "last", value.int_value(@intCast(it.last)));
+        try set_val(ev, row, "depth", value.int_value(@intCast(it.depth)));
+        if (it.parent) |par| try set_str(ev, row, "parent", par);
+        if (it.signature.len > 0) try set_str(ev, row, "signature", it.signature);
+        try set_idx(ev, itbl, ii + 1, value.table_value(row));
+    }
+    return itbl;
 }
 
 fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value {
@@ -10618,7 +10662,7 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                 if (res.mode == .whole) {
                     const list = try line_list(ev, s);
                     try set_val(ev, et, "lines", try recent_text.lines_list(ev, list.table));
-                } else if (res.mode == .tail or res.mode == .match) {
+                } else if (res.mode == .slice or res.mode == .tail or res.mode == .match) {
                     // The text numbers each line (N#tag, a tab, the line): the list holds
                     // the lines.
                     const ltbl = try value.new_table(&ev.o, ev.arena, 0, .array);
@@ -10632,6 +10676,14 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                         try set_idx_str(ev, ltbl, li, plain);
                     }
                     try set_val(ev, et, "lines", try recent_text.lines_list(ev, ltbl));
+                }
+                if (res.mode == .symbol) {
+                    // The run names its definitions; a recovered read has only their text.
+                    const itbl = if (entry.definitions.len > 0)
+                        try outline_items_to_lua(ev, entry.definitions)
+                    else
+                        try parse_outline_or_symbol_items(ev, entry.path, s);
+                    try set_val(ev, et, "items", value.table_value(itbl));
                 }
             },
             .lines => |ls| {
@@ -10657,18 +10709,7 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                 try set_val(ev, et, "items", rv);
             },
             .outline => |items| {
-                const itbl = try value.new_table(&ev.o, ev.arena, 0, .array);
-                for (items, 0..) |it, ii| {
-                    const row = try value.new_table(&ev.o, ev.arena, 0, .object);
-                    try set_str(ev, row, "name", it.name);
-                    try set_str(ev, row, "kind", it.kind);
-                    try set_val(ev, row, "first", value.int_value(@intCast(it.first)));
-                    try set_val(ev, row, "last", value.int_value(@intCast(it.last)));
-                    try set_val(ev, row, "depth", value.int_value(@intCast(it.depth)));
-                    if (it.parent) |par| try set_str(ev, row, "parent", par);
-                    if (it.signature.len > 0) try set_str(ev, row, "signature", it.signature);
-                    try set_idx(ev, itbl, ii + 1, value.table_value(row));
-                }
+                const itbl = try outline_items_to_lua(ev, items);
                 try set_val(ev, et, "items", value.table_value(itbl));
             },
         }
@@ -10684,6 +10725,8 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
                     try set_str(ev, out, "content", s);
                     const lines = value.raw_get_str(&ev.o, et, "lines");
                     if (lines.kind != .nil) try set_val(ev, out, "lines", lines);
+                    const definitions = value.raw_get_str(&ev.o, et, "items");
+                    if (definitions.kind != .nil) try set_val(ev, out, "items", definitions);
                 },
                 .lines => {
                     try set_val(ev, out, "lines", value.raw_get_str(&ev.o, et, "lines"));
@@ -10712,7 +10755,7 @@ fn read_result_to_lua(ev: *Eval, res: unified_read.ReadResult) LuaFailure!Value 
         try set_val(ev, out, "items", value.table_value(entries_tbl));
     }
     try set_val(ev, out, "paths", value.table_value(paths_tbl));
-    return helpers.text_result(ev, out);
+    return helpers.checked_result(ev, out, read_shape(res.mode));
 }
 
 fn parse_read_line_num(ev: *Eval, v: Value) ?u32 {
@@ -12347,14 +12390,13 @@ fn update_unified_edit_reads(
 
 /// The fields a field error of grep{} names: the request's fields, then the two of the native
 /// search.
-const GREP_FIELDS = unified_grep.REQUEST_FIELDS ++ [_][]const u8{ "expand", "body" };
+const GREP_FIELDS = surface.GREP_FIELDS;
 /// The fields grep{} takes: the named ones, old native names, and call options.
-const GREP_ACCEPTED = GREP_FIELDS ++
-    [_][]const u8{ "literal", "ignoreCase", "in", "list", "expect", "always" };
+const GREP_ACCEPTED = surface.GREP_ACCEPTED;
 
 /// Truly native-only grep options (excluding `context` which only routes native when > 0,
 /// and `body` which only routes native when it is truthy).
-const NATIVE_GREP_KEYS = [_][]const u8{ "expand", "ignoreCase", "in", "list" };
+const NATIVE_GREP_KEYS = surface.NATIVE_GREP_KEYS;
 
 fn has_native_grep_options(ev: *Eval, tbl: TableId) bool {
     for (NATIVE_GREP_KEYS) |k| {
@@ -12460,7 +12502,7 @@ fn native_count_result(ev: *Eval, given: Value, spec_json: []const u8) LuaFailur
         paths,
     );
     try set_str(ev, counted, "qid", qid);
-    return helpers.text_result(ev, counted);
+    return helpers.checked_result(ev, counted, .grep_count);
 }
 
 /// The script's deadline for a scan of grep{}, on the awake clock of the scan's check; null
@@ -12614,7 +12656,7 @@ fn native_grep_table(
     }
     const out = try value.new_table(&ev.o, ev.arena, 0, .object);
     try set_str(ev, out, "text", shown);
-    return helpers.text_result(ev, out);
+    return helpers.checked_result(ev, out, .grep_text);
 }
 
 /// Runs the native search (it gives `body=true`) once for each pattern and each path of
@@ -12788,7 +12830,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
             try set_val(ev, err_tbl, "ok", value.bool_value(false));
             try set_val(ev, err_tbl, "text", message);
             try set_val(ev, err_tbl, "error", message);
-            return lib.ret1(ev, helpers.text_result(ev, err_tbl));
+            return lib.ret1(ev, try helpers.checked_result(ev, err_tbl, .failure));
         }
         return lib.ret1(ev, message);
     };
@@ -12830,7 +12872,7 @@ fn execute_unified_grep(
     try tool_fields.unknown_fields(ev, fields_val.u.t, &GREP_ACCEPTED, &problems);
     if (problems.items.len > 0) return eval.throw(
         ev,
-        try tool_fields.refusal(ev.arena, "grep", problems.items, &GREP_FIELDS),
+        try tool_fields.refusal(ev.arena, .grep, problems.items, &GREP_FIELDS),
     );
     var effective_fields = fields_val;
     const paths_v = value.raw_get_str(&ev.o, fields_val.u.t, "paths");
@@ -12959,7 +13001,7 @@ fn execute_unified_grep(
                 );
                 try set_str(ev, out, "qid", qid);
                 try set_val(ev, out, "text", res_val);
-                return lib.ret1(ev, helpers.text_result(ev, out));
+                return lib.ret1(ev, try helpers.checked_result(ev, out, .grep_text));
             }
             return out_vals;
         }
@@ -13002,7 +13044,7 @@ fn grep_result_to_lua(
         }
         try set_val(ev, out, "groups", value.table_value(groups_tbl));
     }
-    return helpers.text_result(ev, out);
+    return helpers.checked_result(ev, out, .grep_result);
 }
 
 fn grep_context_to_lua(
@@ -13926,26 +13968,13 @@ fn lua_http(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value 
                 "Next step: call http{method=\"GET\", url=\"https://...\"} " ++
                 "or http(\"https://...\").",
         );
-    const HTTP_FIELDS = [_][]const u8{
-        "method",
-        "url",
-        "headers",
-        "query",
-        "body",
-        "body_kind",
-        "json",
-        "credential_bindings",
-        "credentials",
-        "auth",
-        "timeout_ms",
-        "max_response_bytes",
-    };
+    const HTTP_FIELDS = surface.HTTP_FIELDS;
     var problems: std.ArrayList([]const u8) = .empty;
     try tool_fields.unknown_fields(ev, tbl, &HTTP_FIELDS, &problems);
     if (problems.items.len > 0) {
         return eval.throw_at_caller(
             ev,
-            try tool_fields.refusal(ev.arena, "http", problems.items, &HTTP_FIELDS),
+            try tool_fields.refusal(ev.arena, .http, problems.items, &HTTP_FIELDS),
         );
     }
     const method_v = value.raw_get_str(&ev.o, tbl, "method");
