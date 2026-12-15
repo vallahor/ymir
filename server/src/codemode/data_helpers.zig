@@ -16,6 +16,7 @@ const assert = std.debug.assert;
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
 const lib = @import("../lua/lib.zig");
+const meta = @import("../lua/meta.zig");
 const table_meta = @import("../lua/table_meta.zig");
 const string_pattern = @import("../lua/string_pattern.zig");
 
@@ -79,6 +80,7 @@ fn list_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!?L
         else => return lib.type_error(ev, args, i, name, "table"),
     }
     const n = try table_meta.tlen(ev, v.u.t);
+    if (n < 0) return lib.arg_error(ev, i, name, "negative length");
     if (n > ITEMS_MAX) return too_many(ev, name, n);
     return .{ .t = v.u.t, .n = n };
 }
@@ -100,7 +102,7 @@ fn selector_arg(
         .nil => if (optional) return .identity,
         else => {},
     }
-    return lib.type_error(ev, args, i, name, "string or function");
+    return lib.type_error(ev, args, i, name, "string, integer, or function");
 }
 
 fn call_item(ev: *Eval, func: Value, item: Value, index: i64) Error!Value {
@@ -272,6 +274,7 @@ fn lib_flat_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn key_list_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error![]const Value {
     const t = try lib.check_table(ev, args, i, name);
     const n = try table_meta.tlen(ev, t);
+    if (n < 0) return lib.arg_error(ev, i, name, "negative length");
     if (n > KEYS_MAX) {
         const msg = try ev.arena.print("{s}: {d} keys, over the {d} one call takes", .{
             name, n, KEYS_MAX,
@@ -365,23 +368,24 @@ fn count_text(ev: *Eval, args: []const Value, text: Value, f: FuncId) Error!i64 
     const empty = try value.str_copy(&ev.o, ev.arena, "");
     const gsub_args = [4]Value{ text, pattern, empty, value.int_value(MATCHES_MAX + 1) };
     const results = try string_pattern.lib_gsub(ev, &gsub_args, f);
-    assert(results.len == 2 and results[1].kind == .int);
+    assert(results.len == 2);
+    assert(results[1].kind == .int);
     const n = results[1].u.i;
     if (n > MATCHES_MAX) return too_many_matches(ev);
     return n;
 }
 
-/// The entries of t. Bounded by the table: each step moves to the next entry.
+/// The entries of t; more than `ITEMS_MAX` is an error.
 fn count_entries(ev: *Eval, t: TableId) Error!i64 {
     var n: i64 = 0;
     var key = NIL;
-    while (true) : (n += 1) {
+    while (n <= ITEMS_MAX) : (n += 1) {
         try eval.tick(ev, 0);
-        const entry = value.table_next(&ev.o, t, key) orelse break;
-        if (entry.k.kind == .nil) break;
+        const entry = value.table_next(&ev.o, t, key) orelse return n;
+        if (entry.k.kind == .nil) return n;
         key = entry.k;
     }
-    return n;
+    return too_many(ev, "count", n);
 }
 
 fn count_table(ev: *Eval, args: []const Value, t: TableId) Error!i64 {
@@ -441,7 +445,8 @@ fn lib_uniq(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 }
 
 /// group_by(list, key_or_fn): an object from each group key to the list of its items; the groups
-/// are in the order of their first item. A string or number key is kept, a boolean key is
+/// are in the order of their first item. Each group key is a string, so the result is a JSON
+/// object: a string key is kept, a number key is its text ("7", "1.5"), a boolean key is
 /// "true" or "false", an item with a nil or NaN key is left out, any other key is an error.
 fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
@@ -459,8 +464,12 @@ fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         var key = try select(ev, selector, item, i);
         switch (key.kind) {
             .nil => continue,
-            .string, .int => {},
-            .float => if (is_nan(key)) continue,
+            .string => {},
+            .int => key = try meta.tostring_value(ev, key),
+            .float => {
+                if (is_nan(key)) continue;
+                key = try meta.tostring_value(ev, key);
+            },
             .bool => key = try value.str_copy(&ev.o, ev.arena, if (key.u.b) "true" else "false"),
             else => {
                 const msg = try ev.arena.print(
@@ -729,16 +738,18 @@ test "data helpers: uniq and group_by" {
         \\print(table.concat(map(uniq(rows, function(r) return r.n % 2 end), "n"), ","))
         \\local groups = group_by(rows, "k")
         \\print(table.concat(keys(groups), ","))
-        \\print(table.concat(map(groups.b, "n"), ","), #groups.a, groups[7][1].n)
+        \\print(table.concat(map(groups.b, "n"), ","), #groups.a, groups["7"][1].n, groups[7])
         \\local by_fn = group_by(rows, function(r) return r.n > 2 end)
         \\print(#by_fn["true"], #by_fn["false"], #rows)
+        \\print(group_by({{code = 200}, {code = 1.5}, {code = 200}}, "code"))
     ,
         \\3,a,1.5,true
         \\1,2,5
         \\1,2
         \\7,a,b
-        \\1,3 1 5
+        \\1,3 1 5 nil
         \\3 2 5
+        \\{"1.5":[{"code":1.5}],"200":[{"code":200},{"code":200}]}
         \\
     );
 }
@@ -798,7 +809,16 @@ test "data helpers: argument errors" {
         },
         .{
             .script = "print(pcall(map, {}, true))",
-            .message = "bad argument #2 to 'map' (string or function expected, got boolean)",
+            .message = "bad argument #2 to 'map' (string, integer, or function expected, " ++
+                "got boolean)",
+        },
+        .{
+            .script = "print(pcall(sort_by, setmetatable({}, {__len = function() return -1 end})))",
+            .message = "bad argument #1 to 'sort_by' (negative length)",
+        },
+        .{
+            .script = "print(pcall(pick, {}, setmetatable({}, {__len = function() return -1 end})))",
+            .message = "bad argument #2 to 'pick' (negative length)",
         },
         .{
             .script = "print(pcall(pick, {}, 'k'))",
@@ -840,4 +860,22 @@ test "data helpers: argument errors" {
         const expected = try std.mem.print(&buffer, "{s}{s}\n", .{ prefix, case.message });
         try expect_output(case.script, expected);
     }
+}
+
+test "data helpers: a list with __len and __index is read through its metatable" {
+    try expect_output(
+        \\local list = setmetatable({}, {
+        \\  __len = function() return 3 end,
+        \\  __index = function(t, i) return i * 10 end})
+        \\print(table.concat(sort_by(list, nil, true), ","))
+        \\local names = setmetatable({}, {
+        \\  __len = function() return 1 end,
+        \\  __index = function() return "a" end})
+        \\local one = pick({a = 1, b = 2}, names)
+        \\print(one.a, one.b)
+    ,
+        \\30,20,10
+        \\1 nil
+        \\
+    );
 }
