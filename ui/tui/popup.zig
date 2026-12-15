@@ -630,6 +630,7 @@ pub const Command = enum {
     fork,
     clone,
     settings,
+    access,
     compact,
     name,
     session,
@@ -678,8 +679,14 @@ pub const Command = enum {
         },
         .settings = .{
             .name = "/settings",
-            .description = "Change model, effort, and access mode",
+            .description = "Change model, effort, access mode, and policy/sandbox",
             .method = .@"model/list",
+        },
+        .access = .{
+            .name = "/access",
+            .description = "Configure policy, OS sandbox, and access rules",
+            .method = .@"settings/write",
+            .argument = .optional,
         },
         .compact = .{
             .name = "/compact",
@@ -785,6 +792,7 @@ pub const CommandPopup = struct {
         mode_values,
         thinking_values,
         theme_values,
+        access_values,
         files,
         symbols,
     };
@@ -833,7 +841,86 @@ pub const CommandPopup = struct {
             .command = .theme,
         },
     };
-
+    const ACCESS_ENTRIES = [_]Entry{
+        .{
+            .name = "/access policy on",
+            .description = "Enable agent policy gate",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access policy off",
+            .description = "Disable agent policy gate",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access default ask",
+            .description = "Policy fallback: ask user",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access default deny",
+            .description = "Policy fallback: deny by default",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access sandbox on",
+            .description = "Enable OS sandbox for shells",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access sandbox off",
+            .description = "Disable OS sandbox for shells",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access allow-dir ",
+            .description = "Allow directory in policy: /access allow-dir <path>",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access deny-dir ",
+            .description = "Deny directory in policy: /access deny-dir <path>",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access allow-cmd ",
+            .description = "Allow command in policy: /access allow-cmd <cmd>",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access deny-cmd ",
+            .description = "Deny command in policy: /access deny-cmd <cmd>",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access allow-net ",
+            .description = "Allow host in policy: /access allow-net <host>",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access deny-net ",
+            .description = "Deny host in policy: /access deny-net <host>",
+            .source = .argument,
+            .command = .access,
+        },
+        .{
+            .name = "/access net-allow ",
+            .description = "Allow host in OS sandbox: /access net-allow <host>",
+            .source = .argument,
+            .command = .access,
+        },
+    };
     pub const Entry = struct {
         name: []const u8,
         description: []const u8,
@@ -956,6 +1043,7 @@ pub const CommandPopup = struct {
             .mode_values => MODE_ENTRIES.len,
             .thinking_values => popup.thinking_count,
             .theme_values => THEME_ENTRIES.len,
+            .access_values => ACCESS_ENTRIES.len,
             .files, .symbols => @intCast(popup.found.items.len),
         };
     }
@@ -966,6 +1054,7 @@ pub const CommandPopup = struct {
             .mode_values => return &MODE_ENTRIES[index],
             .thinking_values => return &popup.thinking_entries[index],
             .theme_values => return &THEME_ENTRIES[index],
+            .access_values => return &ACCESS_ENTRIES[index],
             .files, .symbols => return &popup.found.items[index],
         }
         if (index < popup.builtin_count) return &popup.builtins[index];
@@ -987,7 +1076,7 @@ pub const CommandPopup = struct {
     pub fn find_wanted(popup: *const CommandPopup) ?Find {
         if (!popup.open) return null;
         switch (popup.listing) {
-            .commands, .mode_values, .thinking_values, .theme_values => return null,
+            .commands, .mode_values, .thinking_values, .theme_values, .access_values => return null,
             .files, .symbols => {},
         }
         const mention = popup.query();
@@ -1141,6 +1230,7 @@ pub const CommandPopup = struct {
             .mode => .{ .mode_values, word, @intCast(end + 1) },
             .thinking => .{ .thinking_values, word, @intCast(end + 1) },
             .theme => .{ .theme_values, word, @intCast(end + 1) },
+            .access => .{ .access_values, word, @intCast(end + 1) },
             else => null,
         };
     }
@@ -1828,6 +1918,1405 @@ pub const ForkPicker = struct {
     }
 };
 
+/// Interactive Access & Security popup (`/access` and `/settings` -> Access): decoupled optional
+/// Policy (agent rules) and OS Sandbox (shell isolation), both OFF by default, across
+/// Global (`~/.ymir/settings.json`), Project (`.ymir/settings.json`), and Session DB.
+pub const AccessPopup = struct {
+    pub const INPUT_BYTES_MAX: u16 = 256;
+
+    pub const Layer = enum(u8) {
+        default,
+        global,
+        project_shared,
+        project,
+        session,
+
+        pub fn from_wire(scope: wire.SettingLayer) Layer {
+            return switch (scope) {
+                .default => .default,
+                .global => .global,
+                .project_shared => .project_shared,
+                .project => .project,
+                .session => .session,
+            };
+        }
+
+        pub fn label(layer: Layer) []const u8 {
+            return switch (layer) {
+                .default => "default",
+                .global => "global",
+                .project_shared => "project shared",
+                .project => "project",
+                .session => "session",
+            };
+        }
+    };
+
+    pub const PolicySwitch = enum(u8) {
+        off,
+        on,
+
+        pub fn parse(text: []const u8) ?PolicySwitch {
+            return std.meta.stringToEnum(PolicySwitch, text);
+        }
+
+        pub fn wire_str(val: PolicySwitch) []const u8 {
+            return @tagName(val);
+        }
+    };
+
+    pub const PolicyDefault = enum(u8) {
+        ask,
+        deny,
+
+        pub fn parse(text: []const u8) ?PolicyDefault {
+            return std.meta.stringToEnum(PolicyDefault, text);
+        }
+
+        pub fn wire_str(val: PolicyDefault) []const u8 {
+            return @tagName(val);
+        }
+
+        fn strictness(val: PolicyDefault) u8 {
+            return switch (val) {
+                .deny => 0,
+                .ask => 1,
+            };
+        }
+    };
+
+    pub const SandboxLevel = enum(u8) {
+        off,
+        floor_state,
+        floor_secrets,
+        floor_startup,
+        open,
+        standard,
+        guarded,
+        locked,
+
+        pub fn parse(text: []const u8) ?SandboxLevel {
+            return std.meta.stringToEnum(SandboxLevel, text);
+        }
+
+        pub fn wire_str(val: SandboxLevel) []const u8 {
+            return @tagName(val);
+        }
+
+        fn rank(val: SandboxLevel) u8 {
+            return @backingInt(val);
+        }
+    };
+
+    pub const SandboxNet = enum(u8) {
+        off,
+        localhost,
+        allowlist,
+        on,
+
+        pub fn parse(text: []const u8) ?SandboxNet {
+            return std.meta.stringToEnum(SandboxNet, text);
+        }
+
+        pub fn wire_str(val: SandboxNet) []const u8 {
+            return @tagName(val);
+        }
+
+        fn strictness(val: SandboxNet) u8 {
+            return switch (val) {
+                .off => 0,
+                .localhost => 1,
+                .allowlist => 2,
+                .on => 3,
+            };
+        }
+    };
+
+    pub const SandboxBash = enum(u8) {
+        ask,
+        read,
+        all,
+
+        pub fn parse(text: []const u8) ?SandboxBash {
+            return std.meta.stringToEnum(SandboxBash, text);
+        }
+
+        pub fn wire_str(val: SandboxBash) []const u8 {
+            return @tagName(val);
+        }
+
+        fn strictness(val: SandboxBash) u8 {
+            return switch (val) {
+                .ask => 0,
+                .read => 1,
+                .all => 2,
+            };
+        }
+    };
+
+    pub const SimpleRuleList = enum(u8) {
+        allow_dirs,
+        deny_dirs,
+        allow_cmds,
+        deny_cmds,
+        allow_net,
+        deny_net,
+
+        pub fn wire_key(list: SimpleRuleList) []const u8 {
+            return @tagName(list);
+        }
+
+        pub fn label(list: SimpleRuleList) []const u8 {
+            return switch (list) {
+                .allow_dirs => "allow_dirs",
+                .deny_dirs => "deny_dirs",
+                .allow_cmds => "allow_cmds",
+                .deny_cmds => "deny_cmds",
+                .allow_net => "allow_net",
+                .deny_net => "deny_net",
+            };
+        }
+    };
+
+    pub const ScalarKey = enum(u8) {
+        policy_enabled,
+        policy_default,
+        sandbox,
+        sandbox_level,
+        sandbox_net,
+        sandbox_bash,
+
+        pub fn wire_key(key: ScalarKey) []const u8 {
+            return @tagName(key);
+        }
+
+        pub fn label(key: ScalarKey) []const u8 {
+            return switch (key) {
+                .policy_enabled => "Policy",
+                .policy_default => "Policy default",
+                .sandbox => "OS Sandbox",
+                .sandbox_level => "Sandbox level",
+                .sandbox_net => "Sandbox net",
+                .sandbox_bash => "Sandbox bash",
+            };
+        }
+    };
+
+    pub const RuleText = struct {
+        bytes: [INPUT_BYTES_MAX]u8 = undefined,
+        len: u16 = 0,
+
+        pub fn slice(self: *const RuleText) []const u8 {
+            return self.bytes[0..self.len];
+        }
+
+        pub fn init(raw: []const u8) ?RuleText {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0 or trimmed.len > INPUT_BYTES_MAX) return null;
+            var out: RuleText = .{ .len = @intCast(trimmed.len) };
+            @memcpy(out.bytes[0..trimmed.len], trimmed);
+            return out;
+        }
+    };
+
+    pub const EditTarget = union(enum) {
+        policy_rule: SimpleRuleList,
+        net_allow,
+    };
+
+    pub const Row = union(enum) {
+        scope,
+        scalar: ScalarKey,
+        policy_add: SimpleRuleList,
+        policy_item: struct { list: SimpleRuleList, index: u16 },
+        net_allow_add,
+        net_allow_item: u16,
+    };
+
+    pub const Action = union(enum) {
+        none,
+        close,
+        write_scalar: struct {
+            scope: wire.WriteScope,
+            key: ScalarKey,
+            /// null resets the setting on `scope` (inherit from lower layers).
+            value: ?[]const u8,
+        },
+        add_policy_rule: struct {
+            scope: wire.WriteScope,
+            list: SimpleRuleList,
+            text: RuleText,
+        },
+        remove_policy_rule: struct {
+            scope: wire.WriteScope,
+            list: SimpleRuleList,
+            index: u16,
+        },
+        add_net_allow: struct {
+            scope: wire.WriteScope,
+            host: RuleText,
+        },
+        remove_net_allow: struct {
+            scope: wire.WriteScope,
+            index: u16,
+        },
+    };
+
+    pub const Effective = struct {
+        policy_enabled: PolicySwitch = .off,
+        policy_enabled_from: Layer = .default,
+        policy_default: PolicyDefault = .ask,
+        policy_default_from: Layer = .default,
+        sandbox: PolicySwitch = .off,
+        sandbox_from: Layer = .default,
+        sandbox_level: SandboxLevel = .standard,
+        sandbox_level_from: Layer = .default,
+        sandbox_net: SandboxNet = .allowlist,
+        sandbox_net_from: Layer = .default,
+        sandbox_bash: SandboxBash = .all,
+        sandbox_bash_from: Layer = .default,
+    };
+
+    pub const PolicyScopeData = struct {
+        lists: std.EnumArray(SimpleRuleList, std.ArrayList([]u8)) = .initFill(.empty),
+        extra_json: ?[]u8 = null,
+        has_raw_rules: bool = false,
+
+        pub fn clear(self: *PolicyScopeData, gpa: Allocator) void {
+            for (std.enums.values(SimpleRuleList)) |kind| {
+                const list = self.lists.getPtr(kind);
+                for (list.items) |item| gpa.free(item);
+                list.clearRetainingCapacity();
+            }
+            if (self.extra_json) |buf| gpa.free(buf);
+            self.extra_json = null;
+            self.has_raw_rules = false;
+        }
+
+        pub fn deinit(self: *PolicyScopeData, gpa: Allocator) void {
+            self.clear(gpa);
+            for (std.enums.values(SimpleRuleList)) |kind| {
+                self.lists.getPtr(kind).deinit(gpa);
+            }
+        }
+
+        pub fn items_of(self: *const PolicyScopeData, kind: SimpleRuleList) []const []u8 {
+            return self.lists.getPtrConst(kind).items;
+        }
+
+        pub fn add_item(
+            self: *PolicyScopeData,
+            gpa: Allocator,
+            kind: SimpleRuleList,
+            raw: []const u8,
+        ) Allocator.Error!bool {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return false;
+            const list = self.lists.getPtr(kind);
+            for (list.items) |existing| {
+                if (std.mem.eql(u8, existing, trimmed)) return false;
+            }
+            const copy = try gpa.dupe(u8, trimmed);
+            errdefer gpa.free(copy);
+            try list.append(gpa, copy);
+            return true;
+        }
+
+        pub fn remove_item(
+            self: *PolicyScopeData,
+            gpa: Allocator,
+            kind: SimpleRuleList,
+            index: u16,
+        ) bool {
+            const list = self.lists.getPtr(kind);
+            if (index >= list.items.len) return false;
+            gpa.free(list.orderedRemove(index));
+            return true;
+        }
+
+        pub fn remove_by_value(
+            self: *PolicyScopeData,
+            gpa: Allocator,
+            kind: SimpleRuleList,
+            value: []const u8,
+        ) bool {
+            const list = self.lists.getPtr(kind);
+            for (list.items, 0..) |item, idx| {
+                if (std.mem.eql(u8, item, value)) {
+                    gpa.free(list.orderedRemove(idx));
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        pub fn load_value(self: *PolicyScopeData, gpa: Allocator, val: wire.Value) void {
+            self.clear(gpa);
+            const obj = switch (val) {
+                .object => |o| o,
+                else => return,
+            };
+            var extras: std.json.ObjectMap = .empty;
+            defer extras.deinit(gpa);
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                if (std.meta.stringToEnum(SimpleRuleList, key)) |kind| {
+                    if (entry.value_ptr.* == .array) {
+                        for (entry.value_ptr.array.items) |elem| {
+                            if (elem != .string) continue;
+                            _ = self.add_item(gpa, kind, elem.string) catch |err| {
+                                std.log.warn("access: policy rule load: {s}", .{@errorName(err)});
+                                return;
+                            };
+                        }
+                    }
+                } else {
+                    const RawKey = enum { rules };
+                    if (std.meta.stringToEnum(RawKey, key) == .rules) self.has_raw_rules = true;
+                    extras.put(gpa, key, entry.value_ptr.*) catch |err| {
+                        std.log.warn("access: policy extra load: {s}", .{@errorName(err)});
+                        return;
+                    };
+                }
+            }
+            if (extras.count() > 0) {
+                self.extra_json = std.json.Stringify.valueAlloc(
+                    gpa,
+                    wire.Value{ .object = extras },
+                    .{},
+                ) catch null;
+            }
+        }
+
+        pub fn build_wire_value(
+            self: *const PolicyScopeData,
+            arena: Allocator,
+        ) Allocator.Error!wire.Value {
+            var obj: std.json.ObjectMap = .empty;
+            if (self.extra_json) |raw_json| {
+                if (std.json.parseFromSliceLeaky(wire.Value, arena, raw_json, .{})) |parsed| {
+                    if (parsed == .object) {
+                        var it = parsed.object.iterator();
+                        while (it.next()) |entry| {
+                            if (std.meta.stringToEnum(SimpleRuleList, entry.key_ptr.*) != null) {
+                                continue;
+                            }
+                            try obj.put(
+                                arena,
+                                try arena.dupe(u8, entry.key_ptr.*),
+                                entry.value_ptr.*,
+                            );
+                        }
+                    }
+                } else |_| {}
+            }
+            for (std.enums.values(SimpleRuleList)) |kind| {
+                const items = self.lists.getPtrConst(kind).items;
+                if (items.len == 0) continue;
+                var arr = std.json.Array.init(arena);
+                for (items) |item| {
+                    try arr.append(.{ .string = try arena.dupe(u8, item) });
+                }
+                try obj.put(arena, kind.wire_key(), .{ .array = arr });
+            }
+            if (obj.count() == 0) return .null;
+            return .{ .object = obj };
+        }
+    };
+
+    pub const HostList = struct {
+        items: std.ArrayList([]u8) = .empty,
+
+        pub fn clear(self: *HostList, gpa: Allocator) void {
+            for (self.items.items) |host| gpa.free(host);
+            self.items.clearRetainingCapacity();
+        }
+
+        pub fn deinit(self: *HostList, gpa: Allocator) void {
+            self.clear(gpa);
+            self.items.deinit(gpa);
+        }
+
+        pub fn add(self: *HostList, gpa: Allocator, raw: []const u8) Allocator.Error!bool {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return false;
+            for (self.items.items) |existing| {
+                if (std.mem.eql(u8, existing, trimmed)) return false;
+            }
+            const copy = try gpa.dupe(u8, trimmed);
+            errdefer gpa.free(copy);
+            try self.items.append(gpa, copy);
+            return true;
+        }
+
+        pub fn remove_at(self: *HostList, gpa: Allocator, index: u16) bool {
+            if (index >= self.items.items.len) return false;
+            gpa.free(self.items.orderedRemove(index));
+            return true;
+        }
+
+        pub fn remove_by_value(self: *HostList, gpa: Allocator, host: []const u8) bool {
+            for (self.items.items, 0..) |existing, idx| {
+                if (std.mem.eql(u8, existing, host)) {
+                    gpa.free(self.items.orderedRemove(idx));
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        pub fn load_value(self: *HostList, gpa: Allocator, val: wire.Value) void {
+            self.clear(gpa);
+            const arr = switch (val) {
+                .array => |a| a,
+                else => return,
+            };
+            for (arr.items) |elem| {
+                if (elem != .string) continue;
+                _ = self.add(gpa, elem.string) catch |err| {
+                    std.log.warn("access: net_allow load: {s}", .{@errorName(err)});
+                    return;
+                };
+            }
+        }
+
+        pub fn build_wire_value(
+            self: *const HostList,
+            arena: Allocator,
+        ) Allocator.Error!wire.Value {
+            if (self.items.items.len == 0) return .null;
+            var arr = std.json.Array.init(arena);
+            for (self.items.items) |host| {
+                try arr.append(.{ .string = try arena.dupe(u8, host) });
+            }
+            return .{ .array = arr };
+        }
+    };
+
+    pub fn allows_net_allow(scope: wire.WriteScope) bool {
+        return switch (scope) {
+            .global, .project => true,
+            .session => false,
+        };
+    }
+
+    pub fn scope_label(scope: wire.WriteScope) []const u8 {
+        return switch (scope) {
+            .global => "Global",
+            .project => "Project",
+            .session => "Session",
+        };
+    }
+
+    pub fn scope_storage(scope: wire.WriteScope) []const u8 {
+        return switch (scope) {
+            .global => "~/.ymir/settings.json",
+            .project => ".ymir/settings.json",
+            .session => "Session DB",
+        };
+    }
+
+    fn write_scope_of_layer(layer: wire.SettingLayer) ?wire.WriteScope {
+        return switch (layer) {
+            .global => .global,
+            .project => .project,
+            .session => .session,
+            .default, .project_shared => null,
+        };
+    }
+
+    gpa: Allocator,
+    open: bool = false,
+    scope: wire.WriteScope = .session,
+    selected: u32 = 0,
+    editing: ?EditTarget = null,
+    input_bytes: [INPUT_BYTES_MAX]u8 = @splat(0),
+    input_len: u16 = 0,
+    input_cursor: u16 = 0,
+
+    policy_enabled_layers: std.EnumArray(Layer, ?PolicySwitch) = .initFill(null),
+    policy_default_layers: std.EnumArray(Layer, ?PolicyDefault) = .initFill(null),
+    sandbox_layers: std.EnumArray(Layer, ?PolicySwitch) = .initFill(null),
+    sandbox_level_layers: std.EnumArray(Layer, ?SandboxLevel) = .initFill(null),
+    sandbox_net_layers: std.EnumArray(Layer, ?SandboxNet) = .initFill(null),
+    sandbox_bash_layers: std.EnumArray(Layer, ?SandboxBash) = .initFill(null),
+    policy_scopes: std.EnumArray(wire.WriteScope, PolicyScopeData) = .initFill(.{}),
+    net_allow_scopes: std.EnumArray(wire.WriteScope, HostList) = .initFill(.{}),
+
+    pub fn init(gpa: Allocator) AccessPopup {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *AccessPopup) void {
+        for (std.enums.values(wire.WriteScope)) |scope| {
+            self.policy_scopes.getPtr(scope).deinit(self.gpa);
+            self.net_allow_scopes.getPtr(scope).deinit(self.gpa);
+        }
+        self.* = undefined;
+    }
+
+    pub fn show(self: *AccessPopup) void {
+        self.open = true;
+        self.editing = null;
+        self.input_len = 0;
+        self.input_cursor = 0;
+        self.clamp_selection();
+    }
+
+    pub fn close(self: *AccessPopup) void {
+        self.open = false;
+        self.editing = null;
+        self.input_len = 0;
+        self.input_cursor = 0;
+    }
+
+    pub fn input_text(self: *const AccessPopup) []const u8 {
+        return self.input_bytes[0..self.input_len];
+    }
+
+    pub fn take_setting(self: *AccessPopup, setting: wire.SettingValue) void {
+        const Known = enum {
+            policy_enabled,
+            policy_default,
+            policy,
+            sandbox,
+            sandbox_level,
+            sandbox_net,
+            net_allow,
+            sandbox_bash,
+        };
+        const which = std.meta.stringToEnum(Known, setting.key) orelse return;
+        switch (which) {
+            .policy_enabled => load_layers(
+                PolicySwitch,
+                &self.policy_enabled_layers,
+                setting,
+                parse_switch,
+            ),
+            .policy_default => load_layers(
+                PolicyDefault,
+                &self.policy_default_layers,
+                setting,
+                parse_policy_default,
+            ),
+            .sandbox => load_layers(
+                PolicySwitch,
+                &self.sandbox_layers,
+                setting,
+                parse_switch,
+            ),
+            .sandbox_level => load_layers(
+                SandboxLevel,
+                &self.sandbox_level_layers,
+                setting,
+                parse_sandbox_level,
+            ),
+            .sandbox_net => load_layers(
+                SandboxNet,
+                &self.sandbox_net_layers,
+                setting,
+                parse_sandbox_net,
+            ),
+            .sandbox_bash => load_layers(
+                SandboxBash,
+                &self.sandbox_bash_layers,
+                setting,
+                parse_sandbox_bash,
+            ),
+            .policy => {
+                if (setting.chain.len > 0) {
+                    for (std.enums.values(wire.WriteScope)) |sc| {
+                        self.policy_scopes.getPtr(sc).clear(self.gpa);
+                    }
+                    for (setting.chain) |entry| {
+                        if (entry.refused) continue;
+                        const sc = write_scope_of_layer(entry.scope) orelse continue;
+                        self.policy_scopes.getPtr(sc).load_value(self.gpa, entry.value);
+                    }
+                } else if (setting.scope) |layer| {
+                    if (write_scope_of_layer(layer)) |sc| {
+                        self.policy_scopes.getPtr(sc).load_value(self.gpa, setting.value);
+                    }
+                }
+            },
+            .net_allow => {
+                if (setting.chain.len > 0) {
+                    self.net_allow_scopes.getPtr(.global).clear(self.gpa);
+                    self.net_allow_scopes.getPtr(.project).clear(self.gpa);
+                    for (setting.chain) |entry| {
+                        if (entry.refused) continue;
+                        const sc = write_scope_of_layer(entry.scope) orelse continue;
+                        if (!allows_net_allow(sc)) continue;
+                        self.net_allow_scopes.getPtr(sc).load_value(self.gpa, entry.value);
+                    }
+                } else if (setting.scope) |layer| {
+                    if (write_scope_of_layer(layer)) |sc| {
+                        if (allows_net_allow(sc)) {
+                            self.net_allow_scopes.getPtr(sc).load_value(self.gpa, setting.value);
+                        }
+                    }
+                }
+            },
+        }
+        self.clamp_selection();
+    }
+
+    pub fn apply_scalar(
+        self: *AccessPopup,
+        scope: wire.WriteScope,
+        key: ScalarKey,
+        value: ?[]const u8,
+    ) void {
+        const layer = Layer.from_wire(scope.layer());
+        switch (key) {
+            .policy_enabled => self.policy_enabled_layers.set(
+                layer,
+                if (value) |v| PolicySwitch.parse(v) else null,
+            ),
+            .policy_default => self.policy_default_layers.set(
+                layer,
+                if (value) |v| PolicyDefault.parse(v) else null,
+            ),
+            .sandbox => self.sandbox_layers.set(
+                layer,
+                if (value) |v| PolicySwitch.parse(v) else null,
+            ),
+            .sandbox_level => self.sandbox_level_layers.set(
+                layer,
+                if (value) |v| SandboxLevel.parse(v) else null,
+            ),
+            .sandbox_net => self.sandbox_net_layers.set(
+                layer,
+                if (value) |v| SandboxNet.parse(v) else null,
+            ),
+            .sandbox_bash => self.sandbox_bash_layers.set(
+                layer,
+                if (value) |v| SandboxBash.parse(v) else null,
+            ),
+        }
+    }
+
+    pub fn scoped_scalar_text(
+        self: *const AccessPopup,
+        scope: wire.WriteScope,
+        key: ScalarKey,
+    ) ?[]const u8 {
+        const layer = Layer.from_wire(scope.layer());
+        return switch (key) {
+            .policy_enabled => if (self.policy_enabled_layers.get(layer)) |v|
+                v.wire_str()
+            else
+                null,
+            .policy_default => if (self.policy_default_layers.get(layer)) |v|
+                v.wire_str()
+            else
+                null,
+            .sandbox => if (self.sandbox_layers.get(layer)) |v| v.wire_str() else null,
+            .sandbox_level => if (self.sandbox_level_layers.get(layer)) |v|
+                v.wire_str()
+            else
+                null,
+            .sandbox_net => if (self.sandbox_net_layers.get(layer)) |v| v.wire_str() else null,
+            .sandbox_bash => if (self.sandbox_bash_layers.get(layer)) |v| v.wire_str() else null,
+        };
+    }
+
+    pub fn combine_layers(self: *const AccessPopup) Effective {
+        var eff: Effective = .{};
+
+        for ([_]Layer{ .default, .global }) |layer| {
+            if (self.policy_enabled_layers.get(layer)) |v| {
+                eff.policy_enabled = v;
+                eff.policy_enabled_from = layer;
+            }
+            if (self.policy_default_layers.get(layer)) |v| {
+                eff.policy_default = v;
+                eff.policy_default_from = layer;
+            }
+            if (self.sandbox_layers.get(layer)) |v| {
+                eff.sandbox = v;
+                eff.sandbox_from = layer;
+            }
+            if (self.sandbox_level_layers.get(layer)) |v| {
+                eff.sandbox_level = v;
+                eff.sandbox_level_from = layer;
+            }
+            if (self.sandbox_net_layers.get(layer)) |v| {
+                eff.sandbox_net = v;
+                eff.sandbox_net_from = layer;
+            }
+            if (self.sandbox_bash_layers.get(layer)) |v| {
+                eff.sandbox_bash = v;
+                eff.sandbox_bash_from = layer;
+            }
+        }
+        // project_shared narrows only.
+        if (self.policy_enabled_layers.get(.project_shared)) |v| {
+            if (v == .on and eff.policy_enabled == .off) {
+                eff.policy_enabled = .on;
+                eff.policy_enabled_from = .project_shared;
+            }
+        }
+        if (self.policy_default_layers.get(.project_shared)) |v| {
+            if (v.strictness() < eff.policy_default.strictness()) {
+                eff.policy_default = v;
+                eff.policy_default_from = .project_shared;
+            }
+        }
+        if (self.sandbox_layers.get(.project_shared)) |v| {
+            if (v == .on and eff.sandbox == .off) {
+                eff.sandbox = .on;
+                eff.sandbox_from = .project_shared;
+            }
+        }
+        if (self.sandbox_level_layers.get(.project_shared)) |v| {
+            if (v.rank() > eff.sandbox_level.rank()) {
+                eff.sandbox_level = v;
+                eff.sandbox_level_from = .project_shared;
+            }
+        }
+        if (self.sandbox_net_layers.get(.project_shared)) |v| {
+            if (v.strictness() < eff.sandbox_net.strictness()) {
+                eff.sandbox_net = v;
+                eff.sandbox_net_from = .project_shared;
+            }
+        }
+        if (self.sandbox_bash_layers.get(.project_shared)) |v| {
+            if (v.strictness() < eff.sandbox_bash.strictness()) {
+                eff.sandbox_bash = v;
+                eff.sandbox_bash_from = .project_shared;
+            }
+        }
+        for ([_]Layer{ .project, .session }) |layer| {
+            if (self.policy_enabled_layers.get(layer)) |v| {
+                eff.policy_enabled = v;
+                eff.policy_enabled_from = layer;
+            }
+            if (self.policy_default_layers.get(layer)) |v| {
+                eff.policy_default = v;
+                eff.policy_default_from = layer;
+            }
+            if (self.sandbox_layers.get(layer)) |v| {
+                eff.sandbox = v;
+                eff.sandbox_from = layer;
+            }
+            if (self.sandbox_level_layers.get(layer)) |v| {
+                eff.sandbox_level = v;
+                eff.sandbox_level_from = layer;
+            }
+            if (self.sandbox_net_layers.get(layer)) |v| {
+                eff.sandbox_net = v;
+                eff.sandbox_net_from = layer;
+            }
+            if (self.sandbox_bash_layers.get(layer)) |v| {
+                eff.sandbox_bash = v;
+                eff.sandbox_bash_from = layer;
+            }
+        }
+        return eff;
+    }
+
+    pub fn format_effective_banner(eff: Effective, buf: []u8) []const u8 {
+        if (eff.policy_enabled == .off and eff.sandbox == .off) {
+            return std.mem.print(
+                buf,
+                "Effective: Policy OFF · OS Sandbox OFF (fast default)",
+                .{},
+            ) catch "Effective: Policy OFF · OS Sandbox OFF (fast default)";
+        }
+        var pol_buf: [64]u8 = undefined;
+        const pol_part = if (eff.policy_enabled == .on)
+            std.mem.print(
+                &pol_buf,
+                "Policy ON ({s}, {s})",
+                .{ eff.policy_default.wire_str(), eff.policy_enabled_from.label() },
+            ) catch "Policy ON"
+        else
+            "Policy OFF";
+
+        var sb_buf: [80]u8 = undefined;
+        const sb_part = if (eff.sandbox == .on)
+            std.mem.print(
+                &sb_buf,
+                "OS Sandbox ON ({s}, net {s}, {s})",
+                .{
+                    eff.sandbox_level.wire_str(),
+                    eff.sandbox_net.wire_str(),
+                    eff.sandbox_from.label(),
+                },
+            ) catch "OS Sandbox ON"
+        else
+            "OS Sandbox OFF";
+
+        return std.mem.print(buf, "Effective: {s} · {s}", .{ pol_part, sb_part }) catch
+            "Effective: custom access";
+    }
+
+    pub fn row_count(self: *const AccessPopup) u32 {
+        var count: u32 = 1 + std.enums.values(ScalarKey).len;
+        const policy_data = self.policy_scopes.getPtrConst(self.scope);
+        for (std.enums.values(SimpleRuleList)) |kind| {
+            count += 1 + @as(u32, @intCast(policy_data.items_of(kind).len));
+        }
+        count += 1; // net_allow_add (or scope note on session)
+        if (allows_net_allow(self.scope)) {
+            const hosts = self.net_allow_scopes.getPtrConst(self.scope).items.items;
+            count += @as(u32, @intCast(hosts.len));
+        }
+        return count;
+    }
+
+    pub fn row_at(self: *const AccessPopup, target: u32) Row {
+        if (target == 0) return .scope;
+        var cursor: u32 = 1;
+        const scalars = std.enums.values(ScalarKey);
+        if (target < cursor + scalars.len) {
+            return .{ .scalar = scalars[target - cursor] };
+        }
+        cursor += scalars.len;
+        const policy_data = self.policy_scopes.getPtrConst(self.scope);
+        for (std.enums.values(SimpleRuleList)) |kind| {
+            if (target == cursor) return .{ .policy_add = kind };
+            cursor += 1;
+            const len: u32 = @intCast(policy_data.items_of(kind).len);
+            if (target < cursor + len) {
+                return .{ .policy_item = .{ .list = kind, .index = @intCast(target - cursor) } };
+            }
+            cursor += len;
+        }
+        if (target == cursor) return .net_allow_add;
+        cursor += 1;
+        return .{ .net_allow_item = @intCast(target - cursor) };
+    }
+
+    pub fn clamp_selection(self: *AccessPopup) void {
+        const count = self.row_count();
+        if (count == 0) {
+            self.selected = 0;
+        } else if (self.selected >= count) {
+            self.selected = count - 1;
+        }
+    }
+
+    pub fn handle_key(self: *AccessPopup, key: event.Key) Action {
+        if (self.editing) |target| return self.handle_edit_key(target, key);
+        switch (key.code) {
+            .escape => {
+                self.close();
+                return .close;
+            },
+            .up => self.selected -|= 1,
+            .down => self.selected = @min(self.selected + 1, self.row_count() -| 1),
+            .tab => self.cycle_scope(key.mods.shift),
+            .left, .right, .enter => {
+                const row = self.row_at(self.selected);
+                const reverse = key.code == .left;
+                switch (row) {
+                    .scope => self.cycle_scope(reverse),
+                    .scalar => |skey| return self.step_scalar(skey, reverse),
+                    .policy_add => |list| if (key.code == .enter) {
+                        self.start_edit(.{ .policy_rule = list });
+                    },
+                    .net_allow_add => if (key.code == .enter and allows_net_allow(self.scope)) {
+                        self.start_edit(.net_allow);
+                    },
+                    .policy_item, .net_allow_item => {},
+                }
+            },
+            .backspace, .delete => return self.handle_remove_or_reset(),
+            .codepoint => {
+                if (key.mods.ctrl or key.mods.alt or key.mods.super) return .none;
+                switch (key.codepoint) {
+                    'q' => {
+                        self.close();
+                        return .close;
+                    },
+                    'k' => self.selected -|= 1,
+                    'j' => self.selected = @min(self.selected + 1, self.row_count() -| 1),
+                    ' ' => {
+                        const row = self.row_at(self.selected);
+                        switch (row) {
+                            .scope => self.cycle_scope(false),
+                            .scalar => |skey| return self.step_scalar(skey, false),
+                            else => {},
+                        }
+                    },
+                    'a' => {
+                        const row = self.row_at(self.selected);
+                        switch (row) {
+                            .policy_add => |list| self.start_edit(.{ .policy_rule = list }),
+                            .policy_item => |it| self.start_edit(.{ .policy_rule = it.list }),
+                            .net_allow_add, .net_allow_item => if (allows_net_allow(self.scope)) {
+                                self.start_edit(.net_allow);
+                            },
+                            else => {},
+                        }
+                    },
+                    'x', 'd', 'r' => return self.handle_remove_or_reset(),
+                    else => {},
+                }
+            },
+            else => {},
+        }
+        return .none;
+    }
+
+    fn cycle_scope(self: *AccessPopup, reverse: bool) void {
+        self.scope = switch (self.scope) {
+            .global => if (reverse) .session else .project,
+            .project => if (reverse) .global else .session,
+            .session => if (reverse) .project else .global,
+        };
+        self.clamp_selection();
+    }
+
+    fn start_edit(self: *AccessPopup, target: EditTarget) void {
+        self.editing = target;
+        self.input_len = 0;
+        self.input_cursor = 0;
+    }
+
+    fn handle_remove_or_reset(self: *AccessPopup) Action {
+        return switch (self.row_at(self.selected)) {
+            .scalar => |skey| .{ .write_scalar = .{
+                .scope = self.scope,
+                .key = skey,
+                .value = null,
+            } },
+            .policy_item => |it| .{ .remove_policy_rule = .{
+                .scope = self.scope,
+                .list = it.list,
+                .index = it.index,
+            } },
+            .net_allow_item => |idx| if (allows_net_allow(self.scope))
+                .{ .remove_net_allow = .{ .scope = self.scope, .index = idx } }
+            else
+                .none,
+            else => .none,
+        };
+    }
+
+    fn step_scalar(self: *const AccessPopup, key: ScalarKey, reverse: bool) Action {
+        const cur = self.scoped_scalar_text(self.scope, key);
+        const choices: []const []const u8 = switch (key) {
+            .policy_enabled, .sandbox => &.{ "off", "on" },
+            .policy_default => &.{ "ask", "deny" },
+            .sandbox_level => &.{
+                "off",
+                "floor_state",
+                "floor_secrets",
+                "floor_startup",
+                "open",
+                "standard",
+                "guarded",
+                "locked",
+            },
+            .sandbox_net => &.{ "off", "localhost", "allowlist", "on" },
+            .sandbox_bash => &.{ "ask", "read", "all" },
+        };
+        // Ring: 0 = inherit (null), 1..choices.len = choices[i - 1].
+        const total = choices.len + 1;
+        var pos: usize = 0;
+        if (cur) |val| {
+            for (choices, 0..) |c, idx| {
+                if (std.mem.eql(u8, c, val)) {
+                    pos = idx + 1;
+                    break;
+                }
+            }
+        }
+        const next_pos = if (reverse)
+            (if (pos == 0) total - 1 else pos - 1)
+        else
+            (pos + 1) % total;
+        const next_val: ?[]const u8 = if (next_pos == 0) null else choices[next_pos - 1];
+        return .{ .write_scalar = .{
+            .scope = self.scope,
+            .key = key,
+            .value = next_val,
+        } };
+    }
+
+    fn handle_edit_key(self: *AccessPopup, target: EditTarget, key: event.Key) Action {
+        switch (key.code) {
+            .escape => {
+                self.editing = null;
+                self.input_len = 0;
+                self.input_cursor = 0;
+                return .none;
+            },
+            .enter => {
+                const text_opt = RuleText.init(self.input_text());
+                self.editing = null;
+                self.input_len = 0;
+                self.input_cursor = 0;
+                const text = text_opt orelse return .none;
+                return switch (target) {
+                    .policy_rule => |list| .{ .add_policy_rule = .{
+                        .scope = self.scope,
+                        .list = list,
+                        .text = text,
+                    } },
+                    .net_allow => if (allows_net_allow(self.scope))
+                        .{ .add_net_allow = .{ .scope = self.scope, .host = text } }
+                    else
+                        .none,
+                };
+            },
+            .left => self.input_cursor = prev_utf8(&self.input_bytes, self.input_cursor),
+            .right => self.input_cursor = next_utf8(
+                &self.input_bytes,
+                self.input_len,
+                self.input_cursor,
+            ),
+            .home => self.input_cursor = 0,
+            .end => self.input_cursor = self.input_len,
+            .backspace => {
+                if (self.input_cursor > 0) {
+                    const prev = prev_utf8(self.input_bytes[0..self.input_len], self.input_cursor);
+                    const removed = self.input_cursor - prev;
+                    std.mem.copyForwards(
+                        u8,
+                        self.input_bytes[prev .. self.input_len - removed],
+                        self.input_bytes[self.input_cursor..self.input_len],
+                    );
+                    self.input_len -= removed;
+                    self.input_cursor = prev;
+                }
+            },
+            .delete => {
+                if (self.input_cursor < self.input_len) {
+                    const next = next_utf8(&self.input_bytes, self.input_len, self.input_cursor);
+                    const removed = next - self.input_cursor;
+                    std.mem.copyForwards(
+                        u8,
+                        self.input_bytes[self.input_cursor .. self.input_len - removed],
+                        self.input_bytes[next..self.input_len],
+                    );
+                    self.input_len -= removed;
+                }
+            },
+            .codepoint => {
+                if (key.mods.ctrl or key.mods.alt or key.mods.super) return .none;
+                if (key.codepoint < 0x20) return .none;
+                var utf8: [4]u8 = undefined;
+                const encoded = std.unicode.utf8Encode(key.codepoint, &utf8) catch return .none;
+                if (self.input_len + encoded > INPUT_BYTES_MAX) return .none;
+                std.mem.copyBackwards(
+                    u8,
+                    self.input_bytes[self.input_cursor + encoded .. self.input_len + encoded],
+                    self.input_bytes[self.input_cursor..self.input_len],
+                );
+                @memcpy(self.input_bytes[self.input_cursor..][0..encoded], utf8[0..encoded]);
+                self.input_len += @intCast(encoded);
+                self.input_cursor += @intCast(encoded);
+            },
+            else => {},
+        }
+        return .none;
+    }
+
+    fn load_layers(
+        comptime T: type,
+        target: *std.EnumArray(Layer, ?T),
+        setting: wire.SettingValue,
+        parse_fn: fn (wire.Value) ?T,
+    ) void {
+        if (setting.chain.len > 0) {
+            target.* = .initFill(null);
+            for (setting.chain) |entry| {
+                if (entry.refused) continue;
+                target.set(Layer.from_wire(entry.scope), parse_fn(entry.value));
+            }
+        } else if (setting.scope) |scope| {
+            target.set(Layer.from_wire(scope), parse_fn(setting.value));
+        }
+    }
+
+    fn parse_switch(val: wire.Value) ?PolicySwitch {
+        return switch (val) {
+            .string => |s| PolicySwitch.parse(s),
+            .bool => |b| if (b) .on else .off,
+            else => null,
+        };
+    }
+
+    fn parse_policy_default(val: wire.Value) ?PolicyDefault {
+        return switch (val) {
+            .string => |s| PolicyDefault.parse(s),
+            else => null,
+        };
+    }
+
+    fn parse_sandbox_level(val: wire.Value) ?SandboxLevel {
+        return switch (val) {
+            .string => |s| SandboxLevel.parse(s),
+            else => null,
+        };
+    }
+
+    fn parse_sandbox_net(val: wire.Value) ?SandboxNet {
+        return switch (val) {
+            .string => |s| SandboxNet.parse(s),
+            else => null,
+        };
+    }
+
+    fn parse_sandbox_bash(val: wire.Value) ?SandboxBash {
+        return switch (val) {
+            .string => |s| SandboxBash.parse(s),
+            else => null,
+        };
+    }
+};
+
+/// Parsed `/access ...` slash command arguments.
+pub const AccessCommand = union(enum) {
+    open_popup,
+    invalid,
+    net_allow_session_forbidden,
+    set_scalar: struct {
+        scope: wire.WriteScope,
+        key: AccessPopup.ScalarKey,
+        /// null resets (`inherit`) on `scope`.
+        value: ?[]const u8,
+    },
+    add_policy_rule: struct {
+        scope: wire.WriteScope,
+        list: AccessPopup.SimpleRuleList,
+        text: []const u8,
+    },
+    remove_policy_rule: struct {
+        scope: wire.WriteScope,
+        list: AccessPopup.SimpleRuleList,
+        text: []const u8,
+    },
+    add_net_allow: struct {
+        scope: wire.WriteScope,
+        host: []const u8,
+    },
+    remove_net_allow: struct {
+        scope: wire.WriteScope,
+        host: []const u8,
+    },
+};
+
+/// Parse `/access [global|project|session] <subcommand> <value>`.
+pub fn parse_access_command(raw_arg: []const u8) AccessCommand {
+    const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
+    if (trimmed.len == 0) return .open_popup;
+
+    const ScopeWord = enum { global, project, session };
+    var scope_explicit: ?wire.WriteScope = null;
+    var rest = trimmed;
+    const first_end = std.mem.findAny(u8, rest, " \t") orelse rest.len;
+    if (std.meta.stringToEnum(ScopeWord, rest[0..first_end])) |sw| {
+        scope_explicit = switch (sw) {
+            .global => .global,
+            .project => .project,
+            .session => .session,
+        };
+        rest = std.mem.trim(u8, rest[first_end..], " \t");
+        if (rest.len == 0) return .open_popup;
+    }
+
+    const sub_end = std.mem.findAny(u8, rest, " \t") orelse rest.len;
+    const sub_word = rest[0..sub_end];
+    const value = std.mem.trim(u8, rest[sub_end..], " \t");
+    if (value.len == 0) return .invalid;
+
+    const Sub = enum {
+        policy,
+        default,
+        sandbox,
+        level,
+        net,
+        bash,
+        @"allow-dir",
+        @"deny-dir",
+        @"allow-cmd",
+        @"deny-cmd",
+        @"allow-net",
+        @"deny-net",
+        @"remove-allow-dir",
+        @"remove-deny-dir",
+        @"remove-allow-cmd",
+        @"remove-deny-cmd",
+        @"remove-allow-net",
+        @"remove-deny-net",
+        @"net-allow",
+        @"remove-net-allow",
+    };
+    const sub = std.meta.stringToEnum(Sub, sub_word) orelse return .invalid;
+    const default_scope = scope_explicit orelse .session;
+    const ResetWord = enum { inherit };
+    const is_inherit = std.meta.stringToEnum(ResetWord, value) == .inherit;
+
+    return switch (sub) {
+        .policy => blk: {
+            if (is_inherit) {
+                break :blk .{ .set_scalar = .{
+                    .scope = default_scope,
+                    .key = .policy_enabled,
+                    .value = null,
+                } };
+            }
+            const sw = AccessPopup.PolicySwitch.parse(value) orelse break :blk .invalid;
+            break :blk .{ .set_scalar = .{
+                .scope = default_scope,
+                .key = .policy_enabled,
+                .value = sw.wire_str(),
+            } };
+        },
+        .default => blk: {
+            if (is_inherit) {
+                break :blk .{ .set_scalar = .{
+                    .scope = default_scope,
+                    .key = .policy_default,
+                    .value = null,
+                } };
+            }
+            const d = AccessPopup.PolicyDefault.parse(value) orelse break :blk .invalid;
+            break :blk .{ .set_scalar = .{
+                .scope = default_scope,
+                .key = .policy_default,
+                .value = d.wire_str(),
+            } };
+        },
+        .sandbox => blk: {
+            if (is_inherit) {
+                break :blk .{ .set_scalar = .{
+                    .scope = default_scope,
+                    .key = .sandbox,
+                    .value = null,
+                } };
+            }
+            const sw = AccessPopup.PolicySwitch.parse(value) orelse break :blk .invalid;
+            break :blk .{ .set_scalar = .{
+                .scope = default_scope,
+                .key = .sandbox,
+                .value = sw.wire_str(),
+            } };
+        },
+        .level => blk: {
+            if (is_inherit) {
+                break :blk .{ .set_scalar = .{
+                    .scope = default_scope,
+                    .key = .sandbox_level,
+                    .value = null,
+                } };
+            }
+            const lvl = AccessPopup.SandboxLevel.parse(value) orelse break :blk .invalid;
+            break :blk .{ .set_scalar = .{
+                .scope = default_scope,
+                .key = .sandbox_level,
+                .value = lvl.wire_str(),
+            } };
+        },
+        .net => blk: {
+            if (is_inherit) {
+                break :blk .{ .set_scalar = .{
+                    .scope = default_scope,
+                    .key = .sandbox_net,
+                    .value = null,
+                } };
+            }
+            const n = AccessPopup.SandboxNet.parse(value) orelse break :blk .invalid;
+            break :blk .{ .set_scalar = .{
+                .scope = default_scope,
+                .key = .sandbox_net,
+                .value = n.wire_str(),
+            } };
+        },
+        .bash => blk: {
+            if (is_inherit) {
+                break :blk .{ .set_scalar = .{
+                    .scope = default_scope,
+                    .key = .sandbox_bash,
+                    .value = null,
+                } };
+            }
+            const b = AccessPopup.SandboxBash.parse(value) orelse break :blk .invalid;
+            break :blk .{ .set_scalar = .{
+                .scope = default_scope,
+                .key = .sandbox_bash,
+                .value = b.wire_str(),
+            } };
+        },
+        .@"allow-dir" => .{ .add_policy_rule = .{
+            .scope = default_scope,
+            .list = .allow_dirs,
+            .text = value,
+        } },
+        .@"deny-dir" => .{ .add_policy_rule = .{
+            .scope = default_scope,
+            .list = .deny_dirs,
+            .text = value,
+        } },
+        .@"allow-cmd" => .{ .add_policy_rule = .{
+            .scope = default_scope,
+            .list = .allow_cmds,
+            .text = value,
+        } },
+        .@"deny-cmd" => .{ .add_policy_rule = .{
+            .scope = default_scope,
+            .list = .deny_cmds,
+            .text = value,
+        } },
+        .@"allow-net" => .{ .add_policy_rule = .{
+            .scope = default_scope,
+            .list = .allow_net,
+            .text = value,
+        } },
+        .@"deny-net" => .{ .add_policy_rule = .{
+            .scope = default_scope,
+            .list = .deny_net,
+            .text = value,
+        } },
+        .@"remove-allow-dir" => .{ .remove_policy_rule = .{
+            .scope = default_scope,
+            .list = .allow_dirs,
+            .text = value,
+        } },
+        .@"remove-deny-dir" => .{ .remove_policy_rule = .{
+            .scope = default_scope,
+            .list = .deny_dirs,
+            .text = value,
+        } },
+        .@"remove-allow-cmd" => .{ .remove_policy_rule = .{
+            .scope = default_scope,
+            .list = .allow_cmds,
+            .text = value,
+        } },
+        .@"remove-deny-cmd" => .{ .remove_policy_rule = .{
+            .scope = default_scope,
+            .list = .deny_cmds,
+            .text = value,
+        } },
+        .@"remove-allow-net" => .{ .remove_policy_rule = .{
+            .scope = default_scope,
+            .list = .allow_net,
+            .text = value,
+        } },
+        .@"remove-deny-net" => .{ .remove_policy_rule = .{
+            .scope = default_scope,
+            .list = .deny_net,
+            .text = value,
+        } },
+        .@"net-allow" => blk: {
+            const sc = scope_explicit orelse .project;
+            if (!AccessPopup.allows_net_allow(sc)) break :blk .net_allow_session_forbidden;
+            break :blk .{ .add_net_allow = .{ .scope = sc, .host = value } };
+        },
+        .@"remove-net-allow" => blk: {
+            const sc = scope_explicit orelse .project;
+            if (!AccessPopup.allows_net_allow(sc)) break :blk .net_allow_session_forbidden;
+            break :blk .{ .remove_net_allow = .{ .scope = sc, .host = value } };
+        },
+    };
+}
+
 test "tui u1: command popup merges builtins, server commands, skills, and fuzzy ranks" {
     var cmd = CommandPopup.init(testing.allocator);
     defer cmd.deinit();
@@ -1979,4 +3468,113 @@ test "tui popup: /thinking and /effort parse and filter model thinking options" 
     try testing.expectEqual(CommandPopup.Listing.thinking_values, cmd.listing);
     try testing.expectEqual(@as(u32, 1), cmd.match_count());
     try testing.expectEqualStrings("/thinking high", cmd.selected_entry().?.name);
+}
+
+test "tui popup: /access completion, quick parser, and AccessPopup scoped toggling and rules" {
+    try testing.expectEqual(Command.access, Command.parse("/access").?);
+
+    // CommandPopup lists /access when settings/write is served and completes /access subcommands.
+    var cmd = CommandPopup.init(testing.allocator);
+    defer cmd.deinit();
+    cmd.set_served(.initOne(.@"settings/write"));
+    try cmd.sync_editor("/acc");
+    try testing.expect(cmd.open);
+    try testing.expectEqualStrings("/access", cmd.selected_entry().?.name);
+
+    try cmd.sync_editor("/access pol");
+    try testing.expect(cmd.open);
+    try testing.expectEqual(CommandPopup.Listing.access_values, cmd.listing);
+    try testing.expectEqual(@as(u32, 2), cmd.match_count());
+
+    // parse_access_command handles default and explicit scopes + net_allow session guard.
+    try testing.expectEqual(AccessCommand.open_popup, parse_access_command(""));
+    const pol_on = parse_access_command("policy on");
+    try testing.expectEqual(wire.WriteScope.session, pol_on.set_scalar.scope);
+    try testing.expectEqual(AccessPopup.ScalarKey.policy_enabled, pol_on.set_scalar.key);
+    try testing.expectEqualStrings("on", pol_on.set_scalar.value.?);
+
+    const glob_sb = parse_access_command("global sandbox on");
+    try testing.expectEqual(wire.WriteScope.global, glob_sb.set_scalar.scope);
+    try testing.expectEqual(AccessPopup.ScalarKey.sandbox, glob_sb.set_scalar.key);
+    try testing.expectEqualStrings("on", glob_sb.set_scalar.value.?);
+
+    const proj_def = parse_access_command("project default deny");
+    try testing.expectEqual(wire.WriteScope.project, proj_def.set_scalar.scope);
+    try testing.expectEqual(AccessPopup.ScalarKey.policy_default, proj_def.set_scalar.key);
+    try testing.expectEqualStrings("deny", proj_def.set_scalar.value.?);
+
+    const add_dir = parse_access_command("allow-dir src/ui");
+    try testing.expectEqual(AccessPopup.SimpleRuleList.allow_dirs, add_dir.add_policy_rule.list);
+    try testing.expectEqualStrings("src/ui", add_dir.add_policy_rule.text);
+
+    try testing.expectEqual(
+        AccessCommand.net_allow_session_forbidden,
+        parse_access_command("session net-allow api.github.com"),
+    );
+    const na_proj = parse_access_command("net-allow api.github.com");
+    try testing.expectEqual(wire.WriteScope.project, na_proj.add_net_allow.scope);
+    try testing.expectEqualStrings("api.github.com", na_proj.add_net_allow.host);
+
+    // AccessPopup defaults to both Policy OFF and OS Sandbox OFF.
+    var ap = AccessPopup.init(testing.allocator);
+    defer ap.deinit();
+    const eff0 = ap.combine_layers();
+    try testing.expectEqual(AccessPopup.PolicySwitch.off, eff0.policy_enabled);
+    try testing.expectEqual(AccessPopup.PolicySwitch.off, eff0.sandbox);
+    var banner_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Effective: Policy OFF · OS Sandbox OFF (fast default)",
+        AccessPopup.format_effective_banner(eff0, &banner_buf),
+    );
+
+    // Keyboard navigation: switch scope session -> global, toggle policy_enabled -> off -> on.
+    ap.show();
+    try testing.expectEqual(wire.WriteScope.session, ap.scope);
+    _ = ap.handle_key(.{ .code = .tab });
+    try testing.expectEqual(wire.WriteScope.global, ap.scope);
+
+    // Row 1 = policy_enabled: step from inherit -> off -> on.
+    _ = ap.handle_key(.{ .code = .down });
+    const act1 = ap.handle_key(.{ .code = .right });
+    try testing.expectEqual(wire.WriteScope.global, act1.write_scalar.scope);
+    try testing.expectEqual(AccessPopup.ScalarKey.policy_enabled, act1.write_scalar.key);
+    try testing.expectEqualStrings("off", act1.write_scalar.value.?);
+    ap.apply_scalar(.global, .policy_enabled, act1.write_scalar.value);
+
+    const act2 = ap.handle_key(.{ .code = .right });
+    try testing.expectEqualStrings("on", act2.write_scalar.value.?);
+    ap.apply_scalar(.global, .policy_enabled, act2.write_scalar.value);
+    try testing.expectEqual(AccessPopup.PolicySwitch.on, ap.combine_layers().policy_enabled);
+    try testing.expectEqual(AccessPopup.PolicySwitch.off, ap.combine_layers().sandbox);
+
+    // Policy JSON preserves raw `rules` while adding and removing simple rules.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const raw_pol =
+        \\{"rules":[{"match":"exec:git status","decision":"allow","why":"ok"}],"allow_cmds":["zig"]}
+    ;
+    const parsed = try std.json.parseFromSliceLeaky(wire.Value, arena, raw_pol, .{});
+    ap.take_setting(.{
+        .key = "policy",
+        .chain = &.{.{ .scope = .global, .value = parsed }},
+    });
+    try testing.expect(try ap.policy_scopes.getPtr(.global).add_item(
+        testing.allocator,
+        .allow_dirs,
+        "docs",
+    ));
+    try testing.expect(ap.policy_scopes.getPtr(.global).remove_item(
+        testing.allocator,
+        .allow_cmds,
+        0,
+    ));
+    const built = try ap.policy_scopes.getPtrConst(.global).build_wire_value(arena);
+    try testing.expect(built == .object);
+    try testing.expect(built.object.get("rules") != null);
+    try testing.expect(built.object.get("allow_cmds") == null);
+    try testing.expectEqualStrings(
+        "docs",
+        built.object.get("allow_dirs").?.array.items[0].string,
+    );
 }

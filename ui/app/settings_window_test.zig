@@ -1426,12 +1426,12 @@ test "settings security: reference titles, notes and labels; sandbox off hides n
     try testing.expect(try s.shows_wrapped(
         "Edit the project freely; ask for risky commands and paths outside it",
     ));
-    // Retired sandbox settings stay hidden even when present in the host schema.
+    // Generic schema rows for sandbox stay hidden; decoupled Access controls render instead.
     try testing.expect(!s.has("sandbox"));
     try testing.expect(!s.has("sandbox_net"));
     try testing.expect(!s.has("sandbox_bash"));
-    try testing.expect(!s.shows("OS sandbox for bash"));
-    try testing.expect(!s.shows("Sandbox network"));
+    try testing.expect(s.has("access_policy_enabled"));
+    try testing.expect(s.has("access_sandbox_enabled"));
     s.app.palette.schema.take_layer("mode", .{ .string = "full" }, .global);
     try s.settle();
     try testing.expect(try s.shows_wrapped("No questions, except the hard locks"));
@@ -2254,57 +2254,210 @@ test "settings sandbox: layers, shared narrowing, command parse, summary, and gr
     try testing.expectEqual(Cmd{ .set = .on }, SandboxView.parse_command(" /ymir-sandbox on "));
     try testing.expectEqual(Cmd{ .set = .off }, SandboxView.parse_command("/ymir-sandbox off"));
 
-    // Shared project layer can narrow (global off -> shared on; global net on -> shared localhost)
-    // but cannot widen (global sandbox on -> shared off or global bash ask -> shared all).
+    // Default-OFF effective resolution for both policy_enabled and sandbox.
     var view: SandboxView = .{};
-    view.take_setting(.{
+    defer view.deinit(gpa);
+    const eff_default = view.combine_layers();
+    try testing.expectEqual(SandboxView.PolicySwitch.off, eff_default.policy_enabled);
+    try testing.expectEqual(SandboxView.Layer.default, eff_default.policy_enabled_from);
+    try testing.expectEqual(SandboxView.PolicyDefault.ask, eff_default.policy_default);
+    try testing.expectEqual(SandboxView.SandboxMode.off, eff_default.sandbox);
+    try testing.expectEqual(SandboxView.Layer.default, eff_default.sandbox_from);
+    try testing.expectEqual(SandboxView.SandboxLevel.standard, eff_default.sandbox_level);
+    try testing.expectEqual(SandboxView.NetPolicy.allowlist, eff_default.net);
+    try testing.expectEqual(SandboxView.BashPolicy.all, eff_default.bash);
+    var banner_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Effective: Policy OFF · OS Sandbox OFF (fast default)",
+        SandboxView.format_effective_banner(eff_default, &banner_buf),
+    );
+
+    // Shared project layer can narrow (global off -> shared on; global net on -> shared localhost;
+    // global level standard -> shared guarded; global default ask -> shared deny)
+    // but cannot widen (global bash ask -> shared all).
+    view.take_setting(gpa, .{
         .key = "sandbox",
         .chain = &.{
             .{ .scope = .global, .value = .{ .string = "off" } },
             .{ .scope = .project_shared, .value = .{ .string = "on" } },
         },
     });
-    view.take_setting(.{
+    view.take_setting(gpa, .{
+        .key = "sandbox_level",
+        .chain = &.{
+            .{ .scope = .global, .value = .{ .string = "standard" } },
+            .{ .scope = .project_shared, .value = .{ .string = "guarded" } },
+        },
+    });
+    view.take_setting(gpa, .{
         .key = "sandbox_net",
         .chain = &.{
             .{ .scope = .global, .value = .{ .string = "on" } },
             .{ .scope = .project_shared, .value = .{ .string = "localhost" } },
         },
     });
-    view.take_setting(.{
+    view.take_setting(gpa, .{
         .key = "sandbox_bash",
         .chain = &.{
             .{ .scope = .global, .value = .{ .string = "ask" } },
             .{ .scope = .project_shared, .value = .{ .string = "all" } },
         },
     });
+    view.take_setting(gpa, .{
+        .key = "policy_default",
+        .chain = &.{
+            .{ .scope = .global, .value = .{ .string = "ask" } },
+            .{ .scope = .project_shared, .value = .{ .string = "deny" } },
+        },
+    });
     const eff1 = view.combine_layers();
+    try testing.expectEqual(SandboxView.PolicySwitch.off, eff1.policy_enabled);
+    try testing.expectEqual(SandboxView.PolicyDefault.deny, eff1.policy_default);
+    try testing.expectEqual(SandboxView.Layer.project_shared, eff1.policy_default_from);
     try testing.expectEqual(SandboxView.SandboxMode.on, eff1.sandbox);
     try testing.expectEqual(SandboxView.Layer.project_shared, eff1.sandbox_from);
+    try testing.expectEqual(SandboxView.SandboxLevel.guarded, eff1.sandbox_level);
+    try testing.expectEqual(SandboxView.Layer.project_shared, eff1.sandbox_level_from);
     try testing.expectEqual(SandboxView.NetPolicy.localhost, eff1.net);
     try testing.expectEqual(SandboxView.Layer.project_shared, eff1.net_from);
     try testing.expectEqual(SandboxView.BashPolicy.ask, eff1.bash);
     try testing.expectEqual(SandboxView.Layer.global, eff1.bash_from);
 
-    // Local session layer overrides project and global
+    // Independent toggle combinations across Global, Project, and Session scopes.
+    // Case A: policy=on (global), sandbox=off (session override).
+    view.apply_write(.global, .policy_enabled, .{ .policy_enabled = .on });
+    view.apply_write(.session, .sandbox, .{ .sandbox = .off });
     view.apply_write(.session, .sandbox_bash, .{ .bash = .read });
     const eff2 = view.combine_layers();
+    try testing.expectEqual(SandboxView.PolicySwitch.on, eff2.policy_enabled);
+    try testing.expectEqual(SandboxView.Layer.global, eff2.policy_enabled_from);
+    try testing.expectEqual(SandboxView.SandboxMode.off, eff2.sandbox);
+    try testing.expectEqual(SandboxView.Layer.session, eff2.sandbox_from);
     try testing.expectEqual(SandboxView.BashPolicy.read, eff2.bash);
     try testing.expectEqual(SandboxView.Layer.session, eff2.bash_from);
 
-    // Security page no longer renders SandboxView controls.
+    // Case B: policy=off (project override), sandbox=on (project override).
+    view.apply_write(.project, .policy_enabled, .{ .policy_enabled = .off });
+    view.apply_write(.session, .sandbox, .inherit);
+    view.apply_write(.project, .sandbox, .{ .sandbox = .on });
+    const eff3 = view.combine_layers();
+    try testing.expectEqual(SandboxView.PolicySwitch.off, eff3.policy_enabled);
+    try testing.expectEqual(SandboxView.Layer.project, eff3.policy_enabled_from);
+    try testing.expectEqual(SandboxView.SandboxMode.on, eff3.sandbox);
+    try testing.expectEqual(SandboxView.Layer.project, eff3.sandbox_from);
+
+    // Case C: both on (session policy=on + project sandbox=on).
+    view.apply_write(.session, .policy_enabled, .{ .policy_enabled = .on });
+    const eff4 = view.combine_layers();
+    try testing.expectEqual(SandboxView.PolicySwitch.on, eff4.policy_enabled);
+    try testing.expectEqual(SandboxView.Layer.session, eff4.policy_enabled_from);
+    try testing.expectEqual(SandboxView.SandboxMode.on, eff4.sandbox);
+    try testing.expectEqual(SandboxView.Layer.project, eff4.sandbox_from);
+
+    // Security page renders decoupled Policy + OS Sandbox controls cleanly.
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
     s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1800 }, 1);
-    s.app.sandbox_view = view;
     s.app.settings_window.open_page(.security);
     try s.settle();
-    try testing.expect(!s.has("sandbox_0_0"));
-    try testing.expect(!s.has("sandbox_1_0"));
-    try testing.expect(!s.has("sandbox_effective"));
-    try testing.expect(!s.has("sandbox_bash_effective"));
+    try testing.expect(s.has("access_effective_banner"));
+    try testing.expect(s.has("access_scope_selector"));
+    try testing.expect(s.has("access_policy_enabled"));
+    try testing.expect(s.has("access_policy_default"));
+    try testing.expect(s.has("access_sandbox_enabled"));
+    try testing.expect(s.has("access_sandbox_level"));
+    try testing.expect(s.has("access_sandbox_net"));
+    try testing.expect(s.has("access_sandbox_bash"));
+    try testing.expect(s.has("access_net_allow_input"));
+    // Switching to Session scope hides net_allow editor and shows scope note (forbids session).
+    s.app.sandbox_view.selected_scope = .session;
+    try s.settle();
+    try testing.expect(!s.has("access_net_allow_input"));
+    try testing.expect(s.has("access_net_allow_scope_note"));
     _ = wire;
+}
+
+test "settings access: policy simple rules preserve raw rules and net_allow respects scopes" {
+    const SandboxView = @import("SandboxView.zig");
+    const wire = @import("ymir_client").wire;
+
+    var view: SandboxView = .{};
+    defer view.deinit(gpa);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Load an existing project policy containing raw `rules` + an `allow_dirs` entry.
+    const existing_json =
+        \\{"rules":[{"match":"exec:git status","decision":"allow","why":"ok"}],"allow_dirs":["src"]}
+    ;
+    const parsed = try std.json.parseFromSliceLeaky(wire.Value, arena, existing_json, .{});
+    view.take_setting(gpa, .{
+        .key = "policy",
+        .chain = &.{
+            .{ .scope = .project, .value = parsed },
+        },
+    });
+    const proj_policy = view.policy_scopes.getPtrConst(.project);
+    try testing.expect(proj_policy.has_raw_rules);
+    try testing.expectEqual(@as(usize, 1), proj_policy.items_of(.allow_dirs).len);
+    try testing.expectEqualStrings("src", proj_policy.items_of(.allow_dirs)[0]);
+
+    // Add entries across all 6 simple rule lists.
+    try testing.expect(try view.apply_policy_add(gpa, .project, .allow_dirs, "docs"));
+    try testing.expect(try view.apply_policy_add(gpa, .project, .deny_dirs, "/etc/shadow"));
+    try testing.expect(try view.apply_policy_add(gpa, .project, .allow_cmds, "zig build"));
+    try testing.expect(try view.apply_policy_add(gpa, .project, .deny_cmds, "rm -rf"));
+    try testing.expect(try view.apply_policy_add(gpa, .project, .allow_net, "api.github.com"));
+    try testing.expect(try view.apply_policy_add(gpa, .project, .deny_net, "evil.example.com"));
+
+    // Removing one entry preserves the others and the raw `rules` array.
+    try testing.expect(view.apply_policy_remove(gpa, .project, .allow_dirs, 0));
+    const built = try view.build_policy_value(arena, .project);
+    try testing.expect(built == .object);
+    const obj = built.object;
+    // Raw `rules` preserved!
+    const raw_rules = obj.get("rules").?;
+    try testing.expect(raw_rules == .array);
+    try testing.expectEqual(@as(usize, 1), raw_rules.array.items.len);
+    try testing.expectEqualStrings(
+        "exec:git status",
+        raw_rules.array.items[0].object.get("match").?.string,
+    );
+    // All 6 simple rule lists match expected contents.
+    try testing.expectEqual(@as(usize, 1), obj.get("allow_dirs").?.array.items.len);
+    try testing.expectEqualStrings("docs", obj.get("allow_dirs").?.array.items[0].string);
+    try testing.expectEqualStrings("/etc/shadow", obj.get("deny_dirs").?.array.items[0].string);
+    try testing.expectEqualStrings("zig build", obj.get("allow_cmds").?.array.items[0].string);
+    try testing.expectEqualStrings("rm -rf", obj.get("deny_cmds").?.array.items[0].string);
+    try testing.expectEqualStrings("api.github.com", obj.get("allow_net").?.array.items[0].string);
+    try testing.expectEqualStrings(
+        "evil.example.com",
+        obj.get("deny_net").?.array.items[0].string,
+    );
+
+    // net_allow works on global and project, and is refused on session.
+    try testing.expect(SandboxView.TargetScope.global.allows_net_allow());
+    try testing.expect(SandboxView.TargetScope.project.allows_net_allow());
+    try testing.expect(!SandboxView.TargetScope.session.allows_net_allow());
+    try testing.expect(!try view.apply_net_allow_add(gpa, .session, "example.com"));
+
+    try testing.expect(try view.apply_net_allow_add(gpa, .global, "api.openai.com"));
+    try testing.expect(try view.apply_net_allow_add(gpa, .global, "*.github.com:443"));
+    const na_val = try view.build_net_allow_value(arena, .global);
+    try testing.expect(na_val == .array);
+    try testing.expectEqual(@as(usize, 2), na_val.array.items.len);
+    try testing.expectEqualStrings("api.openai.com", na_val.array.items[0].string);
+    try testing.expectEqualStrings("*.github.com:443", na_val.array.items[1].string);
+
+    try testing.expect(view.apply_net_allow_remove(gpa, .global, 0));
+    const na_after = try view.build_net_allow_value(arena, .global);
+    try testing.expectEqual(@as(usize, 1), na_after.array.items.len);
+    try testing.expectEqualStrings("*.github.com:443", na_after.array.items[0].string);
+    try testing.expect(view.apply_net_allow_remove(gpa, .global, 0));
+    try testing.expectEqual(wire.Value.null, try view.build_net_allow_value(arena, .global));
 }
 
 // reference: src/gui/app_settings_checks.odin:14 (page_checks); :20 (page_checks.cmd);

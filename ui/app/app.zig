@@ -930,6 +930,7 @@ pub const App = struct {
         app.plan.deinit(app.gpa);
         app.requests.deinit(app.gpa);
         app.plan_popup.deinit(app.gpa);
+        app.sandbox_view.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
         app.usage_page.deinit();
         app.install_skills.deinit(app.gpa);
@@ -3224,7 +3225,7 @@ pub const App = struct {
             }
         }
         app.palette.schema.take_layer(key, value, setting.scope);
-        app.sandbox_view.take_setting(setting);
+        app.sandbox_view.take_setting(app.gpa, setting);
         const Setting = enum { subagent_bar_bottom, theme };
         switch (std.meta.stringToEnum(Setting, key) orelse return) {
             .subagent_bar_bottom => {

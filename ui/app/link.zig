@@ -4304,7 +4304,7 @@ fn lower_btw_mode(
     app.btw.set_mode(side, new_mode);
 }
 
-/// Write a scoped sandbox setting or revoke a secret grant on the host.
+/// Write a scoped policy/sandbox setting, rule list, net_allow, or revoke a secret grant.
 fn write_sandbox(
     app: *App,
     client: *Client,
@@ -4329,12 +4329,16 @@ fn write_sandbox(
             app.sandbox_view.apply_write(set.scope, set.key, set.value);
             const eff = app.sandbox_view.combine_layers();
             const eff_val: wire.Value = switch (set.key) {
+                .policy_enabled => .{ .string = eff.policy_enabled.wire_str() },
+                .policy_default => .{ .string = eff.policy_default.wire_str() },
                 .sandbox => .{ .string = eff.sandbox.wire_str() },
+                .sandbox_level => .{ .string = eff.sandbox_level.wire_str() },
                 .sandbox_net => .{ .string = eff.net.wire_str() },
                 .sandbox_bash => .{ .string = eff.bash.wire_str() },
             };
             app.status.set_setting(.{ .key = key, .value = eff_val });
             const place = switch (set.scope) {
+                .global => "globally",
                 .project => "for the project",
                 .session => "for this session",
             };
@@ -4351,7 +4355,129 @@ fn write_sandbox(
                 app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, val.string, place });
             }
         },
+        .add_policy_rule => |add| {
+            const added = try app.sandbox_view.apply_policy_add(
+                app.gpa,
+                add.scope,
+                add.list,
+                add.text.slice(),
+            );
+            if (!added) return;
+            const val = try app.sandbox_view.build_policy_value(arena, add.scope);
+            const params: wire.Params(.@"settings/write") = .{
+                .session = session,
+                .scope = add.scope.write_scope(),
+                .key = "policy",
+                .value = val,
+            };
+            _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+                error.Remote => {
+                    const items = app.sandbox_view.policy_scopes.getPtrConst(add.scope)
+                        .items_of(add.list);
+                    if (items.len > 0) {
+                        _ = app.sandbox_view.apply_policy_remove(
+                            app.gpa,
+                            add.scope,
+                            add.list,
+                            @intCast(items.len - 1),
+                        );
+                    }
+                    return app.composer.refused(&client.last_error);
+                },
+                else => |other| return other,
+            };
+            app.composer.set_notice(
+                .info,
+                "policy.{s}: added {s}",
+                .{ add.list.wire_key(), add.text.slice() },
+            );
+        },
+        .remove_policy_rule => |rem| {
+            const items = app.sandbox_view.policy_scopes.getPtrConst(rem.scope).items_of(rem.list);
+            if (rem.index >= items.len) return;
+            const saved = try arena.dupe(u8, items[rem.index]);
+            _ = app.sandbox_view.apply_policy_remove(app.gpa, rem.scope, rem.list, rem.index);
+            const val = try app.sandbox_view.build_policy_value(arena, rem.scope);
+            const params: wire.Params(.@"settings/write") = .{
+                .session = session,
+                .scope = rem.scope.write_scope(),
+                .key = "policy",
+                .value = val,
+            };
+            _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+                error.Remote => {
+                    _ = try app.sandbox_view.apply_policy_add(
+                        app.gpa,
+                        rem.scope,
+                        rem.list,
+                        saved,
+                    );
+                    return app.composer.refused(&client.last_error);
+                },
+                else => |other| return other,
+            };
+            app.composer.set_notice(
+                .info,
+                "policy.{s}: removed {s}",
+                .{ rem.list.wire_key(), saved },
+            );
+        },
+        .add_net_allow => |add| {
+            if (!add.scope.allows_net_allow()) return;
+            const added = try app.sandbox_view.apply_net_allow_add(
+                app.gpa,
+                add.scope,
+                add.host.slice(),
+            );
+            if (!added) return;
+            const val = try app.sandbox_view.build_net_allow_value(arena, add.scope);
+            const params: wire.Params(.@"settings/write") = .{
+                .session = session,
+                .scope = add.scope.write_scope(),
+                .key = "net_allow",
+                .value = val,
+            };
+            _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+                error.Remote => {
+                    const list = app.sandbox_view.net_allow_scopes.getPtrConst(add.scope);
+                    const hosts = list.items.items;
+                    if (hosts.len > 0) {
+                        _ = app.sandbox_view.apply_net_allow_remove(
+                            app.gpa,
+                            add.scope,
+                            @intCast(hosts.len - 1),
+                        );
+                    }
+                    return app.composer.refused(&client.last_error);
+                },
+                else => |other| return other,
+            };
+            app.composer.set_notice(.info, "net_allow: added {s}", .{add.host.slice()});
+        },
+        .remove_net_allow => |rem| {
+            if (!rem.scope.allows_net_allow()) return;
+            const hosts = app.sandbox_view.net_allow_scopes.getPtrConst(rem.scope).items.items;
+            if (rem.index >= hosts.len) return;
+            const saved = try arena.dupe(u8, hosts[rem.index]);
+            _ = app.sandbox_view.apply_net_allow_remove(app.gpa, rem.scope, rem.index);
+            const val = try app.sandbox_view.build_net_allow_value(arena, rem.scope);
+            const params: wire.Params(.@"settings/write") = .{
+                .session = session,
+                .scope = rem.scope.write_scope(),
+                .key = "net_allow",
+                .value = val,
+            };
+            _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+                error.Remote => {
+                    _ = try app.sandbox_view.apply_net_allow_add(app.gpa, rem.scope, saved);
+                    return app.composer.refused(&client.last_error);
+                },
+                else => |other| return other,
+            };
+            app.composer.set_notice(.info, "net_allow: removed {s}", .{saved});
+        },
         .revoke_grant => |rev| {
+            if (!rev.scope.allows_secret_grants()) return;
             const list = app.sandbox_view.grants.getPtr(rev.scope);
             if (rev.index >= list.count) return;
             var arr = std.json.Array.init(arena);
