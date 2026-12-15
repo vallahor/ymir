@@ -16,6 +16,8 @@ const service = @import("../plugin/service.zig");
 
 /// The route id of the list and the name of its cache file.
 pub const ROUTE = "openai-codex";
+/// The backend provider id for the Codex CLI route.
+pub const CLI_ROUTE = "codex";
 /// The flags after the `codex` executable.
 pub const ARGS = [_][]const u8{"app-server"};
 /// The time the child has to answer.
@@ -77,12 +79,13 @@ pub const RefreshOptions = struct {
     timeout_ms: u32 = TIMEOUT_MS,
 };
 
-/// `model` (`openai-codex/<id>`) passes route and id syntax checks. The list never gates use
-/// (lesson 193).
+/// `model` (`openai-codex/<id>` or `codex/<id>`) passes route and id syntax checks. The list
+/// never gates use (lesson 193).
 pub fn usable(model: []const u8) bool {
-    const prefix = ROUTE ++ "/";
-    if (!std.mem.startsWith(u8, model, prefix)) return false;
-    return model_catalog.id_valid(model[prefix.len..]);
+    const bare = std.mem.cutPrefix(u8, model, CLI_ROUTE ++ "/") orelse
+        std.mem.cutPrefix(u8, model, ROUTE ++ "/") orelse
+        return false;
+    return model_catalog.id_valid(bare);
 }
 
 /// Runs `exe_path app-server`, sends `initialize`, `initialized` and paged `model/list` calls,
@@ -407,7 +410,7 @@ pub fn refresh(
         .entries = &.{},
     };
 
-    const failure: model_catalog.Failure = if (http_mode) blk: {
+    const http_failure: ?model_catalog.Failure = if (http_mode) blk: {
         if (fetch_http(arena, source.transport, source.token)) |parsed| {
             list = .{
                 .route = ROUTE,
@@ -421,8 +424,10 @@ pub fn refresh(
             try write_logged(io, arena, options.dir, &list);
             return .refreshed;
         } else |err| break :blk failure_of_http(err);
-    } else switch (source.cli) {
-        .unavailable => |why| why,
+    } else null;
+
+    const failure: model_catalog.Failure = switch (source.cli) {
+        .unavailable => |why| http_failure orelse why,
         .ready => |ready| if (fetch_app_server(
             arena,
             io,
@@ -449,7 +454,7 @@ pub fn refresh(
             };
             try write_logged(io, arena, options.dir, &list);
             return .refreshed;
-        } else |err| failure_of_app_server(err),
+        } else |err| http_failure orelse failure_of_app_server(err),
     };
     list.failure = failure;
     list.failed_ms = options.now_ms;
@@ -787,4 +792,44 @@ test "codex catalog: usable takes any valid openai-codex id" {
     try testing.expect(!usable("openai-codex/"));
     try testing.expect(!usable("openai-codex/a b"));
     try testing.expect(!usable("openai/gpt-6.2-sol"));
+}
+
+test "codex catalog: failed HTTP falls back to app-server when CLI is ready; usable takes codex/" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const dir = try std.fs.path.join(arena, &.{ root, model_catalog.CATALOGS_FOLDER });
+    const script = try build_two_page_codex_script(arena);
+    const exe = try write_fake_exe(gpa, io, tmp.dir, "codex", script);
+    defer gpa.free(exe);
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", "/usr/bin:/bin");
+    var fail_http: FakeListing = .{ .status = 401, .body = "expired" };
+    const lock_now = std.Io.Clock.real.now(io).toMilliseconds();
+
+    try testing.expectEqual(Outcome.refreshed, try refresh(arena, io, .{
+        .cli = .{ .ready = .{
+            .exe_path = exe,
+            .version = "0.177.4",
+            .env = &env,
+            .cwd = root,
+        } },
+        .token = "expired-tok",
+        .transport = fail_http.transport(),
+    }, .{
+        .dir = dir,
+        .now_ms = 2_000,
+        .lock_now_ms = lock_now,
+        .mode = .now,
+    }));
+    const cached = (try model_catalog.read(arena, io, dir, ROUTE)).?;
+    try testing.expectEqual(model_catalog.Source.codex_app_server, cached.list.source);
+    try testing.expectEqual(@as(usize, 8), cached.list.entries.len);
+    try testing.expect(usable("codex/gpt-6.3-astra"));
+    try testing.expect(!usable("codex/"));
 }

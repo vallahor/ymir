@@ -565,7 +565,11 @@ pub fn on_pool(h: *Host) void {
                 .subagent_prep => host.subagents.prepared(h, d.slot, token),
                 .subagent_clean => host.subagents.cleaned(h, d.slot, token),
                 .subagent_delete => host.subagents.delete_ready(h, d.slot),
-                .model_catalog => host.model_catalog.complete(h),
+                .model_catalog => switch (d.slot) {
+                    host.model_catalog.READ_SLOT => host.model_catalog.complete(h),
+                    host.model_catalog.REFRESH_SLOT => host.model_catalog.complete_refresh(h),
+                    else => {},
+                },
                 .provider_settings => host.provider_settings.complete(h),
                 .pool_settings => host.pool_settings.complete(h),
                 .plugin_settings => host.plugin_settings.complete(h),
@@ -1503,7 +1507,9 @@ const TestHost = struct {
         }
         t.h.projects.deinit(gpa);
         host.model_catalog.release(&t.h);
+        host.model_catalog.deinit_cache(&t.h);
         host.vcs_ops.release_all(&t.h);
+        t.h.out.deinit();
         t.h.arena.deinit();
         t.out.deinit(gpa);
         t.loop.deinit();

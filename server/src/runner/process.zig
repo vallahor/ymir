@@ -1580,6 +1580,7 @@ pub fn run(
 
     const catalogs_dir = try catalogs_dir_of(arena, init.environ_map, layout.root);
     models.catalogs_dir = catalogs_dir;
+    models.catalog_cwd = launch;
     backend_discovery.store_dir = catalogs_dir;
     const backend_ledger: ?@import("../backend/fold.zig").LedgerSource = if (coordinated)
         note_sources.ledger_source()
@@ -1632,6 +1633,7 @@ pub fn run(
         .fold_keep_tokens = context.keep,
         .ledger = backend_ledger,
         .default_model = antigravity_default_model,
+        .catalogs_dir = catalogs_dir,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
@@ -1660,6 +1662,7 @@ pub fn run(
         .fold_keep_tokens = context.keep,
         .ledger = backend_ledger,
         .default_model = codex_default_model,
+        .catalogs_dir = catalogs_dir,
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
@@ -2975,19 +2978,37 @@ pub const ProjectModels = struct {
     env: []const []const u8,
 };
 
+pub const ProjectModelsResult = struct {
+    models: []const protocol.ModelInfo,
+    refresh_due: bool = false,
+};
+
 /// Reads the configured catalog without opening a session, agent, or tool harness.
 pub fn project_models(
     arena: std.mem.Allocator,
     io: std.Io,
     options: ProjectModels,
 ) error{OutOfMemory}![]const protocol.ModelInfo {
+    const result = try project_models_checked(arena, io, options);
+    return result.models;
+}
+
+/// Like `project_models`, also reporting whether any disk catalog or discovery entry is due for
+/// an off-loop background refresh.
+pub fn project_models_checked(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    options: ProjectModels,
+) error{OutOfMemory}!ProjectModelsResult {
     var env: std.process.Environ.Map = .init(arena);
     defer env.deinit();
     for (options.env) |entry| {
         const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
         if (std.process.Environ.Map.validateKeyForPut(key)) try env.put(key, value);
     }
-    if (options.state.len == 0) return model_info(arena, try listed_models(arena, &env));
+    if (options.state.len == 0) {
+        return .{ .models = try model_info(arena, try listed_models(arena, &env)) };
+    }
     const env_file = try env_file_module.file_path(
         arena,
         env.get(env_file_module.PATH_ENV),
@@ -3012,7 +3033,7 @@ pub fn project_models(
     defer plugins.deinit();
     plugins.reload(arena, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return model_info(arena, try listed_models(arena, &keys.env)),
+        else => return .{ .models = try model_info(arena, try listed_models(arena, &keys.env)) },
     };
     var models: Models = .init(arena, io, options.clock, &keys.env, false, undefined);
     defer models.deinit();
@@ -3029,10 +3050,84 @@ pub fn project_models(
         settings_stack.set(.global, read.values);
     } else |_| {}
     models.catalogs_dir = try catalogs_dir_of(arena, &keys.env, options.state);
+    models.catalog_cwd = options.root;
     backend_cache.store_dir = models.catalogs_dir;
     models.backend_discovery = &backend_cache;
     models.backend_overrides = try BackendDriver.BackendOverrides.from_stack(arena, &settings_stack);
-    return model_info(arena, try models.model_rows(arena, .project));
+    const rows = try models.model_rows(arena, .project);
+    return .{
+        .models = try model_info(arena, rows),
+        .refresh_due = models.last_refresh_due.count() > 0,
+    };
+}
+
+/// Refreshes due disk catalogs (`openai`, `openai-codex`, plugin catalogs, and stale discovery
+/// probes / `agy models`) off the host event loop so subsequent `model/list` calls return fresh
+/// models immediately from disk.
+pub fn refresh_project_catalogs(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    options: ProjectModels,
+) void {
+    if (options.state.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    for (options.env) |entry| {
+        const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+        if (std.process.Environ.Map.validateKeyForPut(key)) env.put(key, value) catch return;
+    }
+    const env_file = env_file_module.file_path(
+        arena,
+        env.get(env_file_module.PATH_ENV),
+        env.get("HOME"),
+    ) catch return;
+    var keys = provider_keys.Keys.init(arena, io, &env, env_file) catch return;
+    defer keys.deinit();
+    const catalogs_dir = catalogs_dir_of(arena, &keys.env, options.state) catch return;
+    if (catalogs_dir.len == 0) return;
+    var service_http: plugin.service.HttpTransport = .init(arena, io);
+    defer service_http.deinit();
+    var settings_stack = settings_layers.empty_stack();
+    const global_settings_path = std.fs.path.join(arena, &.{ options.state, "settings.json" }) catch return;
+    if (files.read_layer(arena, io, .cwd(), global_settings_path)) |read| {
+        settings_stack.set(.global, read.values);
+    } else |_| {}
+    const overrides = BackendDriver.BackendOverrides.from_stack(arena, &settings_stack) catch return;
+    const built_in = arena.alloc([]const u8, descriptor_module.BUILT_IN.len) catch return;
+    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    var plugins = plugin.Host.init(arena, io, .{
+        .plugins_dir = std.fs.path.join(arena, &.{ options.state, plugin.Host.PLUGINS_FOLDER }) catch return,
+        .store_path = std.fs.path.join(arena, &.{ options.state, plugin.consent.STORE_FILE }) catch return,
+        .root = options.root,
+        .built_in_providers = built_in,
+        .services = .{ .transport = service_http.transport(), .credentials = .of_environ(&env) },
+    }) catch return;
+    defer plugins.deinit();
+    var plugins_loaded: ?*plugin.Host = &plugins;
+    plugins.reload(arena, null) catch {
+        plugins_loaded = null;
+    };
+    var claude_login: ClaudeLogin = .init(arena, io, &env);
+    var codex_login: CodexLogin = .init(arena, io, &env);
+    var chatgpt: ChatgptLogin = .init(arena, io, env_file);
+    run_catalog_refresh_all(
+        gpa,
+        arena,
+        io,
+        options.clock,
+        catalogs_dir,
+        options.root,
+        &keys.env,
+        overrides,
+        plugins_loaded,
+        &claude_login,
+        &codex_login,
+        &chatgpt,
+        if (builtin.is_test) null else service_http.transport(),
+        .full,
+    );
 }
 
 /// A key change of `x-ymir/providers/key` made with no session.
@@ -4352,8 +4447,21 @@ const Models = struct {
     generation: u32 = 0,
     /// The shared model catalog folder; empty skips cached catalog reads.
     catalogs_dir: []const u8 = "",
+    /// Working directory for CLI catalog refreshes (e.g. `codex app-server`).
+    catalog_cwd: []const u8 = "",
     /// Cached `openai-codex` list in memory, reloaded when its file changes.
     codex_catalog_shown: ?model_catalog.Shown = null,
+    /// Cached `openai` direct API list in memory, reloaded when its file changes.
+    openai_catalog_shown: ?model_catalog.Shown = null,
+    /// Disk-backed plugin catalogs in memory, indexed by plugin descriptor entry.
+    plugin_catalogs_shown: [plugin.descriptor.DESCRIPTORS_MAX]?model_catalog.Shown = @splat(null),
+    /// Cached `claude_backend_ready` probe result so `model/list` does not spawn `claude auth status` repeatedly.
+    claude_ready_state: ClaudeReadyState = .unknown,
+    /// Targets found due during the most recent `model_rows` call.
+    last_refresh_due: CatalogRefreshSet = .empty,
+    /// Background catalog refresh thread owned by a live session's `Models`.
+    catalog_thread: ?std.Thread = null,
+    catalog_busy: std.atomic.Value(bool) = .init(false),
     /// The provider keys that `env` reads; a changed key selects again.
     keys: ?*const provider_keys.Keys = null,
     keys_generation: u32 = 0,
@@ -4514,11 +4622,20 @@ const Models = struct {
     }
 
     fn deinit(models: *Models) void {
+        if (models.catalog_thread) |thread| {
+            thread.join();
+            models.catalog_thread = null;
+        }
         if (models.native_ready) models.native.deinit();
         models.fake.deinit();
         models.model_arena.deinit();
         models.clear_provider_catalogs();
         if (models.codex_catalog_shown) |*shown| shown.deinit();
+        if (models.openai_catalog_shown) |*shown| shown.deinit();
+        for (&models.plugin_catalogs_shown) |*slot| {
+            if (slot.*) |*shown| shown.deinit();
+            slot.* = null;
+        }
         models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
@@ -4917,9 +5034,11 @@ const Models = struct {
         return models.select(if (models.subagent_model.len > 0) models.subagent_model else model);
     }
 
-    const CATALOG_READS_MAX: u8 = 2;
+    const CATALOG_READS_MAX: u8 = 8;
     const MODEL_ROWS_BUDGET_MS: u32 = 8_000;
     const CATALOG_READ_TIMEOUT_MS: u32 = 4_000;
+    const CLAUDE_READY_TTL_NS: u64 =
+        @as(u64, backend_descriptor.STORED_TTL_MS) * std.time.ns_per_ms;
 
     fn remaining_budget_ms(models: *const Models, budget_end_ns: u64) u32 {
         const now = models.clock.monotonic_ns();
@@ -4944,14 +5063,37 @@ const Models = struct {
     ) error{OutOfMemory}![]const agent_module.Model {
         const budget_end_ns = models.clock.monotonic_ns() +|
             @as(u64, MODEL_ROWS_BUDGET_MS) * std.time.ns_per_ms;
+        const use_disk_cache = models.catalogs_dir.len > 0;
+        var due_refresh: CatalogRefreshSet = .empty;
         const builtins = try listed_models(arena, models.env);
         var list: std.ArrayList(agent_module.Model) = .empty;
+        const openai_key = models.env.get("OPENAI_API_KEY") orelse "";
+        const openai_cached: ?*const model_catalog.List = if (use_disk_cache and openai_key.len > 0)
+            try models.openai_catalog_list()
+        else
+            null;
+        if (use_disk_cache and openai_key.len > 0) {
+            const due = model_catalog.refresh_due(
+                openai_cached,
+                models.clock.wall_ms(),
+                model_catalog.key_tag_of(openai_key),
+                "",
+                model_catalog.REFRESH_INTERVAL_MS,
+            );
+            if (due != null) due_refresh.insert(.openai);
+        }
+        const openai_has_cached = openai_cached != null and openai_cached.?.entries.len > 0;
         if (models.fold_plugins) |host| {
             for (builtins) |row| {
                 if (plugin_provider_of(host.registry.entries, row.provider) != null) continue;
+                if (openai_has_cached and std.mem.eql(u8, row.provider, api_catalog.OPENAI_ROUTE)) {
+                    continue;
+                }
                 try list.append(arena, row);
             }
-            // Both subscription catalogs can be cold on the first call; reads share the budget.
+            if (openai_has_cached) {
+                try models.append_openai_cached(arena, &list, openai_cached.?, openai_key);
+            }
             var budget = CATALOG_READS_MAX;
             for (host.registry.entries, 0..) |entry, index| {
                 if (entry.descriptor != .provider) continue;
@@ -4959,6 +5101,40 @@ const Models = struct {
                 if (provider.wire == .custom) continue;
                 const link = host.provider_link(index);
                 if (!host.provider_available(link.owner)) continue;
+                if (use_disk_cache and provider.models_origin != null and !models.fake_only) {
+                    const cached_plugin = try models.plugin_disk_catalog(
+                        arena,
+                        provider,
+                        link,
+                        &due_refresh,
+                    );
+                    if (cached_plugin) |cached| {
+                        const origin = models.disk_list_origin(cached, cached.key_tag);
+                        for (cached.entries) |row| {
+                            try list.append(arena, .{
+                                .provider = provider.id,
+                                .id = try arena.dupe(u8, row.id),
+                                .name = try arena.dupe(u8, row.name),
+                                .context_window = if (row.window > 0)
+                                    row.window
+                                else
+                                    model_catalog.WINDOW_DEFAULT,
+                                .efforts = row.efforts,
+                                .default_effort = row.default_effort,
+                                .hidden = row.hidden,
+                                .origin = origin,
+                            });
+                        }
+                        continue;
+                    }
+                    if (scope == .project and is_subscription(provider.id)) continue;
+                    for (provider.models, 0..) |row, row_index| {
+                        for (provider.models[0..row_index]) |prior| {
+                            if (std.mem.eql(u8, prior.id, row.id)) break;
+                        } else try append_provider_model(arena, &list, provider.id, row);
+                    }
+                    continue;
+                }
                 const timeout_ms = @min(
                     models.remaining_budget_ms(budget_end_ns),
                     CATALOG_READ_TIMEOUT_MS,
@@ -4980,14 +5156,26 @@ const Models = struct {
                 }
             }
         } else {
-            try list.appendSlice(arena, builtins);
+            for (builtins) |row| {
+                if (openai_has_cached and std.mem.eql(u8, row.provider, api_catalog.OPENAI_ROUTE)) {
+                    continue;
+                }
+                try list.append(arena, row);
+            }
+            if (openai_has_cached) {
+                try models.append_openai_cached(arena, &list, openai_cached.?, openai_key);
+            }
         }
         if (models.backend_discovery) |cache| {
             const agy_timeout_ms = @min(
                 models.remaining_budget_ms(budget_end_ns),
                 BackendDriver.ANTIGRAVITY_MODELS_TIMEOUT_MS,
             );
-            const backend_rows = try BackendDriver.discovered_models_with_timeout(
+            const disc_mode: BackendDriver.DiscoveryMode = if (use_disk_cache)
+                .non_blocking
+            else
+                .blocking;
+            const backend_rows = try BackendDriver.discovered_models_with_mode(
                 arena,
                 models.io,
                 models.clock,
@@ -4995,20 +5183,17 @@ const Models = struct {
                 models.env,
                 models.backend_overrides,
                 agy_timeout_ms,
+                disc_mode,
             );
+            if (cache.stale_probes) due_refresh.insert(.discovery_probes);
+            if (cache.antigravity_refresh_due) due_refresh.insert(.antigravity);
             var claude_ok: ?bool = null;
             for (backend_rows) |row| {
                 if (std.mem.eql(u8, row.provider, @import("claude.zig").PROVIDER)) {
                     const ready = claude_ok orelse blk: {
-                        const claude_timeout_ms = @min(
-                            models.remaining_budget_ms(budget_end_ns),
-                            provider_check.CLAUDE_STATUS_TIMEOUT_MS,
-                        );
-                        const checked = try claude_backend_ready(
+                        const checked = try models.cached_claude_backend_ready(
                             arena,
-                            models.io,
-                            models.env,
-                            claude_timeout_ms,
+                            budget_end_ns,
                         );
                         claude_ok = checked;
                         break :blk checked;
@@ -5018,38 +5203,146 @@ const Models = struct {
                 try list.append(arena, row);
             }
         }
-        if (try models.codex_catalog_list()) |cached| {
-            const origin = models.codex_origin(cached);
-            for (cached.entries) |entry| {
-                const exists = for (list.items) |prior| {
-                    if (std.mem.eql(u8, prior.provider, codex_catalog.ROUTE) and
-                        std.mem.eql(u8, prior.id, entry.id)) break true;
-                } else false;
-                if (exists) continue;
-                try list.append(arena, .{
-                    .provider = codex_catalog.ROUTE,
-                    .id = try arena.dupe(u8, entry.id),
-                    .name = try arena.dupe(u8, entry.name),
-                    .context_window = if (entry.window > 0)
-                        entry.window
-                    else
-                        model_catalog.WINDOW_DEFAULT,
-                    .efforts = entry.efforts,
-                    .default_effort = entry.default_effort,
-                    .hidden = entry.hidden,
-                    .origin = origin,
-                });
+        if (use_disk_cache) {
+            const cached_codex = try models.codex_catalog_list();
+            const codex_token = models.env.get(api_catalog.Login.codex.key_env()) orelse "";
+            const codex_key_tag = model_catalog.key_tag_of(codex_token);
+            if (model_catalog.refresh_due(
+                cached_codex,
+                models.clock.wall_ms(),
+                codex_key_tag,
+                "",
+                model_catalog.REFRESH_INTERVAL_MS,
+            ) != null) {
+                due_refresh.insert(.openai_codex);
             }
+            if (cached_codex) |cached| {
+                const origin = models.codex_origin(cached);
+                for (cached.entries) |entry| {
+                    const exists = for (list.items) |prior| {
+                        if (std.mem.eql(u8, prior.provider, codex_catalog.ROUTE) and
+                            std.mem.eql(u8, prior.id, entry.id)) break true;
+                    } else false;
+                    if (exists) continue;
+                    try list.append(arena, .{
+                        .provider = codex_catalog.ROUTE,
+                        .id = try arena.dupe(u8, entry.id),
+                        .name = try arena.dupe(u8, entry.name),
+                        .context_window = if (entry.window > 0)
+                            entry.window
+                        else
+                            model_catalog.WINDOW_DEFAULT,
+                        .efforts = entry.efforts,
+                        .default_effort = entry.default_effort,
+                        .hidden = entry.hidden,
+                        .origin = origin,
+                    });
+                }
+            }
+        }
+        models.last_refresh_due = due_refresh;
+        if (scope == .session and use_disk_cache and due_refresh.count() > 0) {
+            models.kick_background_refresh(due_refresh);
         }
         return list.items;
     }
 
-    fn codex_origin(
+    fn cached_claude_backend_ready(
+        models: *Models,
+        arena: std.mem.Allocator,
+        budget_end_ns: u64,
+    ) error{OutOfMemory}!bool {
+        if (models.env.get(CLAUDE_TOKEN_ENV)) |tok| {
+            if (tok.len > 0) return true;
+        }
+        const now = models.clock.monotonic_ns();
+        switch (models.claude_ready_state) {
+            .cached => |entry| {
+                if (now -| entry.at_ns < CLAUDE_READY_TTL_NS) return entry.ready;
+            },
+            .unknown => {},
+        }
+        const claude_timeout_ms = @min(
+            models.remaining_budget_ms(budget_end_ns),
+            provider_check.CLAUDE_STATUS_TIMEOUT_MS,
+        );
+        const checked = try claude_backend_ready(arena, models.io, models.env, claude_timeout_ms);
+        models.claude_ready_state = .{ .cached = .{ .ready = checked, .at_ns = now } };
+        return checked;
+    }
+
+    fn append_openai_cached(
+        models: *const Models,
+        arena: std.mem.Allocator,
+        list: *std.ArrayList(agent_module.Model),
+        cached: *const model_catalog.List,
+        key: []const u8,
+    ) error{OutOfMemory}!void {
+        const origin = models.disk_list_origin(cached, model_catalog.key_tag_of(key));
+        for (cached.entries) |entry| {
+            try list.append(arena, .{
+                .provider = api_catalog.OPENAI_ROUTE,
+                .id = try arena.dupe(u8, entry.id),
+                .name = try arena.dupe(u8, entry.name),
+                .context_window = if (entry.window > 0)
+                    entry.window
+                else
+                    model_catalog.WINDOW_DEFAULT,
+                .efforts = entry.efforts,
+                .default_effort = entry.default_effort,
+                .hidden = entry.hidden,
+                .origin = origin,
+            });
+        }
+    }
+
+    fn plugin_disk_catalog(
+        models: *Models,
+        arena: std.mem.Allocator,
+        provider: plugin.descriptor.Provider,
+        link: provider_hook.Link,
+        due_refresh: *CatalogRefreshSet,
+    ) error{OutOfMemory}!?*const model_catalog.List {
+        if (!model_catalog.route_valid(provider.id)) return null;
+        const config = (try plugin_model_of(arena, provider, "", models.env)) orelse return null;
+        var credential = config.secret;
+        var token_buffer: [@import("../providers/adapter.zig").CREDENTIAL_BYTES_MAX]u8 = undefined;
+        if (provider.credential_strategy == .@"chatgpt-oauth") {
+            if (models.chatgpt) |login| {
+                credential = login.token_now(.{ .secret = credential }, &token_buffer).secret;
+            }
+        }
+        const slot = &models.plugin_catalogs_shown[@backingInt(link.owner.entry)];
+        if (slot.* == null) slot.* = .init(models.gpa);
+        const shown = &slot.*.?;
+        try shown.reload(models.io, models.catalogs_dir, provider.id);
+        const cached = shown.get();
+        const needs_key = config.descriptor.key_env.len > 0 and credential.len == 0 and
+            provider.credential_strategy != .@"claude-subscription" and
+            provider.credential_strategy != .@"codex-oauth";
+        if (!needs_key) {
+            const key_tag = model_catalog.key_tag_of(credential);
+            if (model_catalog.refresh_due(
+                cached,
+                models.clock.wall_ms(),
+                key_tag,
+                "",
+                model_catalog.REFRESH_INTERVAL_MS,
+            ) != null) {
+                due_refresh.insert(.plugins);
+            }
+        }
+        if (cached) |list| {
+            if (list.entries.len > 0) return list;
+        }
+        return null;
+    }
+
+    fn disk_list_origin(
         models: *const Models,
         list: *const model_catalog.List,
+        key_tag: model_catalog.KeyTag,
     ) model_catalog.Origin {
-        const token = models.env.get(api_catalog.Login.codex.key_env()) orelse "";
-        const key_tag = model_catalog.key_tag_of(token);
         const due = model_catalog.refresh_due(
             list,
             models.clock.wall_ms(),
@@ -5060,24 +5353,50 @@ const Models = struct {
         return if (due == null and list.failure == null) .live else .cached;
     }
 
+    fn codex_origin(
+        models: *const Models,
+        list: *const model_catalog.List,
+    ) model_catalog.Origin {
+        const token = models.env.get(api_catalog.Login.codex.key_env()) orelse "";
+        return models.disk_list_origin(list, model_catalog.key_tag_of(token));
+    }
+
     fn vt_catalogs(
         context: *anyopaque,
         arena: std.mem.Allocator,
     ) error{OutOfMemory}![]const agent_module.Catalog {
         const models = from(context);
-        const cached = (try models.codex_catalog_list()) orelse return &.{};
-        const out = try arena.alloc(agent_module.Catalog, 1);
-        const age_ms = models.clock.wall_ms() - cached.fetched_ms;
-        out[0] = .{
-            .provider = codex_catalog.ROUTE,
-            .origin = if (cached.entries.len > 0) models.codex_origin(cached) else .seed,
-            .age_s = if (cached.fetched_ms > 0)
-                @divFloor(@max(age_ms, 0), std.time.ms_per_s)
-            else
-                0,
-            .failure = cached.failure,
+        var out: std.ArrayList(agent_module.Catalog) = .empty;
+        if (try models.codex_catalog_list()) |cached| {
+            const age_ms = models.clock.wall_ms() - cached.fetched_ms;
+            try out.append(arena, .{
+                .provider = codex_catalog.ROUTE,
+                .origin = if (cached.entries.len > 0) models.codex_origin(cached) else .seed,
+                .age_s = if (cached.fetched_ms > 0)
+                    @divFloor(@max(age_ms, 0), std.time.ms_per_s)
+                else
+                    0,
+                .failure = cached.failure,
+            });
+        }
+        if (models.env.get("OPENAI_API_KEY")) |key| if (key.len > 0) {
+            if (try models.openai_catalog_list()) |cached| {
+                const age_ms = models.clock.wall_ms() - cached.fetched_ms;
+                try out.append(arena, .{
+                    .provider = api_catalog.OPENAI_ROUTE,
+                    .origin = if (cached.entries.len > 0)
+                        models.disk_list_origin(cached, model_catalog.key_tag_of(key))
+                    else
+                        .seed,
+                    .age_s = if (cached.fetched_ms > 0)
+                        @divFloor(@max(age_ms, 0), std.time.ms_per_s)
+                    else
+                        0,
+                    .failure = cached.failure,
+                });
+            }
         };
-        return out;
+        return out.items;
     }
 
     fn codex_catalog_list(models: *Models) error{OutOfMemory}!?*const model_catalog.List {
@@ -5090,6 +5409,66 @@ const Models = struct {
         return shown.get();
     }
 
+    fn openai_catalog_list(models: *Models) error{OutOfMemory}!?*const model_catalog.List {
+        if (models.catalogs_dir.len == 0) return null;
+        if (models.openai_catalog_shown == null) {
+            models.openai_catalog_shown = .init(models.gpa);
+        }
+        const shown = &models.openai_catalog_shown.?;
+        try shown.reload(models.io, models.catalogs_dir, api_catalog.OPENAI_ROUTE);
+        return shown.get();
+    }
+
+    fn kick_background_refresh(models: *Models, targets: CatalogRefreshSet) void {
+        if (builtin.is_test or models.fake_only or models.catalogs_dir.len == 0) return;
+        if (models.catalog_busy.load(.acquire)) return;
+        if (models.catalog_thread) |thread| {
+            thread.join();
+            models.catalog_thread = null;
+        }
+        const ctx = models.gpa.create(BackgroundCatalogCtx) catch return;
+        ctx.* = .{ .models = models, .targets = targets };
+        models.catalog_busy.store(true, .release);
+        models.catalog_thread = std.Thread.spawn(.{}, background_catalog_main, .{ctx}) catch |err| {
+            std.log.warn("model catalog: background refresh did not start: {t}", .{err});
+            models.catalog_busy.store(false, .release);
+            models.gpa.destroy(ctx);
+            return;
+        };
+    }
+
+    const BackgroundCatalogCtx = struct {
+        models: *Models,
+        targets: CatalogRefreshSet,
+    };
+
+    fn background_catalog_main(ctx: *BackgroundCatalogCtx) void {
+        const models = ctx.models;
+        const targets = ctx.targets;
+        models.gpa.destroy(ctx);
+        defer models.catalog_busy.store(false, .release);
+        var arena_state: std.heap.ArenaAllocator = .init(models.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var service_http: plugin.service.HttpTransport = .init(arena, models.io);
+        defer service_http.deinit();
+        run_catalog_refresh_all(
+            models.gpa,
+            arena,
+            models.io,
+            models.clock,
+            models.catalogs_dir,
+            models.catalog_cwd,
+            models.env,
+            models.backend_overrides,
+            models.fold_plugins,
+            models.claude_login,
+            models.codex_login,
+            models.chatgpt,
+            service_http.transport(),
+            targets,
+        );
+    }
     fn clear_provider_catalogs(models: *Models) void {
         for (&models.provider_catalogs) |*slot| {
             if (slot.*) |*cache| cache.deinit();
@@ -5189,6 +5568,228 @@ const Models = struct {
         return from(context).selected.items;
     }
 };
+
+const CatalogRefreshTarget = enum {
+    openai,
+    openai_codex,
+    antigravity,
+    discovery_probes,
+    plugins,
+};
+const CatalogRefreshSet = std.EnumSet(CatalogRefreshTarget);
+
+const ClaudeReadyState = union(enum) {
+    unknown,
+    cached: struct {
+        ready: bool,
+        at_ns: u64,
+    },
+};
+
+fn run_catalog_refresh_all(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    catalogs_dir: []const u8,
+    cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    overrides: BackendDriver.BackendOverrides,
+    plugins: ?*plugin.Host,
+    claude_login: ?*ClaudeLogin,
+    codex_login: ?*CodexLogin,
+    chatgpt: ?*ChatgptLogin,
+    transport: ?plugin.service.Transport,
+    targets: CatalogRefreshSet,
+) void {
+    if (catalogs_dir.len == 0) return;
+    const now_ms = clock.wall_ms();
+    const lock_now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+
+    if (targets.contains(.openai)) {
+        const key = env.get("OPENAI_API_KEY") orelse "";
+        if (key.len > 0) {
+            _ = api_catalog.refresh_openai(
+                arena,
+                io,
+                catalogs_dir,
+                transport,
+                key,
+                now_ms,
+                lock_now_ms,
+                .due,
+            ) catch {};
+        }
+    }
+
+    if (targets.contains(.openai_codex)) {
+        const probe_guard = @import("../sandbox/guard.zig").detect(
+            arena,
+            io,
+            @import("../sandbox/guard.zig").Kind.native(),
+        );
+        var probe_cache: backend_descriptor.DiscoveryCache = .init(gpa);
+        defer probe_cache.deinit();
+        probe_cache.store_dir = catalogs_dir;
+        const codex_desc = backend_products.descriptor_for(.codex);
+        const found = probe_cache.discover(
+            io,
+            clock,
+            &probe_guard,
+            .full,
+            codex_desc,
+            env,
+            overrides.codex.path,
+        ) catch null;
+        const cli: codex_catalog.Cli = if (found) |res| switch (res) {
+            .ready => |ready| blk: {
+                const ver = arena.print("{d}.{d}.{d}", .{
+                    ready.version.major,
+                    ready.version.minor,
+                    ready.version.patch,
+                }) catch "";
+                break :blk .{ .ready = .{
+                    .exe_path = ready.exe_path,
+                    .version = ver,
+                    .env = env,
+                    .cwd = if (cwd.len > 0) cwd else ".",
+                } };
+            },
+            .too_old => .{ .unavailable = .too_old },
+            .not_found, .probe_failed => .{ .unavailable = .missing_cli },
+        } else .{ .unavailable = .missing_cli };
+        const token = env.get(api_catalog.Login.codex.key_env()) orelse "";
+        _ = codex_catalog.refresh(arena, io, .{
+            .cli = cli,
+            .token = token,
+            .transport = transport,
+        }, .{
+            .dir = catalogs_dir,
+            .now_ms = now_ms,
+            .lock_now_ms = lock_now_ms,
+            .mode = .due,
+        }) catch {};
+    }
+
+    if (targets.contains(.plugins)) {
+        if (plugins) |host| {
+            if (transport) |http| {
+                for (host.registry.entries, 0..) |entry, index| {
+                    if (entry.descriptor != .provider) continue;
+                    const provider = entry.descriptor.provider;
+                    if (provider.wire == .custom or provider.models_origin == null) continue;
+                    if (!model_catalog.route_valid(provider.id)) continue;
+                    const link = host.provider_link(index);
+                    if (!host.provider_available(link.owner)) continue;
+                    const config = (plugin_model_of(arena, provider, "", env) catch continue) orelse
+                        continue;
+                    var credential = config.secret;
+                    if (credential.len == 0 and provider.credential_strategy == .@"claude-subscription") {
+                        if (claude_login) |login| {
+                            if (login.read(arena) catch null) |res| switch (res) {
+                                .token => |tok| credential = tok,
+                                .failure => {},
+                            };
+                        }
+                    }
+                    if (credential.len == 0 and provider.credential_strategy == .@"codex-oauth") {
+                        if (codex_login) |login| switch (login.read(arena) catch continue) {
+                            .token => |tok| credential = tok,
+                            .failure => {},
+                        };
+                    }
+                    var token_buffer: [@import("../providers/adapter.zig").CREDENTIAL_BYTES_MAX]u8 =
+                        undefined;
+                    if (provider.credential_strategy == .@"chatgpt-oauth") {
+                        if (chatgpt) |login| {
+                            credential = login.token_now(.{ .secret = credential }, &token_buffer).secret;
+                        }
+                    }
+                    if (config.descriptor.key_env.len > 0 and credential.len == 0) continue;
+                    const prior = model_catalog.read(arena, io, catalogs_dir, provider.id) catch null;
+                    const prior_list: ?*const model_catalog.List = if (prior) |*p| &p.list else null;
+                    if (model_catalog.refresh_due(
+                        prior_list,
+                        now_ms,
+                        model_catalog.key_tag_of(credential),
+                        "",
+                        model_catalog.REFRESH_INTERVAL_MS,
+                    ) == null) continue;
+                    const fetched = provider_catalog.read_with_timeout(
+                        arena,
+                        link,
+                        http,
+                        provider,
+                        credential,
+                        Models.CATALOG_READ_TIMEOUT_MS,
+                    ) catch {
+                        provider_catalog.save_disk_cache(
+                            arena,
+                            io,
+                            catalogs_dir,
+                            provider.id,
+                            credential,
+                            null,
+                            .http_status,
+                            now_ms,
+                            lock_now_ms,
+                        ) catch {};
+                        continue;
+                    };
+                    provider_catalog.save_disk_cache(
+                        arena,
+                        io,
+                        catalogs_dir,
+                        provider.id,
+                        credential,
+                        fetched,
+                        null,
+                        now_ms,
+                        lock_now_ms,
+                    ) catch {};
+                }
+            }
+        }
+    }
+
+    if (targets.contains(.discovery_probes) or targets.contains(.antigravity)) {
+        const probe_guard = @import("../sandbox/guard.zig").detect(
+            arena,
+            io,
+            @import("../sandbox/guard.zig").Kind.native(),
+        );
+        var refresh_cache: backend_descriptor.DiscoveryCache = .init(gpa);
+        defer refresh_cache.deinit();
+        refresh_cache.store_dir = catalogs_dir;
+        if (targets.contains(.discovery_probes)) refresh_cache.stored_skip = true;
+        for ([_]backend_products.ProductId{ .@"claude-code", .antigravity, .codex }) |id| {
+            const desc = backend_products.descriptor_for(id);
+            const cfg = overrides.for_id(id);
+            const found = refresh_cache.discover(
+                io,
+                clock,
+                &probe_guard,
+                .full,
+                desc,
+                env,
+                cfg.path,
+            ) catch continue;
+            if (id == .antigravity and targets.contains(.antigravity)) {
+                switch (found) {
+                    .ready => |ready| BackendDriver.refresh_antigravity_models_cache(
+                        io,
+                        clock,
+                        &refresh_cache,
+                        ready.exe_path,
+                        env,
+                        BackendDriver.ANTIGRAVITY_MODELS_TIMEOUT_MS,
+                    ) catch {},
+                    .not_found, .too_old, .probe_failed => {},
+                }
+            }
+        }
+    }
+}
 
 /// The session's MCP servers and their tool set. reload_settings{} starts the servers again
 /// at the next turn's start (`restart`): the set keeps its place, and its new generation tells

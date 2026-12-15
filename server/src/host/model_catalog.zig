@@ -3,6 +3,7 @@
 //! live runner) does not start a read or a cold runner again.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("host.zig");
 const methods = @import("../wire/methods.zig");
 const runner = @import("../runner/process.zig");
@@ -11,7 +12,8 @@ const protocol = @import("../wire/protocol.zig");
 
 /// How long the host serves a project's list without a new read.
 pub const CACHE_TTL_NS: u64 = 5 * std.time.ns_per_min;
-
+pub const READ_SLOT: u16 = 0;
+pub const REFRESH_SLOT: u16 = 1;
 /// The encoded `model/list` result of one project and the monotonic time of its read.
 pub const Cached = struct {
     project: u32,
@@ -35,10 +37,17 @@ pub const Job = struct {
     project: u32,
     options: runner.ProjectModels,
     result: ?[]const u8 = null,
+    needs_refresh: bool = false,
     /// More clients of the same project; touched on the loop only. Owned by the host's gpa.
     waiters: std.ArrayList(Waiter) = .empty,
     /// A change came during the read: its list is replied but not kept.
     stale: bool = false,
+};
+
+pub const RefreshJob = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    options: runner.ProjectModels,
 };
 
 /// What `submit` did: `busy` when a read of another project runs, and nothing was replied.
@@ -81,9 +90,9 @@ pub fn submit(h: *host.Host, ref: host.Ref, id: []const u8, project: u32) Admit 
     h.pool.submit(.{
         .run = read,
         .context = &h.catalog_job.?,
-        .token = host.token(.model_catalog, 0, 0, 0),
+        .token = host.token(.model_catalog, READ_SLOT, 0, 0),
     }) catch {
-        release(h);
+        release_read(h);
         host.reply_overloaded(h, ref, id, "cannot queue model catalog read");
     };
     return .taken;
@@ -152,19 +161,47 @@ pub fn deinit_cache(h: *host.Host) void {
 fn read(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
     const arena = job.arena.allocator();
-    const models = runner.project_models(arena, job.io, job.options) catch return;
+    const res = runner.project_models_checked(arena, job.io, job.options) catch return;
     var out: std.Io.Writer.Allocating = .init(arena);
-    codec.encode(&out.writer, protocol.ModelListResult{ .models = models }) catch return;
+    codec.encode(&out.writer, protocol.ModelListResult{ .models = res.models }) catch return;
     job.result = out.written();
+    job.needs_refresh = res.refresh_due;
+}
+
+fn run_refresh(context: *anyopaque) void {
+    const job: *RefreshJob = @ptrCast(@alignCast(context));
+    runner.refresh_project_catalogs(job.gpa, job.io, job.options);
 }
 
 pub fn complete(h: *host.Host) void {
     const job = if (h.catalog_job) |*entry| entry else return;
-    defer release(h);
+    const should_refresh = job.needs_refresh and !job.stale and !builtin.is_test;
+    const refresh_options = job.options;
+    defer release_read(h);
     if (job.result) |result| if (!job.stale) remember(h, job.project, result) catch |err|
         std.log.warn("model catalog: the list was not kept: {t}", .{err});
     answer(h, job.client, job.id, job.result);
     for (job.waiters.items) |waiter| answer(h, waiter.client, waiter.id, job.result);
+    if (should_refresh and h.catalog_refresh_job == null) {
+        h.catalog_refresh_job = .{
+            .gpa = h.gpa,
+            .io = h.io,
+            .options = refresh_options,
+        };
+        h.pool.submit(.{
+            .run = run_refresh,
+            .context = &h.catalog_refresh_job.?,
+            .token = host.token(.model_catalog, REFRESH_SLOT, 0, 0),
+        }) catch {
+            h.catalog_refresh_job = null;
+        };
+    }
+}
+
+pub fn complete_refresh(h: *host.Host) void {
+    h.catalog_refresh_job = null;
+    // Drop the host's in-memory cache so the next `model/list` reads the refreshed disk catalogs.
+    forget(h);
 }
 
 fn answer(h: *host.Host, ref: host.Ref, id: []const u8, result: ?[]const u8) void {
@@ -177,12 +214,17 @@ fn answer(h: *host.Host, ref: host.Ref, id: []const u8, result: ?[]const u8) voi
     host.flush(h, ref.slot);
 }
 
-/// On shutdown the pool has stopped, including jobs that did not begin.
-pub fn release(h: *host.Host) void {
+fn release_read(h: *host.Host) void {
     if (h.catalog_job) |*job| {
         for (job.waiters.items) |waiter| h.gpa.free(waiter.id);
         job.waiters.deinit(h.gpa);
         job.arena.deinit();
     }
     h.catalog_job = null;
+}
+
+/// On shutdown the pool has stopped, including jobs that did not begin.
+pub fn release(h: *host.Host) void {
+    release_read(h);
+    h.catalog_refresh_job = null;
 }

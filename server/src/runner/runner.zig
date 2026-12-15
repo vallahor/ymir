@@ -327,6 +327,8 @@ codex_login: ?*CodexLogin = null,
 key_check: ?provider_check.Transport = null,
 /// Shared model catalog folder; empty skips catalog cache persistence.
 catalogs_dir: []const u8 = "",
+/// Cached `claude auth status --json` for `x-ymir/providers/list` (5-minute TTL).
+claude_status_cache: ClaudeStatusCache = .{},
 usage_reader: ?UsageCache.Reader = null,
 usage_cache: UsageCache = .empty,
 summary_limit_caches: [SUMMARY_LIMIT_CACHES_MAX]ProviderLimitCache = @splat(.{}),
@@ -358,6 +360,50 @@ const ProviderLimitCache = struct {
         return slot.provider_buf[0..slot.provider_len];
     }
 };
+
+const CLAUDE_STATUS_TTL_NS: u64 = 5 * std.time.ns_per_min;
+
+const ClaudeStatusCache = struct {
+    state: enum { empty, cached } = .empty,
+    at_ns: u64 = 0,
+    known: bool = false,
+    logged_in: bool = false,
+    method_buf: [64]u8 = undefined,
+    method_len: u8 = 0,
+    email_buf: [160]u8 = undefined,
+    email_len: u8 = 0,
+    plan_buf: [64]u8 = undefined,
+    plan_len: u8 = 0,
+
+    fn get(self: *const ClaudeStatusCache, now_ns: u64) ?protocol.XClaudeLogin {
+        if (self.state != .cached) return null;
+        if (now_ns -| self.at_ns >= CLAUDE_STATUS_TTL_NS) return null;
+        return .{
+            .known = self.known,
+            .logged_in = self.logged_in,
+            .method = self.method_buf[0..self.method_len],
+            .email = self.email_buf[0..self.email_len],
+            .plan = self.plan_buf[0..self.plan_len],
+        };
+    }
+
+    fn put(self: *ClaudeStatusCache, now_ns: u64, status: protocol.XClaudeLogin) void {
+        self.state = .cached;
+        self.at_ns = now_ns;
+        self.known = status.known;
+        self.logged_in = status.logged_in;
+        self.method_len = copy_clipped(&self.method_buf, status.method);
+        self.email_len = copy_clipped(&self.email_buf, status.email);
+        self.plan_len = copy_clipped(&self.plan_buf, status.plan);
+    }
+
+    fn copy_clipped(buf: []u8, src: []const u8) u8 {
+        const n = @min(buf.len, src.len);
+        @memcpy(buf[0..n], src[0..n]);
+        return @intCast(n);
+    }
+};
+
 /// The longest session id (`[A-Za-z0-9_-]`).
 pub const SESSION_ID_BYTES_MAX = 128;
 /// session.db settings rows of the runner itself: the working folder and the project root,
@@ -9598,7 +9644,18 @@ fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
     try runner.signin_sync(arena);
     var list = try providers_of(arena, runner.provider_sources(keys));
-    list.claude = try provider_check.claude_status(arena, runner.io, keys.shell);
+    const now_ns = runner.clock.monotonic_ns();
+    if (!@import("builtin").is_test) {
+        if (runner.claude_status_cache.get(now_ns)) |cached| {
+            list.claude = cached;
+        } else {
+            const fresh = try provider_check.claude_status(arena, runner.io, keys.shell);
+            runner.claude_status_cache.put(now_ns, fresh);
+            list.claude = fresh;
+        }
+    } else {
+        list.claude = try provider_check.claude_status(arena, runner.io, keys.shell);
+    }
     try runner.reply(message.id, list);
 }
 
@@ -9675,25 +9732,37 @@ pub fn provider_models_get(
     if (try api_catalog.fetch(arena, sources.transport, url, key, headers)) |body| {
         listed = try api_catalog.parse(arena, provider, body);
     }
-    if (login == .codex and sources.catalogs_dir.len > 0) {
+    if (sources.catalogs_dir.len > 0) {
         if (sources.io) |io| {
-            const entries = try arena.alloc(model_catalog.Entry, listed.len);
-            for (listed, entries) |model, *entry| entry.* = .{
-                .id = model.id,
-                .name = model.name,
-                .window = model.window,
-            };
             const lock_now = std.Io.Clock.real.now(io).toMilliseconds();
             const now_ms = if (sources.clock) |clock| clock.wall_ms() else lock_now;
-            _ = try codex_catalog.save_http_entries(
-                arena,
-                io,
-                sources.catalogs_dir,
-                key,
-                entries,
-                now_ms,
-                lock_now,
-            );
+            if (login == .codex) {
+                const entries = try arena.alloc(model_catalog.Entry, listed.len);
+                for (listed, entries) |model, *entry| entry.* = .{
+                    .id = model.id,
+                    .name = model.name,
+                    .window = model.window,
+                };
+                _ = try codex_catalog.save_http_entries(
+                    arena,
+                    io,
+                    sources.catalogs_dir,
+                    key,
+                    entries,
+                    now_ms,
+                    lock_now,
+                );
+            } else if (std.mem.eql(u8, provider, api_catalog.OPENAI_ROUTE)) {
+                _ = try api_catalog.save_openai_entries(
+                    arena,
+                    io,
+                    sources.catalogs_dir,
+                    key,
+                    listed,
+                    now_ms,
+                    lock_now,
+                );
+            }
         }
     }
     var message: []const u8 = "";

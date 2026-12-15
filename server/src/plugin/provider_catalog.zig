@@ -5,8 +5,8 @@ const hook = @import("provider_hook.zig");
 const service = @import("service.zig");
 const adapter = @import("../providers/adapter.zig");
 const anthropic = @import("../providers/anthropic.zig");
+const model_catalog = @import("../catalog/model_catalog.zig");
 const Allocator = std.mem.Allocator;
-
 /// A plugin's model list body has the bound of every service response, as the server's own
 /// list (src/plugin_service/service.odin:17-18 of the reference: 1 MiB).
 const BODY_BYTES_MAX = service.BODY_BYTES_MAX;
@@ -73,7 +73,9 @@ pub fn read_with_timeout(
         } else if (credential.len > 0) {
             list.appendAssumeCapacity(.{ .name = "x-api-key", .value = credential });
         }
-    } else if (provider.credential_strategy == .@"codex-oauth") {
+    } else if (provider.credential_strategy == .@"codex-oauth" or
+        std.mem.eql(u8, provider.id, descriptor.CODEX_ID))
+    {
         list.appendAssumeCapacity(.{ .name = "OpenAI-Beta", .value = "responses=experimental" });
         list.appendAssumeCapacity(.{ .name = "originator", .value = "ymir" });
         const account = try adapter.account_of(arena, credential);
@@ -233,6 +235,63 @@ pub const Cache = struct {
         }
     };
 };
+
+/// Persists a plugin provider's model rows into `<dir>/<route>.json` under its route lock.
+/// When `rows` is null, preserves any prior cached entries and records `failure`.
+pub fn save_disk_cache(
+    arena: Allocator,
+    io: std.Io,
+    dir: []const u8,
+    route: []const u8,
+    credential: []const u8,
+    rows: ?[]const descriptor.Model,
+    failure: ?model_catalog.Failure,
+    now_ms: i64,
+    lock_now_ms: i64,
+) Allocator.Error!void {
+    if (dir.len == 0 or !model_catalog.route_valid(route)) return;
+    model_catalog.make_dir(io, dir) catch return;
+    if (!model_catalog.lock(io, dir, route, lock_now_ms)) return;
+    defer model_catalog.unlock(io, dir, route);
+    const key_tag = model_catalog.key_tag_of(credential);
+    const prior = try model_catalog.read(arena, io, dir, route);
+    const prior_list: ?*const model_catalog.List = if (prior) |*found| &found.list else null;
+    var list: model_catalog.List = if (rows) |fresh| blk: {
+        const entries = try arena.alloc(model_catalog.Entry, fresh.len);
+        for (fresh, entries) |row, *entry| entry.* = .{
+            .id = row.id,
+            .name = row.name,
+            .window = row.window,
+        };
+        break :blk .{
+            .route = route,
+            .source = .plugin_hook,
+            .origin = .live,
+            .fetched_ms = now_ms,
+            .version = "",
+            .key_tag = key_tag,
+            .entries = entries,
+        };
+    } else blk: {
+        var kept: model_catalog.List = if (prior_list) |found| found.* else .{
+            .route = route,
+            .source = .plugin_hook,
+            .origin = .cached,
+            .fetched_ms = 0,
+            .key_tag = key_tag,
+            .entries = &.{},
+        };
+        kept.failure = failure orelse .http_status;
+        kept.failed_ms = now_ms;
+        break :blk kept;
+    };
+    model_catalog.write(io, arena, dir, &list) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NameTooLong, error.WriteFailed => {
+            std.log.warn("model catalog: {s} list not written: {t}", .{ route, err });
+        },
+    };
+}
 
 /// A model list reply: 8 models and a pad of `x` up to exactly `bytes`.
 fn codex_list(arena: Allocator, bytes: usize) Allocator.Error![]const u8 {

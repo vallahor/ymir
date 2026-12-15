@@ -61,7 +61,7 @@ const FileLock = @import("../platform/file_lock.zig");
 const paths = @import("../platform/paths.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
 const claude_catalog = @import("claude_catalog.zig");
-
+const codex_catalog = @import("codex_catalog.zig");
 pub const ANTIGRAVITY_PROVIDER = products.ANTIGRAVITY_ID;
 pub const ANTIGRAVITY_WINDOW: i64 = products.ANTIGRAVITY.window_default;
 pub const CODEX_PROVIDER = products.CODEX_ID;
@@ -121,8 +121,11 @@ const AntigravityEffort = enum { low, medium, high, xhigh };
 const ANTIGRAVITY_MODELS_MAX = 64;
 pub const ANTIGRAVITY_MODELS_TIMEOUT_MS: u32 = 5_000;
 
+pub const DiscoveryMode = enum { blocking, non_blocking };
+
 /// The `agy models` rows, read once per cache (or from its store); the fixed table when the
-/// read gives no row.
+/// read gives no row. Under `.non_blocking`, never spawns `agy models`: serves fresh or stale
+/// stored text immediately and sets `cache.antigravity_refresh_due` when refresh is needed.
 fn antigravity_models(
     arena: Allocator,
     io: std.Io,
@@ -131,29 +134,59 @@ fn antigravity_models(
     exe: []const u8,
     environ: *const std.process.Environ.Map,
     timeout_ms: u32,
+    mode: DiscoveryMode,
 ) Allocator.Error![]const agent_module.Model {
     if (cache.antigravity_models == null) {
-        cache.antigravity_models = try cache.stored_models(io, clock, exe);
+        switch (mode) {
+            .blocking => {
+                cache.antigravity_models = try cache.stored_models(io, clock, exe);
+            },
+            .non_blocking => switch (try cache.stored_models_state(io, clock, exe)) {
+                .fresh => |bytes| cache.antigravity_models = bytes,
+                .stale => |bytes| {
+                    cache.antigravity_models = bytes;
+                    cache.antigravity_refresh_due = true;
+                },
+                .missing => {
+                    cache.antigravity_refresh_due = true;
+                    return &ANTIGRAVITY_MODELS;
+                },
+            },
+        }
     }
     if (cache.antigravity_models == null) {
         if (timeout_ms == 0) return &ANTIGRAVITY_MODELS;
-        var memory: std.heap.ArenaAllocator = .init(cache.gpa);
-        defer memory.deinit();
-        const text = backend.usage.list_models(
-            memory.allocator(),
-            io,
-            exe,
-            environ,
-            timeout_ms,
-        ) catch "";
-        cache.antigravity_models = try cache.gpa.dupe(u8, text);
-        if (text.len > 0) cache.store_models(io, clock, exe, text);
+        try refresh_antigravity_models_cache(io, clock, cache, exe, environ, timeout_ms);
     }
     const rows = try antigravity_rows(arena, cache.antigravity_models.?);
     if (rows.len == 0) return &ANTIGRAVITY_MODELS;
     return rows;
 }
 
+/// Runs `agy models` and writes the disk cache. Called on background refresh threads (or in
+/// `.blocking` discovery mode).
+pub fn refresh_antigravity_models_cache(
+    io: std.Io,
+    clock: Clock,
+    cache: *descriptor.DiscoveryCache,
+    exe: []const u8,
+    environ: *const std.process.Environ.Map,
+    timeout_ms: u32,
+) Allocator.Error!void {
+    var memory: std.heap.ArenaAllocator = .init(cache.gpa);
+    defer memory.deinit();
+    const text = backend.usage.list_models(
+        memory.allocator(),
+        io,
+        exe,
+        environ,
+        timeout_ms,
+    ) catch "";
+    const copy = try cache.gpa.dupe(u8, text);
+    if (cache.antigravity_models) |old| cache.gpa.free(old);
+    cache.antigravity_models = copy;
+    if (text.len > 0) cache.store_models(io, clock, exe, text);
+}
 /// Parses `<id>\t<name>` lines: the effort suffix leaves the id and the name, and one row
 /// stays per model, in the listed order.
 fn antigravity_rows(arena: Allocator, text: []const u8) Allocator.Error![]agent_module.Model {
@@ -287,15 +320,54 @@ pub fn discovered_models_with_timeout(
     overrides: BackendOverrides,
     antigravity_timeout_ms: u32,
 ) Allocator.Error![]const agent_module.Model {
+    return discovered_models_with_mode(
+        arena,
+        io,
+        clock,
+        cache,
+        environ,
+        overrides,
+        antigravity_timeout_ms,
+        .blocking,
+    );
+}
+
+pub fn discovered_models_with_mode(
+    arena: Allocator,
+    io: std.Io,
+    clock: Clock,
+    cache: *descriptor.DiscoveryCache,
+    environ: *const std.process.Environ.Map,
+    overrides: BackendOverrides,
+    antigravity_timeout_ms: u32,
+    mode: DiscoveryMode,
+) Allocator.Error![]const agent_module.Model {
     const probe_guard = guard_module.detect(arena, io, guard_module.Kind.native());
+    const policy: descriptor.DiscoveryCache.DiscoverPolicy = switch (mode) {
+        .blocking => .blocking,
+        .non_blocking => .prefer_cached,
+    };
     var list: std.ArrayList(agent_module.Model) = .empty;
     for ([_]products.ProductId{ .@"claude-code", .antigravity, .codex }) |id| {
         const desc = products.descriptor_for(id);
         const cfg = overrides.for_id(id);
-        const found = try cache.discover(io, clock, &probe_guard, .full, desc, environ, cfg.path);
+        const found = try cache.discover_with_policy(
+            io,
+            clock,
+            &probe_guard,
+            .full,
+            desc,
+            environ,
+            cfg.path,
+            policy,
+        );
         switch (found) {
             .ready => |ready| switch (id) {
-                .@"claude-code", .codex => try list.appendSlice(arena, models_for(id)),
+                .@"claude-code" => try list.appendSlice(arena, models_for(id)),
+                .codex => try list.appendSlice(
+                    arena,
+                    try codex_discovered_models(arena, io, clock, cache.store_dir),
+                ),
                 .antigravity => try list.appendSlice(
                     arena,
                     try antigravity_models(
@@ -306,6 +378,7 @@ pub fn discovered_models_with_timeout(
                         ready.exe_path,
                         environ,
                         antigravity_timeout_ms,
+                        mode,
                     ),
                 ),
             },
@@ -315,6 +388,31 @@ pub fn discovered_models_with_timeout(
     return list.items;
 }
 
+/// Returns cached Codex CLI models (`codex/<id>`) from `store_dir/openai-codex.json` when
+/// available; falls back to the static `CODEX_MODELS` seed when no cache exists yet.
+fn codex_discovered_models(
+    arena: Allocator,
+    io: std.Io,
+    clock: Clock,
+    store_dir: []const u8,
+) Allocator.Error![]const agent_module.Model {
+    if (store_dir.len == 0) return &CODEX_MODELS;
+    const cached = (try model_catalog.read(arena, io, store_dir, codex_catalog.ROUTE)) orelse
+        return &CODEX_MODELS;
+    if (cached.list.entries.len == 0) return &CODEX_MODELS;
+    const due = model_catalog.refresh_due(
+        &cached.list,
+        clock.wall_ms(),
+        cached.list.key_tag,
+        "",
+        model_catalog.REFRESH_INTERVAL_MS,
+    );
+    const origin: model_catalog.Origin = if (due == null and cached.list.failure == null)
+        .live
+    else
+        .cached;
+    return catalog_models_for(arena, CODEX_PROVIDER, &cached.list, origin, CODEX_WINDOW);
+}
 /// Test callback signature allowing deterministic codemode execution without a full harness.
 pub const TestCodemodeFn = *const fn (
     ctx: ?*anyopaque,
@@ -1377,7 +1475,17 @@ fn vt_models(
     self.catalog_kick_locked(list);
     const shown = list orelse return models_for(self.config.product);
     if (shown.entries.len == 0) return models_for(self.config.product);
-    return catalog_models(arena, shown, self.catalog_origin(shown));
+    const default_window: u32 = switch (self.config.product) {
+        .codex => @intCast(CODEX_WINDOW),
+        .@"claude-code", .antigravity => model_catalog.WINDOW_DEFAULT,
+    };
+    return catalog_models_for(
+        arena,
+        self.catalog_provider(),
+        shown,
+        self.catalog_origin(shown),
+        default_window,
+    );
 }
 
 fn catalog_origin(
@@ -1404,10 +1512,11 @@ fn vt_catalogs(
     defer self.catalog_mu.unlock(self.io);
     const list = try self.catalog_list_locked();
     const out = try arena.alloc(agent_module.Catalog, 1);
+    const provider = self.catalog_provider();
     if (list) |shown| {
         const age_ms = self.clock.wall_ms() - shown.fetched_ms;
         out[0] = .{
-            .provider = claude_catalog.ROUTE,
+            .provider = provider,
             .origin = if (shown.entries.len > 0) self.catalog_origin(shown) else .seed,
             .age_s = if (shown.fetched_ms > 0)
                 @divFloor(@max(age_ms, 0), std.time.ms_per_s)
@@ -1417,7 +1526,7 @@ fn vt_catalogs(
         };
     } else {
         out[0] = .{
-            .provider = claude_catalog.ROUTE,
+            .provider = provider,
             .origin = .seed,
             .age_s = 0,
             .failure = null,
@@ -1434,12 +1543,13 @@ fn vt_usable(
     const self = from(context);
     return switch (self.config.product) {
         .@"claude-code" => claude_catalog.usable(model),
-        .antigravity, .codex => agent_module.listed(models_for(self.config.product), model),
+        .codex => codex_catalog.usable(model),
+        .antigravity => agent_module.listed(models_for(self.config.product), model),
     };
 }
 
 // ---------------------------------------------------------------------------
-// Model catalog (Claude Code): the list of the cache file, refreshed in the background.
+// Model catalog (Claude Code and Codex): the list of the cache file, refreshed in the background.
 // ---------------------------------------------------------------------------
 
 /// The ids that get the unlisted warning in one session at most.
@@ -1448,14 +1558,35 @@ const CATALOG_WARNED_MAX = 64;
 fn catalog_enabled(self: *const BackendDriver) bool {
     if (self.config.catalogs_dir.len == 0) return false;
     return switch (self.config.product) {
-        .@"claude-code" => true,
-        .antigravity, .codex => false,
+        .@"claude-code", .codex => true,
+        .antigravity => false,
+    };
+}
+
+fn catalog_route(self: *const BackendDriver) []const u8 {
+    return switch (self.config.product) {
+        .@"claude-code" => claude_catalog.ROUTE,
+        .codex => codex_catalog.ROUTE,
+        .antigravity => ANTIGRAVITY_PROVIDER,
+    };
+}
+
+fn catalog_provider(self: *const BackendDriver) []const u8 {
+    return switch (self.config.product) {
+        .@"claude-code" => claude_catalog.ROUTE,
+        .codex => CODEX_PROVIDER,
+        .antigravity => ANTIGRAVITY_PROVIDER,
     };
 }
 
 fn catalog_key_tag(self: *const BackendDriver) model_catalog.KeyTag {
-    const token = self.config.oauth_token orelse "";
-    return model_catalog.key_tag_of(std.mem.trim(u8, token, " \t\r\n"));
+    return switch (self.config.product) {
+        .@"claude-code" => blk: {
+            const token = self.config.oauth_token orelse "";
+            break :blk model_catalog.key_tag_of(std.mem.trim(u8, token, " \t\r\n"));
+        },
+        .codex, .antigravity => model_catalog.key_tag_of(""),
+    };
 }
 
 /// The list of the cache file, read again when the file changed; null: no file.
@@ -1463,10 +1594,9 @@ fn catalog_list_locked(self: *BackendDriver) Allocator.Error!?*const model_catal
     assert(self.catalog_enabled());
     if (self.catalog_shown == null) self.catalog_shown = .init(self.gpa);
     const shown = &self.catalog_shown.?;
-    try shown.reload(self.io, self.config.catalogs_dir, claude_catalog.ROUTE);
+    try shown.reload(self.io, self.config.catalogs_dir, self.catalog_route());
     return shown.get();
 }
-
 /// Starts the background refresh when the list is due and no refresh runs. `model/list`
 /// never waits for it: the next `model/list` shows the new list.
 fn catalog_kick_locked(self: *BackendDriver, list: ?*const model_catalog.List) void {
@@ -1547,53 +1677,85 @@ pub fn refresh_catalog(
             .not_found, .probe_failed => CatalogFound{ .unavailable = .missing_cli },
         };
     };
-    const cli: claude_catalog.Cli = switch (found) {
-        .unavailable => |why| .{ .unavailable = why },
-        .ready => |ready| cli: {
-            const extra = try products.claude_extra_env(arena, self.config.oauth_token);
-            const tmp = env_map.get("TMPDIR") orelse env_map.get("TEMP") orelse
-                env_map.get("TMP") orelse "";
-            const entries = try child_module.build_env(
-                arena,
-                &env_map,
-                self.desc,
-                if (tmp.len > 0) tmp else "/tmp",
-                extra,
-            );
-            const child_env = try arena.create(std.process.Environ.Map);
-            child_env.* = .init(arena);
-            for (entries) |entry| {
-                const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
-                if (std.process.Environ.Map.validateKeyForPut(key)) {
-                    try child_env.put(key, value);
-                }
-            }
-            const home = if (self.config.home.len > 0)
-                self.config.home
-            else
-                env_map.get("HOME") orelse "";
-            const account_home = paths.account_home(arena) catch "";
-            break :cli .{ .ready = .{
-                .exe_path = ready.exe_path,
-                .version = ready.version,
-                .env = child_env,
-                .sandbox = .{
-                    .home = home,
-                    .account_home = account_home,
-                    .project = self.config.cwd,
-                    .ymir_home = self.config.ymir_home,
-                    .temp_base = tmp,
+    switch (self.config.product) {
+        .@"claude-code" => {
+            const cli: claude_catalog.Cli = switch (found) {
+                .unavailable => |why| .{ .unavailable = why },
+                .ready => |ready| cli: {
+                    const extra = try products.claude_extra_env(arena, self.config.oauth_token);
+                    const tmp = env_map.get("TMPDIR") orelse env_map.get("TEMP") orelse
+                        env_map.get("TMP") orelse "";
+                    const entries = try child_module.build_env(
+                        arena,
+                        &env_map,
+                        self.desc,
+                        if (tmp.len > 0) tmp else "/tmp",
+                        extra,
+                    );
+                    const child_env = try arena.create(std.process.Environ.Map);
+                    child_env.* = .init(arena);
+                    for (entries) |entry| {
+                        const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+                        if (std.process.Environ.Map.validateKeyForPut(key)) {
+                            try child_env.put(key, value);
+                        }
+                    }
+                    const home = if (self.config.home.len > 0)
+                        self.config.home
+                    else
+                        env_map.get("HOME") orelse "";
+                    const account_home = paths.account_home(arena) catch "";
+                    break :cli .{ .ready = .{
+                        .exe_path = ready.exe_path,
+                        .version = ready.version,
+                        .env = child_env,
+                        .sandbox = .{
+                            .home = home,
+                            .account_home = account_home,
+                            .project = self.config.cwd,
+                            .ymir_home = self.config.ymir_home,
+                            .temp_base = tmp,
+                        },
+                    } };
                 },
-            } };
+            };
+            return claude_catalog.refresh(arena, self.io, guard, cli, .{
+                .dir = self.config.catalogs_dir,
+                .key_tag = self.catalog_key_tag(),
+                .now_ms = self.clock.wall_ms(),
+                .lock_now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
+                .mode = mode,
+            });
         },
-    };
-    return claude_catalog.refresh(arena, self.io, guard, cli, .{
-        .dir = self.config.catalogs_dir,
-        .key_tag = self.catalog_key_tag(),
-        .now_ms = self.clock.wall_ms(),
-        .lock_now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
-        .mode = mode,
-    });
+        .codex => {
+            const cli: codex_catalog.Cli = switch (found) {
+                .unavailable => |why| .{ .unavailable = why },
+                .ready => |ready| .{ .ready = .{
+                    .exe_path = ready.exe_path,
+                    .version = ready.version,
+                    .env = &env_map,
+                    .cwd = self.config.cwd,
+                } },
+            };
+            const codex_mode: codex_catalog.RefreshMode = switch (mode) {
+                .due => .due,
+                .now => .now,
+            };
+            const outcome = try codex_catalog.refresh(arena, self.io, .{ .cli = cli }, .{
+                .dir = self.config.catalogs_dir,
+                .now_ms = self.clock.wall_ms(),
+                .lock_now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
+                .mode = codex_mode,
+            });
+            return switch (outcome) {
+                .fresh => .fresh,
+                .refreshed => .refreshed,
+                .failed => .failed,
+                .locked => .locked,
+            };
+        },
+        .antigravity => unreachable,
+    }
 }
 
 const CatalogFound = union(enum) {
@@ -1633,7 +1795,7 @@ fn catalog_warn_locked(self: *BackendDriver, bare: []const u8) Allocator.Error!v
     const text = try model_catalog.unlisted_warning(
         arena_state.allocator(),
         bare,
-        claude_catalog.ROUTE,
+        self.catalog_provider(),
         shown,
         self.clock.wall_ms(),
     );
@@ -1643,17 +1805,19 @@ fn catalog_warn_locked(self: *BackendDriver, bare: []const u8) Allocator.Error!v
     try self.push_warning_locked(text);
 }
 
-/// The rows of the route's list as `model/list` shows them.
-fn catalog_models(
+/// The rows of a route's list as `model/list` shows them.
+fn catalog_models_for(
     arena: Allocator,
+    provider: []const u8,
     list: *const model_catalog.List,
     origin: model_catalog.Origin,
+    default_window: u32,
 ) Allocator.Error![]const agent_module.Model {
     const rows = try arena.alloc(agent_module.Model, list.entries.len);
     for (list.entries, rows) |entry, *row| {
-        const window = if (entry.window > 0) entry.window else model_catalog.WINDOW_DEFAULT;
+        const window = if (entry.window > 0) entry.window else default_window;
         row.* = .{
-            .provider = claude_catalog.ROUTE,
+            .provider = provider,
             .id = try arena.dupe(u8, entry.id),
             .name = try arena.dupe(u8, entry.name),
             .context_window = window,

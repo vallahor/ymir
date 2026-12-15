@@ -815,6 +815,34 @@ pub const DiscoveryCache = struct {
     stored_ttl_ms: i64 = STORED_TTL_MS,
     /// After `refresh`: the stored results are not read, only written again.
     stored_skip: bool = false,
+    /// Set when a `.prefer_cached` lookup served a stale stored version probe.
+    stale_probes: bool = false,
+    /// Set when a non-blocking Antigravity lookup served a stale or seed list.
+    antigravity_refresh_due: bool = false,
+
+    pub const StoredState = union(enum) {
+        fresh: []u8,
+        stale: []u8,
+        missing,
+
+        pub fn deinit(self: StoredState, gpa: Allocator) void {
+            switch (self) {
+                .fresh, .stale => |bytes| gpa.free(bytes),
+                .missing => {},
+            }
+        }
+    };
+
+    pub const StoredVersion = union(enum) {
+        fresh: Semver,
+        stale: Semver,
+        missing,
+    };
+
+    pub const DiscoverPolicy = enum {
+        blocking,
+        prefer_cached,
+    };
 
     pub fn init(gpa: Allocator) DiscoveryCache {
         return .{ .gpa = gpa };
@@ -843,6 +871,8 @@ pub const DiscoveryCache = struct {
         if (self.antigravity_models) |text| self.gpa.free(text);
         self.antigravity_models = null;
         self.stored_skip = true;
+        self.stale_probes = false;
+        self.antigravity_refresh_due = false;
     }
 
     /// The stored `agy models` text of `exe_path` when it is still good; null else. Owned by
@@ -853,7 +883,24 @@ pub const DiscoveryCache = struct {
         clock: Clock,
         exe_path: []const u8,
     ) Allocator.Error!?[]u8 {
-        return self.read_stored(io, clock, STORED_MODELS, exe_path);
+        return switch (try self.stored_models_state(io, clock, exe_path)) {
+            .fresh => |bytes| bytes,
+            .stale => |bytes| blk: {
+                self.gpa.free(bytes);
+                break :blk null;
+            },
+            .missing => null,
+        };
+    }
+
+    /// The stored `agy models` text of `exe_path` with its freshness state. Owned by `gpa`.
+    pub fn stored_models_state(
+        self: *DiscoveryCache,
+        io: std.Io,
+        clock: Clock,
+        exe_path: []const u8,
+    ) Allocator.Error!StoredState {
+        return self.read_stored_state(io, clock, STORED_MODELS, exe_path);
     }
 
     /// Stores the `agy models` text of `exe_path`. A failed write only logs.
@@ -868,16 +915,17 @@ pub const DiscoveryCache = struct {
     }
 
     /// The body of the stored file `name` when it was written for `exe_path` with the same
-    /// size and time, within the TTL; null else. Owned by `gpa`.
-    fn read_stored(
+    /// size and time, reporting whether it is within the TTL (`.fresh`) or expired (`.stale`).
+    /// Owned by `gpa`.
+    fn read_stored_state(
         self: *DiscoveryCache,
         io: std.Io,
         clock: Clock,
         name: []const u8,
         exe_path: []const u8,
-    ) Allocator.Error!?[]u8 {
-        if (self.store_dir.len == 0 or self.stored_skip) return null;
-        const stamp = FileStamp.of(io, exe_path) orelse return null;
+    ) Allocator.Error!StoredState {
+        if (self.store_dir.len == 0 or self.stored_skip) return .missing;
+        const stamp = FileStamp.of(io, exe_path) orelse return .missing;
         const path = try std.fs.path.join(self.gpa, &.{ self.store_dir, name });
         defer self.gpa.free(path);
         const text = std.Io.Dir.cwd().readFileAlloc(
@@ -887,22 +935,23 @@ pub const DiscoveryCache = struct {
             .limited(STORED_MAX),
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
+            else => return .missing,
         };
         defer self.gpa.free(text);
         var lines = std.mem.splitScalar(u8, text, '\n');
-        if (!std.mem.eql(u8, lines.next() orelse return null, STORED_MAGIC)) return null;
-        const at_ms = std.fmt.parseInt(i64, lines.next() orelse return null, 10) catch
-            return null;
-        const size = std.fmt.parseInt(u64, lines.next() orelse return null, 10) catch
-            return null;
-        const mtime_ns = std.fmt.parseInt(i96, lines.next() orelse return null, 10) catch
-            return null;
-        if (!std.mem.eql(u8, lines.next() orelse return null, exe_path)) return null;
-        if (size != stamp.size or mtime_ns != stamp.mtime_ns) return null;
+        if (!std.mem.eql(u8, lines.next() orelse return .missing, STORED_MAGIC)) return .missing;
+        const at_ms = std.fmt.parseInt(i64, lines.next() orelse return .missing, 10) catch
+            return .missing;
+        const size = std.fmt.parseInt(u64, lines.next() orelse return .missing, 10) catch
+            return .missing;
+        const mtime_ns = std.fmt.parseInt(i96, lines.next() orelse return .missing, 10) catch
+            return .missing;
+        if (!std.mem.eql(u8, lines.next() orelse return .missing, exe_path)) return .missing;
+        if (size != stamp.size or mtime_ns != stamp.mtime_ns) return .missing;
         const age_ms = clock.wall_ms() - at_ms;
-        if (age_ms < 0 or age_ms >= self.stored_ttl_ms) return null;
-        return try self.gpa.dupe(u8, lines.rest());
+        const copy = try self.gpa.dupe(u8, lines.rest());
+        if (age_ms < 0 or age_ms >= self.stored_ttl_ms) return .{ .stale = copy };
+        return .{ .fresh = copy };
     }
 
     /// Stores `body` for `exe_path` as it is now. A failed write only logs: the next runner
@@ -949,20 +998,24 @@ pub const DiscoveryCache = struct {
         try atomic.replace(io);
     }
 
-    /// The stored version of `desc` at `exe_path`, or null.
-    fn stored_version(
+    /// The stored version of `desc` at `exe_path` with freshness state.
+    fn stored_version_state(
         self: *DiscoveryCache,
         io: std.Io,
         clock: Clock,
         desc: *const Descriptor,
         exe_path: []const u8,
-    ) Allocator.Error!?Semver {
+    ) Allocator.Error!StoredVersion {
         var name_buffer: [128]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buffer, "discovery-{s}", .{desc.id}) catch
-            return null;
-        const body = try self.read_stored(io, clock, name, exe_path) orelse return null;
-        defer self.gpa.free(body);
-        return Semver.parse(body);
+            return .missing;
+        const stored = try self.read_stored_state(io, clock, name, exe_path);
+        defer stored.deinit(self.gpa);
+        return switch (stored) {
+            .fresh => |body| if (Semver.parse(body)) |v| .{ .fresh = v } else .missing,
+            .stale => |body| if (Semver.parse(body)) |v| .{ .stale = v } else .missing,
+            .missing => .missing,
+        };
     }
 
     fn store_version(
@@ -996,31 +1049,63 @@ pub const DiscoveryCache = struct {
         environ: *const std.process.Environ.Map,
         override_path: ?[]const u8,
     ) Allocator.Error!DiscoveryResult {
+        return self.discover_with_policy(
+            io,
+            clock,
+            guard,
+            accepted,
+            desc,
+            environ,
+            override_path,
+            .blocking,
+        );
+    }
+
+    /// Like `discover`, with an explicit freshness policy: `.prefer_cached` serves a stale
+    /// stored version for the exact same executable stamp immediately and sets `stale_probes`.
+    pub fn discover_with_policy(
+        self: *DiscoveryCache,
+        io: std.Io,
+        clock: Clock,
+        guard: *const Guard,
+        accepted: Capabilities,
+        desc: *const Descriptor,
+        environ: *const std.process.Environ.Map,
+        override_path: ?[]const u8,
+        policy: DiscoverPolicy,
+    ) Allocator.Error!DiscoveryResult {
         if (self.entries.get(desc.id)) |cached| return cached;
 
         const exe_opt = try find_executable(self.gpa, io, desc, environ, override_path);
         const result: DiscoveryResult = if (exe_opt) |exe_path| blk: {
             errdefer self.gpa.free(exe_path);
-            var probed: ProbeOutcome = if (try self.stored_version(io, clock, desc, exe_path)) |v|
-                .{ .ok = v }
-            else probed: {
-                self.probes_run += 1;
-                const outcome = try probe_version(
-                    self.gpa,
+            const cached_ver = try self.stored_version_state(io, clock, desc, exe_path);
+            var probed: ProbeOutcome = switch (cached_ver) {
+                .fresh => |v| .{ .ok = v },
+                .stale => |v| switch (policy) {
+                    .prefer_cached => stale: {
+                        self.stale_probes = true;
+                        break :stale .{ .ok = v };
+                    },
+                    .blocking => try self.run_version_probe(
+                        io,
+                        clock,
+                        guard,
+                        accepted,
+                        desc,
+                        exe_path,
+                        environ,
+                    ),
+                },
+                .missing => try self.run_version_probe(
                     io,
                     clock,
                     guard,
                     accepted,
-                    exe_path,
                     desc,
+                    exe_path,
                     environ,
-                    self.probe_timeout_ns,
-                );
-                switch (outcome) {
-                    .ok => |found| self.store_version(io, clock, desc, exe_path, found),
-                    .timed_out, .failed => {},
-                }
-                break :probed outcome;
+                ),
             };
             switch (probed) {
                 .ok => |found| {
@@ -1070,6 +1155,34 @@ pub const DiscoveryCache = struct {
         errdefer self.gpa.free(key);
         try self.entries.put(self.gpa, key, owned);
         return owned;
+    }
+    fn run_version_probe(
+        self: *DiscoveryCache,
+        io: std.Io,
+        clock: Clock,
+        guard: *const Guard,
+        accepted: Capabilities,
+        desc: *const Descriptor,
+        exe_path: []const u8,
+        environ: *const std.process.Environ.Map,
+    ) Allocator.Error!ProbeOutcome {
+        self.probes_run += 1;
+        const outcome = try probe_version(
+            self.gpa,
+            io,
+            clock,
+            guard,
+            accepted,
+            exe_path,
+            desc,
+            environ,
+            self.probe_timeout_ns,
+        );
+        switch (outcome) {
+            .ok => |found| self.store_version(io, clock, desc, exe_path, found),
+            .timed_out, .failed => {},
+        }
+        return outcome;
     }
 };
 
@@ -1589,4 +1702,57 @@ test "backend_descriptor: stored discovery lasts until the TTL, a file change or
     try testing.expect(try cache.stored_models(io, clock, "/usr/bin/true") == null);
     fake.set_wall_ms(1_000_000 + 2 * STORED_TTL_MS);
     try testing.expect(try cache.stored_models(io, clock, exe) == null);
+}
+
+test "backend_descriptor: prefer_cached serves stale probe and models without spawning" {
+    // skip: POSIX fake shell executable script.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const store_dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const guard = guard_module.detect(arena, io, guard_module.Kind.native());
+    const desc = sample_descriptor();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const exe = try write_fake_exe(gpa, io, tmp.dir, "fake-cli", "#!/bin/sh\necho 1.5.30\n");
+    defer gpa.free(exe);
+
+    var fake: FakeClock = .{ .wall = 1_000_000 };
+    const clock = fake.clock();
+    {
+        var seed: DiscoveryCache = .init(gpa);
+        defer seed.deinit();
+        seed.store_dir = store_dir;
+        _ = try seed.discover(io, clock, &guard, .full, &desc, &env, exe);
+        seed.store_models(io, clock, exe, "m1\tModel 1\n");
+        try testing.expectEqual(@as(u32, 1), seed.probes_run);
+    }
+
+    // Advance past STORED_TTL_MS: prefer_cached serves stale probe & models with 0 spawns.
+    fake.set_wall_ms(1_000_000 + 2 * STORED_TTL_MS);
+    var cache: DiscoveryCache = .init(gpa);
+    defer cache.deinit();
+    cache.store_dir = store_dir;
+    const res = try cache.discover_with_policy(
+        io,
+        clock,
+        &guard,
+        .full,
+        &desc,
+        &env,
+        exe,
+        .prefer_cached,
+    );
+    try testing.expectEqual(@as(u32, 0), cache.probes_run);
+    try testing.expect(cache.stale_probes);
+    try testing.expectEqual(Semver{ .major = 1, .minor = 5, .patch = 30 }, res.ready.version);
+    const stored = try cache.stored_models_state(io, clock, exe);
+    defer stored.deinit(gpa);
+    try testing.expect(stored == .stale);
+    try testing.expectEqualStrings("m1\tModel 1\n", stored.stale);
 }

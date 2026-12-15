@@ -358,6 +358,7 @@ pub const Host = struct {
     jobs: [work.SNAPSHOT_JOBS]work.SnapshotJob = @splat(.{}),
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
     catalog_job: ?model_catalog.Job = null,
+    catalog_refresh_job: ?model_catalog.RefreshJob = null,
     /// The last `model/list` of each project (`model_catalog.CACHE_TTL_NS`).
     catalog_cache: std.ArrayList(model_catalog.Cached) = .empty,
     provider_job: ?provider_settings.Job = null,

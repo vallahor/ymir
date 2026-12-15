@@ -235,6 +235,112 @@ fn window_of(value: std.json.Value, name: []const u8) u32 {
     };
 }
 
+pub const OPENAI_ROUTE = "openai";
+pub const OPENAI_MODELS_URL = "https://api.openai.com/v1/models";
+
+pub const RefreshMode = enum { due, now };
+pub const RefreshOutcome = enum { fresh, refreshed, failed, locked };
+
+/// Persists an `openai` model list into `<dir>/openai.json` under its route lock.
+/// When `listed` is empty, preserves any prior entries and records `http_status`.
+pub fn save_openai_entries(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    key: []const u8,
+    listed: []const Listed,
+    now_ms: i64,
+    lock_now_ms: i64,
+) error{OutOfMemory}!RefreshOutcome {
+    if (dir.len == 0) return .failed;
+    model_catalog.make_dir(io, dir) catch return .failed;
+    if (!model_catalog.lock(io, dir, OPENAI_ROUTE, lock_now_ms)) return .locked;
+    defer model_catalog.unlock(io, dir, OPENAI_ROUTE);
+    const key_tag = model_catalog.key_tag_of(key);
+    const prior = try model_catalog.read(arena, io, dir, OPENAI_ROUTE);
+    const prior_list: ?*const model_catalog.List = if (prior) |*found| &found.list else null;
+    if (listed.len > 0) {
+        const entries = try arena.alloc(model_catalog.Entry, listed.len);
+        for (listed, entries) |model, *entry| entry.* = .{
+            .id = model.id,
+            .name = model.name,
+            .window = model.window,
+        };
+        const list: model_catalog.List = .{
+            .route = OPENAI_ROUTE,
+            .source = .openai_models,
+            .origin = .live,
+            .fetched_ms = now_ms,
+            .version = "",
+            .key_tag = key_tag,
+            .entries = entries,
+        };
+        write_catalog_logged(io, arena, dir, &list) catch |err| return err;
+        return .refreshed;
+    }
+    var kept: model_catalog.List = if (prior_list) |found| found.* else .{
+        .route = OPENAI_ROUTE,
+        .source = .openai_models,
+        .origin = .cached,
+        .fetched_ms = 0,
+        .key_tag = key_tag,
+        .entries = &.{},
+    };
+    kept.failure = .http_status;
+    kept.failed_ms = now_ms;
+    write_catalog_logged(io, arena, dir, &kept) catch |err| return err;
+    return .failed;
+}
+
+/// Refreshes `<dir>/openai.json` from `https://api.openai.com/v1/models` when due (or now).
+pub fn refresh_openai(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    transport: ?service.Transport,
+    key: []const u8,
+    now_ms: i64,
+    lock_now_ms: i64,
+    mode: RefreshMode,
+) error{OutOfMemory}!RefreshOutcome {
+    if (dir.len == 0 or key.len == 0) return .failed;
+    const key_tag = model_catalog.key_tag_of(key);
+    const prior = try model_catalog.read(arena, io, dir, OPENAI_ROUTE);
+    const prior_list: ?*const model_catalog.List = if (prior) |*found| &found.list else null;
+    switch (mode) {
+        .now => {},
+        .due => {
+            const due = model_catalog.refresh_due(
+                prior_list,
+                now_ms,
+                key_tag,
+                "",
+                model_catalog.REFRESH_INTERVAL_MS,
+            );
+            if (due == null) return .fresh;
+        },
+    }
+    var listed: []const Listed = &.{};
+    if (try fetch(arena, transport, OPENAI_MODELS_URL, key, &.{})) |body| {
+        listed = try parse(arena, OPENAI_ROUTE, body);
+    }
+    return save_openai_entries(arena, io, dir, key, listed, now_ms, lock_now_ms);
+}
+
+fn write_catalog_logged(
+    io: std.Io,
+    scratch: std.mem.Allocator,
+    dir: []const u8,
+    list: *const model_catalog.List,
+) error{OutOfMemory}!void {
+    model_catalog.write(io, scratch, dir, list) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NameTooLong, error.WriteFailed => {
+            std.log.warn("model catalog: {s} list not written: {t}", .{ list.route, err });
+        },
+    };
+}
+
 const provider_keys = @import("provider_keys.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
 const process_module = @import("process.zig");
@@ -672,4 +778,69 @@ test "api catalog: openai-codex with no login answers the Codex sign-in text" {
     try testing.expectEqual(reads_before_env, fake_codex.reads);
     try testing.expectEqual(@as(usize, 1), env_res.models.models.len);
     try testing.expectEqualStrings("Bearer env-tok", fake_http.authorization);
+}
+
+test "api catalog: Refresh models caches openai and project_models replaces seed rows" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const catalogs_dir = try std.fs.path.join(arena, &.{ state, model_catalog.CATALOGS_FOLDER });
+    const env_path = try std.fs.path.join(arena, &.{ state, "env" });
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "state/env",
+        .data = "OPENAI_API_KEY=sk-test-openai\n",
+    });
+
+    var shell: std.process.Environ.Map = .init(gpa);
+    defer shell.deinit();
+    var keys: provider_keys.Keys = try .init(gpa, io, &shell, env_path);
+    defer keys.deinit();
+
+    var fake: FakeListing = .{
+        .status = 200,
+        .body = "{\"data\":[{\"id\":\"gpt-6.3-astra\"},{\"id\":\"gpt-6.2-sol\"}," ++
+            "{\"id\":\"text-embedding-3-large\"}]}",
+    };
+    var fake_clock: @import("../clock.zig").FakeClock = .{ .wall = 5_000 };
+    const sources: Runner.ProviderSources = .{
+        .keys = &keys,
+        .plugins = null,
+        .sign_in = false,
+        .transport = fake.transport(),
+        .catalogs_dir = catalogs_dir,
+        .io = io,
+        .clock = fake_clock.clock(),
+    };
+    const res = try Runner.provider_models_get(arena, sources, "openai");
+    try testing.expectEqual(@as(usize, 2), res.models.models.len);
+
+    const cached = (try model_catalog.read(arena, io, catalogs_dir, "openai")) orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqual(model_catalog.Source.openai_models, cached.list.source);
+    try testing.expectEqual(@as(usize, 2), cached.list.entries.len);
+
+    const env_env = try std.fmt.allocPrint(arena, "YMIR_ENV_FILE={s}", .{env_path});
+    const cat_env = try std.fmt.allocPrint(arena, "YMIR_CATALOGS_DIR={s}", .{catalogs_dir});
+    const listed = try process_module.project_models(arena, io, .{
+        .root = root,
+        .state = state,
+        .clock = fake_clock.clock(),
+        .env = &.{ env_env, cat_env },
+    });
+    var saw_gpt63 = false;
+    var saw_seed_gpt5 = false;
+    for (listed) |row| {
+        if (!std.mem.eql(u8, row.provider, "openai")) continue;
+        if (std.mem.eql(u8, row.id, "gpt-6.3-astra")) saw_gpt63 = true;
+        if (std.mem.eql(u8, row.id, "gpt-5")) saw_seed_gpt5 = true;
+    }
+    try testing.expect(saw_gpt63);
+    try testing.expect(!saw_seed_gpt5);
 }

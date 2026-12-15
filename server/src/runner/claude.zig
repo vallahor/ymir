@@ -492,14 +492,18 @@ pub const BackendAgent = struct {
                     try append_unique_models(arena, &out, try drv.models(arena));
                 }
             }
+            if (backend_agent.codex_driver) |drv| {
+                const offered = has_provider(out.items, "codex");
+                if (offered or backend_agent.backend == .codex) {
+                    drop_provider(&out, "codex");
+                    try append_unique_models(arena, &out, try drv.models(arena));
+                }
+            }
             switch (backend_agent.backend) {
                 .antigravity => if (backend_agent.antigravity_driver) |drv| {
                     try append_unique_models(arena, &out, try drv.models(arena));
                 },
-                .codex => if (backend_agent.codex_driver) |drv| {
-                    try append_unique_models(arena, &out, try drv.models(arena));
-                },
-                .@"claude-code", .ymir, .fake => {},
+                .@"claude-code", .codex, .ymir, .fake => {},
             }
         }
         return out.items;
