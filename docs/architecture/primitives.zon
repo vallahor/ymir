@@ -342,5 +342,11 @@
             .code = .{ "server/src/vault/", "server/src/policy/", "server/src/harness/" },
             .docs = .{"docs/design/credential-vault.md"},
         },
+        .{
+            .id = "codemode_surface_parity",
+            .summary = "Each codemode name, signature, and field a model sees comes from the table that checks the call, or a parity test.",
+            .code = .{ "server/src/codemode/contract_parity_test.zig", "server/src/git/ops.zig" },
+            .docs = .{"docs/testing.md"},
+        },
     },
 }

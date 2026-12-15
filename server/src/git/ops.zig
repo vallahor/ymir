@@ -96,223 +96,43 @@ pub const Verb = enum {
         };
     }
 
+    /// The keys of the verb's argument table, in the order of its signature.
     pub fn allowed_fields(v: Verb) []const []const u8 {
         return switch (v) {
-            .status => &.{ "dir", "paths", "untracked", "ignored", "flags" },
-            .diff => &.{
-                "dir",
-                "base",
-                "rev",
-                "range",
-                "staged",
-                "paths",
-                "names",
-                "stat",
-                "hunks",
-                "context",
-                "ignore_space",
-                "flags",
-            },
-            .log => &.{
-                "dir",
-                "base",
-                "rev",
-                "range",
-                "paths",
-                "limit",
-                "files",
-                "grep",
-                "author",
-                "since",
-                "until",
-                "stat",
-                "no_merges",
-                "first_parent",
-                "all",
-                "pickaxe",
-                "flags",
-            },
-            .show => &.{
-                "dir",
-                "spec",
-                "rev",
-                "path",
-                "paths",
-                "from",
-                "stat",
-                "hunks",
-                "names",
-                "flags",
-            },
-            .blame => &.{
-                "dir",
-                "path",
-                "paths",
-                "from",
-                "to",
-                "rev",
-                "ignore_space",
-                "flags",
-            },
-            .rev_parse => &.{
-                "dir",
-                "ref",
-                "short",
-                "verify",
-                "abbrev_ref",
-                "top_level",
-                "flags",
-            },
-            .branches => &.{ "dir", "all", "remotes", "limit", "flags" },
-            .tags => &.{ "dir", "pattern", "limit" },
-            .stashes => &.{ "dir", "limit" },
-            .add => &.{ "dir", "paths", "all", "update", "intent_to_add", "flags" },
-            .commit => &.{
-                "dir",
-                "message",
-                "all",
-                "amend",
-                "allow_empty",
-                "no_edit",
-                "no_verify",
-                "paths",
-                "flags",
-            },
-            .cherry_pick => &.{ "dir", "rev", "revs", "mode", "no_commit", "flags" },
-            .merge => &.{ "dir", "ref", "mode", "message", "flags" },
-            .rebase => &.{ "dir", "onto", "mode", "autostash", "flags" },
-            .@"switch" => &.{
-                "dir",
-                "branch",
-                "create",
-                "detach",
-                "force",
-                "start_point",
-                "flags",
-            },
-            .branch => &.{
-                "dir",
-                "action",
-                "name",
-                "new_name",
-                "start_point",
-                "force",
-                "all",
-                "remotes",
-                "limit",
-                "flags",
-            },
-            .tag => &.{
-                "dir",
-                "action",
-                "name",
-                "target",
-                "message",
-                "pattern",
-                "limit",
-                "force",
-                "flags",
-            },
-            .stash => &.{
-                "dir",
-                "action",
-                "message",
-                "index",
-                "paths",
-                "include_untracked",
-                "keep_index",
-                "staged",
-                "limit",
-                "flags",
-            },
-            .restore => &.{ "dir", "paths", "staged", "worktree", "source", "flags" },
-            .reset => &.{ "dir", "mode", "ref", "paths", "flags" },
-            .fetch => &.{ "dir", "remote", "refspec", "prune", "tags", "all", "flags" },
-            .pull => &.{ "dir", "remote", "branch", "rebase", "ff_only", "flags" },
-            .push => &.{ "dir", "remote", "refspec", "mode", "set_upstream", "flags" },
-            .rm => &.{ "dir", "paths", "cached", "recursive", "force", "flags" },
-            .mv => &.{ "dir", "source", "destination", "force", "flags" },
+            inline else => |verb| comptime key_names(verb),
         };
     }
 
+    /// The line that `signature("git.<verb>")` gives: the request, which the field table of the
+    /// verb renders, then the result.
     pub fn signature_line(v: Verb) []const u8 {
         return switch (v) {
-            .status => "git.status{dir?, paths?, untracked?=\"normal\"|\"all\"|\"no\"," ++
-                " ignored?, flags?} -> {ok, exit, action, branch, head, upstream," ++
-                " ahead, behind, clean, items={{code, path}}, stdout, stderr, text}",
-            .diff => "git.diff{dir?, base?, rev?, range?, staged?, paths?," ++
-                " names?, stat?, hunks?, context?, ignore_space?, flags?} ->" ++
-                " {ok, exit, action, files, add, del, items, hunks?, stdout," ++
-                " stderr, text}",
-            .log => "git.log{dir?, base?, rev?, range?, paths?, limit?," ++
-                " files?, grep?, author?, since?, before?, stat?, no_merges?," ++
-                " first_parent?, all?, pickaxe?, flags?} -> {ok, exit, action," ++
-                " commits={{hash, subject, files?}}, more, stdout, stderr, text}",
-            .show => "git.show{dir?, spec?=\"REV:PATH\"|rev?, path?, paths?," ++
-                " from?, stat?, hunks?, names?, flags?} -> {ok, exit, action," ++
-                " rev?, path?, stdout, stderr, text}",
-            .blame => "git.blame{dir?, path|paths={one}, from?, to?, rev?, ignore_space?," ++
-                " flags?} -> {ok, exit, action, path, items={{line, last," ++
-                " commit, author, date, text}}, stdout, stderr, text}",
-            .rev_parse => "git.rev_parse{dir?, ref?=\"HEAD\", short?, verify?," ++
-                " abbrev_ref?, top_level?, flags?} -> {ok, exit, action," ++
-                " sha, ref, stdout, stderr, text}",
-            .branches => "git.branches{dir?, all?, remotes?, limit?, flags?} -> " ++
-                "{ok, exit, action, current, items={{name, sha," ++
-                " current, upstream, remote}}, stdout, stderr, text}",
-            .tags => "git.tags{dir?, pattern?, limit?} -> {ok, exit," ++
-                " action, items={{name, sha, subject}}, stdout," ++
-                " stderr, text}",
-            .stashes => "git.stashes{dir?, limit?} -> {ok, exit, action," ++
-                " items={{ref, index, subject}}, stdout, stderr," ++
-                " text}",
-            .add => "git.add{dir?, paths?, all?, update?, intent_to_add?," ++
-                " flags?} -> {ok, exit, action, changed, stdout, stderr, text}",
-            .commit => "git.commit{dir?, message?, all?, amend?, allow_empty?," ++
-                " no_edit?, no_verify?, paths?, flags?} -> {ok, exit, action," ++
-                " sha, branch, changed, stdout, stderr, text}",
-            .cherry_pick => "git.cherry_pick{dir?, rev?|revs?, mode?=\"pick\"|" ++
-                "\"abort\"|\"continue\"|\"skip\", no_commit?, flags?} -> " ++
-                "{ok, exit, action, sha?, branch?, conflicts?, " ++
-                "stdout, stderr, text}",
-            .merge => "git.merge{dir?, ref?, mode?=\"default\"|\"ff_only\"|" ++
-                "\"no_ff\"|\"squash\"|\"abort\"|\"continue\", message?, flags?} " ++
-                "-> {ok, exit, action, sha?, branch?, conflicts?," ++
-                " stdout, stderr, text}",
-            .rebase => "git.rebase{dir?, onto?, mode?=\"start\"|\"abort\"|" ++
-                "\"continue\"|\"skip\", autostash?, flags?} -> {ok, exit," ++
-                " action, sha?, branch?, conflicts?, stdout, stderr, text}",
-            .@"switch" => "git.switch{dir?, branch?, create?, start_point?," ++
-                " detach?, force?, flags?} -> {ok, exit, action, branch?," ++
-                " sha?, stdout, stderr, text}",
-            .branch => "git.branch{dir?, action?=\"list\"|\"create\"|\"delete\"|" ++
-                "\"rename\", name?, new_name?, start_point?, force?," ++
-                " all?, remotes?, limit?, flags?} -> {ok, exit, action," ++
-                " branch?, items?, stdout, stderr, text}",
-            .tag => "git.tag{dir?, action?=\"list\"|\"create\"|\"delete\"," ++
-                " name?, target?, message?, pattern?, limit?, force?, flags?} " ++
-                "-> {ok, exit, action, items?, stdout, stderr, text}",
-            .stash => "git.stash{dir?, action?=\"list\"|\"push\"|\"pop\"|" ++
-                "\"apply\"|\"drop\"|\"show\", message?, index?, paths?," ++
-                " include_untracked?, keep_index?, staged?, limit?, flags?} ->" ++
-                " {ok, exit, action, items?, conflicts?, stdout, stderr, text}",
-            .restore => "git.restore{dir?, paths, staged?, worktree?, source?," ++
-                " flags?} -> {ok, exit, action, changed, stdout, stderr, text}",
-            .reset => "git.reset{dir?, mode?=\"mixed\"|\"soft\"|\"hard\"|" ++
-                "\"merge\"|\"keep\", ref?, paths?, flags?} -> {ok, exit," ++
-                " action, sha?, branch?, changed?, stdout, stderr, text}",
-            .fetch => "git.fetch{dir?, remote?, refspec?, prune?, tags?," ++
-                " all?, flags?} -> {ok, exit, action, stdout, stderr, text}",
-            .pull => "git.pull{dir?, remote?, branch?, rebase?, ff_only?," ++
-                " flags?} -> {ok, exit, action, sha?, branch?, conflicts?," ++
-                " stdout, stderr, text}",
-            .push => "git.push{dir?, remote?, refspec?, mode?=\"normal\"|" ++
-                "\"force_with_lease\"|\"tags\"|\"delete\", set_upstream?," ++
-                " flags?} -> {ok, exit, action, stdout, stderr, text}",
-            .rm => "git.rm{dir?, paths, cached?, recursive?, force?, flags?} " ++
-                "-> {ok, exit, action, changed, stdout, stderr, text}",
-            .mv => "git.mv{dir?, source, destination, force?, flags?} -> {ok," ++
-                " exit, action, changed, stdout, stderr, text}",
+            inline else => |verb| comptime (request_text(verb) ++ " -> {ok, exit, action, " ++
+                result_fields(verb) ++ "stdout, stderr, text}"),
+        };
+    }
+
+    /// The result fields of the verb alone, each with `, ` after it; every result has the others.
+    fn result_fields(v: Verb) []const u8 {
+        return switch (v) {
+            .status => "branch, head, upstream, ahead, behind, clean, items={{code, path}}, ",
+            .diff => "files, add, del, items, hunks?, ",
+            .log => "commits={{hash, subject, files?}}, more, ",
+            .show => "rev?, path?, ",
+            .blame => "path, items={{line, last, commit, author, date, text}}, ",
+            .rev_parse => "sha, ref, ",
+            .branches => "current, items={{name, sha, current, upstream, remote}}, ",
+            .tags => "items={{name, sha, subject}}, ",
+            .stashes => "items={{ref, index, subject}}, ",
+            .add, .restore, .rm, .mv => "changed, ",
+            .commit => "sha, branch, changed, ",
+            .cherry_pick, .merge, .rebase, .pull => "sha?, branch?, conflicts?, ",
+            .@"switch" => "branch?, sha?, ",
+            .branch => "branch?, items?, ",
+            .tag => "items?, ",
+            .stash => "items?, conflicts?, ",
+            .reset => "sha?, branch?, changed?, ",
+            .fetch, .push => "",
         };
     }
 
@@ -346,6 +166,340 @@ pub const Verb = enum {
         };
     }
 };
+
+/// A key of a verb's argument table. The field check and the signature of a verb take the name
+/// of a key from its tag, so the two cannot name different fields.
+const FieldKey = enum {
+    dir,
+    paths,
+    untracked,
+    ignored,
+    flags,
+    base,
+    rev,
+    range,
+    staged,
+    names,
+    stat,
+    hunks,
+    context,
+    ignore_space,
+    limit,
+    files,
+    grep,
+    author,
+    since,
+    until,
+    no_merges,
+    first_parent,
+    all,
+    pickaxe,
+    spec,
+    path,
+    from,
+    to,
+    ref,
+    short,
+    verify,
+    abbrev_ref,
+    top_level,
+    remotes,
+    pattern,
+    update,
+    intent_to_add,
+    message,
+    amend,
+    allow_empty,
+    no_edit,
+    no_verify,
+    revs,
+    mode,
+    no_commit,
+    onto,
+    autostash,
+    branch,
+    create,
+    start_point,
+    detach,
+    force,
+    action,
+    name,
+    new_name,
+    target,
+    index,
+    include_untracked,
+    keep_index,
+    worktree,
+    source,
+    remote,
+    refspec,
+    prune,
+    tags,
+    rebase,
+    ff_only,
+    set_upstream,
+    cached,
+    recursive,
+    destination,
+};
+
+/// A word that Lua 5.4 reserves: a table constructor cannot write it as `name=`.
+const LuaReserved = enum {
+    @"and",
+    @"break",
+    do,
+    @"else",
+    elseif,
+    end,
+    false,
+    @"for",
+    function,
+    goto,
+    @"if",
+    in,
+    local,
+    nil,
+    not,
+    @"or",
+    repeat,
+    @"return",
+    then,
+    true,
+    until,
+    @"while",
+};
+
+/// One field of a verb's argument table, and how the signature shows it.
+const FieldSpec = struct {
+    key: FieldKey,
+    /// The call must give the field: the signature shows no `?`.
+    required: bool = false,
+    hint: Hint = .none,
+    /// The call gives this field or the next one: the signature joins the two with `|`.
+    or_next: bool = false,
+    /// The alias that the signature shows for a key that Lua cannot write as `key=`.
+    shown_as: ?Alias = null,
+
+    const Hint = union(enum) {
+        none,
+        /// The closed set of the values: `="a"|"b"`.
+        one_of: []const []const u8,
+        /// The default or the form of the value: `="HEAD"`.
+        text: []const u8,
+        /// A list that takes one item: `={one}`.
+        one_item,
+    };
+
+    fn opt(key: FieldKey) FieldSpec {
+        return .{ .key = key };
+    }
+
+    fn req(key: FieldKey) FieldSpec {
+        return .{ .key = key, .required = true };
+    }
+
+    fn one(key: FieldKey) FieldSpec {
+        return .{ .key = key, .required = true, .hint = .one_item };
+    }
+
+    fn like(key: FieldKey, text: []const u8) FieldSpec {
+        return .{ .key = key, .hint = .{ .text = text } };
+    }
+
+    /// The values are the tags of `Set`; `first` leads the list.
+    fn choice(key: FieldKey, comptime Set: type, comptime first: Set) FieldSpec {
+        return .{ .key = key, .hint = .{ .one_of = comptime value_names(Set, first) } };
+    }
+
+    fn shown(key: FieldKey, alias: Alias) FieldSpec {
+        return .{ .key = key, .shown_as = alias };
+    }
+
+    fn alt(spec: FieldSpec) FieldSpec {
+        var joined = spec;
+        joined.or_next = true;
+        return joined;
+    }
+};
+
+/// The argument table of each verb, in the order of its signature. Only comptime code reads it:
+/// `Verb.allowed_fields` and `Verb.signature_line` keep what it renders.
+fn field_table(v: Verb) []const FieldSpec {
+    return switch (v) {
+        .status => &.{
+            .opt(.dir),     .opt(.paths), .choice(.untracked, UntrackedMode, .normal),
+            .opt(.ignored), .opt(.flags),
+        },
+        .diff => &.{
+            .opt(.dir),    .opt(.base),    .opt(.rev),          .opt(.range),
+            .opt(.staged), .opt(.paths),   .opt(.names),        .opt(.stat),
+            .opt(.hunks),  .opt(.context), .opt(.ignore_space), .opt(.flags),
+        },
+        .log => &.{
+            .opt(.dir),       .opt(.base),         .opt(.rev),              .opt(.range),
+            .opt(.paths),     .opt(.limit),        .opt(.files),            .opt(.grep),
+            .opt(.author),    .opt(.since),        .shown(.until, .before), .opt(.stat),
+            .opt(.no_merges), .opt(.first_parent), .opt(.all),              .opt(.pickaxe),
+            .opt(.flags),
+        },
+        .show => &.{
+            .opt(.dir),   .alt(.like(.spec, "REV:PATH")), .opt(.rev),  .opt(.path),
+            .opt(.paths), .opt(.from),                    .opt(.stat), .opt(.hunks),
+            .opt(.names), .opt(.flags),
+        },
+        .blame => &.{
+            .opt(.dir), .alt(.req(.path)), .one(.paths),        .opt(.from),
+            .opt(.to),  .opt(.rev),        .opt(.ignore_space), .opt(.flags),
+        },
+        .rev_parse => &.{
+            .opt(.dir),        .like(.ref, "HEAD"), .opt(.short), .opt(.verify),
+            .opt(.abbrev_ref), .opt(.top_level),    .opt(.flags),
+        },
+        .branches => &.{ .opt(.dir), .opt(.all), .opt(.remotes), .opt(.limit), .opt(.flags) },
+        .tags => &.{ .opt(.dir), .opt(.pattern), .opt(.limit) },
+        .stashes => &.{ .opt(.dir), .opt(.limit) },
+        .add => &.{
+            .opt(.dir),    .opt(.paths),         .opt(.all),
+            .opt(.update), .opt(.intent_to_add), .opt(.flags),
+        },
+        .commit => &.{
+            .opt(.dir),       .opt(.message),     .opt(.all),
+            .opt(.amend),     .opt(.allow_empty), .opt(.no_edit),
+            .opt(.no_verify), .opt(.paths),       .opt(.flags),
+        },
+        .cherry_pick => &.{
+            .opt(.dir),                            .alt(.opt(.rev)), .opt(.revs),
+            .choice(.mode, CherryPickMode, .pick), .opt(.no_commit), .opt(.flags),
+        },
+        .merge => &.{
+            .opt(.dir),     .opt(.ref),   .choice(.mode, MergeMode, .default),
+            .opt(.message), .opt(.flags),
+        },
+        .rebase => &.{
+            .opt(.dir),       .opt(.onto),  .choice(.mode, RebaseMode, .start),
+            .opt(.autostash), .opt(.flags),
+        },
+        .@"switch" => &.{
+            .opt(.dir),    .opt(.branch), .opt(.create), .opt(.start_point),
+            .opt(.detach), .opt(.force),  .opt(.flags),
+        },
+        .branch => &.{
+            .opt(.dir),      .choice(.action, BranchAction, .list), .opt(.name),
+            .opt(.new_name), .opt(.start_point),                    .opt(.force),
+            .opt(.all),      .opt(.remotes),                        .opt(.limit),
+            .opt(.flags),
+        },
+        .tag => &.{
+            .opt(.dir),    .choice(.action, TagAction, .list), .opt(.name),
+            .opt(.target), .opt(.message),                     .opt(.pattern),
+            .opt(.limit),  .opt(.force),                       .opt(.flags),
+        },
+        .stash => &.{
+            .opt(.dir),        .choice(.action, StashAction, .list), .opt(.message),
+            .opt(.index),      .opt(.paths),                         .opt(.include_untracked),
+            .opt(.keep_index), .opt(.staged),                        .opt(.limit),
+            .opt(.flags),
+        },
+        .restore => &.{
+            .opt(.dir),      .req(.paths),  .opt(.staged),
+            .opt(.worktree), .opt(.source), .opt(.flags),
+        },
+        .reset => &.{
+            .opt(.dir),   .choice(.mode, ResetMode, .mixed), .opt(.ref),
+            .opt(.paths), .opt(.flags),
+        },
+        .fetch => &.{
+            .opt(.dir),  .opt(.remote), .opt(.refspec), .opt(.prune),
+            .opt(.tags), .opt(.all),    .opt(.flags),
+        },
+        .pull => &.{
+            .opt(.dir),    .opt(.remote),  .opt(.branch),
+            .opt(.rebase), .opt(.ff_only), .opt(.flags),
+        },
+        .push => &.{
+            .opt(.dir),                        .opt(.remote),       .opt(.refspec),
+            .choice(.mode, PushMode, .normal), .opt(.set_upstream), .opt(.flags),
+        },
+        .rm => &.{
+            .opt(.dir),       .req(.paths), .opt(.cached),
+            .opt(.recursive), .opt(.force), .opt(.flags),
+        },
+        .mv => &.{
+            .opt(.dir), .req(.source), .req(.destination), .opt(.force), .opt(.flags),
+        },
+    };
+}
+
+/// The tag names of `Set`, `first` before the others.
+fn value_names(comptime Set: type, comptime first: Set) []const []const u8 {
+    const values = std.enums.values(Set);
+    var names: [values.len][]const u8 = undefined;
+    names[0] = @tagName(first);
+    var count: usize = 1;
+    for (values) |value| {
+        if (value == first) continue;
+        names[count] = @tagName(value);
+        count += 1;
+    }
+    const done = names;
+    return &done;
+}
+
+fn key_names(comptime v: Verb) []const []const u8 {
+    const table = field_table(v);
+    var names: [table.len][]const u8 = undefined;
+    for (table, &names) |spec, *name| name.* = @tagName(spec.key);
+    const done = names;
+    return &done;
+}
+
+/// True when the verb reads the alias as the value of the field `key`.
+fn alias_reads(comptime alias: Alias, comptime v: Verb, comptime key: FieldKey) bool {
+    const read_as = alias.target(v) orelse return false;
+    return switch (read_as) {
+        // The two enums name a field with the same tag; a tag that only one has does not compile.
+        .value => |field| @field(FieldKey, @tagName(field)) == key,
+        .mode => false,
+    };
+}
+
+fn hint_text(comptime hint: FieldSpec.Hint) []const u8 {
+    return switch (hint) {
+        .none => "",
+        .one_of => |names| {
+            var text: []const u8 = "=";
+            for (names, 0..) |name, index| {
+                text = text ++ (if (index == 0) "" else "|") ++ "\"" ++ name ++ "\"";
+            }
+            return text;
+        },
+        .text => |value| "=\"" ++ value ++ "\"",
+        .one_item => "={one}",
+    };
+}
+
+/// The request half of a signature line: `git.tags{dir?, pattern?, limit?}`. A shown name that
+/// is a Lua reserved word does not compile: a call cannot write it as `name=`.
+fn request_text(comptime v: Verb) []const u8 {
+    @setEvalBranchQuota(20_000);
+    const table = field_table(v);
+    var text: []const u8 = "git." ++ @tagName(v) ++ "{";
+    for (table, 0..) |spec, index| {
+        const shown = if (spec.shown_as) |alias| @tagName(alias) else @tagName(spec.key);
+        const where = "git." ++ @tagName(v) ++ " field `" ++ shown ++ "`: ";
+        if (@hasField(LuaReserved, shown)) @compileError(where ++
+            "a Lua reserved word cannot be a `name=` key; show an alias with FieldSpec.shown");
+        if (spec.shown_as) |alias| {
+            if (!alias_reads(alias, v, spec.key)) @compileError(where ++
+                "the verb does not read this alias as " ++ @tagName(spec.key));
+        }
+        const last = index + 1 == table.len;
+        if (last and spec.or_next) @compileError(where ++ "no field follows the `|`");
+        text = text ++ shown ++ (if (spec.required) "" else "?") ++ hint_text(spec.hint) ++
+            (if (last) "" else if (spec.or_next) "|" else ", ");
+    }
+    return text ++ "}";
+}
 
 /// A key that is not a field of the verb, and that the verb reads as one of its fields when
 /// the call does not give that field. One vocabulary for the verbs: a count is `limit` or `n`,
@@ -3879,6 +4033,72 @@ test "git ops: show reads HEAD by default and keeps path; blame takes paths" {
 
     try testing.expect(std.mem.find(u8, Verb.log.signature_line(), "until?") == null);
     try testing.expect(std.mem.find(u8, Verb.log.signature_line(), "before?") != null);
+}
+
+fn has_name(names: []const []const u8, name: []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
+test "git ops: each signature has one format and shows only keys that the verb takes" {
+    var shown_count: u32 = 0;
+    var field_count: u32 = 0;
+    for (std.enums.values(Verb)) |verb| {
+        const line = verb.signature_line();
+        errdefer std.debug.print("{s}\n", .{line});
+        const open = "git.".len + verb.name().len;
+        try testing.expect(line.len > open);
+        try testing.expect(std.mem.startsWith(u8, line, "git."));
+        try testing.expectEqualStrings(verb.name(), line["git.".len..open]);
+        try testing.expectEqual('{', line[open]);
+        const close = std.mem.find(u8, line, "} -> {ok, exit, action, ") orelse
+            return error.TestExpectedEqual;
+        try testing.expect(std.mem.endsWith(u8, line, ", stdout, stderr, text}"));
+
+        const allowed = verb.allowed_fields();
+        field_count += @intCast(allowed.len);
+        var entries = std.mem.splitSequence(u8, line[open + 1 .. close], ", ");
+        while (entries.next()) |entry| {
+            var parts = std.mem.splitScalar(u8, entry, '|');
+            while (parts.next()) |part| {
+                try testing.expect(part.len != 0);
+                // One more value of a closed set: `mode?="start"|"abort"`.
+                if (part[0] == '"') continue;
+                const name = part[0 .. std.mem.findAny(u8, part, "?=") orelse part.len];
+                errdefer std.debug.print("field: {s}\n", .{part});
+                try testing.expect(name.len != 0);
+                for (name) |byte| try testing.expect(std.ascii.isLower(byte) or byte == '_');
+                const mark = part[name.len..];
+                try testing.expect(mark.len == 0 or mark[0] == '=' or
+                    mark.len == 1 or mark[1] == '=');
+                try testing.expectEqual(null, std.meta.stringToEnum(LuaReserved, name));
+                // The field check of a call takes a key of the verb, or an alias of one.
+                if (!has_name(allowed, name)) {
+                    const alias = std.meta.stringToEnum(Alias, name) orelse
+                        return error.TestExpectedEqual;
+                    const read_as = alias.target(verb) orelse return error.TestExpectedEqual;
+                    try testing.expect(read_as == .value);
+                    try testing.expect(has_name(allowed, @tagName(read_as.field())));
+                }
+                shown_count += 1;
+            }
+        }
+    }
+    try testing.expectEqual(field_count, shown_count);
+    // One line for each form that the table renders: a required key, `|`, a list of one, a set.
+    try testing.expect(std.mem.startsWith(
+        u8,
+        Verb.blame.signature_line(),
+        "git.blame{dir?, path|paths={one}, from?, to?, rev?, ignore_space?, flags?} -> ",
+    ));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        Verb.reset.signature_line(),
+        "git.reset{dir?, mode?=\"mixed\"|\"soft\"|\"hard\"|\"merge\"|\"keep\", ref?, paths?, " ++
+            "flags?} -> ",
+    ));
 }
 
 test {

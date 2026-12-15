@@ -85,6 +85,11 @@ or user observes.
   appear in a spill file; a denied path does not appear in search hits). Do not
   keep permanent tombstones asserting that vanished copy or long-removed verb
   names do not appear.
+- **One home for surface drift tests:** a test that compares what a model reads of
+  codemode (descriptions, help, signatures, hints, prompt cards) with the runtime
+  that checks the call goes in `server/src/codemode/contract_parity_test.zig`. Do
+  not start a second parity file; a table that renders its own text needs no test
+  there (the `git.<verb>` signatures of `server/src/git/ops.zig`).
 
 ## No invasive test-only code in production
 

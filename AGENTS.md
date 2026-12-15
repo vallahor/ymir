@@ -1,10 +1,8 @@
 # AGENTS.md
 
-Detailed operational rules, review policy, gate workflows, and cache management live in
-[docs/development.md](docs/development.md).
+Detailed operational rules, review policy, gate workflows, and cache management live in [docs/development.md](docs/development.md).
 
 ## Index
-
 - `server/`: `ymir-server` (host and runners). The wire is the sole external contract.
 - `ui/client/` and `ui/ymui/`: shared wire client and Clay layout/component modules (no SDL or
   GPU dependency); they talk to the server only through the wire.
@@ -21,7 +19,6 @@ Detailed operational rules, review policy, gate workflows, and cache management 
   backend, default, or wording; also query `lessons{}`).
 
 ## Always-on rules
-
 - **Skills:** load `zig-lang` (`.agents/skills/zig-lang/SKILL.md`) before writing Zig; load
   `engineering-checks` for lane coordination, integration, extraction, tests, and gates.
 - **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
@@ -35,14 +32,12 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 - **Style and commits:** `snake_case` functions/variables (`host_conn`, `turn_loop`), `PascalCase`
   types, `SCREAMING_SNAKE_CASE` constants; ASD-STE100 commit messages; describe code in its own
   terms, never as a copy or translation of another project.
-- **Decisions:** never file a default route or recorded user decision as "not essential" or
-  "backlog".
+- **Decisions:** never file a default route or recorded user decision as "not essential" or "backlog".
 - **Live binaries and UI flows:** never overwrite the user's running or installed binaries or kill
   an active host directly from an unverified commit. Build into `zig-out/bin/` (`zig build` or
   `zig build run -- gui|tui|server`) and verify real interactive GUI flows (e.g.
   `YMIR_HEADLESS_REAL=1 ./zig-out/bin/ymir-gui --headless ...`) before handing off UI/host changes.
 ## Fast verification path
-
 - While iterating: `zig build check` (or `check{}`) only; never run tests between edits or in every
   codemode call. Server-only: `zig build check -Dui=none`; client-only: `zig build check_clients`.
 - Tests: `"No new tests needed"` is the default when existing tests cover the path or the change is
@@ -52,10 +47,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
   changes), `zig build diff_lint -Dbase=<base>`, `zig fmt`, and `zig-lang` handoff items 3 and 5-9.
 - Full handoff, review blockers, gate (`green/<sha>`), and cleanup: [docs/development.md](docs/development.md).
 ## Backlog
-
-Project-wide work items, bugs, and follow-ups live in `planner.db` (`backlog` table), never only
-in chat memory:
-
+Project-wide work items, bugs, and follow-ups live in `planner.db` (`backlog` table), never only in chat memory:
 - **Add:** `backlog{add="[area] concise summary", kind="task"}` (or `kind="question"`).
 - **Close / block:** `backlog{id=N, done="commit or summary"}` / `backlog{id=N, blocked="reason"}`.
 - **Filter with `query{}`:** `query{from="backlog", where={state="open"}}` or narrow by tag/text

@@ -45,10 +45,14 @@ const Rule = enum {
     /// Stale codemode API shape in a string literal (`tools.*`, `read{...offset=`, `edit{...old=`,
     /// or JSON edit fixtures with both `\"old\"` and `\"new\"`).
     stale_codemode_api,
+    /// A coordination CLI form that no tool takes any more (`subagent steer`,
+    /// `subagent activity id=`, `msg send`, `db{name=`) in a string literal of a server source
+    /// file; a `_test.zig` file may name one.
+    dead_coordination_cli,
 
     fn level(rule: Rule) Level {
         return switch (rule) {
-            .line_long, .catch_empty => .fail,
+            .line_long, .catch_empty, .dead_coordination_cli => .fail,
             .any_error,
             .any_type,
             .error_set_inferred,
@@ -143,6 +147,10 @@ fn scan_line(line: []const u8) Hits {
                 if (panic_depth != null and is_stub_panic_literal(text)) hits.insert(.todo_stub);
                 if (before[1] == .keyword_test) hits.insert(.inline_test_large_file);
                 if (has_stale_codemode_api(text)) hits.insert(.stale_codemode_api);
+                if (has_dead_coordination_cli(text)) hits.insert(.dead_coordination_cli);
+            },
+            .multiline_string_literal_line => {
+                if (has_dead_coordination_cli(text)) hits.insert(.dead_coordination_cli);
             },
             else => {},
         }
@@ -187,6 +195,27 @@ fn has_stale_codemode_api(literal: []const u8) bool {
         std.mem.find(u8, literal, "\\\"new\\\"") != null)
     {
         return true;
+    }
+    return false;
+}
+
+/// Coordination CLI forms that no tool takes any more: prose that names one sends a model to a
+/// call that fails. `db{{name=` is the form in a format string.
+const DEAD_COORDINATION_FORMS = [_][]const u8{
+    "subagent steer", "subagent activity id=", "msg send", "db{name=", "db{{name=",
+};
+
+/// True when the literal has a dead form that is not a part of a longer word.
+fn has_dead_coordination_cli(literal: []const u8) bool {
+    for (DEAD_COORDINATION_FORMS) |form| {
+        var from: usize = 0;
+        while (std.mem.findPos(u8, literal, from, form)) |start| : (from = start + 1) {
+            const end = start + form.len;
+            const left_ok = start == 0 or !is_word_byte(literal[start - 1]);
+            const right_ok = end == literal.len or
+                !is_word_byte(form[form.len - 1]) or !is_word_byte(literal[end]);
+            if (left_ok and right_ok) return true;
+        }
     }
     return false;
 }
@@ -290,6 +319,10 @@ const Report = struct {
         // A test file is the place of test seams and tests.
         if (in_test) found.remove(.test_only_seam);
         if (in_test or file_lines <= FILE_LINES_MAX) found.remove(.inline_test_large_file);
+        // A test may name a dead form, and so may a tool that finds one.
+        if (in_test or !std.mem.startsWith(u8, path, "server/")) {
+            found.remove(.dead_coordination_cli);
+        }
         var hits = found.iterator();
         while (hits.next()) |rule| {
             report.counts.getPtr(rule).* += 1;
@@ -1252,4 +1285,52 @@ test "diff lint: stale_codemode_api flags legacy codemode call shapes in literal
         &.{},
     );
     try std.testing.expectEqual(.review, Rule.stale_codemode_api.level());
+}
+
+test "diff lint: dead_coordination_cli fails on a dead CLI form in a server source literal" {
+    try expect_hits(
+        "    const a = \"Next step: subagent steer id=w1\";",
+        &.{.dead_coordination_cli},
+    );
+    try expect_hits(
+        "        \\\\  subagent activity id=w1 shows the last calls",
+        &.{.dead_coordination_cli},
+    );
+    try expect_hits("    const c = \"use msg send, then wait\";", &.{.dead_coordination_cli});
+    try expect_hits("    const d = \"db{name=\\\"planner\\\"}\";", &.{.dead_coordination_cli});
+    try expect_hits("    const e = \"db{{name=\\\"{s}\\\"}}\";", &.{.dead_coordination_cli});
+    // A comment, a longer word and the calls that tools take stay clean.
+    try expect_hits("    // msg send and subagent steer are gone", &.{});
+    try expect_hits("    const f = \"the msg sender; subagent steering; mydb{name=1}\";", &.{});
+    try expect_hits("    const g = \"msg{to=\\\"parent\\\", text=\\\"done\\\"}\";", &.{});
+    try std.testing.expectEqual(.fail, Rule.dead_coordination_cli.level());
+
+    // Only a server source file that is not a test file gives the hit.
+    var report: Report = .{};
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try scan_diff(&report, &out.writer,
+        \\diff --git a/server/src/prompts/topics.zig b/server/src/prompts/topics.zig
+        \\--- a/server/src/prompts/topics.zig
+        \\+++ b/server/src/prompts/topics.zig
+        \\@@ -10,0 +11,1 @@
+        \\+    const hint = "msg send to=parent";
+        \\diff --git a/server/src/prompts/topics_test.zig b/server/src/prompts/topics_test.zig
+        \\--- a/server/src/prompts/topics_test.zig
+        \\+++ b/server/src/prompts/topics_test.zig
+        \\@@ -10,0 +11,1 @@
+        \\+    const hint = "msg send to=parent";
+        \\diff --git a/tools/widget.zig b/tools/widget.zig
+        \\--- a/tools/widget.zig
+        \\+++ b/tools/widget.zig
+        \\@@ -10,0 +11,1 @@
+        \\+    const hint = "msg send to=parent";
+        \\
+    , null);
+    try std.testing.expectEqual(1, report.counts.get(.dead_coordination_cli));
+    try std.testing.expectEqualStrings(
+        "server/src/prompts/topics.zig:11: dead_coordination_cli (fail): " ++
+            "const hint = \"msg send to=parent\";\n",
+        out.written(),
+    );
 }
