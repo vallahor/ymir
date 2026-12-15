@@ -344,8 +344,25 @@ pub const State = struct {
         try state.write_files(w);
     }
 
+    /// Writes the verification call as a valid Lua call expression for `local r = ...`.
+    /// A Lua call `name{...}` / `name(...)` is emitted verbatim; a shell command (such as
+    /// `zig build check -Dui=none` from a backticked `Done when:` line) is wrapped in
+    /// `run{cmd="..."}` so the emitted guide snippet is always valid Lua.
+    fn write_verify_call(state: *const State, w: *Writer) Writer.Error!void {
+        if (state.done_call.len == 0) {
+            try w.writeAll(state.tests_default());
+            return;
+        }
+        if (is_lua_call(state.done_call)) {
+            try w.writeAll(state.done_call);
+            return;
+        }
+        try w.writeAll("run{cmd=");
+        try quote(w, state.done_call);
+        try w.writeByte('}');
+    }
+
     fn write_line(state: *const State, w: *Writer, composite: []const u8) Writer.Error!void {
-        const verify = if (state.done_call.len > 0) state.done_call else state.tests_default();
         const read = if (state.changed.items.len > 0)
             state.changed.items[0]
         else
@@ -361,10 +378,10 @@ pub const State = struct {
                 }
                 if (state.done_call.len == 0 and state.docs_only())
                     return w.print(". {s}", .{DOCS_ONLY});
-                try w.print(". Next, one call that verifies and reads a failure in the same " ++
-                    "script:\nlocal r = {s}\nif not r.ok then text(r); text(read{{path=", .{
-                    verify,
-                });
+                try w.writeAll(". Next, one call that verifies and reads a failure in the same " ++
+                    "script:\nlocal r = ");
+                try state.write_verify_call(w);
+                try w.writeAll("\nif not r.ok then text(r); text(read{path=");
                 try quote(w, read);
                 try w.writeAll(
                     ", lines={<first failing line - 5>, <first failing line + 5>}}) end",
@@ -377,9 +394,10 @@ pub const State = struct {
                     try w.print(". {s}", .{composite});
                     return state.write_why(w);
                 }
-                try w.print(". Next, one call: fix from this output, then rerun the same " ++
-                    "verification and the wider one only if it passes:\n<the fix>\n" ++
-                    "local r = {s}\nif not r.ok then text(r) return end", .{verify});
+                try w.writeAll(". Next, one call: fix from this output, then rerun the same " ++
+                    "verification and the wider one only if it passes:\n<the fix>\nlocal r = ");
+                try state.write_verify_call(w);
+                try w.writeAll("\nif not r.ok then text(r) return end");
                 try state.write_why(w);
             },
             .checked => {
@@ -1105,6 +1123,66 @@ pub fn done_call(text: []const u8) []const u8 {
     return "";
 }
 
+/// True when `text` is a single balanced Lua call expression `name{...}` or `name(...)`
+/// (with optional dotted segments like `git.status{}`) and no trailing tokens or newlines.
+pub fn is_lua_call(text: []const u8) bool {
+    if (text.len == 0) return false;
+    var name_end: usize = 0;
+    var seg_start = true;
+    while (name_end < text.len) : (name_end += 1) {
+        const c = text[name_end];
+        if (c == '.') {
+            if (seg_start) return false;
+            seg_start = true;
+            continue;
+        }
+        if (seg_start) {
+            if (!(c == '_' or std.ascii.isAlphabetic(c))) break;
+            seg_start = false;
+        } else {
+            if (!(c == '_' or std.ascii.isAlphanumeric(c))) break;
+        }
+    }
+    if (name_end == 0 or seg_start or name_end >= text.len) return false;
+    if (text[name_end] != '{' and text[name_end] != '(') return false;
+    var stack: [32]u8 = undefined;
+    var depth: usize = 0;
+    var quote_ch: u8 = 0;
+    var index = name_end;
+    while (index < text.len) : (index += 1) {
+        const c = text[index];
+        if (c == '\n' or c == '\r') return false;
+        if (quote_ch != 0) {
+            if (c == '\\') {
+                index += 1;
+                if (index >= text.len) return false;
+            } else if (c == quote_ch) {
+                quote_ch = 0;
+            }
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => quote_ch = c,
+            '{' => {
+                if (depth >= stack.len) return false;
+                stack[depth] = '}';
+                depth += 1;
+            },
+            '(' => {
+                if (depth >= stack.len) return false;
+                stack[depth] = ')';
+                depth += 1;
+            },
+            '}', ')' => {
+                if (depth == 0 or stack[depth - 1] != c) return false;
+                depth -= 1;
+                if (depth == 0) return index + 1 == text.len;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
 /// `text` without white space or backticks: the form a done key is matched in.
 pub fn squash(arena: Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
@@ -1237,6 +1315,7 @@ pub fn quote(w: *Writer, text: []const u8) Writer.Error!void {
         '"' => try w.writeAll("\\\""),
         '\\' => try w.writeAll("\\\\"),
         '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
         '\t' => try w.writeAll("\\t"),
         else => try w.writeByte(c),
     };
@@ -1611,4 +1690,71 @@ test "guide phase: only a call-shaped done line becomes the verify snippet; pros
     // No checks.json: no tests{} runner.
     try testing.expect(std.mem.find(u8, try state.line(arena, ""), "\nlocal r = steps{{\"tests\", " ++
         "\"<the project's test command>\"}}\n") != null);
+}
+
+test "guide phase: shell command in Done when never emits bare invalid Lua" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Backticked shell command in Done when wraps in run{cmd=...} for both changed and failed.
+    var state: State = .init(testing.allocator);
+    defer state.deinit();
+    state.expect = false;
+    try state.read_done(arena, &.{"Done when: `zig build check -Dui=none`"});
+    try state.step(arena, .{ .kind = .mutation, .path = "server/src/a.zig" });
+    const changed_line = try state.line(arena, "");
+    try testing.expect(std.mem.find(u8, changed_line, "local r = zig build") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        changed_line,
+        "\nlocal r = run{cmd=\"zig build check -Dui=none\"}\n",
+    ) != null);
+
+    try state.step(arena, .{
+        .kind = .verify,
+        .failed = true,
+        .key = "bash zig build check -Dui=none",
+        .loc = "server/src/a.zig:10",
+    });
+    const failed_line = try state.line(arena, "");
+    try testing.expect(std.mem.find(u8, failed_line, "local r = zig build") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        failed_line,
+        "\nlocal r = run{cmd=\"zig build check -Dui=none\"}\n",
+    ) != null);
+
+    // 2. Shell command with flags and quotes escapes properly inside run{cmd="..."}.
+    try state.read_done(
+        arena,
+        &.{"Done when: `zig build test_server -Dui=none -Dfilter=\"guide phase\"`"},
+    );
+    const quoted_line = try state.line(arena, "");
+    try testing.expect(std.mem.find(u8, quoted_line, "local r = zig build") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        quoted_line,
+        "\nlocal r = run{cmd=\"zig build test_server -Dui=none -Dfilter=\\\"guide phase\\\"\"}\n",
+    ) != null);
+
+    // 3. Unbackticked shell command in Done when falls back to the valid Lua default.
+    var plain: State = .init(testing.allocator);
+    defer plain.deinit();
+    plain.expect = false;
+    try plain.read_done(arena, &.{"Done when: zig build check -Dui=none"});
+    try plain.step(arena, .{ .kind = .mutation, .path = "server/src/a.zig" });
+    const plain_line = try plain.line(arena, "");
+    try testing.expect(std.mem.find(u8, plain_line, "local r = zig build") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        plain_line,
+        "\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}\n",
+    ) != null);
+
+    // 4. Mismatched delimiter pairs are rejected as invalid Lua calls.
+    try testing.expect(!is_lua_call("foo{)"));
+    try testing.expect(!is_lua_call("foo(}"));
+    try testing.expect(!is_lua_call("tests{(a}}"));
+    try testing.expect(is_lua_call("tests({a})"));
 }
