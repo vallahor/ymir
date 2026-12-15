@@ -908,29 +908,25 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
     for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
-        try testing.expect(std.mem.find(u8, desc, "git.<verb>{dir?, flags?}:") != null);
+        try testing.expect(std.mem.find(u8, desc, "git.<verb>{dir?}:") != null);
         try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
         try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
         try testing.expect(
-            std.mem.find(u8, desc, "regex?=true") != null and
-                std.mem.find(u8, desc, "regex=false for code") != null,
-        );
-        try testing.expect(
             std.mem.find(u8, desc, "stat{path}, procs{match?}, disk_free{path?}") != null,
         );
+        // Phrases of the direct prompt that the peer bench at 715c050e4 measured; a later
+        // rewording of them made models shell out through run{} and fragment reads.
         try testing.expect(
-            std.mem.find(u8, desc, "no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep") != null,
+            std.mem.find(u8, desc, "(builds/scripts ONLY; no sh -c/curl/git/") != null,
         );
-        try testing.expect(std.mem.find(
-            u8,
-            desc,
-            "auto-converts bool/num/table/nil (never ++/+/tostring)",
-        ) != null);
+        try testing.expect(std.mem.find(u8, desc, "jq/sqlite3/sleep or ") != null);
+        try testing.expect(std.mem.find(u8, desc, "load topics 1st: help{load=") != null);
+        try testing.expect(std.mem.find(u8, desc, "Minimize turns: 1 call per known edit") != null);
+        try testing.expect(
+            std.mem.find(u8, desc, ".. to join (never ++/+, never tostring())") != null,
+        );
         try testing.expect(std.mem.find(u8, desc, "no `or \"\"`/`or {}`") != null);
-        try testing.expect(std.mem.find(u8, desc, "paths:{items={{path,content,text}}}") != null);
-        try testing.expect(std.mem.find(u8, desc, "\"backlog\"|\"lessons\"") != null);
-        try testing.expect(std.mem.find(u8, desc, "wait->str|nil,why; skill->str") != null);
-        try testing.expect(std.mem.find(u8, desc, "local m,why=wait{mail=true}") != null);
+        try testing.expect(std.mem.find(u8, desc, "db?, sql?, schema?, path?") != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "[==[") != null);
@@ -942,11 +938,7 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
         direct_main,
         "{task,accept={...},query|query_skip}",
     ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        direct_main,
-        "Child completions arrive as pushed mail",
-    ) != null);
+    try testing.expect(std.mem.find(u8, direct_main, "Never poll children") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_orch,
