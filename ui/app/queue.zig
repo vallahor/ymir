@@ -578,10 +578,20 @@ pub const Queue = struct {
         images: *Images,
         preview: *ImagePreview,
         thumbs: Thumbs,
+        max_pixel_height: ?f32,
     ) ImagePreview.DrawError!?Action {
         if (budget == 0) return null;
         if (source == .local and ctx.metrics.unit == .pixel) {
-            return q.draw_pixel_local(ctx, src, session, editing, images, preview, thumbs);
+            return q.draw_pixel_local(
+                ctx,
+                src,
+                session,
+                editing,
+                images,
+                preview,
+                thumbs,
+                max_pixel_height,
+            );
         }
         const window = try ymui.scroll.scroll_list_begin(ctx, src, lines, .{
             .tag = if (source == .local) "queue_list" else "pending_list",
@@ -716,13 +726,16 @@ pub const Queue = struct {
         ctx: *const ymui.Context,
         editing: Key,
         images: *const Images,
+        max_height: ?f32,
     ) f32 {
         if (q.count == 0) return 0;
         const line_h = ctx.metrics.line;
         const scale = line_h / 20;
         const chip_h = timeline_layout.image_chip_height(ctx);
         const col_h = @max(0, ctx.metrics.size.height - 9 * line_h);
-        const cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
+        const raw_cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
+        const cap = if (max_height) |limit| @min(raw_cap, @max(0, limit)) else raw_cap;
+        if (cap <= 0) return 0;
         const shown_n = q.shown_for(editing);
         const content_h = q.pixel_content_height(shown_n, line_h, scale, chip_h, images);
         return if (content_h > cap) cap else content_h;
@@ -921,12 +934,15 @@ pub const Queue = struct {
         images: *Images,
         preview: *ImagePreview,
         thumbs: Thumbs,
+        max_height: ?f32,
     ) ImagePreview.DrawError!?Action {
         const line_h = ctx.metrics.line;
         const scale = line_h / 20;
         const chip_h = timeline_layout.image_chip_height(ctx);
         const col_h = @max(0, ctx.metrics.size.height - 9 * line_h);
-        const cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
+        const raw_cap = @max(QUEUE_MAX_MIN * scale, col_h * QUEUE_MAX_SHARE);
+        const cap = if (max_height) |limit| @min(raw_cap, @max(0, limit)) else raw_cap;
+        if (cap <= 0) return null;
         const shown_n = q.shown_for(editing);
         for (0..shown_n) |i| {
             const measured = try q.draw_thumbs(ctx, i, images, thumbs, false);

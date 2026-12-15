@@ -265,7 +265,7 @@ pub fn thinking_select(
     var selected: u32 = list.active orelse std.math.maxInt(u32);
     const result = try ymui.components.Select.new(&selected, list.labels[0..list.count])
         .tag(tag)
-        .width(controls.px(ctx, THINKING_SELECT_W, 20))
+        .width(controls.capped_px(ctx, THINKING_SELECT_W, 20))
         .tab_navigates(true)
         .show(ctx, @src());
     if (!result.changed or selected >= list.count) return null;

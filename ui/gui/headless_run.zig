@@ -2246,13 +2246,6 @@ const Runner = struct {
                     .request = request,
                 };
             },
-            .trust => {
-                if (app.current() == null) return .{};
-                const line = "{\"type\":\"prompt\",\"message\":\"/ymir-trust\"," ++
-                    "\"streamingBehavior\":\"steer\"}";
-                try runner.log_sent(.prompt, line);
-                return .{ .command = .prompt };
-            },
             .palette_load => {
                 try runner.log_sent(.get_commands, "{\"type\":\"get_commands\"}");
                 return .{ .command = .get_commands };
@@ -2561,7 +2554,6 @@ const Runner = struct {
             .start_worktree,
             .open_worktree,
             .refresh_projects,
-            .trust,
             .remove_skill,
             .inject_skill,
             .more_sessions,
@@ -3266,7 +3258,6 @@ const Runner = struct {
             model: ?wire.ModelInfo = null,
             thinkingLevel: ?[]const u8 = null,
             thinkingSource: ?[]const u8 = null,
-            workspaceTrust: ?wire.Value = null,
         };
         const arena = runner.arena_state.allocator();
         const state = std.json.parseFromSliceLeaky(State, arena, data, .{
@@ -3278,15 +3269,6 @@ const Runner = struct {
         if (state.model) |model| {
             const name = try arena.print("{s}/{s}", .{ model.provider, model.id });
             try runner.setting_update(index, .session, "model", name);
-        }
-        // The host gives the agent's state as `x-ymir/state`; the status reads its trust there.
-        if (state.workspaceTrust != null) {
-            const value = std.json.parseFromSliceLeaky(wire.Value, arena, data, .{}) catch |err|
-                switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return,
-                };
-            try runner.setting_value_update(index, .session, "x-ymir/state", value);
         }
         const level = state.thinkingLevel orelse return;
         const source = state.thinkingSource orelse "";

@@ -49,6 +49,76 @@ test "header: mode_highlight times Full access and mode_chip reflects gate state
     try testing.expectEqual(ymui.command.ColorToken.warning, st.mode_chip(&buf, false).color);
     _ = st.update_mode_highlight(12_000);
     try testing.expectEqual(ymui.command.ColorToken.muted, st.mode_chip(&buf, false).color);
+
+    // When policy_enabled is OFF, footer reports Policy off instead of Auto or active mode.
+    st.set_setting(.{ .key = "policy_enabled", .value = .{ .string = "off" } });
+    const off_chip = st.mode_chip(&buf, false);
+    try testing.expectEqualStrings("Policy off", off_chip.text);
+    try testing.expectEqual(ymui.command.ColorToken.faint_text, off_chip.color);
+    try testing.expectEqualStrings("Policy off", st.mode_chip(&buf, true).text);
+    try testing.expectEqualStrings("Policy off", st.access_label());
+
+    // Turning policy_enabled back ON restores the active mode label.
+    st.set_setting(.{ .key = "policy_enabled", .value = .{ .string = "on" } });
+    try testing.expectEqualStrings("Full access", st.mode_chip(&buf, false).text);
+    try testing.expectEqualStrings("Full access", st.access_label());
+}
+
+test "header: scoped policy_enabled updates keep footer synced with merged layers" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var buf: [64]u8 = undefined;
+
+    app.status.gate_state = .ok;
+    app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+
+    // Initial chain from settings/read: default=off, session=on -> effective on (Auto).
+    const chain = [_]wire.SettingLayerValue{
+        .{ .scope = .default, .value = .{ .string = "off" } },
+        .{ .scope = .session, .value = .{ .string = "on" } },
+    };
+    app.take_setting(.{
+        .key = "policy_enabled",
+        .value = .{ .string = "on" },
+        .scope = .session,
+        .chain = &chain,
+    });
+    try testing.expectEqual(status_file.PolicySwitch.on, app.status.policy_enabled.?);
+    try testing.expectEqualStrings("Auto", app.status.mode_chip(&buf, false).text);
+
+    // Live scoped reset (session -> Inherit sends value = .null): falls back to default=off.
+    app.take_setting(.{
+        .key = "policy_enabled",
+        .value = .null,
+        .scope = .session,
+    });
+    try testing.expectEqual(status_file.PolicySwitch.off, app.status.policy_enabled.?);
+    try testing.expectEqualStrings("Policy off", app.status.mode_chip(&buf, false).text);
+    try testing.expectEqualStrings("Policy off", app.status.mode_chip(&buf, true).text);
+    try testing.expectEqualStrings("Policy off", app.status.access_label());
+
+    // Non-winning global=on while session=off overrides: footer must stay Policy off.
+    app.take_setting(.{
+        .key = "policy_enabled",
+        .value = .{ .string = "off" },
+        .scope = .session,
+    });
+    app.take_setting(.{
+        .key = "policy_enabled",
+        .value = .{ .string = "on" },
+        .scope = .global,
+    });
+    try testing.expectEqual(status_file.PolicySwitch.off, app.status.policy_enabled.?);
+    try testing.expectEqualStrings("Policy off", app.status.mode_chip(&buf, false).text);
+
+    // Clearing the session override exposes the winning global=on layer again.
+    app.take_setting(.{
+        .key = "policy_enabled",
+        .value = .null,
+        .scope = .session,
+    });
+    try testing.expectEqual(status_file.PolicySwitch.on, app.status.policy_enabled.?);
+    try testing.expectEqualStrings("Auto", app.status.mode_chip(&buf, false).text);
 }
 
 // reference: src/gui/app_header.odin:385

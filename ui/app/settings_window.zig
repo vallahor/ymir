@@ -1621,7 +1621,7 @@ pub const Window = struct {
                 var at: u32 = current;
                 const result = try ymui.components.Select.new(&at, &names)
                     .tag(key)
-                    .width(controls.px(ctx, FIELD_WIDTH, 20))
+                    .width(controls.capped_px(ctx, FIELD_WIDTH, 20))
                     .value_label(caption)
                     .tab_navigates(true)
                     .show(ctx, @src());
@@ -1843,7 +1843,7 @@ pub const Window = struct {
         var at: u32 = current orelse std.math.maxInt(u32);
         const result = try ymui.components.Select.new(&at, labels[0..count])
             .tag(if (options.tag.len > 0) options.tag else entry.key())
-            .width(controls.px(ctx, MODEL_WIDTH, 20))
+            .width(controls.capped_px(ctx, MODEL_WIDTH, 20))
             .tab_navigates(true)
             .show(ctx, @src());
         if (!result.changed or at >= count) return null;
@@ -2097,7 +2097,7 @@ fn value_field(ctx: *Context, tag: []const u8, value: []const u8) Error!bool {
         .tag = tag,
         .semantic = .text_field,
         .accessible_label = value,
-        .width = .{ .fixed = if (pixel) FIELD_WIDTH * ctx.metrics.line / 20 else 16 },
+        .width = .{ .fixed = controls.capped_px(ctx, FIELD_WIDTH, 16) },
         .height = .{ .fixed = if (pixel) 28 * ctx.metrics.line / 20 else 1 },
         .align_y = .center,
         .padding_x = .sm,

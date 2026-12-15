@@ -723,7 +723,6 @@ fn intent_report_class(intent: app_file.Intent) ReportClass {
         .palette_load,
         .write_setting,
         .set_subagent_model,
-        .trust,
         .find_symbol_nav,
         .grammars_install,
         .grammars_never,
@@ -790,7 +789,6 @@ fn intent_label(tag: std.meta.Tag(app_file.Intent)) []const u8 {
         .set_subagent_model => "Update subagent model",
         .find_files => "Find files",
         .load_diff => "Load changes",
-        .trust => "Trust workspace",
         .list_paths => "List files",
         .read_path => "Read file",
         .find_symbols, .find_symbol_nav => "Find symbol",
@@ -1552,7 +1550,7 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     const read = try client.call(arena, .@"session/read", .{ .session = id });
     apply_session_read_result(app, read);
     if (!client.serves(.@"settings/read")) return;
-    const keys = &status_file.SETTING_KEYS;
+    const keys = &status_file.READ_SETTING_KEYS;
     const values = try client.call(arena, .@"settings/read", .{ .session = id, .keys = keys });
     for (values.settings) |setting| app.take_setting(setting);
 }
@@ -1886,7 +1884,6 @@ fn perform_intent(
         .remove_skill => |index| try set_skill(app, client, arena, index, false),
         .inject_skill => |index| try set_skill(app, client, arena, index, true),
         .load_diff => try load_diff(app, client, arena),
-        .trust => try trust(app, client, arena),
         .palette_load => if (app.current() == null)
             try begin_project_catalog_async(app, client, project)
         else
@@ -2234,18 +2231,6 @@ pub fn poll_subagent_diffs(app: *App, client: *Client, arena: Allocator) LinkErr
         else => {},
     };
 }
-
-/// `/ymir-trust` as a whole `turn/start` text: the agent trusts the session's working tree.
-/// No turn and no item; the draft stays. The diff that waited for the trust loads next.
-fn trust(app: *App, client: *Client, arena: Allocator) Error!void {
-    const session = app.current() orelse return;
-    _ = try client.call(arena, .@"turn/start", .{
-        .session = session,
-        .input = .{ .text = "/ymir-trust" },
-    });
-    app.diff_pending = true;
-}
-
 const DraftSettings = struct {
     model_bytes: [status_file.MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
@@ -3905,6 +3890,27 @@ fn begin_palette_load_async(app: *App, client: *Client, force: bool) Error!void 
         },
     }
 
+    if (client.serves(.@"session/policy_log")) {
+        if (client.begin_async(
+            .commands_list,
+            .@"session/policy_log",
+            .{ .session = session, .limit = @import("SandboxView.zig").POLICY_LOG_MAX },
+            .{
+                .tag = session,
+                .aux_i64 = gen_i64,
+                .aux_u8 = @backingInt(PaletteAsyncStep.policy_log),
+            },
+        )) |_| {
+            app.palette_load.extra_pending.policy_log = true;
+        } else |err| switch (err) {
+            error.Backlog => {},
+            else => {
+                cancel_palette_async(app, client);
+                return err;
+            },
+        }
+    }
+
     app.palette_load.finish_if_idle();
 }
 
@@ -4361,6 +4367,29 @@ fn write_sandbox(
                 app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, val.string, place });
             }
         },
+        .toggle_deny_cap => |toggle| {
+            const changed = app.sandbox_view.apply_deny_cap(toggle.scope, toggle.cap, toggle.deny);
+            if (!changed) return;
+            const val = try app.sandbox_view.build_policy_value(arena, toggle.scope);
+            const params: wire.Params(.@"settings/write") = .{
+                .session = session,
+                .scope = toggle.scope.write_scope(),
+                .key = "policy",
+                .value = val,
+            };
+            _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+                error.Remote => {
+                    _ = app.sandbox_view.apply_deny_cap(toggle.scope, toggle.cap, !toggle.deny);
+                    return app.composer.refused(&client.last_error);
+                },
+                else => |other| return other,
+            };
+            app.composer.set_notice(
+                .info,
+                "deny_caps: {s} {s}",
+                .{ toggle.cap.wire_str(), if (toggle.deny) "blocked" else "allowed" },
+            );
+        },
         .add_policy_rule => |add| {
             const added = try app.sandbox_view.apply_policy_add(
                 app.gpa,
@@ -4503,6 +4532,49 @@ fn write_sandbox(
                 else => |other| return other,
             };
             list.remove_at(rev.index);
+        },
+        .revoke_policy_grant => |rev| {
+            if (!rev.scope.allows_secret_grants()) return;
+            const list = app.sandbox_view.policy_grants.getPtr(rev.scope);
+            if (rev.index >= list.count) return;
+            var arr = std.json.Array.init(arena);
+            for (list.slice(), 0..) |grant, idx| {
+                if (idx == rev.index) continue;
+                try arr.append(.{ .string = try arena.dupe(u8, grant.slice()) });
+            }
+            const val: wire.Value = if (arr.items.len == 0) .null else .{ .array = arr };
+            const params: wire.Params(.@"settings/write") = .{
+                .session = session,
+                .scope = rev.scope.write_scope(),
+                .key = "policy_grants",
+                .value = val,
+            };
+            _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+                error.Remote => return app.composer.refused(&client.last_error),
+                else => |other| return other,
+            };
+            list.remove_at(rev.index);
+            app.composer.set_notice(.info, "policy_grants: revoked", .{});
+        },
+        .refresh_policy_log => {
+            if (session.len == 0) return;
+            if (!client.serves(.@"session/policy_log")) {
+                app.sandbox_view.take_policy_log_error(
+                    "Server does not support session/policy_log.",
+                );
+                return;
+            }
+            const res = client.call(arena, .@"session/policy_log", .{
+                .session = session,
+                .limit = @import("SandboxView.zig").POLICY_LOG_MAX,
+            }) catch |err| switch (err) {
+                error.Remote => {
+                    app.sandbox_view.take_policy_log_error(client.last_error.message());
+                    return app.composer.refused(&client.last_error);
+                },
+                else => |other| return other,
+            };
+            app.sandbox_view.take_policy_log(res);
         },
     }
 }
@@ -5580,8 +5652,8 @@ const PaletteAsyncStep = enum(u8) {
     model_tools = 6,
     context = 7,
     auto_skill = 8,
+    policy_log = 9,
 };
-
 fn cancel_session_async(client: *Client) void {
     const kinds = [_]ymir_client.client.AsyncKind{
         .subagent_diff,
@@ -5632,7 +5704,7 @@ pub fn begin_settings_read_async(app: *App, client: *Client, id: []const u8) Err
     _ = client.begin_async(
         .settings_read,
         .@"settings/read",
-        .{ .session = id, .keys = &status_file.SETTING_KEYS },
+        .{ .session = id, .keys = &status_file.READ_SETTING_KEYS },
         .{ .tag = id },
     ) catch |err| switch (err) {
         error.Backlog => return false,
@@ -6067,6 +6139,30 @@ fn finish_palette_async_slot(
                     .background,
                     .main,
                     .{ .method = .@"skills/set" },
+                    err,
+                ),
+            }
+            app.palette_load.finish_if_idle();
+            return true;
+        },
+        .policy_log => {
+            app.palette_load.extra_pending.policy_log = false;
+            if (client.take_async(arena, view.id, .@"session/policy_log")) |res| {
+                app.sandbox_view.take_policy_log(res);
+            } else |err| switch (err) {
+                error.Remote => app.sandbox_view.take_policy_log_error(
+                    client.last_error.message(),
+                ),
+                error.Closed, error.NotConnected, error.OutOfMemory => |fatal| {
+                    app.palette_load.cancel();
+                    return fatal;
+                },
+                else => try report_with(
+                    app,
+                    client,
+                    .background,
+                    .main,
+                    .{ .method = .@"session/policy_log" },
                     err,
                 ),
             }

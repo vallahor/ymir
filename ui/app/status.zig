@@ -29,8 +29,6 @@ const assert = std.debug.assert;
 
 /// A longer model name shows its start.
 pub const MODEL_BYTES_MAX = 128;
-/// A longer root of an untrusted working tree shows its start.
-pub const TRUST_ROOT_BYTES_MAX = 512;
 pub const HELD_ITEMS_BYTES_MAX = 1536;
 /// The bytes of one text of the row.
 const PART_BYTES_MAX = 64;
@@ -166,7 +164,10 @@ pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
     for (SETTINGS, &keys) |setting, *key| key.* = setting.key;
     break :keys keys;
 };
-
+/// The keys fetched on session open (`SETTINGS` plus `policy_enabled`).
+pub const READ_SETTING_KEYS: [SETTINGS.len + 1][]const u8 = SETTING_KEYS ++ [_][]const u8{
+    "policy_enabled",
+};
 pub const THINKING_SETTING = setting_index("thinking").?;
 const THINKING_SOURCES: std.EnumArray(wire.SettingLayer, []const u8) = .init(.{
     .default = "",
@@ -187,6 +188,7 @@ pub const THINKING_LABEL_BYTES_MAX = size: {
 /// The index of `mode` in SETTINGS.
 pub const MODE_SETTING: u8 = 0;
 pub const SANDBOX_SETTING: u8 = 3;
+pub const PolicySwitch = enum(u8) { off, on };
 pub const Mode = enum(u8) { read_only, ask, auto, full };
 pub const MODE_NAMES = [_][]const u8{ "Read-only", "Ask", "Auto", "Full access" };
 pub const MODE_DETAILS = [_][]const u8{
@@ -326,11 +328,8 @@ pub const Status = struct {
     model_catalog_due: bool = false,
     /// The agent cannot run the model: `x-ymir/state` gives its model `"x-ymir/usable": false`.
     no_key: bool = false,
-    /// The session's working tree is not trusted: `x-ymir/state` gives `workspaceTrust` with
-    /// `"trusted": false`. Its files do not reach the agent, and its Git diff is not read.
-    untrusted: bool = false,
-    trust_root_bytes: [TRUST_ROOT_BYTES_MAX]u8 = undefined,
-    trust_root_len: u16 = 0,
+    /// Effective `policy_enabled` from the host (`off` by default); null until reported.
+    policy_enabled: ?PolicySwitch = null,
     /// The value in force of each of SETTINGS, as an index in its values; null: unknown.
     current: [SETTINGS.len]?u8 = @splat(null),
     thinking_scope: ?wire.SettingLayer = null,
@@ -441,11 +440,11 @@ pub const Status = struct {
     }
 
     pub fn access_label(status: *const Status) []const u8 {
+        if (status.policy_enabled == .off) return "Policy off";
         const index = status.current[MODE_SETTING] orelse return "Access";
         const mode: Mode = @fromBackingInt(index);
         return MODE_NAMES[@backingInt(mode)];
     }
-
     /// Updates Full-access highlight timing; returns the wake deadline when quiet and active.
     pub fn update_mode_highlight(status: *Status, now_ms: u64) ?u64 {
         const index = status.current[MODE_SETTING] orelse {
@@ -480,6 +479,9 @@ pub const Status = struct {
                 return .{ .text = text, .color = .faint_text };
             },
             .ok => {},
+        }
+        if (status.policy_enabled == .off) {
+            return .{ .text = "Policy off", .color = .faint_text };
         }
         const label = if (project_draft and status.current[MODE_SETTING] == null)
             "Auto"
@@ -599,34 +601,6 @@ pub const Status = struct {
             return status.model();
         return id;
     }
-
-    /// The root of the untrusted working tree; empty when the agent did not name it.
-    pub fn trust_root(status: *const Status) []const u8 {
-        return status.trust_root_bytes[0..status.trust_root_len];
-    }
-
-    /// The `workspaceTrust` of an `x-ymir/state` value. A state without it changes nothing.
-    fn take_trust(status: *Status, state: wire.Value) void {
-        const fields = switch (state) {
-            .object => |object| object,
-            else => return,
-        };
-        const trust = switch (fields.get("workspaceTrust") orelse return) {
-            .object => |object| object,
-            else => return,
-        };
-        status.untrusted = switch (trust.get("trusted") orelse return) {
-            .bool => |trusted| !trusted,
-            else => return,
-        };
-        const root = switch (trust.get("root") orelse .null) {
-            .string => |text| markdown.clip_utf8(text, TRUST_ROOT_BYTES_MAX),
-            else => "",
-        };
-        @memcpy(status.trust_root_bytes[0..root.len], root);
-        status.trust_root_len = @intCast(root.len);
-    }
-
     /// The value in force of the setting at `index`, or null.
     pub fn value_name(status: *const Status, index: u8) ?[]const u8 {
         const value = status.current[index] orelse return null;
@@ -638,7 +612,7 @@ pub const Status = struct {
     pub fn set_setting(status: *Status, setting: wire.SettingValue) void {
         const key = setting.key;
         const value = setting.value;
-        const SourceKey = enum { model, @"x-ymir/state" };
+        const SourceKey = enum { model, @"x-ymir/state", policy_enabled };
         const source_key = std.meta.stringToEnum(SourceKey, key);
         if (source_key == .model) {
             status.model_known = true;
@@ -661,7 +635,14 @@ pub const Status = struct {
                 status.usage.select(.from_model(status.model(), !no_key));
             }
             status.no_key = no_key;
-            status.take_trust(value);
+            return;
+        }
+        if (source_key == .policy_enabled) {
+            status.policy_enabled = switch (value) {
+                .string => |s| std.meta.stringToEnum(PolicySwitch, s),
+                .bool => |b| if (b) .on else .off,
+                else => null,
+            };
             return;
         }
         const index = setting_index(key) orelse return;
@@ -896,12 +877,10 @@ pub const Status = struct {
         for (0..count + 1) |i| {
             if (i == insert_at) {
                 if (more_skills != null) {
-                    const trust = if (status.untrusted) status.trust_root() else null;
                     action = try status.more.draw(
                         ctx,
                         width,
                         leading,
-                        trust,
                         status.held_button(),
                     );
                 } else {
@@ -1042,7 +1021,6 @@ pub const Status = struct {
                 .more => {
                     const more_action = try status.more.draw_at(ctx, row_width, left - gap, .{
                         .free = gap,
-                        .trust = if (status.untrusted) status.trust_root() else null,
                         .held = status.held_button(),
                     });
                     if (more_action != .none) action = more_action;

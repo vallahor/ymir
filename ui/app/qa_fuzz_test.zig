@@ -1256,57 +1256,15 @@ pub const FuzzConfig = struct {
     sweep_hover: bool = true,
 };
 
-/// Pre-existing layout/hover defects discovered in untouched screens.
-/// In default mode these are logged as tracked known issues (xfail) so the harness stays green
-/// on verified invariants while catching every new regression. Pass `--strict` to fail on them.
-pub const KnownIssue = enum(u8) {
-    /// Stacked approval card + queue + composer overflows compact viewports at 1.5x-2.0x scale.
-    rich_conversation_compact_scale_overflow,
-    /// Hovering `subagent_fold_0` in sidebar shifts the row height by 4px (16px -> 20px).
-    sidebar_subagent_fold_hover_jitter,
-    /// Settings controls (choices/toggles) overflow 640px viewport horizontally at 2.0x UI scale.
-    settings_2x_narrow_overflow,
-};
+/// Tracked known issues (xfail) in default mode; currently empty (all 3 prior issues fixed).
+pub const KnownIssue = enum {};
 
 pub fn classify_known_issue(
-    scenario: Scenario,
-    viewport: Viewport,
-    scale: f32,
-    v: *const Violation,
+    _: Scenario,
+    _: Viewport,
+    _: f32,
+    _: *const Violation,
 ) ?KnownIssue {
-    if (v.kind == .viewport_overflow and scale >= 2.0 and viewport.width <= 640) {
-        const settings_tags = std.StaticStringMap(void).initComptime(.{
-            .{ "thinking", {} },
-            .{ "model", {} },
-            .{ "set_images", {} },
-            .{ "set_images_full_res", {} },
-        });
-        if (settings_tags.has(v.tag_a())) return .settings_2x_narrow_overflow;
-    }
-    switch (scenario) {
-        .rich_conversation => {
-            const composer_tags = std.StaticStringMap(void).initComptime(.{
-                .{ "prompt", {} },
-                .{ "attach", {} },
-                .{ "access", {} },
-                .{ "mic", {} },
-                .{ "send", {} },
-            });
-            if (v.kind == .viewport_overflow and scale >= 1.5 and viewport.height <= 600 and
-                composer_tags.has(v.tag_a()))
-            {
-                return .rich_conversation_compact_scale_overflow;
-            }
-        },
-        .sidebar_subagents_btw => {
-            if (v.kind == .hover_layout_shift and
-                std.mem.eql(u8, v.tag_b(), "subagent_fold_0"))
-            {
-                return .sidebar_subagent_fold_hover_jitter;
-            }
-        },
-        .settings_tabs, .empty_session, .right_dock_panels, .topbar_crumbs, .command_palette => {},
-    }
     return null;
 }
 
@@ -1318,7 +1276,6 @@ pub const FuzzSummary = struct {
     hover_visual_changes: u32 = 0,
     total_violations: u32 = 0,
     known_issues: u32 = 0,
-    known_issue_counts: std.EnumArray(KnownIssue, u32) = .initFill(0),
     legacy_duplicate_ids: u32 = 0,
     findings: [VIOLATIONS_MAX]Finding = undefined,
     finding_len: u32 = 0,
@@ -1348,9 +1305,8 @@ pub const FuzzSummary = struct {
         var kept: u32 = 0;
         for (report.slice()) |v| {
             if (!strict) {
-                if (classify_known_issue(scenario, viewport, scale, &v)) |issue| {
+                if (classify_known_issue(scenario, viewport, scale, &v) != null) {
                     s.known_issues += 1;
-                    s.known_issue_counts.set(issue, s.known_issue_counts.get(issue) + 1);
                     continue;
                 }
             }
@@ -1388,14 +1344,6 @@ pub const FuzzSummary = struct {
                 s.legacy_duplicate_ids,
             },
         );
-        if (s.known_issues > 0) {
-            for (std.enums.values(KnownIssue)) |issue| {
-                const count = s.known_issue_counts.get(issue);
-                if (count > 0) {
-                    try out.print("  xfail {t}: {d} occurrence(s)\n", .{ issue, count });
-                }
-            }
-        }
         for (s.slice(), 0..) |*f, idx| {
             try out.print("  [{d}] {s}", .{ idx + 1, f.scenario.title() });
             if (f.substate_len > 0) try out.print("/{s}", .{f.substate()});
