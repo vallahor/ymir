@@ -10,6 +10,7 @@ const languages = @import("../settings/languages.zig");
 const grammars = @import("../syntax/grammars.zig");
 const ts = @import("../syntax/ts.zig");
 const file_helpers = @import("file_helpers.zig");
+const surface = @import("surface.zig");
 const edit_match = @import("../harness/edit_match.zig");
 const model_text = @import("../harness/model_text.zig");
 const Failure = file_helpers.Failure;
@@ -340,11 +341,7 @@ fn classify_in_tree(tree: *const ts.Tree, offset: usize) ?Kind {
 // ---- Argument parsing & strict enum validation
 
 /// All canonical named fields accepted by single-file positional or multi-file bulk `edit{}`.
-pub const REQUEST_FIELDS = [_][]const u8{
-    "mode",   "path",  "file", "lines", "line", "last", "replace", "before", "after", "edits",
-    "seen",   "force", "glob", "paths", "qid",  "find", "with",    "regex",  "kinds", "steps",
-    "expect", "dry",
-};
+pub const REQUEST_FIELDS = surface.EDIT_REQUEST_FIELDS;
 
 const TopField = enum {
     mode,

@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
 const helpers = @import("helpers.zig");
+const surface = @import("surface.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -456,8 +457,20 @@ pub fn unknown_fields(
     );
 }
 
-/// The one error of a field check: "NAME: problem; problem; fields: a, b".
+/// The one error of a field check of a helper with a surface: "NAME: problem; problem;
+/// fields: a, b".
 pub fn refusal(
+    arena: Allocator,
+    helper: surface.Helper,
+    problems: []const []const u8,
+    fields: []const []const u8,
+) Allocator.Error![]const u8 {
+    return refusal_named(arena, @tagName(helper), problems, fields);
+}
+
+/// `refusal` for a call whose name is not in `surface.Helper`: a verb of a namespace, or a
+/// helper whose fields another module owns.
+pub fn refusal_named(
     arena: Allocator,
     name: []const u8,
     problems: []const []const u8,

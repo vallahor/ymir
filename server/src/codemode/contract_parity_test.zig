@@ -34,6 +34,16 @@ const query_sql = @import("../runner/query_sql.zig");
 const workflow_root = @import("../workflow/root.zig");
 const check_tool = @import("../checks/Check.zig");
 const git_state_tool = @import("../git/state_tool.zig");
+const surface = @import("surface.zig");
+const prompts_root = @import("../prompts/root.zig");
+const prompt_topics = @import("../prompts/topics.zig");
+const policy_layers = @import("../policy/layers.zig");
+const FileHarness = @import("../harness/harness.zig");
+const harness_agent_tools = @import("../harness/agent_tools.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
+const McpSet = @import("../mcp/tools.zig").Set;
+const agent_tools = @import("../agent/tools.zig");
 
 fn to_cm_tool(t: harness_catalog.Tool) catalog_module.Tool {
     return .{
@@ -788,4 +798,573 @@ test "contract parity 9: request help, signature, and contract match runtime str
     errdefer std.debug.print("parity 9 failed:\n{s}\n", .{res.text});
     try testing.expect(!res.failed);
     try testing.expectEqualStrings("ok", res.text);
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 10: a disabled capability leaves none of its calls in the description
+// ---------------------------------------------------------------------------
+test "contract parity 10: a disabled capability leaves none of its call tokens in any form" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (std.enums.values(policy_layers.Capability)) |cap| {
+        var disabled: policy_layers.CapabilitySet = .empty;
+        disabled.insert(cap);
+        for (std.enums.values(description.Form)) |form| {
+            const text = try description.build(arena, .{ .form = form, .disabled_caps = disabled });
+            for (description.call_tokens(cap)) |token| {
+                errdefer std.debug.print(
+                    "capability {t} off, form {t}: the description holds {s}\n",
+                    .{ cap, form, token },
+                );
+                try testing.expect(!description.has_call_token(text, token));
+            }
+        }
+    }
+
+    // The tokens are those of the text: with each capability on, the main form holds a token
+    // of each capability that a direct piece names. No direct piece names an MCP call.
+    const enabled = try description.build(arena, .{ .form = .main });
+    for (std.enums.values(policy_layers.Capability)) |cap| {
+        var held = false;
+        for (description.call_tokens(cap)) |token| {
+            if (description.has_call_token(enabled, token)) held = true;
+        }
+        errdefer std.debug.print("capability {t}: held {}\n", .{ cap, held });
+        try testing.expectEqual(cap != .mcp, held);
+    }
+    try testing.expect(description.has_call_token("a run{cmd}", "run{"));
+    try testing.expect(description.has_call_token("run{cmd}", "run{"));
+    try testing.expect(!description.has_call_token("workflow.run{name}", "run{"));
+    try testing.expect(!description.has_call_token("rerun{cmd}", "run{"));
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 11: each call that a prompt text shows is a call that the runtime takes
+// ---------------------------------------------------------------------------
+
+/// A call in a prompt text that the scan refuses and that stays for now. The scan fails when
+/// an entry does not trigger: a fixed text takes its entry with it.
+const KnownStale = struct {
+    /// The declaration that holds the text.
+    where: []const u8,
+    /// The call as the text shows it.
+    call: []const u8,
+};
+
+const KNOWN_STALE = [_]KnownStale{
+    // subagent.handoff{} takes no `save` field: the route_cleanup guide names a call that the
+    // helper refuses.
+    .{ .where = "prompts.guides.TEXT", .call = "subagent.handoff{id=\"%s\", save=true}" },
+};
+
+/// The verb that only a workflow program has: `workflow/runtime.zig` binds it for a stage.
+const WORKFLOW_STAGE_VERB = "start";
+
+/// The text of a removed route names the removed call on purpose.
+const REMOVED_ROUTES = "prompts.coordination.route.REMOVED_TEXT";
+
+fn names_removed_route(arena: Allocator, where: []const u8, call: surface.Call) !bool {
+    if (!std.mem.eql(u8, where, REMOVED_ROUTES)) return false;
+    if (call.helper != .subagent) return false;
+    const Removed = prompts_root.coordination.route.Removed;
+    const tag = try arena.print("subagent_{s}", .{call.verb});
+    return std.meta.stringToEnum(Removed, tag) != null;
+}
+
+const PROMPT_NAMESPACE_DEPTH_MAX = 4;
+
+const PromptScan = struct {
+    arena: Allocator,
+    texts: u32 = 0,
+    calls: u32 = 0,
+    problems: std.ArrayList([]const u8) = .empty,
+    stale_seen: [KNOWN_STALE.len]bool = @splat(false),
+
+    fn text(scan: *PromptScan, where: []const u8, bytes: []const u8) !void {
+        scan.texts += 1;
+        var calls: surface.Calls = .{ .text = bytes };
+        while (calls.next()) |call| {
+            scan.calls += 1;
+            const why = try call_problem(scan.arena, call) orelse continue;
+            if (try names_removed_route(scan.arena, where, call)) continue;
+            const stale = for (KNOWN_STALE, 0..) |entry, index| {
+                if (!std.mem.eql(u8, entry.where, where)) continue;
+                if (std.mem.eql(u8, entry.call, call.text)) break index;
+            } else null;
+            if (stale) |index| {
+                scan.stale_seen[index] = true;
+                continue;
+            }
+            try scan.problems.append(
+                scan.arena,
+                try scan.arena.print("{s}: {s}: {s}", .{ where, why, call.text }),
+            );
+        }
+    }
+};
+
+/// The names that the table of `call` can have, from the module that owns them; null: the
+/// module has no list for the call.
+fn foreign_takes(arena: Allocator, call: surface.Call, name: []const u8) !?bool {
+    switch (call.helper) {
+        .read, .grep, .edit, .http => return null,
+        .git => {
+            inline for (@typeInfo(git_ops.Input).@"struct".field_names) |field| {
+                if (std.mem.eql(u8, field, name)) return true;
+            }
+            return false;
+        },
+        .subagent, .query => {
+            const key = if (call.helper == .query)
+                "query"
+            else
+                try arena.print("subagent.{s}", .{call.verb});
+            const arguments = help.ARGUMENTS.get(key) orelse return null;
+            if (arguments.lenient) return null;
+            for (arguments.variants) |variant| {
+                if (has_field(variant.fields, name)) return true;
+            }
+            if (call.helper != .query) return false;
+            return helpers.is_alias(.query, name) or helpers.is_files_top_filter(name);
+        },
+    }
+}
+
+/// What is wrong with one call of a prompt text; null: the runtime takes it.
+fn call_problem(arena: Allocator, call: surface.Call) !?[]const u8 {
+    if (surface.check_keys(call)) |problem| return switch (problem) {
+        .not_a_call => "not a call",
+        .unclosed => "the braces do not close",
+        .unknown_helper => |name| try arena.print("unknown helper {s}", .{name}),
+        .unknown_field => |name| try arena.print("unknown field {s}", .{name}),
+        .reserved_key => |name| try arena.print("reserved word {s} as a bare key", .{name}),
+    };
+    if (!call.helper.has_verb() or call.any_verb()) {
+        if (call.helper != .query) return null;
+    } else {
+        const known = switch (call.helper) {
+            .git => std.meta.stringToEnum(git_ops.Verb, call.verb) != null,
+            .subagent => std.meta.stringToEnum(subagent_module.Verb, call.verb) != null or
+                std.mem.eql(u8, call.verb, WORKFLOW_STAGE_VERB),
+            .read, .grep, .edit, .http, .query => true,
+        };
+        if (!known) return try arena.print("unknown verb {s}", .{call.verb});
+    }
+    var keys = call.keys();
+    while (keys.next()) |key| {
+        if (!key.top) continue;
+        if (std.meta.stringToEnum(surface.CallOption, key.name) != null) continue;
+        const takes = try foreign_takes(arena, call, key.name) orelse return null;
+        if (!takes) return try arena.print("unknown field {s}", .{key.name});
+    }
+    return null;
+}
+
+/// A declaration of this type is one text.
+fn is_text(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |pointer| switch (pointer.size) {
+            .slice => pointer.child == u8,
+            .one => switch (@typeInfo(pointer.child)) {
+                .array => |array| array.child == u8,
+                else => false,
+            },
+            .many, .c => false,
+        },
+        else => false,
+    };
+}
+
+/// A declaration of this type is a list of texts: an array, a pointer to one, or a slice.
+fn is_text_list(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .array => |array| is_text(array.child),
+        .pointer => |pointer| switch (pointer.size) {
+            .slice => is_text(pointer.child),
+            .one => switch (@typeInfo(pointer.child)) {
+                .array => |array| is_text(array.child),
+                else => false,
+            },
+            .many, .c => false,
+        },
+        else => false,
+    };
+}
+
+/// A struct type with declarations only: the prompt files and the groups in them.
+fn is_namespace(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| info.field_names.len == 0,
+        else => false,
+    };
+}
+
+/// Scans each public text of `Namespace` and of the namespaces in it: a text, a list of
+/// texts, the values of an enum array and the values of a string map.
+fn scan_namespace(
+    comptime Namespace: type,
+    comptime path: []const u8,
+    comptime depth: u8,
+    scan: *PromptScan,
+) !void {
+    if (depth > PROMPT_NAMESPACE_DEPTH_MAX) {
+        @compileError("the prompt groups nest too deep: " ++ path);
+    }
+    inline for (@typeInfo(Namespace).@"struct".decl_names) |name| {
+        const where = path ++ "." ++ name;
+        const Decl = @TypeOf(@field(Namespace, name));
+        if (Decl == type) {
+            const Inner = @field(Namespace, name);
+            if (comptime is_namespace(Inner)) try scan_namespace(Inner, where, depth + 1, scan);
+        } else if (comptime is_text(Decl)) {
+            try scan.text(where, @field(Namespace, name));
+        } else if (comptime is_text_list(Decl)) {
+            for (@field(Namespace, name)) |item| try scan.text(where, item);
+        } else if (comptime @typeInfo(Decl) == .@"struct") {
+            if (comptime @hasField(Decl, "values") and is_text_list(@FieldType(Decl, "values"))) {
+                for (@field(Namespace, name).values) |item| try scan.text(where, item);
+            } else if (comptime @hasDecl(Decl, "values") and @hasDecl(Decl, "keys")) {
+                const values = @field(Namespace, name).values();
+                if (comptime is_text_list(@TypeOf(values))) {
+                    for (values) |item| try scan.text(where, item);
+                }
+            }
+        }
+    }
+}
+
+test "contract parity 11: each call that a prompt text shows names a helper and its fields" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var scan: PromptScan = .{ .arena = arena_state.allocator() };
+
+    try scan_namespace(prompts_root, "prompts", 0, &scan);
+    for (std.enums.values(prompt_topics.Topic)) |topic| {
+        try scan.text("prompts.topics.card", prompt_topics.card(topic).body);
+    }
+
+    for (scan.problems.items) |problem| std.debug.print("prompt call: {s}\n", .{problem});
+    try testing.expectEqual(0, scan.problems.items.len);
+    for (KNOWN_STALE, scan.stale_seen) |entry, seen| {
+        errdefer std.debug.print("KNOWN_STALE no longer triggers: {s}\n", .{entry.call});
+        try testing.expect(seen);
+    }
+    // The walk reaches the prompt files: a walk that finds no text proves nothing.
+    try testing.expect(scan.texts >= 200);
+    try testing.expect(scan.calls >= 100);
+}
+
+test {
+    _ = surface;
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 12/13: each read{} and grep{} mode returns the keys of its shape
+// ---------------------------------------------------------------------------
+
+/// A real tree behind a session catalog: a script's read{} and grep{} go through the routes
+/// that a session uses, not through a stub.
+const RouteTree = struct {
+    tmp: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    clock: SystemClock,
+    harness: FileHarness,
+    session: SessionCatalog,
+    mcp_set: McpSet,
+    stop: std.atomic.Value(bool),
+
+    const ZIG_SOURCE =
+        \\pub fn alpha() u32 {
+        \\    return 1;
+        \\}
+        \\pub fn beta() u32 {
+        \\    return 2;
+        \\}
+        \\
+    ;
+
+    fn init(tree: *RouteTree) !void {
+        const io = testing.io;
+        tree.tmp = testing.tmpDir(.{});
+        errdefer tree.tmp.cleanup();
+        tree.memory = .init(testing.allocator);
+        errdefer tree.memory.deinit();
+        const arena = tree.memory.allocator();
+        const root = try tree.tmp.dir.realPathFileAlloc(io, ".", arena);
+        const dir = tree.tmp.dir;
+        try dir.writeFile(io, .{ .sub_path = "a.zig", .data = ZIG_SOURCE });
+        try dir.writeFile(io, .{
+            .sub_path = "notes.txt",
+            .data = "one\ntwo alpha\nthree\nfour\n",
+        });
+        try dir.writeFile(io, .{ .sub_path = "data.json", .data = "{\"port\": 80}\n" });
+        try dir.writeFile(io, .{ .sub_path = "rows.jsonl", .data = "{\"n\": 1}\n{\"n\": 2}\n" });
+        tree.clock = SystemClock.init(io);
+        tree.stop = .init(false);
+        try tree.harness.init(.{
+            .gpa = testing.allocator,
+            .io = io,
+            .clock = tree.clock.clock(),
+            .guard = .{ .kind = .passthrough, .available = false },
+            .profiles = &.{null},
+            .root = root,
+            .home = root,
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .spill_dir = root,
+            .bash = "/bin/bash",
+        });
+        errdefer tree.harness.deinit();
+        tree.mcp_set = try .build(arena, harness_agent_tools.of(&tree.harness), &.{});
+        try tree.session.start(.{
+            .gpa = testing.allocator,
+            .io = io,
+            .clock = tree.clock.clock(),
+            .harness = &tree.harness,
+            .mcp_set = &tree.mcp_set,
+            .gate = .none,
+            .policy = null,
+            .root = root,
+            .grammar_root = try arena.print("{s}/grammar-cache", .{root}),
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .path_env = "/usr/bin:/bin",
+            .guard = .{ .kind = .passthrough, .available = false },
+            .session = "s_parity",
+        });
+    }
+
+    fn deinit(tree: *RouteTree) void {
+        tree.session.deinit();
+        tree.harness.deinit();
+        tree.memory.deinit();
+        tree.tmp.cleanup();
+    }
+
+    fn run(tree: *RouteTree, code: []const u8) !agent_tools.Result {
+        const arena = tree.memory.allocator();
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{});
+        const call: agent_tools.Call = .{ .id = "cm", .name = "codemode", .args_json = args };
+        return tree.session.tools().run(arena, call, &tree.stop);
+    }
+};
+
+/// One call through the real route, the shape of its result, and the keys that a script reads
+/// from it.
+const RouteCase = struct {
+    call: []const u8,
+    shape: surface.Shape,
+    keys: []const surface.ResultKey,
+    /// A Lua expression over the result `r` that holds.
+    check: []const u8 = "true",
+};
+
+const FILE_RESULT = [_]surface.ResultKey{ .text, .content, .lines, .total };
+const DEFINITION_RESULT = [_]surface.ResultKey{ .text, .items, .total };
+const BATCH_RESULT = [_]surface.ResultKey{ .text, .items, .paths };
+const GREP_RESULT = [_]surface.ResultKey{ .text, .rows, .paths, .total, .qid };
+
+/// What Lua's type() gives for the value of a contract key.
+fn lua_type(key: surface.ResultKey) []const u8 {
+    return switch (key) {
+        .text, .content, .qid, .@"error" => "string",
+        .lines, .items, .rows, .paths, .data => "table",
+        .total => "number",
+        .ok => "boolean",
+    };
+}
+
+fn expect_route_cases(cases: []const RouteCase) !void {
+    var tree: RouteTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const arena = tree.memory.allocator();
+    for (cases) |case| {
+        errdefer std.debug.print("route case: {s}\n", .{case.call});
+        var code: std.ArrayList(u8) = .empty;
+        try code.print(arena, "local r = {s}\n", .{case.call});
+        try code.appendSlice(
+            arena,
+            "if type(r) ~= 'table' then error('the result is a ' .. type(r)) end\n",
+        );
+        for (case.keys) |key| {
+            // The shape check of the route covers each key that this case reads.
+            const checked = surface.result_keys(case.shape);
+            try testing.expect(std.mem.findScalar(surface.ResultKey, checked, key) != null);
+            try code.print(
+                arena,
+                "do local v = rawget(r, '{t}')\n" ++
+                    "if type(v) ~= '{s}' then error('{t} is a ' .. type(v)) end end\n",
+                .{ key, lua_type(key), key },
+            );
+        }
+        try code.print(
+            arena,
+            "if not ({s}) then error('the check does not hold') end\nreturn 'route-ok'\n",
+            .{case.check},
+        );
+        const result = try tree.run(code.items);
+        errdefer std.debug.print("  {s}\n", .{result.text});
+        try testing.expect(!result.is_error);
+        try testing.expect(std.mem.find(u8, result.text, "route-ok") != null);
+    }
+}
+
+test "contract parity 12: each read mode gives the keys of its shape through the real route" {
+    try expect_route_cases(&.{
+        .{ .call = "read{path='notes.txt'}", .shape = .read_slice, .keys = &FILE_RESULT },
+        .{
+            .call = "read{path='notes.txt', whole=true}",
+            .shape = .read_whole,
+            .keys = &FILE_RESULT,
+            .check = "#r.lines == 4 and r.total == 4",
+        },
+        .{
+            .call = "read{path='notes.txt', lines={2,3}}",
+            .shape = .read_slice,
+            .keys = &FILE_RESULT,
+            .check = "#r.lines == 2 and r.lines[1] == 'two alpha'",
+        },
+        .{
+            .call = "read{path='notes.txt', offset=2, limit=2}",
+            .shape = .read_slice,
+            .keys = &FILE_RESULT,
+            .check = "#r.lines == 2 and r.lines[1] == 'two alpha'",
+        },
+        .{
+            // `max_bytes` moves the slice off the catalog route.
+            .call = "read{path='notes.txt', offset=2, limit=2, max_bytes=4000}",
+            .shape = .read_slice,
+            .keys = &FILE_RESULT,
+            .check = "#r.lines == 2 and r.lines[1] == 'two alpha'",
+        },
+        .{
+            .call = "read{path='notes.txt', lines={{1,2},{4,4}}}",
+            .shape = .read_ranges,
+            .keys = &.{ .text, .total },
+        },
+        .{
+            .call = "read{path='notes.txt', tail=2}",
+            .shape = .read_tail,
+            .keys = &FILE_RESULT,
+            .check = "#r.lines == 2 and r.lines[2] == 'four'",
+        },
+        .{
+            .call = "read{path='notes.txt', match='alpha'}",
+            .shape = .read_match,
+            .keys = &FILE_RESULT,
+        },
+        .{
+            .call = "read{path='notes.txt', region={line=2}}",
+            .shape = .read_region,
+            .keys = &.{ .text, .total },
+        },
+        .{
+            .call = "read{path='a.zig', outline=true}",
+            .shape = .read_outline,
+            .keys = &DEFINITION_RESULT,
+            .check = "#r.items == 2 and r.total == 6",
+        },
+        .{
+            .call = "read{path='a.zig', outline=true, max_bytes=4000}",
+            .shape = .read_outline,
+            .keys = &DEFINITION_RESULT,
+            .check = "#r.items == 2 and r.total == 6",
+        },
+        .{
+            .call = "read{path='a.zig', symbol='alpha'}",
+            .shape = .read_symbol,
+            .keys = &DEFINITION_RESULT,
+            .check = "#r.items == 1 and r.items[1].name == 'alpha' and r.total == 6",
+        },
+        .{
+            // `max_bytes` moves the symbol read off the catalog route.
+            .call = "read{path='a.zig', symbol='alpha', max_bytes=4000}",
+            .shape = .read_symbol,
+            .keys = &DEFINITION_RESULT,
+            .check = "#r.items == 1 and r.items[1].name == 'alpha' and r.total == 6",
+        },
+        .{
+            .call = "read{path='a.zig', symbols={'alpha','beta'}}",
+            .shape = .read_symbol,
+            .keys = &DEFINITION_RESULT,
+            .check = "#r.items == 2",
+        },
+        .{
+            .call = "read{paths={'a.zig','notes.txt'}}",
+            .shape = .read_batch,
+            .keys = &BATCH_RESULT,
+            .check = "#r.items == 2 and #r.paths == 2",
+        },
+        .{
+            .call = "read{qid=grep{pattern='alpha'}.qid}",
+            .shape = .read_batch,
+            .keys = &BATCH_RESULT,
+            .check = "#r.items == 2",
+        },
+        .{
+            .call = "read{path='data.json', json=true}",
+            .shape = .read_json,
+            .keys = &.{ .text, .data, .total },
+            .check = "r.data.port == 80",
+        },
+        .{
+            .call = "read{path='rows.jsonl', jsonl=true}",
+            .shape = .read_jsonl,
+            .keys = &.{ .text, .rows, .items, .total },
+            .check = "#r.rows == 2 and r.rows[2].n == 2",
+        },
+    });
+}
+
+test "contract parity 13: each grep mode gives the keys of its shape through the real route" {
+    try expect_route_cases(&.{
+        .{
+            .call = "grep{pattern='alpha'}",
+            .shape = .grep_result,
+            .keys = &GREP_RESULT,
+            .check = "r.total >= 2 and #r.paths == 2",
+        },
+        .{
+            .call = "grep{pattern='alpha', body=true}",
+            .shape = .grep_result,
+            .keys = &GREP_RESULT,
+            .check = "#r.rows >= 2 and #r.paths == 2",
+        },
+        .{
+            .call = "grep{pattern='alpha', context=1}",
+            .shape = .grep_result,
+            .keys = &GREP_RESULT,
+            .check = "#r.rows >= 2 and #r.paths == 2",
+        },
+        .{
+            .call = "grep{patterns={'alpha','beta'}}",
+            .shape = .grep_result,
+            .keys = &GREP_RESULT,
+            .check = "#r.rows >= 3",
+        },
+        .{
+            .call = "grep{pattern='alpha', paths={'a.zig','notes.txt'}}",
+            .shape = .grep_result,
+            .keys = &GREP_RESULT,
+            .check = "#r.paths == 2",
+        },
+        .{
+            .call = "grep{pattern='alpha', count=true}",
+            .shape = .grep_result,
+            .keys = &GREP_RESULT,
+        },
+        .{
+            .call = "grep{pattern='zzz_none', expect='any'}",
+            .shape = .grep_result,
+            .keys = &GREP_RESULT,
+            .check = "r.total == 0 and #r.rows == 0",
+        },
+        .{
+            // A native option: the row search does not take it, so the result is the text.
+            .call = "grep{pattern='alpha', expand='none'}",
+            .shape = .grep_text,
+            .keys = &.{.text},
+        },
+    });
 }

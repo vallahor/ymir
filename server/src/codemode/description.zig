@@ -142,28 +142,134 @@ fn remove_prefixed_line(
     return cur;
 }
 
+/// One cut of the capability projection: the text that leaves the rendered description while a
+/// capability is off.
+const Cut = struct {
+    op: Op,
+    needle: []const u8,
+    /// What a `replace` cut puts in the place of the needle.
+    with: []const u8 = "",
+    /// The prompt pieces that hold the needle. `checked_cuts` refuses a needle that one of them
+    /// does not hold, so a prompt edit cannot leave a cut that matches nothing.
+    sources: []const []const u8,
+
+    const Op = enum {
+        /// Each occurrence of the needle becomes `with`.
+        replace,
+        /// Each line that starts with the needle goes, with the `\n` that starts the needle.
+        drop_line,
+    };
+};
+
+const CORE_PIECES = [_][]const u8{ prompts.DIRECT_CORE_EDIT, prompts.DIRECT_CORE_RO };
+
+/// `list`, after the compiler found each needle in each of its sources.
+fn checked_cuts(comptime list: []const Cut) []const Cut {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        for (list) |cut| {
+            if (cut.needle.len == 0) @compileError("a projection cut has an empty needle");
+            if (cut.sources.len == 0) @compileError(
+                "the projection needle has no source: " ++ cut.needle,
+            );
+            if (cut.op == .drop_line and cut.needle[0] != '\n') @compileError(
+                "a drop_line needle starts with a line feed: " ++ cut.needle,
+            );
+            for (cut.sources) |source| {
+                if (std.mem.find(u8, source, cut.needle) == null) @compileError(
+                    "the projection needle is not in its prompt piece: " ++ cut.needle,
+                );
+            }
+        }
+        return list;
+    }
+}
+
+const SHELL_CUTS = checked_cuts(&.{
+    .{ .op = .drop_line, .needle = "\n- run{cmd,", .sources = &CORE_PIECES },
+    .{ .op = .replace, .needle = "procs{match?}, ", .sources = &.{prompts.DIRECT_JIT} },
+});
+const WRITE_CUTS = checked_cuts(&.{
+    .{
+        .op = .replace,
+        .needle = " Minimize turns: 1 call per known edit, <=2 for multi-file.",
+        .sources = &.{prompts.DIRECT_INTRO},
+    },
+});
+const HTTP_CUTS = checked_cuts(&.{
+    .{ .op = .replace, .needle = "help{load=\"http\"}|", .sources = &.{prompts.DIRECT_JIT} },
+    .{
+        .op = .replace,
+        .needle = ", http{}, and Lua",
+        .with = " and Lua",
+        .sources = &CORE_PIECES,
+    },
+});
+const GIT_CUTS = checked_cuts(&.{
+    .{ .op = .drop_line, .needle = "\n- git.<verb>", .sources = &CORE_PIECES },
+    .{
+        .op = .replace,
+        .needle = "/curl/git/cat/",
+        .with = "/curl/cat/",
+        .sources = &CORE_PIECES,
+    },
+});
+
+/// The cuts of one capability. The switch has no `else`: a new capability does not compile
+/// before its cuts are decided.
+fn cuts(cap: Capability) []const Cut {
+    return switch (cap) {
+        .shell => SHELL_CUTS,
+        .write => WRITE_CUTS,
+        .http => HTTP_CUTS,
+        .git => GIT_CUTS,
+        // `build` selects the role tail without delegation (`can_delegate`): nothing to cut.
+        .subagent => &.{},
+        // No direct piece names an MCP call.
+        .mcp => &.{},
+    };
+}
+
+/// The call tokens of one capability: a description built with the capability off holds none
+/// of them as the start of a name (`workflow.run{` is no `run{`). The switch has no `else`.
+pub fn call_tokens(cap: Capability) []const []const u8 {
+    return switch (cap) {
+        .shell => &.{ "run{", "procs{" },
+        .write => &.{ "edit{", "write{" },
+        .http => &.{ "http{", "\"http\"" },
+        .git => &.{ "git.", "git{" },
+        .subagent => &.{ "subagent.", "workflow." },
+        .mcp => &.{"mcp."},
+    };
+}
+
+/// True when `text` holds `token` as the start of a name: not after a letter, a digit, `_` or
+/// `.`.
+pub fn has_call_token(text: []const u8, token: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, text, pos, token)) |at| {
+        if (at == 0) return true;
+        const before = text[at - 1];
+        if (!std.ascii.isAlphanumeric(before) and before != '_' and before != '.') return true;
+        pos = at + 1;
+    }
+    return false;
+}
+
 fn project_disabled_direct(
     arena: Allocator,
     rendered: []const u8,
     disabled_caps: CapabilitySet,
 ) Allocator.Error![]const u8 {
     var out = rendered;
-    if (disabled_caps.contains(.write)) {
-        out = try replace_all(arena, out, " 1 call/known edit, <=2 multi-file.", "");
-    }
-    if (disabled_caps.contains(.http)) {
-        out = try replace_all(arena, out, "help{load=\"http\"}|", "");
-        out = try replace_all(arena, out, ", http{}, and Lua", " and Lua");
-    }
-    if (disabled_caps.contains(.git)) {
-        out = try remove_prefixed_line(arena, out, "\n- git.<verb>");
-        out = try replace_all(arena, out, "query/git/check", "query/check");
-        out = try replace_all(arena, out, "no git/cat/", "no cat/");
-    }
-    if (disabled_caps.contains(.shell)) {
-        out = try remove_prefixed_line(arena, out, "\n- run{cmd,");
-        out = try replace_all(arena, out, "procs{match?}, ", "");
-        out = try replace_all(arena, out, "/tests/run;", "/tests;");
+    for (std.enums.values(Capability)) |cap| {
+        if (!disabled_caps.contains(cap)) continue;
+        for (cuts(cap)) |cut| {
+            out = switch (cut.op) {
+                .replace => try replace_all(arena, out, cut.needle, cut.with),
+                .drop_line => try remove_prefixed_line(arena, out, cut.needle),
+            };
+        }
     }
     return out;
 }

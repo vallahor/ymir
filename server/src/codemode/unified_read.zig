@@ -20,6 +20,7 @@ const model_text = @import("../harness/model_text.zig");
 const read_defs = @import("../harness/read_defs.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
 const context_budget = @import("context_budget.zig");
+const surface = @import("surface.zig");
 const query_session = @import("../runner/query_session.zig");
 
 /// Default line limit for `.slice` and bare `read{path}` reads when `limit` is omitted.
@@ -1051,20 +1052,15 @@ pub const ReadError = Allocator.Error || error{
 };
 
 /// The canonical named fields accepted by unified `read{}` (excluding call options).
-pub const REQUEST_FIELDS = [_][]const u8{
-    "path",   "paths", "qid",   "offset",      "limit",     "whole",
-    "lines",  "json",  "jsonl", "outline",     "symbol",    "symbols",
-    "region", "tail",  "match", "match_regex", "max_bytes",
-};
+pub const REQUEST_FIELDS = surface.READ_REQUEST_FIELDS;
 
 /// Safe forgiving aliases accepted by unified `read{}` alongside canonical `REQUEST_FIELDS`.
-pub const FieldAlias = enum { full };
-
-pub const REQUEST_ALIASES = [_][]const u8{"full"};
-pub const ACCEPTED_FIELDS = REQUEST_FIELDS ++ REQUEST_ALIASES;
+pub const REQUEST_ALIASES = surface.READ_ALIASES;
+pub const ACCEPTED_FIELDS = surface.READ_ACCEPTED;
 
 pub fn is_alias(key: []const u8) bool {
-    return std.meta.stringToEnum(FieldAlias, key) != null;
+    const field = std.meta.stringToEnum(surface.ReadField, key) orelse return false;
+    return field.class() == .alias;
 }
 
 comptime {
@@ -1252,6 +1248,8 @@ pub const ReadEntry = struct {
     total: u32,
     truncated: bool = false,
     payload: Payload,
+    /// The definitions that a `.symbol` read shows; its payload is their text.
+    definitions: []const OutlineItem = &.{},
 };
 
 /// Structured result returned by unified `read{}`.
@@ -2489,6 +2487,7 @@ fn run_symbol(
     if (matched.items.len == 0) return error.SymbolNotFound;
 
     var out: std.ArrayList(u8) = .empty;
+    var shown: std.ArrayList(OutlineItem) = .empty;
     var truncated = false;
     const reserve: usize = 160;
     const cap = budget -| reserve;
@@ -2513,6 +2512,13 @@ fn run_symbol(
             break;
         }
         try out.appendSlice(arena, heading);
+        try shown.append(arena, .{
+            .name = entry.name,
+            .kind = @tagName(entry.kind),
+            .first = start,
+            .last = end,
+            .depth = 0,
+        });
         const snippet = try format_numbered_range(
             arena,
             loaded,
@@ -2530,7 +2536,8 @@ fn run_symbol(
         const note = try std.fmt.allocPrint(
             arena,
             "[truncated symbol output]\n" ++
-                "Next step: read{{path=\"{s}\", lines={{{d}, {d}}}}} for full lines.\n",
+                "Next step: " ++ surface.snippet("read{{path=\"{s}\", lines={{{d}, {d}}}}}") ++
+                " for full lines.\n",
             .{ loaded.display_path, first_line, first_line + 199 },
         );
         try out.appendSlice(arena, note);
@@ -2545,6 +2552,7 @@ fn run_symbol(
         .total = total,
         .truncated = truncated,
         .payload = .{ .text = out.items },
+        .definitions = shown.items,
     };
     return .{ .mode = .symbol, .entries = entries, .truncated = truncated, .text = out.items };
 }
