@@ -262,8 +262,12 @@ const Harness = struct {
         if (h.app.resume_picker.open) return .resume_picker;
         if (h.app.model_picker.open) return .model_picker;
         if (h.app.fork_picker.open) return .fork_picker;
-        if (h.app.access_popup.open) return .access;
-        if (h.app.setting != null) return .settings;
+        if (h.app.settings_overlay.open) {
+            return switch (h.app.settings_overlay.tab) {
+                .policy, .sandbox => .access,
+                .general, .model, .account => .settings,
+            };
+        }
         return .none;
     }
 
@@ -470,13 +474,12 @@ const Harness = struct {
                 h.app.subagents.show();
             },
             .settings => {
-                h.app.setting = .effort;
-                h.app.choice = 0;
-                h.app.setting_scroll = 0;
+                h.app.settings_overlay.clear_settings();
+                h.app.settings_overlay.show(.general);
             },
             .access => {
-                h.app.access_popup.clear_settings();
-                h.app.access_popup.show();
+                h.app.settings_overlay.clear_settings();
+                h.app.settings_overlay.show(.policy);
             },
             .usage => h.app.status.usage.shown = true,
         }
