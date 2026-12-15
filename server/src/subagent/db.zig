@@ -328,9 +328,21 @@ pub const Handoff = struct {
 
 pub const HandoffError = Error || error{HandoffTooLarge};
 
-/// Makes the `handoffs` table and its index when they are absent. Safe to call again.
+/// Makes the `handoffs` table and its index when they are absent. Safe to call again. The
+/// open of a project db that writes calls it (`Coordination.open`); `handoff_put` calls it
+/// for a db that no such open made. A read calls `handoff_table_exists` and makes nothing.
 pub fn handoff_schema_ensure(db: Db) Error!void {
     try db.exec(HANDOFF_SCHEMA);
+}
+
+/// True when the file has the `handoffs` table. A file that no writer opened since the table
+/// came has none: it holds no handoff.
+fn handoff_table_exists(db: Db) Error!bool {
+    var statement = try db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'handoffs' LIMIT 1",
+    );
+    defer statement.finalize();
+    return statement.step();
 }
 
 /// Saves the complete handoff of `handoff.run`. A second handoff of the same run at the same
@@ -356,7 +368,7 @@ pub fn handoff_put(db: Db, handoff: Handoff) HandoffError!void {
 
 /// The newest handoff of `run`, copied into `arena`; null when the run filed none.
 pub fn handoff_latest(db: Db, arena: std.mem.Allocator, run: []const u8) Error!?Handoff {
-    try handoff_schema_ensure(db);
+    if (!try handoff_table_exists(db)) return null;
     var statement = try db.prepare("SELECT status, summary, body, issues_json, " ++
         "not_checked_json, artifacts_json, created_at FROM handoffs WHERE run = ?1 " ++
         "ORDER BY created_at DESC LIMIT 1");
@@ -396,7 +408,7 @@ pub fn handoff_list(
     arena: std.mem.Allocator,
     filter: HandoffFilter,
 ) Error![]const Handoff {
-    try handoff_schema_ensure(db);
+    if (!try handoff_table_exists(db)) return &.{};
     var statement = try db.prepare("SELECT run, status, summary, body, issues_json, " ++
         "not_checked_json, artifacts_json, created_at FROM handoffs " ++
         "WHERE (?1 = '' OR run = ?1) AND (?2 = '' OR status = ?2) " ++
@@ -3171,6 +3183,9 @@ test "subagents db: a handoff keeps the whole body and the newest one answers" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expect(try handoff_latest(t.db, arena, "yw_a") == null);
+    try testing.expectEqual(0, (try handoff_list(t.db, arena, .{})).len);
+    // A read makes no table: a read-only connection reads a file that has none.
+    try testing.expect(!try handoff_table_exists(t.db));
     const filler: [9000]u8 = @splat('x');
     const body = "line one\nline two\n\n- finding a\n- finding b\n" ++ filler;
     try handoff_put(t.db, .{

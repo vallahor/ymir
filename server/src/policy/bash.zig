@@ -1497,8 +1497,8 @@ fn is_database_name(name: []const u8) bool {
 }
 
 const BACKENDS_STATE_LOCK = "touches ymir's own state (internal .ymir/backends database; " ++
-    "not readable via sqlite3 or db{}); use db{name=\"project\"|\"planner\"|\"ymir\"|" ++
-    "\"session\", sql=\"SELECT ...\"} or transcript{} for Ymir state";
+    "not readable via sqlite3 or query{db=...}); use query{db=\"project\"|\"planner\"|" ++
+    "\"ymir\"|\"session\", sql=\"SELECT ...\"} or transcript{} for Ymir state";
 
 /// Worktree root (`.../.ymir/local/worktrees/<self>`) when `cwd_low` is inside one.
 fn own_worktree_root(cwd_low: []const u8) ?[]const u8 {
@@ -2254,7 +2254,12 @@ test "bash parse: sqlite3 allows own worktree db, locks cross-worktree and inter
         );
         const lock = parsed.hard_lock orelse return error.TestUnexpectedResult;
         try testing.expect(std.mem.find(u8, lock, "internal .ymir/backends") != null);
-        try testing.expect(std.mem.find(u8, lock, "not readable via sqlite3 or db{}") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            lock,
+            "not readable via sqlite3 or query{db=...}); use query{db=\"project\"|\"planner\"|" ++
+                "\"ymir\"|\"session\", sql=\"SELECT ...\"} or transcript{} for Ymir state",
+        ) != null);
     }
 }
 

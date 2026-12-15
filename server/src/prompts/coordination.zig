@@ -255,8 +255,11 @@ pub const scheduler = struct {
     pub const CauseNext = union(enum) {
         none,
         text: []const u8,
-        resume_id,
+        /// The words before the resume call of the run, which `END_NEXT_RESUME_FMT` adds.
+        @"resume": []const u8,
     };
+
+    const RESUME_IT = "resume it";
 
     const READ_ERROR_RETRY =
         "read its error; resume it once the cause is fixed, or do the task another way";
@@ -264,14 +267,14 @@ pub const scheduler = struct {
     pub const CAUSE_NEXT = std.enums.EnumArray(EndCause, CauseNext).init(.{
         .none = .none,
         .done = .none,
-        .quota = .{ .text = "wait for the quota reset, then subagent resume" },
-        .login = .{ .text = "log in to the provider, then subagent resume" },
-        .overload = .resume_id,
-        .connection = .resume_id,
-        .provider = .resume_id,
-        .step_limit = .{ .text = "resume it to continue (subagent resume)" },
+        .quota = .{ .@"resume" = "wait for the quota reset, then " ++ RESUME_IT },
+        .login = .{ .@"resume" = "log in to the provider, then " ++ RESUME_IT },
+        .overload = .{ .@"resume" = RESUME_IT },
+        .connection = .{ .@"resume" = RESUME_IT },
+        .provider = .{ .@"resume" = RESUME_IT },
+        .step_limit = .{ .@"resume" = RESUME_IT ++ " to continue" },
         .crash = .{ .text = READ_ERROR_RETRY },
-        .host_restart = .resume_id,
+        .host_restart = .{ .@"resume" = RESUME_IT },
         .context_limit = .{ .text = "start a fresh subagent from brief_of{id}" },
         .tool = .{ .text = READ_ERROR_RETRY },
         .other = .{ .text = READ_ERROR_RETRY },
@@ -286,8 +289,9 @@ pub const scheduler = struct {
         "\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it " ++
         "stays down. Resume it (" ++ ParentAction.fmt(.@"resume", ParentAction.ANY_ID) ++
         ") once what kills it is fixed, or do its task another way.";
+    /// The words of `CauseNext.resume`, then the id of the run.
     pub const END_NEXT_RESUME_FMT =
-        "\nNext: resume it: " ++ ParentAction.fmt(.@"resume", "{s}");
+        "\nNext: {s}: " ++ ParentAction.fmt(.@"resume", "{s}");
     pub const NUDGE_TEXT_FMT =
         "[ymir_subagent no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: " ++
         "report_nudge\n" ++
@@ -307,6 +311,13 @@ pub const scheduler = struct {
         "tool runs (stalled): check on it (" ++ ParentAction.fmt(.status, "{0s}") ++
         "), steer it (" ++ ParentAction.fmt(.message, "{0s}") ++ ") or cancel it (" ++
         ParentAction.fmt(.cancel, "{0s}") ++ ").";
+    /// The end of the notice of a long tool call with no progress: the minutes with no output,
+    /// then the id of the run.
+    pub const LONG_NOTICE_NEXT_FMT =
+        ", no output for {0d} min, no wait reason: check on it (" ++
+        ParentAction.fmt(.status, "{1s}") ++ "), steer it (" ++
+        ParentAction.fmt(.message, "{1s}") ++ ") or cancel it (" ++
+        ParentAction.fmt(.cancel, "{1s}") ++ ").";
     pub const IDLE_NOTICE_FMT = "{s} ({s}): idle {d} min, 0 running children";
     pub const CHANGE_MODEL_REFUSED =
         "only the parent or a orchestrator of the subagent can change its model or effort";

@@ -84,7 +84,7 @@ test "db read: native query field defaults" {
     try expect_calls(&.{
         .{
             .source = "return select(2, pcall(db_query, {sql=false}))",
-            .text = "db: give sql, as in db{name=\"project\", sql=\"SELECT id, state FROM run " ++
+            .text = "db: give sql, as in query{db=\"project\", sql=\"SELECT id, state FROM run " ++
                 "LIMIT 5\"}, or schema=true",
         },
         .{

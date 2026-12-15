@@ -233,8 +233,8 @@ fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
             .updated_at => "updated",
             else => col,
         },
+        // `from` is no alias here: a message has a role, and only mail has a sender.
         .messages => switch (alias) {
-            .from => "sender",
             .created_at => "at",
             else => col,
         },
@@ -2978,8 +2978,9 @@ fn wrap_ymir_error_prompt(
     return format_error_prompt(arena, what, next);
 }
 
-/// The other entity that has a field named `column`, when `from_name` has none: a query
-/// that asks the wrong entity for a field of its neighbour gets the neighbour's name.
+/// The other entity that has a field named `column`, or that reads `column` as one of its
+/// fields (mail reads `from` as `sender`), when `from_name` has none: a query that asks the
+/// wrong entity for a field of its neighbour gets the neighbour's name.
 fn neighbour_entity_of(
     arena: Allocator,
     from_name: []const u8,
@@ -2992,8 +2993,9 @@ fn neighbour_entity_of(
             .handoffs => &HANDOFF_COLUMNS,
             else => try Query.field_names_of(arena, @tagName(entity)) orelse continue,
         };
+        const name = map_ymir_alias(@tagName(entity), column);
         for (fields) |field| {
-            if (std.mem.eql(u8, field, column)) return entity;
+            if (std.mem.eql(u8, field, name)) return entity;
         }
     }
     return null;

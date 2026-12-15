@@ -489,14 +489,23 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         direct_main,
         "review delegated code diffs before merging",
     ) != null);
-    try testing.expect(std.mem.find(u8, direct_main, "subagent.review{of=<run_id>}") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_main,
-        "workflow.start{name=\"lane\", ...}",
+        "(subagent.review{of=<run_id>}; a lane workflow reviews its own diff)",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "workflow.start{name=\"lane\", args={task=\"...\"}} is code + independent review",
     ) != null);
     try testing.expect(std.mem.find(u8, direct_main, "ask_user{questions=") != null);
-    try testing.expect(std.mem.find(u8, direct_main, "|orchestrator") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "subagent.orchestrator{task,accept={...},query|query_skip} or " ++
+            "workflow.start{name|code, args?}",
+    ) != null);
     try testing.expect(std.mem.find(u8, direct_main, "query={{clone=r.qid}}") != null);
     try testing.expect(std.mem.find(u8, direct_main, "subagent.handoff{id=\"<run>\"}") != null);
     try testing.expect(std.mem.find(

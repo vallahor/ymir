@@ -1337,7 +1337,7 @@ fn read_db(
 ) Error!Result {
     const args = try parse_args(DbArgs, arena, json);
     if (!args.schema and std.mem.trim(u8, args.sql, " \t\r\n").len == 0) return .{
-        .text = "db: give sql, as in db{name=\"project\", sql=\"SELECT id, state FROM run " ++
+        .text = "db: give sql, as in query{db=\"project\", sql=\"SELECT id, state FROM run " ++
             "LIMIT 5\"}, or schema=true",
         .failed = true,
     };

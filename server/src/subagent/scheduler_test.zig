@@ -1821,7 +1821,8 @@ test "subagents scheduler: a long call with no progress gets one urgent mail wit
     try testing.expectEqualStrings(
         "[ymir] subagent yw_h shows no progress in one long tool call " ++
             "(bash: make, 15 min): CPU 0 for 10 min, no output for 10 min, no wait reason: " ++
-            "check on it (subagent status), steer or cancel it.",
+            "check on it (subagent.status{id=\"yw_h\"}), steer it " ++
+            "(msg{to=\"yw_h\", text=\"...\"}) or cancel it (subagent.cancel{id=\"yw_h\"}).",
         mails[0].text,
     );
 }

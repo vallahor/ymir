@@ -9317,7 +9317,8 @@ test "codemode grep: body, context and paths give one table with text, rows and 
     );
     errdefer std.debug.print("{s}\n", .{result.text});
     try testing.expect(!result.is_error);
-    try testing.expectEqual(5, std.mem.count(u8, result.text, "<string table table number string>"));
+    const shape = "<string table table number string>";
+    try testing.expectEqual(5, std.mem.count(u8, result.text, shape));
 }
 
 test "codemode edit and grep: scoped read invalidation, refusal retry, and grep rows alias" {

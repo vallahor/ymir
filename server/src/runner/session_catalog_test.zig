@@ -1066,7 +1066,8 @@ test "explore reference: the result and guide give only one filled template" {
             .failed = result.is_error,
             .nested = nested,
         }}, explored);
-        const occurrences = std.mem.find(u8, line, "grep{pattern=\"add_two\", path=\"src\"}");
+        const filled = "text(grep{pattern=\"add_two\", path=\"src\", body=true})";
+        const occurrences = std.mem.find(u8, line, filled);
         try testing.expectEqual(!on, occurrences != null);
         if (on) {
             const expected = "[ymir guide] No change yet. Next: the remaining reads in one " ++

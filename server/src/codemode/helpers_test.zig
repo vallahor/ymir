@@ -7132,6 +7132,12 @@ test "codemode helpers: help, signature and contract for agent keep main bytes w
         .session_store = &session,
         .store_allocator = testing.allocator,
     };
+    // help("agent") gives the subagent topic card in full only at its first lookup in a
+    // session: each of the two help runs gets its own session, so their bytes compare.
+    var fresh: codemode.SessionStore = .{};
+    defer fresh.deinit(testing.allocator);
+    var fresh_opts = opts;
+    fresh_opts.session_store = &fresh;
 
     const h_with = try codemode.run(
         testing.allocator,
@@ -7145,7 +7151,7 @@ test "codemode helpers: help, signature and contract for agent keep main bytes w
         arena,
         empty.catalog(),
         "return help('agent')",
-        opts,
+        fresh_opts,
     );
     try testing.expect(!h_with.failed);
     try testing.expectEqualStrings(h_without.text, h_with.text);

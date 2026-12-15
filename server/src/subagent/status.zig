@@ -266,9 +266,8 @@ pub fn next(reason: Reason) []const u8 {
             "you when it stops; steer or cancel it if it should not take this long",
         .drifting => "read its activity (" ++ comptime ParentAction.text(.activity, id) ++
             "); steer it back to its task (" ++ message ++ ") or cancel it (" ++ cancel ++ ")",
-        // Pinned byte for byte by a test of the runner (runner/coordination.zig): the call
-        // is `ParentAction.message`.
-        .waiting_message => "a message wakes it (msg send)",
+        // Pinned byte for byte by a test of the runner (runner/coordination.zig).
+        .waiting_message => "a message wakes it (" ++ message ++ ")",
         .paused => "resume it (" ++ restart ++ ")",
         .no_report => "read its answer; resume it with text that asks for report{}, or accept " ++
             "the answer",
@@ -560,7 +559,7 @@ test "subagents status: the status text names the detail; next says what the par
         .{ .state = .sleeping, .wait_kind = .message },
         .{},
         "idle: waiting_message",
-        "a message wakes it (msg send)",
+        "a message wakes it (msg{to=\"...\", text=\"...\"})",
     );
     try expect_text(
         .{ .state = .failed, .cause = .overload },

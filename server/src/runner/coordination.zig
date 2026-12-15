@@ -9385,7 +9385,7 @@ test "runner coordination: db_query, search_index and lesson_store give the refe
         },
         .{
             .source = "return select(2, pcall(db_query, {}))",
-            .text = "db: give sql, as in db{name=\"project\", sql=\"SELECT id, state FROM run " ++
+            .text = "db: give sql, as in query{db=\"project\", sql=\"SELECT id, state FROM run " ++
                 "LIMIT 5\"}, or schema=true",
         },
         .{
@@ -16622,6 +16622,10 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         thread.join();
     };
     var capture: CoordCapture = .{};
+    // A main session runs one raw code lane at a time, and the row of `late` starts its run
+    // when the host serves: the raw starts that follow come from a workflow, which runs more
+    // than one lane.
+    coordination.coordinator.caller.role = .workflow;
     const started = try codemode.run(
         gpa,
         arena.allocator(),
@@ -16648,9 +16652,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         arena.allocator(),
         "{\"subagent\":{\"thinking\":\"minimal\"}}",
     );
-    // A main session runs one raw code lane at a time and `builder` is live: the next raw
-    // start comes from a workflow, which runs more than one lane.
-    coordination.coordinator.caller.role = .workflow;
+    // `builder` and `late` are live: this raw start comes from the workflow too.
     const default = try codemode.run(
         gpa,
         arena.allocator(),
@@ -16661,14 +16663,14 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     );
     coordination.coordinator.caller.role = .main;
     try testing.expect(!default.failed);
-    // reference: src/subagent_host/start_metadata.odin:68 (a named orchestrator agent keeps its
-    //   role with no metadata object): the runner forwards agent to the host.
+    // subagent.orchestrator{} is no raw code lane: main starts it while `builder` runs. The
+    // runner forwards its role to the host.
     const orchestrator = try codemode.run(
         gpa,
         arena.allocator(),
         tools_catalog,
-        "local r = agent.orchestrator{goal='lead', accept={'done'}, query_skip='no files'}; " ++
-            "return r.run",
+        "local r = subagent.orchestrator{goal='lead', accept={'done'}, " ++
+            "query_skip='no files'}; return r.run",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!orchestrator.failed);
@@ -19535,7 +19537,7 @@ test "subagent status: the run's line, next, cleanup and worktree; a wait that t
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage " ++
         "own: 1 turns, 5 tokens, 0 s active; subtree: 20 tokens · waits for message yw_w · " ++
-        "fix it\nnext: a message wakes it (msg send)";
+        "fix it\nnext: a message wakes it (msg{to=\"...\", text=\"...\"})";
     const status = try Coordination.helper_call(
         &coordination,
         arena,

@@ -437,7 +437,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "- Ymir entities (default, no db=): runs, events, mail, messages, settings, " ++
         "session_settings, kv, lessons, plans, steps, criteria, entries, decisions, " ++
         "plan_runs, plan_sessions, reports, checks, projects, sessions, branches, reviews, " ++
-        "created, backlog, requests, commitments, commitment_parts, strategies. Dot-paths " ++
+        "created, backlog, requests, commitments, commitment_parts, strategies, handoffs. " ++
+        "Dot-paths " ++
         "traverse relations (runs: plan.title); of= reads another session/run.\n" ++
         "- Generic SQLite (db=\"project\"|\"planner\"|\"session\"|\"ymir\"|id|\"path.db\"): " ++
         "declarative from=\"<table>\" (auto-FK dot-path LEFT JOINs, with={cte={...}}, " ++
@@ -449,10 +450,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "- Cell cap: a cell past 4000B is cut. query{from=..., full=true} keeps up to 32768B " ++
         "in each cell (slice=N keeps N, 1..4000); with sql= use substr(col,1,N) or " ++
         "json_extract(col,'$.k').\n" ++
-        "- Subagent handoffs: query has no handoffs entity. A run's handoff text is " ++
-        "subagent.handoff{id=\"<run>\"}; its stored result is runs.answer " ++
-        "(query{from=\"runs\", where={id=\"<run>\"}, select={\"id\",\"state\",\"answer\"}, " ++
-        "full=true}).\n" ++
+        "- Subagent handoffs: query{from=\"handoffs\", where={run=\"<run>\"}, full=true} " ++
+        "gives the handoff that a run filed with done{}, whole (columns: run, status, " ++
+        "summary, body, issues, not_checked, created; where takes run or status; newest " ++
+        "first; limit 1..200). subagent.handoff{id=\"<run>\"} gives the handoff text of a " ++
+        "run; runs.answer keeps its short result.\n" ++
         "Operators & Safe Aliases:\n" ++
         "- Canonical keys (do not use table/filter/fields/sort): from (not table), " ++
         "where (not filter), select (not fields), order (not sort; supports \"-field\" or " ++

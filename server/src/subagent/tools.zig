@@ -373,8 +373,8 @@ const PROC_STACK_SCHEMA =
     "ger\"}}}";
 
 const DB_QUERY_DESCRIPTION =
-    "Data side of the db{} and transcript{} helpers: one read-only SELECT on a ymir datab" ++
-    "ase as JSON rows. Use db{}.";
+    "Data side of query{db=...} and transcript{}: one read-only SELECT on a ymir database " ++
+    "as JSON rows. Use query{db=\"project\", sql=\"SELECT ...\"}.";
 const DB_QUERY_SCHEMA =
     "{\"type\":\"object\",\"required\":[\"sql\"],\"properties\":{\"name\":{\"type\":\"str" ++
     "ing\",\"description\":\"project | session | planner | a session or run id | a .db pa" ++

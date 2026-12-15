@@ -1822,7 +1822,7 @@ test "query_sql: an unknown field of a neighbour entity names that entity" {
     defer f.deinit();
     const arena = f.arena_state.allocator();
 
-    // `from` on messages reads as `sender`, as on mail; mail is the entity that has it.
+    // `from` is no field of messages and no alias there: mail is the entity that reads it.
     const aliased = try query_sql.run_sql_query(
         f.place(),
         testing.io,
@@ -1834,8 +1834,14 @@ test "query_sql: an unknown field of a neighbour entity names that entity" {
     try testing.expect(std.mem.find(
         u8,
         aliased.text,
-        "('sender' is a field of from=\"mail\", not of from=\"messages\")\nNext step: ",
+        "query: unknown field from in messages; fields: n, at, role, ",
     ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        aliased.text,
+        "('from' is a field of from=\"mail\", not of from=\"messages\")\nNext step: ",
+    ) != null);
+    try testing.expect(std.mem.find(u8, aliased.text, "sender") == null);
 
     const neighbour = try query_sql.run_sql_query(
         f.place(),

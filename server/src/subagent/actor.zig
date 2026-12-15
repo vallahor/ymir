@@ -17,6 +17,7 @@ const EndCause = run_module.EndCause;
 const WaitKind = run_module.WaitKind;
 const Cleanup = run_module.Cleanup;
 const CleanupWhy = run_module.CleanupWhy;
+const coord_prompts = @import("../prompts/coordination.zig").scheduler;
 const report_expected = @import("status.zig").report_expected;
 const result_module = @import("result.zig");
 const resume_note = @import("resume_note.zig");
@@ -973,8 +974,10 @@ fn write_long_notice(w: *std.Io.Writer, entry: *const Entry, now_ms: i64) std.Io
     } else {
         try w.writeAll("CPU not measured");
     }
-    try w.print(", no output for {d} min, no wait reason: check on it (subagent status), " ++
-        "steer or cancel it.", .{@divFloor(now_ms - entry.long_output_ms, minute)});
+    try w.print(coord_prompts.LONG_NOTICE_NEXT_FMT, .{
+        @divFloor(now_ms - entry.long_output_ms, minute),
+        run.id,
+    });
 }
 
 fn mark_activity(actor: *Actor, index: u32, now_ms: i64) void {
@@ -2748,7 +2751,9 @@ test "subagents actor: a long call with no progress is told once, with the evide
         defer testing.allocator.free(text);
         try testing.expectEqualStrings("[ymir] subagent yw_hung shows no progress in one long " ++
             "tool call (bash: zig build test, 15 min): CPU 0 for 10 min, no output for 10 min, " ++
-            "no wait reason: check on it (subagent status), steer or cancel it.", text);
+            "no wait reason: check on it (subagent.status{id=\"yw_hung\"}), steer it " ++
+            "(msg{to=\"yw_hung\", text=\"...\"}) or cancel it " ++
+            "(subagent.cancel{id=\"yw_hung\"}).", text);
     }
     try testing.expectEqual(1, notices);
     try testing.expectEqual(run_module.LongCheck.no_progress, f.actor.get(w).long_check);

@@ -46,11 +46,14 @@ text(query{from="reports", where={status="issues", summary={like="%flaky%"}},
 ```
 
 The handoffs and review results behind a count, one row per run (`full=true` keeps the whole
-summary; without it a long summary is cut):
+cell; without it a long cell is cut). `query{from="handoffs"}` gives what a run filed with
+`done{}`: run, status, summary, body, issues, not_checked, created (`where` takes `run` or
+`status`; newest first):
 
 ```lua
 text(query{from="reports", where={summary={like="%flaky%"}}, select={"run", "status"}}.text)
-text(query{from="reports", where={run="yw_..."}, full=true}.text)   -- one handoff, whole
+text(query{from="handoffs", where={run="yw_..."}, full=true}.text)  -- one handoff, whole
+text(query{from="handoffs", where={status="issues"}, limit=20}.text) -- the newest with issues
 text(query{from="runs", where={id="yw_..."}, full=true}.text)       -- its name and state
 ```
 
@@ -59,7 +62,8 @@ Reading a result:
 - `runs.error` with a quota or usage text is a provider limit, not code friction.
 - A count is a lead. Read the rows behind it before you call it a pattern.
 - `query{}` cannot read the `checks` entity here (it raised `no such table: run_test`) and
-  `of=` works only for messages and session settings. Use `db{}` or the files instead.
+  `of=` works only for messages and session settings. Use `query{db="project", sql=...}` or
+  the files instead.
 
 ## 3. Score each candidate
 

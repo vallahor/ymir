@@ -12570,6 +12570,13 @@ fn native_grep_call(
     return lib.arg(out, 0);
 }
 
+/// The fields of a unified grep request by name: a Lua key is text only at this edge.
+const UNIFIED_GREP_FIELDS = std.StaticStringMap(void).initComptime(blk: {
+    var entries: [unified_grep.REQUEST_FIELDS.len]struct { []const u8 } = undefined;
+    for (unified_grep.REQUEST_FIELDS, &entries) |field, *entry| entry.* = .{field};
+    break :blk entries;
+});
+
 /// True when the other route takes every field of `fields`: only then can it give the rows.
 fn unified_grep_takes(ev: *Eval, fields: TableId) bool {
     if (has_native_grep_options(ev, fields)) return false;
@@ -12578,11 +12585,7 @@ fn unified_grep_takes(ev: *Eval, fields: TableId) bool {
         if (next.k.kind == .nil) break;
         key = next.k;
         if (next.k.kind != .string) return false;
-        const name = value.as_str(&ev.o, next.k);
-        const known = for (unified_grep.REQUEST_FIELDS) |field| {
-            if (std.mem.eql(u8, field, name)) break true;
-        } else false;
-        if (!known) return false;
+        if (!UNIFIED_GREP_FIELDS.has(value.as_str(&ev.o, next.k))) return false;
     }
     return true;
 }

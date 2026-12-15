@@ -7637,7 +7637,8 @@ test "runner process: the receiver tells the parent of a quota end and does not 
             "(in 16 min)]) " ++
             "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
             PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++
-            "Next: wait for the quota reset, then subagent resume\n\n",
+            "Next: wait for the quota reset, then resume it: " ++
+            "subagent.handoff{id=\"yw_provider\", restart=true, text=\"...\"}\n\n",
     });
 }
 

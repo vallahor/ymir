@@ -637,7 +637,10 @@ fn end_text_write(
             switch (cause_next(run.cause)) {
                 .none => {},
                 .text => |next| try w.print("\nNext: {s}", .{next}),
-                .resume_id => try w.print(coord_prompts.END_NEXT_RESUME_FMT, .{run.id}),
+                .@"resume" => |lead| try w.print(
+                    coord_prompts.END_NEXT_RESUME_FMT,
+                    .{ lead, run.id },
+                ),
             }
         } else {
             const next = Status.next(status.reason);
@@ -5418,9 +5421,12 @@ test "subagents scheduler: a step limit end notice names step_limit and not prov
     defer testing.allocator.free(notice);
     try testing.expect(std.mem.find(u8, notice, "· cause step_limit") != null);
     try testing.expect(std.mem.find(u8, notice, "Status: failed: step_limit") != null);
-    try testing.expect(
-        std.mem.find(u8, notice, "Next: resume it to continue (subagent resume)\n") != null,
-    );
+    try testing.expect(std.mem.find(
+        u8,
+        notice,
+        "Next: resume it to continue: " ++
+            "subagent.handoff{id=\"yw_step\", restart=true, text=\"...\"}\n",
+    ) != null);
     try testing.expect(std.mem.find(u8, notice, "provider") == null);
 }
 
@@ -5432,14 +5438,15 @@ test "subagents scheduler: child end mail names cause and deterministic next ste
     };
     const read_err =
         "read its error; resume it once the cause is fixed, or do the task another way";
-    const resume_c = "resume it: subagent.handoff{id=\"yw_c\", restart=true, text=\"...\"}";
+    const handoff_c = "subagent.handoff{id=\"yw_c\", restart=true, text=\"...\"}";
+    const resume_c = "resume it: " ++ handoff_c;
     const cases = [_]Case{
-        .{ .cause = .quota, .next = "wait for the quota reset, then subagent resume" },
-        .{ .cause = .login, .next = "log in to the provider, then subagent resume" },
+        .{ .cause = .quota, .next = "wait for the quota reset, then " ++ resume_c },
+        .{ .cause = .login, .next = "log in to the provider, then " ++ resume_c },
         .{ .cause = .overload, .next = resume_c },
         .{ .cause = .connection, .next = resume_c },
         .{ .cause = .provider, .next = resume_c },
-        .{ .cause = .step_limit, .next = "resume it to continue (subagent resume)" },
+        .{ .cause = .step_limit, .next = "resume it to continue: " ++ handoff_c },
         .{ .cause = .crash, .state = .died, .next = read_err },
         .{ .cause = .host_restart, .state = .died, .next = resume_c },
         .{ .cause = .context_limit, .next = "start a fresh subagent from brief_of{id}" },

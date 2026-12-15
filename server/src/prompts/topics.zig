@@ -143,6 +143,8 @@ pub fn card(topic: Topic) Card {
             \\Returns: {columns, rows={{col=val}}, count, more, text}
             \\Limits & defaults:
             \\  - Prefer query{from=...} for Ymir sessions, runs, events, messages, plans, backlog.
+            \\  - query{from="handoffs", where={run="<run id>"}, full=true}: the handoff that a
+            \\    run filed with done{}, whole (where: run, status; newest first).
             \\  - Declarative mode: query{db="app.db", from="items", where={...}, limit=20}.
             \\  - Read-only SELECT or PRAGMA table_info only; credential columns are refused.
             \\  - limit: default 200, max 2000.

@@ -5152,6 +5152,29 @@ fn prepare_child_of(s: *Scheduler, parent_id: []const u8) !u32 {
     return error.TestUnexpectedResult;
 }
 
+/// Ends the reviewer of the lane `lane_idx` with an `approve` of the work run `work_idx`. A
+/// lane always starts an independent reviewer after its checks, and waits for the verdict.
+fn approve_lane_review(s: *Scheduler, rig: *Rig, lane_idx: u32, work_idx: u32) !void {
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(lane_idx).state);
+    const spawned = rig.runners.spawned.items;
+    if (spawned.len == 0) return error.TestUnexpectedResult;
+    const review_id = spawned[spawned.len - 1];
+    const review_idx = s.actor.find(review_id) orelse return error.TestUnexpectedResult;
+    try testing.expect(review_idx != work_idx);
+    try testing.expectEqualStrings(s.actor.get(lane_idx).id, s.actor.get(review_idx).parent);
+    try testing.expectEqual(run_module.TaskKind.review, s.actor.get(review_idx).kind);
+    _ = try branch_ledger.record_review(
+        rig.t.db,
+        s.actor.get(work_idx).id,
+        review_id,
+        .approve,
+        "approved",
+        10_500,
+    );
+    try s.send(.{ .report = .{ .run = review_idx, .status = .pass } });
+    try s.send(.{ .turn_ended = .{ .run = review_idx, .end = .{ .done = "approved" } } });
+}
+
 test "native workflow scheduler: Run JSON round-trip and legacy null default" {
     const gpa = testing.allocator;
     var r = try make_native_workflow("yw_nw000000000001", "sup:s1", "lane-run", .lane, "{}");
@@ -5215,7 +5238,7 @@ test "native workflow scheduler: plain, lane, patch refusal, and dry_run safety"
         else => return error.TestUnexpectedResult,
     }
 
-    // 2. lane: start -> child pass -> tree/check/prove/classify -> done.
+    // 2. lane: start -> child pass -> tree/check/prove/classify -> review approves -> done.
     const lane_wf = try make_native_workflow(
         "yw_nw000000000011",
         "sup:s1",
@@ -5231,6 +5254,8 @@ test "native workflow scheduler: plain, lane, patch refusal, and dry_run safety"
     try s.actor.get(l_child_idx).set(gpa, "wt_tip", "abc12345");
     try s.send(.{ .report = .{ .run = l_child_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = l_child_idx, .end = .{ .done = "lane ok" } } });
+    // A lane always runs an independent reviewer: the lane is done when it approves.
+    try approve_lane_review(&s, &rig, lane_idx, l_child_idx);
     try testing.expectEqual(run_module.State.done, s.actor.get(lane_idx).state);
     var l_out = try native.Outcome.decode_json(gpa, s.actor.get(lane_idx).result);
     defer l_out.deinit(gpa);
@@ -5426,6 +5451,8 @@ test "native workflow scheduler: integrate and lane_merge stop at ready without 
     try s.actor.get(lm_c_idx).set(gpa, "wt_tip", "2222bbbb");
     try s.send(.{ .report = .{ .run = lm_c_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = lm_c_idx, .end = .{ .done = "lane_merge ok" } } });
+    // A lane always runs an independent reviewer: the lane is ready when it approves.
+    try approve_lane_review(&s, &rig, lm_idx, lm_c_idx);
     try testing.expectEqual(run_module.State.done, s.actor.get(lm_idx).state);
     try testing.expectEqual(@as(u32, 1), hooks.merge_called);
     try testing.expectEqual(@as(u32, 1), hooks.fast_checks_called);
@@ -5506,6 +5533,8 @@ test "native workflow scheduler: resume_child rework path and refusal guards" {
     hooks.check_ok = true;
     try s.send(.{ .report = .{ .run = child_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = child_idx, .end = .{ .done = "reworked ok" } } });
+    // A lane always runs an independent reviewer: the lane is done when it approves.
+    try approve_lane_review(&s, &rig, lane_idx, child_idx);
     try testing.expectEqual(run_module.State.done, s.actor.get(lane_idx).state);
     var ok_out = try native.Outcome.decode_json(gpa, s.actor.get(lane_idx).result);
     defer ok_out.deinit(gpa);
