@@ -372,8 +372,9 @@ pub const DIRECT_CORE_EDIT =
     "path:{content,text,lines,total}; paths:{items={{path,content,text}}}\n" ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|\"lessons\", " ++
-    "db?, sql?, schema?, path?, where?, limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
+    "\"lessons\", db?, sql?, schema?, path?, where?, limit?} -> " ++
+    "{rows,count,qid,text} (files: depth=1 lists dir)\n" ++
     "- edit (no mix): edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
     "replace|before|after, edits?, seen?, force?} OR " ++
     "edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n" ++
@@ -397,8 +398,9 @@ pub const DIRECT_CORE_RO =
     "path:{content,text,lines,total}; paths:{items={{path,content,text}}}\n" ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|\"lessons\", " ++
-    "db?, sql?, schema?, path?, where?, limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
+    "\"lessons\", db?, sql?, schema?, path?, where?, limit?} -> " ++
+    "{rows,count,qid,text} (files: depth=1 lists dir)\n" ++
     "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
     "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, branch\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
