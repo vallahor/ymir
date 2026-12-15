@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const sqlite = @import("../store/sqlite.zig");
 const vault = @import("../vault/root.zig");
 const shell_hygiene = @import("shell_hygiene.zig");
+const shell_redirect = @import("shell_redirect.zig");
 pub const TEXT_BYTES_MAX: u32 = 2048;
 /// `session/policy_log` reads 100 rows by default and at most 1000.
 pub const READ_LIMIT_DEFAULT: u32 = 100;
@@ -203,6 +204,31 @@ pub fn write_shell_shadow(db: sqlite.Db, input: ShellShadowAudit) sqlite.Error!i
         .rule = shell_hygiene.rule(input.reason),
         .layer = "floor",
         .note = shell_hygiene.audit_note(input.reason),
+    });
+}
+
+/// Typed audit payload for an always-on `~/.ymir/env` pre-run security floor lock refusal.
+pub const EnvLockAudit = struct {
+    at_ms: i64,
+    run: []const u8 = "",
+    call_id: []const u8 = "",
+    tool: []const u8 = "bash",
+    action: []const u8,
+    reason: shell_redirect.EnvLockReason,
+};
+
+/// Writes one `policy_event` row for a `~/.ymir/env` pre-run floor lock refusal.
+pub fn write_env_lock(db: sqlite.Db, input: EnvLockAudit) sqlite.Error!i64 {
+    return write(db, .{
+        .at_ms = input.at_ms,
+        .run = input.run,
+        .call_id = input.call_id,
+        .tool = input.tool,
+        .action = input.action,
+        .decision = .deny,
+        .rule = shell_redirect.env_lock_rule(input.reason),
+        .layer = "floor",
+        .note = shell_redirect.env_lock_audit_note(input.reason),
     });
 }
 

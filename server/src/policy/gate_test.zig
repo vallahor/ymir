@@ -2161,3 +2161,57 @@ test "policy gate: default-off hot path bypasses evaluation in O(1); decoupled f
         .args = "{\"command\":\"echo hello\"}",
     }) == .ask);
 }
+
+test "policy gate shell: ~/.ymir/env floor lock refuses and audits with policy_enabled=off" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 200 };
+    const roots: Roots = .{ .workspace = "/repo", .project = "/repo", .home = "/home/u" };
+
+    const empty = settings_layers.empty_stack();
+    const off_policy = try load_settings(gpa, &empty, roots, null, .main, null);
+    var gate = PolicyGate.init(gpa, io, off_policy, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    try testing.expect(!gate.is_enabled());
+
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+
+    const r1 = gate.agent_gate().check(.{
+        .id = "env-1",
+        .name = "bash",
+        .args = "{\"command\":\"sh -c 'source ~/.ymir/env && echo $KEY'\"}",
+    });
+    try testing.expect(r1 == .deny);
+    try testing.expect(std.mem.find(u8, r1.deny, "~/.ymir/env") != null);
+
+    const r2 = gate.agent_gate().check(.{
+        .id = "env-2",
+        .name = "bash",
+        .args = "{\"command\":\". ~/.ymir/env\"}",
+    });
+    try testing.expect(r2 == .deny);
+
+    // Legitimate build command still bypasses with policy_enabled=off.
+    const r3 = gate.agent_gate().check(.{
+        .id = "ok-1",
+        .name = "bash",
+        .args = "{\"command\":\"zig build test\"}",
+    });
+    try testing.expect(r3 == .allow);
+
+    const rows = try audit.read_log(arena, db, 10);
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqual(audit.LogDecision.deny, rows[0].decision);
+    try testing.expectEqualStrings("floor:ymir_env_source", rows[0].rule);
+    try testing.expectEqualStrings("floor", rows[0].layer);
+    try testing.expectEqualStrings("env_lock=source_ymir_env", rows[0].note);
+}

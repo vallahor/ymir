@@ -8,6 +8,27 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const shell_redirect = @import("../policy/shell_redirect.zig");
+
+pub const ShellCommand = shell_redirect.ShellCommand;
+pub const RedirectTarget = shell_redirect.RedirectTarget;
+pub const Redirect = shell_redirect.Redirect;
+pub const EnvLockReason = shell_redirect.EnvLockReason;
+pub const EnvLockHit = shell_redirect.EnvLockHit;
+pub const RedirectHit = shell_redirect.RedirectHit;
+pub const GuardContext = shell_redirect.GuardContext;
+
+/// Typed pre-run refusal returned by `pre_run_guard`.
+pub const PreRunRefusal = union(enum) {
+    ymir_env_lock: EnvLockHit,
+    redirect: RedirectHit,
+};
+
+/// Outcome of `pre_run_guard`: either `.allow` or a typed `.refuse`.
+pub const PreRunVerdict = union(enum) {
+    allow,
+    refuse: PreRunRefusal,
+};
 
 /// Maximum shell command length inspected for native fast-path translation.
 pub const COMMAND_BYTES_MAX: usize = 8192;
@@ -351,6 +372,75 @@ pub fn classify_in_root(
     return switch (result) {
         .native => |plan| .{ .native = plan },
         .fallback => |reason| .{ .shell_fallback = .{ .input = input, .reason = reason } },
+    };
+}
+
+/// Always-on `~/.ymir/env*` pre-run security floor lock for `run{}` (`cmd` or `argv`).
+pub fn check_env_lock(
+    arena: Allocator,
+    input: RunInput,
+    ctx: GuardContext,
+) Allocator.Error!?EnvLockHit {
+    const command = try input_to_command(arena, input);
+    return shell_redirect.check_ymir_env_lock(arena, command, ctx);
+}
+
+/// Pre-run shell redirect guard for `run{}` (`cmd` or `argv`), unwrapping `sh -c`/`bash -c`
+/// and refusing pure shell-outs with the exact native codemode helper redirect.
+pub fn check_shell_redirect(
+    arena: Allocator,
+    input: RunInput,
+) Allocator.Error!?RedirectHit {
+    const command = try input_to_command(arena, input);
+    return shell_redirect.check_redirect(arena, command);
+}
+
+/// Combined pre-run guard: checks the always-on `~/.ymir/env*` floor lock first, then the
+/// shell redirect guard for unwrapped and top-level pure shell-outs.
+pub fn pre_run_guard(
+    arena: Allocator,
+    input: RunInput,
+    ctx: GuardContext,
+) Allocator.Error!PreRunVerdict {
+    if (try check_env_lock(arena, input, ctx)) |hit| {
+        return .{ .refuse = .{ .ymir_env_lock = hit } };
+    }
+    if (try check_shell_redirect(arena, input)) |hit| {
+        return .{ .refuse = .{ .redirect = hit } };
+    }
+    return .allow;
+}
+
+/// Formats a pre-run refusal into a clear, actionable message naming the floor lock or helpers.
+pub fn format_pre_run_refusal(
+    arena: Allocator,
+    refusal: PreRunRefusal,
+) Allocator.Error![]const u8 {
+    return switch (refusal) {
+        .ymir_env_lock => |hit| shell_redirect.env_lock_why(hit.reason),
+        .redirect => |hit| hit.format_refusal(arena),
+    };
+}
+
+fn input_to_command(arena: Allocator, input: RunInput) Allocator.Error![]const u8 {
+    return switch (input) {
+        .command => |cmd| cmd,
+        .argv => |argv| blk: {
+            var out: std.ArrayList(u8) = .empty;
+            for (argv, 0..) |arg, i| {
+                if (i > 0) try out.append(arena, ' ');
+                try out.append(arena, '\'');
+                for (arg) |ch| {
+                    if (ch == '\'') {
+                        try out.appendSlice(arena, "'\\''");
+                    } else {
+                        try out.append(arena, ch);
+                    }
+                }
+                try out.append(arena, '\'');
+            }
+            break :blk out.items;
+        },
     };
 }
 
@@ -1509,4 +1599,108 @@ test "run_dispatch: ls outside project root falls back to shell while inside-roo
             "query{from=\"files\", path=\"server/src\", where={depth=1}}",
         try format_native_hint(arena, inside.native),
     );
+}
+
+test "run_dispatch: pre-run guard locks ~/.ymir/env in top-level and unwrapped shells" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const v1 = try pre_run_guard(
+        arena,
+        .{ .command = "sh -c 'source ~/.ymir/env && echo $KEY'" },
+        .{},
+    );
+    try testing.expectEqual(std.meta.Tag(PreRunVerdict).refuse, std.meta.activeTag(v1));
+    try testing.expectEqual(
+        std.meta.Tag(PreRunRefusal).ymir_env_lock,
+        std.meta.activeTag(v1.refuse),
+    );
+    try testing.expectEqual(EnvLockReason.source_ymir_env, v1.refuse.ymir_env_lock.reason);
+    try testing.expect(v1.refuse.ymir_env_lock.unwrapped);
+    const msg1 = try format_pre_run_refusal(arena, v1.refuse);
+    try testing.expect(std.mem.find(u8, msg1, "~/.ymir/env") != null);
+
+    const v2 = try pre_run_guard(arena, .{ .command = ". ~/.ymir/env" }, .{});
+    try testing.expectEqual(std.meta.Tag(PreRunVerdict).refuse, std.meta.activeTag(v2));
+    try testing.expectEqual(EnvLockReason.source_ymir_env, v2.refuse.ymir_env_lock.reason);
+
+    const v3 = try pre_run_guard(
+        arena,
+        .{ .argv = &.{ "bash", "-c", "cat $HOME/.ymir/env.local" } },
+        .{},
+    );
+    try testing.expectEqual(std.meta.Tag(PreRunVerdict).refuse, std.meta.activeTag(v3));
+    try testing.expectEqual(EnvLockReason.read_ymir_env, v3.refuse.ymir_env_lock.reason);
+
+    const v4 = try pre_run_guard(
+        arena,
+        .{ .command = "cat ../.ymir/env" },
+        .{ .cwd = "/home/u/project", .home = "/home/u" },
+    );
+    try testing.expectEqual(std.meta.Tag(PreRunVerdict).refuse, std.meta.activeTag(v4));
+    try testing.expectEqual(EnvLockReason.read_ymir_env, v4.refuse.ymir_env_lock.reason);
+}
+
+test "run_dispatch: pre-run guard unwraps sh -c/bash -c redirects and allows builds/tests" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Unwrapped pipeline `bash -c 'cat src/foo.zig | grep bar'` -> read{}/grep{}.
+    const pipe_v = try pre_run_guard(
+        arena,
+        .{ .command = "bash -c 'cat src/foo.zig | grep bar'" },
+        .{},
+    );
+    try testing.expectEqual(std.meta.Tag(PreRunVerdict).refuse, std.meta.activeTag(pipe_v));
+    try testing.expect(pipe_v.refuse.redirect.unwrapped);
+    try testing.expect(pipe_v.refuse.redirect.has_target(.read));
+    try testing.expect(pipe_v.refuse.redirect.has_target(.grep));
+    const pipe_msg = try format_pre_run_refusal(arena, pipe_v.refuse);
+    try testing.expect(std.mem.find(u8, pipe_msg, "read{}") != null);
+    try testing.expect(std.mem.find(u8, pipe_msg, "grep{}") != null);
+
+    // Unwrapped `sh -c 'curl -s https://example.com'` -> http{}.
+    const curl_v = try pre_run_guard(
+        arena,
+        .{ .command = "sh -c 'curl -s https://example.com'" },
+        .{},
+    );
+    try testing.expectEqual(std.meta.Tag(PreRunVerdict).refuse, std.meta.activeTag(curl_v));
+    try testing.expectEqual(RedirectTarget.http, curl_v.refuse.redirect.first.target());
+    const curl_msg = try format_pre_run_refusal(arena, curl_v.refuse);
+    try testing.expect(std.mem.find(u8, curl_msg, "http{}") != null);
+
+    // Unwrapped ls, git, and inline python -> typed redirects.
+    const ls_v = try pre_run_guard(arena, .{ .command = "sh -c 'ls -la'" }, .{});
+    try testing.expectEqual(RedirectTarget.query, ls_v.refuse.redirect.first.target());
+
+    const git_v = try pre_run_guard(arena, .{ .command = "bash -c 'git status'" }, .{});
+    try testing.expectEqual(RedirectTarget.git, git_v.refuse.redirect.first.target());
+
+    const py_v = try pre_run_guard(
+        arena,
+        .{ .command = "sh -c 'python3 -c \"print(1)\"'" },
+        .{},
+    );
+    try testing.expectEqual(RedirectTarget.lua_inline, py_v.refuse.redirect.first.target());
+
+    // #1008 guardrail: legitimate build, test, binary, and script commands are always allowed.
+    const allowed = [_][]const u8{
+        "zig build test",
+        "bash -c 'zig build check && ./zig-out/bin/ymir-gui --headless --script smoke.lua'",
+        "odin test src/runner",
+        "cargo test",
+        "npm test",
+        "make check",
+        "./scripts/run_checks.sh",
+        "zig build test | grep FAIL",
+        "cat a.txt > build/out.txt",
+        "python3 scripts/bench.py",
+    };
+    for (allowed) |cmd| {
+        const verdict = try pre_run_guard(arena, .{ .command = cmd }, .{});
+        try testing.expectEqual(std.meta.Tag(PreRunVerdict).allow, std.meta.activeTag(verdict));
+    }
 }

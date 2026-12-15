@@ -22,6 +22,7 @@ const agent_module = @import("../runner/agent.zig");
 const Clock = @import("../clock.zig").Clock;
 const Procs = @import("../harness/procs.zig");
 const bash_parse = @import("bash.zig");
+const shell_redirect = @import("shell_redirect.zig");
 const rules_module = @import("rules.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const checks_lint = @import("../checks/config.zig");
@@ -620,7 +621,10 @@ fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
 
 fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .allow;
+    if (!gate.is_enabled()) {
+        if (gate.check_always_on_env_lock(call)) |why| return .{ .deny = why };
+        return .allow;
+    }
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
 }
 
@@ -630,7 +634,10 @@ fn check_bound_call(
     call: agent_module.ToolCall,
 ) agent_module.BoundResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .{ .result = .allow };
+    if (!gate.is_enabled()) {
+        if (gate.check_always_on_env_lock(call)) |why| return .{ .result = .{ .deny = why } };
+        return .{ .result = .allow };
+    }
     return gate.decide_bound(arena, call, .model) catch .{
         .result = .{ .deny = OUT_OF_MEMORY_TEXT },
     };
@@ -642,7 +649,10 @@ fn post_call(
     call: agent_module.ToolCall,
 ) agent_module.Posted {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .{ .result = .allow };
+    if (!gate.is_enabled()) {
+        if (gate.check_always_on_env_lock(call)) |why| return .{ .result = .{ .deny = why } };
+        return .{ .result = .allow };
+    }
     return gate.post(arena, call) catch .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } };
 }
 
@@ -652,10 +662,51 @@ fn post_bound_call(
     call: agent_module.ToolCall,
 ) agent_module.BoundPosted {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .{ .result = .{ .result = .allow } };
+    if (!gate.is_enabled()) {
+        if (gate.check_always_on_env_lock(call)) |why| {
+            return .{ .result = .{ .result = .{ .deny = why } } };
+        }
+        return .{ .result = .{ .result = .allow } };
+    }
     return gate.post_bound(arena, call) catch .{
         .result = .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } },
     };
+}
+
+/// Always-on security floor active even when `policy_enabled=off`: blocks any shell call
+/// referencing `~/.ymir/env*` and records an audit row when `gate.db` is available.
+fn check_always_on_env_lock(gate: *PolicyGate, call: agent_module.ToolCall) ?[]const u8 {
+    if (!check_module.is_bash(call.name)) return null;
+    if (std.ascii.findIgnoreCase(call.args, ".ymir") == null and
+        std.ascii.findIgnoreCase(gate.roots.workspace, ".ymir") == null)
+    {
+        return null;
+    }
+    var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const Args = struct { command: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(Args, arena, call.args, .{
+        .ignore_unknown_fields = true,
+    }) catch return null;
+    if (parsed.command.len == 0) return null;
+    const hit = (shell_redirect.check_ymir_env_lock(arena, parsed.command, .{
+        .cwd = gate.roots.workspace,
+        .home = gate.roots.home,
+        .io = gate.io,
+    }) catch return OUT_OF_MEMORY_TEXT) orelse return null;
+    if (gate.db) |db| {
+        const subject = arena.print("exec {s}", .{parsed.command}) catch parsed.command;
+        _ = audit.write_env_lock(db, .{
+            .at_ms = gate.clock.wall_ms(),
+            .run = gate.run,
+            .call_id = call.id,
+            .tool = call.name,
+            .action = subject,
+            .reason = hit.reason,
+        }) catch |err| std.log.warn("policy: no env_lock row: {t}", .{err});
+    }
+    return shell_redirect.env_lock_why(hit.reason);
 }
 
 fn settle_call(

@@ -6,6 +6,7 @@ pub const rules = @import("rules.zig");
 pub const layers = @import("layers.zig");
 pub const audit = @import("audit.zig");
 pub const shell_hygiene = @import("shell_hygiene.zig");
+pub const shell_redirect = @import("shell_redirect.zig");
 pub const bash = @import("bash.zig");
 pub const inline_code = @import("inline_code.zig");
 pub const check = @import("check.zig");
@@ -37,6 +38,7 @@ test {
     _ = layers;
     _ = audit;
     _ = shell_hygiene;
+    _ = shell_redirect;
     _ = bash;
     _ = inline_code;
     _ = check;

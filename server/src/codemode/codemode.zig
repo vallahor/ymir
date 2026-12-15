@@ -12716,6 +12716,11 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         );
     }
 
+    const guard_ctx: run_dispatch.GuardContext = .{
+        .cwd = runner.options.root,
+        .home = if (runner.options.env) |*env| env.get("HOME") orelse "" else "",
+        .io = runner.options.io,
+    };
     var shell_cmd_opt: ?[]const u8 = null;
     if (cmd_opt != null or argv_opt != null) {
         const input: run_dispatch.RunInput = if (argv_opt) |av|
@@ -12731,6 +12736,18 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
             runner.options.root
         else
             null;
+        if (try run_dispatch.check_env_lock(ev.arena, input, guard_ctx)) |env_hit| {
+            const gate_json = try std.json.Stringify.valueAlloc(
+                ev.arena,
+                .{ .command = shell_cmd },
+                .{},
+            );
+            if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
+            return eval.throw(
+                ev,
+                try run_dispatch.format_pre_run_refusal(ev.arena, .{ .ymir_env_lock = env_hit }),
+            );
+        }
         const plan = try run_dispatch.classify_in_root(ev.arena, input, root_opt);
         const has_root = runner.options.root.len > 0 and runner.options.io != null;
         switch (plan) {
@@ -12777,7 +12794,14 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                     }
                 }
             },
-            .shell_fallback => {},
+            .shell_fallback => {
+                if (try run_dispatch.check_shell_redirect(ev.arena, input)) |hit| {
+                    return eval.throw(
+                        ev,
+                        try run_dispatch.format_pre_run_refusal(ev.arena, .{ .redirect = hit }),
+                    );
+                }
+            },
         }
     }
 
@@ -12836,6 +12860,22 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
             const raw_cmd = final_cmd_opt orelse
                 return eval.throw_at_caller(ev, "run: cwd/dir and env require cmd or argv");
             final_cmd_opt = try compose_run_command(ev, raw_cmd, tbl);
+            if (try run_dispatch.check_env_lock(
+                ev.arena,
+                .{ .command = final_cmd_opt.? },
+                guard_ctx,
+            )) |env_hit| {
+                const gate_json = try std.json.Stringify.valueAlloc(
+                    ev.arena,
+                    .{ .command = final_cmd_opt.? },
+                    .{},
+                );
+                if (try gate_check(ev, "bash", gate_json)) |why| return eval.throw(ev, why);
+                return eval.throw(ev, try run_dispatch.format_pre_run_refusal(
+                    ev.arena,
+                    .{ .ymir_env_lock = env_hit },
+                ));
+            }
         }
     }
     if (final_cmd_opt) |shell_cmd| try set_str(ev, bash_args, "command", shell_cmd);

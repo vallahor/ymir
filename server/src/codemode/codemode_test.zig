@@ -12251,3 +12251,41 @@ test "codemode resume: edit=1 preserves lines#tag and fails on wrong tag" {
     try testing.expect(!good_resumed.is_error);
     try expect_has(good_resumed.text, "ok|alpha\nBETA\ngamma\n");
 }
+
+test "codemode run_dispatch: pre-run ~/.ymir/env lock and unwrapped redirects refuse" {
+    var r: Run = .init();
+    defer r.deinit();
+
+    // 1. Always-on ~/.ymir/env lock refuses pre-run without spawning shell (even with no gate).
+    try r.go("run{cmd=\"sh -c 'source ~/.ymir/env && echo $KEY'\"}", r.opts());
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "~/.ymir/env");
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+
+    try r.go("run{cmd=\". ~/.ymir/env\"}", r.opts());
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "~/.ymir/env");
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+
+    // 2. Unwrapped `bash -c 'cat src/foo.zig | grep bar'` refuses pre-run with read{}/grep{}.
+    try r.go("run{cmd=\"bash -c 'cat src/foo.zig | grep bar'\"}", r.opts());
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "read{}");
+    try expect_has(r.result.text, "grep{}");
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+
+    // 3. Unwrapped `sh -c 'curl -s https://example.com'` refuses pre-run with http{}.
+    try r.go("run{cmd=\"sh -c 'curl -s https://example.com'\"}", r.opts());
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "http{}");
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+
+    // 4. Legitimate build/test/script commands run without false positives.
+    try r.go(
+        \\run{cmd="zig build test"}
+        \\run{cmd="bash -c 'zig build check && ./zig-out/bin/ymir-gui --headless'"}
+        \\run{cmd="odin test src/runner"}
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+}
