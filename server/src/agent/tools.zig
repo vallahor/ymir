@@ -62,6 +62,8 @@ pub const Call = struct {
     show: ?Show = null,
     /// Optional write target borrowed for the duration of synchronous `run`.
     write_target: ?seam.WriteTarget = null,
+    /// `.required`: the policy is on and a native write without `write_target` is refused.
+    bound_mode: seam.BoundMode = .optional,
     /// The values known to be secret: a standalone JSON result is masked with them before
     /// its cut (`shaped`). Null: only the key shapes.
     secrets: ?*secret_mask.Known = null,

@@ -299,12 +299,24 @@ pub const StartError = error{ OutOfMemory, UnknownTool };
 pub const BashPurpose = harness_catalog.BashPurpose;
 pub const StartOptions = harness_catalog.StartOptions;
 pub const WaitScope = harness_catalog.WaitScope;
-
+/// A live view for one effect: the profile of the in-process path checks and the policy's read
+/// check. Do not keep it between calls.
+pub const Access = struct {
+    profile: capability.Profile,
+    /// The policy's read check; null: the policy is off.
+    policy: ?capability.ReadCheck = null,
+};
+const capability = @import("capability.zig");
 pub const Catalog = struct {
     context: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
+        /// The access view of an effect; null (or a null answer): no path check.
+        access: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+        ) error{OutOfMemory}!?Access = null,
         /// The tools, in a fixed order. The slice lives as long as the catalog.
         list: *const fn (context: *anyopaque) []const Tool,
         /// Starts one call. A call that sees `stop` ends failed with the text "interrupted".
@@ -321,6 +333,13 @@ pub const Catalog = struct {
             OutOfMemory,
         }!Result,
     };
+
+    /// The live access view of one effect; null: the policy and the sandbox are both off, so
+    /// no path check runs (an O(1) answer with no allocation).
+    pub fn access(catalog: Catalog, arena: std.mem.Allocator) error{OutOfMemory}!?Access {
+        const resolve = catalog.vtable.access orelse return null;
+        return resolve(catalog.context, arena);
+    }
 
     pub fn list(catalog: Catalog) []const Tool {
         return catalog.vtable.list(catalog.context);

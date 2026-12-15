@@ -116,6 +116,8 @@ pub const StartOptions = struct {
     parent_call_id: []const u8 = "",
     /// Optional write target borrowed until `wait` completes; null opens directly.
     write_target: ?WriteTarget = null,
+    /// `.required`: the policy is on and a native write without `write_target` is refused.
+    bound_mode: write_target_module.BoundMode = .optional,
 };
 
 pub const Catalog = struct {

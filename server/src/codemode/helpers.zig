@@ -6899,6 +6899,8 @@ fn facts_resolved(
     const gate_args = try ev.arena.print("{{\"path\":{f}}}", .{std.json.fmt(raw, .{})});
     const checked = try codemode.gate_check_path(ev, tool_name, gate_args);
     if (checked.refused) |why| return eval.throw(ev, why);
+    // The sandbox's hide list and home secrets hold with the policy off too.
+    try codemode.access_guard(ev, .read, raw);
     if (checked.resolved_path.len > 0) return checked.resolved_path;
     return platform_paths.tool_path(ev.arena, context.root, context.home_env, raw);
 }

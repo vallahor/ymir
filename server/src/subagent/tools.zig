@@ -4888,9 +4888,15 @@ pub const CoordCatalog = struct {
 
     const VTABLE: Catalog.VTable = .{
         .list = list,
+        .access = access,
         .start = CoordCatalog.start,
         .wait = CoordCatalog.wait,
     };
+
+    fn access(context: *anyopaque, arena: Allocator) Allocator.Error!?catalog_module.Access {
+        const coord: *CoordCatalog = @ptrCast(@alignCast(context));
+        return coord.inner.access(arena);
+    }
 
     pub fn init(
         gpa: Allocator,

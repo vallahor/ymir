@@ -4402,3 +4402,49 @@ test "harness edit: multi-hunk position edits apply deletes, inserts, and replac
         try tmp.dir.readFile(io, "multi.txt", &buf),
     );
 }
+
+test "bound write: a required bound mode refuses a write and an edit with no bound target" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.txt", .data = "old\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var ctx: Context = .{ .io = io, .root = root, .home = root, .bound_mode = .required };
+    const refused = try write(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"new.txt\",\"content\":\"x\\n\"}"),
+        false,
+    );
+    try testing.expect(refused.failed);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "new.txt", .{}));
+    const edit_refused = try edit(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"kept.txt\",\"old\":\"old\",\"new\":\"bad\"}"),
+        false,
+    );
+    try testing.expect(edit_refused.failed);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("old\n", try tmp.dir.readFile(io, "kept.txt", &buf));
+    // The optional mode (policy off) opens the target directly.
+    ctx.bound_mode = .optional;
+    const allowed = try write(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"new.txt\",\"content\":\"x\\n\"}"),
+        false,
+    );
+    try testing.expect(!allowed.failed);
+    const edit_allowed = try edit(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"kept.txt\",\"old\":\"old\",\"new\":\"new\"}"),
+        false,
+    );
+    try testing.expect(!edit_allowed.failed);
+    try testing.expectEqualStrings("new\n", try tmp.dir.readFile(io, "kept.txt", &buf));
+}

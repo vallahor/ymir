@@ -571,6 +571,7 @@ fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         .{
             .structured = false,
             .write_target = checked.write_target,
+            .bound_mode = harness.gate.bound_mode,
         },
         harness.stop,
     ) catch |err| switch (err) {

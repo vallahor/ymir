@@ -17,6 +17,7 @@ const provider_types = @import("../providers/types.zig");
 const rewind_module = @import("../agent/rewind.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 pub const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
+pub const BoundMode = @import("../platform/write_target.zig").BoundMode;
 const guard = @import("../sandbox/guard.zig");
 const model_catalog = @import("../catalog/model_catalog.zig");
 const PolicyGate = @import("../policy/gate.zig");
@@ -469,7 +470,16 @@ pub const RewindCatalog = struct {
             .list = list,
             .start = start,
             .wait = wait,
+            .access = access,
         } };
+    }
+
+    fn access(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}!?catalog_module.Access {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        return overlay.inner.access(arena);
     }
 
     fn list(context: *anyopaque) []const catalog_module.Tool {
@@ -619,6 +629,13 @@ pub const Gate = struct {
     preview_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) bool = null,
     /// Writes the audit row of a call that the OS sandbox refused. Null: no row.
     sandbox_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) void = null,
+    /// The live write mode: `.required` while the policy is on. Null: `.optional`.
+    bound_mode_fn: ?*const fn (context: ?*anyopaque) BoundMode = null,
+
+    pub fn bound_mode(gate: Gate) BoundMode {
+        const mode = gate.bound_mode_fn orelse return .optional;
+        return mode(gate.context);
+    }
 
     pub fn allows_codemode_stream(gate: Gate) bool {
         return gate.check_fn == null or gate.codemode_stream;

@@ -152,6 +152,8 @@ pub const Context = struct {
     spill_file: []const u8 = "",
     /// Optional write target borrowed for the call; null opens directly from the path.
     write_target: ?WriteTarget = null,
+    /// `.required`: the policy is on and a write without `write_target` is refused.
+    bound_mode: write_target.BoundMode = .optional,
     /// Optional worktree-lane guard: non-null only in isolated worktree subagent lanes.
     worktree_guard: ?WorktreeGuard = null,
     /// Notified after `write` or `edit` commits new bytes to disk; null: unobserved.
@@ -1213,6 +1215,7 @@ const ActiveTarget = struct {
         full: []const u8,
     ) write_target.UnboundError!ActiveTarget {
         if (context.write_target) |bound| return .{ .target = bound, .owned = false };
+        if (context.bound_mode == .required) return error.CannotBind;
         return .{ .target = try write_target.open(arena, context.io, full), .owned = true };
     }
 

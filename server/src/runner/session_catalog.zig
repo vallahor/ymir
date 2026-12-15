@@ -39,6 +39,9 @@ const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const Profile = @import("../sandbox/profile.zig");
+const admission = @import("../sandbox/admission.zig");
+const SandboxLevel = @import("../sandbox/level.zig").Level;
+const capability = @import("../codemode/capability.zig");
 const Host = @import("../plugin/host.zig");
 const Registry = @import("../plugin/registry.zig");
 const Coordination = @import("coordination.zig");
@@ -130,6 +133,8 @@ pub const SessionCatalog = struct {
     plugin_catalog: PluginCatalog,
     codemode: AgentTool,
     policy_hooks: PolicyHooks,
+    /// The policy whose read rules the in-process path checks use; null: no policy.
+    access_policy: ?*PolicyGate,
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
     /// The project's code file types, listed once by the initial tooling census.
@@ -268,14 +273,16 @@ pub const SessionCatalog = struct {
         session.plugin_catalog.mcp_set = inputs.mcp_set;
         session.plugin_catalog.mcp_generation = inputs.mcp_set.generation;
         try session.plugin_catalog.set_skills(inputs.skills, inputs.reload);
-        const inner: Catalog = if (inputs.policy != null) .{
+        session.access_policy = inputs.policy;
+        const inner: Catalog = .{
             .context = &session.plugin_catalog,
             .vtable = &.{
                 .list = PluginCatalog.list,
                 .start = PluginCatalog.start,
                 .wait = PluginCatalog.wait,
+                .access = session_access,
             },
-        } else session.plugin_catalog.catalog();
+        };
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| top: {
             coordination.scout = &session.scout;
@@ -328,13 +335,16 @@ pub const SessionCatalog = struct {
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
         // A missing file's recovery search passes the same hard lock as grep.
-        inputs.harness.context.search_scope = if (inputs.policy) |gate| .{
-            .context = gate,
+        // The policy's read rules and, with the sandbox on, its hide list and home secrets.
+        // `admission.base` is set with no shells too; `procs` only once they start.
+        const scoped = inputs.policy != null or inputs.harness.admission.base != null;
+        inputs.harness.context.search_scope = if (scoped) .{
+            .context = session,
             .check = search_read_refusal,
         } else null;
-        inputs.harness.context.read_scope = if (inputs.policy) |gate| .{
-            .context = gate,
-            .check = scout_read_refusal,
+        inputs.harness.context.read_scope = if (scoped) .{
+            .context = session,
+            .check = harness_read_refusal,
         } else null;
     }
 
@@ -1020,6 +1030,19 @@ const AgentTools = struct {
                 return .{ .text = outcome.text, .is_error = outcome.is_error };
             }
         }
+        // A direct file tool meets the sandbox's in-process checks, as codemode's calls do.
+        if (harness_catalog.kind_of(call.name)) |kind| {
+            const owner: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
+            if (access_of(owner)) |access| {
+                const refusal = capability.tool_refusal(
+                    arena,
+                    access.profile,
+                    kind,
+                    call.args_json,
+                ) catch return .{ .text = "out of memory", .is_error = true };
+                if (refusal) |line| return .{ .text = line, .is_error = true };
+            }
+        }
         const result = agent_tools.inner.run(arena, call, stop);
         const kind = harness_catalog.kind_of(call.name) orelse return result;
         const session: *SessionCatalog = @fieldParentPtr("agent_tools", agent_tools);
@@ -1444,13 +1467,99 @@ const PolicyHooks = struct {
     }
 };
 
+/// The access view of codemode's in-process effects (`access_of`).
+fn session_access(context: *anyopaque, arena: Allocator) Allocator.Error!?catalog_module.Access {
+    _ = arena;
+    const plugins: *PluginCatalog = @ptrCast(@alignCast(context));
+    const session: *SessionCatalog = @fieldParentPtr("plugin_catalog", plugins);
+    return access_of(session);
+}
+
+/// The access view of the session now: null in O(1), with no lock, no file read and no
+/// allocation, when the policy and the sandbox are both off.
+fn access_of(session: *SessionCatalog) ?catalog_module.Access {
+    const harness = session.harness;
+    // The harness keeps the base profile with no shells too; `procs` is set only with bash.
+    const sandbox = harness.admission.base;
+    const sandbox_on = sandbox != null and sandbox_switch_on(harness);
+    const gate = session.access_policy;
+    const policy_on = if (gate) |g| g.is_enabled() else false;
+    if (!sandbox_on and !policy_on) return null;
+    return .{
+        .profile = .{
+            .cwd = harness.context.root,
+            .io = session.io,
+            .sandbox = sandbox,
+            .on = sandbox_on,
+            .home = harness.context.home,
+        },
+        .policy = if (policy_on) .{ .context = gate.?, .allows_fn = policy_allows_read } else null,
+    };
+}
+
+/// The OS sandbox switch for the native tools: the level the last settings read left (a bash
+/// command and a settings swap read the files again), so a native tool call takes no lock and
+/// reads no settings file. No live setting: the shells' switch, else on.
+fn sandbox_switch_on(harness: *Harness) bool {
+    if (harness.admission.setting) |*live| return sandbox_cached_on(live);
+    if (!harness.has_bash) return true;
+    const switch_ = harness.procs.sandbox orelse return true;
+    return switch_.on();
+}
+
+/// The cached level of `setting` with no lock: a one-byte atomic load. The writer stores it
+/// under the setting's mutex; a reader at worst sees the level from just before a change.
+fn sandbox_cached_on(setting: *const admission.Setting) bool {
+    return @atomicLoad(SandboxLevel, &setting.level_now, .monotonic) != .off;
+}
+
+fn policy_allows_read(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error!bool {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    return gate.allows_read(arena, path);
+}
+/// The read scope of a search's files: the policy's read rules, then the sandbox's hide list
+/// and home secrets while it is on.
 fn search_read_refusal(
     context: *anyopaque,
     arena: Allocator,
     path: []const u8,
 ) Allocator.Error![]const u8 {
-    const gate: *PolicyGate = @ptrCast(@alignCast(context));
-    return if (try gate.allows_read(arena, path)) "" else "read refused";
+    const session: *SessionCatalog = @ptrCast(@alignCast(context));
+    if (session.access_policy) |gate| {
+        if (!try gate.allows_read(arena, path)) return "read refused";
+    }
+    const line = try sandbox_read_refusal(session, arena, path);
+    return if (line.len > 0) "read refused" else "";
+}
+
+/// The read scope of a missing file's recovery search: the policy's hard locks, then the
+/// sandbox's hide list and home secrets while it is on.
+fn harness_read_refusal(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const session: *SessionCatalog = @ptrCast(@alignCast(context));
+    if (session.access_policy) |gate| {
+        const refusal = try gate.scout_read_refusal(arena, path);
+        if (refusal.len > 0) return refusal;
+    }
+    return sandbox_read_refusal(session, arena, path);
+}
+
+/// The sandbox's read check of `path` while it is on: "" or the refusal line.
+fn sandbox_read_refusal(
+    session: *SessionCatalog,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const access = access_of(session) orelse return "";
+    if (!access.profile.on) return "";
+    return capability.check(arena, access.profile, .read, path);
 }
 
 /// Background replay never opens an approval card for a selected file.
@@ -1984,4 +2093,29 @@ test "session catalog: the codemode edit tool has the fields of the outcome piec
         };
         try testing.expectEqual(case.has_near, field_has_near);
     }
+}
+
+test "session catalog: a native tool reads the cached sandbox level, never the settings files" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":\"off\"}" });
+    const path = try tmp.dir.realPathFileAlloc(io, "settings.json", arena);
+    // The file turns the sandbox off; its stamps were never read, so the cache still says on.
+    var setting: admission.Setting = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .files = .{ .global = path },
+        .stamps = .initFill(.{}),
+        .level_now = .standard,
+    };
+    // The cached read takes no lock and opens no file: it still sees the old level.
+    try testing.expect(sandbox_cached_on(&setting));
+    try testing.expect(setting.stamps.get(.global).eql(.{}));
+    // The live read (a bash command) reads the file, and the cache follows it.
+    try testing.expect(!setting.on());
+    try testing.expect(!sandbox_cached_on(&setting));
 }
