@@ -428,6 +428,121 @@ fn defs_entry(
     return tree_finder.line.finder().defs(arena, path, data);
 }
 
+/// True when `source` is a syntax finder: its `defs` is safe on many threads at once.
+pub fn is_tree_finder(source: Finder) bool {
+    return source.vtable == &VTABLE;
+}
+
+/// `source.defs(arena, path, data)` read from `tree`, a whole parse of `data` that the caller
+/// made with `language`, so the file is not parsed a second time. A finder that is not the
+/// syntax finder, or a grammar of another language (a user grammar for the extension), takes
+/// the normal `defs` path. The caller keeps and deletes `tree`.
+pub fn defs_from_tree(
+    source: Finder,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+    tree: *ts.Tree,
+    language: *const ts.Language,
+) Allocator.Error!?[]const Def {
+    if (source.vtable != &VTABLE) return source.defs(arena, path, data);
+    const owner: *TreeFinder = @ptrCast(@alignCast(source.context));
+    const grammar = owner.grammar_of(path) orelse
+        return owner.line.finder().defs(arena, path, data);
+    if (grammar.language != language or data.len > SOURCE_BYTES_MAX) {
+        return defs_entry(owner, arena, path, data);
+    }
+    const compiled = owner.outline_query(grammar) orelse
+        return owner.line.finder().defs(arena, path, data);
+    // The slot lends its query cursor; its parser stays idle.
+    const slot = owner.take(grammar.language) orelse return defs_entry(owner, arena, path, data);
+    defer owner.give(slot);
+    const parsed: Parsed = .{
+        .slot = slot,
+        .tree = tree,
+        .query = compiled.query.?,
+        .roles = compiled.roles[0..compiled.role_count],
+        .values = value_kinds(grammar.name),
+    };
+    const items = try outline(arena, parsed, data, null, false) orelse
+        return owner.line.finder().defs(arena, path, data);
+    return try nest(arena, items, data);
+}
+
+test "syntax finder: definitions from a given tree match a fresh parse" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const source_finder = finder_state.finder();
+    const Case = struct { path: []const u8, data: []const u8, builtin: grammars.Builtin };
+    const cases = [_]Case{
+        .{
+            .path = "a.zig",
+            .data = "const S = struct {\n    fn inner() void {}\n};\n" ++
+                "pub fn outer(x: u32) u32 {\n    return x;\n}\ntest \"t\" {}\n",
+            .builtin = .zig,
+        },
+        .{
+            .path = "a.py",
+            .data = "class A:\n    def m(self):\n        return 1\n\ndef f():\n    pass\n",
+            .builtin = .python,
+        },
+        .{
+            .path = "a.ts",
+            .data = "export class C {\n  run(): void {}\n}\nfunction g() { return 2; }\n",
+            .builtin = .typescript,
+        },
+    };
+    for (cases) |case| {
+        const language = grammars.builtin_grammar(case.builtin).language;
+        const parser = ts.ts_parser_new() orelse return error.NoParser;
+        defer ts.ts_parser_delete(parser);
+        try testing.expect(ts.ts_parser_set_language(parser, language));
+        const tree = ts.ts_parser_parse_string(
+            parser,
+            null,
+            case.data.ptr,
+            @intCast(case.data.len),
+        ) orelse return error.NoTree;
+        defer ts.ts_tree_delete(tree);
+        const fresh = (try source_finder.defs(arena, case.path, case.data)) orelse
+            return error.NoDefs;
+        const reused = (try defs_from_tree(
+            source_finder,
+            arena,
+            case.path,
+            case.data,
+            tree,
+            language,
+        )) orelse return error.NoDefs;
+        try testing.expect(fresh.len > 0);
+        try testing.expectEqual(fresh.len, reused.len);
+        for (fresh, reused) |want, got| {
+            try testing.expectEqualStrings(want.name, got.name);
+            try testing.expectEqualStrings(want.parent, got.parent);
+            try testing.expectEqual(want.kind, got.kind);
+            try testing.expectEqual(want.first, got.first);
+            try testing.expectEqual(want.last, got.last);
+            try testing.expectEqual(want.depth, got.depth);
+            try testing.expectEqual(want.doc, got.doc);
+        }
+        // A tree of another language takes the normal path: the same answer.
+        const other = grammars.builtin_grammar(.json).language;
+        const fallback = (try defs_from_tree(
+            source_finder,
+            arena,
+            case.path,
+            case.data,
+            tree,
+            other,
+        )) orelse return error.NoDefs;
+        try testing.expectEqual(fresh.len, fallback.len);
+    }
+}
+
 /// The definitions captured by a grammar, without the line finder's guesses.
 pub fn outline_defs(
     source_finder: Finder,

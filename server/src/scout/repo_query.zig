@@ -14,6 +14,7 @@ const scout_query = @import("query.zig");
 const Scout = @import("tool.zig").Scout;
 const Store = @import("store.zig");
 const Finder = @import("finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 const Stop = @import("../search/stop.zig");
 const Searcher = @import("../search/backends.zig");
 const fff = @import("../search/fff.zig");
@@ -231,6 +232,9 @@ pub const RunOptions = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     deadline_ms: ?i64 = null,
     searcher: ?*Searcher = null,
+    /// Scan workers; null: one per core up to `SCAN_THREADS_MAX`. Tests set 1 for the serial
+    /// reference.
+    scan_workers: ?u32 = null,
 };
 
 fn resolve_searcher(scout: *Scout, opts: RunOptions) ?*Searcher {
@@ -1579,6 +1583,399 @@ const ScanResult = struct {
     fatal_error: []const u8 = "",
 };
 
+/// Workers that parse files ahead of the scan loop at most.
+const SCAN_THREADS_MAX: u32 = 8;
+/// Files one prefetch window holds at most.
+const SCAN_WINDOW_FILES_MAX: u32 = 64;
+/// Sources one window plan examines at most.
+const SCAN_PLAN_SOURCES_MAX: u32 = 4096;
+
+/// What every file scan of one `scan_entity` call shares; workers read it only.
+const FileScanContext = struct {
+    scout: *Scout,
+    entity: RepoEntity,
+    ast_inside: []const []const u8,
+    ast_not_inside: []const []const u8,
+    stop: Stop,
+};
+
+/// One file the scan parses, with the facts the scan loop decided for it.
+const ScanTask = struct {
+    index: usize,
+    builtin: grammars.Builtin,
+    lang_info: universal.LangInfo,
+    /// `from="ast"` only: the query compiled for `builtin`.
+    compiled: ?ast_query.CompiledQuery,
+};
+
+/// The items one parsed file gives; `failed`: the parse failed or a stop ended it.
+const FileScan = union(enum) {
+    failed,
+    calls: []const universal.CallRow,
+    strings: []const universal.StringRow,
+    comments: []const universal.CommentRow,
+    imports: []const universal.ImportRow,
+    refs: []const universal.RefRow,
+    pairs: []const universal.PairRow,
+    ast: []const ast_query.AstMatch,
+};
+
+/// Parses `src` once and reads the entity's items and the enclosing definitions from that
+/// one tree. Pure for a given file: a worker and the scan loop give the same items.
+fn scan_file(
+    context: *const FileScanContext,
+    arena: Allocator,
+    parser: *universal.ReusedParser,
+    src: scout_query.Source,
+    task: ScanTask,
+) Allocator.Error!FileScan {
+    const tree = parser.parse(task.builtin, src.data, context.stop) orelse return .failed;
+    defer ts.ts_tree_delete(tree);
+    const defs: []const Finder.Def = switch (context.entity) {
+        .calls, .strings, .comments, .refs, .ast => (try TreeFinder.defs_from_tree(
+            context.scout.finder,
+            arena,
+            src.path,
+            src.data,
+            tree,
+            grammars.builtin_grammar(task.builtin).language,
+        )) orelse &.{},
+        else => &.{},
+    };
+    const path = src.path;
+    const data = src.data;
+    return switch (context.entity) {
+        .calls => .{ .calls = try universal.extract_calls(arena, path, data, tree, defs) },
+        .strings => .{ .strings = try universal.extract_strings(arena, path, data, tree, defs) },
+        .comments => .{
+            .comments = try universal.extract_comments(arena, path, data, tree, defs),
+        },
+        .imports => .{
+            .imports = try universal.extract_imports(arena, path, data, tree, task.builtin),
+        },
+        .refs => .{ .refs = try universal.extract_refs(arena, path, data, tree, defs) },
+        .pairs => .{
+            .pairs = try universal.extract_pairs(arena, path, data, tree, task.lang_info),
+        },
+        .ast => .{
+            .ast = if (task.compiled) |compiled|
+                try ast_query.execute(arena, compiled, tree, data, path, defs, .{
+                    .inside = context.ast_inside,
+                    .not_inside = context.ast_not_inside,
+                    .stop = context.stop,
+                })
+            else
+                &.{},
+        },
+        else => unreachable,
+    };
+}
+
+/// Decides which built rows the scan keeps before the caller filters them with `where`.
+/// A row is dropped only after a kept row passed `where`, and only when `eval_where`
+/// fails on it with no issue: the caller would drop it the same way, its filtered rows
+/// are not empty, so its zero-hit fallback never reads the full row pool.
+const RowGate = struct {
+    where: ?JsonValue,
+    hit_seen: bool = false,
+    /// Rows dropped; they still count toward `SCAN_ROWS_MAX`.
+    dropped: usize = 0,
+};
+
+/// Appends `scratch` to `rows` as a new row unless `gate` drops it. `copy`: the values
+/// live in a worker arena, so the row takes copies in `arena`.
+fn keep_row(
+    arena: Allocator,
+    rows: *std.ArrayList(Row),
+    scratch: *const Row,
+    gate: *RowGate,
+    copy: bool,
+) Allocator.Error!void {
+    if (gate.where) |clause| {
+        var scratch_issues: std.ArrayList(Issue) = .empty;
+        const passes = try eval_where(arena, scratch.*, clause, &scratch_issues);
+        if (passes) {
+            gate.hit_seen = true;
+        } else if (gate.hit_seen and scratch_issues.items.len == 0) {
+            gate.dropped += 1;
+            return;
+        }
+    }
+    var row: Row = .empty;
+    try row.ensureTotalCapacity(arena, scratch.count());
+    var it = scratch.iterator();
+    while (it.next()) |entry| {
+        const key = if (copy) try arena.dupe(u8, entry.key_ptr.*) else entry.key_ptr.*;
+        const value: CellValue = switch (entry.value_ptr.*) {
+            .string => |text| .{ .string = if (copy) try arena.dupe(u8, text) else text },
+            else => |other| other,
+        };
+        row.putAssumeCapacity(key, value);
+    }
+    try rows.append(arena, row);
+}
+
+/// Turns the items of one parsed file into rows, in item order.
+fn append_scan_rows(
+    arena: Allocator,
+    rows: *std.ArrayList(Row),
+    scratch: *Row,
+    gate: *RowGate,
+    scanned: FileScan,
+    copy: bool,
+) Allocator.Error!void {
+    switch (scanned) {
+        .failed => unreachable,
+        .calls => |items| for (items) |c| {
+            scratch.clearRetainingCapacity();
+            try scratch.put(arena, "path", .{ .string = c.path });
+            try scratch.put(arena, "line", .{ .int = c.line });
+            try scratch.put(arena, "callee", .{ .string = c.callee });
+            try scratch.put(arena, "enclosing", .{ .string = c.enclosing });
+            try scratch.put(arena, "text", .{ .string = c.text });
+            try keep_row(arena, rows, scratch, gate, copy);
+        },
+        .strings => |items| for (items) |s| {
+            scratch.clearRetainingCapacity();
+            try scratch.put(arena, "path", .{ .string = s.path });
+            try scratch.put(arena, "line", .{ .int = s.line });
+            try scratch.put(arena, "value", .{ .string = s.value });
+            try scratch.put(arena, "enclosing", .{ .string = s.enclosing });
+            try scratch.put(arena, "text", .{ .string = s.text });
+            try keep_row(arena, rows, scratch, gate, copy);
+        },
+        .comments => |items| for (items) |c| {
+            scratch.clearRetainingCapacity();
+            try scratch.put(arena, "path", .{ .string = c.path });
+            try scratch.put(arena, "line", .{ .int = c.line });
+            try scratch.put(arena, "text", .{ .string = c.text });
+            try scratch.put(arena, "enclosing", .{ .string = c.enclosing });
+            try scratch.put(arena, "kind", .{ .string = @tagName(c.kind) });
+            try keep_row(arena, rows, scratch, gate, copy);
+        },
+        .imports => |items| for (items) |imp| {
+            scratch.clearRetainingCapacity();
+            try scratch.put(arena, "path", .{ .string = imp.path });
+            try scratch.put(arena, "line", .{ .int = imp.line });
+            try scratch.put(arena, "target", .{ .string = imp.target });
+            try scratch.put(arena, "alias", .{ .string = imp.alias });
+            try scratch.put(arena, "text", .{ .string = imp.text });
+            try keep_row(arena, rows, scratch, gate, copy);
+        },
+        .refs => |items| for (items) |rf| {
+            scratch.clearRetainingCapacity();
+            try scratch.put(arena, "path", .{ .string = rf.path });
+            try scratch.put(arena, "line", .{ .int = rf.line });
+            try scratch.put(arena, "name", .{ .string = rf.name });
+            try scratch.put(arena, "enclosing", .{ .string = rf.enclosing });
+            try scratch.put(arena, "kind", .{ .string = @tagName(rf.kind) });
+            try scratch.put(arena, "text", .{ .string = rf.text });
+            try keep_row(arena, rows, scratch, gate, copy);
+        },
+        .pairs => |items| for (items) |p| {
+            scratch.clearRetainingCapacity();
+            try scratch.put(arena, "path", .{ .string = p.path });
+            try scratch.put(arena, "line", .{ .int = p.line });
+            try scratch.put(arena, "key", .{ .string = p.key });
+            try scratch.put(arena, "key_path", .{ .string = p.key_path });
+            try scratch.put(arena, "value", .{ .string = p.value });
+            try scratch.put(arena, "kind", .{ .string = @tagName(p.kind) });
+            try keep_row(arena, rows, scratch, gate, copy);
+        },
+        .ast => |items| for (items) |m| {
+            scratch.clearRetainingCapacity();
+            try scratch.put(arena, "path", .{ .string = m.path });
+            try scratch.put(arena, "line", .{ .int = m.line });
+            try scratch.put(arena, "end_line", .{ .int = m.end_line });
+            try scratch.put(arena, "node_kind", .{ .string = m.node_kind });
+            try scratch.put(arena, "enclosing", .{ .string = m.enclosing });
+            try scratch.put(arena, "text", .{ .string = m.text });
+            // Expose each capture as `<name>` and `captures.<name>`.
+            for (m.captures) |cap| {
+                if (cap.name.len == 0) continue;
+                if (!scratch.contains(cap.name)) {
+                    try scratch.put(arena, cap.name, .{ .string = cap.text });
+                }
+                const prefixed = try std.fmt.allocPrint(arena, "captures.{s}", .{cap.name});
+                if (!scratch.contains(prefixed)) {
+                    try scratch.put(arena, prefixed, .{ .string = cap.text });
+                }
+            }
+            try keep_row(arena, rows, scratch, gate, copy);
+        },
+    }
+}
+
+/// The filters that decide, before any count changes, which files the scan loop parses.
+const ScanPlanFilter = struct {
+    entity: RepoEntity,
+    glob_pat: []const u8,
+    lang_filter: []const u8,
+    literals: []const []const u8,
+    compiled_ast: *const std.AutoHashMapUnmanaged(grammars.Builtin, ast_query.CompiledQuery),
+    compile_failed: *const std.AutoHashMapUnmanaged(grammars.Builtin, void),
+};
+
+/// The task of `src` when the scan loop would parse it; null: a skip, or an `ast` grammar
+/// with no compiled query yet (the loop compiles and parses it itself).
+fn plan_task(src: scout_query.Source, index: usize, filter: ScanPlanFilter) ?ScanTask {
+    if (src.kind != .file) return null;
+    if (filter.glob_pat.len > 0 and !glob_match(filter.glob_pat, src.path)) return null;
+    const lang_info = universal.language_for_path(src.path);
+    if (filter.lang_filter.len > 0 and !lang_matches(lang_info, filter.lang_filter)) return null;
+    if (src.data.len == 0) return null;
+    if (filter.literals.len > 0 and !ast_query.file_passes_prefilter(src.data, filter.literals)) {
+        return null;
+    }
+    const builtin = lang_info.builtin orelse return null;
+    if (filter.entity == .pairs and !lang_info.is_zon and
+        builtin != .json and builtin != .yaml and builtin != .toml)
+    {
+        return null;
+    }
+    var compiled: ?ast_query.CompiledQuery = null;
+    if (filter.entity == .ast) {
+        if (filter.compile_failed.contains(builtin)) return null;
+        compiled = filter.compiled_ast.get(builtin) orelse return null;
+    }
+    return .{ .index = index, .builtin = builtin, .lang_info = lang_info, .compiled = compiled };
+}
+
+/// Workers for one scan: one with no syntax finder, whose `defs` may not be thread-safe.
+fn scan_worker_count(source: Finder, wanted: ?u32) u32 {
+    if (!TreeFinder.is_tree_finder(source)) return 1;
+    if (wanted) |count| return @max(1, @min(count, SCAN_THREADS_MAX));
+    const cpu_count: usize = std.Thread.getCpuCount() catch 4;
+    return @intCast(@max(1, @min(cpu_count, SCAN_THREADS_MAX)));
+}
+
+/// A window of the next files the scan loop parses, scanned ahead by bounded workers. The
+/// loop stays the only owner of counts, limits, stops and row order: it takes each file's
+/// items in source order and scans a file itself when no worker has its items.
+const ScanPrefetch = struct {
+    worker_count: u32,
+    tasks: [SCAN_WINDOW_FILES_MAX]ScanTask = undefined,
+    slots: [SCAN_WINDOW_FILES_MAX]Slot = undefined,
+    task_count: u32 = 0,
+    /// Tasks the loop has passed; the window is drained at `task_count`.
+    taken: u32 = 0,
+    next: std.atomic.Value(u32) = .init(0),
+    /// One per worker; the items of a window live there until the next plan.
+    arenas: [SCAN_THREADS_MAX]std.heap.ArenaAllocator,
+    parsers: [SCAN_THREADS_MAX]universal.ReusedParser = @splat(.{}),
+    /// The scan loop's own parser; used only while no worker runs.
+    main_parser: universal.ReusedParser = .{},
+
+    const Slot = struct { ready: bool, result: FileScan };
+
+    fn init(worker_count: u32) ScanPrefetch {
+        assert(worker_count >= 1 and worker_count <= SCAN_THREADS_MAX);
+        return .{ .worker_count = worker_count, .arenas = @splat(.init(std.heap.smp_allocator)) };
+    }
+
+    fn deinit(prefetch: *ScanPrefetch) void {
+        for (&prefetch.arenas) |*arena| arena.deinit();
+        for (&prefetch.parsers) |*parser| parser.deinit();
+        prefetch.main_parser.deinit();
+        prefetch.* = undefined;
+    }
+
+    fn inline_parser(prefetch: *ScanPrefetch) *universal.ReusedParser {
+        return &prefetch.main_parser;
+    }
+
+    fn drained(prefetch: *const ScanPrefetch) bool {
+        return prefetch.taken == prefetch.task_count;
+    }
+
+    /// The slot of source `index`; null: the window does not hold it.
+    fn take(prefetch: *ScanPrefetch, index: usize) ?Slot {
+        while (prefetch.taken < prefetch.task_count) {
+            const at = prefetch.taken;
+            if (prefetch.tasks[at].index > index) return null;
+            prefetch.taken += 1;
+            if (prefetch.tasks[at].index == index) return prefetch.slots[at];
+        }
+        return null;
+    }
+
+    /// A new window from `first` on, at most `parses_left` files; empty with one worker
+    /// or fewer than two files. Frees the items of the last window: take them first.
+    fn plan(
+        prefetch: *ScanPrefetch,
+        sources: []const scout_query.Source,
+        filter: ScanPlanFilter,
+        first: ScanTask,
+        parses_left: usize,
+    ) void {
+        assert(prefetch.drained());
+        for (&prefetch.arenas) |*arena| _ = arena.reset(.retain_capacity);
+        prefetch.task_count = 0;
+        prefetch.taken = 0;
+        if (prefetch.worker_count <= 1) return;
+        const window: usize = @min(SCAN_WINDOW_FILES_MAX, parses_left);
+        if (window < 2) return;
+        prefetch.tasks[0] = first;
+        prefetch.task_count = 1;
+        var examined: u32 = 0;
+        var index = first.index + 1;
+        while (index < sources.len and prefetch.task_count < window and
+            examined < SCAN_PLAN_SOURCES_MAX) : ({
+            index += 1;
+            examined += 1;
+        }) {
+            const task = plan_task(sources[index], index, filter) orelse continue;
+            prefetch.tasks[prefetch.task_count] = task;
+            prefetch.task_count += 1;
+        }
+        if (prefetch.task_count < 2) prefetch.task_count = 0;
+        for (prefetch.slots[0..prefetch.task_count]) |*slot| {
+            slot.* = .{ .ready = false, .result = .failed };
+        }
+    }
+
+    /// Scans the window with the workers and waits for all of them.
+    fn run(
+        prefetch: *ScanPrefetch,
+        io: std.Io,
+        context: *const FileScanContext,
+        sources: []const scout_query.Source,
+    ) std.Io.Cancelable!void {
+        if (prefetch.task_count == 0) return;
+        prefetch.next.store(0, .monotonic);
+        const count = @min(prefetch.worker_count, prefetch.task_count);
+        var group: std.Io.Group = .init;
+        for (0..count) |worker| {
+            group.async(io, work, .{ prefetch, context, sources, @as(u32, @intCast(worker)) });
+        }
+        try group.await(io);
+    }
+
+    fn work(
+        prefetch: *ScanPrefetch,
+        context: *const FileScanContext,
+        sources: []const scout_query.Source,
+        worker: u32,
+    ) void {
+        const arena = prefetch.arenas[worker].allocator();
+        const parser = &prefetch.parsers[worker];
+        // Each pass claims one task, so the loop ends within `task_count` passes.
+        while (true) {
+            const at = prefetch.next.fetchAdd(1, .monotonic);
+            if (at >= prefetch.task_count) return;
+            // A stop leaves the rest not ready; the loop sees the stop first.
+            context.stop.check() catch return;
+            const task = prefetch.tasks[at];
+            const result = scan_file(context, arena, parser, sources[task.index], task) catch |err|
+                switch (err) {
+                    // The loop scans this file itself and meets the error there.
+                    error.OutOfMemory => continue,
+                };
+            prefetch.slots[at] = .{ .ready = true, .result = result };
+        }
+    }
+};
+
 fn scan_entity(
     scout: *Scout,
     arena: Allocator,
@@ -1683,6 +2080,17 @@ fn scan_entity(
             @min(PARSE_DEADLINE_MS, @as(u64, @intCast(remaining))),
         );
     };
+    const file_context: FileScanContext = .{
+        .scout = scout,
+        .entity = entity,
+        .ast_inside = ast_inside,
+        .ast_not_inside = ast_not_inside,
+        .stop = parse_stop,
+    };
+    var prefetch: ScanPrefetch = .init(scan_worker_count(scout.finder, opts.scan_workers));
+    defer prefetch.deinit();
+    var gate: RowGate = .{ .where = where_prefilter };
+    var scratch_row: Row = .empty;
 
     for (sources, 0..) |src, idx| {
         if (idx < start_file_index) continue;
@@ -1724,7 +2132,7 @@ fn scan_entity(
             };
         };
 
-        if (rows.items.len >= SCAN_ROWS_MAX) {
+        if (rows.items.len + gate.dropped >= SCAN_ROWS_MAX) {
             return .{
                 .rows = rows.items,
                 .partial = .scan_rows_max,
@@ -2021,7 +2429,49 @@ fn scan_entity(
         }
 
         files_parsed += 1;
-        const tree = universal.parse_tree_with_stop(builtin, src.data, parse_stop) orelse {
+        const task: ScanTask = .{
+            .index = idx,
+            .builtin = builtin,
+            .lang_info = lang_info,
+            .compiled = if (entity == .ast) compiled_ast.get(builtin) else null,
+        };
+        const scanned: FileScan, const copy: bool = scanned: {
+            var found = prefetch.take(idx);
+            if (found == null and prefetch.drained()) {
+                const parses_left: usize = parses_max - (files_parsed - 1);
+                prefetch.plan(sources, .{
+                    .entity = entity,
+                    .glob_pat = glob_pat,
+                    .lang_filter = lang_filter,
+                    .literals = all_literals.items,
+                    .compiled_ast = &compiled_ast,
+                    .compile_failed = &compile_failed_langs,
+                }, task, parses_left);
+                prefetch.run(scout.io, &file_context, sources) catch |err| switch (err) {
+                    error.Canceled => return .{
+                        .rows = rows.items,
+                        .partial = .deadline,
+                        .next_file_index = idx,
+                        .files_scanned = files_scanned,
+                        .files_parsed = files_parsed - 1,
+                        .files_skipped_prefilter = files_skipped_prefilter,
+                        .fallback_files = fallback_files,
+                        .coverage = compute_coverage(syntax_files, fallback_files),
+                        .fallback_notes = fallback_notes.items,
+                    },
+                };
+                found = prefetch.take(idx);
+            }
+            if (found) |held| {
+                if (held.ready) break :scanned .{ held.result, true };
+            }
+            // Not in the window, or no worker reached it before a stop: parse it here.
+            break :scanned .{
+                try scan_file(&file_context, arena, prefetch.inline_parser(), src, task),
+                false,
+            };
+        };
+        if (scanned == .failed) {
             if (entity == .calls or entity == .strings or entity == .comments or
                 entity == .imports or entity == .refs)
             {
@@ -2045,137 +2495,9 @@ fn scan_entity(
                 );
             }
             continue;
-        };
-        defer ts.ts_tree_delete(tree);
-        syntax_files += 1;
-
-        const defs: []const Finder.Def = switch (entity) {
-            .calls, .strings, .comments, .refs, .ast => (try scout.finder.defs(
-                arena,
-                src.path,
-                src.data,
-            )) orelse &.{},
-            else => &.{},
-        };
-
-        switch (entity) {
-            .calls => {
-                const calls = try universal.extract_calls(arena, src.path, src.data, tree, defs);
-                for (calls) |c| {
-                    var r: Row = .empty;
-                    try r.put(arena, "path", .{ .string = c.path });
-                    try r.put(arena, "line", .{ .int = c.line });
-                    try r.put(arena, "callee", .{ .string = c.callee });
-                    try r.put(arena, "enclosing", .{ .string = c.enclosing });
-                    try r.put(arena, "text", .{ .string = c.text });
-                    try rows.append(arena, r);
-                }
-            },
-            .strings => {
-                const strs = try universal.extract_strings(arena, src.path, src.data, tree, defs);
-                for (strs) |s| {
-                    var r: Row = .empty;
-                    try r.put(arena, "path", .{ .string = s.path });
-                    try r.put(arena, "line", .{ .int = s.line });
-                    try r.put(arena, "value", .{ .string = s.value });
-                    try r.put(arena, "enclosing", .{ .string = s.enclosing });
-                    try r.put(arena, "text", .{ .string = s.text });
-                    try rows.append(arena, r);
-                }
-            },
-            .comments => {
-                const cmts = try universal.extract_comments(arena, src.path, src.data, tree, defs);
-                for (cmts) |c| {
-                    var r: Row = .empty;
-                    try r.put(arena, "path", .{ .string = c.path });
-                    try r.put(arena, "line", .{ .int = c.line });
-                    try r.put(arena, "text", .{ .string = c.text });
-                    try r.put(arena, "enclosing", .{ .string = c.enclosing });
-                    try r.put(arena, "kind", .{ .string = @tagName(c.kind) });
-                    try rows.append(arena, r);
-                }
-            },
-            .imports => {
-                const imps = try universal.extract_imports(
-                    arena,
-                    src.path,
-                    src.data,
-                    tree,
-                    builtin,
-                );
-                for (imps) |imp| {
-                    var r: Row = .empty;
-                    try r.put(arena, "path", .{ .string = imp.path });
-                    try r.put(arena, "line", .{ .int = imp.line });
-                    try r.put(arena, "target", .{ .string = imp.target });
-                    try r.put(arena, "alias", .{ .string = imp.alias });
-                    try r.put(arena, "text", .{ .string = imp.text });
-                    try rows.append(arena, r);
-                }
-            },
-            .refs => {
-                const refs = try universal.extract_refs(arena, src.path, src.data, tree, defs);
-                for (refs) |rf| {
-                    var r: Row = .empty;
-                    try r.put(arena, "path", .{ .string = rf.path });
-                    try r.put(arena, "line", .{ .int = rf.line });
-                    try r.put(arena, "name", .{ .string = rf.name });
-                    try r.put(arena, "enclosing", .{ .string = rf.enclosing });
-                    try r.put(arena, "kind", .{ .string = @tagName(rf.kind) });
-                    try r.put(arena, "text", .{ .string = rf.text });
-                    try rows.append(arena, r);
-                }
-            },
-            .pairs => {
-                const pairs = try universal.extract_pairs(
-                    arena,
-                    src.path,
-                    src.data,
-                    tree,
-                    lang_info,
-                );
-                for (pairs) |p| {
-                    var r: Row = .empty;
-                    try r.put(arena, "path", .{ .string = p.path });
-                    try r.put(arena, "line", .{ .int = p.line });
-                    try r.put(arena, "key", .{ .string = p.key });
-                    try r.put(arena, "key_path", .{ .string = p.key_path });
-                    try r.put(arena, "value", .{ .string = p.value });
-                    try r.put(arena, "kind", .{ .string = @tagName(p.kind) });
-                    try rows.append(arena, r);
-                }
-            },
-            .ast => {
-                const cq = compiled_ast.get(builtin) orelse continue;
-                const matches = try ast_query.execute(arena, cq, tree, src.data, src.path, defs, .{
-                    .inside = ast_inside,
-                    .not_inside = ast_not_inside,
-                    .stop = parse_stop,
-                });
-                for (matches) |m| {
-                    var r: Row = .empty;
-                    try r.put(arena, "path", .{ .string = m.path });
-                    try r.put(arena, "line", .{ .int = m.line });
-                    try r.put(arena, "end_line", .{ .int = m.end_line });
-                    try r.put(arena, "node_kind", .{ .string = m.node_kind });
-                    try r.put(arena, "enclosing", .{ .string = m.enclosing });
-                    try r.put(arena, "text", .{ .string = m.text });
-                    // Expose each capture as `<name>` and `captures.<name>`.
-                    for (m.captures) |cap| {
-                        if (cap.name.len == 0) continue;
-                        if (!r.contains(cap.name)) {
-                            try r.put(arena, cap.name, .{ .string = cap.text });
-                        }
-                        const prefixed = try std.fmt.allocPrint(arena, "captures.{s}", .{cap.name});
-                        if (!r.contains(prefixed)) {
-                            try r.put(arena, prefixed, .{ .string = cap.text });
-                        }
-                    }
-                    try rows.append(arena, r);
-                }
-            },
-            else => unreachable,
         }
+        syntax_files += 1;
+        try append_scan_rows(arena, &rows, &scratch_row, &gate, scanned, copy);
     }
 
     // If `ast` failed to compile for all languages and produced 0 rows, mark fatal.

@@ -2557,3 +2557,114 @@ test "repo_query: plain wildcard in where returns matching fallback rows and ope
     try std.testing.expect(std.mem.find(u8, r_glob.text, "not glob") != null);
     try std.testing.expect(std.mem.find(u8, r_glob.text, "glob=\"*api*\"") != null);
 }
+
+/// `text` with each handle `s<digits>-rq` written as `s#-rq`.
+fn without_handle_numbers(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, text.len);
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 's' and index + 1 < text.len and std.ascii.isDigit(text[index + 1])) {
+            var end = index + 1;
+            while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+            if (std.mem.startsWith(u8, text[end..], "-rq")) {
+                out.appendSliceAssumeCapacity("s#");
+                index = end;
+                continue;
+            }
+        }
+        out.appendAssumeCapacity(text[index]);
+        index += 1;
+    }
+    return out.items;
+}
+
+test "repo_query: parallel scan output equals the serial scan for each parsed entity" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    // More files than one prefetch window holds, so the scan crosses windows.
+    for (0..150) |index| {
+        const sub_path = try std.fmt.allocPrint(arena, "src/gen/m{d:0>3}.zig", .{index});
+        const data = try std.fmt.allocPrint(arena,
+            \\/// Module {d} doc
+            \\const std = @import("std");
+            \\
+            \\pub fn run_{d}(x: u32) u32 {{
+            \\    // step {d}
+            \\    const label = "gen-{d}";
+            \\    std.debug.print("{{s}}", .{{label}});
+            \\    return helper_{d}(x) + {d};
+            \\}}
+            \\
+            \\fn helper_{d}(x: u32) u32 {{
+            \\    return x * 2;
+            \\}}
+            \\
+        , .{ index, index, index, index, index, index, index });
+        try TestFixture.write_file(fx.tmp.dir, sub_path, data);
+    }
+
+    const queries = [_][]const u8{
+        \\{"from":"calls","path":"src","limit":5000}
+        ,
+        \\{"from":"calls","path":"src","where":{"callee":{"contains":"helper_1"}},"limit":7}
+        ,
+        \\{"from":"refs","path":"src","limit":5000}
+        ,
+        \\{"from":"refs","path":"src","where":{"enclosing":{"prefix":"run_"}},"limit":40}
+        ,
+        \\{"from":"strings","path":"src","where":{"value":{"suffix":"7"}},"limit":5000}
+        ,
+        \\{"from":"comments","path":"src","limit":5000}
+        ,
+        \\{"from":"comments","path":"src","where":{"kind":"doc"},"limit":11}
+        ,
+        \\{"from":"imports","path":"src","limit":5000}
+        ,
+        \\{"from":"ast","path":"src","match":"(call_expression) @call","limit":5000}
+        ,
+        \\{"from":"ast","path":"src","match":"(string) @s","limit":9}
+        ,
+        \\{"from":"calls","path":"src","where":{"callee":"no_such_callee"}}
+        ,
+    };
+    for (queries) |query| {
+        const serial = try run_repo_query_with_options(&fx.scout, arena, query, true, .{
+            .scan_workers = 1,
+        });
+        const parallel = try run_repo_query_with_options(&fx.scout, arena, query, true, .{
+            .scan_workers = 8,
+        });
+        try std.testing.expect(!serial.failed);
+        try std.testing.expectEqual(serial.failed, parallel.failed);
+        // Each run stores a new handle, so only the handle number may differ.
+        try std.testing.expectEqualStrings(
+            try without_handle_numbers(arena, serial.details_json),
+            try without_handle_numbers(arena, parallel.details_json),
+        );
+        try std.testing.expectEqualStrings(
+            try without_handle_numbers(arena, serial.text),
+            try without_handle_numbers(arena, parallel.text),
+        );
+    }
+
+    // The row gate keeps every row that `where` keeps: the filtered count is the count of
+    // matching rows that an unfiltered scan finds.
+    const all = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"src/gen","limit":5000,"select":["callee"]}
+    , true);
+    const some = try run_repo_query(&fx.scout, arena,
+        \\{"from":"calls","path":"src/gen","where":{"callee":{"prefix":"helper_"}},
+        \\"limit":5000,"select":["callee"]}
+    , true);
+    try std.testing.expect(!all.failed and !some.failed);
+    try std.testing.expect(std.mem.count(u8, some.details_json, "helper_") > 0);
+    try std.testing.expectEqual(
+        std.mem.count(u8, all.details_json, "helper_"),
+        std.mem.count(u8, some.details_json, "helper_"),
+    );
+}
