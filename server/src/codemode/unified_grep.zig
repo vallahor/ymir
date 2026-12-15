@@ -35,7 +35,7 @@ pub const DEFAULT_MAX_CONTENT: u32 = 100;
 /// Default max rows in `.files` mode when `max` is omitted.
 pub const DEFAULT_MAX_FILES: u32 = 250;
 /// Maximum context lines before/after each content hit.
-pub const CONTEXT_MAX: u32 = 10;
+pub const CONTEXT_MAX: u32 = 20;
 /// Maximum patterns in a single `grep{patterns={...}}` call.
 pub const PATTERNS_MAX: usize = 32;
 /// Maximum paths in a single `grep{paths={...}}` call.
@@ -506,7 +506,17 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
                     @intCast(v.integer);
             },
             .context => {
-                req.context = try parse_u32(.context, v, 0, CONTEXT_MAX);
+                if (v != .integer) return fail_type(.context, .integer);
+                if (v.integer < 0) return fail_invalid(.{ .out_of_range = .{
+                    .field = .context,
+                    .min = 0,
+                    .max = CONTEXT_MAX,
+                    .got = v.integer,
+                } });
+                req.context = if (v.integer > CONTEXT_MAX)
+                    CONTEXT_MAX
+                else
+                    @intCast(v.integer);
             },
             .expect, .always => {},
         }
@@ -4073,15 +4083,17 @@ test "unified_grep: patterns over cap report limit and limit over cap clamps" {
     try testing.expect(std.mem.find(u8, limit_err, "2000") != null);
     try testing.expect(std.mem.find(u8, limit_err, "0") != null);
 
-    // context=99 errors with field and cap detail.
+    // context=99 clamps cleanly to CONTEXT_MAX, while context=-1 errors with field and cap detail.
+    const clamped_ctx = try parse_request_json(arena, "{\"pattern\":\"x\",\"context\":99}");
+    try testing.expectEqual(CONTEXT_MAX, clamped_ctx.context);
     try testing.expectError(
         error.InvalidRequest,
-        parse_request_json(arena, "{\"pattern\":\"x\",\"context\":99}"),
+        parse_request_json(arena, "{\"pattern\":\"x\",\"context\":-1}"),
     );
     const ctx_err = try format_error(arena, error.InvalidRequest, "");
     try testing.expect(std.mem.find(u8, ctx_err, "context") != null);
-    try testing.expect(std.mem.find(u8, ctx_err, "10") != null);
-    try testing.expect(std.mem.find(u8, ctx_err, "99") != null);
+    try testing.expect(std.mem.find(u8, ctx_err, "20") != null);
+    try testing.expect(std.mem.find(u8, ctx_err, "-1") != null);
 }
 
 test "unified_grep: context=N emits full-line #tag on context and match lines" {
@@ -4438,4 +4450,19 @@ test "unified_grep: fff prefilter equals the full scan and keeps the read gate (
     }
     try testing.expect(saw_new);
     try testing.expect(saw_changed);
+}
+
+test "unified_grep: context accepts up to CONTEXT_MAX and clamps larger values" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const req15 = try parse_request_json(arena, "{\"pattern\":\"x\",\"context\":15}");
+    try testing.expectEqual(@as(u32, 15), req15.context);
+    const req99 = try parse_request_json(arena, "{\"pattern\":\"x\",\"context\":99}");
+    try testing.expectEqual(CONTEXT_MAX, req99.context);
+    try testing.expectError(
+        error.InvalidRequest,
+        parse_request_json(arena, "{\"pattern\":\"x\",\"context\":-1}"),
+    );
 }

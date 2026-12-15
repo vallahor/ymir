@@ -5121,3 +5121,19 @@ test "first-try: query_skip with task naming checkout files ignores skip and der
     try testing.expect(std.mem.find(u8, seed, "src/a.zig") != null);
     try testing.expect(std.mem.find(u8, seed, "src/b.zig") != null);
 }
+
+test "plan: state alias in_progress maps cleanly to active" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const created = try rig.go(
+        "return plan{title='Alias check', steps={'Step one', 'Step two'}}.text",
+    );
+    try testing.expect(!created.failed);
+    const updated = try rig.go(
+        "return plan{step=2, state='in_progress'}.text",
+    );
+    errdefer std.debug.print("updated: {s}\n", .{updated.text});
+    try testing.expect(!updated.failed);
+    try testing.expect(std.mem.find(u8, updated.text, ": active") != null);
+}

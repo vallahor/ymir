@@ -12702,3 +12702,41 @@ test "codemode sandbox: with the policy off, fast-path cat and ls, stat and dire
         try testing.expect(std.mem.find(u8, read.text, "SECRET-PEM") != null);
     }
 }
+
+test "codemode: run accepts string-list cmd and grep supports body with patterns" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = "fn alpha() i32 {\n    return 10;\n}\n",
+    });
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "second.zig",
+        .data = "fn gamma() i32 {\n    return 30;\n}\n",
+    });
+
+    const body_multi = try tree.run(
+        \\local g = grep{patterns={"return 10", "return 30"}, regex=false, body=true}
+        \\text(g)
+    );
+    errdefer std.debug.print("body_multi: {s}\n", .{body_multi.text});
+    try testing.expect(!body_multi.is_error);
+    try expect_has(body_multi.text, "fn alpha() i32");
+    try expect_has(body_multi.text, "fn gamma() i32");
+
+    const body_false = try tree.run(
+        \\local g = grep{patterns={"return 10"}, regex=false, body=false}
+        \\text(#g.rows)
+    );
+    errdefer std.debug.print("body_false: {s}\n", .{body_false.text});
+    try testing.expect(!body_false.is_error);
+    try testing.expectEqualStrings("1", body_false.text);
+    const arr_cmd = try tree.run(
+        \\local o = run{cmd={"echo", "array-cmd-ok"}}
+        \\text(o.text)
+    );
+    errdefer std.debug.print("arr_cmd: {s}\n", .{arr_cmd.text});
+    try testing.expect(!arr_cmd.is_error);
+    try expect_has(arr_cmd.text, "array-cmd-ok");
+}

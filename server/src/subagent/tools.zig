@@ -2978,11 +2978,14 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         .{},
     );
     if (args.step != 0) {
-        const state: ?planner.StepState = if (args.state.len == 0) null else std.meta.stringToEnum(
-            planner.StepState,
-            args.state,
-        ) orelse
-            return coordinator.refuse(arena, coord_prompts.PLAN_STATE_ERROR, .{});
+        const StateAlias = enum { in_progress };
+        const state: ?planner.StepState = if (args.state.len == 0)
+            null
+        else
+            std.meta.stringToEnum(planner.StepState, args.state) orelse
+                if (std.meta.stringToEnum(StateAlias, args.state)) |alias| switch (alias) {
+                    .in_progress => .active,
+                } else return coordinator.refuse(arena, coord_prompts.PLAN_STATE_ERROR, .{});
         var checks_buf: std.ArrayList(planner.Check) = .empty;
         if (args.checks) |given_checks| {
             for (given_checks) |c| {

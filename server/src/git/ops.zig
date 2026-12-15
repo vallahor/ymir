@@ -1024,6 +1024,8 @@ pub const BoolField = enum {
     ignore_space,
     no_merges,
     first_parent,
+    name_status,
+    no_patch,
 
     pub fn field_name(f: BoolField) []const u8 {
         return switch (f) {
@@ -1072,6 +1074,8 @@ pub const BoolField = enum {
             .ignore_space => in.ignore_space = true,
             .no_merges => in.no_merges = true,
             .first_parent => in.first_parent = true,
+            .name_status => in.name_status = true,
+            .no_patch => in.no_patch = true,
         }
     }
 };
@@ -1113,6 +1117,7 @@ const DIFF_FLAGS = flag_map(&.{
     .{ "--cached", .{ .bool_field = .staged } },
     .{ "--stat", .{ .bool_field = .stat } },
     .{ "--name-only", .{ .bool_field = .names_only } },
+    .{ "--name-status", .{ .bool_field = .name_status } },
     .{ "-p", .{ .bool_field = .hunks } },
     .{ "--patch", .{ .bool_field = .hunks } },
     .{ "-w", .{ .bool_field = .ignore_space } },
@@ -1122,6 +1127,7 @@ const DIFF_FLAGS = flag_map(&.{
 const LOG_FLAGS = flag_map(&.{
     .{ "--stat", .{ .bool_field = .stat } },
     .{ "--name-only", .{ .bool_field = .files } },
+    .{ "--name-status", .{ .bool_field = .name_status } },
     .{ "--no-merges", .{ .bool_field = .no_merges } },
     .{ "--first-parent", .{ .bool_field = .first_parent } },
     .{ "--all", .{ .bool_field = .all } },
@@ -1139,6 +1145,9 @@ const LOG_FLAGS = flag_map(&.{
 const SHOW_FLAGS = flag_map(&.{
     .{ "--stat", .{ .bool_field = .stat } },
     .{ "--name-only", .{ .bool_field = .names_only } },
+    .{ "--name-status", .{ .bool_field = .name_status } },
+    .{ "-s", .{ .bool_field = .no_patch } },
+    .{ "--no-patch", .{ .bool_field = .no_patch } },
     .{ "-p", .{ .bool_field = .hunks } },
     .{ "--patch", .{ .bool_field = .hunks } },
 });
@@ -1252,6 +1261,12 @@ const STASH_FLAGS = flag_map(&.{
     .{ "--staged", .{ .bool_field = .staged } },
     .{ "-m", .{ .needs_value = "message" } },
     .{ "--message", .{ .needs_value = "message" } },
+    .{ "push", .{ .action = .{ .action = "push" } } },
+    .{ "pop", .{ .action = .{ .action = "pop" } } },
+    .{ "apply", .{ .action = .{ .action = "apply" } } },
+    .{ "drop", .{ .action = .{ .action = "drop" } } },
+    .{ "list", .{ .action = .{ .action = "list" } } },
+    .{ "show", .{ .action = .{ .action = "show" } } },
 });
 
 const RESTORE_FLAGS = flag_map(&.{
@@ -1353,9 +1368,10 @@ pub fn list_flags(verb: Verb) []const u8 {
     return switch (verb) {
         .status => "-uall, --untracked-files=all, -uno, --untracked-files=no," ++
             " -unormal, --untracked-files=normal, --ignored",
-        .diff => "--staged, --cached, --stat, --name-only, -p, --patch, -w, --ignore-all-space",
-        .log => "--stat, --name-only, --no-merges, --first-parent, --all",
-        .show => "--stat, --name-only, -p, --patch",
+        .diff => "--staged, --cached, --stat, --name-only, --name-status, -p, --patch, " ++
+            "-w, --ignore-all-space",
+        .log => "--stat, --name-only, --name-status, --no-merges, --first-parent, --all",
+        .show => "--stat, --name-only, --name-status, -s, --no-patch, -p, --patch",
         .blame => "-w, --ignore-all-space",
         .rev_parse => "--short, --verify, --abbrev-ref, --show-toplevel",
         .branches => "-a, --all, -r, --remotes",
@@ -1368,7 +1384,8 @@ pub fn list_flags(verb: Verb) []const u8 {
         .@"switch" => "-c, --create, -d, --detach, -f, --force",
         .branch => "-a, --all, -r, --remotes, -f, --force, -d, --delete, -D, -m, --move, -M",
         .tag => "-f, --force, -d, --delete, -l, --list",
-        .stash => "-u, --include-untracked, -k, --keep-index, -S, --staged",
+        .stash => "-u, --include-untracked, -k, --keep-index, -S, --staged, " ++
+            "push, pop, apply, drop, list, show",
         .restore => "-S, --staged, --cached, -W, --worktree",
         .reset => "--soft, --mixed, --hard, --merge, --keep",
         .fetch => "-p, --prune, -t, --tags, --all",
@@ -1383,6 +1400,25 @@ pub fn list_flags(verb: Verb) []const u8 {
 /// refused, or conflicting flags with actionable errors.
 pub fn apply_flags(arena: Allocator, in: *Input) Allocator.Error!?[]const u8 {
     for (in.flags) |raw_flag| {
+        if (resolve_flag_for_verb(in.verb, raw_flag) == null) {
+            if (std.mem.cutScalar(u8, raw_flag, '=')) |parts| {
+                const eq_key, const eq_val = parts;
+                if (resolve_flag_for_verb(in.verb, eq_key)) |eq_res| {
+                    if (eq_res == .needs_value) {
+                        if (try apply_inline_value_flag(
+                            arena,
+                            in,
+                            raw_flag,
+                            eq_res.needs_value,
+                            eq_val,
+                        )) |err| {
+                            return err;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
         const resolved = resolve_flag_for_verb(in.verb, raw_flag) orelse {
             const supported = list_flags(in.verb);
             if (supported.len == 0) {
@@ -1451,6 +1487,67 @@ pub fn apply_flags(arena: Allocator, in: *Input) Allocator.Error!?[]const u8 {
                 );
             },
         }
+    }
+    return null;
+}
+
+const InlineValueField = enum { grep, author, since, until, message, pickaxe, limit, source };
+
+fn apply_inline_value_flag(
+    arena: Allocator,
+    in: *Input,
+    raw_flag: []const u8,
+    field_name: []const u8,
+    val: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (val.len == 0) {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: flag \"{s}\" requires a non-empty value; pass {s}=... as a field.\n" ++
+                "Next step: {s}",
+            .{ in.verb.name(), raw_flag, field_name, in.verb.example_call() },
+        );
+    }
+    const field = std.meta.stringToEnum(InlineValueField, field_name) orelse {
+        return try std.fmt.allocPrint(
+            arena,
+            "Error: git.{s}: flag \"{s}\" requires a value; pass {s}=... as a field instead.\n" ++
+                "Next step: {s}",
+            .{ in.verb.name(), raw_flag, field_name, in.verb.example_call() },
+        );
+    };
+    switch (field) {
+        .grep => if (in.grep.len == 0) {
+            in.grep = val;
+        },
+        .author => if (in.author.len == 0) {
+            in.author = val;
+        },
+        .since => if (in.since.len == 0) {
+            in.since = val;
+        },
+        .until => if (in.until.len == 0) {
+            in.until = val;
+        },
+        .message => if (in.message.len == 0) {
+            in.message = val;
+        },
+        .pickaxe => if (in.pickaxe.len == 0) {
+            in.pickaxe = val;
+        },
+        .source => if (in.source.len == 0) {
+            in.source = val;
+        },
+        .limit => {
+            const parsed = std.fmt.parseInt(i64, val, 10) catch {
+                return try std.fmt.allocPrint(
+                    arena,
+                    "Error: git.{s}: invalid integer in \"{s}\"; pass limit=N.\nNext step: {s}",
+                    .{ in.verb.name(), raw_flag, in.verb.example_call() },
+                );
+            };
+            if (in.limit == null) in.limit = parsed;
+        },
     }
     return null;
 }
@@ -1581,6 +1678,8 @@ pub const Input = struct {
     ignore_space: bool = false,
     no_merges: bool = false,
     first_parent: bool = false,
+    name_status: bool = false,
+    no_patch: bool = false,
     // Integers
     limit: ?i64 = null,
     context: ?i64 = null,
@@ -1801,7 +1900,14 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                     return .{ .err = w };
             }
             const ctx: i64 = std.math.clamp(in.context orelse 3, 0, 20);
-            const names_only = in.names_only and !in.hunks;
+            const name_status = in.name_status and !in.hunks;
+            const names_only = in.names_only and !in.hunks and !name_status;
+            const diff_mode_arg: []const u8 = if (name_status)
+                "--name-status"
+            else if (names_only)
+                "--name-only"
+            else
+                "--numstat";
             if (in.rev.len > 0) {
                 try argv.appendSlice(arena, &.{
                     "show",
@@ -1809,7 +1915,7 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                     "--no-color",
                     "--no-ext-diff",
                     "--no-textconv",
-                    if (names_only) "--name-only" else "--numstat",
+                    diff_mode_arg,
                 });
                 if (in.ignore_space) try argv.append(arena, "-w");
                 if (in.hunks) try argv.appendSlice(arena, &.{
@@ -1826,7 +1932,7 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                 });
                 if (in.staged) try argv.append(arena, "--cached");
                 if (in.ignore_space) try argv.append(arena, "-w");
-                try argv.append(arena, if (names_only) "--name-only" else "--numstat");
+                try argv.append(arena, diff_mode_arg);
                 if (in.hunks) try argv.appendSlice(arena, &.{
                     "-p",
                     try arena.print("-U{d}", .{ctx}),
@@ -1863,7 +1969,9 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                 try arena.print("-n{d}", .{limit + 1}),
                 "--format=%x01%h%x09%s",
             });
-            if (in.files)
+            if (in.name_status)
+                try argv.append(arena, "--name-status")
+            else if (in.files)
                 try argv.append(arena, "--name-only")
             else if (in.stat)
                 try argv.append(arena, "--stat");
@@ -1969,7 +2077,12 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
                 "--no-ext-diff",
                 "--no-textconv",
             });
-            if (in.names_only and !in.hunks and !in.stat) {
+            if (in.no_patch and !in.hunks) {
+                try argv.append(arena, "-s");
+            }
+            if (in.name_status and !in.hunks and !in.stat) {
+                try argv.append(arena, "--name-status");
+            } else if (in.names_only and !in.hunks and !in.stat) {
                 try argv.append(arena, "--name-only");
             } else if (in.stat and !in.hunks) {
                 try argv.append(arena, "--stat");
@@ -3000,7 +3113,13 @@ fn populate_success(
 ) Allocator.Error!void {
     switch (plan.verb) {
         .status => try parse_status(arena, res),
-        .diff => try parse_diff(arena, in.hunks, in.names_only and !in.hunks, in.stat, res),
+        .diff => try parse_diff(
+            arena,
+            in.hunks,
+            (in.names_only or in.name_status) and !in.hunks,
+            in.stat,
+            res,
+        ),
         .log => try parse_log(arena, plan.limit, res),
         .show => try parse_show(arena, plan.from_line, in, res),
         .blame => try parse_blame(arena, in.path, res),

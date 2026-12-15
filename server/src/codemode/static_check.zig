@@ -676,6 +676,9 @@ fn tool_problems(
             else
                 null)) |want|
         {
+            const RunCmdKey = enum { cmd, command };
+            if (is_run_alias and got == .table and
+                std.meta.stringToEnum(RunCmdKey, field.key) != null) continue;
             if (!wrong_type(want, got)) continue;
             const article = switch (want) {
                 .integer, .array, .object => "an",
@@ -1550,4 +1553,22 @@ test "codemode static check: git cmd and query sql guide to the right calls" {
             "query{db='app.db', sql='SELECT 1', schema=false, args={1}}",
         ),
     );
+}
+
+test "codemode static check: run accepts string array in cmd while rejecting booleans" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(arena, &parser, "run{cmd={'zig', 'build', 'check'}}"),
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        (try check_bare_source(arena, &parser, "run{cmd=true}")).?,
+        "run: cmd must be a string, not a boolean",
+    ) != null);
 }

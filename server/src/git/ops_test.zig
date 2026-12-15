@@ -528,3 +528,40 @@ test "git ops: new typed fields emit expected git argv" {
     try testing.expectEqualStrings("commit.no_verify", cm.policy.git_target.?);
     try testing.expect(cm.policy.hard_lock != null);
 }
+
+test "git ops: name-status, show -s, stash actions in flags, and inline value flags" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const df = try expect_ok(arena, .{ .verb = .diff, .flags = &.{"--name-status"} });
+    try testing.expect(has(df.argv, "--name-status"));
+
+    const lg = try expect_ok(arena, .{
+        .verb = .log,
+        .flags = &.{ "--name-status", "--grep=wip-security", "--max-count=5" },
+    });
+    try testing.expect(has(lg.argv, "--name-status"));
+    try testing.expect(has(lg.argv, "--grep=wip-security"));
+    try testing.expectEqual(@as(usize, 5), lg.limit);
+
+    const sh = try expect_ok(arena, .{
+        .verb = .show,
+        .rev = "HEAD",
+        .flags = &.{ "-s", "--name-status" },
+    });
+    try testing.expect(has(sh.argv, "-s"));
+    try testing.expect(has(sh.argv, "--name-status"));
+
+    const st_list = try expect_ok(arena, .{ .verb = .stash, .flags = &.{"list"} });
+    try testing.expectEqualStrings("stash.list", st_list.action);
+    try testing.expect(!st_list.mutating);
+
+    const st_push = try expect_ok(arena, .{
+        .verb = .stash,
+        .flags = &.{ "push", "-u", "-m=wip" },
+    });
+    try testing.expectEqualStrings("stash.push", st_push.action);
+    try testing.expect(has(st_push.argv, "--include-untracked"));
+    try testing.expect(has(st_push.argv, "wip"));
+}

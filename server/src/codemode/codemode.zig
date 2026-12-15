@@ -58,6 +58,7 @@ const helpers = @import("helpers.zig");
 const SpecTests = @import("SpecTests.zig");
 const checks_config = @import("checks_config.zig");
 const steps_lane = @import("steps_lane.zig");
+const test_report = @import("test_report.zig");
 const tool_fields = @import("tool_fields.zig");
 const Trace = @import("trace.zig");
 const failure_module = @import("failure.zig");
@@ -12373,6 +12374,115 @@ fn scan_deadline_ms(runner: *const Runner) ?i64 {
     return runner.clock.deadline;
 }
 
+fn record_native_grep_shown(
+    ev: *Eval,
+    runner: *Runner,
+    fields_tbl: TableId,
+    out: []const Value,
+) LuaFailure!void {
+    const is_list = value.truthy(value.raw_get_str(&ev.o, fields_tbl, "list"));
+    if (is_list or out.len == 0) return;
+    const gp_v = value.raw_get_str(&ev.o, fields_tbl, "path");
+    const def_p = if (gp_v.kind == .string) value.as_str(&ev.o, gp_v) else "";
+    const backing = runner.gpa orelse runner.arena;
+    var g_scratch: std.heap.ArenaAllocator = .init(backing);
+    defer g_scratch.deinit();
+    if (out[0].kind == .string) {
+        try record_shown_from_text(
+            runner,
+            g_scratch.allocator(),
+            def_p,
+            value.as_str(&ev.o, out[0]),
+            true,
+            .edit_only,
+        );
+    } else if (out[0].kind == .table) {
+        try record_shown_from_structured_table(
+            ev,
+            runner,
+            g_scratch.allocator(),
+            def_p,
+            out[0].u.t,
+            .edit_only,
+        );
+    }
+}
+
+fn copy_table_without(ev: *Eval, src: TableId, omit: []const u8) LuaFailure!TableId {
+    const dst = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var key = NIL;
+    while (value.table_next(&ev.o, src, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, next.k), omit)) {
+            continue;
+        }
+        try value.raw_set(&ev.o, ev.arena, dst, next.k, next.v);
+    }
+    return dst;
+}
+
+/// Runs native `grep` (supporting `body=true`) once per entry in `patterns={...}` and joins
+/// outputs.
+fn run_native_grep_patterns(
+    ev: *Eval,
+    runner: *Runner,
+    grep_fn: Value,
+    fields_tbl: TableId,
+    patterns_tbl: TableId,
+    args: []const Value,
+) LuaFailure![]const Value {
+    const len = value.raw_len(&ev.o, patterns_tbl);
+    if (len <= 0) {
+        return eval.throw_at_caller(ev, "grep: patterns must be a non-empty list of strings");
+    }
+    const count: usize = @intCast(len);
+    if (count > unified_grep.PATTERNS_MAX) {
+        return eval.throw_at_caller(
+            ev,
+            try std.fmt.allocPrint(
+                ev.arena,
+                "grep: patterns exceeds maximum of {d} (got {d})",
+                .{ unified_grep.PATTERNS_MAX, count },
+            ),
+        );
+    }
+    var combined: std.ArrayList(u8) = .empty;
+    for (1..count + 1) |idx| {
+        const pat = value.raw_get(&ev.o, patterns_tbl, value.int_value(@intCast(idx)));
+        if (pat.kind != .string or value.as_str(&ev.o, pat).len == 0) {
+            return eval.throw_at_caller(
+                ev,
+                "grep: every entry in patterns must be a non-empty string",
+            );
+        }
+        const single = try copy_table_without(ev, fields_tbl, "patterns");
+        try set_val(ev, single, "pattern", pat);
+        const native = try native_grep_fields(ev, single);
+        var fwd: [3]Value = undefined;
+        var n: usize = 1;
+        fwd[0] = value.table_value(native.fields);
+        for (args[1..@min(args.len, 3)]) |a| {
+            fwd[n] = a;
+            n += 1;
+        }
+        const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
+        try record_native_grep_shown(ev, runner, single, out);
+        if (out.len == 0) continue;
+        const piece = switch (out[0].kind) {
+            .string => value.as_str(&ev.o, out[0]),
+            .table => blk: {
+                const tv = value.raw_get_str(&ev.o, out[0].u.t, "text");
+                break :blk if (tv.kind == .string) value.as_str(&ev.o, tv) else "";
+            },
+            else => "",
+        };
+        if (piece.len == 0) continue;
+        if (combined.items.len > 0) try combined.append(ev.arena, '\n');
+        try combined.print(ev.arena, "=== {s} ===\n{s}", .{ value.as_str(&ev.o, pat), piece });
+    }
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, combined.items));
+}
 fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const given = lib.arg(args, 0);
@@ -12388,8 +12498,11 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         return eval.throw_at_caller(ev, "grep: expected a table of options or a pattern string");
     }
     const has_multi_paths = value.raw_get_str(&ev.o, fields_val.u.t, "paths").kind != .nil;
+    const has_pattern = value.raw_get_str(&ev.o, fields_val.u.t, "pattern").kind != .nil;
+    const patterns_v = value.raw_get_str(&ev.o, fields_val.u.t, "patterns");
+    const body_v = value.raw_get_str(&ev.o, fields_val.u.t, "body");
     if (!has_multi_paths and (args.len > 1 or has_native_grep_options(ev, fields_val.u.t))) {
-        if (value.raw_get_str(&ev.o, fields_val.u.t, "pattern").kind != .nil) {
+        if (has_pattern) {
             if (runner.helper_tools) |ht| {
                 const grep_fn = value.raw_get_str(&ev.o, ht, "grep");
                 if (grep_fn.kind == .function) {
@@ -12403,38 +12516,7 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     }
                     if (!native.count) {
                         const out = try eval.call_value(ev, grep_fn, fwd[0..n]);
-                        const is_list = value.truthy(
-                            value.raw_get_str(&ev.o, fields_val.u.t, "list"),
-                        );
-                        if (!is_list and out.len > 0) {
-                            const gp_v = value.raw_get_str(&ev.o, fields_val.u.t, "path");
-                            const def_p = if (gp_v.kind == .string)
-                                value.as_str(&ev.o, gp_v)
-                            else
-                                "";
-                            const backing = runner.gpa orelse runner.arena;
-                            var g_scratch: std.heap.ArenaAllocator = .init(backing);
-                            defer g_scratch.deinit();
-                            if (out[0].kind == .string) {
-                                try record_shown_from_text(
-                                    runner,
-                                    g_scratch.allocator(),
-                                    def_p,
-                                    value.as_str(&ev.o, out[0]),
-                                    true,
-                                    .edit_only,
-                                );
-                            } else if (out[0].kind == .table) {
-                                try record_shown_from_structured_table(
-                                    ev,
-                                    runner,
-                                    g_scratch.allocator(),
-                                    def_p,
-                                    out[0].u.t,
-                                    .edit_only,
-                                );
-                            }
-                        }
+                        try record_native_grep_shown(ev, runner, fields_val.u.t, out);
                         return out;
                     }
                     // A count is a table on both routes: the native search gives its details
@@ -12448,9 +12530,27 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     return lib.ret1(ev, try native_count_result(ev, lib.arg(out, 0), spec));
                 }
             }
+        } else if (patterns_v.kind == .table and value.truthy(body_v)) {
+            if (runner.helper_tools) |ht| {
+                const grep_fn = value.raw_get_str(&ev.o, ht, "grep");
+                if (grep_fn.kind == .function) {
+                    return try run_native_grep_patterns(
+                        ev,
+                        runner,
+                        grep_fn,
+                        fields_val.u.t,
+                        patterns_v.u.t,
+                        args,
+                    );
+                }
+            }
         }
     }
-
+    // Falsy `body=false` is a no-op on the unified route; strip it so strict request validation
+    // does not reject it as an unknown field.
+    if (body_v.kind == .bool and !body_v.u.b) {
+        fields_val = value.table_value(try copy_table_without(ev, fields_val.u.t, "body"));
+    }
     var form: CallForm = .{};
     const enabled = runner.options.outcome.contains(.expect);
     var grep_args: [3]Value = undefined;
@@ -12798,8 +12898,22 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
         if (c1.kind != .nil and c2.kind != .nil) {
             return eval.throw_at_caller(ev, "run: pass either cmd or command, not both");
         }
-        if (c1.kind == .string) cmd_opt = value.as_str(&ev.o, c1);
-        if (c2.kind == .string) cmd_opt = value.as_str(&ev.o, c2);
+        const cmd_val = if (c1.kind != .nil) c1 else c2;
+        if (cmd_val.kind == .string) {
+            cmd_opt = value.as_str(&ev.o, cmd_val);
+        } else if (cmd_val.kind == .table) {
+            if (av.kind != .nil) {
+                return eval.throw_at_caller(
+                    ev,
+                    "run: pass either cmd/command or argv, not both",
+                );
+            }
+            const list = try lua_scalar_list(ev, cmd_val.u.t);
+            if (list.len == 0) {
+                return eval.throw_at_caller(ev, "run: cmd must be a non-empty list of strings");
+            }
+            argv_opt = list;
+        }
         if (av.kind == .table) {
             const list = try lua_scalar_list(ev, av.u.t);
             if (list.len == 0) {
@@ -13133,6 +13247,20 @@ fn record_bash_verification(
         const parsed_report = try lua_parsers.parse(arena, cfg.parsers, fmt_name, output, .{
             .io = runner.options.io,
         });
+        // A filter that matched no test ran nothing: do not poison done{} check autofill.
+        var no_match = false;
+        for (parsed_report.failures) |f| {
+            if (std.mem.eql(u8, f.name, test_report.NO_MATCH)) {
+                no_match = true;
+                break;
+            }
+        }
+        if (!no_match and exit != 0 and parsed_report.passed == 0 and
+            std.mem.find(u8, output, "error: no selected test matches") != null)
+        {
+            no_match = true;
+        }
+        if (no_match) return;
         const failed = try arena.alloc([]const u8, parsed_report.failures.len);
         for (parsed_report.failures, failed) |f, *slot| {
             slot.* = try red_green.failure_id(arena, f.pkg, f.name);
