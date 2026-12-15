@@ -29484,7 +29484,8 @@ test "runner coordination: a filed handoff keeps the whole summary and body in t
         .issues = &.{ "issue one", "issue \"two\"" },
         .not_checked = &.{"the GUI"},
     };
-    try testing.expectEqualStrings("", try coordination.handoff_note(arena, "yw_child", args, built));
+    const saved = try coordination.handoff_note(arena, "yw_child", args, built);
+    try testing.expectEqualStrings("", saved);
     // A handoff that the table refuses is not silent: done{} gets the note, and no row is made.
     const large = try arena.alloc(u8, db_module.HANDOFF_BODY_BYTES_MAX + 1);
     @memset(large, 'z');
