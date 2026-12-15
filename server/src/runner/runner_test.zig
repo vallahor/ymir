@@ -3323,6 +3323,100 @@ const ScriptCallsAgent = struct {
     }
 };
 
+/// A wire that checks each event line with a seq against session.db through its own
+/// connection: the row of the seq is committed before its line arrives.
+const CommittedWire = struct {
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    /// Null until the session exists: the lines before are not checked.
+    db: ?session.Db = null,
+    line: std.ArrayList(u8) = .empty,
+    checked: u32 = 0,
+    uncommitted: u32 = 0,
+    out_of_order: u32 = 0,
+    last_seq: i64 = 0,
+
+    fn deinit(wire: *CommittedWire) void {
+        if (wire.db) |*db| db.close();
+        wire.line.deinit(testing.allocator);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const wire: *CommittedWire = @fieldParentPtr("writer", w);
+        var written: usize = 0;
+        for (data, 0..) |bytes, index| {
+            const times = if (index == data.len - 1) splat else 1;
+            for (0..times) |_| {
+                for (bytes) |byte| wire.take(byte) catch return error.WriteFailed;
+                written += bytes.len;
+            }
+        }
+        return written;
+    }
+
+    fn take(wire: *CommittedWire, byte: u8) !void {
+        if (byte != '\n') return wire.line.append(testing.allocator, byte);
+        defer wire.line.clearRetainingCapacity();
+        const db = wire.db orelse return;
+        const line = wire.line.items;
+        if (!std.mem.startsWith(u8, line, session.EVENT_PREFIX)) return;
+        const key = "\"seq\":";
+        const at = (std.mem.find(u8, line, key) orelse return) + key.len;
+        var end = at;
+        while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
+        const seq = try std.fmt.parseInt(i64, line[at..end], 10);
+        wire.checked += 1;
+        if (seq <= wire.last_seq) wire.out_of_order += 1;
+        wire.last_seq = seq;
+        var statement = try db.prepare("SELECT 1 FROM event WHERE seq = ?");
+        defer statement.finalize();
+        try statement.bind_int(1, seq);
+        if (!try statement.step()) wire.uncommitted += 1;
+    }
+};
+
+test "runner: open tools: start, status, end and the turn end; each line after its commit" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{
+        .{ .thinking = "plan" },
+        .{ .tool_start = .{ .call_id = "c1", .name = "read", .args = "{}" } },
+        .{ .tool_start = .{ .call_id = "c2", .name = "read", .args = "{}" } },
+        .{ .tool_start = .{ .call_id = "c3", .name = "read", .args = "{}", .opens_message = true } },
+        .{ .tool_status = .{ .call_id = "c2", .text = "half" } },
+        .{ .tool_end = .{ .call_id = "c2", .output = "two", .closes_message = true } },
+        // A second start of an open call id ends the older item first.
+        .{ .tool_start = .{ .call_id = "c1", .name = "read", .args = "{}" } },
+        .{ .tool_end = .{ .call_id = "missing", .output = "none" } },
+    };
+    var script: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var wire: CommittedWire = .{};
+    defer wire.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.agent = script.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &wire.writer, options);
+    defer runner.close();
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    wire.db = try session.Db.open(path, .read_only);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    var steps: u32 = 0;
+    var open_max: usize = 0;
+    while (runner.wants_step()) : (steps += 1) {
+        if (steps >= STEPS_MAX) return error.TestUnexpectedResult;
+        try runner.step();
+        try testing.expectEqual(runner.open_tools.items.len, runner.open_tool_ids.count());
+        open_max = @max(open_max, runner.open_tools.items.len);
+    }
+    try testing.expectEqual(@as(usize, 3), open_max);
+    try testing.expectEqual(@as(usize, 0), runner.open_tools.items.len);
+    try testing.expectEqual(@as(usize, 0), runner.open_tool_ids.count());
+    try testing.expect(wire.checked > 10);
+    try testing.expectEqual(@as(u32, 0), wire.uncommitted);
+    try testing.expectEqual(@as(u32, 0), wire.out_of_order);
+    try testing.expectEqual(runner.last_seq(), wire.last_seq);
+}
+
 const COMPACT_REQUEST =
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"context/compact\"," ++
     "\"params\":{\"session\":\"s_1\"}}";

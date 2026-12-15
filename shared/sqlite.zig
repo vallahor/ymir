@@ -483,6 +483,11 @@ pub const Db = struct {
         db.exec("ROLLBACK") catch |err| std.log.warn("sqlite: the rollback failed: {t}", .{err});
     }
 
+    /// A transaction is open on the connection: it is not in autocommit mode.
+    pub fn in_transaction(db: Db) bool {
+        return c.sqlite3_get_autocommit(db.handle) == 0;
+    }
+
     pub fn set_user_version(db: Db, version: u32) Error!void {
         var buffer: [48]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(

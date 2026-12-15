@@ -216,8 +216,11 @@ ask_item: std.ArrayList(u8) = .empty,
 rpc_count: u64 = 0,
 /// The agent said `pending`: no step until its wake (or the loop's fallback timeout).
 agent_waiting: bool = false,
-/// The tool calls that started and have not ended, in start order.
+/// The tool calls that started and have not ended, in start order. Their call ids differ.
 open_tools: std.ArrayList(OpenTool) = .empty,
+/// The call id of each open tool call, at the index of the call in `open_tools`: each key is
+/// the call's own `call_id`.
+open_tool_ids: std.array_hash_map.String(void) = .empty,
 /// How the last turn ended and the agent's last text in it (a subagent's answer).
 last_status: protocol.TurnStatus = .running,
 last_failure_kind: agent_module.FailureKind = .other,
@@ -1373,6 +1376,7 @@ pub fn close(runner: *Runner) void {
     // The finds and the grammar jobs end before the root and the searcher go.
     runner.end_jobs();
     for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
+    runner.open_tool_ids.deinit(runner.gpa);
     runner.open_tools.deinit(runner.gpa);
     runner.approval_request.deinit(runner.gpa);
     runner.approval_call.deinit(runner.gpa);
@@ -2552,68 +2556,189 @@ fn publish_tool_item(
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
     if (start.opens_message) try runner.open_agent_message();
     const started_ms = runner.clock.wall_ms();
-    if (!start.pending) {
-        for (runner.open_tools.items) |*open_tool| {
-            if (!open_tool.pending or !std.mem.eql(u8, open_tool.call_id, start.call_id)) continue;
+    const gpa = runner.gpa;
+    if (runner.open_tool_index(start.call_id)) |index| {
+        const open_tool = &runner.open_tools.items[index];
+        if (open_tool.pending and !start.pending) {
             // The call the model asked for runs now: its item starts.
             open_tool.pending = false;
             open_tool.started_ms = started_ms;
             return runner.publish_tool_item(.@"item.started", open_tool, .running, .{});
         }
+        // A second start of an open call id: the older item ends first, so each item that
+        // started ends once, and the end of the call goes to the newer one.
+        var stale = runner.take_open_tool(index);
+        defer stale.free(gpa);
+        const interrupted: ToolOutput = .{ .error_text = TOOL_INTERRUPTED };
+        try runner.publish_tool_item(.@"item.completed", &stale, .failed, interrupted);
     }
     if (runner.open_tools.items.len >= OPEN_TOOLS_MAX) return;
+    try runner.open_tools.ensureUnusedCapacity(gpa, 1);
+    try runner.open_tool_ids.ensureUnusedCapacity(gpa, 1);
     var id_buffer: [ID_BYTES]u8 = undefined;
-    const gpa = runner.gpa;
     var tool: OpenTool = .{ .item = &.{}, .call_id = &.{}, .name = &.{}, .args = &.{} };
-    errdefer tool.free(gpa);
-    tool.item = try gpa.dupe(u8, runner.new_id(&id_buffer, "t"));
-    tool.call_id = try gpa.dupe(u8, start.call_id);
-    tool.name = try gpa.dupe(u8, start.name);
-    tool.args = try gpa.dupe(u8, start.args);
-    tool.pending = start.pending;
-    tool.started_ms = if (start.pending) 0 else started_ms;
-    if (start.parent.len > 0) {
-        if (runner.open_tool_item(start.parent)) |parent| tool.parent = try gpa.dupe(u8, parent);
+    {
+        // After the append the list owns the tool: a failed publish must not free it.
+        errdefer tool.free(gpa);
+        tool.item = try gpa.dupe(u8, runner.new_id(&id_buffer, "t"));
+        tool.call_id = try gpa.dupe(u8, start.call_id);
+        tool.name = try gpa.dupe(u8, start.name);
+        tool.args = try gpa.dupe(u8, start.args);
+        tool.pending = start.pending;
+        tool.started_ms = if (start.pending) 0 else started_ms;
+        if (start.parent.len > 0) {
+            if (runner.open_tool_item(start.parent)) |parent| {
+                tool.parent = try gpa.dupe(u8, parent);
+            }
+        }
     }
-    try runner.open_tools.append(gpa, tool);
+    runner.open_tools.appendAssumeCapacity(tool);
+    runner.open_tool_ids.putAssumeCapacityNoClobber(tool.call_id, {});
+    assert(runner.open_tool_ids.count() == runner.open_tools.items.len);
     const opened = &runner.open_tools.items[runner.open_tools.items.len - 1];
     try runner.publish_tool_item(.@"item.started", opened, .running, .{});
 }
 
+/// The index in `open_tools` of the open tool call `call_id`; null: no such call runs.
+fn open_tool_index(runner: *const Runner, call_id: []const u8) ?usize {
+    const index = runner.open_tool_ids.getIndex(call_id) orelse return null;
+    assert(runner.open_tool_ids.keys()[index].ptr == runner.open_tools.items[index].call_id.ptr);
+    return index;
+}
+
+/// Takes the open tool call at `index` out of `open_tools` and its id out of the index; the
+/// others keep their order. The caller frees the call.
+fn take_open_tool(runner: *Runner, index: usize) OpenTool {
+    runner.open_tool_ids.orderedRemoveAt(index);
+    const tool = runner.open_tools.orderedRemove(index);
+    assert(runner.open_tool_ids.count() == runner.open_tools.items.len);
+    return tool;
+}
+
 /// The item id of the open tool call `call_id`; null: no such call runs.
 fn open_tool_item(runner: *const Runner, call_id: []const u8) ?[]const u8 {
-    for (runner.open_tools.items) |open_tool| {
-        if (std.mem.eql(u8, open_tool.call_id, call_id)) return open_tool.item;
-    }
-    return null;
+    const index = runner.open_tool_index(call_id) orelse return null;
+    return runner.open_tools.items[index].item;
 }
 
 fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
     if (end.closes_message and runner.message_id.items.len > 0) {
         try runner.close_agent_message(.completed);
     }
-    for (runner.open_tools.items, 0..) |*tool, index| {
-        if (!std.mem.eql(u8, tool.call_id, end.call_id)) continue;
-        var taken = runner.open_tools.orderedRemove(index);
-        defer taken.free(runner.gpa);
-        const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
-        // An ended call always has a result: its details, else an empty object.
-        return runner.publish_tool_item(.@"item.completed", &taken, status, .{
-            .output = end.output,
-            .error_text = if (end.is_error) end.output else null,
-            .details = if (end.details.len == 0) "{}" else end.details,
-        });
+    const index = runner.open_tool_index(end.call_id) orelse return;
+    var taken = runner.take_open_tool(index);
+    defer taken.free(runner.gpa);
+    const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
+    // An ended call always has a result: its details, else an empty object.
+    return runner.publish_tool_item(.@"item.completed", &taken, status, .{
+        .output = end.output,
+        .error_text = if (end.is_error) end.output else null,
+        .details = if (end.details.len == 0) "{}" else end.details,
+    });
+}
+
+/// The turn ends before its tool calls: each open one ends failed with "interrupted", in start
+/// order. Their events take one session transaction; their lines go out after it commits.
+fn fail_open_tools(runner: *Runner) !void {
+    if (runner.open_tools.items.len == 0) return;
+    var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+    defer lines.deinit();
+    const wire = runner.begin_publish_batch(&lines, runner.open_tools.items.len);
+    errdefer runner.abort_publish_batch(wire, &lines);
+    {
+        var ended: usize = 0;
+        defer runner.drop_open_tools(ended);
+        for (runner.open_tools.items) |*tool| {
+            ended += 1;
+            const interrupted: ToolOutput = .{ .error_text = TOOL_INTERRUPTED };
+            try runner.publish_tool_item(.@"item.completed", tool, .failed, interrupted);
+        }
+    }
+    try runner.end_publish_batch(wire, &lines);
+}
+
+/// Frees the first `count` open tool calls and drops them; the others keep their order.
+fn drop_open_tools(runner: *Runner, count: usize) void {
+    assert(count <= runner.open_tools.items.len);
+    if (count == runner.open_tools.items.len) {
+        for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
+        runner.open_tools.clearRetainingCapacity();
+        return runner.open_tool_ids.clearRetainingCapacity();
+    }
+    // Only after a failed publish: at most OPEN_TOOLS_MAX calls move down.
+    for (0..count) |_| {
+        var tool = runner.take_open_tool(0);
+        tool.free(runner.gpa);
     }
 }
 
-/// The turn ends before its tool calls: each open one ends failed with "interrupted".
-fn fail_open_tools(runner: *Runner) !void {
-    while (runner.open_tools.items.len > 0) {
-        var taken = runner.open_tools.orderedRemove(0);
-        defer taken.free(runner.gpa);
-        const interrupted: ToolOutput = .{ .error_text = TOOL_INTERRUPTED };
-        try runner.publish_tool_item(.@"item.completed", &taken, .failed, interrupted);
-    }
+/// Opens a publish batch for a burst of `events` durable events: they take one session
+/// transaction, and every line meanwhile waits in `lines`. Returns the wire writer that
+/// `end_publish_batch` restores; null: no batch of its own. Then each event commits alone, or
+/// in the batch that is open already, whose owner commits it and sends the lines.
+fn begin_publish_batch(
+    runner: *Runner,
+    lines: *std.Io.Writer.Allocating,
+    events: usize,
+) ?*std.Io.Writer {
+    // One event commits alone: a batch would only add its savepoint.
+    if (events < 2) return null;
+    if (runner.writer.batch_open()) return null;
+    runner.writer.begin_batch() catch |err| {
+        std.log.warn("runner: the publish batch did not open: {t}", .{err});
+        return null;
+    };
+    const wire = runner.out;
+    runner.out = &lines.writer;
+    return wire;
+}
+
+/// Commits the publish batch, then sends its lines in their order: no line of an event goes
+/// out before its row is stored. When the commit fails, no event of the batch is stored: their
+/// lines name seqs that no row holds, so they are dropped and an error status goes out.
+fn end_publish_batch(
+    runner: *Runner,
+    wire: ?*std.Io.Writer,
+    lines: *std.Io.Writer.Allocating,
+) !void {
+    const out = wire orelse return;
+    assert(runner.out == &lines.writer);
+    assert(runner.writer.batch_open());
+    runner.out = out;
+    runner.writer.commit_batch() catch |err| switch (err) {
+        error.Store => {
+            _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol
+                .StatusUpdatedData{
+                .busy = runner.busy(),
+                .status_line = "session.db: the events were not stored",
+                .@"x-ymir/level" = .@"error",
+            }, null);
+            return error.Store;
+        },
+    };
+    try out.writeAll(lines.written());
+}
+
+/// After an error inside a publish batch: the events stored before the error commit and their
+/// lines go out, as when each event committed alone. Does nothing when the batch has ended.
+fn abort_publish_batch(
+    runner: *Runner,
+    wire: ?*std.Io.Writer,
+    lines: *std.Io.Writer.Allocating,
+) void {
+    if (wire == null) return;
+    if (runner.out != &lines.writer) return;
+    runner.end_publish_batch(wire, lines) catch |err| {
+        std.log.warn("runner: the events before the error were not sent: {t}", .{err});
+    };
+}
+
+/// The durable events that close the open reasoning and agent message: 0 to 2.
+fn open_items_count(runner: *const Runner) usize {
+    var count: usize = 0;
+    if (runner.reasoning_id.items.len > 0) count += 1;
+    if (runner.message_id.items.len > 0) count += 1;
+    return count;
 }
 
 // Turns
@@ -2716,13 +2841,22 @@ fn begin_prompt(
 fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     assert(runner.busy());
     runner.agent_waiting = false;
-    try runner.fail_open_tools();
-    try runner.close_reasoning(if (status == .failed) .failed else .completed);
-    // A stop is no failure of the streamed answer: the turn says it was interrupted
-    // (reference: src/runner/runner.odin:770-771). A failure closes its message with the error
-    // before it ends the turn.
-    if (runner.message_id.items.len > 0) {
-        try runner.close_agent_message(if (status == .failed) .failed else .completed);
+    {
+        // The items the turn leaves open end in one burst, before the turn ends.
+        var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+        defer lines.deinit();
+        const events = runner.open_tools.items.len + runner.open_items_count();
+        const wire = runner.begin_publish_batch(&lines, events);
+        errdefer runner.abort_publish_batch(wire, &lines);
+        try runner.fail_open_tools();
+        try runner.close_reasoning(if (status == .failed) .failed else .completed);
+        // A stop is no failure of the streamed answer: the turn says it was interrupted
+        // (reference: src/runner/runner.odin:770-771). A failure closes its message with the
+        // error before it ends the turn.
+        if (runner.message_id.items.len > 0) {
+            try runner.close_agent_message(if (status == .failed) .failed else .completed);
+        }
+        try runner.end_publish_batch(wire, &lines);
     }
     try runner.close_answered_turn_said(status);
     var id_buffer: [ID_BYTES]u8 = undefined;
@@ -2802,8 +2936,13 @@ pub fn step(runner: *Runner) !void {
     switch (output) {
         .user_item => |user| try runner.publish_user_item(user),
         .message_start => {
+            var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+            defer lines.deinit();
+            const wire = runner.begin_publish_batch(&lines, runner.open_items_count() + 1);
+            errdefer runner.abort_publish_batch(wire, &lines);
             try runner.close_reasoning(.completed);
             try runner.open_agent_message();
+            try runner.end_publish_batch(wire, &lines);
         },
         .delta => |text| {
             const prev_len = runner.message_text.items.len;
@@ -2841,14 +2980,31 @@ pub fn step(runner: *Runner) !void {
         .approval => |approval| try runner.open_approval(approval),
         .pending => runner.agent_waiting = true,
         .tool_start => |start| {
+            var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+            defer lines.deinit();
+            var events: usize = 1;
+            if (runner.reasoning_id.items.len > 0) events += 1;
+            if (start.opens_message) events += 1;
+            const wire = runner.begin_publish_batch(&lines, events);
+            errdefer runner.abort_publish_batch(wire, &lines);
             try runner.close_reasoning(.completed);
             try runner.tool_started(start);
+            try runner.end_publish_batch(wire, &lines);
         },
         .tool_status => |status| if (runner.open_tool_item(status.call_id)) |id| {
             const update: protocol.ItemUpdatedData = .{ .item = id, .status_text = status.text };
             _ = try runner.publish(.@"item.updated", runner.turn.items, id, null, update, null);
         },
-        .tool_end => |end| try runner.tool_ended(end),
+        .tool_end => |end| {
+            var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+            defer lines.deinit();
+            var events: usize = 1;
+            if (end.closes_message and runner.message_id.items.len > 0) events += 1;
+            const wire = runner.begin_publish_batch(&lines, events);
+            errdefer runner.abort_publish_batch(wire, &lines);
+            try runner.tool_ended(end);
+            try runner.end_publish_batch(wire, &lines);
+        },
         .notice => |text| try runner.publish_notice_item(text),
         .warning => |text| try runner.publish_warning_item(text),
         .note => |note| try runner.publish_notice(.{
@@ -2873,12 +3029,20 @@ pub fn step(runner: *Runner) !void {
             runner.last_text.clearRetainingCapacity();
             try runner.last_text.appendSlice(runner.gpa, text);
             if (runner.message_id.items.len == 0) {
+                // The failed message starts and ends in one burst.
+                var lines: std.Io.Writer.Allocating = .init(runner.gpa);
+                defer lines.deinit();
+                const wire = runner.begin_publish_batch(&lines, 2);
+                errdefer runner.abort_publish_batch(wire, &lines);
                 var id_buffer: [ID_BYTES]u8 = undefined;
                 try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
                 runner.message_text.clearRetainingCapacity();
                 try runner.publish_agent_item(.@"item.started", .running);
+                try runner.publish_agent_item_error(.@"item.completed", .failed, text);
+                try runner.end_publish_batch(wire, &lines);
+            } else {
+                try runner.publish_agent_item_error(.@"item.completed", .failed, text);
             }
-            try runner.publish_agent_item_error(.@"item.completed", .failed, text);
             runner.message_id.clearRetainingCapacity();
             runner.message_text.clearRetainingCapacity();
             runner.message_has_fence = false;

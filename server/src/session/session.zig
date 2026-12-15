@@ -108,6 +108,8 @@ pub const Writer = struct {
     /// The params object of the last appended event (see `params_json`).
     params: std.Io.Writer.Allocating,
     scratch: std.Io.Writer.Allocating,
+    /// `last_seq` when the open batch began; null: no batch, each append commits alone.
+    batch_seq: ?i64 = null,
 
     /// Store the data object of this event as its item row.
     pub const ItemSource = enum { event_data };
@@ -209,6 +211,7 @@ pub const Writer = struct {
 
     /// Writes the last appends, releases the writer lock and frees everything.
     pub fn close(writer: *Writer) void {
+        if (writer.batch_seq != null) writer.rollback_batch();
         for (&writer.statements.values) |*slot| {
             if (slot.*) |*statement| statement.finalize();
         }
@@ -234,8 +237,12 @@ pub const Writer = struct {
     ) AppendError!i64 {
         assert(params.type.durable());
         var event = params;
-        writer.db.begin_immediate() catch return error.Store;
-        errdefer writer.db.rollback();
+        // In a batch, a savepoint keeps a failed append from undoing the appends before it.
+        const batched = writer.batch_seq != null;
+        if (batched) {
+            writer.begin_append_in_batch() catch return error.Store;
+        } else writer.db.begin_immediate() catch return error.Store;
+        errdefer if (batched) writer.rollback_append_in_batch() else writer.db.rollback();
         // Another writer cannot hold the lock, but a seq past `last_seq` (a file changed
         // while no runner held it) must not break the insert: after a failed insert the
         // table's last seq is read, and the insert goes on after it once.
@@ -276,9 +283,64 @@ pub const Writer = struct {
             codec.encode(&writer.scratch.writer, item) catch return error.Store;
             writer.insert_item(seq, item.id, item.kind) catch return error.Store;
         }
-        writer.db.commit() catch return error.Store;
+        if (batched) {
+            writer.db.exec("RELEASE append") catch return error.Store;
+        } else writer.db.commit() catch return error.Store;
         writer.last_seq = seq;
         return seq;
+    }
+
+    pub const BatchError = error{Store};
+
+    /// Opens one transaction for the appends up to `commit_batch` or `rollback_batch`: a burst
+    /// of events takes one WAL commit, not one each. Until `commit_batch` returns, no event of
+    /// the batch is stored: the caller sends none of their lines before it.
+    pub fn begin_batch(writer: *Writer) BatchError!void {
+        assert(writer.batch_seq == null);
+        writer.db.begin_immediate() catch return error.Store;
+        writer.batch_seq = writer.last_seq;
+    }
+
+    /// Commits the open batch. On an error nothing of the batch is stored: it is rolled back
+    /// here and `last_seq` is the one before the batch again.
+    pub fn commit_batch(writer: *Writer) BatchError!void {
+        assert(writer.batch_seq != null);
+        writer.db.commit() catch {
+            writer.rollback_batch();
+            return error.Store;
+        };
+        writer.batch_seq = null;
+    }
+
+    /// Drops the appends of the open batch: the next append takes the seq after the last
+    /// stored one again.
+    pub fn rollback_batch(writer: *Writer) void {
+        const before = writer.batch_seq.?;
+        writer.db.rollback();
+        writer.last_seq = before;
+        writer.batch_seq = null;
+    }
+
+    pub fn batch_open(writer: *const Writer) bool {
+        return writer.batch_seq != null;
+    }
+
+    /// A batch whose transaction a failed statement ended takes no more appends: a savepoint
+    /// outside a transaction would commit on its own, apart from the batch.
+    fn begin_append_in_batch(writer: *Writer) sqlite.Error!void {
+        if (!writer.db.in_transaction()) return error.Misuse;
+        try writer.db.exec("SAVEPOINT append");
+    }
+
+    fn rollback_append_in_batch(writer: *Writer) void {
+        // A failed statement may have ended the whole transaction: `commit_batch` then fails.
+        if (!writer.db.in_transaction()) return;
+        writer.db.exec("ROLLBACK TO append") catch |err| {
+            std.log.warn("session: the append was not rolled back: {t}", .{err});
+        };
+        writer.db.exec("RELEASE append") catch |err| {
+            std.log.warn("session: the append savepoint was not released: {t}", .{err});
+        };
     }
 
     const EventFields = struct {
