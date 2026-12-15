@@ -4309,7 +4309,9 @@ pub fn run(
     var files_owned_host: ?discover.Host = null;
     defer if (files_owned_host) |*owned| {
         if (client_live) client.close();
-        _ = owned.stop(io) catch {};
+        _ = owned.stop(io) catch |err| {
+            std.log.debug("headless ephemeral host stop failed: {t}", .{err});
+        };
     };
     var files_session: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined;
     if (options.fixture) |path| {

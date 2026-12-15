@@ -210,10 +210,11 @@ pub const ProjectRoot = struct {
 
 /// Closed set of host lifecycle scopes.
 pub const HostScope = enum {
-    /// Shared daemon at `<state_root>/run/host/server.sock`, guarded by `<state_root>/run/host/server.lock`.
+    /// Shared daemon at `<state_root>/run/host/server.sock`, guarded by
+    /// `<state_root>/run/host/server.lock`.
     shared,
-    /// Per-instance ephemeral host at `<listen_dir>/server.sock`, guarded by `<listen_dir>/server.lock`,
-    /// removing its own listen folder on exit and never contending on the global state lock.
+    /// Per-instance ephemeral host at `<listen_dir>/server.sock`, guarded by
+    /// `<listen_dir>/server.lock`, removing its own listen folder on exit.
     ephemeral,
 };
 

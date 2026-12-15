@@ -319,11 +319,17 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             options.paint_mode = .full;
         } else if (std.mem.eql(u8, arg, "--ephemeral")) {
             options.ephemeral = true;
-        } else if (std.mem.eql(u8, arg, "--shared-host")) {
-            options.host_mode = .shared;
-        } else if (std.mem.eql(u8, arg, "--ephemeral-host")) {
-            options.host_mode = .ephemeral;
-        } else if (std.mem.eql(u8, arg, "--hover-fades")) {} else if (std.mem.eql(u8, arg, "--no-rich-blocks")) {
+        } else if (std.meta.stringToEnum(
+            enum { @"--shared-host", @"--ephemeral-host" },
+            arg,
+        )) |hm| {
+            options.host_mode = switch (hm) {
+                .@"--shared-host" => .shared,
+                .@"--ephemeral-host" => .ephemeral,
+            };
+        } else if (std.mem.eql(u8, arg, "--hover-fades")) {
+            options.display.hover_fades = true;
+        } else if (std.mem.eql(u8, arg, "--no-rich-blocks")) {
             options.display.chat_rich_blocks = false;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
             options.display.reduce_motion = true;

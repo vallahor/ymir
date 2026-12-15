@@ -27,7 +27,7 @@ const ROOT_BYTES_MAX = 4096;
 
 /// Closed set of client-to-host connection topologies.
 pub const HostMode = enum {
-    /// Private per-instance host (`--ephemeral --exit-with-parent`), isolated socket, zero collisions.
+    /// Private per-instance host (`--ephemeral --exit-with-parent`) with an isolated socket.
     ephemeral,
     /// Shared daemon at `STATE/run/host/server.sock`.
     shared,
@@ -579,7 +579,9 @@ pub fn start_ephemeral_host(
     opts.args = args_buf[0 .. options.args.len + 1];
     opts.exit_with_parent = true;
     var host = try start_host(io, opts);
-    errdefer _ = host.stop(io) catch {};
+    errdefer _ = host.stop(io) catch |err| {
+        std.log.debug("ephemeral host errdefer stop failed: {t}", .{err});
+    };
     try client.connect(host.socket_path());
     return host;
 }

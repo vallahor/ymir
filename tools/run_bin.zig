@@ -161,12 +161,14 @@ pub fn main(init: std.process.Init) !u8 {
             },
             else => {},
         };
+        const HostModeEnv = enum { shared, ephemeral };
+        const SharedFlag = enum { @"--shared-host" };
         var want_shared = false;
         if (init.environ_map.get("YMIR_HOST_MODE")) |mode| {
-            if (std.mem.eql(u8, mode, "shared")) want_shared = true;
+            if (std.meta.stringToEnum(HostModeEnv, mode) == .shared) want_shared = true;
         }
         for (selection.forwarded) |arg| {
-            if (std.mem.eql(u8, arg, "--shared-host")) want_shared = true;
+            if (std.meta.stringToEnum(SharedFlag, arg) == .@"--shared-host") want_shared = true;
         }
         if (want_shared) {
             if (try host_socket_path(arena, init.environ_map)) |sock| {

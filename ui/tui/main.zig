@@ -236,7 +236,9 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
 
     var owned_host: ?discover.Host = null;
     defer if (owned_host) |*owned| {
-        _ = owned.stop(io) catch {};
+        _ = owned.stop(io) catch |err| {
+            std.log.debug("tui ephemeral host stop failed: {t}", .{err});
+        };
     };
     var client: Client = try .init(gpa, io, .{ .name = "ymir" });
     defer client.deinit();

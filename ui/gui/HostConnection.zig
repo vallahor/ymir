@@ -1907,7 +1907,7 @@ test "host connection: two ephemeral_host instances run concurrently without bre
     try std.testing.expect(conn2.owned_host != null);
     const sock2_copy = try arena.dupe(u8, conn2.owned_host.?.socket_path());
 
-    // Restarting Window 2 replaces only Window 2's private host; Window 1 stays online on its own PID.
+    // Restarting Window 2 replaces only its own private host; Window 1 stays online.
     const pid1_before = conn1.server_pid;
     const pid2_before = conn2.server_pid;
     app2.host_status.action = .restart;

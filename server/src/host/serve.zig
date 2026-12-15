@@ -19,7 +19,7 @@ const WriterLock = @import("../session/lock.zig").WriterLock;
 const SystemClock = @import("../clock.zig").SystemClock;
 
 pub const USAGE =
-    "usage: ymir-server --host [--listen unix:DIR] [--project ROOT]... [--state DIR] " ++
+    "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR] " ++
     "[--runner-bin PATH] [--exit-with-parent] [--exit-when-empty] [--ephemeral]\n";
 pub const RUNNER_BIN_ENV = "YMIR_RUNNER_BIN";
 const EPHEMERAL_PRUNE_MAX: u32 = 64;
@@ -90,7 +90,8 @@ fn on_console_signal(_: u32) callconv(host.transport.console_call) c_int {
     return 1;
 }
 
-/// The options of `--host`. `--exit-with-parent`, `--exit-when-empty`, and `--ephemeral` take no value.
+/// The options of `--host`. `--exit-with-parent`, `--exit-when-empty`, and `--ephemeral` take no
+/// value.
 const Flag = enum {
     @"--listen",
     @"--project",
@@ -298,7 +299,8 @@ pub fn run(
         return 1;
     };
     defer layout.deinit(gpa);
-    const temp_opt: ?[]const u8 = paths.temp_folder(arena, os, init.environ_map, folders) catch null;
+    const temp_opt: ?[]const u8 =
+        paths.temp_folder(arena, os, init.environ_map, folders) catch null;
     const listen_dir = if (listen) |dir|
         try paths.absolute(arena, os, current, dir)
     else if (options.ephemeral)
