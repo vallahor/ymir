@@ -1751,3 +1751,51 @@ test "session panel keep: files view scroll, active line, and find query round-t
     try T.expect(app.files.find.shown);
     try T.expectEqualStrings(query, app.files.find.query[0..app.files.find.len]);
 }
+
+test "main_strip: leaving an unpinned subagent tab via Main, /btw, or launcher does not crash" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    try app.update_subagent(.{ .session = "w_pin", .state = "running" });
+    try app.update_subagent(.{ .session = "w_tmp", .state = "done" });
+
+    // 1. Clicking Main from an unpinned subagent tab closes the tab after the strip loop.
+    app.open_subagent(1);
+    try T.expectEqual(@as(u32, 1), app.subagent_tab_count());
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "main_tab");
+    _ = try t.settle(ctx, &app);
+    try T.expectEqual(@as(?u32, null), app.active_subagent_tab());
+    try T.expectEqual(@as(u32, 0), app.subagent_tab_count());
+
+    // 2. Clicking /btw from an unpinned subagent tab closes the tab after the strip loop.
+    try app.btw.set("root", "b_side");
+    app.open_subagent(1);
+    try T.expectEqual(@as(u32, 1), app.subagent_tab_count());
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "btw_tab");
+    _ = try t.settle(ctx, &app);
+    try T.expectEqual(@as(?u32, null), app.active_subagent_tab());
+    try T.expectEqual(@as(u32, 0), app.subagent_tab_count());
+
+    // 3. Picking an already-open pinned subagent in the center launcher while an unpinned tab is
+    // active closes the unpinned tab after the strip loop.
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    app.open_subagent(1);
+    try T.expectEqual(@as(u32, 2), app.subagent_tab_count());
+    try T.expectEqual(@as(?u32, 1), app.active_subagent_tab());
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "center_plus");
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "subagent_open_0");
+    _ = try t.settle(ctx, &app);
+    try T.expectEqual(@as(u32, 1), app.subagent_tab_count());
+    try T.expectEqual(@as(?u32, 0), app.active_subagent_tab());
+    try T.expectEqualStrings("w_pin", app.subagent_tab_id(0));
+}

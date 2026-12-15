@@ -1609,11 +1609,8 @@ pub fn main_strip(
             .drag = .both,
         }).with_id(view.dock_main).tag("main_tab"));
     }
-    if (Tab.action(ctx, view.dock_main) == .select) {
-        if (active != null) app.activate_subagent_tab(null);
-        if (btw_on) app.ask(.btw_leave);
-        if (active != null or btw_on) ctx.refresh(@src());
-    }
+    const main_select = Tab.action(ctx, view.dock_main) == .select;
+    var btw_action: Tab.Action = .none;
     if (btw_shown) {
         {
             var tree = elements.open(ctx);
@@ -1627,20 +1624,9 @@ pub fn main_strip(
             .text(@import("Btw.zig").TEXT_TIP)
             .side(.below)
             .show(ctx);
-        switch (Tab.action(ctx, btw_id)) {
-            .none => {},
-            .select => {
-                if (active != null) app.activate_subagent_tab(null);
-                if (!btw_on) app.ask(.{ .btw = .side });
-                ctx.refresh(@src());
-            },
-            .close => {
-                app.ask(.btw_close);
-                ctx.refresh(@src());
-            },
-        }
+        btw_action = Tab.action(ctx, btw_id);
     }
-    const picked = try view_launcher(view, ctx, sizes, .center, app, &app.terminals);
+    const launched = try view_launcher(view, ctx, sizes, .center, app, &app.terminals);
     var act: TabAction = .none;
     var index: u32 = 0;
     for (0..sub_count) |i| {
@@ -1720,8 +1706,32 @@ pub fn main_strip(
     }
 
     // The tab list must stay valid until all its elements close.
+    if (main_select) {
+        if (active != null) app.activate_subagent_tab(null);
+        if (btw_on) app.ask(.btw_leave);
+        if (active != null or btw_on) ctx.refresh(@src());
+        return launched.picked_diff_or_files;
+    }
+    switch (btw_action) {
+        .none => {},
+        .select => {
+            if (active != null) app.activate_subagent_tab(null);
+            if (!btw_on) app.ask(.{ .btw = .side });
+            ctx.refresh(@src());
+            return launched.picked_diff_or_files;
+        },
+        .close => {
+            app.ask(.btw_close);
+            ctx.refresh(@src());
+            return launched.picked_diff_or_files;
+        },
+    }
+    if (launched.open_subagent) |subagent| {
+        app.open_subagent(subagent);
+        return launched.picked_diff_or_files;
+    }
     switch (act) {
-        .none => return picked,
+        .none => return launched.picked_diff_or_files,
         .select => app.activate_subagent_tab(index),
         .close => app.close_subagent_tab(index),
         .pin => app.toggle_subagent_tab_pin(index),
@@ -1749,7 +1759,7 @@ pub fn main_strip(
         },
     }
     ctx.refresh(@src());
-    return picked;
+    return launched.picked_diff_or_files;
 }
 
 const SUBAGENT_TAB_RUNES: usize = 28;
@@ -2254,7 +2264,9 @@ pub fn panel_strip(
     }
 
     try ymui.spacer(ctx, @src(), .none);
-    _ = try view_launcher(view, ctx, sizes, .right, app, terminals);
+    if ((try view_launcher(view, ctx, sizes, .right, app, terminals)).open_subagent) |subagent| {
+        if (app) |current| current.open_subagent(subagent);
+    }
     if (maxed) {
         if (try ymui.Button.wide(ctx, @src(), "Restore layout", .{
             .tag = "panel_restore",
@@ -2330,6 +2342,11 @@ pub fn panel_strip(
 
     return action;
 }
+const LauncherResult = struct {
+    picked_diff_or_files: bool = false,
+    open_subagent: ?u32 = null,
+};
+
 /// Both strips open the same choices. Keep rows disabled until their views exist.
 fn view_launcher(
     view: *DiffView,
@@ -2338,7 +2355,7 @@ fn view_launcher(
     owner: Launcher,
     app: ?*App,
     terminals: ?*TerminalTabs,
-) Error!bool {
+) Error!LauncherResult {
     assert(owner != .closed);
     const tag = if (owner == .center) "center_plus" else "surf_plus";
     // Center the launcher in the same content lane as the tab label. Its hit box
@@ -2432,18 +2449,18 @@ fn view_launcher(
         view.launcher = .closed;
         view.launcher_choice = null;
     }
-    var picked_diff_or_files = false;
+    var outcome: LauncherResult = .{};
     if (result.picked) |picked| {
         switch (actions[picked]) {
             .diff => {
                 if (terminals) |tabs| tabs.selected = null;
                 launch(view, ctx, owner, .diff);
-                picked_diff_or_files = true;
+                outcome.picked_diff_or_files = true;
             },
             .files => {
                 if (terminals) |tabs| tabs.selected = null;
                 launch(view, ctx, owner, .files);
-                picked_diff_or_files = true;
+                outcome.picked_diff_or_files = true;
             },
             .plan => {
                 if (terminals) |tabs| tabs.selected = null;
@@ -2457,14 +2474,14 @@ fn view_launcher(
                 view.launcher = .closed;
                 ctx.refresh(@src());
             },
-            .subagent => |subagent| if (app) |current| {
-                current.open_subagent(subagent);
+            .subagent => |subagent| if (app != null) {
+                outcome.open_subagent = subagent;
                 view.launcher = .closed;
                 ctx.refresh(@src());
             },
         }
     }
-    return picked_diff_or_files;
+    return outcome;
 }
 
 /// Closes the launcher and asks for `choice` in `owner`'s place.
