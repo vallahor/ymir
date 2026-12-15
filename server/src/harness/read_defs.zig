@@ -2147,7 +2147,8 @@ fn write_body_head(w: *Writer, source: Source, pick: Pick, note: bool) Writer.Er
 
 fn write_body_line(w: *Writer, raw: []const u8, line: u32) Writer.Error!void {
     const text = std.mem.trimEnd(u8, raw, "\r");
-    try w.print("{d:>6}\t", .{line});
+    const tag = model_text.line_tag(text);
+    try w.print("{d:>6}#{s}\t", .{ line, &tag });
     if (text.len > files.LINE_BYTES_MAX) {
         try w.print(
             "{s}… [line cut: {d} of {d} bytes shown]\n",

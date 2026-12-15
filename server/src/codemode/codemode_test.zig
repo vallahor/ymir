@@ -11590,6 +11590,45 @@ test "codemode edit: hashline tags verify line boundaries and refuse mismatch wi
     try testing.expectEqualStrings("alpha\nBETA\ngamma\ninserted\ndelta\n", after);
 }
 
+test "codemode edit: grep rows and definition bodies give tags that edit accepts" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+
+    try tree.tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "a.zig", .data = "fn alpha() void {\n    beta();\n}\n" },
+    );
+    const model_text = @import("../harness/model_text.zig");
+    const t_head = model_text.line_tag("fn alpha() void {");
+    const t_call = model_text.line_tag("    beta();");
+
+    // A grep row's line cell is `N#tag`, the tag of the whole line (not the trimmed text).
+    const gr = try tree.run("text(grep{pattern='beta', path='.'})");
+    try testing.expect(!gr.is_error);
+    try expect_has(gr.text, try std.fmt.allocPrint(arena, "  2#{s},", .{&t_call}));
+
+    // A definition body numbers each line with its tag.
+    const body = try tree.run("text(read{path='a.zig', symbol='alpha'})");
+    try testing.expect(!body.is_error);
+    try expect_has(body.text, try std.fmt.allocPrint(arena, "     1#{s}\tfn alpha", .{&t_head}));
+
+    // The tag from the grep row anchors an edit.
+    const ed_script = try std.fmt.allocPrint(
+        arena,
+        "text(edit{{path='a.zig', line=\"2#{s}\", replace='    gamma();'}})",
+        .{&t_call},
+    );
+    const ed = try tree.run(ed_script);
+    try testing.expect(!ed.is_error);
+    const after = try tree.tmp.dir.readFileAlloc(io, "a.zig", arena, .limited(1024));
+    try testing.expectEqualStrings("fn alpha() void {\n    gamma();\n}\n", after);
+}
+
 test "codemode edit: end-line tag mismatch shows disk window around the end line" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -11769,7 +11808,7 @@ test "codemode edit and read: plain numeric string lines work and invalid #tag e
         \\edit{path="lines.txt", lines={"1#ref","1#ref"}, replace="ONE"}
     );
     try testing.expect(bad_tag.is_error);
-    try expect_has(bad_tag.text, "2 hex chars from read{}");
+    try expect_has(bad_tag.text, "2 hex chars from read{} or grep{}");
 }
 
 test "codemode: query{db=..., schema=true|sql=...} read-only + write refusal + db{} redirect" {

@@ -9323,10 +9323,12 @@ fn parse_body_header_path(line: []const u8) ?[]const u8 {
 }
 
 fn parse_body_numbered_line(line: []const u8) ?u32 {
-    // Format from read_defs.write_body_line: `{d:>6}\t{text}`
+    // Format from read_defs.write_body_line: `{d:>6}#{tag}\t{text}`
     const tab = std.mem.findScalar(u8, line, '\t') orelse return null;
     if (tab == 0 or tab > 12) return null;
-    const num_s = std.mem.trim(u8, line[0..tab], " ");
+    const head = line[0..tab];
+    const digits = head[0 .. std.mem.findScalar(u8, head, '#') orelse head.len];
+    const num_s = std.mem.trim(u8, digits, " ");
     if (num_s.len == 0) return null;
     const n = std.fmt.parseInt(u32, num_s, 10) catch return null;
     return if (n >= 1) n else null;
@@ -9347,7 +9349,10 @@ fn parse_fx2_row_line(line: []const u8) ?u32 {
     if (!std.mem.startsWith(u8, line, "  ") or line.len < 4) return null;
     if (line[2] < '0' or line[2] > '9') return null;
     const comma = std.mem.findScalarPos(u8, line, 2, ',') orelse return null;
-    const n = std.fmt.parseInt(u32, line[2..comma], 10) catch return null;
+    // The line cell is `N` or `N#tag`.
+    const cell = line[2..comma];
+    const digits = cell[0 .. std.mem.findScalar(u8, cell, '#') orelse cell.len];
+    const n = std.fmt.parseInt(u32, digits, 10) catch return null;
     return if (n >= 1) n else null;
 }
 
@@ -10747,8 +10752,8 @@ fn parse_edit_line_ref(
             if (tag_s.len != 2 or !std.ascii.isHex(tag_s[0]) or !std.ascii.isHex(tag_s[1])) {
                 return eval.throw_at_caller(
                     ev,
-                    "edit: invalid line tag in \"N#tag\" (tags are 2 hex chars from read{}; " ++
-                        "use plain line integer N when you do not have a read{} tag)",
+                    "edit: invalid line tag in \"N#tag\" (tags are 2 hex chars from read{} or " ++
+                        "grep{}; use plain line integer N when you do not have a tag)",
                 );
             }
             return .{

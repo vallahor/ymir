@@ -606,7 +606,7 @@ pub const DIRECT_PATTERNS_EDIT =
     "- Insert: edit{path=p,line=N|\"N#tag\"," ++
     "before|after=[=[...]=]}.\n" ++
     "- Edit+Verify: edit{path=p,edits={{lines={\"a#tag\",\"b#tag\"},replace=[=[...]=]}}," ++
-    "seen=true}; text(check{paths={p}}) (#tag from read{} only, else N; " ++
+    "seen=true}; text(check{paths={p}}) (#tag from read{}/grep{} only, else N; " ++
     "skip docs).\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\",steps={{find=\"old\"," ++
     "with=\"new\"}},expect=N}; text(tests{names={\"...\"}}).\n" ++

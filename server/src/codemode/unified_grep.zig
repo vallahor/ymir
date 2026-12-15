@@ -2654,6 +2654,8 @@ fn format_content_text(
             .text = preview,
             .role = row.role,
             .enclosing = enclosing,
+            // The tag hashes the whole line, not the clipped preview.
+            .tag = model_text.line_tag(row.text),
         };
         shown += 1;
     }
@@ -3022,10 +3024,10 @@ test "unified_grep: content and file texts are fx2 rows grouped per path" {
         "summary: 3 occurrences of send in 2 files\n" ++
             "shown: all\n" ++
             "\"src/a.zig\"[2]{line,role,enclosing,text:raw}:\n" ++
-            "  1,def,send,pub fn send() void {}\n" ++
-            "  3,call,main,send();\n" ++
+            "  1#4d,def,send,pub fn send() void {}\n" ++
+            "  3#34,call,main,send();\n" ++
             "\"src/b.zig\"[1]:\n" ++
-            "  2,ref,other,_ = send;\n",
+            "  2#62,ref,other,_ = send;\n",
         hits.text,
     );
 
@@ -3034,8 +3036,8 @@ test "unified_grep: content and file texts are fx2 rows grouped per path" {
         "summary: 3 occurrences of send in 2 files\n" ++
             "shown: 2 of 3 matches (limit=3 shows all)\n" ++
             "\"src/a.zig\"[2]{line,role,enclosing,text:raw}:\n" ++
-            "  1,def,send,pub fn send() void {}\n" ++
-            "  3,call,main,send();\n",
+            "  1#4d,def,send,pub fn send() void {}\n" ++
+            "  3#34,call,main,send();\n",
         cut.text,
     );
 

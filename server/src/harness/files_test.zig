@@ -405,7 +405,7 @@ test "reference search: case regex and options" {
         const checks = [_]struct { options: []const u8, want: []const u8, absent: []const u8 = "" }{
             .{
                 .options = "{\"pattern\":\"LOWER\",\"ignoreCase\":true}",
-                .want = "\n  1,ref,lower\n",
+                .want = "\n  1#16,ref,lower\n",
             },
             .{
                 .options = "{\"pattern\":\"\\\\S+\",\"ignoreCase\":true,\"expand\":\"none\"}",
@@ -424,7 +424,7 @@ test "reference search: case regex and options" {
             .{
                 .options = "{\"pattern\":\".\",\"limit\":1}",
                 .want = "\nshown: 1 of ",
-                .absent = "\n  2,",
+                .absent = "\n  2#",
             },
         };
         for (checks) |case| {
@@ -3243,8 +3243,8 @@ test "harness files: grep rows carry role and enclosing def; find and ls group n
         \\summary: 2 occurrences of ma[i]n\b in 1 file
         \\shown: all
         \\"src/a.zig"[2]{line,role,enclosing,text:raw}:
-        \\  1,def,main,fn main() void {}
-        \\  2,ref,x,const x = main;
+        \\  1#e2,def,main,fn main() void {}
+        \\  2#2a,ref,x,const x = main;
         \\
     , hits.text);
     try testing.expectEqualStrings("{\"items\":[{\"path\":\"src/a.zig\",\"line\":1,\"col\":4," ++
@@ -3263,8 +3263,8 @@ test "harness files: grep rows carry role and enclosing def; find and ls group n
         \\summary: 2 occurrences of ma[i]n\b in 1 file
         \\shown: all
         \\"src/a.zig"[2]{line,col,role,enclosing,text:raw}:
-        \\  1,4,def,main,fn main() void {}
-        \\  2,11,ref,x,const x = main;
+        \\  1#e2,4,def,main,fn main() void {}
+        \\  2#2a,11,ref,x,const x = main;
         \\
     , columns.text);
     const bad = try fixture.search(grep, "{\"pattern\":\"(a\"}", false);
@@ -3661,14 +3661,14 @@ test "harness reference: search tools" {
     const bar = try grep(arena, &fixture.context, bar_args, false, search);
     errdefer std.debug.print("bar: {s}\n", .{bar.text});
     try testing.expectEqualStrings(
-        "bar · src/a.odin:2-2 · 1 line\n     2\tbar :: foo\n",
+        "bar · src/a.odin:2-2 · 1 line\n     2#c3\tbar :: foo\n",
         bar.text,
     );
     const bar_table = try grep(arena, &fixture.context, bar_args, true, search);
     errdefer std.debug.print("bar_table: {s}\n", .{bar_table.text});
     try testing.expect(std.mem.find(u8, bar_table.text, "\"src/a.odin\"[1]{") != null);
-    try testing.expect(std.mem.find(u8, bar_table.text, "\n  2,") != null);
-    try testing.expect(std.mem.find(u8, bar_table.text, "\n  2,1,") == null);
+    try testing.expect(std.mem.find(u8, bar_table.text, "\n  2#c3,") != null);
+    try testing.expect(std.mem.find(u8, bar_table.text, "\n  2#c3,1,") == null);
     try testing.expect(std.mem.find(u8, bar_table.text, ",bar :: foo\n") != null);
     const absolute = try arena.print(
         "{{\"pattern\":\"foo\",\"path\":\"{s}/src/a.odin\",\"expand\":\"none\"}}",
@@ -4015,11 +4015,11 @@ test "harness files: grep with few hits returns definition bodies under a line c
     try testing.expect(!one.failed);
     try testing.expectEqualStrings(
         "alpha · src/a.zig:2-5 · 4 lines + 1 doc line\n" ++
-            "     1\t// Doc of alpha.\n" ++
-            "     2\tfn alpha(x: i32) i32 {\n" ++
-            "     3\t    const needle = x + 1;\n" ++
-            "     4\t    return needle;\n" ++
-            "     5\t}\n",
+            "     1#84\t// Doc of alpha.\n" ++
+            "     2#8e\tfn alpha(x: i32) i32 {\n" ++
+            "     3#72\t    const needle = x + 1;\n" ++
+            "     4#27\t    return needle;\n" ++
+            "     5#14\t}\n",
         one.text,
     );
 

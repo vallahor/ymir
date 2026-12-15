@@ -3944,6 +3944,7 @@ const GrepRun = struct {
                 .role = role,
                 .enclosing = symbol,
                 .col = if (run.column) match.column + 1 else null,
+                .tag = model_text.line_tag(text),
             });
             try run.items.append(run.arena, .{
                 .path = file.shown,

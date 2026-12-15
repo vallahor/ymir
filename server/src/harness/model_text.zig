@@ -183,11 +183,15 @@ pub const Hit = struct {
     /// The match's column (1-based); null: not shown. Only the bench's control arm sets it
     /// (`YMIR_GREP_COL=1`).
     col: ?u32 = null,
+    /// The line's content tag (`line_tag` of the whole line), shown as `<line>#<tag>`; null:
+    /// not shown.
+    tag: ?[2]u8 = null,
 };
 
 /// grep: summary, shown, then the hits grouped per file with `{line,role,enclosing,text:raw}`;
 /// a column unknown in every row is left out. The rows carry no byte column by default: the
-/// structured items keep it. `shown`: the matches within the limit.
+/// structured items keep it. A hit with a tag shows `<line>#<tag>` in its line cell, as a read
+/// page does. `shown`: the matches within the limit.
 pub fn grep(
     w: *Writer,
     pattern: []const u8,
@@ -227,7 +231,9 @@ pub fn grep(
             }
             try w.writeAll(":\n");
         }
-        try w.print("  {d},", .{hit.line});
+        try w.print("  {d}", .{hit.line});
+        if (hit.tag) |tag| try w.print("#{s}", .{&tag});
+        try w.writeByte(',');
         if (has_col) {
             if (hit.col) |col| try w.print("{d}", .{col});
             try w.writeByte(',');

@@ -147,20 +147,23 @@ A file over the page limit starts with
 
 Structured: `{path, items}`. An item has `name, kind, first, last` and can have `line, label, signature, parent,
 depth, path, text` (`codemode/help.zig:RETURNS`, mode `definitions`). Outline items have no `path`.
+A definition body (`read{symbol=}`, `grep{body=true}`) is the line `Name · path:A-B · N lines`, then one row per line
+as `{line:>6}#{tag}\t{text}`, with the tag of a read page (`harness/read_defs.zig:write_body_line`).
 
 ### grep
 
 Renderer: `harness/model_text.zig:grep`, with `harness/model_text.zig:Hit` (`path, line, text, role, enclosing,
-col`). The rows have no column: the structured items keep it. Only the bench's control arm shows it
-(`YMIR_GREP_COL=1`).
+col, tag`). The line cell is `<line>#<tag>` with the content tag of a read page (from the whole line, also when the
+text is cut), so a positional `edit{}` can anchor on a hit. The rows have no column: the structured items keep it.
+Only the bench's control arm shows it (`YMIR_GREP_COL=1`). The context form (`context=N`) has no tags.
 
 ```text
 summary: 7 occurrences of model_text.key in 7 files
 shown: all
 "server/src/codemode/test_report.zig"[1]{line,role,enclosing,text:raw}:
-  1058,test,failures_text,try model_text.key(w, path);
+  1058#4e,test,failures_text,try model_text.key(w, path);
 "server/src/harness/files.zig"[1]:
-  3892,ref,where_hint,try model_text.key(w, path);
+  3892#1f,ref,where_hint,try model_text.key(w, path);
 ```
 
 Structured: `{items, truncated, total?, paths?, note?}`. An item has `path, line, text` and can have `col, symbol,

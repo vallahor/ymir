@@ -216,8 +216,8 @@ test "read defs: symbol= shows the definition's numbered lines" {
         "{\"path\":\"src/a.zig\",\"symbol\":\"S.go\"}",
         false,
     );
-    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n     8\t    fn go() u32 " ++
-        "{\n     9\t        return run(1);\n    10\t    }\n", result.text);
+    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n     8#ee\t    fn go() u32 " ++
+        "{\n     9#72\t        return run(1);\n    10#6b\t    }\n", result.text);
 }
 
 // reference: src/agent_core/code_outline_test.odin:47
@@ -450,7 +450,7 @@ test "read defs: callees list definitions once in first-call order" {
     try testing.expect(!result.failed);
     try testing.expectEqualStrings(
         "run · src/c.zig:2-2 · 1 line\n" ++
-            "     2\tfn run() void { S.go(); leaf(); S.go(); run(); }\n" ++
+            "     2#88\tfn run() void { S.go(); leaf(); S.go(); run(); }\n" ++
             "calls in src/c.zig (2; symbols=[...] reads their bodies):\n" ++
             "  5-7  fn go() void  (in S)\n" ++
             "  3-3  fn leaf() void {}\n",
@@ -479,8 +479,8 @@ test "read defs: full reads a long file as lines, and body reads definitions" {
     const body = try fixture.call(files.read, "{\"path\":\"src/long.zig\",\"body\":true}", false);
     try testing.expect(!body.failed);
     try testing.expectEqualStrings(
-        "run · src/long.zig:1-3 · 3 lines\n     1\tfn run() u32 {\n" ++
-            "     2\t    return 17;\n     3\t}\n",
+        "run · src/long.zig:1-3 · 3 lines\n     1#d4\tfn run() u32 {\n" ++
+            "     2#4c\t    return 17;\n     3#14\t}\n",
         body.text,
     );
     const page = try fixture.call(
@@ -600,9 +600,9 @@ test "read defs: grep body uses ignoreCase, removes repeats and keeps outside ma
     try testing.expect(!plain.failed);
     try testing.expectEqualStrings(
         "S · src/bodies.zig:3-8 · 6 lines\n" ++
-            "     3\tconst S = struct {\n     4\t    fn run() void {\n" ++
-            "     5\t        // needle once\n     6\t        // needle again\n" ++
-            "     7\t    }\n     8\t}; // needle outer\n\n" ++
+            "     3#09\tconst S = struct {\n     4#fa\t    fn run() void {\n" ++
+            "     5#f2\t        // needle once\n     6#8e\t        // needle again\n" ++
+            "     7#6b\t    }\n     8#70\t}; // needle outer\n\n" ++
             "[1 matches outside every definition]\nsrc/bodies.zig:1:// needle outside\n",
         plain.text,
     );
@@ -950,9 +950,10 @@ test "read defs: a file read over line-based guesses names its outline state" {
     );
     try testing.expectEqualStrings(
         "build · run.sh:4-6 · 3 lines + 1 doc line  [no grammar: a line-based guess]\n" ++
-            "     3\t# Build it.\n     4\tbuild() {\n     5\t  make all\n     6\t}\n\n" ++
+            "     3#73\t# Build it.\n     4#c1\tbuild() {\n" ++
+            "     5#27\t  make all\n     6#14\t}\n\n" ++
             "clean · run.sh:8-10 · 3 lines  [no grammar: a line-based guess]\n" ++
-            "     8\tfunction clean {\n     9\t  rm -rf out\n    10\t}\n\nhint: " ++
+            "     8#10\tfunction clean {\n     9#9c\t  rm -rf out\n    10#14\t}\n\nhint: " ++
             HINT_BASH ++ "\n",
         bodies.text,
     );
@@ -1166,7 +1167,7 @@ test "read defs: a candidate with only line-based guesses leaves a symbol search
     const found = try fixture.call(files.read, "{\"path\":\"g\",\"symbol\":\"Target\"}", false);
     try testing.expect(!found.failed);
     try testing.expectEqualStrings("Target · g/b.zig:1-1 · 1 line\n" ++
-        "     1\tfn Target() void {}\n(note: incomplete symbol search: candidate g/a.foo " ++
+        "     1#50\tfn Target() void {}\n(note: incomplete symbol search: candidate g/a.foo " ++
         "has " ++ guess ++ "; other definitions may be missed)", found.text);
     // json=true keeps the payload's shape.
     const json_args = "{\"path\":\"g\",\"symbols\":[\"Target\"],\"json\":true}";
@@ -1361,9 +1362,9 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .args = "{\"path\":\"a.odin\",\"symbols\":[\"helper\",\"Thing\"]}",
             .bad = false,
             .want = &.{
-                "helper · a.odin:4-6 · 3 lines + 1 doc line\n     3\t// Doc of helper." ++
+                "helper · a.odin:4-6 · 3 lines + 1 doc line\n     3#38\t// Doc of helper." ++
                     "\n",
-                "     6\t}\n\nThing · a.odin:8-10 · 3 lines\n     8\tThing :: struct {" ++
+                "     6#14\t}\n\nThing · a.odin:8-10 · 3 lines\n     8#68\tThing :: struct {" ++
                     "\n",
             },
         },
@@ -1372,8 +1373,8 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .args = "{\"path\":\"lib/m.ts\",\"symbols\":[\"add\",\"Shape.area\"]}",
             .bad = false,
             .want = &.{
-                "add · lib/m.ts:2-4 · 3 lines + 1 doc line\n     1\t// Doc of add.\n",
-                "Shape.area · lib/m.ts:7-9 · 3 lines\n     7\t  area(): number {\n",
+                "add · lib/m.ts:2-4 · 3 lines + 1 doc line\n     1#22\t// Doc of add.\n",
+                "Shape.area · lib/m.ts:7-9 · 3 lines\n     7#f0\t  area(): number {\n",
             },
         },
         // case 6
@@ -1382,7 +1383,7 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .bad = false,
             .want = &.{
                 "add · lib/m.ts:2-4",
-                "Shape · lib/m.ts:6-10 · 5 lines\n     6\tclass Shape {\n     7\t  area" ++
+                "Shape · lib/m.ts:6-10 · 5 lines\n     6#2d\tclass Shape {\n     7#f0\t  area" ++
                     "(): number {\n",
             },
         },
@@ -1410,7 +1411,7 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .bad = false,
             .want = &.{
                 "run · lib/m.swift:7-8 · 2 lines  [no grammar: a line-based guess]\n" ++
-                    "     7\tfunc run() {\n",
+                    "     7#78\tfunc run() {\n",
                 "main · lib/m.swift:3-5",
             },
         },
@@ -1513,8 +1514,8 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .args = "{\"path\":\"lib/m.py\",\"symbols\":[\"top\",\"Box.put\",\"nope\"]}",
             .bad = false,
             .want = &.{
-                "top · lib/m.py:4-5 · 2 lines + 1 doc line\n     3\t# Doc of top.\n",
-                "Box.put · lib/m.py:14-15 · 2 lines\n    14\t    def put(self, x):\n",
+                "top · lib/m.py:4-5 · 2 lines + 1 doc line\n     3#93\t# Doc of top.\n",
+                "Box.put · lib/m.py:14-15 · 2 lines\n    14#cd\t    def put(self, x):\n",
                 "no definition \"nope\" in lib/m.py (4 definitions); nearest:\n" ++
                     "top (function) lib/m.py:4-5",
             },
@@ -1531,7 +1532,7 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .args = "{\"path\":\"lib/m.py\",\"kinds\":[\"method\"],\"body\":true}",
             .bad = false,
             .want = &.{
-                "Box.get · lib/m.py:11-12 · 2 lines\n    11\t",
+                "Box.get · lib/m.py:11-12 · 2 lines\n    11#59\t",
                 "Box.put · lib/m.py:14-15 · 2 lines\n",
             },
         },
@@ -1539,8 +1540,8 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .args = "{\"path\":\"lib/m.c\",\"symbols\":[\"sum\",\"helper\"]}",
             .bad = false,
             .want = &.{
-                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n     3\t// Doc of sum.\n",
-                "helper · lib/m.c:12-12 · 1 line\n    12\tstatic void helper(void) {}\n",
+                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n     3#b9\t// Doc of sum.\n",
+                "helper · lib/m.c:12-12 · 1 line\n    12#ec\tstatic void helper(void) {}\n",
             },
         },
         .{
@@ -1979,8 +1980,8 @@ test "reference test_read_symbol" {
     const helper = try fixture.call(files.read, helper_args, false);
     try testing.expect(!helper.failed);
     try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
-        "     3\t// Doc of helper.\n     4\thelper :: proc(n: int) -> int {\n" ++
-        "     5\t\treturn n * 2\n     6\t}\n", helper.text);
+        "     3#38\t// Doc of helper.\n     4#46\thelper :: proc(n: int) -> int {\n" ++
+        "     5#04\t\treturn n * 2\n     6#14\t}\n", helper.text);
     const upper =
         try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"HELPER\"}", false);
     try testing.expect(!upper.failed);
@@ -1996,7 +1997,7 @@ test "reference test_read_symbol" {
     const part = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"elp\"}", false);
     try testing.expect(!part.failed);
     try testing.expect(std.mem.startsWith(u8, part.text, "helper · a.odin:4-6 · 3 lines + " ++
-        "1 doc line  [no exact \"elp\"]\n     3\t"));
+        "1 doc line  [no exact \"elp\"]\n     3#38\t"));
     const held = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"help\"}", false);
     try testing.expect(!held.failed);
     try testing.expect(std.mem.startsWith(u8, held.text, "no definition named \"help\"; 2 names " ++
@@ -2011,7 +2012,7 @@ test "reference test_read_symbol" {
     try testing.expect(std.mem.startsWith(
         u8,
         nested.text,
-        "helper_two.inner · sub/b.odin:4-4 · 1 line\n     4\t",
+        "helper_two.inner · sub/b.odin:4-4 · 1 line\n     4#8c\t",
     ));
     const near = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"helpr\"}", false);
     try testing.expect(near.failed);
@@ -2136,12 +2137,12 @@ test "read defs: a decorated definition starts at its decorator, a doc comment s
     const hidden =
         try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"hidden\"}", false);
     try testing.expect(std.mem.startsWith(u8, hidden.text, "hidden · a.odin:4-6 · 3 lines + " ++
-        "1 doc line\n     3\t// Doc.\n"));
+        "1 doc line\n     3#46\t// Doc.\n"));
     const python = try fixture.call(files.read, "{\"path\":\"b.py\",\"outline\":true}", false);
     try testing.expect(std.mem.find(u8, python.text, "\n  3-5,function,cached\n") != null);
     const cached = try fixture.call(files.read, "{\"path\":\"b.py\",\"symbol\":\"cached\"}", false);
     try testing.expect(std.mem.startsWith(u8, cached.text, "cached · b.py:3-5 · 3 lines\n" ++
-        "     3\t@functools.cache\n"));
+        "     3#ef\t@functools.cache\n"));
 }
 
 test "read defs: a symbol read stops at the 50 KB cap after the line that crosses it" {
@@ -2158,9 +2159,9 @@ test "read defs: a symbol read stops at the 50 KB cap after the line that crosse
         );
     try fixture.put("big.py", data.items);
     const result = try fixture.call(files.read, "{\"path\":\"big.py\",\"symbol\":\"huge\"}", false);
-    try testing.expect(std.mem.endsWith(u8, result.text, "\n   901\t    x = 'padding padding " ++
-        "padding padding padding'\n[cut at the 50 KB read cap: lines 3-901 shown, 1102 of 2001 " ++
-        "left out; read on with lines={902, 2003}]\n"));
+    try testing.expect(std.mem.endsWith(u8, result.text, "\n   856#9f\t    x = 'padding padding " ++
+        "padding padding padding'\n[cut at the 50 KB read cap: lines 3-856 shown, 1147 of 2001 " ++
+        "left out; read on with lines={857, 2003}]\n"));
     data.clearRetainingCapacity();
     try data.appendSlice(testing.allocator, "package big\n\nhuge :: proc() {\n");
     for (0..2000) |_|
@@ -2172,7 +2173,7 @@ test "read defs: a symbol read stops at the 50 KB cap after the line that crosse
     try fixture.put("big.odin", data.items);
     const odin = try fixture.call(files.read, "{\"path\":\"big.odin\",\"symbol\":\"huge\"}", false);
     try testing.expect(std.mem.endsWith(u8, odin.text, "\n[cut at the 50 KB read cap: lines " ++
-        "3-933 shown, 1071 of 2002 left out; read on with lines={934, 2004}]\n"));
+        "3-885 shown, 1119 of 2002 left out; read on with lines={886, 2004}]\n"));
 }
 
 test "read defs: a folder symbol found in a file without a grammar ends with the grammar hint" {
@@ -2189,7 +2190,7 @@ test "read defs: a folder symbol found in a file without a grammar ends with the
         "installed; fix: ask the user to press Install for swift on the grammar notice above " ++
         "the composer; line-based guesses do not establish symbol absence; other definitions " ++
         "may be missed)";
-    const expected = "needle · guessed/b.swift:1-1 · 1 line\n     1\tfunc needle() {}\n\n" ++
+    const expected = "needle · guessed/b.swift:1-1 · 1 line\n     1#7d\tfunc needle() {}\n\n" ++
         hint ++ "\n" ++ note;
     for ([_][]const u8{
         "{\"path\":\"guessed\",\"symbol\":\"needle\"}",
@@ -2233,8 +2234,8 @@ test "reference test_read_skeleton_callees" {
         },
         .{
             .args = "{\"path\":\"a.odin\",\"symbol\":\"outer\",\"callees\":true}",
-            .prefix = "outer · a.odin:7-12 · 6 lines\n     7\touter",
-            .suffix = "    12\t}\n" ++ unavailable,
+            .prefix = "outer · a.odin:7-12 · 6 lines\n     7#98\touter",
+            .suffix = "    12#14\t}\n" ++ unavailable,
         },
         .{
             .args = "{\"path\":\"s.py\",\"symbol\":\"Store\",\"skeleton\":true,\"callees\":true}",

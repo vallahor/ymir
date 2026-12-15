@@ -2456,26 +2456,26 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
     const cases = [_]GrepCase{
         .{ .args = "{\"pattern\":\"helper ::\",\"path\":\"src\"}", .want = &.{
             "helper · src/a.odin:7-9 · 3 lines\n",
-            "     7\thelper :: proc(n: int) -> int {\n",
+            "     7#46\thelper :: proc(n: int) -> int {\n",
         }, .not = &.{} },
         .{ .args = "{\"pattern\":\"helper ::\",\"path\":\"src/a.odin\"}", .want = &.{
             "helper · src/a.odin:7-9 · 3 lines\n",
-            "     7\thelper :: proc(n: int) -> int {\n",
+            "     7#46\thelper :: proc(n: int) -> int {\n",
         }, .not = &.{} },
         .{ .args = "{\"pattern\":\"def \",\"path\":\"py\"}", .want = &.{
             "Box.get · py/b.py:2-3 · 2 lines\n",
-            "     2\t    def get(self):\n",
+            "     2#59\t    def get(self):\n",
             "top · py/b.py:5-6 · 2 lines\n",
-            "     5\tdef top(a):\n",
+            "     5#dd\tdef top(a):\n",
         }, .not = &.{} },
         .{
             .args = "{\"pattern\":\"return\",\"path\":\"py\"}",
-            .want = &.{ "     3\t        return 1\n", "     6\t    return a\n" },
+            .want = &.{ "     3#c2\t        return 1\n", "     6#b2\t    return a\n" },
             .not = &.{"hint:"},
         },
         .{
             .args = "{\"pattern\":\"return\",\"path\":\"src\"}",
-            .want = &.{"     8\t\treturn n * 2\n"},
+            .want = &.{"     8#04\t\treturn n * 2\n"},
             .not = &.{"hint:"},
         },
         .{ .args = "{\"pattern\":\"return n\",\"path\":\"src\",\"expand\":true}", .want = &.{
@@ -2503,17 +2503,17 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
         },
         .{
             .args = "{\"pattern\":\"n * 2\",\"path\":\"src\",\"literal\":true}",
-            .want = &.{ "helper · src/a.odin:7-9", "     8\t\treturn n * 2\n" },
+            .want = &.{ "helper · src/a.odin:7-9", "     8#04\t\treturn n * 2\n" },
             .not = &.{where},
         },
         .{
             .args = "{\"pattern\":\"return a\",\"path\":\"py\"}",
-            .want = &.{ "top · py/b.py:5-6", "     6\t    return a\n" },
+            .want = &.{ "top · py/b.py:5-6", "     6#b2\t    return a\n" },
             .not = &.{where},
         },
         .{
             .args = "{\"pattern\":\"hit = 1\",\"path\":\"cap\",\"literal\":true}",
-            .want = &.{ "\n  2,ref,f,hit = 1\n", where ++ "\"hit = 1\", regex=false}" },
+            .want = &.{ "\n  2#5d,ref,f,hit = 1\n", where ++ "\"hit = 1\", regex=false}" },
             .not = &.{},
         },
         .{
@@ -2523,8 +2523,8 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
         },
         .{ .args = "{\"pattern\":\"hit\",\"path\":\"cap\"}", .want = &.{
             "summary: 75 occurrences of hit in 25 files\nshown: all\n\"cap/m00.py\"[3]" ++
-                "{line,role,enclosing,text:raw}:\n  2,ref,f,hit = 1\n",
-            "\n\"cap/m24.py\"[3]:\n  2,ref,f,hit = 1\n  3,ref,f,hit = 2\n",
+                "{line,role,enclosing,text:raw}:\n  2#5d,ref,f,hit = 1\n",
+            "\n\"cap/m24.py\"[3]:\n  2#5d,ref,f,hit = 1\n  3#ee,ref,f,hit = 2\n",
         }, .not = &.{"hint:"} },
     };
     var failed: u32 = 0;
@@ -3177,7 +3177,7 @@ test "harness: grep expand=definition names the definition of a match; body=true
             .args = "{\"pattern\":\"x\",\"path\":\"lib/m.c\",\"expand\":\"definition\"," ++
                 "\"body\":true}",
             .failed = false,
-            .want = "point.x · lib/m.c:9-9 · 1 line\n     9\t\tint x;\n",
+            .want = "point.x · lib/m.c:9-9 · 1 line\n     9#c9\t\tint x;\n",
         },
     }) |case| {
         const got = fixture.harness.run(arena, .grep, case.args, false, &fixture.no_stop, .direct);
@@ -3202,7 +3202,7 @@ test "harness: grep expand=definition names the definition of a match; body=true
             .args = "{\"pattern\":\"return|import\",\"path\":\"lib\",\"expand\":\"definition\"," ++
                 "\"body\":true}",
             .want = &.{
-                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n     3\t// Doc of sum.\n",
+                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n     3#b9\t// Doc of sum.\n",
                 "top · lib/m.py:4-5",
                 "Box.get · lib/m.py:11-12",
                 "add · lib/m.ts:2-4",
@@ -3557,7 +3557,7 @@ test "harness: a moved path lists its candidates, reads its one match and edit n
             .args = "{\"pattern\":\"package\",\"path\":\"only.odin\"}",
             .text = "[src/three/only.odin resolved from only.odin]\n" ++
                 "summary: 1 occurrence of package in 1 file\nshown: all\n" ++
-                "\"src/three/only.odin\"[1]{line,role,text:raw}:\n  1,ref,package three\n",
+                "\"src/three/only.odin\"[1]{line,role,text:raw}:\n  1#30,ref,package three\n",
             .failed = false,
         },
         .{
