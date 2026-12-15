@@ -4233,7 +4233,7 @@ test "tui access: rejected net_allow add rolls back and empty settings/read clea
     try write_all(master, "\x1b");
     try rig.wait_gone("Settings / Access & Security");
 
-    // 2. Re-open popup with an empty settings/read response (e.g. external removal / fresh session):
+    // 2. Re-open popup with an empty settings/read response (external removal / fresh session):
     // stale policy and net_allow entries must be cleared.
     try write_all(master, "/access\r");
     const r_empty = try request(rig.peer, arena, .@"settings/read");

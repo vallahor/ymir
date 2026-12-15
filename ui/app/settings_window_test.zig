@@ -2480,7 +2480,12 @@ test "settings sandbox: project storage label, OOM propagation, and stale state 
         \\{"rules":[{"match":"exec:git status","decision":"allow","why":"ok"}],"allow_dirs":["src"]}
     ;
     const parsed_pol = try std.json.parseFromSliceLeaky(wire.Value, arena, raw_pol, .{});
-    const parsed_hosts = try std.json.parseFromSliceLeaky(wire.Value, arena, "[\"api.github.com\"]", .{});
+    const parsed_hosts = try std.json.parseFromSliceLeaky(
+        wire.Value,
+        arena,
+        "[\"api.github.com\"]",
+        .{},
+    );
     view.take_setting(gpa, .{
         .key = "policy",
         .chain = &.{.{ .scope = .session, .value = parsed_pol }},
@@ -2498,9 +2503,13 @@ test "settings sandbox: project storage label, OOM propagation, and stale state 
 
     // Clearing settings before a full settings/read snapshot drops omitted policy/net_allow state.
     view.clear_settings(gpa);
-    try testing.expectEqual(@as(usize, 0), view.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
+    const cleared_dirs = view.policy_scopes.getPtrConst(.session).items_of(.allow_dirs);
+    try testing.expectEqual(@as(usize, 0), cleared_dirs.len);
     try testing.expect(!view.policy_scopes.getPtrConst(.session).has_raw_rules);
-    try testing.expectEqual(@as(usize, 0), view.net_allow_scopes.getPtrConst(.project).items.items.len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        view.net_allow_scopes.getPtrConst(.project).items.items.len,
+    );
 
     // Switching to another session in App clears cached sandbox_view policy and net_allow entries.
     var s: Screen = undefined;
@@ -2515,12 +2524,25 @@ test "settings sandbox: project storage label, OOM propagation, and stale state 
         .key = "net_allow",
         .chain = &.{.{ .scope = .project, .value = parsed_hosts }},
     });
-    try testing.expectEqual(@as(usize, 1), s.app.sandbox_view.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
-    try testing.expectEqual(@as(usize, 1), s.app.sandbox_view.net_allow_scopes.getPtrConst(.project).items.items.len);
+    const sb = &s.app.sandbox_view;
+    try testing.expectEqual(
+        @as(usize, 1),
+        sb.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len,
+    );
+    try testing.expectEqual(
+        @as(usize, 1),
+        sb.net_allow_scopes.getPtrConst(.project).items.items.len,
+    );
 
     try s.app.set_current("s2");
-    try testing.expectEqual(@as(usize, 0), s.app.sandbox_view.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
-    try testing.expectEqual(@as(usize, 0), s.app.sandbox_view.net_allow_scopes.getPtrConst(.project).items.items.len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        sb.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len,
+    );
+    try testing.expectEqual(
+        @as(usize, 0),
+        sb.net_allow_scopes.getPtrConst(.project).items.items.len,
+    );
 }
 
 // reference: src/gui/app_settings_checks.odin:14 (page_checks); :20 (page_checks.cmd);

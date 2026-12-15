@@ -2296,7 +2296,12 @@ pub const AccessPopup = struct {
         ) Allocator.Error!wire.Value {
             var obj: std.json.ObjectMap = .empty;
             if (self.extra_json) |raw_json| {
-                const parsed = std.json.parseFromSliceLeaky(wire.Value, arena, raw_json, .{}) catch |err| switch (err) {
+                const parsed = std.json.parseFromSliceLeaky(
+                    wire.Value,
+                    arena,
+                    raw_json,
+                    .{},
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => null,
                 };
@@ -3609,7 +3614,10 @@ test "tui popup: /access completion, quick parser, and AccessPopup scoped toggli
 }
 
 test "tui access: project storage label, clear_settings, and OOM propagation in build_wire_value" {
-    try testing.expectEqualStrings(".ymir/local/settings.json", AccessPopup.scope_storage(.project));
+    try testing.expectEqualStrings(
+        ".ymir/local/settings.json",
+        AccessPopup.scope_storage(.project),
+    );
 
     var ap = AccessPopup.init(testing.allocator);
     defer ap.deinit();
@@ -3622,7 +3630,12 @@ test "tui access: project storage label, clear_settings, and OOM propagation in 
         \\{"rules":[{"match":"exec:git status","decision":"allow","why":"ok"}],"allow_dirs":["src"]}
     ;
     const parsed_pol = try std.json.parseFromSliceLeaky(wire.Value, arena, raw_pol, .{});
-    const parsed_hosts = try std.json.parseFromSliceLeaky(wire.Value, arena, "[\"api.github.com\"]", .{});
+    const parsed_hosts = try std.json.parseFromSliceLeaky(
+        wire.Value,
+        arena,
+        "[\"api.github.com\"]",
+        .{},
+    );
     ap.take_setting(.{
         .key = "policy_enabled",
         .chain = &.{.{ .scope = .session, .value = .{ .string = "on" } }},
@@ -3637,8 +3650,14 @@ test "tui access: project storage label, clear_settings, and OOM propagation in 
     });
 
     try testing.expectEqual(AccessPopup.PolicySwitch.on, ap.combine_layers().policy_enabled);
-    try testing.expectEqual(@as(usize, 1), ap.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
-    try testing.expectEqual(@as(usize, 1), ap.net_allow_scopes.getPtrConst(.project).items.items.len);
+    try testing.expectEqual(
+        @as(usize, 1),
+        ap.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len,
+    );
+    try testing.expectEqual(
+        @as(usize, 1),
+        ap.net_allow_scopes.getPtrConst(.project).items.items.len,
+    );
 
     // OOM while parsing extra_json must propagate instead of silently dropping raw rules.
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
@@ -3650,7 +3669,13 @@ test "tui access: project storage label, clear_settings, and OOM propagation in 
     // Clearing settings removes stale policy rules, allowed hosts, and scalar overrides.
     ap.clear_settings();
     try testing.expectEqual(AccessPopup.PolicySwitch.off, ap.combine_layers().policy_enabled);
-    try testing.expectEqual(@as(usize, 0), ap.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        ap.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len,
+    );
     try testing.expect(!ap.policy_scopes.getPtrConst(.session).has_raw_rules);
-    try testing.expectEqual(@as(usize, 0), ap.net_allow_scopes.getPtrConst(.project).items.items.len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        ap.net_allow_scopes.getPtrConst(.project).items.items.len,
+    );
 }

@@ -591,7 +591,12 @@ pub const PolicyScopeData = struct {
     ) Allocator.Error!wire.Value {
         var obj: std.json.ObjectMap = .empty;
         if (self.extra_json) |raw_json| {
-            const parsed = std.json.parseFromSliceLeaky(wire.Value, arena, raw_json, .{}) catch |err| switch (err) {
+            const parsed = std.json.parseFromSliceLeaky(
+                wire.Value,
+                arena,
+                raw_json,
+                .{},
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => null,
             };

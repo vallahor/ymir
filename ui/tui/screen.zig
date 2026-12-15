@@ -4319,12 +4319,14 @@ test "tui screen: AccessPopup header layout in normal and edit modes" {
     var normal = Lines.init(arena, 90, .grapheme_cluster, .truecolor, pal);
     try layout_access_popup(&normal, &app, 12);
     try testing.expect(normal.lines.items.len >= 4);
-    try testing.expectEqualStrings("Settings / Access & Security", try strip_ansi(arena, normal.row_text(0)));
-    try testing.expect(std.mem.find(u8, try strip_ansi(arena, normal.row_text(1)), "Effective: Policy OFF") != null);
+    const norm_row0 = try strip_ansi(arena, normal.row_text(0));
+    const norm_row1 = try strip_ansi(arena, normal.row_text(1));
     const norm_row2 = try strip_ansi(arena, normal.row_text(2));
+    const norm_row3 = try strip_ansi(arena, normal.row_text(3));
+    try testing.expectEqualStrings("Settings / Access & Security", norm_row0);
+    try testing.expect(std.mem.find(u8, norm_row1, "Effective: Policy OFF") != null);
     try testing.expect(std.mem.find(u8, norm_row2, "Tab: scope") != null);
     try testing.expect(std.mem.find(u8, norm_row2, "Scope:") == null);
-    const norm_row3 = try strip_ansi(arena, normal.row_text(3));
     try testing.expect(std.mem.find(u8, norm_row3, "Scope:") != null);
 
     // Edit mode: title (0), banner (1), edit prompt (2), edit hint (3), row 0 Scope (4).
@@ -4336,11 +4338,15 @@ test "tui screen: AccessPopup header layout in normal and edit modes" {
     var editing = Lines.init(arena, 90, .grapheme_cluster, .truecolor, pal);
     try layout_access_popup(&editing, &app, 12);
     try testing.expect(editing.lines.items.len >= 5);
-    try testing.expectEqualStrings("Settings / Access & Security", try strip_ansi(arena, editing.row_text(0)));
-    try testing.expect(std.mem.find(u8, try strip_ansi(arena, editing.row_text(1)), "Effective: Policy OFF") != null);
-    try testing.expectEqualStrings("Add to allow_dirs (Session): src_", try strip_ansi(arena, editing.row_text(2)));
-    try testing.expectEqualStrings("Enter: save  Esc: cancel", try strip_ansi(arena, editing.row_text(3)));
+    const edit_row0 = try strip_ansi(arena, editing.row_text(0));
+    const edit_row1 = try strip_ansi(arena, editing.row_text(1));
+    const edit_row2 = try strip_ansi(arena, editing.row_text(2));
+    const edit_row3 = try strip_ansi(arena, editing.row_text(3));
     const edit_row4 = try strip_ansi(arena, editing.row_text(4));
+    try testing.expectEqualStrings("Settings / Access & Security", edit_row0);
+    try testing.expect(std.mem.find(u8, edit_row1, "Effective: Policy OFF") != null);
+    try testing.expectEqualStrings("Add to allow_dirs (Session): src_", edit_row2);
+    try testing.expectEqualStrings("Enter: save  Esc: cancel", edit_row3);
     try testing.expect(std.mem.find(u8, edit_row4, "Scope:") != null);
     try testing.expect(std.mem.find(u8, edit_row4, "Tab: scope") == null);
 }
