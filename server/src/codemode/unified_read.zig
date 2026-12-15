@@ -41,6 +41,10 @@ pub const DEFAULT_OUTPUT_BYTES: usize = 48 * 1024;
 pub const TAIL_LINES_MAX: u32 = 2000;
 /// Maximum explicit line ranges in a single `read{lines={{a,b},...}}` call.
 pub const RANGES_MAX: usize = 64;
+/// Batches with at least this many files load them on `Io.Group` workers.
+const BATCH_PARALLEL_MIN: usize = 4;
+/// Files a parallel batch loads at once. It bounds the loads past an early budget stop.
+const BATCH_WAVE_MAX: usize = 8;
 
 /// Inclusive 1-based line range (`lines={a,b}` or `lines={{a,b},{c,d}}`).
 pub const LineRange = struct {
@@ -949,6 +953,8 @@ pub fn render_unseen_ranges(
     const loaded: LoadedFile = .{
         .display_path = id.display_path,
         .bytes = id.bytes,
+        .total = @intCast(id.lines.len),
+        .base = 0,
         .lines = id.lines,
     };
     const res = try run_ranges(arena, loaded, unseen, budget);
@@ -1642,11 +1648,12 @@ pub fn execute(
     defer root_dir.close(ctx.io);
 
     if (mode == .batch) {
-        return run_batch(arena, ctx, root_dir, req, budget);
+        return run_batch(arena, ctx, root_dir, req, budget, .parallel);
     }
 
     const raw_path = req.path.?;
-    const loaded = load_file(arena, ctx, root_dir, raw_path) catch |err| {
+    const want = line_want(mode, req);
+    const loaded = load_file(arena, ctx, root_dir, raw_path, want) catch |err| {
         if (err == error.MissingFile and mode == .symbol) {
             if (try try_recover_symbol(arena, ctx, req, raw_path)) |recovered| {
                 last_error_detail.clear();
@@ -1655,6 +1662,17 @@ pub fn execute(
         }
         return err;
     };
+    return run_mode(arena, ctx, loaded, mode, req, budget);
+}
+
+fn run_mode(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    loaded: LoadedFile,
+    mode: ReadMode,
+    req: ReadRequest,
+    budget: usize,
+) ReadError!ReadResult {
     return switch (mode) {
         .slice => run_slice(arena, loaded, req, budget),
         .whole => run_whole(arena, loaded, budget),
@@ -1674,8 +1692,162 @@ pub fn execute(
 const LoadedFile = struct {
     display_path: []const u8,
     bytes: []const u8,
+    /// Lines in the whole file, counted as `line_finder.split_lines` counts them.
+    total: u32,
+    /// `lines[0]` is line `base + 1`. A whole split has `base == 0` and `total` lines.
+    base: u32,
     lines: []const []const u8,
+
+    fn line(loaded: LoadedFile, line_1: u32) []const u8 {
+        assert(line_1 > loaded.base);
+        return loaded.lines[line_1 - 1 - loaded.base];
+    }
+
+    fn is_whole(loaded: LoadedFile) bool {
+        return loaded.base == 0 and loaded.lines.len == loaded.total;
+    }
+
+    /// Every line. A load that kept only a window splits the bytes here.
+    fn whole_lines(loaded: LoadedFile, arena: Allocator) Allocator.Error![]const []const u8 {
+        if (loaded.is_whole()) return loaded.lines;
+        return line_finder.split_lines(arena, loaded.bytes);
+    }
 };
+
+/// The lines a mode reads. The line count always covers the whole file.
+const LineWant = union(enum) {
+    /// Every line: the mode may reach any of them.
+    all,
+    /// No line text: the mode uses only the count.
+    count,
+    /// Lines `first..first + count - 1`, clamped to the file; a `first` past the end gives none.
+    span: Span,
+    /// The last `count` lines.
+    tail: u32,
+
+    const Span = struct { first: u32, count: u32 };
+};
+
+fn line_want(mode: ReadMode, req: ReadRequest) LineWant {
+    const offset = req.offset orelse 1;
+    return switch (mode) {
+        .slice => .{ .span = .{ .first = offset, .count = req.limit orelse DEFAULT_SLICE_LINES } },
+        .lines => .{ .span = .{ .first = offset, .count = req.limit orelse std.math.maxInt(u32) } },
+        .ranges => ranges_want(req.ranges),
+        .whole, .json, .outline => .count,
+        .tail => if (req.match != null) .all else .{ .tail = req.tail.? },
+        .jsonl, .symbol, .region, .match => .all,
+        .batch => unreachable,
+    };
+}
+
+/// One span from the lowest first line to the highest last line of `ranges`.
+fn ranges_want(ranges: []const LineRange) LineWant {
+    if (ranges.len == 0) return .count;
+    var first: u32 = std.math.maxInt(u32);
+    var last: u32 = 0;
+    for (ranges) |range| {
+        if (range.first == 0 or range.last < range.first) return .all;
+        first = @min(first, range.first);
+        last = @max(last, range.last);
+    }
+    return .{ .span = .{ .first = first, .count = last - first + 1 } };
+}
+
+/// The count of `line_finder.split_lines`: an empty file and a last line end count as
+/// one line and no line.
+fn count_file_lines(bytes: []const u8) u32 {
+    assert(bytes.len <= FILE_BYTES_MAX);
+    const newlines: u32 = @intCast(std.mem.countScalar(u8, bytes, '\n'));
+    const last_ends = bytes.len > 0 and bytes[bytes.len - 1] == '\n';
+    return newlines + 1 - @intFromBool(last_ends);
+}
+
+/// The inclusive window that `want` selects in a file of `total` lines; `first == 0` or
+/// `last < first` selects none.
+fn want_window(want: LineWant, total: u32) LineRange {
+    return switch (want) {
+        .all => .{ .first = 1, .last = total },
+        .count => .{ .first = 0, .last = 0 },
+        .span => |span| span: {
+            const first: u32 = if (total == 0 or span.first > total) 0 else span.first;
+            const last: u32 = if (first == 0) 0 else @min(total, first +| span.count -| 1);
+            break :span .{ .first = first, .last = last };
+        },
+        .tail => |count| if (count == 0 or total == 0)
+            .{ .first = 0, .last = 0 }
+        else
+            .{ .first = if (count >= total) 1 else total - count + 1, .last = total },
+    };
+}
+
+/// The byte where line `line_1` starts. It scans from the nearer end of the file.
+fn line_start(bytes: []const u8, total: u32, line_1: u32) usize {
+    assert(line_1 >= 1 and line_1 <= total);
+    const skip = line_1 - 1;
+    if (skip == 0) return 0;
+    const last_ends = bytes.len > 0 and bytes[bytes.len - 1] == '\n';
+    const newlines = total - 1 + @intFromBool(last_ends);
+    assert(skip <= newlines);
+    // `newlines` came from these bytes, so each search below finds its line end.
+    if (skip <= newlines / 2) {
+        var pos: usize = 0;
+        for (0..skip) |_| pos = std.mem.findScalarPos(u8, bytes, pos, '\n').? + 1;
+        return pos;
+    }
+    var end: usize = bytes.len;
+    for (0..newlines - skip + 1) |_| end = std.mem.findScalarLast(u8, bytes[0..end], '\n').?;
+    return end + 1;
+}
+
+/// Lines `window.first..window.last` of `bytes`, cut as `line_finder.split_lines` cuts them.
+fn slice_window(
+    arena: Allocator,
+    bytes: []const u8,
+    total: u32,
+    window: LineRange,
+) Allocator.Error![]const []const u8 {
+    if (window.first == 0 or window.last < window.first) return &.{};
+    assert(window.last <= total);
+    const lines = try arena.alloc([]const u8, window.last - window.first + 1);
+    var start = line_start(bytes, total, window.first);
+    for (lines) |*line| {
+        const end = std.mem.findScalarPos(u8, bytes, start, '\n') orelse bytes.len;
+        line.* = std.mem.trimEnd(u8, bytes[start..end], "\r");
+        start = end + 1;
+    }
+    return lines;
+}
+
+/// Cuts only the lines that `want` names.
+fn split_loaded(
+    arena: Allocator,
+    raw_path: []const u8,
+    bytes: []const u8,
+    want: LineWant,
+) Allocator.Error!LoadedFile {
+    const display_path = clean_display_path(raw_path);
+    if (want == .all) {
+        const lines = try line_finder.split_lines(arena, bytes);
+        return .{
+            .display_path = display_path,
+            .bytes = bytes,
+            .total = @intCast(lines.len),
+            .base = 0,
+            .lines = lines,
+        };
+    }
+    const total = count_file_lines(bytes);
+    const window = want_window(want, total);
+    const lines = try slice_window(arena, bytes, total, window);
+    return .{
+        .display_path = display_path,
+        .bytes = bytes,
+        .total = total,
+        .base = if (lines.len == 0) 0 else window.first - 1,
+        .lines = lines,
+    };
+}
 
 fn resolve_output_budget(ctx: *const ReadContext, req_cap: ?usize) usize {
     const base = if (ctx.max_output_bytes) |b|
@@ -1693,9 +1865,9 @@ fn load_file(
     ctx: *const ReadContext,
     root_dir: Io.Dir,
     raw_path: []const u8,
+    want: LineWant,
 ) ReadError!LoadedFile {
     if (raw_path.len == 0) return error.MissingFile;
-    const display_path = clean_display_path(raw_path);
     const bytes = read_file_at(
         arena,
         ctx.io,
@@ -1710,8 +1882,7 @@ fn load_file(
         }
         return err;
     };
-    const lines = try line_finder.split_lines(arena, bytes);
-    return .{ .display_path = display_path, .bytes = bytes, .lines = lines };
+    return split_loaded(arena, raw_path, bytes, want);
 }
 
 fn clean_display_path(raw_path: []const u8) []const u8 {
@@ -1789,22 +1960,25 @@ fn read_file_at(
 
 fn format_numbered_range(
     arena: Allocator,
-    lines: []const []const u8,
+    loaded: LoadedFile,
     first_1: u32,
     last_1: u32,
     budget: usize,
     actual_last: *u32,
     truncated: *bool,
 ) Allocator.Error![]const u8 {
-    if (lines.len == 0 or first_1 == 0 or first_1 > last_1) {
+    if (loaded.lines.len == 0 or first_1 == 0 or first_1 > last_1) {
         actual_last.* = 0;
         return "";
     }
+    const end_1 = loaded.base + loaded.lines.len;
+    assert(first_1 > loaded.base);
+    assert(@min(last_1, loaded.total) <= end_1);
     var out: std.ArrayList(u8) = .empty;
     var line_num = first_1;
     var shown: u32 = 0;
-    while (line_num <= last_1 and line_num <= lines.len) : (line_num += 1) {
-        const line_text = lines[line_num - 1];
+    while (line_num <= last_1 and line_num <= end_1) : (line_num += 1) {
+        const line_text = loaded.line(line_num);
         const tag = model_text.line_tag(line_text);
         const formatted = try std.fmt.allocPrint(
             arena,
@@ -1828,7 +2002,7 @@ fn run_slice(
     req: ReadRequest,
     budget: usize,
 ) Allocator.Error!ReadResult {
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
     const offset = req.offset orelse 1;
     const limit = req.limit orelse DEFAULT_SLICE_LINES;
     const first: u32 = if (total == 0 or offset > total) 0 else offset;
@@ -1842,7 +2016,7 @@ fn run_slice(
     const reserve: usize = 160;
     const body = try format_numbered_range(
         arena,
-        loaded.lines,
+        loaded,
         first,
         target_last,
         budget -| reserve,
@@ -1876,7 +2050,7 @@ fn run_whole(
     loaded: LoadedFile,
     budget: usize,
 ) Allocator.Error!ReadResult {
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
     const reserve: usize = 160;
     const cap = budget -| reserve;
     var truncated = false;
@@ -1915,7 +2089,7 @@ fn run_lines(
     req: ReadRequest,
     budget: usize,
 ) Allocator.Error!ReadResult {
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
     const offset = req.offset orelse 1;
     const first: u32 = if (total == 0 or offset > total) 0 else offset;
     const target_last: u32 = if (first == 0)
@@ -1930,7 +2104,7 @@ fn run_lines(
     const reserve: usize = 160;
     const body = try format_numbered_range(
         arena,
-        loaded.lines,
+        loaded,
         first,
         target_last,
         budget -| reserve,
@@ -1940,7 +2114,7 @@ fn run_lines(
     const slice = if (first == 0 or actual_last < first)
         &[_][]const u8{}
     else
-        loaded.lines[first - 1 .. actual_last];
+        loaded.lines[first - 1 - loaded.base .. actual_last - loaded.base];
     const text = try render_single_header(
         arena,
         loaded.display_path,
@@ -1968,7 +2142,7 @@ fn run_ranges(
     ranges: []const LineRange,
     budget: usize,
 ) Allocator.Error!ReadResult {
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
     const reserve: usize = 160;
     const cap = budget -| reserve;
     var used: usize = 0;
@@ -1987,7 +2161,7 @@ fn run_ranges(
         if (first > 0 and !truncated) {
             var ln = first;
             while (ln <= target_last) : (ln += 1) {
-                const row_bytes = 12 + loaded.lines[ln - 1].len;
+                const row_bytes = 12 + loaded.line(ln).len;
                 if ((used > 0 or count > 0) and used + row_bytes > cap) {
                     truncated = true;
                     range_trunc = true;
@@ -2005,7 +2179,7 @@ fn run_ranges(
         const slice: []const []const u8 = if (count == 0)
             &.{}
         else
-            loaded.lines[first - 1 .. first - 1 + count];
+            loaded.lines[first - 1 - loaded.base ..][0..count];
         const entry_first: u32 = if (count == 0) 0 else first;
         entries[idx] = .{
             .path = loaded.display_path,
@@ -2066,7 +2240,7 @@ fn run_json(
         );
     } else compact;
 
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
     const entries = try arena.alloc(ReadEntry, 1);
     entries[0] = .{
         .path = loaded.display_path,
@@ -2088,6 +2262,7 @@ fn run_jsonl(
     var records: std.ArrayList(JsonValue) = .empty;
     var record_lines: std.ArrayList(u32) = .empty;
 
+    assert(loaded.is_whole());
     for (loaded.lines, 0..) |raw_line, idx| {
         const trimmed = std.mem.trim(u8, raw_line, " \t\r");
         if (trimmed.len == 0) continue;
@@ -2150,7 +2325,7 @@ fn run_jsonl(
         .path = loaded.display_path,
         .first = first,
         .last = last,
-        .total = @intCast(loaded.lines.len),
+        .total = loaded.total,
         .truncated = truncated,
         .payload = .{ .jsonl_values = selected },
     };
@@ -2187,11 +2362,15 @@ fn run_outline(
 ) Allocator.Error!ReadResult {
     const def_entries = try extract_defs(arena, ctx, loaded);
     const items = try arena.alloc(OutlineItem, def_entries.len);
+    // An outline load keeps no line text: split once, only when a signature is missing.
+    var whole_lines: ?[]const []const u8 = null;
     for (def_entries, items) |entry, *dst| {
         const sig = if (entry.signature.len > 0)
             entry.signature
-        else
-            read_defs.signature(loaded.lines, entry.first);
+        else sig: {
+            if (whole_lines == null) whole_lines = try loaded.whole_lines(arena);
+            break :sig read_defs.signature(whole_lines.?, entry.first);
+        };
         dst.* = .{
             .name = entry.name,
             .kind = @tagName(entry.kind),
@@ -2207,7 +2386,7 @@ fn run_outline(
     const header = try std.fmt.allocPrint(
         arena,
         "outline: {s} ({d} symbols, {d} lines)\n",
-        .{ loaded.display_path, items.len, loaded.lines.len },
+        .{ loaded.display_path, items.len, loaded.total },
     );
     try out.appendSlice(arena, header);
 
@@ -2240,7 +2419,7 @@ fn run_outline(
         try out.appendSlice(arena, note);
     }
 
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
     const entries = try arena.alloc(ReadEntry, 1);
     entries[0] = .{
         .path = loaded.display_path,
@@ -2260,6 +2439,7 @@ fn run_symbol(
     req: ReadRequest,
     budget: usize,
 ) ReadError!ReadResult {
+    assert(loaded.is_whole());
     const def_entries = try extract_defs(arena, ctx, loaded);
     var wanted: std.ArrayList([]const u8) = .empty;
     if (req.symbol) |sym| {
@@ -2289,7 +2469,7 @@ fn run_symbol(
 
     for (matched.items, 0..) |entry, idx| {
         const start = doc_start_line(loaded.lines, entry);
-        const end = @min(entry.last, @as(u32, @intCast(loaded.lines.len)));
+        const end = @min(entry.last, loaded.total);
         if (start < first_line) first_line = start;
         if (end > last_line) last_line = end;
 
@@ -2307,7 +2487,7 @@ fn run_symbol(
         try out.appendSlice(arena, heading);
         const snippet = try format_numbered_range(
             arena,
-            loaded.lines,
+            loaded,
             start,
             end,
             remaining,
@@ -2328,7 +2508,7 @@ fn run_symbol(
         try out.appendSlice(arena, note);
     }
 
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
     const entries = try arena.alloc(ReadEntry, 1);
     entries[0] = .{
         .path = loaded.display_path,
@@ -2348,7 +2528,8 @@ fn run_region(
     spec: RegionSpec,
     budget: usize,
 ) Allocator.Error!ReadResult {
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
+    assert(loaded.is_whole());
     const def_entries = try extract_defs(arena, ctx, loaded);
 
     var first: u32 = 0;
@@ -2371,7 +2552,7 @@ fn run_region(
     const reserve: usize = 160;
     const body = try format_numbered_range(
         arena,
-        loaded.lines,
+        loaded,
         first,
         target_last,
         budget -| reserve,
@@ -2406,7 +2587,7 @@ fn run_tail(
     budget: usize,
 ) ReadError!ReadResult {
     const count = req.tail.?;
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
 
     var regex_cache: regex.Cache = .init(arena);
     defer regex_cache.deinit();
@@ -2433,13 +2614,14 @@ fn run_tail(
         }
     }
 
+    if (req.match != null) assert(loaded.is_whole());
     var matched_indices: std.ArrayList(u32) = .empty;
-    for (loaded.lines, 0..) |line_text, idx| {
+    for (loaded.lines, @as(usize, loaded.base) + 1..) |line_text, line_usize| {
         if (req.match) |pat| {
             const ok = try tail_line_matches(arena, line_text, pat, req.match_regex, &regex_cache);
             if (!ok) continue;
         }
-        try matched_indices.append(arena, @intCast(idx + 1));
+        try matched_indices.append(arena, @intCast(line_usize));
     }
 
     const keep_start = matched_indices.items.len -| count;
@@ -2451,7 +2633,7 @@ fn run_tail(
     var shown: usize = 0;
 
     for (kept) |line_num| {
-        const line_text = loaded.lines[line_num - 1];
+        const line_text = loaded.line(line_num);
         const tag = model_text.line_tag(line_text);
         const formatted = try std.fmt.allocPrint(
             arena,
@@ -2495,8 +2677,9 @@ fn run_match(
     req: ReadRequest,
     budget: usize,
 ) ReadError!ReadResult {
+    assert(loaded.is_whole());
     const pat = req.match.?;
-    const total: u32 = @intCast(loaded.lines.len);
+    const total = loaded.total;
 
     var regex_cache: regex.Cache = .init(arena);
     defer regex_cache.deinit();
@@ -2614,12 +2797,159 @@ fn tail_line_matches(
     return offsets.items.len > 0 and offsets.items[0] >= 0;
 }
 
+/// How `run_batch` loads files. `parallel` loads waves of files on `Io.Group` workers when
+/// the batch has `BATCH_PARALLEL_MIN` files or more.
+const BatchLoad = enum { serial, parallel };
+
+/// One file of a wave. A `failed` load runs again on the caller's thread, in order.
+const BatchSlot = union(enum) {
+    loaded: LoadedFile,
+    failed,
+};
+
+/// Serializes calls into an allocator that is not thread safe (the caller's arena), so
+/// batch workers can allocate memory that lives as long as the read result. It lives on
+/// the stack of one `load_wave` call.
+const LockedAllocator = struct {
+    child: Allocator,
+    io: Io,
+    mutex: Io.Mutex = .init,
+
+    fn allocator(locked: *LockedAllocator) Allocator {
+        return .{ .ptr = locked, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(
+        context: *anyopaque,
+        len: usize,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const locked: *LockedAllocator = @ptrCast(@alignCast(context));
+        locked.mutex.lockUncancelable(locked.io);
+        defer locked.mutex.unlock(locked.io);
+        return locked.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) bool {
+        const locked: *LockedAllocator = @ptrCast(@alignCast(context));
+        locked.mutex.lockUncancelable(locked.io);
+        defer locked.mutex.unlock(locked.io);
+        return locked.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const locked: *LockedAllocator = @ptrCast(@alignCast(context));
+        locked.mutex.lockUncancelable(locked.io);
+        defer locked.mutex.unlock(locked.io);
+        return locked.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const locked: *LockedAllocator = @ptrCast(@alignCast(context));
+        locked.mutex.lockUncancelable(locked.io);
+        defer locked.mutex.unlock(locked.io);
+        locked.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Loads `paths` at once, one task per file, into `slots` in the same order. Each load
+/// opens through `confine` and stats the handle before it asks the file cache, as a
+/// serial load does. The memory of every slot lives in `arena`.
+fn load_wave(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    root_dir: Io.Dir,
+    paths: []const []const u8,
+    want: LineWant,
+    slots: []BatchSlot,
+) ReadError!void {
+    assert(paths.len == slots.len);
+    assert(paths.len > 0 and paths.len <= BATCH_WAVE_MAX);
+    var locked: LockedAllocator = .{ .child = arena, .io = ctx.io };
+    const shared = locked.allocator();
+    var group: Io.Group = .init;
+    for (paths[1..], slots[1..]) |path, *slot| {
+        const args = .{ shared, ctx, root_dir, path, want, slot };
+        group.concurrent(ctx.io, load_slot, args) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => load_slot(shared, ctx, root_dir, path, want, slot),
+        };
+    }
+    load_slot(shared, ctx, root_dir, paths[0], want, &slots[0]);
+    group.await(ctx.io) catch |err| switch (err) {
+        error.Canceled => {
+            ctx.io.recancel();
+            return error.IoError;
+        },
+    };
+    // A load on this thread may leave the detail of a later file. The caller loads each
+    // failed file again, and that load sets its detail.
+    last_error_detail.clear();
+}
+
+fn load_slot(
+    shared: Allocator,
+    ctx: *const ReadContext,
+    root_dir: Io.Dir,
+    raw_path: []const u8,
+    want: LineWant,
+    slot: *BatchSlot,
+) void {
+    // Not freed here: the loaded file points into it, and its memory belongs to the
+    // caller's arena through `shared`.
+    var slot_arena: std.heap.ArenaAllocator = .init(shared);
+    // The error is not lost: the caller loads a failed slot again and returns its error.
+    slot.* = if (load_slot_file(slot_arena.allocator(), ctx, root_dir, raw_path, want)) |loaded|
+        .{ .loaded = loaded }
+    else |_|
+        .failed;
+    // A detail left on a worker thread would point into the caller's arena after it resets.
+    last_error_detail.clear();
+}
+
+fn load_slot_file(
+    arena: Allocator,
+    ctx: *const ReadContext,
+    root_dir: Io.Dir,
+    raw_path: []const u8,
+    want: LineWant,
+) ReadError!LoadedFile {
+    if (raw_path.len == 0) return error.MissingFile;
+    const bytes = try read_file_at(
+        arena,
+        ctx.io,
+        ctx.root_path,
+        root_dir,
+        raw_path,
+        ctx.file_lease,
+    );
+    return split_loaded(arena, raw_path, bytes, want);
+}
+
 fn run_batch(
     arena: Allocator,
     ctx: *const ReadContext,
     root_dir: Io.Dir,
     req: ReadRequest,
     budget: usize,
+    load: BatchLoad,
 ) ReadError!ReadResult {
     const raw_paths: []const []const u8 = if (req.qid) |qid| blk: {
         const store = ctx.handles orelse return error.UnknownHandle;
@@ -2645,12 +2975,33 @@ fn run_batch(
         req.ranges[0].last - req.ranges[0].first + 1
     else
         req.limit orelse DEFAULT_BATCH_LINES;
+    const want: LineWant = if (req.outline)
+        .count
+    else if (req.tail) |tail_n|
+        .{ .tail = @max(tail_n, 1) }
+    else
+        .{ .span = .{ .first = per_file_offset, .count = per_file_limit } };
+    const parallel = load == .parallel and files_limit >= BATCH_PARALLEL_MIN;
+    var wave: [BATCH_WAVE_MAX]BatchSlot = undefined;
+    var wave_start: usize = 0;
+    var wave_len: usize = 0;
     for (raw_paths[0..files_limit], 0..) |raw_path, idx| {
         if (idx > 0 and out.items.len >= soft_cap) {
             truncated = true;
             break;
         }
-        const loaded = try load_file(arena, ctx, root_dir, raw_path);
+        if (parallel and idx == wave_start + wave_len) {
+            wave_start = idx;
+            wave_len = @min(BATCH_WAVE_MAX, files_limit - idx);
+            const wave_paths = raw_paths[idx..][0..wave_len];
+            try load_wave(arena, ctx, root_dir, wave_paths, want, wave[0..wave_len]);
+        }
+        const preloaded: ?LoadedFile = if (parallel) switch (wave[idx - wave_start]) {
+            .loaded => |loaded| loaded,
+            .failed => null,
+        } else null;
+        // A serial or failed load runs here, so its error and detail match a serial batch.
+        const loaded = preloaded orelse try load_file(arena, ctx, root_dir, raw_path, want);
         const remaining = soft_cap -| out.items.len;
 
         if (req.outline) {
@@ -2665,7 +3016,7 @@ fn run_batch(
             continue;
         }
 
-        const total: u32 = @intCast(loaded.lines.len);
+        const total = loaded.total;
         const first: u32 = if (total == 0)
             0
         else if (req.tail) |tail_n| blk: {
@@ -2696,7 +3047,7 @@ fn run_batch(
         const body_cap = soft_cap -| (out.items.len + header.len);
         const body = try format_numbered_range(
             arena,
-            loaded.lines,
+            loaded,
             first,
             target_last,
             @max(body_cap, 64),
@@ -3609,4 +3960,278 @@ test "unified_read: numbered range, tail, and match emit line#tag" {
     const matched = try execute(arena, &c, .{ .path = "lines.txt", .match = "needle" });
     try testing.expect(std.mem.find(u8, matched.text, want_beta) != null);
     try testing.expect(std.mem.find(u8, matched.text, want_delta) != null);
+}
+
+fn expect_same_payload(want: Payload, got: Payload) !void {
+    try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        .text => |text| try testing.expectEqualStrings(text, got.text),
+        .lines => |lines| {
+            try testing.expectEqual(lines.len, got.lines.len);
+            for (lines, got.lines) |a, b| try testing.expectEqualStrings(a, b);
+        },
+        .outline => |items| {
+            try testing.expectEqual(items.len, got.outline.len);
+            for (items, got.outline) |a, b| {
+                try testing.expectEqualStrings(a.name, b.name);
+                try testing.expectEqualStrings(a.signature, b.signature);
+                try testing.expectEqual(a.first, b.first);
+                try testing.expectEqual(a.last, b.last);
+            }
+        },
+        .json_value, .jsonl_values => {},
+    }
+}
+
+fn expect_same_result(want: ReadResult, got: ReadResult) !void {
+    try testing.expectEqualStrings(want.text, got.text);
+    try testing.expectEqual(want.mode, got.mode);
+    try testing.expectEqual(want.truncated, got.truncated);
+    try testing.expectEqual(want.entries.len, got.entries.len);
+    for (want.entries, got.entries) |a, b| {
+        try testing.expectEqualStrings(a.path, b.path);
+        try testing.expectEqual(a.first, b.first);
+        try testing.expectEqual(a.last, b.last);
+        try testing.expectEqual(a.total, b.total);
+        try testing.expectEqual(a.truncated, b.truncated);
+        try expect_same_payload(a.payload, b.payload);
+    }
+}
+
+fn expect_window_matches(arena: Allocator, bytes: []const u8, want: LineWant) !void {
+    const full = try line_finder.split_lines(arena, bytes);
+    const loaded = try split_loaded(arena, "f.txt", bytes, want);
+    try testing.expectEqual(full.len, loaded.total);
+    if (want == .all) try testing.expect(loaded.is_whole());
+    const window = want_window(want, loaded.total);
+    if (window.first == 0 or window.last < window.first) {
+        try testing.expectEqual(0, loaded.lines.len);
+        return;
+    }
+    try testing.expectEqual(window.last - window.first + 1, loaded.lines.len);
+    try testing.expectEqual(window.first - 1, loaded.base);
+    for (loaded.lines, full[window.first - 1 .. window.last]) |got, line| {
+        try testing.expectEqualStrings(line, got);
+    }
+}
+
+test "unified_read: windowed line load matches the full split" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fixed = [_][]const u8{
+        "",       "\n",         "\r\n",          "a",           "a\n", "a\r\nb\r\n",
+        "a\nb",   "\n\n\n",     "\r\n\r\nx\r\n", "x\n\ny\r\nz", "\r",  "a\r\r\n",
+        "a\n\rb", "one\ntwo\n",
+    };
+    var random_bufs: [200][48]u8 = undefined;
+    var inputs: [fixed.len + random_bufs.len][]const u8 = undefined;
+    @memcpy(inputs[0..fixed.len], &fixed);
+    var prng: std.Random.DefaultPrng = .init(0x5eed_1008);
+    const alphabet = "ab\r\n\n";
+    for (&random_bufs, inputs[fixed.len..]) |*buf, *input| {
+        const len = prng.random().uintAtMost(usize, buf.len);
+        for (buf[0..len]) |*byte| {
+            byte.* = alphabet[prng.random().uintLessThan(usize, alphabet.len)];
+        }
+        input.* = buf[0..len];
+    }
+    for (inputs) |bytes| {
+        _ = arena_state.reset(.retain_capacity);
+        const total = count_file_lines(bytes);
+        try expect_window_matches(arena, bytes, .all);
+        try expect_window_matches(arena, bytes, .count);
+        for (0..total + 3) |n| {
+            const n_u32: u32 = @intCast(n);
+            try expect_window_matches(arena, bytes, .{ .tail = n_u32 });
+            try expect_window_matches(arena, bytes, .{
+                .span = .{ .first = n_u32, .count = std.math.maxInt(u32) },
+            });
+            for (0..total + 3) |count| {
+                try expect_window_matches(arena, bytes, .{
+                    .span = .{ .first = n_u32, .count = @intCast(count) },
+                });
+            }
+        }
+    }
+}
+
+test "unified_read: windowed modes render the same bytes as a full split" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+    const sources = [_][]const u8{
+        "const a = 1;\r\n\r\npub fn f() void {}\r\n// tail\r\nlast",
+        "fn g() void {}\nconst b = 2;\n\n",
+        "",
+        "x\n",
+    };
+    const head: []const LineRange = &.{.{ .first = 1, .last = 2 }};
+    const spread: []const LineRange = &.{ .{ .first = 3, .last = 3 }, .{ .first = 1, .last = 1 } };
+    const past: []const LineRange = &.{ .{ .first = 2, .last = 4 }, .{ .first = 6, .last = 9 } };
+    const gone: []const LineRange = &.{.{ .first = 9, .last = 12 }};
+    const reqs = [_]ReadRequest{
+        .{ .path = "f.zig" },
+        .{ .path = "f.zig", .offset = 2, .limit = 2 },
+        .{ .path = "f.zig", .offset = 5, .limit = 100 },
+        .{ .path = "f.zig", .offset = 9 },
+        .{ .path = "f.zig", .lines = true },
+        .{ .path = "f.zig", .lines = true, .offset = 3, .limit = 1 },
+        .{ .path = "f.zig", .ranges = head },
+        .{ .path = "f.zig", .ranges = spread },
+        .{ .path = "f.zig", .ranges = past },
+        .{ .path = "f.zig", .ranges = gone },
+        .{ .path = "f.zig", .tail = 1 },
+        .{ .path = "f.zig", .tail = 3 },
+        .{ .path = "f.zig", .tail = 100 },
+        .{ .path = "f.zig", .whole = true },
+        .{ .path = "f.zig", .outline = true },
+    };
+    var compared: u32 = 0;
+    for (sources) |bytes| {
+        for (reqs) |req| {
+            const mode = try req.resolve_mode();
+            for ([_]usize{ 1 << 20, 200, 40 }) |budget| {
+                const whole = try split_loaded(arena, "f.zig", bytes, .all);
+                const window = try split_loaded(arena, "f.zig", bytes, line_want(mode, req));
+                const want = try run_mode(arena, &c, whole, mode, req, budget);
+                const got = try run_mode(arena, &c, window, mode, req, budget);
+                try expect_same_result(want, got);
+                compared += 1;
+            }
+        }
+    }
+    try testing.expectEqual(sources.len * reqs.len * 3, compared);
+    const json_bytes = "{\"a\": [1, 2]}\r\n";
+    const json_req: ReadRequest = .{ .path = "f.json", .json = true };
+    const json_mode = try json_req.resolve_mode();
+    const json_whole = try split_loaded(arena, "f.json", json_bytes, .all);
+    const json_want = line_want(json_mode, json_req);
+    const json_window = try split_loaded(arena, "f.json", json_bytes, json_want);
+    try testing.expectEqual(0, json_window.lines.len);
+    try expect_same_result(
+        try run_mode(arena, &c, json_whole, json_mode, json_req, 1 << 20),
+        try run_mode(arena, &c, json_window, json_mode, json_req, 1 << 20),
+    );
+}
+
+const BatchOutcome = struct {
+    result: ?ReadResult,
+    err: ?ReadError,
+    detail_valid: bool,
+    target: []const u8,
+    detail: []const u8,
+};
+
+fn batch_outcome(
+    arena: Allocator,
+    c: *const ReadContext,
+    root_dir: Io.Dir,
+    req: ReadRequest,
+    budget: usize,
+    load: BatchLoad,
+) Allocator.Error!BatchOutcome {
+    last_error_detail.clear();
+    const result = run_batch(arena, c, root_dir, req, budget, load);
+    const detail = &last_error_detail;
+    return .{
+        .result = result catch null,
+        .err = if (result) |_| null else |err| err,
+        .detail_valid = detail.valid,
+        .target = try arena.dupe(u8, detail.target_buf[0..detail.target_len]),
+        .detail = try arena.dupe(u8, detail.detail_buf[0..detail.detail_len]),
+    };
+}
+
+fn expect_same_batch(
+    arena: Allocator,
+    c: *const ReadContext,
+    root_dir: Io.Dir,
+    req: ReadRequest,
+    budget: usize,
+) !?ReadError {
+    const serial = try batch_outcome(arena, c, root_dir, req, budget, .serial);
+    const parallel = try batch_outcome(arena, c, root_dir, req, budget, .parallel);
+    try testing.expectEqual(serial.err, parallel.err);
+    try testing.expectEqual(serial.detail_valid, parallel.detail_valid);
+    if (serial.detail_valid) {
+        try testing.expectEqualStrings(serial.target, parallel.target);
+        try testing.expectEqualStrings(serial.detail, parallel.detail);
+    }
+    if (serial.result) |want| try expect_same_result(want, parallel.result.?);
+    return serial.err;
+}
+
+test "unified_read: parallel batch matches the serial batch" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write_ws("a.txt", "one\r\ntwo\r\nthree\r\n");
+    try fx.write_ws("b.txt", "");
+    try fx.write_ws("c.txt", "no end\nline");
+    try fx.write_ws("d.zig", "const a = 1;\npub fn f() void {}\n\nfn g() void {}\n");
+    try fx.write_ws("bin.dat", "ab\x00cd");
+    var many_bufs: [9][16]u8 = undefined;
+    var many: [9][]const u8 = undefined;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..30) |i| try body.print(testing.allocator, "row {d} of the file\n", .{i});
+    for (&many_bufs, &many, 0..) |*buf, *name, i| {
+        name.* = try std.fmt.bufPrint(buf, "m{d}.txt", .{i});
+        try fx.write_ws(name.*, body.items);
+    }
+    const good = [_][]const u8{ "a.txt", "b.txt", "c.txt", "d.zig" } ++ many;
+    const missing_mid = [_][]const u8{
+        "a.txt", "b.txt", "c.txt", "d.zig", "m0.txt", "m1.txt", "nope.txt", "m2.txt",
+    };
+    const missing_last = [_][]const u8{
+        "a.txt", "m0.txt", "m1.txt", "m2.txt", "m3.txt", "m4.txt", "nope.txt",
+    };
+    const binary = [_][]const u8{ "a.txt", "b.txt", "bin.dat", "c.txt", "d.zig" };
+    const folder = [_][]const u8{ "a.txt", "b.txt", "c.txt", ".", "d.zig" };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_dir = try Io.Dir.openDirAbsolute(testing.io, fx.root_path, .{});
+    defer root_dir.close(testing.io);
+    var c = fx.ctx();
+    c.file_lease = file_cache.Lease.acquire(testing.io);
+    defer c.file_lease.release(testing.io);
+
+    const ranges: []const LineRange = &.{.{ .first = 2, .last = 4 }};
+    const shapes = [_]ReadRequest{
+        .{ .paths = &good },
+        .{ .paths = &good, .ranges = ranges },
+        .{ .paths = &good, .tail = 3 },
+        .{ .paths = &good, .offset = 5, .limit = 3 },
+        .{ .paths = &good, .outline = true },
+    };
+    // The lease makes the second round read from the file cache.
+    for (0..2) |_| {
+        for (shapes) |req| {
+            for ([_]usize{ 1 << 20, 2000, 300 }) |budget| {
+                const err = try expect_same_batch(arena, &c, root_dir, req, budget);
+                try testing.expectEqual(null, err);
+            }
+        }
+    }
+    const mid: ReadRequest = .{ .paths = &missing_mid };
+    const mid_err = try expect_same_batch(arena, &c, root_dir, mid, 1 << 20);
+    try testing.expectEqual(@as(?ReadError, error.MissingFile), mid_err);
+    const last: ReadRequest = .{ .paths = &missing_last };
+    const last_err = try expect_same_batch(arena, &c, root_dir, last, 1 << 20);
+    try testing.expectEqual(@as(?ReadError, error.MissingFile), last_err);
+    // The budget stops the batch before the missing file, so neither load reports it.
+    try testing.expectEqual(null, try expect_same_batch(arena, &c, root_dir, last, 300));
+    const bin: ReadRequest = .{ .paths = &binary };
+    const bin_err = try expect_same_batch(arena, &c, root_dir, bin, 1 << 20);
+    try testing.expectEqual(@as(?ReadError, error.BinaryFile), bin_err);
+    const dir: ReadRequest = .{ .paths = &folder };
+    const dir_err = try expect_same_batch(arena, &c, root_dir, dir, 1 << 20);
+    try testing.expectEqual(@as(?ReadError, error.IsDir), dir_err);
 }
