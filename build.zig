@@ -927,6 +927,7 @@ const GUI_TOOL_LINT_PATHS = [_][]const u8{
     "tools/gui_pacing_probe.zig",
     "tools/gui_scroll_probe.zig",
     "tools/icon_glyphs.zig",
+    "tools/gui_qa_fuzz.zig",
 };
 const CHECK_TUI_LINT_PATHS = SERVER_LINT_PATHS ++ TUI_LINT_PATHS;
 const CHECK_GUI_LINT_PATHS = SERVER_LINT_PATHS ++ GUI_UI_LINT_PATHS;
@@ -1225,6 +1226,10 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         "bench_elements",
         "Run the element API bench (FRAMES and ROWS after --)",
     );
+    const gui_qa_step = b.step(
+        "gui_qa",
+        "Run deterministic model-free GUI QA & layout fuzz suite (flags after --)",
+    );
 
     if (!opt.ui_mode.has_gui()) {
         const fail = b.addFail("GUI steps require -Dui=gui or -Dui=both");
@@ -1240,6 +1245,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             drop_step,
             icon_step,
             bench_elements_step,
+            gui_qa_step,
         }) |step| step.dependOn(&fail.step);
         return gui_step;
     }
@@ -1312,6 +1318,44 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = app }).step);
+    const qa_audit = b.createModule(.{
+        .root_source_file = b.path("ui/app/qa_fuzz_test.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .imports = &.{
+            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymir_app", .module = app },
+            .{ .name = "ymir_client", .module = shared_ui.client },
+        },
+    });
+    gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = qa_audit,
+        .filters = opt.test_filters,
+    })).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = qa_audit }).step);
+
+    const gui_qa_mod = b.createModule(.{
+        .root_source_file = b.path("tools/gui_qa_fuzz.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .imports = &.{
+            .{ .name = "qa_audit", .module = qa_audit },
+        },
+    });
+    const gui_qa_exe = b.addExecutable(.{
+        .name = "gui_qa",
+        .root_module = gui_qa_mod,
+    });
+    const gui_qa_run = b.addRunArtifact(gui_qa_exe);
+    gui_qa_run.has_side_effects = true;
+    gui_qa_run.addPassthruArgs();
+    gui_qa_step.dependOn(&gui_qa_run.step);
+    gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = gui_qa_mod,
+        .filters = opt.test_filters,
+    })).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = gui_qa_mod }).step);
+    add_client_check(opt, &gui_qa_exe.step);
 
     const state_store = settings_store(
         b,
@@ -1448,6 +1492,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .{ .name = "sdl", .module = sdl },
             .{ .name = "gui_build_options", .module = gui_build_options.createModule() },
             .{ .name = "io_threaded", .module = io_threaded },
+            .{ .name = "qa_audit", .module = qa_audit },
         },
     };
 
@@ -1459,6 +1504,22 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .root_module = headless_module,
         .filters = opt.test_filters,
     })).step);
+    const headless_qa_mod = b.createModule(.{
+        .root_source_file = b.path("ui/gui/headless_qa_test.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .imports = &.{
+            .{ .name = "gui", .module = gui },
+            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymir_app", .module = app },
+            .{ .name = "qa_audit", .module = qa_audit },
+        },
+    });
+    gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = headless_qa_mod,
+        .filters = opt.test_filters,
+    })).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = headless_qa_mod }).step);
 
     var terminal_options = main_options;
     terminal_options.root_source_file = b.path("ui/gui/TerminalRuntime.zig");
