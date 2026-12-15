@@ -404,7 +404,7 @@ test "contract parity 4: SPECS, help.ARGUMENTS, query TopAlias, and StartVerb st
 
     // 4c. Every active subagent start verb's StartVerb.fields() is documented in help.ARGUMENTS.
     for (std.enums.values(subagent_module.Verb)) |verb| {
-        if (verb.start_role() == null) continue;
+        if (verb.start_role() == null and verb != .orchestrator) continue;
         const verb_name = @tagName(verb);
         const start_verb = input_check.StartVerb.parse(verb_name) orelse
             return error.TestUnexpectedResult;

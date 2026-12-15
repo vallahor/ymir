@@ -53,7 +53,7 @@ pub const LanePolicy = struct {
     default_work_role: strategy.RouteRole = .exec,
     effective_kind: ?run_module.TaskKind = null,
     require_red_green: bool = true,
-    always_review: bool = false,
+    always_review: bool = true,
     surface_open_decisions: bool = false,
     /// `lane_merge`: with `Options.publish_delegated`, continue from `ready` into the
     /// integration part for the lane tip.

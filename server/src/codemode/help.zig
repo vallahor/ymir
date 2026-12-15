@@ -5,8 +5,8 @@ const prompts = @import("../prompts/codemode.zig");
 
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "subagent", "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
-        ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} -> " ++
-        "{run:string, role:string, text}: starts a " ++
+        ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} | " ++
+        ".orchestrator{task} -> {run:string, role:string, text}: starts a " ++
         "subagent with role derived from the verb " ++
         "(request=N puts backlog request row N in the lane, and the lane's merge closes it). " ++
         "Management: subagent.list{}, .status{id?, activity?, brief?, minutes?}, " ++
@@ -71,6 +71,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
         "metadata?:table, request?:integer, strategy?:string} -> " ++
         "{run:string, role:string, text}: starts a named specialist subagent." },
+    .{ "subagent.orchestrator", "subagent.orchestrator{task?:string, goal?:string, " ++
+        "accept?:string[], query?:table | query_skip?:string, name?:string, model?:string, " ++
+        "effort?:string, worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, " ++
+        "brief?:string, group?:string, policy?:table, metadata?:table, request?:integer, " ++
+        "strategy?:string} -> {run:string, role:string, text}: starts an orchestrator run." },
     .{ "subagent.list", "subagent.list{ids?:string[], state?:string, match?:string, " ++
         "plan?:integer, step?:integer, merged?:boolean, has_worktree?:boolean, " ++
         "has_branch?:boolean, older_than?:string, tree?:boolean, orphans?:boolean, " ++
@@ -1105,6 +1110,18 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{ "name", "task" },
         },
     } } },
+    .{ "subagent.orchestrator", Arguments{ .variants = &.{
+        .{
+            .fields = &.{
+                "task",        "goal",       "accept",  "name",     "label",
+                "query",       "query_skip", "model",   "effort",   "worktree",
+                "lessons",     "step",       "plan",    "brief",    "group",
+                "policy",      "metadata",   "request", "strategy", "handoff",
+                "base_branch", "from",
+            },
+            .required = &.{"task"},
+        },
+    } } },
     .{ "subagent.list", Arguments{ .variants = &.{
         .{
             .fields = &.{
@@ -1457,6 +1474,11 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{
         "subagent.specialist",
+        "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
+            "\"shape\":\"table\",\"when\":\"always\"}]",
+    },
+    .{
+        "subagent.orchestrator",
         "[{\"mode\":\"data\",\"optional\":[],\"required\":[\"run\",\"role\",\"text\"]," ++
             "\"shape\":\"table\",\"when\":\"always\"}]",
     },

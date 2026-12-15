@@ -1334,7 +1334,7 @@ fn subagent_start(
         .not_orchestrator => {},
         .refused => |why| return .{ .text = why, .failed = true },
         .ok => |payload| {
-            if (coordinator.caller.role != .main) {
+            if (coordinator.caller.role != .main and coordinator.caller.role != .workflow) {
                 return .{ .text = subagent.ORCHESTRATOR_MAIN_ONLY_ERROR, .failed = true };
             }
             return coordinator.start_with_options(arena, try parse(StartArgs, arena, payload), .{});

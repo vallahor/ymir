@@ -1822,7 +1822,11 @@ fn subagent(
                 routes_table = try settings_layers.subagent_routes_table(arena, stack);
             }
 
-            if (explicit_raw != null or coordination.settings_stack != null) {
+            const is_orchestrator = if (request_role) |rr|
+                (run_module.Role.parse(rr) catch null) == .orchestrator
+            else
+                false;
+            if (!is_orchestrator and (explicit_raw != null or coordination.settings_stack != null)) {
                 const kind: run_module.TaskKind = blk: {
                     if (obj.get("kind")) |kv| switch (kv) {
                         .null => {},

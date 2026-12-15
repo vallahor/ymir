@@ -29,6 +29,7 @@ pub const Verb = enum {
     eval,
     summarize,
     specialist,
+    orchestrator,
     list,
     status,
     msg,
@@ -43,7 +44,7 @@ pub const Verb = enum {
             .code, .fix, .investigate, .design, .docs => .subagent,
             .review, .eval, .summarize => .reviewer,
             .specialist => .specialist,
-            .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
+            .orchestrator, .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
         };
     }
 
@@ -58,7 +59,7 @@ pub const Verb = enum {
             .review => .review,
             .eval => .eval,
             .summarize => .summarize,
-            .specialist, .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
+            .specialist, .orchestrator, .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
         };
     }
 };
@@ -294,6 +295,36 @@ pub fn decode_agent_orchestrator(
     return .{ .ok = try std.json.Stringify.valueAlloc(arena, parsed, .{}) };
 }
 
+/// Decodes `subagent.orchestrator{task|goal, accept?, name?, model?, effort?, worktree?, ...}`
+/// into a subagent start payload with `role = "orchestrator"`.
+pub fn decode_subagent_orchestrator(
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!AgentOrchestrator {
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .refused = "subagent.orchestrator: the arguments are not JSON" },
+        };
+    if (parsed != .object) {
+        return .{ .refused = "subagent.orchestrator: arguments must be a table or object" };
+    }
+    const obj = &parsed.object;
+    if (try input_check.validate_json(arena, .orchestrator, obj.*, .{})) |refusal| {
+        return .{ .refused = try input_check.refusal_text(arena, refusal) };
+    }
+    if (obj.get("task") == null) {
+        if (obj.get("goal")) |goal| {
+            if (goal == .string) {
+                try obj.put(arena, "task", goal);
+            }
+        }
+    }
+    _ = obj.orderedRemove("goal");
+    try obj.put(arena, "role", .{ .string = @tagName(run_module.Role.orchestrator) });
+    return .{ .ok = try std.json.Stringify.valueAlloc(arena, parsed, .{}) };
+}
+
 /// A subagent start with role orchestrator: its start payload, with the role in the metadata.
 pub const OrchestratorStart = union(enum) {
     not_orchestrator,
@@ -405,8 +436,9 @@ pub fn start_verb_of(sub_role: SubagentRole, resolved_kind: ?TaskKind) input_che
 }
 
 /// Derives the `input_check.StartVerb` for a `Coordinator.start_with_options` role and task kind.
-/// Returns null for non-subagent roles (e.g. orchestrator).
+/// Returns null for non-start roles (e.g. main, workflow, consultant, oracle).
 pub fn resolve_start_verb(role: Role, task_kind: TaskKind) ?input_check.StartVerb {
+    if (role == .orchestrator) return .orchestrator;
     const sub_role: SubagentRole = switch (role) {
         .subagent => .subagent,
         .reviewer => .reviewer,

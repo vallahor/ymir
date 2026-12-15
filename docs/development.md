@@ -108,7 +108,7 @@ full gate does not hold the merge (user decision 2026-12-03,
   production.
 - A measurement is needed only for a speed claim. Before a speed lane, measure the route, then
   change it.
-- Only policy, sandbox, and trust changes require an independent review.
+- Delegated code changes require an independent review before merging; critical policy, sandbox, and trust reviews run on claude-subscription/claude-fable-5-2 at high effort.
 
 ### Review blockers, rework, and decisions
 

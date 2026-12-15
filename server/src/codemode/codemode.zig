@@ -5627,6 +5627,7 @@ fn setup_subagent(ev: *Eval, wait_fn: Value, list_fn: Value) LuaFailure!void {
             .eval,
             .summarize,
             .specialist,
+            .orchestrator,
             => blk: {
                 const f = try lib.builtin(ev, verb_name, lua_subagent_start);
                 const vals = try ev.arena.dupe(Value, &.{
@@ -5793,6 +5794,12 @@ fn lua_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]co
         .{verb},
     ));
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, given, 0)}));
+    if (verb == .orchestrator) {
+        return switch (try subagent_module.decode_subagent_orchestrator(ev.arena, args_json)) {
+            .refused => |why| eval.throw(ev, why),
+            .ok => |payload| call_subagent_payload(ev, payload),
+        };
+    }
     const decoded = try subagent_module.decode_start(
         ev.arena,
         verb.start_role(),
