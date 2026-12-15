@@ -1288,3 +1288,123 @@ test "dock strip: Files tree opens file in separate dock tab with FileIcon and k
     try std.testing.expect(f.ctx.find_tag("surf_plus") != null);
     try std.testing.expect(f.ctx.find_tag("panel_max") != null);
 }
+
+test "dock strip: terminal tab stays visible when views shares a leaf and Diff returns to Diff" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try f.app.set_current("s_1");
+    f.app.terminals.available = true;
+    f.app.files.receive(&.{"src/main.zig"});
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Dock Files alongside views, then open Terminal via "+".
+    try f.t.click_tag(f.ctx, "surf_plus");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "view_files");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "surf_plus");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "view_terminal");
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Single dock strip renders Terminal 1 with its close button while Terminal is active.
+    try std.testing.expect(f.app.terminals.selected != null);
+    try std.testing.expect(f.ctx.find_tag("dock_tabs") != null);
+    try std.testing.expectEqual(null, f.ctx.find_tag("panel_tabs"));
+    const term_tab = try box(f.ctx, "terminal_tab");
+    _ = try drawn(f.t.recorded(), "text", "\"Terminal 1\"", term_tab);
+    try std.testing.expect(f.ctx.find_tag("terminal_close") != null);
+    try std.testing.expectEqual(null, f.ctx.find_tag("diff_toolbar"));
+
+    // Clicking Diff clears terminals.selected and returns to Diff while Terminal tab stays open.
+    try f.t.click_tag(f.ctx, "dock_tab_views");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.terminals.selected);
+    try std.testing.expect(f.ctx.find_tag("diff_toolbar") != null);
+    try std.testing.expect(f.ctx.find_tag("terminal_tab") != null);
+
+    // Clicking Terminal 1 returns to Terminal, and clicking its × closes it back to Diff.
+    try f.t.click_tag(f.ctx, "terminal_tab");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.app.terminals.selected != null);
+    try std.testing.expectEqual(null, f.ctx.find_tag("diff_toolbar"));
+    try f.t.click_tag(f.ctx, "terminal_close");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.terminals.selected);
+    try std.testing.expectEqual(null, f.ctx.find_tag("terminal_tab"));
+    try std.testing.expect(f.ctx.find_tag("diff_toolbar") != null);
+}
+
+test "dock strip: opening Files promotes an open file and keeps Diff and close coherent" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try f.app.set_current("s_1");
+    f.app.files.receive(&.{"src/main.zig"});
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Open a file before Files is docked so app.diff.file_shown starts true in panel_strip.
+    try std.testing.expect(f.app.files.open(.{ .path = "src/main.zig" }));
+    f.app.show_file();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.app.diff.file_shown);
+    try std.testing.expect(f.ctx.find_tag("open_file_tab") != null);
+
+    // Opening Files via "+" promotes the open file to dock.Item.file and clears file_shown.
+    try f.t.click_tag(f.ctx, "surf_plus");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "view_files");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(!f.app.diff.file_shown);
+    const files_place = f.app.dock.find_opt(.files) orelse return error.MissingFilesTab;
+    const file_place = f.app.dock.find_opt(.file) orelse return error.MissingFileTab;
+    try std.testing.expectEqual(files_place.leaf, file_place.leaf);
+    try std.testing.expectEqual(null, f.ctx.find_tag("open_file_tab"));
+
+    // Clicking Diff shows Diff, never the file preview.
+    try f.t.click_tag(f.ctx, "dock_tab_views");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("diff_toolbar") != null);
+
+    // Closing Files must not resurrect open_file_tab; closing File clears open_path cleanly.
+    try f.t.click_tag(f.ctx, "dock_close_files");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.dock.find_opt(.files));
+    try std.testing.expect(f.app.dock.find_opt(.file) != null);
+    try std.testing.expectEqual(null, f.ctx.find_tag("open_file_tab"));
+    try f.t.click_tag(f.ctx, "dock_close_file");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.dock.find_opt(.file));
+    try std.testing.expectEqual(null, f.app.files.open_path());
+    try std.testing.expectEqual(null, f.ctx.find_tag("open_file_tab"));
+}
+
+test "dock strip: switching to a session with no open file closes the File dock tab" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.set_sessions(&.{
+        .{ .id = "s_1", .title = "One", .status = .idle },
+        .{ .id = "s_2", .title = "Two", .status = .idle },
+    });
+    try f.app.set_current("s_1");
+    f.app.files.receive(&.{"src/main.zig"});
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    try f.t.click_tag(f.ctx, "surf_plus");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "view_files");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.app.files.open(.{ .path = "src/main.zig" }));
+    f.app.show_file();
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.app.dock.find_opt(.file) != null);
+
+    try f.app.set_current("s_2");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.dock.find_opt(.file));
+    try std.testing.expectEqual(null, f.ctx.find_tag("dock_tab_file"));
+}
