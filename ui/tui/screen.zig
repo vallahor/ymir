@@ -2166,13 +2166,12 @@ fn draw_tool_card(
 }
 
 fn buf_write(w: *Writer, bytes: []const u8) void {
-    w.writeAll(bytes) catch {};
+    w.writeAll(bytes) catch return;
 }
 
 fn buf_print(w: *Writer, comptime fmt: []const u8, args: anytype) void {
-    w.print(fmt, args) catch {};
+    w.print(fmt, args) catch return;
 }
-
 fn draw_codemode_card(
     lines: *Lines,
     app: *const App,

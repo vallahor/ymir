@@ -350,9 +350,9 @@ pub fn is_full_mode(app: *const App) bool {
 pub fn tools_mode_all(app: *const App) bool {
     const idx = status_file.setting_index("tools_mode") orelse return false;
     const val = app.status.value_name(idx) orelse return false;
-    return std.mem.eql(u8, val, "all");
+    const ToolsMode = enum { all, codemode };
+    return std.meta.stringToEnum(ToolsMode, val) == .all;
 }
-
 pub fn is_btw_session(app: *const App) bool {
     if (app.session_len == 0 or app.btw_side_len == 0) return false;
     return std.mem.eql(u8, app.session(), app.btw_side_bytes[0..app.btw_side_len]);

@@ -372,9 +372,11 @@ const GRID_80 =
     "  12345678901234567890123456789012345678901234567890123456789012345678901234567\n" ++
     "  8901234567890123456789012345678901234567890end\n" ++
     "\n" ++
-    "╭─ zig ────────────────────────────────────────────────────────────────────────\n" ++
+    "╭─ zig " ++ RULE_20 ++ RULE_20 ++ RULE_20 ++
+    "────────────\n" ++
     "│ const x = 1;\n" ++
-    "╰──────────────────────────────────────────────────────────────────────────────\n" ++
+    "╰" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++
+    "──────────────────\n" ++
     "\n" ++
     "\n" ++
     "✓ read src/abcdefghijabcdefghijabcdefghija…jabcdefghijabcdefghijabcdefghij.zig\n" ++
@@ -400,11 +402,11 @@ const GRID_120 =
     "123456789012345678901234567890123456789012345678901234567\n" ++
     "  890end\n" ++
     "\n" ++
-    "╭─ zig ────────────────────────────────────────────────────────────────────────" ++
-    "────────────────────────────────────────\n" ++
+    "╭─ zig " ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++
+    "────────────\n" ++
     "│ const x = 1;\n" ++
-    "╰──────────────────────────────────────────────────────────────────────────────" ++
-    "────────────────────────────────────────\n" ++
+    "╰" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++
+    "──────────────────\n" ++
     "\n" ++
     "\n" ++
     "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghija…jabcdefghijabcdefghij" ++
@@ -3242,7 +3244,9 @@ const SUBAGENT_ITEMS =
     "\"data\":{\"text\":\"Run the tests\"}}," ++
     "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
     "\"data\":{\"text\":\"All tests pass.\"}}]}";
-const SUBAGENTS_RULE = "  " ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "────────────────";
+const SUBAGENTS_RULE =
+    "  " ++ RULE_20 ++ RULE_20 ++ RULE_20 ++
+    "────────────────";
 const SUBAGENTS_RUNNING_GRID =
     "  Subagents (2)\n" ++
     SUBAGENTS_RULE ++ "\n" ++
