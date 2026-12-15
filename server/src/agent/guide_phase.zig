@@ -1145,7 +1145,8 @@ pub fn is_lua_call(text: []const u8) bool {
     }
     if (name_end == 0 or seg_start or name_end >= text.len) return false;
     if (text[name_end] != '{' and text[name_end] != '(') return false;
-    var depth: u32 = 0;
+    var stack: [32]u8 = undefined;
+    var depth: usize = 0;
     var quote_ch: u8 = 0;
     var index = name_end;
     while (index < text.len) : (index += 1) {
@@ -1162,9 +1163,18 @@ pub fn is_lua_call(text: []const u8) bool {
         }
         switch (c) {
             '"', '\'' => quote_ch = c,
-            '{', '(' => depth += 1,
+            '{' => {
+                if (depth >= stack.len) return false;
+                stack[depth] = '}';
+                depth += 1;
+            },
+            '(' => {
+                if (depth >= stack.len) return false;
+                stack[depth] = ')';
+                depth += 1;
+            },
             '}', ')' => {
-                if (depth == 0) return false;
+                if (depth == 0 or stack[depth - 1] != c) return false;
                 depth -= 1;
                 if (depth == 0) return index + 1 == text.len;
             },
@@ -1741,4 +1751,10 @@ test "guide phase: shell command in Done when never emits bare invalid Lua" {
         plain_line,
         "\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}\n",
     ) != null);
+
+    // 4. Mismatched delimiter pairs are rejected as invalid Lua calls.
+    try testing.expect(!is_lua_call("foo{)"));
+    try testing.expect(!is_lua_call("foo(}"));
+    try testing.expect(!is_lua_call("tests{(a}}"));
+    try testing.expect(is_lua_call("tests({a})"));
 }
