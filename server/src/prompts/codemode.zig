@@ -351,9 +351,10 @@ pub const DIRECT_PATTERNS_EDIT =
     "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs).\n" ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", " ++
     "before|after=[=[...]=]}.\n" ++
-    "- Edit+Verify: edit{path=p, edits={{lines={\"a#tag\",\"b#tag\"}, replace=[=[...]=]}}, " ++
-    "seen=true}; text(check{paths={p}}) -- 2-hex #tag from read/grep only (else N); " ++
-    "skip check on docs.\n" ++
+    "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=[...]=]}}, " ++
+    "seen=true}; text(check{paths={p}}) -- lines={a,b} after fresh read{} or " ++
+    "{\"a#tag\",\"b#tag\"} (2-hex #tag copied verbatim from fresh read{}/grep{} only, " ++
+    "never from memory); skip check on docs.\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
     "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
@@ -368,35 +369,37 @@ pub const DIRECT_PATTERNS_RO =
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
-    "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
-    "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
-    "{rows,paths,qid,total,text}\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", db?, sql?, " ++
-    "schema?, path?, where?, limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "path:{content,text,lines,total}; paths:{items={{path,content,text}}}\n" ++
+    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
+    "{rows,paths,qid,total,text} (regex=false for code)\n" ++
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|\"lessons\", " ++
+    "db?, sql?, schema?, path?, where?, limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
     "- edit (no mix): edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
     "replace|before|after, edits?, seen?, force?} OR " ++
     "edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
-    "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++
+    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
     "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, " ++
-    "add, commit{message}, push, branch, switch, restore, reset\n" ++
+    "add{paths?|all?|update?}, commit{message}, push, branch, switch, merge, cherry_pick, " ++
+    "stash, restore, reset\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
     "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
-    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
+    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). wait->str|nil,why; skill->str " ++
+    "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
-    "{path,first,last,total,lines,content,text|items|data|rows}\n" ++
-    "- grep{pattern|patterns, path?, glob?, regex?, context?, body?} -> " ++
-    "{rows,paths,qid,total,text}\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\", db?, sql?, " ++
-    "schema?, path?, where?, limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
-    "- git.<verb>{dir?}: status, diff{staged?,hunks?,range?,paths?}, " ++
+    "path:{content,text,lines,total}; paths:{items={{path,content,text}}}\n" ++
+    "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
+    "{rows,paths,qid,total,text} (regex=false for code)\n" ++
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|\"lessons\", " ++
+    "db?, sql?, schema?, path?, where?, limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
     "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, branch\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
@@ -404,14 +407,17 @@ pub const DIRECT_CORE_RO =
     "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
     "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
-    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
+    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). wait->str|nil,why; skill->str " ++
+    "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation: subagent.code|fix|investigate|design|docs{task,accept={...},query|query_skip}" ++
-    "|review{of?=}|eval{of=} (worktree; query={{clone=r.qid}} or query_skip).\n" ++
+    "|review{of?=}|eval{of=} (worktree; query={{clone=r.qid}} or query_skip). " ++
+    "Do not duplicate child work; review delegated code diffs before merging " ++
+    "(subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review).\n" ++
     "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
     "Pipelines: workflow.start{name|code, args?}. Ask user: ask_user{question=\"...\"}.\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.";

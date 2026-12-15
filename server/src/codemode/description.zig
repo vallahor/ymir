@@ -361,9 +361,19 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
-        try testing.expect(std.mem.find(u8, desc, "git.<verb>{dir?}:") != null);
+        try testing.expect(std.mem.find(u8, desc, "git.<verb>{dir?, flags?}:") != null);
         try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
         try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
+        try testing.expect(
+            std.mem.find(u8, desc, "regex?=true") != null and
+                std.mem.find(u8, desc, "regex=false for code") != null,
+        );
+        try testing.expect(
+            std.mem.find(u8, desc, "paths:{items={{path,content,text}}}") != null,
+        );
+        try testing.expect(std.mem.find(u8, desc, "\"backlog\"|\"lessons\"") != null);
+        try testing.expect(std.mem.find(u8, desc, "wait->str|nil,why; skill->str") != null);
+        try testing.expect(std.mem.find(u8, desc, "local m,why=wait{mail=true}") != null);
         try testing.expect(
             std.mem.find(u8, desc, "stat{path}, procs{match?}, disk_free{path?}") != null,
         );
@@ -386,12 +396,29 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "[==[") != null);
     }
+    for ([_][]const u8{ direct_main, direct_sub, direct_orch }) |desc| {
+        try testing.expect(std.mem.find(u8, desc, "add{paths?|all?|update?}") != null);
+        try testing.expect(std.mem.find(u8, desc, "merge, cherry_pick, stash") != null);
+        try testing.expect(std.mem.find(u8, desc, "never from memory") != null);
+    }
     try testing.expect(std.mem.find(
         u8,
         direct_main,
         "{task,accept={...},query|query_skip}",
     ) != null);
     try testing.expect(std.mem.find(u8, direct_main, "Never poll children") != null);
+    try testing.expect(std.mem.find(u8, direct_main, "Do not duplicate child work") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "review delegated code diffs before merging",
+    ) != null);
+    try testing.expect(std.mem.find(u8, direct_main, "subagent.review{of=<run_id>}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "workflow.start{name=\"lane\", ...}",
+    ) != null);
     try testing.expect(std.mem.find(
         u8,
         direct_orch,

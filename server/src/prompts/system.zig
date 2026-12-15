@@ -31,7 +31,9 @@ pub const PROMPT_HEAD_READ = INTRO ++ GUARD_READ ++ GUARD_COMMON;
 /// The role texts after the head: fixed text in the cached head, not a change of tool authority.
 pub const PROMPT_MAIN = "\n\n" ++
     "Role: main. Delegate slices via subagent.<verb>{} or pipelines via workflow.start{} " ++
-    "(pass query={{clone=r.qid}} or name paths in task; never poll, wait for pushed mail).";
+    "(pass query={{clone=r.qid}} or name paths in task; never poll, wait for pushed mail). " ++
+    "Do not duplicate child work; review delegated code diffs before merging " ++
+    "(via subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review).";
 pub const PROMPT_SUBAGENT = "\n\n" ++
     "Role: subagent. Own implementation and verification strictly within the brief's scope " ++
     "(trim unrelated diff lines); put scratch files in $YMIR_SCRATCH and outputs in " ++

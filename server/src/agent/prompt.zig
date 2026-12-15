@@ -608,6 +608,12 @@ test "agent prompt: read-only heads carry no edit, claim or delegation text" {
     try testing.expect(std.mem.find(u8, sub, "Done when:") != null);
     try testing.expect(std.mem.find(u8, sub, "Delegate slices") == null);
     try testing.expect(std.mem.find(u8, HEAD_MAIN, "Delegate slices") != null);
+    try testing.expect(std.mem.find(u8, HEAD_MAIN, "Do not duplicate child work") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        HEAD_MAIN,
+        "review delegated code diffs before merging",
+    ) != null);
 }
 
 test "agent prompt: the pin keeps code text changes and adopts the six causes" {
