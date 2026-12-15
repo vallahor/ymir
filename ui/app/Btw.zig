@@ -7,6 +7,7 @@ const Btw = @This();
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
+const wire = ymir_client.wire;
 const status_file = @import("status.zig");
 
 const ID_MAX = ymir_client.client.SESSION_ID_BYTES_MAX;
@@ -54,7 +55,16 @@ const Entry = struct {
     last_asked_len: u8 = 0,
     /// Security mode currently in force for the open `/btw` side session, if known.
     side_mode: ?status_file.Mode = null,
-
+    /// Live turn status of the open `/btw` side session, isolated from its parent.
+    side_status: wire.SessionStatus = .idle,
+    /// True when the open `/btw` side session failed or its runner exited.
+    side_failed: bool = false,
+    /// True when the open `/btw` side session has an unanswered request card.
+    side_waiting: bool = false,
+    /// True when the open `/btw` side session completed a turn while not active.
+    side_unread: bool = false,
+    /// Pending Stop timestamp for the open `/btw` side session, isolated from Main.
+    side_stopping_ms: ?u64 = null,
     fn parent(entry: *const Entry) []const u8 {
         return entry.parent_bytes[0..entry.parent_len];
     }
@@ -134,6 +144,47 @@ pub fn mode_of(btw: *const Btw, parent_id: []const u8) ?status_file.Mode {
     return entry.side_mode;
 }
 
+/// Live turn status of `parent_id`'s open `/btw`, or `.idle` when closed.
+pub fn status_of(btw: *const Btw, parent_id: []const u8) wire.SessionStatus {
+    const entry = btw.find_const(parent_id) orelse return .idle;
+    if (entry.side_len == 0) return .idle;
+    return entry.side_status;
+}
+
+/// True when `parent_id`'s open `/btw` failed or its runner exited.
+pub fn failed_of(btw: *const Btw, parent_id: []const u8) bool {
+    const entry = btw.find_const(parent_id) orelse return false;
+    if (entry.side_len == 0) return false;
+    return entry.side_failed;
+}
+
+/// True when `parent_id`'s open `/btw` has an unanswered request card.
+pub fn waiting_of(btw: *const Btw, parent_id: []const u8) bool {
+    const entry = btw.find_const(parent_id) orelse return false;
+    if (entry.side_len == 0) return false;
+    return entry.side_waiting;
+}
+
+/// True when `parent_id`'s open `/btw` completed a turn in the background.
+pub fn unread_of(btw: *const Btw, parent_id: []const u8) bool {
+    const entry = btw.find_const(parent_id) orelse return false;
+    if (entry.side_len == 0) return false;
+    return entry.side_unread;
+}
+
+/// Pending Stop timestamp for open `/btw` side `session_id`, else null.
+pub fn stopping_ms_of(btw: *const Btw, session_id: []const u8) ?u64 {
+    const entry = btw.find_side_const(session_id) orelse return null;
+    return entry.side_stopping_ms;
+}
+
+/// True when any open `/btw` side session is actively running a turn.
+pub fn any_running(btw: *const Btw) bool {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len > 0 and entry.side_status == .running) return true;
+    }
+    return false;
+}
 /// Keeps `side_id` as the open (initially unused) side session of `parent_id`.
 pub fn set(btw: *Btw, parent_id: []const u8, side_id: []const u8) error{SessionIdTooLong}!void {
     try btw.attach(parent_id, side_id, false);
@@ -174,14 +225,56 @@ pub fn mark_asked(btw: *Btw, session_id: []const u8, question: []const u8) void 
 
 /// Records the active security mode of an open `/btw` side session.
 pub fn set_mode(btw: *Btw, session_id: []const u8, mode: status_file.Mode) void {
-    for (btw.entries[0..btw.count]) |*entry| {
-        if (entry.side_len > 0 and std.mem.eql(u8, entry.side(), session_id)) {
-            entry.side_mode = mode;
-            return;
-        }
-    }
+    const entry = btw.find_side(session_id) orelse return;
+    entry.side_mode = mode;
 }
 
+/// Updates the live turn status of open `/btw` side `session_id`. Returns true if matched.
+pub fn set_status(btw: *Btw, session_id: []const u8, status: wire.SessionStatus) bool {
+    const entry = btw.find_side(session_id) orelse return false;
+    entry.side_status = status;
+    switch (status) {
+        .running => {
+            entry.side_unread = false;
+            entry.side_failed = false;
+        },
+        .idle, .interrupted => {
+            entry.side_stopping_ms = null;
+        },
+    }
+    return true;
+}
+
+/// Sets or clears the pending Stop timestamp of open `/btw` side `session_id`.
+pub fn set_stopping_ms(btw: *Btw, session_id: []const u8, ms: ?u64) void {
+    const entry = btw.find_side(session_id) orelse return;
+    entry.side_stopping_ms = ms;
+}
+
+/// Sets or clears the unread badge of open `/btw` side `session_id`.
+pub fn set_unread(btw: *Btw, session_id: []const u8, unread: bool) void {
+    const entry = btw.find_side(session_id) orelse return;
+    entry.side_unread = unread;
+}
+
+/// Sets or clears the failure state of open `/btw` side `session_id`.
+pub fn set_failed(btw: *Btw, session_id: []const u8, failed: bool) void {
+    const entry = btw.find_side(session_id) orelse return;
+    entry.side_failed = failed;
+}
+
+/// Sets or clears the waiting state of open `/btw` side `session_id`.
+pub fn set_waiting(btw: *Btw, session_id: []const u8, waiting: bool) void {
+    const entry = btw.find_side(session_id) orelse return;
+    entry.side_waiting = waiting;
+}
+
+/// Syncs waiting and failed attention flags of open `/btw` side `session_id`.
+pub fn set_attention(btw: *Btw, session_id: []const u8, waiting: bool, failed: bool) void {
+    const entry = btw.find_side(session_id) orelse return;
+    entry.side_waiting = waiting;
+    entry.side_failed = failed;
+}
 /// Drops the remembered closed side session for `parent_id` (e.g. if removed on the host).
 pub fn clear_last(btw: *Btw, parent_id: []const u8) void {
     const entry = btw.find(parent_id) orelse return;
@@ -205,6 +298,11 @@ pub fn close(btw: *Btw, parent_id: []const u8) ?Closed {
     entry.used = false;
     entry.asked_len = 0;
     entry.side_mode = null;
+    entry.side_status = .idle;
+    entry.side_failed = false;
+    entry.side_waiting = false;
+    entry.side_unread = false;
+    entry.side_stopping_ms = null;
     return closed;
 }
 
@@ -222,6 +320,11 @@ fn attach(
     entry.side_len = @intCast(side_id.len);
     entry.used = used;
     entry.side_mode = null;
+    entry.side_status = .idle;
+    entry.side_failed = false;
+    entry.side_waiting = false;
+    entry.side_unread = false;
+    entry.side_stopping_ms = null;
     if (restoring) {
         @memcpy(
             entry.asked_bytes[0..entry.last_asked_len],
@@ -247,6 +350,19 @@ fn find(btw: *Btw, parent_id: []const u8) ?*Entry {
     return null;
 }
 
+fn find_side_const(btw: *const Btw, session_id: []const u8) ?*const Entry {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len > 0 and std.mem.eql(u8, entry.side(), session_id)) return entry;
+    }
+    return null;
+}
+
+fn find_side(btw: *Btw, session_id: []const u8) ?*Entry {
+    for (btw.entries[0..btw.count]) |*entry| {
+        if (entry.side_len > 0 and std.mem.eql(u8, entry.side(), session_id)) return entry;
+    }
+    return null;
+}
 fn find_or_add(btw: *Btw, parent_id: []const u8) *Entry {
     if (btw.find(parent_id)) |entry| return entry;
     if (btw.count < ENTRIES_MAX) {

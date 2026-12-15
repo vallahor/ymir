@@ -988,9 +988,10 @@ fn drop_dir(io: std.Io, dir: []const u8) void {
 ///   the parent's runner writes) with the child's meta and no queued prompts, inbox or peers.
 /// - selective `.fork` (`before_item.len > 0`): a fresh DB populated only with parent rows before
 ///   the cutoff item, avoiding full-DB `VACUUM INTO` + `DELETE`.
-/// - `.btw`: a fresh DB with parent's `settings.json`, `setting` rows (without usage totals),
-///   `meta` (`parent`, `title`, `fork_seq`), and only the active model context via
-///   `oracle_seed.write_context`; parent history stays readable via `check_peer_read`.
+/// - `.btw`: a fresh DB with parent's `settings.json`, non-runtime `setting` rows (excluding
+///   parent live state such as `x-ymir/state` and usage totals), `meta` (`parent`, `title`,
+///   `fork_seq`), and only the active model context via `oracle_seed.write_context`; parent
+///   history stays readable via `check_peer_read`.
 /// - `.oracle`: a fresh DB with the seed capture's `agent_message` rows, main's `backend` row,
 ///   and `x-ymir/oracle`.
 fn fork_write(job: *ForkJob) ForkError!void {
@@ -1033,6 +1034,23 @@ fn copy_settings_excluding_usage(source: sqlite.Db, target: sqlite.Db) sqlite.Er
     );
     defer select.finalize();
     try select.bind_text(1, MessageLog.USAGE_TOTALS_KEY);
+    try copy_settings_rows(select, target);
+}
+
+/// Copies parent session configuration settings for a `/btw` side fork while excluding parent
+/// runtime state (`x-ymir/state`, `x-ymir/usage_totals`, `x-ymir/oracle`, and other `x-ymir/*`
+/// runtime keys) except workspace path bindings (`x-ymir/work_dir`, `x-ymir/project_root`).
+fn copy_btw_settings(source: sqlite.Db, target: sqlite.Db) sqlite.Error!void {
+    var select = try source.prepare(
+        "SELECT key, value, author, at FROM setting " ++
+            "WHERE key NOT LIKE 'x-ymir/%' " ++
+            "OR key IN ('x-ymir/work_dir', 'x-ymir/project_root')",
+    );
+    defer select.finalize();
+    try copy_settings_rows(select, target);
+}
+
+fn copy_settings_rows(select: sqlite.Statement, target: sqlite.Db) sqlite.Error!void {
     var insert = try target.prepare(
         "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, ?, ?)",
     );
@@ -1065,7 +1083,7 @@ fn fork_write_btw(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!v
     var source = try sqlite.Db.open(job.from, .read_only);
     defer source.close();
     source.interrupt_with(interrupt);
-
+    try source.busy_timeout(store.BUSY_TIMEOUT_MS);
     var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1081,7 +1099,7 @@ fn fork_write_btw(job: *ForkJob, interrupt: *const sqlite.Interrupt) ForkError!v
 
     try db.begin_immediate();
     errdefer db.rollback();
-    try copy_settings_excluding_usage(source, db);
+    try copy_btw_settings(source, db);
     {
         var insert = try db.prepare(
             "INSERT OR REPLACE INTO meta (k, id, parent, fork_seq, fork_item, created, title) " ++
@@ -1817,6 +1835,100 @@ test "fork subagent: copies parent history without queue/inbox, no overwrite, mi
             parent,
             "SELECT count(*) FROM meta WHERE id = 's_parent' AND parent = '' AND fork_seq = 0",
         ),
+    );
+}
+
+test "fork btw: excludes x-ymir/state and runtime settings while main is busy" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const parent_path = try session_module.db_path(gpa, root, "s_busy");
+    defer gpa.free(parent_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(parent_path).?);
+    var refusal: store.Refusal = .{};
+    // Keep the parent DB open read-write to simulate an active main runner while /btw forks.
+    var live_parent = try store.open(.session, parent_path, .read_write, &refusal);
+    defer live_parent.close();
+    try store.ensure(live_parent, schema.in_place.agent_message, &refusal);
+    try live_parent.exec(
+        "INSERT INTO meta (k, id, created, title) VALUES (0, 's_busy', 1, 'Busy main');" ++
+            "INSERT INTO event (type, at, data) VALUES ('turn.started', 1, '{}');" ++
+            "INSERT INTO setting (key, value, at) VALUES " ++
+            "('backend', '\"ymir\"', 1)," ++
+            "('mode', '\"full\"', 1)," ++
+            "('x-ymir/work_dir', '\"/repo\"', 1)," ++
+            "('x-ymir/project_root', '\"/repo\"', 1)," ++
+            "('x-ymir/state', '{\"isStreaming\":true,\"subagents\":[\"r_1\"]}', 1)," ++
+            "('x-ymir/usage_totals', '{\"last_n\":2,\"input\":50}', 1)," ++
+            "('x-ymir/oracle', '{\"seed\":\"o_1\"}', 1)," ++
+            "('x-ymir/start', '{\"effort\":\"high\"}', 1);" ++
+            "INSERT INTO agent_message (at, data, ctx_window) VALUES " ++
+            "(1, '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}', 100)," ++
+            "(2, '{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"," ++
+            "\"text\":\"ok\"}]}', 100)," ++
+            "(3, '{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\"," ++
+            "\"name\":\"read\",\"arguments\":{}}]}', 100);",
+    );
+
+    const side_path = try session_module.db_path(gpa, root, "b_isolated");
+    defer gpa.free(side_path);
+    var job: ForkJob = .{
+        .gpa = gpa,
+        .io = io,
+        .side = .btw,
+        .parent = "s_busy",
+        .session = "b_isolated",
+        .dir = std.fs.path.dirname(side_path).?,
+        .from = parent_path,
+        .to = side_path,
+        .now_ms = 10,
+    };
+    fork_run(&job);
+    try testing.expect(job.outcome.? == .written);
+
+    var db = try store.open(.session, side_path, .read_only, &refusal);
+    defer db.close();
+    // Parent runtime state keys are excluded from the /btw fork.
+    try testing.expectEqual(
+        @as(i64, 0),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'x-ymir/state'"),
+    );
+    try testing.expectEqual(
+        @as(i64, 0),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'x-ymir/usage_totals'"),
+    );
+    try testing.expectEqual(
+        @as(i64, 0),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'x-ymir/oracle'"),
+    );
+    try testing.expectEqual(
+        @as(i64, 0),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'x-ymir/start'"),
+    );
+    // Configuration and workspace path settings stay intact.
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'backend'"),
+    );
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'mode'"),
+    );
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'x-ymir/work_dir'"),
+    );
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(db, "SELECT count(*) FROM setting WHERE key = 'x-ymir/project_root'"),
+    );
+    // Trailing unpaired tool_call from busy main is omitted so /btw starts with paired context.
+    try testing.expectEqual(
+        @as(i64, 2),
+        try test_count(db, "SELECT count(*) FROM agent_message"),
     );
 }
 

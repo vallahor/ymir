@@ -1817,7 +1817,7 @@ pub const App = struct {
 
     /// Resolves the open session's fork parent against the listed sessions (`app_header.odin:619`).
     pub fn lineage_parent(app: *const App) ?crumb_menu_file.ParentInfo {
-        const cur = app.current() orelse return null;
+        const cur = app.listed_session() orelse return null;
         const cur_idx = app.find_session(cur) orelse return null;
         const parent_id = app.session_parent(cur_idx);
         if (parent_id.len == 0) return null;
@@ -1832,13 +1832,15 @@ pub const App = struct {
     /// Local rename, else sidebar title, else first-message crumb fallback, else "New session".
     pub fn header_title(app: *const App) []const u8 {
         const new_session = "New session";
-        const id = app.current() orelse return new_session;
+        const id = app.listed_session() orelse return new_session;
         if (app.session_name(id)) |renamed| return renamed;
         if (app.find_session(id)) |index| {
             const title = app.session_title(index);
             if (title.len > 0 and !std.mem.eql(u8, title, "(empty)")) return title;
         }
-        if (app.crumb_title_len > 0) return app.crumb_title_bytes[0..app.crumb_title_len];
+        if (!app.btw_active() and app.crumb_title_len > 0) {
+            return app.crumb_title_bytes[0..app.crumb_title_len];
+        }
         return new_session;
     }
 
@@ -1848,7 +1850,7 @@ pub const App = struct {
         out: *[crumb_menu_file.PROJECT_ENTRIES_MAX]crumb_menu_file.ProjectEntry,
     ) []const crumb_menu_file.ProjectEntry {
         var count: usize = 0;
-        const cur_id = app.current();
+        const cur_id = app.listed_session();
         for (app.sessions.items, 0..) |_, i| {
             if (count >= out.len) break;
             const idx: u32 = @intCast(i);
@@ -1904,7 +1906,8 @@ pub const App = struct {
         app: *const App,
         project_entries: []const crumb_menu_file.ProjectEntry,
     ) title_strip.Crumbs {
-        const session_open = if (app.current()) |id| app.find_session(id) != null else false;
+        const listed = app.listed_session();
+        const session_open = if (listed) |id| app.find_session(id) != null else false;
         const menu_open = app.diff.launcher == .session and app.header_session_menu_id != .none and
             app.launcher_button == app.header_session_menu_id;
         const app_root = app.project_root();
@@ -1936,6 +1939,12 @@ pub const App = struct {
         else
             "";
         const root = app_root;
+        const main_status: wire.SessionStatus = if (app.btw_active()) blk: {
+            if (listed) |id| {
+                if (app.find_session(id)) |idx| break :blk app.session_status(idx);
+            }
+            break :blk .idle;
+        } else app.timeline.session_status;
         return .{
             .project = app.project_name(),
             .project_place = place,
@@ -1947,7 +1956,8 @@ pub const App = struct {
             .session_menu_open = menu_open,
             .can_pick = app.current() != null and !app.modal_shown,
             .can_pick_project = app.project_len > 0 and !app.modal_shown,
-            .main_note = @tagName(app.timeline.session_status),
+            .main_note = @tagName(main_status),
+            .btw_active = app.btw_active(),
             .parent = app.lineage_parent(),
             .project_entries = project_entries,
         };
@@ -1959,7 +1969,7 @@ pub const App = struct {
         const project = app.project_name();
         var clean_buf: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
         var title: []const u8 = "";
-        if (app.current()) |id| {
+        if (app.listed_session()) |id| {
             if (app.find_session(id)) |index| {
                 const raw = app.session_title(index);
                 if (raw.len > 0) {
@@ -2172,8 +2182,14 @@ pub const App = struct {
     }
 
     pub fn set_status(app: *App, id: []const u8, status: wire.SessionStatus) void {
+        if (app.btw.set_status(id, status)) return;
         const index = app.find_session(id) orelse return;
         app.sessions.items[index].status = status;
+        if (status != .running) {
+            if (app.listed_session()) |listed| {
+                if (std.mem.eql(u8, listed, id)) app.stopping_ms = null;
+            }
+        }
     }
 
     /// The open session's id, or null.
@@ -2203,6 +2219,13 @@ pub const App = struct {
 
     pub fn is_current(app: *const App, index: u32) bool {
         const id = app.listed_session() orelse return false;
+        return std.mem.eql(u8, app.session_id(index), id);
+    }
+
+    /// True when the listed session at `index` is the exact active session in `app.timeline`
+    /// (false when viewing its `/btw` side session).
+    pub fn is_active_session(app: *const App, index: u32) bool {
+        const id = app.current() orelse return false;
         return std.mem.eql(u8, app.session_id(index), id);
     }
 
@@ -3111,7 +3134,10 @@ pub const App = struct {
         app.files.open_len = 0;
         if (app.dock.find_opt(.file) != null) app.dock_close(.file);
         app.crumb_title_len = 0;
-        if (!keep_subagents) app.subagents.clear();
+        if (!keep_subagents) {
+            app.subagents.clear();
+            app.stopping_ms = null;
+        }
         app.subagents_refresh_due = false;
         app.crumb_menu = .{};
         app.continuation.clear();
@@ -3178,6 +3204,7 @@ pub const App = struct {
         if (!std.mem.eql(u8, id, snapshot.session.id)) return error.WrongSession;
         // An edited queue row is kept for the old session before the new timeline shows.
         try app.switch_session(id, session_kind);
+        app.btw.set_unread(id, false);
         app.agent_exited = false;
         app.session_up = true;
         std.mem.swap(Timeline, &app.timeline, built);
@@ -3199,6 +3226,7 @@ pub const App = struct {
         state: wire.SessionStatus,
     ) (queue_file.Error || error{SessionIdTooLong})!void {
         try app.switch_session(id, .existing);
+        app.btw.set_unread(id, false);
         app.agent_exited = false;
         app.session_up = true;
         std.mem.swap(Timeline, &app.timeline, built);
@@ -3222,7 +3250,7 @@ pub const App = struct {
     /// The first prompt can arrive after an empty snapshot. Use the changed rows, not the
     /// frame loop, to find it. One item event changes at most one user message.
     pub fn take_crumb_prompt(app: *App, since: u32) void {
-        if (app.crumb_title_len != 0) return;
+        if (app.btw_active() or app.crumb_title_len != 0) return;
         var changes = app.timeline.changes_since(since) orelse return;
         while (changes.next()) |index| {
             const row = app.timeline.row(index);
@@ -3638,12 +3666,41 @@ pub const App = struct {
         app.ask(.{ .submit = mode });
     }
 
+    /// Pending Stop timestamp for the active session (`/btw` or Main).
+    pub fn active_stopping_ms(app: *const App) ?u64 {
+        if (app.current()) |cur| {
+            if (app.btw.is_side(cur)) return app.btw.stopping_ms_of(cur);
+        }
+        return app.stopping_ms;
+    }
+
+    /// Sets or clears the pending Stop timestamp of the active session (`/btw` or Main).
+    pub fn set_active_stopping_ms(app: *App, ms: ?u64) void {
+        if (app.current()) |cur| {
+            if (app.btw.is_side(cur)) {
+                app.btw.set_stopping_ms(cur, ms);
+                return;
+            }
+        }
+        app.stopping_ms = ms;
+    }
+
+    /// Clears the pending Stop timestamp of `id` (`/btw` or listed Main).
+    pub fn clear_stopping_ms(app: *App, id: []const u8) void {
+        if (app.btw.is_side(id)) {
+            app.btw.set_stopping_ms(id, null);
+            return;
+        }
+        if (app.listed_session()) |listed| {
+            if (std.mem.eql(u8, listed, id)) app.stopping_ms = null;
+        }
+    }
     /// The open session runs a turn or compacts its context.
     /// Stop sent the abort and the run has not ended, for at most `STOP_WAIT_MS`.
     fn stop_pending(app: *App, ctx: *Context) bool {
-        const since = app.stopping_ms orelse return false;
+        const since = app.active_stopping_ms() orelse return false;
         if (!app.turn_running()) {
-            app.stopping_ms = null;
+            app.set_active_stopping_ms(null);
             return false;
         }
         if (ctx.now_ms >= since +| STOP_WAIT_MS) return false;
@@ -3819,9 +3876,13 @@ pub const App = struct {
     /// window asks first, and says why; another goes to the host, which closes an idle runner.
     pub fn request_end(app: *App, index: u32) void {
         if (app.is_current(index)) {
+            const active_self = app.is_active_session(index);
             const why = EndSession.why_open(.{
-                .waiting = app.card.request_len > 0,
-                .running = app.turn_running(),
+                .waiting = if (active_self)
+                    app.card.request_len > 0
+                else
+                    app.sessions.items[index].waiting_len > 0,
+                .running = app.turn_runs(index),
             });
             _ = app.end_session.ask(app.session_id(index), EndSession.why_text(why), false);
             return;
@@ -3838,6 +3899,8 @@ pub const App = struct {
     /// dev_busy).
     pub fn reload_busy(app: *const App) bool {
         if (app.command_running()) return true;
+        if (app.btw_active() and !app.agent_exited and app.turn_running()) return true;
+        if (app.btw.any_running()) return true;
         for (0..app.session_count()) |index| {
             if (app.turn_runs(@intCast(index))) return true;
         }
@@ -3852,16 +3915,16 @@ pub const App = struct {
     /// True when the listed session at `index` is actively running a turn.
     pub fn turn_runs(app: *const App, index: u32) bool {
         if (index >= app.session_count()) return false;
-        if (app.is_current(index)) return !app.agent_exited and app.turn_running();
+        if (app.is_active_session(index)) return !app.agent_exited and app.turn_running();
         return app.session_status(index) == .running;
     }
 
     /// Interrupts a turn in the current or another open session.
     pub fn stop_turn(app: *App, index: u32, now_ms: u64) void {
         if (index >= app.session_count()) return;
-        if (app.is_current(index)) {
+        if (app.is_active_session(index)) {
             if (app.agent_exited) return;
-            app.stopping_ms = @max(now_ms, 1);
+            app.set_active_stopping_ms(@max(now_ms, 1));
             app.ask(.interrupt);
             return;
         }
@@ -4167,6 +4230,7 @@ pub const App = struct {
                 owner_choice = app.crumb_menu.input(
                     ctx,
                     app.subagent_count(),
+                    app.btw_active(),
                     parent_info,
                     project_entries,
                 );
@@ -4481,7 +4545,7 @@ pub const App = struct {
         if (app.diff.launcher == .session and app.header_session_menu_id != .none and
             app.launcher_button == app.header_session_menu_id)
         {
-            if (app.current()) |cur_id| {
+            if (app.listed_session()) |cur_id| {
                 if (app.find_session(cur_id)) |cur_idx| {
                     const origin: ?ymui.metrics.Point = if (ctx.box_of(
                         app.header_session_menu_id,
@@ -6905,7 +6969,7 @@ pub const App = struct {
             .steer => try app.ask_submit(ctx, .steer),
             .stop => if (!stopping) {
                 // One abort per Stop: Stop is off until the run ends or the wait passes.
-                app.stopping_ms = @max(ctx.now_ms, 1);
+                app.set_active_stopping_ms(@max(ctx.now_ms, 1));
                 app.ask(.interrupt);
                 ctx.refresh(@src());
             },
@@ -8648,14 +8712,17 @@ pub const App = struct {
             }
             if (!app.turn_running() and !app.command_running()) continue;
             ctx.handle(event, @src());
-            if (app.turn_running()) app.stopping_ms = @max(ctx.now_ms, 1);
+            if (app.turn_running()) app.set_active_stopping_ms(@max(ctx.now_ms, 1));
             app.ask(.interrupt);
         }
     }
 
     fn select_owner(app: *App, choice: crumb_menu_file.Choice) void {
         switch (choice) {
-            .main => app.activate_subagent_tab(null),
+            .main => {
+                app.activate_subagent_tab(null);
+                if (app.btw_active()) app.ask(.btw_leave);
+            },
             .subagent => |index| app.open_subagent(index),
             .session => |index| {
                 if (index < app.session_count() and (!app.is_current(index) or app.btw_active())) {

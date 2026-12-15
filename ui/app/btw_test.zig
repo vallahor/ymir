@@ -472,3 +472,359 @@ test "btw: right pane + launcher opens /btw" {
     try testing.expectEqual(@import("app.zig").Intent{ .btw = .side }, app.intent);
     try testing.expectEqual(.composer, app.focus);
 }
+
+fn apply_json_event(
+    app: *App,
+    arena: std.mem.Allocator,
+    json: []const u8,
+) !client_file.timeline.Change {
+    const ev = try std.json.parseFromSliceLeaky(
+        client_file.wire.Event,
+        arena,
+        json,
+        .{ .ignore_unknown_fields = true },
+    );
+    return link.apply(app, arena, .{ .event = ev });
+}
+
+test "btw: busy main stays isolated from /btw status, crumbs, stop target, and stopping_ms" {
+    const sidebar = @import("sidebar.zig");
+    const Intent = @import("app.zig").Intent;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_main", .title = "Main work", .status = .running }});
+    try app.set_current("s_main");
+    try app.btw.set("s_main", "b_side");
+    try app.set_current("b_side");
+
+    // /btw is active and idle while main remains running.
+    try testing.expect(app.btw_active());
+    try testing.expect(app.is_current(0));
+    try testing.expect(!app.is_active_session(0));
+    try testing.expect(!app.turn_running());
+    try testing.expect(app.turn_runs(0));
+    try testing.expectEqual(client_file.wire.SessionStatus.running, app.session_status(0));
+    try testing.expectEqual(client_file.wire.SessionStatus.idle, app.btw.status_of("s_main"));
+    try testing.expectEqual(sidebar.RowStatus.running, sidebar.row_status(&app, 0));
+    try testing.expectEqual(sidebar.RowStatus.idle, sidebar.btw_row_status(&app, 0));
+
+    // Topbar keeps Main's title and renders a distinct /btw owner crumb.
+    try testing.expectEqualStrings("Main work", app.header_title());
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("crumb_session") != null);
+    try testing.expect(ctx.find_tag("crumb_owner") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Main work\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"/btw\"") != null);
+
+    // Starting a turn in /btw marks /btw running without disturbing main.
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":1,\"type\":\"turn.started\"," ++
+            "\"data\":{\"id\":\"t_btw\",\"status\":\"running\"}}",
+    );
+    try testing.expect(app.turn_running());
+    try testing.expect(app.turn_runs(0));
+    try testing.expectEqual(sidebar.RowStatus.running, sidebar.row_status(&app, 0));
+    try testing.expectEqual(sidebar.RowStatus.running, sidebar.btw_row_status(&app, 0));
+
+    // Pressing Esc while focused in /btw sets only /btw's stopping_ms and asks .interrupt.
+    t.clock_ms = 200;
+    try t.press_key(.escape, .none);
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.interrupt, app.intent);
+    try testing.expect(app.active_stopping_ms() != null);
+    try testing.expect(app.btw.stopping_ms_of("b_side") != null);
+    try testing.expectEqual(@as(?u64, null), app.stopping_ms);
+
+    // Stopping the parent row via stop_turn(0) targets main (.stop_turn = 0), never /btw.
+    app.intent = .none;
+    app.stop_turn(0, 300);
+    try testing.expectEqual(Intent{ .stop_turn = 0 }, app.intent);
+    try testing.expect(app.btw.stopping_ms_of("b_side") != null);
+
+    // Wire-level Stop routing: .interrupt sends b_side; .stop_turn(0) sends s_main.
+    if (builtin.os.tag != .windows) {
+        const FakeHost = @import("link_test.zig").FakeHost;
+        const io = testing.io;
+        var fake: FakeHost = try .init(io);
+        defer fake.deinit(io);
+        var client: client_file.Client = try .init(gpa, io, .{
+            .name = "btw-stop-test",
+            .timeout_ms = 10_000,
+        });
+        defer client.deinit();
+        try client.connect(fake.path());
+        var peer = try fake.server.accept(io);
+        defer peer.close(io);
+        var writer = peer.writer(io, &.{});
+        try writer.interface.writeAll(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"cleared\":[],\"seq\":1}}\n" ++
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"seq\":2}}\n" ++
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"seq\":3}}\n",
+        );
+
+        var buf: [512]u8 = undefined;
+        var reader = peer.reader(io, &buf);
+
+        app.intent = .interrupt;
+        try link.perform(&app, &client, arena, .{ .id = "p_1" });
+        const req1 = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+        try testing.expect(std.mem.find(u8, req1, "\"method\":\"queue/clear\"") != null);
+        try testing.expect(std.mem.find(u8, req1, "\"session\":\"b_side\"") != null);
+        try testing.expect(std.mem.find(u8, req1, "\"session\":\"s_main\"") == null);
+        const req2 = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+        try testing.expect(std.mem.find(u8, req2, "\"method\":\"turn/interrupt\"") != null);
+        try testing.expect(std.mem.find(u8, req2, "\"session\":\"b_side\"") != null);
+        try testing.expect(std.mem.find(u8, req2, "\"session\":\"s_main\"") == null);
+
+        app.stop_turn(0, 400);
+        try link.perform(&app, &client, arena, .{ .id = "p_1" });
+        const req3 = (try reader.interface.takeDelimiter('\n')) orelse return error.NoRequest;
+        try testing.expect(std.mem.find(u8, req3, "\"method\":\"turn/interrupt\"") != null);
+        try testing.expect(std.mem.find(u8, req3, "\"session\":\"s_main\"") != null);
+        try testing.expect(std.mem.find(u8, req3, "\"session\":\"b_side\"") == null);
+    }
+
+    // Ending /btw's turn clears /btw's stopping_ms and marks /btw idle while main stays running.
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":2,\"type\":\"turn.completed\"," ++
+            "\"data\":{\"turn\":\"t_btw\",\"status\":\"completed\"}}",
+    );
+    try testing.expect(!app.turn_running());
+    try testing.expectEqual(@as(?u64, null), app.btw.stopping_ms_of("b_side"));
+    try testing.expectEqual(@as(?u64, null), app.active_stopping_ms());
+    try testing.expectEqual(sidebar.RowStatus.idle, sidebar.btw_row_status(&app, 0));
+    try testing.expectEqual(client_file.wire.SessionStatus.running, app.session_status(0));
+    try testing.expect(app.turn_runs(0));
+    try testing.expectEqual(sidebar.RowStatus.running, sidebar.row_status(&app, 0));
+}
+
+test "btw: sidebar row tracks own running, unread, failed status and switches cleanly" {
+    const sidebar = @import("sidebar.zig");
+    const Intent = @import("app.zig").Intent;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_main", .title = "Main work", .status = .idle }});
+    try app.set_current("s_main");
+    try app.btw.set("s_main", "b_side");
+
+    // Background /btw turn starts and completes while main is active and idle.
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":1,\"type\":\"turn.started\"," ++
+            "\"data\":{\"id\":\"t_1\",\"status\":\"running\"}}",
+    );
+    try testing.expectEqual(sidebar.RowStatus.idle, sidebar.row_status(&app, 0));
+    try testing.expectEqual(sidebar.RowStatus.running, sidebar.btw_row_status(&app, 0));
+
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":2,\"type\":\"turn.completed\"," ++
+            "\"data\":{\"turn\":\"t_1\",\"status\":\"completed\"}}",
+    );
+    try testing.expectEqual(sidebar.RowStatus.idle, sidebar.row_status(&app, 0));
+    try testing.expectEqual(sidebar.RowStatus.unread, sidebar.btw_row_status(&app, 0));
+
+    // Clicking /btw row asks to open /btw; clicking parent row while on /btw asks .btw_leave.
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "btw_row");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent{ .btw = .side }, app.intent);
+
+    // Switching to /btw clears unread; a failed agent message in /btw must not fail main.
+    app.intent = .none;
+    try app.set_current("b_side");
+    app.btw.set_unread("b_side", false);
+    try testing.expectEqual(sidebar.RowStatus.idle, sidebar.btw_row_status(&app, 0));
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":3,\"type\":\"item.completed\"," ++
+            "\"data\":{\"id\":\"i_err\",\"kind\":\"agent_message\",\"status\":\"failed\"," ++
+            "\"data\":{\"text\":\"\",\"error\":\"side failure\"}}}",
+    );
+    sidebar.sync_active_session_attention(&app);
+    try testing.expectEqual(sidebar.RowStatus.failed, sidebar.btw_row_status(&app, 0));
+    try testing.expectEqual(sidebar.RowStatus.idle, sidebar.row_status(&app, 0));
+    try testing.expect(!app.sessions.items[0].failed);
+
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "session_0");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.btw_leave, app.intent);
+}
+
+test "btw: closing active /btw preserves main subagents and stopping_ms" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const FakeHost = @import("link_test.zig").FakeHost;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_main", .title = "Main work", .status = .running }});
+    try app.set_current("s_main");
+    app.stopping_ms = 500;
+    try app.update_subagent(.{ .session = "w_1", .state = "running" });
+    app.open_subagent(0);
+    app.toggle_subagent_tab_pin(0);
+    app.activate_subagent_tab(null);
+
+    try app.btw.set("s_main", "b_side");
+    try app.set_current("b_side");
+    try testing.expect(app.btw_active());
+    try testing.expectEqual(@as(?u64, 500), app.stopping_ms);
+    try testing.expectEqual(@as(u32, 1), app.subagent_count());
+    try testing.expect(app.subagents.is_pinned(0));
+
+    var fake: FakeHost = try .init(io);
+    defer fake.deinit(io);
+    var client: client_file.Client = try .init(gpa, io, .{
+        .name = "btw-close-keep-root",
+        .timeout_ms = 10_000,
+    });
+    defer client.deinit();
+    try client.connect(fake.path());
+    var peer = try fake.server.accept(io);
+    defer peer.close(io);
+    client.served = .empty;
+    client.served.insert(.@"session/subscribe");
+    client.served.insert(.@"session/read");
+    client.served.insert(.@"session/close");
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"last_seq\":1,\"snapshot\":{" ++
+            "\"snapshot_seq\":1,\"session\":{\"id\":\"s_main\",\"status\":\"running\"," ++
+            "\"last_seq\":1},\"items\":[]," ++
+            "\"subagents\":[{\"session\":\"w_1\",\"state\":\"running\"}]}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"session\":{\"id\":\"s_main\"," ++
+            "\"status\":\"running\",\"last_seq\":1}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"closed\":true}}\n",
+    );
+
+    app.intent = .btw_close;
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
+
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqualStrings("s_main", app.current().?);
+    try testing.expectEqual(@as(?[]const u8, null), app.btw.side_of("s_main"));
+    try testing.expectEqual(@as(?u64, 500), app.stopping_ms);
+    try testing.expectEqual(@as(u32, 1), app.subagent_count());
+    try testing.expect(app.subagents.is_pinned(0));
+    try testing.expectEqual(@as(u32, 0), app.side.background.range("b_side").count);
+}
+
+test "btw: waiting jump, assoc popover, crumb Enter leave /btw and bg status clears waiting" {
+    const sidebar = @import("sidebar.zig");
+    const Intent = @import("app.zig").Intent;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.panels.sidebar_w = 340;
+    try app.set_sessions(&.{.{
+        .id = "s_main",
+        .title = "fix{issue=\"#123\"} PR #45",
+        .status = .running,
+    }});
+    try app.set_current("s_main");
+    try app.btw.set("s_main", "b_side");
+    try app.set_current("b_side");
+    try testing.expectEqual(@as(u32, 0), app.subagent_count());
+    try testing.expectEqual(@as(?u32, null), app.active_subagent_tab());
+
+    // Blocker 1: jumping to Main's waiting item leaves /btw even with no subagent tab open.
+    sidebar.jump_to_waiting_item(&app, .{ .session_index = 0 });
+    try testing.expectEqual(Intent.btw_leave, app.intent);
+    app.intent = .none;
+    sidebar.jump_to_waiting_item(&app, .{});
+    try testing.expectEqual(Intent.btw_leave, app.intent);
+    app.intent = .none;
+
+    // Blocker 2: keyboard Enter on row 0 (Main) in the crumb dropdown leaves /btw with 0 subagents.
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "crumb_owner");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.crumb_menu.anchor != .none);
+    try t.press_key(.enter, .none);
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.btw_leave, app.intent);
+    try testing.expect(app.crumb_menu.anchor == .none);
+    app.intent = .none;
+
+    // Blocker 3: clicking a parent association popover item while on /btw leaves /btw.
+    try t.move_to(ctx, "session_assoc_0");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("assoc_popover") != null);
+    try t.click_tag(ctx, "assoc_item_0");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(Intent.btw_leave, app.intent);
+    app.intent = .none;
+
+    // Polish: background /btw interrupted turn does not mark unread; exit clears stale waiting.
+    try app.set_current("s_main");
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":1,\"type\":\"turn.started\"," ++
+            "\"data\":{\"id\":\"t_1\",\"status\":\"running\"}}",
+    );
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":2,\"type\":\"request.opened\"," ++
+            "\"data\":{\"id\":\"r_1\"}}",
+    );
+    try testing.expect(app.btw.waiting_of("s_main"));
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":3,\"type\":\"turn.completed\"," ++
+            "\"data\":{\"turn\":\"t_1\",\"status\":\"interrupted\"}}",
+    );
+    try testing.expect(!app.btw.unread_of("s_main"));
+    try testing.expectEqual(sidebar.RowStatus.waiting, sidebar.btw_row_status(&app, 0));
+
+    _ = try apply_json_event(
+        &app,
+        arena,
+        "{\"session\":\"b_side\",\"seq\":4,\"type\":\"status.updated\"," ++
+            "\"data\":{\"busy\":false,\"x-ymir/exit\":{\"code\":1}}}",
+    );
+    try testing.expect(!app.btw.waiting_of("s_main"));
+    try testing.expect(app.btw.failed_of("s_main"));
+    try testing.expectEqual(sidebar.RowStatus.failed, sidebar.btw_row_status(&app, 0));
+}

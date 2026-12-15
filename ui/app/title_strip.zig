@@ -42,6 +42,7 @@ pub const Crumbs = struct {
     can_pick: bool,
     can_pick_project: bool = false,
     main_note: []const u8,
+    btw_active: bool = false,
     parent: ?crumb_menu.ParentInfo = null,
     project_entries: []const crumb_menu.ProjectEntry = &.{},
 };
@@ -77,8 +78,12 @@ pub fn draw(
         .h(.{ .fixed = sizes.title }).items_center()
         .bg(if (ctx.metrics.unit == .pixel) .title_bar else .none));
     const active = subagents.active;
+    const show_owner_crumb = subagents.count != 0 or crumbs.btw_active;
+    const owner_active = active != null or crumbs.btw_active;
     const subagent_label = if (active) |tab|
         subagents.session_id(subagents.index_at(tab))
+    else if (crumbs.btw_active)
+        "/btw"
     else
         "Main";
     const key = view_key.hash(.{ .title = .{
@@ -94,6 +99,7 @@ pub fn draw(
         .subagents = subagents.count != 0,
         .subagent = subagent_label,
         .subagent_active = active != null,
+        .btw_active = crumbs.btw_active,
         .menu_kind = @backingInt(menu.kind),
         .session_menu_open = crumbs.session_menu_open,
         .inset = ctx.title_inset,
@@ -137,7 +143,7 @@ pub fn draw(
             try separator(ctx, @src(), sizes, "crumb_sep_project");
         }
         drag.project = project_id;
-        const root_color: ColorToken = if (active != null) .muted else .strong;
+        const root_color: ColorToken = if (owner_active) .muted else .strong;
         const sess_open = menu.kind == .subagents and menu.anchor != .none and
             menu.anchor == menu.session;
         const session = try crumb_part(
@@ -153,9 +159,9 @@ pub fn draw(
         );
         if (session.fired() and crumbs.can_pick) menu.toggle(ctx, session.id, subagents);
         var subagent_id: ymui.Id = .none;
-        if (subagents.count != 0) {
+        if (show_owner_crumb) {
             try separator(ctx, @src(), sizes, "crumb_sep_session");
-            const color: ColorToken = if (active != null) .strong else .muted;
+            const color: ColorToken = if (owner_active) .strong else .muted;
             const pick = crumbs.can_pick;
             const work_open = menu.kind == .subagents and menu.anchor != .none and
                 menu.anchor == menu.subagent;
@@ -232,6 +238,7 @@ pub fn draw(
             subagents,
             crumbs.session,
             crumbs.main_note,
+            crumbs.btw_active,
             crumbs.parent,
             crumbs.project_entries,
             .{ .root = crumbs.project_root, .branch = crumbs.project_branch },

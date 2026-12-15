@@ -935,10 +935,23 @@ pub fn row_status(app: *const App, index: u32) RowStatus {
     return switch (entry.status) {
         .running => .running,
         .interrupted => .waiting,
-        .idle => if (entry.unread and !app.is_current(index)) .unread else .idle,
+        .idle => if (entry.unread and !app.is_active_session(index)) .unread else .idle,
     };
 }
 
+/// Live status of the `/btw` child row under `owner`, isolated from `owner`'s own status.
+pub fn btw_row_status(app: *const App, owner: u32) RowStatus {
+    const parent_id = app.session_id(owner);
+    if (app.btw.side_of(parent_id) == null) return .idle;
+    if (app.btw.failed_of(parent_id)) return .failed;
+    if (app.btw.waiting_of(parent_id)) return .waiting;
+    const side_active = app.is_current(owner) and app.btw_active();
+    return switch (app.btw.status_of(parent_id)) {
+        .running => .running,
+        .interrupted => .waiting,
+        .idle => if (app.btw.unread_of(parent_id) and !side_active) .unread else .idle,
+    };
+}
 /// Format why a waiting or failed session needs attention
 /// (row_reason, src/gui/app_sidebar.odin:163-177).
 pub fn row_reason(
@@ -1225,7 +1238,7 @@ pub fn row_title(app: *const App, index: u32, buffer: *[TEXT_BYTES_MAX]u8) []con
     }
     const title = app.session_title(index);
     if (title.len > 0) return title_prose(title, buffer);
-    if (app.is_current(index)) {
+    if (app.is_active_session(index)) {
         const prompt = app.first_user_prompt();
         if (prompt.len > 0) return new_title(prompt, buffer);
     }
@@ -2266,10 +2279,8 @@ pub fn jump_to_waiting_item(app: *App, item: WaitingItem) void {
             app.selected = idx;
             app.side.pending = null;
             if (app.is_current(idx)) {
-                if (app.active_subagent_tab() != null) {
-                    app.activate_subagent_tab(null);
-                    if (app.btw_active()) app.ask(.btw_leave);
-                }
+                if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
+                if (app.btw_active()) app.ask(.btw_leave);
             } else {
                 app.intent = .{ .open = idx };
             }
@@ -2277,10 +2288,8 @@ pub fn jump_to_waiting_item(app: *App, item: WaitingItem) void {
             return;
         }
     }
-    if (app.active_subagent_tab() != null) {
-        app.activate_subagent_tab(null);
-        if (app.btw_active()) app.ask(.btw_leave);
-    }
+    if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
+    if (app.btw_active()) app.ask(.btw_leave);
     app.focus = .composer;
 }
 
@@ -2335,7 +2344,7 @@ fn waiting_needs_sidebar_pill(app: *const App, list: *const WaitingList) bool {
         const only = list.slice()[0];
         if (only.subagent_index == null and (only.kind == .approval or only.kind == .ask_user)) {
             if (only.session_index) |idx| {
-                if (app.is_current(idx)) return false;
+                if (app.is_active_session(idx)) return false;
             }
         }
     }
@@ -2440,17 +2449,38 @@ fn draw_waiting_section(
 /// onto `App.sessions` so both the active row and background rows keep accurate attention lines
 /// (src/gui/app_sidebar.odin:163-177).
 pub fn sync_active_session_attention(app: *App) void {
+    const row_total = app.timeline.row_count();
+    if (app.btw_active()) {
+        const cur = app.current() orelse return;
+        var waiting = false;
+        var failed = app.agent_exited;
+        var last_agent: ?u32 = null;
+        for (0..row_total) |r| {
+            const row = app.timeline.row(@intCast(r));
+            switch (row.kind) {
+                .request => if (row.detail == .request and row.detail.request.answer == .open) {
+                    waiting = true;
+                },
+                .agent_message => last_agent = @intCast(r),
+                else => {},
+            }
+        }
+        if (last_agent) |agent_idx| {
+            failed = failed or app.timeline.row(agent_idx).state == .failed;
+        }
+        app.btw.set_attention(cur, waiting, failed);
+        return;
+    }
     const count = app.session_count();
     var current_index: ?u32 = null;
     for (0..count) |i| {
         const idx: u32 = @intCast(i);
-        if (app.is_current(idx)) {
+        if (app.is_active_session(idx)) {
             current_index = idx;
             break;
         }
     }
     const idx = current_index orelse return;
-    const row_total = app.timeline.row_count();
     if (row_total == 0) return;
 
     const entry = &app.sessions.items[idx];
@@ -2644,7 +2674,11 @@ fn draw_assoc_popover_post(app: *App, ctx: *Context) Error!bool {
                 }
             } else if (pop.owner < app.session_count()) {
                 app.selected = pop.owner;
-                if (!app.is_current(pop.owner)) app.intent = .{ .open = pop.owner };
+                if (!app.is_current(pop.owner)) {
+                    app.intent = .{ .open = pop.owner };
+                } else if (app.btw_active()) {
+                    app.ask(.btw_leave);
+                }
             }
             app.focus = .composer;
         }
@@ -3728,7 +3762,11 @@ fn draw_session(
             } else if (assoc.count() > 0) {
                 app.side.last_activated_assoc = assoc.items[0];
                 app.selected = index;
-                if (!app.is_current(index)) app.intent = .{ .open = index };
+                if (!app.is_current(index)) {
+                    app.intent = .{ .open = index };
+                } else if (app.btw_active()) {
+                    app.ask(.btw_leave);
+                }
                 app.focus = .composer;
             }
             ctx.refresh(@src());
@@ -3758,8 +3796,10 @@ fn draw_session(
     if (hit.clicked and !renaming and !assoc_chip_hit.clicked) {
         app.selected = index;
         app.side.pending = null;
-        if (app.is_current(index) and app.active_subagent_tab() != null) {
-            app.activate_subagent_tab(null);
+        if (app.is_current(index) and
+            (app.active_subagent_tab() != null or app.btw_active()))
+        {
+            if (app.active_subagent_tab() != null) app.activate_subagent_tab(null);
             if (app.btw_active()) app.ask(.btw_leave);
             ctx.refresh(@src());
         } else app.intent = .{ .open = index };
@@ -3769,7 +3809,7 @@ fn draw_session(
     const cursor = index == app.selected and frame.focused;
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
-    const selected = current and app.active_subagent_tab() == null;
+    const selected = current and app.active_subagent_tab() == null and !app.btw_active();
     const look: kit.SideRow.Look = .{
         .height = sizes.row + (if (session.has_reason) sizes.reason else 0),
         .hot = hit.hovered,
@@ -4792,12 +4832,18 @@ fn draw_btw(
         app.focus = .composer;
         ctx.refresh(@src());
     }
-    const color = status_color(row_status(app, owner));
-    const ink: ColorToken = if (hit.hovered) .strong else .muted;
+    const btw_selected = !btw.oracle and app.is_current(owner) and app.btw_active() and
+        app.active_subagent_tab() == null;
+    const color = status_color(btw_row_status(app, owner));
+    const ink: ColorToken = if (hit.hovered or btw_selected) .strong else .muted;
     const indent = sizes.subagent_left + if (card) sizes.card_indent else 0;
     var tree = elements.open(ctx);
     defer tree.close();
-    const look: kit.SideRow.Look = .{ .height = sizes.row, .hot = hit.hovered };
+    const look: kit.SideRow.Look = .{
+        .height = sizes.row,
+        .hot = hit.hovered,
+        .selected = btw_selected,
+    };
     var line = try tree.begin(ctx, kit.SideRow.new(id, hit, look)
         .tag(if (btw.oracle) "oracle_row" else "btw_row").semantic(.button).overflow_x_hidden());
     var btw_buf: [6 + @import("Btw.zig").ASKED_BYTES_MAX]u8 = undefined;

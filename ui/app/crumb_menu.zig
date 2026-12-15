@@ -144,6 +144,7 @@ pub const Menu = struct {
         menu: *Menu,
         ctx: *Context,
         subagent_count: u32,
+        btw_active: bool,
         parent: ?ParentInfo,
         project_entries: []const ProjectEntry,
     ) ?Choice {
@@ -178,7 +179,9 @@ pub const Menu = struct {
                         .enter => switch (menu.kind) {
                             .none => {},
                             .subagents => {
-                                if (subagent_count != 0 or (parent != null and menu.cursor > 0)) {
+                                if (subagent_count != 0 or btw_active or
+                                    (parent != null and menu.cursor > 0))
+                                {
                                     return menu.pick_subagent(
                                         ctx,
                                         menu.cursor,
@@ -223,13 +226,22 @@ pub const Menu = struct {
         subagents: *const Tabs,
         session: []const u8,
         main_note: []const u8,
+        btw_active: bool,
         parent: ?ParentInfo,
         project_entries: []const ProjectEntry,
         project_info: ProjectInfo,
     ) Error!?Choice {
         return switch (menu.kind) {
             .none => null,
-            .subagents => menu.draw_subagents(ctx, sizes, subagents, session, main_note, parent),
+            .subagents => menu.draw_subagents(
+                ctx,
+                sizes,
+                subagents,
+                session,
+                main_note,
+                btw_active,
+                parent,
+            ),
             .project => menu.draw_project(ctx, sizes, project_entries, project_info),
         };
     }
@@ -242,6 +254,7 @@ pub const Menu = struct {
         subagents: *const Tabs,
         session: []const u8,
         main_note: []const u8,
+        btw_active: bool,
         parent: ?ParentInfo,
     ) Error!?Choice {
         const anchor = ctx.box_of(menu.anchor) orelse return null;
@@ -282,7 +295,12 @@ pub const Menu = struct {
         const visible: u32 = @intFromFloat(@min(ROWS_VISIBLE_MAX, fit));
         const subagent_cursor = @min(menu.cursor, count - 1);
         const first = subagent_cursor -| (visible - 1);
-        const active = if (subagents.active) |tab| subagents.index_at(tab) + 1 else 0;
+        const active: ?u32 = if (subagents.active) |tab|
+            subagents.index_at(tab) + 1
+        else if (btw_active)
+            null
+        else
+            0;
         for (first..@min(count, first + visible)) |i| {
             const row: u32 = @intCast(i);
             const main = row == 0;
@@ -291,7 +309,7 @@ pub const Menu = struct {
             const id = try ctx.make_id(@src(), key);
             const hit = try ymui.element.interact(ctx, @src(), id, .{
                 .tab = null,
-                .disabled = subagents.count == 0,
+                .disabled = subagents.count == 0 and !btw_active,
             });
             // Row tags use the same durable identity as the interaction, not the list offset.
             var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
@@ -309,7 +327,7 @@ pub const Menu = struct {
                     .hot = hit.hovered,
                     .keyed = row == menu.cursor,
                 }).with_id(id).tag(tag);
-                if (row == active) line = line.child(check_icon());
+                if (active != null and row == active.?) line = line.child(check_icon());
                 line = line.child(elements.text(name).whitespace_nowrap());
                 if (main) line = line.child(elements.text(session).whitespace_nowrap());
                 try tree.lower(ctx, line.child(elements.text(note).text_color(.muted)
