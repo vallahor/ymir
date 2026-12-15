@@ -1394,6 +1394,7 @@ fn keep_left(app: *App, client: *Client, before: []const u8) Error!void {
 fn kept_subscribed(app: *App, id: []const u8, keep: u32) bool {
     if (app.queues.slot_for(id)) |slot| if (slot.watching) return true;
     if (app.side.background.has_live(id)) return true;
+    if (app.btw.is_side(id) and app.btw.status_of(app.btw.parent_of(id)) == .running) return true;
     const at = app.view_index(id) orelse return false;
     return at < keep;
 }
@@ -3303,14 +3304,17 @@ fn interrupt(app: *App, client: *Client, arena: Allocator) Error!void {
     }
     if (app.turn_running()) try queue_link.clear(app, client, arena);
     _ = client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| switch (err) {
-        error.Remote => return app.composer.refused(&client.last_error),
+        error.Remote => {
+            app.clear_stopping_ms(session);
+            return app.composer.refused(&client.last_error);
+        },
         else => |other| return other,
     };
 }
 
 fn stop_turn_at(app: *App, client: *Client, arena: Allocator, index: u32) Error!void {
     if (index >= app.session_count()) return;
-    if (app.is_current(index)) return interrupt(app, client, arena);
+    if (app.is_active_session(index)) return interrupt(app, client, arena);
     const session = try arena.dupe(u8, app.session_id(index));
     _ = client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| switch (err) {
         error.Remote => return app.composer.refused(&client.last_error),
@@ -5225,6 +5229,8 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             app.prompt_wait = false;
             app.clear_wait = false;
             app.timeline.turn_status = .failed;
+            app.set_status(id, .interrupted);
+            if (app.btw.is_side(id)) app.btw.set_attention(id, false, true);
             if (app.local_queue()) |q| q.due = false;
             var exit_buf: [256]u8 = undefined;
             const exit_msg = App.ymir_exit_text(
@@ -5303,7 +5309,9 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     // A stop the user asked for adds the notice "Interrupted" under the kept text: no toast
     // (src/agent/adapter.odin:487: an aborted message gets no message error notice).
-    if (change == .applied and event.type == .@"item.completed" and app.stopping_ms == null) {
+    if (change == .applied and event.type == .@"item.completed" and
+        app.active_stopping_ms() == null)
+    {
         if (app.toasts.live_ms) |now| {
             if (event.item) |item| {
                 if (app.timeline.find(item)) |at| {
@@ -5401,6 +5409,7 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
             const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
                 return .ignored;
             if (data.title) |title| app.set_session_title(event.session, title);
+            if (data.status) |status| app.set_status(event.session, status);
         },
         .@"subagent.updated" => {
             const data = decode(wire.SubagentUpdatedData, scratch, event.data) orelse
@@ -5414,10 +5423,26 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
         },
         .@"turn.completed" => {
             q.due = true;
-            app.set_status(event.session, .idle);
-            if (decode(wire.TurnCompletedData, scratch, event.data)) |data| {
-                app.observe_turn_usage(event.session, data.usage);
+            const data = decode(wire.TurnCompletedData, scratch, event.data);
+            const done_status: wire.SessionStatus = if (data != null and
+                data.?.status == .interrupted) .interrupted else .idle;
+            app.set_status(event.session, done_status);
+            if (app.btw.is_side(event.session)) {
+                if (data != null and data.?.status == .failed) {
+                    app.btw.set_failed(event.session, true);
+                } else {
+                    app.btw.set_unread(event.session, true);
+                }
             }
+            if (data) |completed| {
+                app.observe_turn_usage(event.session, completed.usage);
+            }
+        },
+        .@"request.opened" => {
+            if (app.btw.is_side(event.session)) app.btw.set_waiting(event.session, true);
+        },
+        .@"request.resolved" => {
+            if (app.btw.is_side(event.session)) app.btw.set_waiting(event.session, false);
         },
         .@"item.started", .@"item.completed" => {
             const item = event.item orelse return .ignored;
@@ -5433,6 +5458,7 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
             q.awaiting_steer = false;
             q.due = false;
             app.set_status(event.session, .interrupted);
+            if (app.btw.is_side(event.session)) app.btw.set_failed(event.session, true);
             var exit_buf: [256]u8 = undefined;
             const exit_msg = App.ymir_exit_text(
                 &exit_buf,
@@ -5467,17 +5493,40 @@ fn apply_background(app: *App, scratch: Allocator, event: wire.Event) Error!Chan
     const warm_changed = app.warm_sessions.apply_live_event(scratch, event);
     switch (event.type) {
         .@"turn.started" => app.set_status(event.session, .running),
-        .@"turn.completed" => app.set_status(event.session, .idle),
+        .@"turn.completed" => {
+            const data = decode(wire.TurnCompletedData, scratch, event.data);
+            const done_status: wire.SessionStatus = if (data != null and
+                data.?.status == .interrupted) .interrupted else .idle;
+            app.set_status(event.session, done_status);
+            if (app.btw.is_side(event.session)) {
+                if (data != null and data.?.status == .failed) {
+                    app.btw.set_failed(event.session, true);
+                } else {
+                    app.btw.set_unread(event.session, true);
+                }
+            }
+        },
+        .@"request.opened" => {
+            if (!app.btw.is_side(event.session)) return if (warm_changed) .applied else .ignored;
+            app.btw.set_waiting(event.session, true);
+        },
+        .@"request.resolved" => {
+            if (!app.btw.is_side(event.session)) return if (warm_changed) .applied else .ignored;
+            app.btw.set_waiting(event.session, false);
+        },
         .@"session.updated" => {
             const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
                 return .ignored;
-            app.set_session_title(event.session, data.title orelse return .ignored);
+            if (data.title) |title| app.set_session_title(event.session, title);
+            if (data.status) |status| app.set_status(event.session, status);
+            if (data.title == null and data.status == null) return .ignored;
         },
         .@"status.updated" => {
             const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse
                 return .ignored;
             if (status.busy or status.@"x-ymir/exit" == null) return .ignored;
             app.set_status(event.session, .interrupted);
+            if (app.btw.is_side(event.session)) app.btw.set_failed(event.session, true);
         },
         .@"subagent.updated" => {
             const owner = app.btw.parent_of(event.session);
@@ -6914,8 +6963,8 @@ test "link: a read pass reads 256 messages, then more until its time budget" {
 // (src/gui/main.odin:1216 asks again after each settled run).
 fn refresh_stats(app: *App, client: *Client, id: []const u8) Error!void {
     if (!client.serves(.@"session/stats")) return;
-    const index = app.find_session(id) orelse return;
-    if (!app.is_current(index)) return;
+    const cur = app.current() orelse return;
+    if (!std.mem.eql(u8, cur, id)) return;
     if (client.has_async_tag(.session_stats, id)) return;
     _ = client.begin_async(
         .session_stats,

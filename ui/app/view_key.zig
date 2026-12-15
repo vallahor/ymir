@@ -14,6 +14,7 @@ pub const Title = struct {
     subagents: bool,
     subagent: []const u8,
     subagent_active: bool,
+    btw_active: bool = false,
     menu_kind: u8 = 0,
     session_menu_open: bool = false,
     inset: f32 = 0,
