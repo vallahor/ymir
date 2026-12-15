@@ -447,7 +447,8 @@ pub fn defs_from_tree(
 ) Allocator.Error!?[]const Def {
     if (source.vtable != &VTABLE) return source.defs(arena, path, data);
     const owner: *TreeFinder = @ptrCast(@alignCast(source.context));
-    const grammar = owner.grammar_of(path) orelse return owner.line.finder().defs(arena, path, data);
+    const grammar = owner.grammar_of(path) orelse
+        return owner.line.finder().defs(arena, path, data);
     if (grammar.language != language or data.len > SOURCE_BYTES_MAX) {
         return defs_entry(owner, arena, path, data);
     }
