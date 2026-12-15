@@ -63,6 +63,11 @@ pub const route = struct {
             "subagent.status{id=..., activity=true|brief=true}.",
     });
 
+    pub const DB_UNIFIED =
+        "db{} is unified into query{}. Use query{db=..., sql=...} or " ++
+        "query{db=..., schema=true} (for Ymir data use " ++
+        "query{from=\"backlog\"|\"lessons\"|\"plans\"|...}).";
+
     pub const SUBAGENT_STARTS_NOTHING =
         "a subagent starts nothing. Ask your parent: msg{call=true, text=...}.";
     pub const CONSULTANT_STARTS_NOTHING = "start refused: a consultant starts no subagents";

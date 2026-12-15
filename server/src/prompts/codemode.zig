@@ -276,8 +276,8 @@ const SHELL_AND_LUA_PRE =
     "\"commits\"|\"diff\"|\"blame\",...}, git{}; stat/df -> stat{path=\"src/a.c\"} " ++
     "({exists,kind,size,is_dir,is_file}), disk{dir?, floor?} (raises below floor), " ++
     "disk_free{path?}; " ++
-    "sqlite3 -> db{name=\"session\"|\"project\"|\"ymir\",schema=true|sql=...} or " ++
-    "query{db=\"F\",from=\"sqlite_master\"|\"...\"}; " ++
+    "sqlite3 -> query{db=\"session\"|\"project\"|\"ymir\"|\"F\"," ++
+    "schema=true|sql=...|from=\"...\"}; " ++
     "transcript{id=\"ID\", last?, grep?, role?, tool?}.\n" ++
     "  Logs/procs: read{path=\"run.log\",tail=30,match=\"ERROR\"}; " ++
     "wait_for{path=\"run.log\",match=\"EXIT\",seconds=120}; procs{match=\"X\",regex?}.\n" ++
@@ -313,12 +313,12 @@ const HELPERS_RW =
     "disk_free, remove{caches?={\".zig-cache\",\"zig-out\"}, dir?} " ++
     "(build cache folders only, never other files), " ++
     "check, claim (parallel lanes only), search, stacks, wait_for, procs, changes, " ++
-    "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
+    "me(), parent(), siblings(), transcript{id, last?, grep?}.";
 const HELPERS_RO =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, run, git, " ++
     "http, help, continue, resume, pick, lines(path), stat, disk, " ++
     "disk_free, check, search, stacks, wait_for, procs, changes, " ++
-    "me(), parent(), siblings(), db, transcript{id, last?, grep?}.";
+    "me(), parent(), siblings(), transcript{id, last?, grep?}.";
 pub const HEAD_SEARCH =
     SEARCH_PRE ++ "read/edit" ++ SEARCH_POST ++ COMBOS_WRITE_1 ++ COMBOS_MID ++
     COMBOS_WRITE_2 ++ SHELL_AND_LUA_PRE ++ BULK_LINE ++ LUA_BLOCK ++ HELPERS_RW;
@@ -335,9 +335,9 @@ const SEARCH_LEAN_POST =
     "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / " ++
     "git.<verb>{dir?, flags?, ...} (status, diff, log, show, add, commit, push, pull, fetch, " ++
     "switch, branch, stash, restore, reset; git.log{limit=N}, signature(\"git\")); " ++
-    "db{name=\"session\"|\"project\"|\"ymir\", " ++
+    "query{db=\"session\"|\"project\"|\"ymir\"|\"app.db\", " ++
     "schema=true|sql=...} (raw SQLite; call schema=true before writing SQL, never guess " ++
-    "table/column names; prefer query{} for Ymir state); " ++
+    "table/column names; prefer query{from=...} for Ymir state); " ++
     "lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
     "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
     "{ok,exit,state,text,tail,ms,job} stays ONLY for builds, tests, and project scripts; " ++
@@ -515,7 +515,10 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
         "for l, n in lines(\"run.log\") do if l:find(\"ERR\", 1, true) then print(n, l) end end",
     },
     .{ "re", "local m = re.find(line, [=[fn (\\w+)]=]); if m then print(m) end" },
-    .{ "db", "text(db{name=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})" },
+    .{
+        "query",
+        "text(query{db=\"app.db\", sql=\"SELECT * FROM items LIMIT 10\"})",
+    },
     .{
         "done",
         "done{status=\"pass\", summary=\"verified\", checks={{cmd=\"zig build check\", exit=0}}}",
@@ -594,7 +597,7 @@ pub const DIRECT_INTRO =
     "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; " ++
     "emit via text()/print()/return).\n" ++
     "Reads parallelize; effects run in order, stop on error, never roll back. " ++
-    "Minimize turns: 1 call per known edit, <=2 for multi-file.";
+    "1 call/known edit, <=2 multi-file.";
 
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
@@ -623,8 +626,9 @@ pub const DIRECT_CORE_EDIT =
     "- grep{pattern|patterns,path?,glob?,regex?=true,context?,body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
-    "\"lessons\",path?,where?,limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
-    "- edit: edit{path,lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\"," ++
+    "\"lessons\",db?,sql?,schema?,path?,where?,limit?} -> " ++
+    "{rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "- edit{path,lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\"," ++
     "replace|before|after,edits?,seen?,force?} OR " ++
     "edit{path|glob|qid,steps={{find,with,regex?}},expect=N}\n" ++
     "- write{path,content}\n" ++
@@ -638,7 +642,8 @@ pub const DIRECT_CORE_EDIT =
     "(builds/scripts; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep/py/node/rb/pl)\n" ++
     "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); " ++
     "non-nil text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; text(r)/`.. r`). " ++
-    "Tables: read/grep/query/git/check/tests/run; non-table: wait->str|nil,why; skill->str. " ++
+    "Tables: read/grep/query/git/check/tests/run; wait->str|nil,why; " ++
+    "skill->str (bare wait/plan/backlog/msg emit). " ++
     "Raw [=[...]=] ([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
@@ -647,7 +652,8 @@ pub const DIRECT_CORE_RO =
     "- grep{pattern|patterns,path?,glob?,regex?=true,context?,body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
-    "\"lessons\",path?,where?,limit?} -> {rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "\"lessons\",db?,sql?,schema?,path?,where?,limit?} -> " ++
+    "{rows,count,qid,text} (files: depth=1 lists dir)\n" ++
     "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
     "log{limit?,grep?,range?,paths?,files?}, show{spec?|rev?,path?}, branch\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
@@ -656,10 +662,11 @@ pub const DIRECT_CORE_RO =
     "(builds/scripts; no git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep/py/node/rb/pl)\n" ++
     "Lua: .. auto-converts bool/num/table/nil (never ++/+/tostring); " ++
     "non-nil text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`; text(r)/`.. r`). " ++
-    "Tables: read/grep/query/git/check/tests/run; non-table: wait->str|nil,why; skill->str. " ++
+    "Tables: read/grep/query/git/check/tests/run; wait->str|nil,why; " ++
+    "skill->str (bare wait/plan/backlog/msg emit). " ++
     "Raw [=[...]=] ([==[...]==] if ]=]/[=[; no [[...]] on ]]).";
 pub const DIRECT_JIT =
-    "\nMore: stat{path}, procs{match?}, disk_free{path?}, db{name,sql|schema}; " ++
+    "\nMore: stat{path}, procs{match?}, disk_free{path?}; " ++
     "help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation: subagent.code|fix|investigate|design|docs{task,accept={...},query|query_skip}" ++

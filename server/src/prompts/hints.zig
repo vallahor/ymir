@@ -152,7 +152,7 @@ pub const codemode = struct {
             "raises if a path is busy; call claim{paths={...}} directly.",
         .db_planner_entities = "backlog, requests, and lessons live in " ++
             "query{from=\"backlog\"|\"requests\"|\"lessons\"}, not SQLite " ++
-            "db{name=\"planner\"} tables.",
+            "query{db=\"planner\"} tables.",
     });
     pub const SPLIT_HINT =
         "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or " ++

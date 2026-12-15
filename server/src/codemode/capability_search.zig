@@ -525,14 +525,15 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "caches", "dir" },
     },
     .{
-        .name = "db",
+        .name = "query",
         .kind = .builtin,
-        .summary = "Run one read-only SQL SELECT or schema=true on a SQLite DB (prefer " ++
-            "query{from=...} for Ymir sessions/runs/events/messages/plans/backlog).",
-        .signature = "db{name?, sql?, args?, limit?, schema?, project?}",
-        .example = "text(db{name=\"app.db\", schema=true})",
+        .summary = "Run one read-only SQL SELECT or schema=true on a SQLite DB via " ++
+            "query{db=..., schema=true|sql=...} (prefer query{from=...} for Ymir " ++
+            "sessions/runs/events/messages/plans/backlog).",
+        .signature = "query{db, sql?, args?, limit?, schema?, project?}",
+        .example = "text(query{db=\"app.db\", schema=true})",
         .tags = &.{ "db", "sqlite", "sql", "select", "schema" },
-        .args = &.{ "name", "sql", "args", "limit", "schema", "project" },
+        .args = &.{ "db", "sql", "args", "limit", "schema", "project" },
     },
     .{
         .name = "pick",

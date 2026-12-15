@@ -20,7 +20,7 @@ const hint_module = @import("hint.zig");
 const regex_call = @import("../regex/call.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const route = @import("../subagent/route.zig");
-
+const coord_prompts = @import("../prompts/coordination.zig");
 /// Metatable key on `ev.globals` holding the set of codemode built-in/plugin helper names
 /// eligible for unambiguous case/punctuation-tolerant dispatch.
 pub const DISPATCH_TARGETS_KEY = "__dispatch_targets";
@@ -394,6 +394,12 @@ fn call_problem(
         if (defined.has(name)) return null;
         const existing = value.raw_get_str(reach.objects, reach.globals, name);
         if (existing.kind != .nil and existing.kind != .table) return null;
+        if (existing.kind == .nil and std.mem.eql(u8, name, "db")) {
+            return try arena.print(
+                "[string \"codemode\"]:{d}: {s}",
+                .{ node.line, coord_prompts.route.DB_UNIFIED },
+            );
+        }
         if (route.RemovedCall.parse_global(name)) |removed| {
             return try arena.print(
                 "[string \"codemode\"]:{d}: {s}",
@@ -438,6 +444,14 @@ fn call_problem(
         if (table.kind == .global) {
             const gname = tree.name_text(table.name);
             const field = tree.str_text(@intCast(callee.v));
+            if (std.mem.eql(u8, gname, "db") and !defined.has("db")) {
+                if (value.raw_get_str(reach.objects, reach.globals, "db").kind == .nil) {
+                    return try arena.print(
+                        "[string \"codemode\"]:{d}: {s}",
+                        .{ node.line, coord_prompts.route.DB_UNIFIED },
+                    );
+                }
+            }
             if (std.mem.eql(u8, gname, "subagent") and !defined.has("subagent")) {
                 if (route.RemovedCall.parse_subagent_field(field)) |removed| {
                     return try arena.print(
@@ -764,11 +778,11 @@ fn test_check_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]
     const globals = try value.new_table(&objects, arena, 0, .none);
     const dummy = value.bool_value(true);
     for ([_][]const u8{
-        "run",       "read",     "grep",     "query",    "tests",      "git",
-        "edit",      "write",    "http",     "db",       "transcript", "help",
-        "signature", "contract", "skill",    "lessons",  "lesson",     "ask_user",
-        "msg",       "wait",     "subagent", "workflow", "check",      "pcall",
-        "xpcall",    "text",     "f",
+        "run",      "read",     "grep",     "query",      "tests",    "git",
+        "edit",     "write",    "http",     "transcript", "help",     "signature",
+        "contract", "skill",    "lessons",  "lesson",     "ask_user", "msg",
+        "wait",     "subagent", "workflow", "check",      "pcall",    "xpcall",
+        "text",     "f",
     }) |name| {
         try value.raw_set_str(&objects, arena, globals, name, dummy);
     }
@@ -891,13 +905,12 @@ test "codemode name_check: function indexing, non-callable tables, and missing f
     try value.raw_set_str(&objects, arena, wf_tbl, "run", dummy_fn);
     try value.raw_set_str(&objects, arena, globals, "workflow", value.table_value(wf_tbl));
     // Callable namespace table: `db` with `__call` and `query`
-    const db_tbl = try value.new_table(&objects, arena, 0, .none);
-    const db_mt = try value.new_table(&objects, arena, 0, .none);
-    try value.raw_set_str(&objects, arena, db_mt, "__call", dummy_fn);
-    objects.tables.items(.mt)[@backingInt(db_tbl)] = db_mt;
-    try value.raw_set_str(&objects, arena, db_tbl, "query", dummy_fn);
-    try value.raw_set_str(&objects, arena, globals, "db", value.table_value(db_tbl));
-
+    const http_tbl = try value.new_table(&objects, arena, 0, .none);
+    const http_mt = try value.new_table(&objects, arena, 0, .none);
+    try value.raw_set_str(&objects, arena, http_mt, "__call", dummy_fn);
+    objects.tables.items(.mt)[@backingInt(http_tbl)] = http_mt;
+    try value.raw_set_str(&objects, arena, http_tbl, "get", dummy_fn);
+    try value.raw_set_str(&objects, arena, globals, "http", value.table_value(http_tbl));
     // Indexing a built-in function fails pre-run.
     try testing.expect(try parser.parse("read.file{path='a.zig'}", .{}));
     const e1 = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
@@ -918,13 +931,19 @@ test "codemode name_check: function indexing, non-callable tables, and missing f
     try testing.expect(std.mem.find(u8, e3, "attempt to call a nil value (field 'bogus')") != null);
     try testing.expect(std.mem.find(u8, e3, "available: start, run") != null);
 
-    // Callable table (`db{}` and `db.query{}`) and valid verb (`workflow.start{}`) pass.
-    try testing.expect(try parser.parse("db{}; db.query{}; workflow.start{}", .{}));
+    // Callable table (`http{}` and `http.get{}`) and valid verb (`workflow.start{}`) pass.
+    try testing.expect(try parser.parse("http{}; http.get{}; workflow.start{}", .{}));
     try testing.expectEqual(
         @as(?[]const u8, null),
         try check(arena, &parser.ast, &objects, globals, &.{}),
     );
-
+    // Removed `db{}` and `db.query{}` refuse pre-run with the unified query{} redirect.
+    try testing.expect(try parser.parse("db{sql='SELECT 1'}", .{}));
+    const e_db = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
+    try testing.expect(std.mem.find(u8, e_db, "db{} is unified into query{}") != null);
+    try testing.expect(try parser.parse("db.query{sql='SELECT 1'}", .{}));
+    const e_dbq = (try check(arena, &parser.ast, &objects, globals, &.{})).?;
+    try testing.expect(std.mem.find(u8, e_dbq, "db{} is unified into query{}") != null);
     // Script-mutated table field (`workflow.custom = ...; workflow.custom()`) is not refused.
     try testing.expect(
         try parser.parse("workflow.custom = function() end; workflow.custom()", .{}),

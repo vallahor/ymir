@@ -1898,10 +1898,9 @@ test "codemode helpers: fmt, signature and contract" {
             ,
         },
         .{
-            .source = "return tostring(contract('db'))",
-            .text = "db args (helper check; required: unknown): " ++
-                "{name, sql, args, limit, schema, project}\n" ++
-                "db returns: unknown (signature(\"db\") describes it)",
+            .source = "local vs = contract('query').args.variants " ++
+                "local r = vs[#vs].required return tostring(r == nil or r == json.null)",
+            .text = "true",
         },
         .{
             .source = "return select(2, pcall(signature, 5))",
@@ -2455,7 +2454,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "me",
         "parent",
         "siblings",
-        "db",
         "transcript",
         "claim",
         "decision",
@@ -2479,7 +2477,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         // Valid requests reach the binding, not the missing-field checks.
         const helper = helpers.helper_of(name).?;
         const args = switch (helper) {
-            .db => "{schema=true}",
             .query => "{from='runs'}",
             .decision => "{what='x',why='x',evidence='x'}",
             .done => "{status='pass'}",

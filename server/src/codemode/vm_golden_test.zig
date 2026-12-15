@@ -1196,9 +1196,9 @@ test "codemode vm_golden: mail a wait took joins the result when the output does
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Taken and dropped: the result shows it under its head.
+    // Bare wait{mail=true} auto-outputs mail cleanly in place of "(no output)".
     try testing.expectEqualStrings(
-        "(no output)\n\n[mail this script took and did not show]\n\nmail #9 from w2: the answer",
+        "mail #9 from w2: the answer",
         try run_desk(arena, "wait{mail = true, call = 9}"),
     );
     // Shown by the script: no note.

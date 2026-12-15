@@ -101,7 +101,6 @@ pub const COORDINATION = [_]Helper{
     .me,
     .parent,
     .siblings,
-    .db,
     .transcript,
     .claim,
     .decision,
@@ -399,22 +398,22 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .query = .{
         .fields = &.{
-            "from",       "db",       "path",     "paths",     "files",
-            "glob",       "lang",     "where",    "select",    "group",
-            "agg",        "having",   "order",    "limit",     "offset",
-            "count",      "format",   "by",       "value",     "slice",
-            "full",       "with",     "continue", "cursor",    "recall",
-            "queries",    "id",       "match",    "pattern",   "inside",
-            "not_inside", "contains", "literal",  "captures",  "of",
-            "project",    "partial",  "rev",      "range",     "base",
-            "staged",     "window",   "symbol",   "from_line", "to_line",
-            "callee",     "tail",     "to",       "pipe",      "on",
-            "keep",
+            "from",     "db",        "sql",     "schema",     "args",
+            "path",     "paths",     "files",   "glob",       "lang",
+            "where",    "select",    "group",   "agg",        "having",
+            "order",    "limit",     "offset",  "count",      "format",
+            "by",       "value",     "slice",   "full",       "with",
+            "continue", "cursor",    "recall",  "queries",    "id",
+            "match",    "pattern",   "inside",  "not_inside", "contains",
+            "literal",  "captures",  "of",      "project",    "partial",
+            "rev",      "range",     "base",    "staged",     "window",
+            "symbol",   "from_line", "to_line", "callee",     "tail",
+            "to",       "pipe",      "on",      "keep",
         },
         .aliases = @typeInfo(query_sql.TopAlias).@"enum".field_names,
-        .usage = "query{from|continue|recall|queries, db?, path?, where?, " ++
-            "select?, agg?, group?, limit?}",
-        .returns = "{rows, count, more, qid, text}",
+        .usage = "query{from|continue|recall|queries, db?, schema?, sql?, args?, " ++
+            "path?, where?, select?, agg?, group?, limit?}",
+        .returns = "{rows, count, more, qid?, columns?, text}",
     },
     .changes = .{
         .fields = &.{ "since", "limit" },
@@ -1263,10 +1262,16 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
         .msg => &.{.{ .field = "text" }},
         .query => if (get(ev, t, "continue").kind != .nil or
             get(ev, t, "recall").kind != .nil or
-            get(ev, t, "queries").kind != .nil)
+            get(ev, t, "queries").kind != .nil or
+            (get(ev, t, "db").kind != .nil and
+                (value.truthy(get(ev, t, "schema")) or get(ev, t, "sql").kind != .nil)))
             &.{}
         else
-            &.{.{ .field = "from", .choice = "entity/table/qid, or continue=/recall=/queries=" }},
+            &.{.{
+                .field = "from",
+                .choice = "entity/table/qid, db=... with schema=true/sql=..., " ++
+                    "or continue=/recall=/queries=",
+            }},
         .done => &.{.{ .field = "status" }},
         // schema=true lists the tables and needs no query.
         .db => if (value.truthy(get(ev, t, "schema")))

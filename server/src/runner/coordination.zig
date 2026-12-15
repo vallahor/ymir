@@ -9940,7 +9940,8 @@ test "runner coordination: db deadline and steer" {
     // Lesson 106: use a shorter deadline so it stops the query before the per-call work limit.
     options.timeout_ms = 100;
     const slow = "local n = 0\nwhile true do\n  text(\"call \" .. n)\n" ++
-        "  pcall(db, {sql=\"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c " ++
+        "  pcall(query, {db=\"project\", " ++
+        "sql=\"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c " ++
         "WHERE x < 100000000) SELECT count(*) AS n FROM c\"})\n  n = n + 1\nend";
     const started = std.Io.Timestamp.now(io, .awake);
     const timed = try codemode.run(gpa, arena, tools_catalog, slow, options);
@@ -9960,7 +9961,7 @@ test "runner coordination: db deadline and steer" {
         gpa,
         arena,
         tools_catalog,
-        "text(\"before\")\nwhile true do db{sql=\"SELECT 1\"} end",
+        "text(\"before\")\nwhile true do query{db=\"project\", sql=\"SELECT 1\"} end",
         options,
     );
     try testing.expect(steer_started.untilNow(io, .awake).toMilliseconds() < 3000);
@@ -10061,9 +10062,13 @@ test "runner coordination: a db miss names the tables or columns, in db{} and db
         },
     };
     for (cases) |case| {
-        for ([_][]const u8{ "db", "db_query" }) |form| {
+        for ([_][]const u8{ "query", "db_query" }) |form| {
+            const call_args = if (std.mem.eql(u8, form, "query"))
+                try std.mem.replaceOwned(u8, arena, case.args, "name=", "db=")
+            else
+                case.args;
             const source = try std.mem.concat(arena, u8, &.{
-                "return select(2, pcall(", form, ", {", case.args, "}))",
+                "return select(2, pcall(", form, ", {", call_args, "}))",
             });
             const result = try codemode.run(gpa, arena, tools_catalog, source, options);
             try testing.expectEqualStrings(case.text, result.text);
@@ -19940,111 +19945,119 @@ test "query reference: helper accepts and refuses the pinned requests" {
 
 const QUERY_REFERENCE_DB = [_]QueryReferenceCase{
     .{
-        .code = "text(db{sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
+        .code = "text(query{db=\"project\", sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM mail WHERE text LIKE " ++
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT count(*) AS n FROM mail WHERE text LIKE " ++
             "'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM event WHERE run = 'yw_x'\"}.rows[1].n)",
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT count(*) AS n FROM event WHERE run = 'yw_x'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
             "= 8\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
             "body LIKE 'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
+        .code = "text(query{db=\"project\", sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
             "'yw_x'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
             "main.plan\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
             ". \\\"plan\\\"\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "local r=db{name=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
+        .code = "local r=query{db=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
             "text(r.rows[1].id .. \" \" .. r.rows[2].id .. \" \" .. r.count)",
         .want = "7 9 2",
     },
     .{
-        .code = "text(db{sql=\"WITH x AS (SELECT * FROM main.mail) SELECT count(*) AS " ++
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"WITH x AS (SELECT * FROM main.mail) SELECT count(*) AS " ++
             "n FROM x WHERE text LIKE 'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "db{sql=\"SELECT * FROM session\"}",
+        .code = "query{db=\"project\", sql=\"SELECT * FROM session\"}",
         .want = "session is not readable here",
         .bad = true,
     },
     .{
-        .code = "db{sql=\"SELECT count(*) AS n FROM session\"}",
+        .code = "query{db=\"project\", sql=\"SELECT count(*) AS n FROM session\"}",
         .want = "session is not readable here",
         .bad = true,
     },
     .{
-        .code = "db{sql=\"SELECT count(*) FROM share\"}",
+        .code = "query{db=\"project\", sql=\"SELECT count(*) FROM share\"}",
         .want = "share is not readable here (it holds credentials)",
         .bad = true,
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM sqlite_temp_master\"}.rows[1].n)",
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT count(*) AS n FROM sqlite_temp_master\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "local ok, r = pcall(db, {sql=\"SELECT name FROM pragma_table_list " ++
+        .code = "local ok, r = pcall(query, {db=\"project\", " ++
+            "sql=\"SELECT name FROM pragma_table_list " ++
             "WHERE name = 'session'\"}); text(ok and tostring(r.count) or \"0\")",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM main.mail NATURAL JOIN " ++
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT count(*) AS n FROM main.mail NATURAL JOIN " ++
             "(SELECT 'sup:s_two' AS recipient)\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT '--' AS c, count(*) AS n FROM main.run\"}.rows[1].n)",
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT '--' AS c, count(*) AS n FROM main.run\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(db{sql=\"SELECT '/*' AS c, count(*) AS n FROM main.mail\"}.rows[1].n)",
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT '/*' AS c, count(*) AS n FROM main.mail\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
             "IN (SELECT 7 WHERE 'src/main.odin' != '')\"}.rows[1].n)",
         .want = "1",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
             "remain WHERE remain.id > 0\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "db{name=\"s_two\", sql=\"SELECT * FROM setting\"}",
+        .code = "query{db=\"s_two\", sql=\"SELECT * FROM setting\"}",
         .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
-        .code = "db{name=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
+        .code = "query{db=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
         .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
@@ -20291,106 +20304,115 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .bad = true,
     },
     .{
-        .code = "text(db{sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
+        .code = "text(query{db=\"project\", sql=\"SELECT id FROM run WHERE id = 'yw_x'\"}.count)",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM mail WHERE text LIKE " ++
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT count(*) AS n FROM mail WHERE text LIKE " ++
             "'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM event WHERE run = 'yw_x'\"}.rows[1].n)",
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT count(*) AS n FROM event WHERE run = 'yw_x'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
             "= 8\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM entry WHERE " ++
             "body LIKE 'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
+        .code = "text(query{db=\"project\", sql=\"SELECT count(*) AS n FROM main.run WHERE id = " ++
             "'yw_x'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM " ++
             "main.plan\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM MAIN /* x */ " ++
             ". \\\"plan\\\"\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "local r=db{name=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
+        .code = "local r=query{db=\"planner\", sql=\"SELECT id FROM plan ORDER BY id\"}; " ++
             "text(r.rows[1].id .. \" \" .. r.rows[2].id .. \" \" .. r.count)",
         .want = "7 9 2",
     },
     .{
-        .code = "text(db{sql=\"WITH x AS (SELECT * FROM main.mail) SELECT count(*) AS " ++
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"WITH x AS (SELECT * FROM main.mail) SELECT count(*) AS " ++
             "n FROM x WHERE text LIKE 'secret%'\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "db{sql=\"SELECT * FROM session\"}",
+        .code = "query{db=\"project\", sql=\"SELECT * FROM session\"}",
         .want = "session is not readable here",
         .bad = true,
     },
     .{
-        .code = "db{sql=\"SELECT count(*) AS n FROM session\"}",
+        .code = "query{db=\"project\", sql=\"SELECT count(*) AS n FROM session\"}",
         .want = "session is not readable here",
         .bad = true,
     },
     .{
-        .code = "db{sql=\"SELECT count(*) FROM share\"}",
+        .code = "query{db=\"project\", sql=\"SELECT count(*) FROM share\"}",
         .want = "share is not readable here (it holds credentials)",
         .bad = true,
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM sqlite_temp_master\"}.rows[1].n)",
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT count(*) AS n FROM sqlite_temp_master\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "local ok, r = pcall(db, {sql=\"SELECT name FROM pragma_table_list " ++
+        .code = "local ok, r = pcall(query, {db=\"project\", " ++
+            "sql=\"SELECT name FROM pragma_table_list " ++
             "WHERE name = 'session'\"}); text(ok and tostring(r.count) or \"0\")",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT count(*) AS n FROM main.mail NATURAL JOIN " ++
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT count(*) AS n FROM main.mail NATURAL JOIN " ++
             "(SELECT 'sup:s_two' AS recipient)\"}.rows[1].n)",
         .want = "0",
     },
     .{
-        .code = "text(db{sql=\"SELECT '--' AS c, count(*) AS n FROM main.run\"}.rows[1].n)",
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT '--' AS c, count(*) AS n FROM main.run\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(db{sql=\"SELECT '/*' AS c, count(*) AS n FROM main.mail\"}.rows[1].n)",
+        .code = "text(query{db=\"project\", " ++
+            "sql=\"SELECT '/*' AS c, count(*) AS n FROM main.mail\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan WHERE id " ++
             "IN (SELECT 7 WHERE 'src/main.odin' != '')\"}.rows[1].n)",
         .want = "1",
     },
     .{
-        .code = "text(db{name=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
+        .code = "text(query{db=\"planner\", sql=\"SELECT count(*) AS n FROM plan AS " ++
             "remain WHERE remain.id > 0\"}.rows[1].n)",
         .want = "2",
     },
     .{
-        .code = "local r=db{sql=\"SELECT seq FROM sqlite_sequence WHERE name = " ++
+        .code = "local r=query{db=\"project\", " ++
+            "sql=\"SELECT seq FROM sqlite_sequence WHERE name = " ++
             "'mail'\"}; text(tostring(r.rows[1] and r.rows[1].seq))",
         .want = "2",
     },
@@ -20406,12 +20428,12 @@ const QUERY_REFERENCE_HIDDEN = [_]QueryReferenceCase{
         .want = "true",
     },
     .{
-        .code = "db{name=\"s_two\", sql=\"SELECT * FROM setting\"}",
+        .code = "query{db=\"s_two\", sql=\"SELECT * FROM setting\"}",
         .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
     .{
-        .code = "db{name=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
+        .code = "query{db=\"s_two\", sql=\"SELECT * FROM agent_message\"}",
         .want = "s_two is locked by its session settings (cross_read)",
         .bad = true,
     },
@@ -20716,7 +20738,7 @@ test "descendant conversation scope through transcript, db and messages" {
         for (ids, 0..) |id, i| {
             const cases = [_][]const u8{
                 "text(transcript{{id='{s}'}}.text)",
-                "text(db{{name='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
+                "text(query{{db='{s}',sql=\"SELECT data FROM agent_message\"}}.rows[1].data)",
                 "text(query{{from='messages',of='{s}',select='model'}}.rows[1].model)",
                 "text(query{{from='session_settings',of='{s}',select='value'}}.rows[1].value)",
             };

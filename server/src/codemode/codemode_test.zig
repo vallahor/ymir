@@ -11279,53 +11279,24 @@ test "codemode read: batch paths accepts single lines={a,b} range and exposes it
     try expect_has(res.text, "batch-lines-ok");
 }
 
-test "codemode callable namespaces: db.query/schema, http verbs, and built-in function origin" {
-    const cm_helpers = @import("helpers.zig");
+test "codemode callable namespaces: db{} redirect, http verbs, and built-in function origin" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // 1. db.query and db.schema forward through coordination db helper.
-    const FakeDb = struct {
-        seen_sql: bool = false,
-        seen_schema: bool = false,
-        fn call(
-            ctx: *anyopaque,
-            _: std.mem.Allocator,
-            helper: cm_helpers.Helper,
-            args_json: []const u8,
-            _: *const std.atomic.Value(bool),
-            _: ?i64,
-        ) std.mem.Allocator.Error!catalog_module.Result {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (helper == .db) {
-                if (std.mem.find(u8, args_json, "\"SELECT 1\"") != null) self.seen_sql = true;
-                if (std.mem.find(u8, args_json, "\"schema\":true") != null) self.seen_schema = true;
-            }
-            return .{
-                .text = "ok",
-                .details_json = "{\"rows\":[{\"n\":1}],\"columns\":[\"n\"],\"count\":1}",
-            };
-        }
-    };
-    var fake_db: FakeDb = .{};
+    // 1. Removed db{}, db.query{}, and db.schema{} refuse pre-run with query{} redirect.
     var r: Run = .init();
     defer r.deinit();
-    var opts = r.opts();
-    opts.coordination = .{ .context = &fake_db, .call = FakeDb.call };
-    try r.go(
-        \\local a = db.query{sql = "SELECT 1"}
-        \\local b = db.schema{name = "ymir"}
-        \\local c = db{sql = "SELECT 1"}
-        \\assert(a.count == 1 and b.count == 1 and c.count == 1)
-        \\return "db-callable-ok"
-    , opts);
-    errdefer std.debug.print("db callable res: {s}\n", .{r.result.text});
-    try testing.expect(!r.result.failed);
-    try testing.expect(fake_db.seen_sql);
-    try testing.expect(fake_db.seen_schema);
-
+    for ([_][]const u8{
+        "db{sql = 'SELECT 1'}",
+        "db.query{sql = 'SELECT 1'}",
+        "db.schema{name = 'ymir'}",
+    }) |snippet| {
+        try r.go(snippet, r.opts());
+        try testing.expect(r.result.failed);
+        try testing.expect(std.mem.find(u8, r.result.text, "db{} is unified into query{}") != null);
+    }
     // 2. http.get / http.post / http.request verbs work and inject method.
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try tmp.dir.realPath(io, &root_buf);
@@ -11799,4 +11770,301 @@ test "codemode edit and read: plain numeric string lines work and invalid #tag e
     );
     try testing.expect(bad_tag.is_error);
     try expect_has(bad_tag.text, "2 hex chars from read{}");
+}
+
+test "codemode: query{db=..., schema=true|sql=...} read-only + write refusal + db{} redirect" {
+    const cm_helpers = @import("helpers.zig");
+    const query_sql = @import("../runner/query_sql.zig");
+    const Query = @import("../subagent/query.zig");
+    const sqlite = @import("../store/sqlite.zig");
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    try tmp.dir.createDirPath(io, ".ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".ymir/notes.json",
+        .data = "{\"db\":[{\"name\":\"app.db\",\"tables\":{\"widgets\":\"inventory rows\"}}]}",
+    });
+
+    const proj_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    const plan_path = try std.fs.path.joinZ(arena, &.{ root, "planner.db" });
+    const app_path = try std.fs.path.joinZ(arena, &.{ root, "app.db" });
+    var proj_db = try sqlite.Db.open(proj_path, .read_write_create);
+    defer proj_db.close();
+    var plan_db = try sqlite.Db.open(plan_path, .read_write_create);
+    defer plan_db.close();
+    var app_db = try sqlite.Db.open(app_path, .read_write_create);
+    try app_db.exec("CREATE TABLE widgets(id INTEGER PRIMARY KEY, label TEXT);" ++
+        "INSERT INTO widgets VALUES (1, 'gear'), (2, 'bolt');");
+    app_db.close();
+
+    const Desk = struct {
+        place: Query.Place,
+        io: std.Io,
+        fn call(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            helper: cm_helpers.Helper,
+            args_json: []const u8,
+            stop: *const std.atomic.Value(bool),
+            deadline_ms: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (helper == .query) {
+                return query_sql.run_sql_query(self.place, self.io, alloc, args_json, .{
+                    .stop = stop,
+                    .deadline_ms = deadline_ms,
+                });
+            }
+            return .{ .text = "unsupported", .failed = true };
+        }
+    };
+    var desk: Desk = .{
+        .place = .{
+            .project = proj_db,
+            .planner = plan_db,
+            .session = "",
+            .caller = .{ .cwd = root, .session = "s_cm", .id = "sup:s_cm" },
+            .io = io,
+            .root = root,
+        },
+        .io = io,
+    };
+
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.io = io;
+    o.root = root;
+    o.coordination = .{ .context = &desk, .call = Desk.call };
+
+    // 1. query{db=..., schema=true} lists schema + .ymir/notes.json note.
+    try r.go("local s = query{db='app.db', schema=true}\ntext(s)", o);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "widgets");
+    try expect_has(r.result.text, "inventory rows");
+
+    // 2. query{db=..., sql=..., args=...} returns {columns, rows, count, more, text}.
+    try r.go(
+        \\local q = query{db='app.db', sql='SELECT id, label FROM widgets WHERE id = ?', args={2}}
+        \\assert(q.count == 1 and q.columns[2] == 'label' and q.rows[1].label == 'bolt')
+        \\text(q)
+    , o);
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "bolt");
+
+    // 3. Writes are refused via read-only SQLite authorizer.
+    try r.go("query{db='app.db', sql='INSERT INTO widgets VALUES (3, \"nut\")'}", o);
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "only one SELECT");
+
+    // 4. Removed db{} global refuses pre-run with unified query{} hint.
+    try r.go("db{name='app.db', schema=true}", o);
+    try testing.expect(r.result.failed);
+    try expect_has(
+        r.result.text,
+        "db{} is unified into query{}. Use query{db=..., sql=...} or query{db=..., schema=true}",
+    );
+}
+
+test "codemode: bare control helpers auto-emit receipts without duplicating explicit text()" {
+    const cm_helpers = @import("helpers.zig");
+    const FakeCoord = struct {
+        fn call(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            helper: cm_helpers.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            return switch (helper) {
+                .plan => .{
+                    .text = "plan #7 saved",
+                    .details_json = "{\"plan\":7,\"text\":\"plan #7 saved\"}",
+                },
+                .backlog => .{
+                    .text = "backlog #12 added",
+                    .details_json = "{\"id\":12,\"state\":\"open\",\"text\":\"backlog #12 added\"}",
+                },
+                .msg => .{
+                    .text = "msg #4 sent",
+                    .details_json = "{\"id\":4,\"text\":\"msg #4 sent\"}",
+                },
+                .decision => .{
+                    .text = "decision #9 recorded",
+                    .details_json = "{\"decision\":9}",
+                },
+                .subagent_cancel => .{
+                    .text = "w1 · cancelled",
+                    .details_json = "{\"id\":\"w1\",\"state\":\"cancelled\"," ++
+                        "\"text\":\"w1 · cancelled\"}",
+                },
+                .wait => if (std.mem.find(u8, args_json, "\"seconds\":1") != null) .{
+                    .text = "no mail in 1 s",
+                    .details_json = "{\"outcome\":\"timeout\"}",
+                } else .{
+                    .text = "mail #5 from w1: ready",
+                    .mail_taken = true,
+                },
+                else => .{ .text = "unexpected", .failed = true },
+            };
+        }
+    };
+
+    const lesson_catalog = Fake.TOOLS ++ [_]Tool{
+        .{ .name = "lesson_store", .description = "", .schema_json = "{}", .effect = .write },
+    };
+
+    var dummy: u8 = 0;
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &.{};
+    var o = r.opts();
+    o.io = testing.io;
+    o.coordination = .{ .context = &dummy, .call = FakeCoord.call };
+
+    const Case = struct {
+        bare: []const u8,
+        explicit: []const u8,
+        captured: []const u8,
+        want_bare: []const u8,
+        want_captured: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .bare = "plan{step=1, state='done'}",
+            .explicit = "text(plan{step=1, state='done'}.text)",
+            .captured = "local p = plan{step=1, state='done'}; return 'id=' .. p.plan",
+            .want_bare = "plan #7 saved",
+            .want_captured = "id=7",
+        },
+        .{
+            .bare = "backlog{add='clean up'}",
+            .explicit = "text(backlog{add='clean up'}.text)",
+            .captured = "local b = backlog{add='clean up'}; return 'id=' .. b.id",
+            .want_bare = "backlog #12 added",
+            .want_captured = "id=12",
+        },
+        .{
+            .bare = "msg{to='w1', text='ping'}",
+            .explicit = "text(msg{to='w1', text='ping'})",
+            .captured = "local m = msg{to='w1', text='ping'}; return 'id=' .. m.id",
+            .want_bare = "msg #4 sent",
+            .want_captured = "id=4",
+        },
+        .{
+            .bare = "decision{what='x', why='y', evidence='e'}",
+            .explicit = "local _, out = decision{what='x', why='y', evidence='e'}; text(out)",
+            .captured = "local id, _ = decision{what='x', why='y', evidence='e'}; " ++
+                "return 'id=' .. id",
+            .want_bare = "decision #9 recorded",
+            .want_captured = "id=9",
+        },
+        .{
+            .bare = "subagent.cancel{id='w1'}",
+            .explicit = "text(subagent.cancel{id='w1'})",
+            .captured = "local c = subagent.cancel{id='w1'}; return 'state=' .. c.state",
+            .want_bare = "w1 · cancelled",
+            .want_captured = "state=cancelled",
+        },
+        .{
+            .bare = "wait{mail=true}",
+            .explicit = "text(wait{mail=true})",
+            .captured = "local m = wait{mail=true}; text(m)",
+            .want_bare = "mail #5 from w1: ready",
+            .want_captured = "mail #5 from w1: ready",
+        },
+        .{
+            .bare = "wait{mail=true, seconds=1}",
+            .explicit = "local m, why = wait{mail=true, seconds=1}; text(m or why)",
+            .captured = "local m, why = wait{mail=true, seconds=1}; " ++
+                "return tostring(m) .. '|' .. why",
+            .want_bare = "no mail in 1 s",
+            .want_captured = "nil|no mail in 1 s",
+        },
+    };
+
+    for (cases) |c| {
+        // Bare call auto-emits receipt in place of "(no output)".
+        try r.go(c.bare, o);
+        errdefer std.debug.print("bare failed for {s}: {s}\n", .{ c.bare, r.result.text });
+        try testing.expect(!r.result.failed);
+        try testing.expectEqualStrings(c.want_bare, r.result.text);
+
+        // Explicit text() does not duplicate the receipt.
+        try r.go(c.explicit, o);
+        try testing.expect(!r.result.failed);
+        try testing.expectEqualStrings(c.want_bare, r.result.text);
+
+        // Captured return value is preserved without appending an unsolicited receipt line.
+        try r.go(c.captured, o);
+        try testing.expect(!r.result.failed);
+        try testing.expectEqualStrings(c.want_captured, r.result.text);
+    }
+
+    // Bare lesson{} auto-emits receipt; explicit text() avoids dup; captured keeps return.
+    const LessonCat = struct {
+        fn list(_: *anyopaque) []const Tool {
+            return &lesson_catalog;
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!CallId {
+            return @fromBackingInt(@intCast(1));
+        }
+        fn wait(_: *anyopaque, _: CallId, _: std.mem.Allocator) error{OutOfMemory}!Result {
+            return .{ .text = "{\"text\":\"lesson 42 saved: docs/lessons/cm/bare.md\"}" };
+        }
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const l_cat: catalog_module.Catalog = .{
+        .context = &dummy,
+        .vtable = &.{ .list = LessonCat.list, .start = LessonCat.start, .wait = LessonCat.wait },
+    };
+    const l_opts: codemode.Options = .{ .stop = &stop, .io = testing.io };
+    const bare_l = try codemode.run(
+        testing.allocator,
+        arena,
+        l_cat,
+        "lesson{topic='cm', symptom='s', cause='c', fix='f'}",
+        l_opts,
+    );
+    try testing.expect(!bare_l.failed);
+    try testing.expectEqualStrings("lesson 42 saved: docs/lessons/cm/bare.md", bare_l.text);
+
+    const exp_l = try codemode.run(
+        testing.allocator,
+        arena,
+        l_cat,
+        "text(lesson{topic='cm', symptom='s', cause='c', fix='f'})",
+        l_opts,
+    );
+    try testing.expect(!exp_l.failed);
+    try testing.expectEqualStrings("lesson 42 saved: docs/lessons/cm/bare.md", exp_l.text);
+
+    const cap_l = try codemode.run(
+        testing.allocator,
+        arena,
+        l_cat,
+        "local s = lesson{topic='cm', symptom='s', cause='c', fix='f'}; return 'len=' .. #s",
+        l_opts,
+    );
+    try testing.expect(!cap_l.failed);
+    try testing.expectEqualStrings("len=40", cap_l.text);
 }

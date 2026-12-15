@@ -98,23 +98,25 @@ pub fn card(topic: Topic) Card {
         },
         .db => .{
             .topic = .db,
-            .title = "SQLite read-only queries (db{} vs query{})",
-            .summary = "Read-only SQL SELECT and schema inspection with 4000-byte cell limit.",
+            .title = "SQLite read-only queries (query{db=..., schema=true|sql=...})",
+            .summary = "Read-only SQL SELECT and schema inspection via query{db=...} " ++
+                "(4000-byte cell limit).",
             .body =
             \\Signature:
-            \\  db{name?="project"|"session"|"planner"|"ymir"|id|path, sql?, args?,
-            \\     limit?=200, schema?=false, project?}
+            \\  query{db="project"|"session"|"planner"|"ymir"|id|path, schema?=true,
+            \\        sql?, args?, limit?=200, project?}
             \\Returns: {columns, rows={{col=val}}, count, more, text}
             \\Limits & defaults:
             \\  - Prefer query{from=...} for Ymir sessions, runs, events, messages, plans, backlog.
+            \\  - Declarative mode: query{db="app.db", from="items", where={...}, limit=20}.
             \\  - Read-only SELECT or PRAGMA table_info only; credential columns are refused.
             \\  - limit: default 200, max 2000.
             \\  - Cells past 4000 bytes are cut: use json_extract(col,'$.k') or substr(col,1,N)
             \\    in SQL before passing cell values to json.decode.
-            \\  - Call schema=true (omit sql) first to inspect table and column names.
+            \\  - Call schema=true (omit sql) first to inspect table and column names + notes.
             \\Recipe:
-            \\  local s = db{name="app.db", schema=true}
-            \\  local r = db{name="app.db",
+            \\  local s = query{db="app.db", schema=true}
+            \\  local r = query{db="app.db",
             \\    sql="SELECT id, json_extract(meta,'$.tag') AS tag FROM items LIMIT ?", args={20}}
             \\  text(r)
             ,
