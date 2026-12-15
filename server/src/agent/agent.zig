@@ -3568,7 +3568,8 @@ fn fold_run(
     const no_scout = try fold_scout.cut(arena, clean_previous);
     const previous_files = try fold_regions.regions_cut(arena, no_scout);
     const no_outline = (try fold_outline.outline_cut(arena, previous_files)).rest;
-    const prior = try fold.codemode_cut(arena, no_outline);
+    const no_runtime = try fold.runtime_state_cut(arena, no_outline);
+    const prior = try fold.codemode_cut(arena, no_runtime);
     var built_in_trees: TreeFinder = .{ .io = native.io };
     defer built_in_trees.deinit();
     const trees = native.fold_trees orelse &built_in_trees;

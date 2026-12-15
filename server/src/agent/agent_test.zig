@@ -3687,7 +3687,7 @@ test "agent core: the fold trigger uses scaled history and the model window" {
         });
         defer testing.allocator.free(conversation);
         try expect_fold_request(bodies[2], conversation);
-        try expect_post_fold(bodies[0], bodies[3], "Task (verbatim): one\nthe summary", "," ++
+        try expect_post_fold(bodies[0], bodies[3], "Task (verbatim): one\n\nthe summary", "," ++
             "{\"role\":\"assistant\",\"content\":\"second\"}," ++
             "{\"role\":\"user\",\"content\":\"three\"}");
     }
@@ -3712,7 +3712,7 @@ test "agent core: a fold summarizes the span before the newest step" {
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
         "start\ndelta first\nend first\ndone\n" ++
-            "compaction " ++ fold.NOTE_PREFIX ++ "Task (verbatim): one\nthe summary\n" ++
+            "compaction " ++ fold.NOTE_PREFIX ++ "Task (verbatim): one\n\nthe summary\n" ++
             "start\ndelta second\nend second\ndone\n",
         out.written(),
     );
@@ -3728,7 +3728,7 @@ test "agent core: a fold summarizes the span before the newest step" {
     const bodies = h.server.bodies.items;
     try testing.expectEqual(@as(usize, 3), bodies.len);
     try expect_fold_request(bodies[1], "## user\none\n");
-    try expect_post_fold(bodies[0], bodies[2], "Task (verbatim): one\nthe summary", "," ++
+    try expect_post_fold(bodies[0], bodies[2], "Task (verbatim): one\n\nthe summary", "," ++
         "{\"role\":\"assistant\",\"content\":\"first\"}," ++
         "{\"role\":\"user\",\"content\":\"two\"}");
 }
@@ -8447,7 +8447,7 @@ test "agent core: a refused edit does not put file content in the fold note" {
     try pull(&h.native, &out, null);
     try testing.expectEqual(1, h.native.folds);
     const note = h.native.history.items()[0].blocks[0].text;
-    try testing.expectEqualStrings(fold.NOTE_PREFIX ++ "Task (verbatim): one\nthe summary", note);
+    try testing.expectEqualStrings(fold.NOTE_PREFIX ++ "Task (verbatim): one\n\nthe summary", note);
     try h.finish();
     try testing.expect(std.mem.find(u8, h.server.bodies.items[3], "content_only_on_disk") == null);
 }
@@ -8472,7 +8472,7 @@ test "agent core: abort flag of an idle stop: the fold sends no summary request"
     const result = try agent.compact(arena);
     try testing.expect(result == .changed);
     try testing.expectEqual(1, h.server.bodies.items.len);
-    const rules = fold.NOTE_PREFIX ++ "Task (verbatim): Ship it.\n- asked: Ship it.";
+    const rules = fold.NOTE_PREFIX ++ "Task (verbatim): Ship it.\n\n- asked: Ship it.";
     try testing.expect(std.mem.startsWith(u8, result.changed.summary, rules));
     // The next prompt clears the flag: its request goes out.
     try agent.prompt(.{ .text = "Next." });
@@ -8557,7 +8557,7 @@ test "agent core: context/compact forces the same fold while idle" {
     try pull(&h.native, &out, null);
     const result = try agent.compact(arena);
     try testing.expect(result == .changed);
-    const note = fold.NOTE_PREFIX ++ "Task (verbatim): Ship it.\nbrief";
+    const note = fold.NOTE_PREFIX ++ "Task (verbatim): Ship it.\n\nbrief";
     try testing.expectEqualStrings(note, result.changed.summary);
     try testing.expectEqual(11, result.changed.tokens_before);
     try testing.expectEqual(@as(i64, 9 + @divFloor(note.len, 4)), result.changed.tokens_after);
@@ -8637,7 +8637,7 @@ test "agent core: context/compact during approval folds before the next request"
     defer out.deinit();
     try pull(&h.native, &out, null);
     const expected = "compaction " ++ fold.NOTE_PREFIX ++
-        "Task (verbatim): Ship it.\nbrief\nstart\n";
+        "Task (verbatim): Ship it.\n\nbrief\nstart\n";
     try testing.expect(std.mem.find(u8, out.written(), expected) != null);
     try testing.expectEqual(1, h.native.folds);
     try h.finish();
@@ -8711,7 +8711,7 @@ test "agent core: fold hook notes reach the summary request and the next turn" {
         } else {
             try testing.expectEqual(1, h.native.folds);
             const note = fold.NOTE_PREFIX ++
-                "Task (verbatim): Start.\nbrief\n\nBefore note.\n\nAfter note.";
+                "Task (verbatim): Start.\n\nbrief\n\nBefore note.\n\nAfter note.";
             try testing.expectEqualStrings(note, h.native.history.items()[0].blocks[0].text);
         }
         try h.finish();
@@ -8746,7 +8746,7 @@ test "agent core: a blank fold answer uses the reference rule summary on the nex
     const golden = "[ymir summary] The conversation before this point was compacted; " ++
         "this is its summary. Finished work and checks that passed stand: do not redo or rerun " ++
         "them unless you edit a file they cover. Continue the current task.\n\n" ++
-        "Task (verbatim): Ship it.\n- asked: Ship it.";
+        "Task (verbatim): Ship it.\n\n- asked: Ship it.";
     try testing.expectEqualStrings(golden, h.native.history.items()[0].blocks[0].text);
     try h.finish();
     const next = h.server.bodies.items[2];
@@ -8839,7 +8839,7 @@ test "agent core: a fold reads the latest live focus anchor" {
     try testing.expect(std.mem.find(
         u8,
         out.written(),
-        "compaction " ++ fold.NOTE_PREFIX ++ "Task (verbatim): Replacement task.\nsummary\n",
+        "compaction " ++ fold.NOTE_PREFIX ++ "Task (verbatim): Replacement task.\n\nsummary\n",
     ) != null);
     try testing.expect(std.mem.find(u8, out.written(), "Task (verbatim): Original task.") == null);
 }
@@ -8920,7 +8920,7 @@ test "agent core: session_goal_from_messages and runtime_state survive two conse
     try testing.expect(std.mem.find(
         u8,
         note1,
-        "Task (verbatim): Build cache-preserving fold survival.\n## Progress",
+        "Task (verbatim): Build cache-preserving fold survival.\n\n## Progress",
     ) != null);
     try testing.expect(std.mem.find(u8, note1, "Git: feat/v1 @ abcdef0") != null);
 
@@ -8932,11 +8932,58 @@ test "agent core: session_goal_from_messages and runtime_state survive two conse
     try testing.expect(std.mem.find(
         u8,
         note2,
-        "Task (verbatim): Build cache-preserving fold survival.\n## Progress",
+        "Task (verbatim): Build cache-preserving fold survival.\n\n## Progress",
     ) != null);
     try testing.expect(std.mem.find(u8, note2, "Fold one summary.") == null);
     try testing.expect(std.mem.find(u8, note2, "Git: feat/v1 @ abcdef0") == null);
     try testing.expect(std.mem.find(u8, note2, "Git: feat/v2 @ abcdef0") != null);
+    try h.finish();
+    // Fold #2 summary request must not receive stale <runtime_state> from fold #1.
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[3], "<runtime_state>") == null);
+}
+
+test "agent fold: double fold with bullet summary carries only the verbatim goal" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first reply" } },
+        .{ .script = .{ .text = "- asked: Fix single-line anchor\n- done: read fold.zig" } },
+        .{ .script = .{ .text = "second reply" } },
+        .{ .script = .{ .text = "- done: updated delimiter" } },
+        .{ .script = .{ .text = "third reply" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Fix single-line anchor" });
+    try pull(&h.native, &out, null);
+
+    try h.native.agent().prompt(.{ .text = "Step two work." });
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    const note1 = h.native.history.items()[0].blocks[0].text;
+    try testing.expectEqualStrings(
+        fold.NOTE_PREFIX ++
+            "Task (verbatim): Fix single-line anchor\n\n" ++
+            "- asked: Fix single-line anchor\n- done: read fold.zig",
+        note1,
+    );
+
+    try h.native.agent().prompt(.{ .text = "Step three work." });
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 2), h.native.folds);
+    const note2 = h.native.history.items()[0].blocks[0].text;
+    try testing.expectEqualStrings(
+        fold.NOTE_PREFIX ++
+            "Task (verbatim): Fix single-line anchor\n\n" ++
+            "- done: updated delimiter",
+        note2,
+    );
+    try testing.expect(std.mem.find(u8, note2, "- asked: Fix single-line anchor") == null);
+    try testing.expect(std.mem.find(u8, note2, "read fold.zig") == null);
     try h.finish();
 }
 
@@ -10106,7 +10153,7 @@ test "agent history log: a fold keeps active skill text on the wire after reload
             try expect_post_fold(
                 bodies[0],
                 bodies[0],
-                "Task (verbatim): Original request.\nbrief",
+                "Task (verbatim): Original request.\n\nbrief",
                 skill_suffix ++ "," ++
                     "{\"role\":\"assistant\",\"content\":\"second\"}," ++
                     "{\"role\":\"user\",\"content\":\"Later.\"}",
@@ -10119,7 +10166,7 @@ test "agent history log: a fold keeps active skill text on the wire after reload
             try expect_post_fold(
                 bodies[0],
                 bodies[2],
-                "Task (verbatim): Original request.\nbrief",
+                "Task (verbatim): Original request.\n\nbrief",
                 skill_suffix,
             );
         }
@@ -10183,12 +10230,12 @@ test "fold parity: a separately stored skill event starts the kept span" {
         const kept = ",{" ++ "\"role\":\"user\",\"content\":\"Keep these instructions.\"}," ++
             "{\"role\":\"user\",\"content\":\"Next.\"}";
         if (reload) {
-            try expect_post_fold(bodies[0], bodies[0], "Task (verbatim): Old.\nbrief", kept ++
+            try expect_post_fold(bodies[0], bodies[0], "Task (verbatim): Old.\n\nbrief", kept ++
                 ",{\"role\":\"assistant\",\"content\":\"done\"}," ++
                 "{\"role\":\"user\",\"content\":\"Later.\"}");
         } else {
             try expect_fold_request(bodies[0], "## user\nOld.\n## assistant\nanswer\n## user\nSelected old.\n");
-            try expect_post_fold(bodies[1], bodies[1], "Task (verbatim): Old.\nbrief", kept);
+            try expect_post_fold(bodies[1], bodies[1], "Task (verbatim): Old.\n\nbrief", kept);
         }
     }
 }
@@ -10220,7 +10267,7 @@ test "fold parity: native Anthropic keeps its cache breakpoint after a fold and 
     const arena = memory.allocator();
     const note = try std.json.Stringify.valueAlloc(
         arena,
-        fold.NOTE_PREFIX ++ "Task (verbatim): First.\nDONE",
+        fold.NOTE_PREFIX ++ "Task (verbatim): First.\n\nDONE",
         .{},
     );
     const before = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"First.\"" ++
@@ -10321,8 +10368,8 @@ test "agent core: a steer sent during the fold reaches the provider and the save
     const kept = "," ++
         "{\"role\":\"assistant\",\"content\":\"first\"}," ++
         "{\"role\":\"user\",\"content\":\"two\"}";
-    try expect_post_fold(bodies[1], bodies[1], "Task (verbatim): one\nbrief", kept);
-    try expect_post_fold(bodies[1], bodies[2], "Task (verbatim): one\nbrief", kept ++ "," ++
+    try expect_post_fold(bodies[1], bodies[1], "Task (verbatim): one\n\nbrief", kept);
+    try expect_post_fold(bodies[1], bodies[2], "Task (verbatim): one\n\nbrief", kept ++ "," ++
         "{\"role\":\"assistant\",\"content\":\"second\"}," ++
         "{\"role\":\"user\",\"content\":\"steer during fold\"}");
     var saved: usize = 0;

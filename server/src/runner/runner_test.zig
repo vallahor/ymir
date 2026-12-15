@@ -5524,14 +5524,31 @@ test "runner: skill commands and skills/set share durable context without a turn
     );
 }
 
-test "runner: busy skills/set persists to session log and restores active on restart" {
+test "runner: busy skills/set defers flush on native turns, flushes idle and CLI turns immediately" {
+    const MessageLog = @import("message_log.zig");
+    const transcript = @import("../agent/transcript.zig");
+    const store = @import("../store/store.zig");
+    const schema = @import("../store/schema.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.createDirPath(testing.io, ".agents/skills/busy-skill");
-    try fixture.tmp.dir.writeFile(testing.io, .{
-        .sub_path = ".agents/skills/busy-skill/SKILL.md",
-        .data = "---\nname: busy-skill\n---\nBUSY SKILL BODY\n",
-    });
+    for ([_][]const u8{ "busy-native", "idle-native", "busy-cli" }) |name| {
+        const dir_path = try std.fmt.allocPrint(testing.allocator, ".agents/skills/{s}", .{name});
+        defer testing.allocator.free(dir_path);
+        const file_path = try std.fmt.allocPrint(
+            testing.allocator,
+            ".agents/skills/{s}/SKILL.md",
+            .{name},
+        );
+        defer testing.allocator.free(file_path);
+        const body = try std.fmt.allocPrint(
+            testing.allocator,
+            "---\nname: {s}\n---\nBODY FOR {s}\n",
+            .{ name, name },
+        );
+        defer testing.allocator.free(body);
+        try fixture.tmp.dir.createDirPath(testing.io, dir_path);
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = file_path, .data = body });
+    }
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -5549,8 +5566,29 @@ test "runner: busy skills/set persists to session log and restores active on res
     );
     defer runner.close();
     runner.skills = &skills;
+    runner.backend = .ymir;
 
-    // Start a turn so runner.busy() is true when skills/set arrives.
+    // Seed an assistant tool_call row in agent_message to verify busy native skills/set
+    // never injects a ymir-skill row between tool_call and its matching tool_result.
+    var refusal: store.Refusal = .{};
+    try store.ensure(runner.writer.db, schema.in_place.agent_message, &refusal);
+    var log: MessageLog = .{ .db = runner.writer.db };
+    const call_rows = try transcript.rows_of(
+        arena,
+        .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+            .id = "c1",
+            .name = "read",
+            .args_json = "{}",
+        } }} },
+        null,
+        .{ .apart = false },
+        1,
+    );
+    for (call_rows) |row| {
+        _ = log.log().append_fn.?(&log, T0, row, 0) orelse return error.NotStored;
+    }
+
+    // 1. Busy native turn: skills/set must NOT flush mid-turn (keeps tool_call/tool_result adjacent).
     const start_reply = try send(
         fixture,
         &runner,
@@ -5560,27 +5598,108 @@ test "runner: busy skills/set persists to session log and restores active on res
     defer testing.allocator.free(start_reply);
     try testing.expect(runner.busy());
 
-    const set_reply = try send(
+    const native_set = try send(
         fixture,
         &runner,
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"skills/set\"," ++
-            "\"params\":{\"session\":\"s_1\",\"name\":\"busy-skill\",\"on\":true}}",
+            "\"params\":{\"session\":\"s_1\",\"name\":\"busy-native\",\"on\":true}}",
     );
-    defer testing.allocator.free(set_reply);
-    try testing.expectEqual(1, count(set_reply, "\"id\":2,\"result\":{\"seq\":"));
+    defer testing.allocator.free(native_set);
+    try testing.expectEqual(1, count(native_set, "\"id\":2,\"result\":{\"seq\":"));
 
-    // Verify immediate durability in session.db even while the turn is still busy.
-    var log: @import("message_log.zig") = .{ .db = runner.writer.db };
+    // While still busy on native, agent_message still has only the tool_call row (no ymir-skill).
+    {
+        var stmt = try runner.writer.db.prepare("SELECT data FROM agent_message ORDER BY n");
+        defer stmt.finalize();
+        var row_count: usize = 0;
+        while (try stmt.step()) {
+            const data = stmt.column_text(0);
+            try testing.expect(std.mem.find(u8, data, "ymir-skill") == null);
+            row_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), row_count);
+    }
+
+    // Append matching tool_result, then end the turn -> end_turn flushes the skill safely after it.
+    const result_rows = try transcript.rows_of(
+        arena,
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{
+            .call_id = "c1",
+            .parts = &.{.{ .text = "ok" }},
+        } }} },
+        null,
+        .{ .apart = false },
+        1,
+    );
+    for (result_rows) |row| {
+        _ = log.log().append_fn.?(&log, T0 + 1, row, 0) orelse return error.NotStored;
+    }
+    while (runner.busy()) try runner.step();
+    try testing.expect(!runner.busy());
+
+    {
+        var stmt = try runner.writer.db.prepare("SELECT data FROM agent_message ORDER BY n");
+        defer stmt.finalize();
+        var rows: std.ArrayList([]const u8) = .empty;
+        while (try stmt.step()) {
+            try rows.append(arena, try arena.dupe(u8, stmt.column_text(0)));
+        }
+        try testing.expectEqual(@as(usize, 3), rows.items.len);
+        try testing.expect(std.mem.find(u8, rows.items[0], "\"toolCall\"") != null);
+        try testing.expect(std.mem.find(u8, rows.items[1], "\"toolResult\"") != null);
+        try testing.expect(std.mem.find(u8, rows.items[2], "ymir-skill") != null);
+        try testing.expect(std.mem.find(u8, rows.items[2], "busy-native") != null);
+    }
+
+    // 2. Idle native skills/set flushes immediately.
+    const idle_set = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"skills/set\"," ++
+            "\"params\":{\"session\":\"s_1\",\"name\":\"idle-native\",\"on\":true}}",
+    );
+    defer testing.allocator.free(idle_set);
+    try testing.expectEqual(1, count(idle_set, "\"id\":3,\"result\":{\"seq\":"));
+
+    // 3. Busy CLI-backend skills/set flushes immediately even while busy.
+    runner.backend = .codex;
+    const cli_start = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"cli turn\"}}}",
+    );
+    defer testing.allocator.free(cli_start);
+    try testing.expect(runner.busy());
+
+    const cli_set = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"skills/set\"," ++
+            "\"params\":{\"session\":\"s_1\",\"name\":\"busy-cli\",\"on\":true}}",
+    );
+    defer testing.allocator.free(cli_set);
+    // Verify all three toggled skills persisted and restore active on restart.
     var restored: SkillSession = .init(testing.allocator, testing.io, entries);
     defer restored.deinit();
     try restored.restore(log.log());
-    var info_list = [_]protocol.SkillInfo{
-        .{ .name = "busy-skill", .path = entries[0].info.path, .on = false },
-    };
-    restored.mark_loaded(&info_list);
-    try testing.expect(info_list[0].on);
+    var info_list = try arena.alloc(protocol.SkillInfo, entries.len);
+    for (entries, 0..) |entry, i| {
+        info_list[i] = .{ .name = entry.info.name, .path = entry.info.path, .on = false };
+    }
+    restored.mark_loaded(info_list);
+    var active_count: usize = 0;
+    for (info_list) |info| {
+        if (std.mem.eql(u8, info.name, "busy-native") or
+            std.mem.eql(u8, info.name, "idle-native") or
+            std.mem.eql(u8, info.name, "busy-cli"))
+        {
+            try testing.expect(info.on);
+            active_count += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), active_count);
 }
-
 test "runner: x-ymir/start runs the fallback with a warning when the model cannot run; the session keeps it; the value is in no file and no event" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

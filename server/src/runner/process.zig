@@ -1324,6 +1324,7 @@ pub fn run(
             null, root),
         .skills = &skills,
         .procs = &session_tools.harness.procs,
+        .session_store = &session_catalog.codemode.session_store,
         .git_cwd = launch,
     };
     defer note_sources.deinit();

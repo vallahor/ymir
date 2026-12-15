@@ -743,8 +743,10 @@ fn capture_session_goal(self: *Session, arena: Allocator, raw: []const u8) Alloc
     if (trimmed.len == 0) return;
     if (std.mem.startsWith(u8, trimmed, agent_fold.NOTE_PREFIX)) return;
     if (std.mem.startsWith(u8, trimmed, "[ymir ")) return;
+    const user_text = agent_fold.strip_leading_skill_tags(trimmed);
+    if (user_text.len == 0) return;
     var out: std.ArrayList(u8) = .empty;
-    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    var lines = std.mem.splitScalar(u8, user_text, '\n');
     while (lines.next()) |line| {
         const clean = std.mem.trim(u8, line, " \t\r");
         if (clean.len == 0) continue;

@@ -8049,8 +8049,17 @@ fn change_skill(
         try runner.reply_kind(id, .invalid_params, result.text);
         return false;
     }
-    try runner.flush_skills(arena);
+    if (!runner.busy() or is_cli_backend(runner.backend)) {
+        try runner.flush_skills(arena);
+    }
     return true;
+}
+
+fn is_cli_backend(backend: Backend) bool {
+    return switch (backend) {
+        .@"claude-code", .antigravity, .codex => true,
+        .ymir, .fake => false,
+    };
 }
 
 fn flush_skills(runner: *Runner, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
@@ -8058,7 +8067,6 @@ fn flush_skills(runner: *Runner, arena: std.mem.Allocator) std.mem.Allocator.Err
     var message_log: @import("message_log.zig") = .{ .db = runner.writer.db };
     _ = try skills.flush(arena, message_log.log(), runner.clock.wall_ms());
 }
-
 fn turn_interrupt(
     runner: *Runner,
     arena: std.mem.Allocator,

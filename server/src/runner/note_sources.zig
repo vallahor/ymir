@@ -25,6 +25,7 @@ const notice = @import("../agent/notice.zig");
 const SkillSession = @import("skill_session.zig");
 const Procs = @import("../harness/procs.zig");
 const run_module = @import("../subagent/run.zig");
+const codemode = @import("../codemode/codemode.zig");
 
 project_hints: project_notes.Source,
 lesson_hints: Hints,
@@ -36,6 +37,8 @@ focus: ?Focus = null,
 skills: ?*SkillSession = null,
 /// Optional harness process manager for active background job fold snapshots.
 procs: ?*Procs = null,
+/// Optional codemode session store for persisting live `store()` key names across folds.
+session_store: ?*codemode.SessionStore = null,
 /// Optional workspace directory for compact live git fold snapshots (empty: disabled).
 git_cwd: []const u8 = "",
 /// The focus state of a subagent or a reviewer, and the run's folder its paths are relative to.
@@ -476,14 +479,16 @@ const RUNTIME_STATE_MAX_BYTES: usize = 4096;
 const RUNTIME_RUNS_MAX: usize = 16;
 const RUNTIME_DECISIONS_MAX: usize = 12;
 const RUNTIME_CLAIMS_MAX: usize = 16;
+const RUNTIME_STORE_KEYS_MAX: usize = 32;
 const RUNTIME_GIT_PATHS_MAX: usize = 8;
 const RUNTIME_GIT_TIMEOUT_MS: i64 = 2_000;
 const RUNTIME_GIT_OUTPUT_MAX: usize = 64 * 1024;
 const RUNTIME_FIELD_MAX: usize = 120;
 
 /// Renders a compact, deterministic snapshot of live workspace state (active/unmerged subagents,
-/// worktrees/workflows, recorded decisions, running background processes, held file claims, and
-/// live git status when dirty or off main). Emits 0 bytes when all subsections are empty.
+/// worktrees/workflows, recorded decisions, running background processes, held file claims,
+/// populated codemode store keys, and live git status when dirty or off main). Emits 0 bytes when
+/// all subsections are empty.
 fn fold_runtime_state(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
     const owner = from(context);
     var body: std.ArrayList(u8) = .empty;
@@ -495,6 +500,9 @@ fn fold_runtime_state(context: *anyopaque, arena: Allocator) Allocator.Error![]c
     }
     if (owner.procs) |procs| {
         try append_runtime_procs(arena, &body, procs);
+    }
+    if (owner.session_store) |session_store| {
+        try append_runtime_store_keys(arena, &body, owner.project_hints.io, session_store);
     }
     if (owner.git_cwd.len > 0) {
         try append_runtime_git(arena, &body, owner.project_hints.io, owner.git_cwd);
@@ -729,6 +737,43 @@ fn append_runtime_claims(
             } else |_| {}
         } else |_| {}
     }
+}
+
+fn append_runtime_store_keys(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    io: std.Io,
+    session_store: *codemode.SessionStore,
+) Allocator.Error!void {
+    var keys: std.ArrayList([]const u8) = .empty;
+    {
+        session_store.mutex.lockUncancelable(io);
+        defer session_store.mutex.unlock(io);
+        if (session_store.values.count() == 0) return;
+        var it = session_store.values.keyIterator();
+        while (it.next()) |key_ptr| {
+            const key = std.mem.trim(u8, key_ptr.*, " \t\r\n");
+            if (key.len == 0) continue;
+            try keys.append(arena, try arena.dupe(u8, key));
+        }
+    }
+    if (keys.items.len == 0) return;
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn less_than(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less_than);
+    if (out.items.len > 0) try out.append(arena, '\n');
+    try out.appendSlice(arena, "Store keys: ");
+    const shown = @min(keys.items.len, RUNTIME_STORE_KEYS_MAX);
+    for (keys.items[0..shown], 0..) |key, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, compact_inline(key, RUNTIME_FIELD_MAX));
+    }
+    if (keys.items.len > shown) {
+        try out.print(arena, " (+{d} more)", .{keys.items.len - shown});
+    }
+    try out.append(arena, '\n');
 }
 
 const RunningJob = struct {
@@ -1395,7 +1440,9 @@ test "note sources: fold_runtime_state emits 0 bytes when empty and captures liv
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // 1. Empty NoteSources emits 0 bytes for both fold_runtime_state and fold_backend_state.
+    // 1. Empty NoteSources (including empty SessionStore) emits 0 bytes.
+    var empty_store: codemode.SessionStore = .{};
+    defer empty_store.deinit(testing.allocator);
     var empty_ns: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = "/nowhere" },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
@@ -1407,6 +1454,7 @@ test "note sources: fold_runtime_state emits 0 bytes when empty and captures liv
             planner_db,
             "sup:s_rt",
         ),
+        .session_store = &empty_store,
     };
     defer empty_ns.deinit();
     const empty_src = empty_ns.sources();
@@ -1416,7 +1464,6 @@ test "note sources: fold_runtime_state emits 0 bytes when empty and captures liv
     );
     const empty_ls = empty_ns.ledger_source();
     try testing.expectEqualStrings("", try empty_ls.read_fn(empty_ls.context, arena));
-
     // 2. Seed live/unmerged runs, decisions, claims, skill, job, and dirty git repo.
     try db.exec(
         "INSERT INTO run (id, parent, name, state, created, ended, data, session, orchestrator)" ++
@@ -1503,6 +1550,16 @@ test "note sources: fold_runtime_state emits 0 bytes when empty and captures liv
     procs.slots[1].job_number = 2;
     try procs.slots[1].command.appendSlice(arena, "echo done");
 
+    var live_store: codemode.SessionStore = .{};
+    defer live_store.deinit(testing.allocator);
+    for ([_][]const u8{ "zeta", "alpha", "mid" }) |k| {
+        try live_store.values.put(
+            testing.allocator,
+            try testing.allocator.dupe(u8, k),
+            try testing.allocator.dupe(u8, "\"v\""),
+        );
+    }
+
     var live_ns: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = repo_path },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, repo_path),
@@ -1516,6 +1573,7 @@ test "note sources: fold_runtime_state emits 0 bytes when empty and captures liv
         ),
         .skills = &skill_sess,
         .procs = &procs,
+        .session_store = &live_store,
         .git_cwd = repo_path,
     };
     defer live_ns.deinit();
@@ -1538,6 +1596,7 @@ test "note sources: fold_runtime_state emits 0 bytes when empty and captures liv
     try testing.expect(std.mem.find(u8, rt, "server/src/agent/fold.zig (fold work)") != null);
     try testing.expect(std.mem.find(u8, rt, "job #1") != null);
     try testing.expect(std.mem.find(u8, rt, "sleep 30") != null);
+    try testing.expect(std.mem.find(u8, rt, "Store keys: alpha, mid, zeta") != null);
     try testing.expect(std.mem.find(u8, rt, "Git: feat/fold-test @ ") != null);
     try testing.expect(std.mem.find(u8, rt, "1 dirty: dirty.zig") != null);
 

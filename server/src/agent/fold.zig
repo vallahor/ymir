@@ -1057,14 +1057,13 @@ fn render_note_raw(arena: Allocator, note: Note) Allocator.Error![]const u8 {
     try output.appendSlice(arena, NOTE_PREFIX ++ ANCHOR_LINE);
     try output.appendSlice(arena, note.anchor);
     if (body.items.len > 0) {
-        const sep = if (std.mem.findScalar(u8, note.anchor, '\n') != null) "\n\n" else "\n";
         var wrote_sep = false;
         var lines = std.mem.splitScalar(u8, body.items, '\n');
         while (lines.next()) |line| {
             if (line.len == 0 and lines.index == null) break;
             if (std.mem.startsWith(u8, std.mem.trim(u8, line, SPACE), ANCHOR_LINE)) continue;
             if (!wrote_sep) {
-                try output.appendSlice(arena, sep);
+                try output.appendSlice(arena, "\n\n");
                 try output.appendSlice(arena, line);
                 wrote_sep = true;
             } else {
@@ -1718,7 +1717,7 @@ test "fold note puts the anchor first and appends sections in reference order" {
         "[ymir summary] The conversation before this point was compacted; this is its summary. " ++
             "Finished work and checks that passed stand: do not redo or rerun them unless " ++
             "you edit a file they cover. Continue the current task.\n\n" ++
-            "Task (verbatim): Fix a.\nDone.\n\nscout\n\noutline\n\ndigest\n\nregions",
+            "Task (verbatim): Fix a.\n\nDone.\n\nscout\n\noutline\n\ndigest\n\nregions",
         try note_text(memory.allocator(), .{
             .body = "Done.\n  Task (verbatim): incorrect",
             .anchor = "Fix a.",

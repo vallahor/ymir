@@ -1461,7 +1461,9 @@ test "backend_fold: preserves verbatim goal, active skills, and runtime state wi
 
     try sess.open();
     try fold.on_line("READY:s-1");
-    try sess.prompt("p1", &.{.{ .text = "Ship cache-preserving fold survival." }});
+    try sess.prompt("p1", &.{.{
+        .text = "<skill name=\"zig-lang\">Use Zig 0.17.</skill>\nShip cache-preserving fold survival.",
+    }});
     try fold.on_line("TEXT:working");
     try fold.on_line("CONTEXT:120000,1000000");
     try fold.on_line("TURN_END");
@@ -1475,11 +1477,11 @@ test "backend_fold: preserves verbatim goal, active skills, and runtime state wi
         fold.staged_handoff,
         "Task (verbatim): Ship cache-preserving fold survival.",
     ) != null);
+    try testing.expectEqualStrings("Ship cache-preserving fold survival.", sess.goal_anchor());
     try testing.expect(
         std.mem.find(u8, fold.staged_handoff, "Active loaded skills: zig-lang") != null,
     );
     try testing.expect(std.mem.find(u8, fold.staged_handoff, "Git: feat/fold @ 1234567") != null);
-
     try fold.on_line("READY:s-2");
     try testing.expectEqual(Phase.idle, fold.phase);
 
