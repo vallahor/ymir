@@ -178,22 +178,42 @@ pub fn tool_refusal(
         .write, .edit => .write,
         .bash, .powershell => return null,
     };
-    const Args = struct { path: ?[]const u8 = null, paths: []const []const u8 = &.{} };
-    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The tool refuses its own bad arguments; no path reaches a file here.
-        else => return null,
-    };
-    // A search with no path reads the project root.
-    const root: []const []const u8 = if (op == .read and args.paths.len == 0) &.{"."} else &.{};
-    const own: []const []const u8 = if (args.path) |path| &.{path} else root;
-    for ([_][]const []const u8{ own, args.paths }) |list| for (list) |path| {
-        if (path.len == 0) continue;
-        const line = try check(arena, profile, op, path);
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    const object: ?std.json.ObjectMap = if (parsed) |value| switch (value) {
+        .object => |map| map,
+        else => null,
+    } else null;
+    var checked = false;
+    if (object) |map| {
+        if (map.get("path")) |value| switch (value) {
+            .string => |path| if (path.len > 0) {
+                checked = true;
+                const line = try check(arena, profile, op, path);
+                if (line.len > 0) return line;
+            },
+            else => {},
+        };
+        if (map.get("paths")) |value| switch (value) {
+            .array => |array| for (array.items) |item| switch (item) {
+                .string => |path| if (path.len > 0) {
+                    checked = true;
+                    const line = try check(arena, profile, op, path);
+                    if (line.len > 0) return line;
+                },
+                else => {},
+            },
+            else => {},
+        };
+    }
+    // A read or search with no path reads the project root.
+    if (op == .read and !checked) {
+        const line = try check(arena, profile, op, ".");
         if (line.len > 0) return line;
-    };
+    }
     return null;
 }
 
@@ -422,6 +442,46 @@ test "capability: a direct file tool's paths meet the sandbox (read, search, wri
     for (allowed) |case| {
         errdefer std.debug.print("refused: {t} {s}\n", .{ case.kind, case.args });
         try std.testing.expect(try tool_refusal(arena, profile, case.kind, case.args) == null);
+    }
+}
+
+test "capability: malformed extra fields or empty paths cannot bypass tool_refusal" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const profile: Profile = .{
+        .cwd = "/repo",
+        .home = "/home/user",
+        .sandbox = .{
+            .write_roots = &.{"/repo"},
+            .hide = &.{.{ .path = "/repo/private", .tree = true }},
+        },
+        .on = true,
+    };
+    const refused = [_]struct { kind: harness_catalog.Kind, args: []const u8 }{
+        .{ .kind = .write, .args = "{\"path\":\"/etc/hosts\",\"content\":\"x\",\"paths\":null}" },
+        .{ .kind = .read, .args = "{\"path\":\"private/key.pem\",\"paths\":1}" },
+        .{ .kind = .edit, .args = "{\"path\":\"private/a\",\"paths\":null}" },
+        .{ .kind = .find, .args = "{\"paths\":[\"src\",1,\"private/a\"]}" },
+    };
+    for (refused) |case| {
+        errdefer std.debug.print("allowed: {t} {s}\n", .{ case.kind, case.args });
+        try std.testing.expect(try tool_refusal(arena, profile, case.kind, case.args) != null);
+    }
+    // Empty, non-string or unparsed paths on a read/search fall back to ".", so a hidden cwd fails.
+    var hidden_cwd = profile;
+    hidden_cwd.cwd = "/repo/private";
+    const empty_reads = [_]struct { kind: harness_catalog.Kind, args: []const u8 }{
+        .{ .kind = .read, .args = "{\"path\":\"\"}" },
+        .{ .kind = .ls, .args = "{\"path\":123}" },
+        .{ .kind = .grep, .args = "{\"pattern\":\"x\",\"path\":\"\"}" },
+        .{ .kind = .find, .args = "{\"paths\":[\"\"]}" },
+        .{ .kind = .read, .args = "{\"path\":\"src/a.zig\",\"path\":\"private/key.pem\"}" },
+        .{ .kind = .ls, .args = "not-json" },
+    };
+    for (empty_reads) |case| {
+        errdefer std.debug.print("allowed: {t} {s}\n", .{ case.kind, case.args });
+        try std.testing.expect(try tool_refusal(arena, hidden_cwd, case.kind, case.args) != null);
     }
 }
 
