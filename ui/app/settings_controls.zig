@@ -33,6 +33,26 @@ pub fn px(ctx: *const Context, pixels: f32, cells: f32) f32 {
     return ctx.metrics.px(pixels, cells);
 }
 
+/// Available inner width of the active Settings content column (0 in cell mode).
+/// Available inner width of the active Settings content column (0 in cell mode).
+pub fn column_width(ctx: *const Context) f32 {
+    if (ctx.metrics.unit != .pixel) return 0;
+    const scale = ctx.metrics.line / 20;
+    const min_w = VALUE_FIELD_WIDTH_MIN * scale;
+    const rail_and_pad = (52 + 64) * scale;
+    const viewport_cap = @max(min_w, @floor(ctx.metrics.size.width - rail_and_pad));
+    if (ctx.find_tag("settings_column")) |col_id| {
+        if (ctx.box_of(col_id)) |box| {
+            if (box.width > 0) return @min(viewport_cap, @max(min_w, @floor(box.width)));
+        }
+    }
+    return viewport_cap;
+}
+pub fn capped_px(ctx: *const Context, pixels: f32, cells: f32) f32 {
+    const wanted = ctx.metrics.px(pixels, cells);
+    if (ctx.metrics.unit != .pixel) return wanted;
+    return @min(wanted, column_width(ctx));
+}
 pub const NoteOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",

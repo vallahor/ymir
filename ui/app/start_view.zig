@@ -649,7 +649,9 @@ fn draw_main_column(ctx: *Context, app: *App, inner_width: f32) Error!Action {
             action = .model;
         }
         // The host's default mode until the project has its own, as the draft footer shows it.
-        const mode = if (status.current[status_file.MODE_SETTING] == null)
+        const mode = if (status.policy_enabled == .off)
+            "Policy off"
+        else if (status.current[status_file.MODE_SETTING] == null)
             "Auto"
         else
             status.access_label();

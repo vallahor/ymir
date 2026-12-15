@@ -49,6 +49,19 @@ test "header: mode_highlight times Full access and mode_chip reflects gate state
     try testing.expectEqual(ymui.command.ColorToken.warning, st.mode_chip(&buf, false).color);
     _ = st.update_mode_highlight(12_000);
     try testing.expectEqual(ymui.command.ColorToken.muted, st.mode_chip(&buf, false).color);
+
+    // When policy_enabled is OFF, footer reports Policy off instead of Auto or active mode.
+    st.set_setting(.{ .key = "policy_enabled", .value = .{ .string = "off" } });
+    const off_chip = st.mode_chip(&buf, false);
+    try testing.expectEqualStrings("Policy off", off_chip.text);
+    try testing.expectEqual(ymui.command.ColorToken.faint_text, off_chip.color);
+    try testing.expectEqualStrings("Policy off", st.mode_chip(&buf, true).text);
+    try testing.expectEqualStrings("Policy off", st.access_label());
+
+    // Turning policy_enabled back ON restores the active mode label.
+    st.set_setting(.{ .key = "policy_enabled", .value = .{ .string = "on" } });
+    try testing.expectEqualStrings("Full access", st.mode_chip(&buf, false).text);
+    try testing.expectEqualStrings("Full access", st.access_label());
 }
 
 // reference: src/gui/app_header.odin:385

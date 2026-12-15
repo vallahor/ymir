@@ -3991,8 +3991,12 @@ fn draw_session(
     }
     if (project_text.len > 0) try inner.lower(ctx, kit.SideRow.meta(project_text, .faint));
     if (show_detail) {
-        var detail = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
-            .w(.{ .fixed = detail_width }).justify_end().items_center());
+        const detail_box = if (ctx.metrics.unit == .pixel)
+            div().at(@src()).w(.{ .fixed = detail_width }).h(.{ .fixed = sizes.action_button })
+                .justify_end().items_center()
+        else
+            div().at(@src()).w(.{ .fixed = detail_width }).justify_end().items_center();
+        var detail = try elements.open(ctx).begin_and_close(ctx, detail_box);
         const active_s = app.sessions.items[index].active_s;
         // A press gives the pin button the capture, and then the row is not hovered: the
         // button stays while it is hovered or held, or its release finds no button.

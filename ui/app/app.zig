@@ -169,8 +169,6 @@ pub const Intent = union(enum) {
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
     load_diff,
-    /// `/ymir-trust` as a `turn/start` text: the agent trusts the session's working tree.
-    trust,
     list_paths,
     read_path,
     /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
@@ -337,11 +335,12 @@ pub const PaletteLoad = struct {
         model_tools: bool = false,
         context: bool = false,
         auto_skill: bool = false,
-        _pad: u3 = 0,
+        policy_log: bool = false,
+        _pad: u2 = 0,
 
         pub fn any(self: ExtraPending) bool {
             return self.providers or self.settings or self.model_tools or
-                self.context or self.auto_skill;
+                self.context or self.auto_skill or self.policy_log;
         }
     };
 
@@ -4740,7 +4739,7 @@ pub const App = struct {
             .closed => app.skills.close(),
             .subscription => app.open_subscription_settings(ctx),
             .none => {},
-            .opened, .trust, .compact, .compress, .held_continue => unreachable,
+            .opened, .compact, .compress, .held_continue => unreachable,
         }
     }
 
@@ -6625,14 +6624,15 @@ pub const App = struct {
                     revisions[saved.index] = saved.revision;
                 }
             };
-            const pixel_queue_h: f32 = if (pixels and local != null and queue_lines > 0)
-                local.?.pixel_view_height(ctx, queue_editing, &app.composer.images)
-            else
-                @as(f32, @floatFromInt(queue_lines)) * ctx.metrics.line;
             const pixel_other_h = @as(
                 f32,
                 @floatFromInt(center.timeline_lines - timeline_lines - queue_lines),
             ) * ctx.metrics.line + steer_room;
+            const queue_max_h = @max(0, center.timeline_height - pixel_other_h);
+            const pixel_queue_h: f32 = if (pixels and local != null and queue_lines > 0)
+                local.?.pixel_view_height(ctx, queue_editing, &app.composer.images, queue_max_h)
+            else
+                @as(f32, @floatFromInt(queue_lines)) * ctx.metrics.line;
             const show_first_run = pixels and app.current() != null and
                 app.timeline.rows.len == 0 and app.active_subagent_tab() == null and
                 !app.timeline.busy() and app.status.model().len == 0 and
@@ -6758,6 +6758,7 @@ pub const App = struct {
             images,
             preview,
             thumbs,
+            null,
         );
         if (steer) |action| app.ask(.{ .queue_action = action });
         if (local) |q| {
@@ -6765,6 +6766,11 @@ pub const App = struct {
                 .none => .none,
                 .queue, .steer => |key| key,
             };
+            const local_other_h = @as(
+                f32,
+                @floatFromInt(center.timeline_lines - timeline_lines - queue_lines),
+            ) * ctx.metrics.line + steer_room;
+            const local_max_h = @max(0, center.timeline_height - local_other_h);
             const action = try q.draw(
                 ctx,
                 @src(),
@@ -6777,6 +6783,7 @@ pub const App = struct {
                 images,
                 preview,
                 thumbs,
+                if (pixels) local_max_h else null,
             );
             if (action) |picked| {
                 if (picked.kind == .cancel_edit) {
@@ -7059,12 +7066,6 @@ pub const App = struct {
             .held_continue => {
                 app.status.held_count = 0;
                 app.ask(.held_continue);
-                ctx.refresh(@src());
-            },
-            .trust => {
-                // Hidden until the agent reports the trust again: one click, one command.
-                app.status.untrusted = false;
-                app.ask(.trust);
                 ctx.refresh(@src());
             },
         }

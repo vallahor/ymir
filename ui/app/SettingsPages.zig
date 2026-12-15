@@ -585,7 +585,20 @@ pub fn draw_chat(ctx: *Context, cs: *ClientSettings) Error!void {
         var act_tag_buf: [24]u8 = undefined;
         const act_tag = std.mem.print(&act_tag_buf, "trig_action_{d}", .{i}) catch unreachable;
         var act_idx: u32 = @backingInt(cs.triggers[i].action);
-        if (try ymui.Segmented.new(&act_idx, &action_labels)
+        const narrow_trig = ctx.metrics.unit == .pixel and
+            controls.column_width(ctx) < controls.px(ctx, 320, 40);
+        if (narrow_trig) {
+            const res = try ymui.components.Select.new(&act_idx, &action_labels)
+                .key(.{ .number = @intCast(i) })
+                .tag(act_tag)
+                .width(controls.capped_px(ctx, 130, 14))
+                .tab_navigates(true)
+                .show(ctx, @src());
+            if (res.changed and act_idx < action_labels.len) {
+                cs.triggers[i].action = @fromBackingInt(@intCast(@as(u8, @intCast(act_idx))));
+                ctx.refresh(@src());
+            }
+        } else if (try ymui.Segmented.new(&act_idx, &action_labels)
             .key(.{ .number = @intCast(i) })
             .tag(act_tag)
             .accessible_label("Trigger action")

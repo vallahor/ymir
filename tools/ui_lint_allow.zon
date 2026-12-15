@@ -37,7 +37,7 @@
     .{ .path = "app/start_view.zig", .raw_scale = 2 },
     .{ .path = "app/status.zig", .count = 2, .raw_scale = 5 },
     .{ .path = "app/status_cost_test.zig", .count = 4 },
-    .{ .path = "app/status_more.zig", .count = 6, .raw_scale = 12, .raw_fixed = 1 },
+    .{ .path = "app/status_more.zig", .count = 6, .raw_scale = 9, .raw_fixed = 1 },
     .{ .path = "app/subagent_activity.zig", .raw_scale = 1 },
     .{ .path = "app/timeline_layout.zig", .raw_scale = 6 },
     .{ .path = "app/timeline_rail.zig", .count = 13, .raw_scale = 14 },

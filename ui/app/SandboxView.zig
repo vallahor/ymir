@@ -19,7 +19,62 @@ const Allocator = std.mem.Allocator;
 pub const GRANTS_MAX = 32;
 pub const GRANT_PATH_BYTES_MAX = 512;
 pub const RULE_TEXT_BYTES_MAX = 256;
+pub const POLICY_LOG_MAX = 50;
+pub const POLICY_LOG_TEXT_MAX = 256;
+pub const POLICY_LOG_META_MAX = 96;
 
+/// Closed capability set matching `server/src/policy/layers.zig` `Capability` (`deny_caps`).
+pub const Capability = enum(u8) {
+    shell,
+    write,
+    http,
+    git,
+    subagent,
+    mcp,
+
+    pub fn parse(text: []const u8) ?Capability {
+        return std.meta.stringToEnum(Capability, text);
+    }
+
+    pub fn wire_str(cap: Capability) []const u8 {
+        return @tagName(cap);
+    }
+
+    pub fn label(cap: Capability) []const u8 {
+        return switch (cap) {
+            .shell => "Block shell",
+            .write => "Block file writes",
+            .http => "Block outbound HTTP",
+            .git => "Block git",
+            .subagent => "Block subagents",
+            .mcp => "Block MCP tools",
+        };
+    }
+
+    pub fn description(cap: Capability) []const u8 {
+        return switch (cap) {
+            .shell => "Deny shell execution (`run{}`, `procs{}`).",
+            .write => "Deny file modifications (`edit{}`, `write{}`).",
+            .http => "Deny outbound HTTP requests (`http{}`).",
+            .git => "Deny git operations (`git.*`).",
+            .subagent => "Deny subagent and workflow delegation (`subagent.*`, `workflow.*`).",
+            .mcp => "Deny external MCP tool calls (`mcp.*`).",
+        };
+    }
+
+    pub fn tag_name(cap: Capability) []const u8 {
+        return switch (cap) {
+            .shell => "access_deny_cap_shell",
+            .write => "access_deny_cap_write",
+            .http => "access_deny_cap_http",
+            .git => "access_deny_cap_git",
+            .subagent => "access_deny_cap_subagent",
+            .mcp => "access_deny_cap_mcp",
+        };
+    }
+};
+
+pub const CapabilitySet = std.EnumSet(Capability);
 pub const Key = enum(u8) {
     policy_enabled,
     policy_default,
@@ -382,6 +437,11 @@ pub const Edit = union(enum) {
         key: Key,
         value: Value,
     },
+    toggle_deny_cap: struct {
+        scope: TargetScope,
+        cap: Capability,
+        deny: bool,
+    },
     add_policy_rule: struct {
         scope: TargetScope,
         list: SimpleRuleList,
@@ -404,6 +464,11 @@ pub const Edit = union(enum) {
         scope: TargetScope,
         index: u8,
     },
+    revoke_policy_grant: struct {
+        scope: TargetScope,
+        index: u8,
+    },
+    refresh_policy_log,
 };
 
 pub const Effective = struct {
@@ -475,15 +540,80 @@ pub const GrantList = struct {
     }
 };
 
-/// One scope's `policy` JSON object: 6 editable simple rule lists plus serialized preservation
-/// of any other keys (`rules`, `escalate`, etc.) so writes never drop custom rules.
+/// Bounded copy of one `session/policy_log` row for display in Settings > Security.
+pub const PolicyLogEntry = struct {
+    decision: wire.PolicyLogResult.Decision = .deny,
+    at: i64 = 0,
+    action_buf: [POLICY_LOG_TEXT_MAX]u8 = undefined,
+    action_len: u16 = 0,
+    tool_buf: [POLICY_LOG_META_MAX]u8 = undefined,
+    tool_len: u8 = 0,
+    rule_buf: [POLICY_LOG_TEXT_MAX]u8 = undefined,
+    rule_len: u16 = 0,
+    layer_buf: [POLICY_LOG_META_MAX]u8 = undefined,
+    layer_len: u8 = 0,
+    answer_buf: [POLICY_LOG_META_MAX]u8 = undefined,
+    answer_len: u8 = 0,
+
+    pub fn from_wire(row: wire.PolicyLogResult.Row) PolicyLogEntry {
+        var out: PolicyLogEntry = .{
+            .decision = row.decision,
+            .at = row.at,
+        };
+        out.action_len = copy_clipped(&out.action_buf, row.action);
+        out.tool_len = @intCast(copy_clipped(&out.tool_buf, row.tool));
+        out.rule_len = copy_clipped(&out.rule_buf, row.rule);
+        out.layer_len = @intCast(copy_clipped(&out.layer_buf, row.layer));
+        out.answer_len = @intCast(copy_clipped(&out.answer_buf, row.answer));
+        return out;
+    }
+
+    pub fn action(self: *const PolicyLogEntry) []const u8 {
+        return self.action_buf[0..self.action_len];
+    }
+
+    pub fn tool(self: *const PolicyLogEntry) []const u8 {
+        return self.tool_buf[0..self.tool_len];
+    }
+
+    pub fn rule(self: *const PolicyLogEntry) []const u8 {
+        return self.rule_buf[0..self.rule_len];
+    }
+
+    pub fn layer(self: *const PolicyLogEntry) []const u8 {
+        return self.layer_buf[0..self.layer_len];
+    }
+
+    pub fn answer(self: *const PolicyLogEntry) []const u8 {
+        return self.answer_buf[0..self.answer_len];
+    }
+
+    pub fn decision_label(self: *const PolicyLogEntry) []const u8 {
+        return switch (self.decision) {
+            .deny => "DENY",
+            .ask => "ASK",
+            .sandbox_deny => "SANDBOX DENY",
+        };
+    }
+
+    fn copy_clipped(dst: []u8, src: []const u8) u16 {
+        const clipped = ymui.markdown.clip_utf8(src, dst.len);
+        @memcpy(dst[0..clipped.len], clipped);
+        return @intCast(clipped.len);
+    }
+};
+
+/// One scope's `policy` JSON object: `deny_caps`, 6 editable simple rule lists, plus serialized
+/// preservation of any other keys (`rules`, `escalate`, etc.) so writes never drop custom rules.
 pub const PolicyScopeData = struct {
+    deny_caps: CapabilitySet = .empty,
     lists: std.EnumArray(SimpleRuleList, std.ArrayList([]u8)) = .initFill(.empty),
     /// Compact JSON object holding non-simple keys (e.g. `{"rules":[...]}`), or null if none.
     extra_json: ?[]u8 = null,
     has_raw_rules: bool = false,
 
     pub fn clear(self: *PolicyScopeData, gpa: Allocator) void {
+        self.deny_caps = .empty;
         for (std.enums.values(SimpleRuleList)) |kind| {
             const list = self.lists.getPtr(kind);
             for (list.items) |item| gpa.free(item);
@@ -493,7 +623,6 @@ pub const PolicyScopeData = struct {
         self.extra_json = null;
         self.has_raw_rules = false;
     }
-
     pub fn deinit(self: *PolicyScopeData, gpa: Allocator) void {
         self.clear(gpa);
         for (std.enums.values(SimpleRuleList)) |kind| {
@@ -544,6 +673,12 @@ pub const PolicyScopeData = struct {
         return true;
     }
 
+    pub fn set_deny_cap(self: *PolicyScopeData, cap: Capability, deny: bool) bool {
+        if (self.deny_caps.contains(cap) == deny) return false;
+        self.deny_caps.setPresent(cap, deny);
+        return true;
+    }
+
     pub fn load_value(self: *PolicyScopeData, gpa: Allocator, val: wire.Value) void {
         self.clear(gpa);
         const obj = switch (val) {
@@ -552,6 +687,7 @@ pub const PolicyScopeData = struct {
         };
         var extras: std.json.ObjectMap = .empty;
         defer extras.deinit(gpa);
+        const SpecialKey = enum { rules, deny_caps };
         var it = obj.iterator();
         while (it.next()) |entry| {
             const key = entry.key_ptr.*;
@@ -565,9 +701,10 @@ pub const PolicyScopeData = struct {
                         };
                     }
                 }
+            } else if (std.meta.stringToEnum(SpecialKey, key) == .deny_caps) {
+                self.deny_caps = parse_deny_caps_val(entry.value_ptr.*);
             } else {
-                const RawKey = enum { rules };
-                if (std.meta.stringToEnum(RawKey, key) == .rules) self.has_raw_rules = true;
+                if (std.meta.stringToEnum(SpecialKey, key) == .rules) self.has_raw_rules = true;
                 extras.put(gpa, key, entry.value_ptr.*) catch |err| {
                     std.log.warn("access: policy extra load failed: {s}", .{@errorName(err)});
                     return;
@@ -590,6 +727,7 @@ pub const PolicyScopeData = struct {
         arena: Allocator,
     ) Allocator.Error!wire.Value {
         var obj: std.json.ObjectMap = .empty;
+        const SpecialKey = enum { deny_caps };
         if (self.extra_json) |raw_json| {
             const parsed = std.json.parseFromSliceLeaky(
                 wire.Value,
@@ -606,10 +744,20 @@ pub const PolicyScopeData = struct {
                     while (it.next()) |entry| {
                         const key_name = entry.key_ptr.*;
                         if (std.meta.stringToEnum(SimpleRuleList, key_name) != null) continue;
+                        if (std.meta.stringToEnum(SpecialKey, key_name) == .deny_caps) continue;
                         try obj.put(arena, try arena.dupe(u8, key_name), entry.value_ptr.*);
                     }
                 }
             }
+        }
+        if (self.deny_caps.count() > 0) {
+            var arr = std.json.Array.init(arena);
+            for (std.enums.values(Capability)) |cap| {
+                if (self.deny_caps.contains(cap)) {
+                    try arr.append(.{ .string = try arena.dupe(u8, cap.wire_str()) });
+                }
+            }
+            try obj.put(arena, "deny_caps", .{ .array = arr });
         }
         for (std.enums.values(SimpleRuleList)) |kind| {
             const items = self.lists.getPtrConst(kind).items;
@@ -697,8 +845,15 @@ sandbox_level_layers: std.EnumArray(Layer, ?SandboxLevel) = .initFill(null),
 net_layers: std.EnumArray(Layer, ?NetPolicy) = .initFill(null),
 bash_layers: std.EnumArray(Layer, ?BashPolicy) = .initFill(null),
 policy_scopes: std.EnumArray(TargetScope, PolicyScopeData) = .initFill(.{}),
+shared_deny_caps: CapabilitySet = .empty,
 net_allow_scopes: std.EnumArray(TargetScope, HostList) = .initFill(.{}),
 grants: std.EnumArray(TargetScope, GrantList) = .initFill(.{}),
+policy_grants: std.EnumArray(TargetScope, GrantList) = .initFill(.{}),
+policy_log: [POLICY_LOG_MAX]PolicyLogEntry = undefined,
+policy_log_len: u16 = 0,
+policy_log_loaded: bool = false,
+policy_log_error_buf: [160]u8 = undefined,
+policy_log_error_len: u16 = 0,
 
 pub fn deinit(self: *SandboxView, gpa: Allocator) void {
     for (std.enums.values(TargetScope)) |scope| {
@@ -707,7 +862,7 @@ pub fn deinit(self: *SandboxView, gpa: Allocator) void {
     }
 }
 
-/// Clears cached server settings (scalar layers, policy rules, allowed hosts, and grants).
+/// Clears cached server settings (scalar layers, policy rules, allowed hosts, grants, audit log).
 /// Call on session switch and before applying a full `settings/read` snapshot because omitted
 /// keys mean unset in every layer.
 pub fn clear_settings(self: *SandboxView, gpa: Allocator) void {
@@ -717,11 +872,58 @@ pub fn clear_settings(self: *SandboxView, gpa: Allocator) void {
     self.sandbox_level_layers = .initFill(null);
     self.net_layers = .initFill(null);
     self.bash_layers = .initFill(null);
+    self.shared_deny_caps = .empty;
     for (std.enums.values(TargetScope)) |scope| {
         self.policy_scopes.getPtr(scope).clear(gpa);
         self.net_allow_scopes.getPtr(scope).clear(gpa);
         self.grants.getPtr(scope).clear();
+        self.policy_grants.getPtr(scope).clear();
     }
+    self.clear_policy_log();
+}
+
+pub fn clear_policy_log(self: *SandboxView) void {
+    self.policy_log_len = 0;
+    self.policy_log_loaded = false;
+    self.policy_log_error_len = 0;
+}
+
+pub fn take_policy_log(self: *SandboxView, result: wire.PolicyLogResult) void {
+    const count = @min(result.events.len, POLICY_LOG_MAX);
+    for (result.events[0..count], 0..) |row, idx| {
+        self.policy_log[idx] = PolicyLogEntry.from_wire(row);
+    }
+    self.policy_log_len = @intCast(count);
+    self.policy_log_loaded = true;
+    self.policy_log_error_len = 0;
+}
+
+pub fn take_policy_log_error(self: *SandboxView, msg: []const u8) void {
+    const clipped = ymui.markdown.clip_utf8(msg, self.policy_log_error_buf.len);
+    @memcpy(self.policy_log_error_buf[0..clipped.len], clipped);
+    self.policy_log_error_len = @intCast(clipped.len);
+    self.policy_log_loaded = true;
+}
+
+pub fn policy_log_slice(self: *const SandboxView) []const PolicyLogEntry {
+    return self.policy_log[0..self.policy_log_len];
+}
+
+pub fn effective_deny_caps(self: *const SandboxView) CapabilitySet {
+    var all = self.shared_deny_caps;
+    for (std.enums.values(TargetScope)) |scope| {
+        all.setUnion(self.policy_scopes.getPtrConst(scope).deny_caps);
+    }
+    return all;
+}
+
+pub fn deny_caps_other_scopes(self: *const SandboxView, current: TargetScope) CapabilitySet {
+    var other = self.shared_deny_caps;
+    for (std.enums.values(TargetScope)) |scope| {
+        if (scope == current) continue;
+        other.setUnion(self.policy_scopes.getPtrConst(scope).deny_caps);
+    }
+    return other;
 }
 
 /// Parse `/ymir-sandbox on|off` typed in the composer.
@@ -759,6 +961,7 @@ pub fn take_setting(self: *SandboxView, gpa: Allocator, setting: wire.SettingVal
         net_allow,
         sandbox_bash,
         secret_grants,
+        policy_grants,
     };
     const which = std.meta.stringToEnum(Known, setting.key) orelse return;
     switch (which) {
@@ -800,19 +1003,27 @@ pub fn take_setting(self: *SandboxView, gpa: Allocator, setting: wire.SettingVal
         ),
         .policy => {
             if (setting.chain.len > 0) {
+                self.shared_deny_caps = .empty;
                 for (std.enums.values(TargetScope)) |scope| {
                     self.policy_scopes.getPtr(scope).clear(gpa);
                 }
                 for (setting.chain) |entry| {
                     if (entry.refused) continue;
+                    if (entry.scope == .project_shared) {
+                        self.shared_deny_caps = parse_policy_obj_deny_caps(entry.value);
+                        continue;
+                    }
                     const scope = TargetScope.from_wire_layer(entry.scope) orelse continue;
                     self.policy_scopes.getPtr(scope).load_value(gpa, entry.value);
                 }
             } else if (setting.scope) |wire_scope| {
-                if (TargetScope.from_wire_layer(wire_scope)) |scope| {
+                if (wire_scope == .project_shared) {
+                    self.shared_deny_caps = parse_policy_obj_deny_caps(setting.value);
+                } else if (TargetScope.from_wire_layer(wire_scope)) |scope| {
                     self.policy_scopes.getPtr(scope).load_value(gpa, setting.value);
                 }
             } else if (setting.value == .null) {
+                self.shared_deny_caps = .empty;
                 for (std.enums.values(TargetScope)) |scope| {
                     self.policy_scopes.getPtr(scope).clear(gpa);
                 }
@@ -839,32 +1050,8 @@ pub fn take_setting(self: *SandboxView, gpa: Allocator, setting: wire.SettingVal
                 self.net_allow_scopes.getPtr(.project).clear(gpa);
             }
         },
-        .secret_grants => {
-            if (setting.chain.len > 0) {
-                self.grants.getPtr(.project).clear();
-                self.grants.getPtr(.session).clear();
-                for (setting.chain) |entry| {
-                    if (entry.refused) continue;
-                    switch (entry.scope) {
-                        .project => load_grants(self.grants.getPtr(.project), entry.value),
-                        .session => load_grants(self.grants.getPtr(.session), entry.value),
-                        else => {},
-                    }
-                }
-            } else if (setting.scope) |scope| {
-                switch (scope) {
-                    .project => {
-                        self.grants.getPtr(.project).clear();
-                        load_grants(self.grants.getPtr(.project), setting.value);
-                    },
-                    .session => {
-                        self.grants.getPtr(.session).clear();
-                        load_grants(self.grants.getPtr(.session), setting.value);
-                    },
-                    else => {},
-                }
-            }
-        },
+        .secret_grants => load_scoped_grants(&self.grants, setting),
+        .policy_grants => load_scoped_grants(&self.policy_grants, setting),
     }
 }
 
@@ -921,6 +1108,15 @@ pub fn apply_write(
     }
 }
 
+pub fn apply_deny_cap(
+    self: *SandboxView,
+    scope: TargetScope,
+    cap: Capability,
+    deny: bool,
+) bool {
+    return self.policy_scopes.getPtr(scope).set_deny_cap(cap, deny);
+}
+
 pub fn apply_policy_add(
     self: *SandboxView,
     gpa: Allocator,
@@ -930,7 +1126,6 @@ pub fn apply_policy_add(
 ) Allocator.Error!bool {
     return self.policy_scopes.getPtr(scope).add_item(gpa, list, text);
 }
-
 pub fn apply_policy_remove(
     self: *SandboxView,
     gpa: Allocator,
@@ -1329,6 +1524,47 @@ pub fn draw(
         }
     }
 
+    // Capability deny_caps toggles for the selected scope (union across active layers)
+    {
+        const scope_caps = self.policy_scopes.getPtrConst(scope).deny_caps;
+        const other_caps = self.deny_caps_other_scopes(scope);
+        const cap_hint = if (eff.policy_enabled == .on) "Active" else "Used when Policy is ON";
+        for (std.enums.values(Capability), 0..) |cap, idx| {
+            const denied_here = scope_caps.contains(cap);
+            const denied_elsewhere = other_caps.contains(cap);
+            var desc_buf: [192]u8 = undefined;
+            const desc = if (denied_elsewhere and !denied_here)
+                std.mem.print(
+                    &desc_buf,
+                    "{s} Also blocked by another scope ({s}).",
+                    .{ cap.description(), cap_hint },
+                ) catch cap.description()
+            else
+                std.mem.print(
+                    &desc_buf,
+                    "{s} ({s}).",
+                    .{ cap.description(), cap_hint },
+                ) catch cap.description();
+            const key_num: u64 = 100 + idx;
+            const row = try SettingsRow.new(cap.label())
+                .key(.{ .number = key_num })
+                .description(desc)
+                .dirty(denied_here)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
+            if (row.reset and denied_here and edit == null) {
+                edit = .{ .toggle_deny_cap = .{ .scope = scope, .cap = cap, .deny = false } };
+            }
+            var on = denied_here;
+            if (try ymui.Toggle.draw(ctx, @src(), "", &on, .{
+                .key = .{ .number = key_num },
+                .tag = cap.tag_name(),
+            }) and on != denied_here and edit == null) {
+                edit = .{ .toggle_deny_cap = .{ .scope = scope, .cap = cap, .deny = on } };
+            }
+        }
+    }
+
     // Simple policy rule lists for the selected scope
     {
         const policy_data = self.policy_scopes.getPtrConst(scope);
@@ -1358,7 +1594,7 @@ pub fn draw(
         var list_idx: u32 = @backingInt(self.selected_rule_list);
         if ((try Select.new(&list_idx, &list_labels)
             .tag("access_policy_list_kind")
-            .width(controls.px(ctx, 130, 14))
+            .width(controls.capped_px(ctx, 130, 14))
             .tab_navigates(true)
             .show(ctx, @src())).changed)
         {
@@ -1443,6 +1679,126 @@ pub fn draw(
         }
     }
 
+    // Policy grants (each revocable, project & session scopes)
+    {
+        const policy_grant_note = "An asked action allowed from an approval card " ++
+            "(\"<kind> <target>\"). Revoke makes the policy gate ask again.";
+        var any_policy_grant = false;
+        for ([_]TargetScope{ .project, .session }) |grant_scope| {
+            const list = self.policy_grants.getPtrConst(grant_scope);
+            for (list.slice(), 0..) |grant, idx| {
+                any_policy_grant = true;
+                var title_buf: [GRANT_PATH_BYTES_MAX + 40]u8 = undefined;
+                const title = switch (grant_scope) {
+                    .project => std.mem.print(
+                        &title_buf,
+                        "Project policy grant: {s}",
+                        .{grant.slice()},
+                    ) catch grant.slice(),
+                    .session => std.mem.print(
+                        &title_buf,
+                        "Session policy grant: {s}",
+                        .{grant.slice()},
+                    ) catch grant.slice(),
+                    .global => unreachable,
+                };
+                const key_num: u64 = 1700 + @as(u64, @backingInt(grant_scope)) * GRANTS_MAX + idx;
+                _ = try SettingsRow.new(title)
+                    .key(.{ .number = key_num })
+                    .description(policy_grant_note)
+                    .begin(ctx, @src());
+                defer SettingsRow.end(ctx);
+                var tag_buf: [32]u8 = undefined;
+                const tag = std.mem.print(
+                    &tag_buf,
+                    "policy_grant_{d}_{d}",
+                    .{ @backingInt(grant_scope), idx },
+                ) catch "policy_grant";
+                if (try ymui.Button.wide(ctx, @src(), "Revoke", .{
+                    .key = .{ .number = key_num },
+                    .tag = tag,
+                    .variant = .secondary,
+                }) and edit == null) {
+                    edit = .{ .revoke_policy_grant = .{
+                        .scope = grant_scope,
+                        .index = @intCast(idx),
+                    } };
+                }
+            }
+        }
+        if (!any_policy_grant) {
+            try controls.note(
+                ctx,
+                @src(),
+                "No session or project policy grants.",
+                .{ .tag = "access_policy_grants_empty" },
+            );
+        }
+    }
+
+    // Policy audit log (`session/policy_log`, newest first)
+    try SectionHeader.new("Policy audit log")
+        .tag("access_policy_log_section")
+        .show(ctx, @src());
+    {
+        var desc_buf: [160]u8 = undefined;
+        const log_desc = if (!has_session)
+            "Open a session to inspect policy audit events (deny, ask, sandbox_deny)."
+        else if (self.policy_log_loaded)
+            std.mem.print(
+                &desc_buf,
+                "Showing {d} recent policy audit event(s) for this session (newest first).",
+                .{self.policy_log_len},
+            ) catch "Recent policy audit events for this session (newest first)."
+        else
+            "Audit log of policy deny, ask, and sandbox_deny decisions for this session.";
+        _ = try SettingsRow.new("Audit events")
+            .key(.{ .number = 18 })
+            .description(log_desc)
+            .begin(ctx, @src());
+        defer SettingsRow.end(ctx);
+        if (try ymui.Button.wide(ctx, @src(), "Refresh", .{
+            .key = .{ .number = 18 },
+            .tag = "access_policy_log_refresh",
+            .variant = .secondary,
+            .disabled = !has_session,
+        }) and edit == null) {
+            edit = .refresh_policy_log;
+        }
+    }
+    if (self.policy_log_error_len > 0) {
+        try controls.note(
+            ctx,
+            @src(),
+            self.policy_log_error_buf[0..self.policy_log_error_len],
+            .{ .tag = "access_policy_log_error", .color = .danger },
+        );
+    } else if (has_session and self.policy_log_loaded and self.policy_log_len == 0) {
+        try controls.note(
+            ctx,
+            @src(),
+            "No policy audit events recorded for this session.",
+            .{ .tag = "access_policy_log_empty" },
+        );
+    } else if (self.policy_log_len > 0) {
+        for (self.policy_log_slice(), 0..) |*entry, idx| {
+            var title_buf: [POLICY_LOG_TEXT_MAX + 24]u8 = undefined;
+            const title = std.mem.print(
+                &title_buf,
+                "[{s}] {s}",
+                .{ entry.decision_label(), entry.action() },
+            ) catch entry.action();
+            var meta_buf: [POLICY_LOG_TEXT_MAX + POLICY_LOG_META_MAX * 3 + 32]u8 = undefined;
+            const meta = format_policy_log_meta(entry, &meta_buf);
+            const key_num: u64 = 2000 + idx;
+            _ = try SettingsRow.new(title)
+                .key(.{ .number = key_num })
+                .description(meta)
+                .begin(ctx, @src());
+            defer SettingsRow.end(ctx);
+        }
+    }
+
     // 2. OS Sandbox (Shell isolation) card/section — default OFF
     try SectionHeader.new("OS Sandbox (Shell isolation)")
         .tag("access_sandbox_section")
@@ -1515,7 +1871,7 @@ pub fn draw(
         var picked = at;
         if ((try Select.new(&picked, &level_labels)
             .tag("access_sandbox_level")
-            .width(controls.px(ctx, 160, 16))
+            .width(controls.capped_px(ctx, 160, 16))
             .tab_navigates(true)
             .show(ctx, @src())).changed and picked != at and edit == null)
         {
@@ -1551,11 +1907,21 @@ pub fn draw(
         }
         const opts = [_][]const u8{ "Inherit", "Off", "Localhost", "Allowlist", "On" };
         var picked = at;
-        if (try ymui.Segmented.new(&picked, &opts)
-            .key(.{ .number = 22 })
-            .tag("access_sandbox_net")
-            .show(ctx, @src()) and picked != at and edit == null)
-        {
+        const narrow_net = ctx.metrics.unit == .pixel and
+            controls.column_width(ctx) < controls.px(ctx, 320, 40);
+        const net_changed = if (narrow_net)
+            (try Select.new(&picked, &opts)
+                .key(.{ .number = 22 })
+                .tag("access_sandbox_net")
+                .width(controls.capped_px(ctx, 160, 16))
+                .tab_navigates(true)
+                .show(ctx, @src())).changed
+        else
+            try ymui.Segmented.new(&picked, &opts)
+                .key(.{ .number = 22 })
+                .tag("access_sandbox_net")
+                .show(ctx, @src());
+        if (net_changed and picked != at and edit == null) {
             const val: Value = switch (picked) {
                 0 => .inherit,
                 1 => .{ .net = .off },
@@ -1781,4 +2147,78 @@ fn load_grants(dst: *GrantList, value: wire.Value) void {
     for (arr.items) |elem| {
         if (elem == .string) dst.add(elem.string);
     }
+}
+
+fn load_scoped_grants(
+    target: *std.EnumArray(TargetScope, GrantList),
+    setting: wire.SettingValue,
+) void {
+    if (setting.chain.len > 0) {
+        target.getPtr(.project).clear();
+        target.getPtr(.session).clear();
+        for (setting.chain) |entry| {
+            if (entry.refused) continue;
+            switch (entry.scope) {
+                .project => load_grants(target.getPtr(.project), entry.value),
+                .session => load_grants(target.getPtr(.session), entry.value),
+                else => {},
+            }
+        }
+    } else if (setting.scope) |scope| {
+        switch (scope) {
+            .project => {
+                target.getPtr(.project).clear();
+                load_grants(target.getPtr(.project), setting.value);
+            },
+            .session => {
+                target.getPtr(.session).clear();
+                load_grants(target.getPtr(.session), setting.value);
+            },
+            else => {},
+        }
+    } else if (setting.value == .null) {
+        target.getPtr(.project).clear();
+        target.getPtr(.session).clear();
+    }
+}
+
+fn parse_deny_caps_val(value: wire.Value) CapabilitySet {
+    var set: CapabilitySet = .empty;
+    const arr = switch (value) {
+        .array => |a| a,
+        else => return set,
+    };
+    for (arr.items) |elem| {
+        if (elem != .string) continue;
+        if (Capability.parse(elem.string)) |cap| set.insert(cap);
+    }
+    return set;
+}
+
+fn parse_policy_obj_deny_caps(value: wire.Value) CapabilitySet {
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return .empty,
+    };
+    const field = obj.get("deny_caps") orelse return .empty;
+    return parse_deny_caps_val(field);
+}
+
+fn format_policy_log_meta(entry: *const PolicyLogEntry, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var first = true;
+    const parts = [_]struct { prefix: []const u8, val: []const u8 }{
+        .{ .prefix = "tool: ", .val = entry.tool() },
+        .{ .prefix = "rule: ", .val = entry.rule() },
+        .{ .prefix = "layer: ", .val = entry.layer() },
+        .{ .prefix = "answer: ", .val = entry.answer() },
+    };
+    for (parts) |part| {
+        if (part.val.len == 0) continue;
+        if (!first) w.writeAll(" · ") catch break;
+        w.writeAll(part.prefix) catch break;
+        w.writeAll(part.val) catch break;
+        first = false;
+    }
+    return w.buffered();
 }

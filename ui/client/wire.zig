@@ -555,9 +555,19 @@ pub const PolicyLogResult = struct {
 
     pub const Decision = enum { deny, ask, sandbox_deny };
     pub const Row = struct {
+        id: i64 = 0,
+        at: i64 = 0,
+        run: []const u8 = "",
         call_id: []const u8,
+        tool: []const u8 = "",
         action: []const u8,
         decision: Decision,
+        rule: []const u8 = "",
+        layer: []const u8 = "",
+        answer: []const u8 = "",
+        answered_by: []const u8 = "",
+        answered_at: i64 = 0,
+        note: []const u8 = "",
     };
 };
 

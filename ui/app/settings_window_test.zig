@@ -2378,6 +2378,92 @@ test "settings sandbox: layers, shared narrowing, command parse, summary, and gr
     _ = wire;
 }
 
+test "settings access: deny_caps toggles, policy_grants revoke, and policy_log viewer" {
+    const SandboxView = @import("SandboxView.zig");
+    const wire = @import("ymir_client").wire;
+
+    var view: SandboxView = .{};
+    defer view.deinit(gpa);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. deny_caps loads from `policy` JSON and round-trips preserving rules.
+    const pol_json =
+        \\{"deny_caps":["http","git"],"rules":[{"match":"exec:ls","decision":"allow"}]}
+    ;
+    const pol_val = try std.json.parseFromSliceLeaky(wire.Value, arena, pol_json, .{});
+    view.take_setting(gpa, .{
+        .key = "policy",
+        .chain = &.{
+            .{ .scope = .project, .value = pol_val },
+        },
+    });
+    const proj_caps = view.policy_scopes.getPtrConst(.project).deny_caps;
+    try testing.expect(proj_caps.contains(.http));
+    try testing.expect(proj_caps.contains(.git));
+    try testing.expect(!proj_caps.contains(.shell));
+
+    try testing.expect(view.apply_deny_cap(.project, .shell, true));
+    try testing.expect(view.apply_deny_cap(.project, .http, false));
+    const built = try view.build_policy_value(arena, .project);
+    try testing.expect(built == .object);
+    const caps_arr = built.object.get("deny_caps").?.array.items;
+    try testing.expectEqual(@as(usize, 2), caps_arr.len);
+    try testing.expectEqualStrings("shell", caps_arr[0].string);
+    try testing.expectEqualStrings("git", caps_arr[1].string);
+    try testing.expect(built.object.get("rules") != null);
+
+    // 2. policy_grants loads per project and session scope.
+    const grants_val = try std.json.parseFromSliceLeaky(
+        wire.Value,
+        arena,
+        "[\"exec git push origin\"]",
+        .{},
+    );
+    view.take_setting(gpa, .{
+        .key = "policy_grants",
+        .chain = &.{
+            .{ .scope = .session, .value = grants_val },
+        },
+    });
+    try testing.expectEqual(@as(u8, 1), view.policy_grants.getPtrConst(.session).count);
+    try testing.expectEqualStrings(
+        "exec git push origin",
+        view.policy_grants.getPtrConst(.session).slice()[0].slice(),
+    );
+
+    // 3. session/policy_log populates bounded entries and renders cleanly on Security page.
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 2400 }, 1);
+    s.app.sandbox_view.take_setting(gpa, .{
+        .key = "policy_grants",
+        .chain = &.{.{ .scope = .session, .value = grants_val }},
+    });
+    s.app.sandbox_view.take_policy_log(.{
+        .events = &.{
+            .{
+                .call_id = "call_1",
+                .tool = "codemode",
+                .action = "exec rm -rf /tmp/x",
+                .decision = .deny,
+                .rule = "deny_caps shell",
+                .layer = "project",
+            },
+        },
+    });
+    s.app.settings_window.open_page(.security);
+    try s.settle();
+    for (std.enums.values(SandboxView.Capability)) |cap| {
+        try testing.expect(s.has(cap.tag_name()));
+    }
+    try testing.expect(s.has("policy_grant_2_0"));
+    try testing.expect(s.has("access_policy_log_section"));
+    try testing.expect(s.has("access_policy_log_refresh"));
+}
 test "settings access: policy simple rules preserve raw rules and net_allow respects scopes" {
     const SandboxView = @import("SandboxView.zig");
     const wire = @import("ymir_client").wire;
