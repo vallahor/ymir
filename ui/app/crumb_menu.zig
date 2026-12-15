@@ -41,6 +41,11 @@ pub const ParentInfo = struct {
     title: []const u8,
 };
 
+pub const ProjectInfo = struct {
+    root: []const u8 = "",
+    branch: []const u8 = "",
+};
+
 /// Places a menu above or below its anchor within the viewport (`app_header.odin:385`).
 pub fn menu_place(
     anchor: ymui.metrics.Rect,
@@ -220,11 +225,12 @@ pub const Menu = struct {
         main_note: []const u8,
         parent: ?ParentInfo,
         project_entries: []const ProjectEntry,
+        project_info: ProjectInfo,
     ) Error!?Choice {
         return switch (menu.kind) {
             .none => null,
             .subagents => menu.draw_subagents(ctx, sizes, subagents, session, main_note, parent),
-            .project => menu.draw_project(ctx, sizes, project_entries),
+            .project => menu.draw_project(ctx, sizes, project_entries, project_info),
         };
     }
 
@@ -367,6 +373,7 @@ pub const Menu = struct {
         ctx: *Context,
         sizes: Sizes,
         entries: []const ProjectEntry,
+        project_info: ProjectInfo,
     ) Error!?Choice {
         const anchor = ctx.box_of(menu.anchor) orelse return null;
         const scale = if (ctx.metrics.unit == .pixel) ctx.metrics.line / 20 else 1;
@@ -382,7 +389,10 @@ pub const Menu = struct {
         };
         const heads: usize = @as(usize, if (open_n > 0) 1 else 0) +
             @as(usize, if (entries.len > open_n) 1 else 0);
-        const total_rows = entries.len + 1 + heads;
+        const has_header = project_info.root.len > 0 or project_info.branch.len > 0;
+        const header_rows: usize = @as(usize, if (project_info.root.len > 0) 1 else 0) +
+            @as(usize, if (project_info.branch.len > 0) 1 else 0);
+        const total_rows = entries.len + 1 + heads + header_rows;
         const est_gaps: f32 = @floatFromInt(total_rows -| 1);
         const est_h = @as(f32, @floatFromInt(total_rows)) * sizes.chip +
             est_gaps * row_gap + 2 * padding;
@@ -402,6 +412,11 @@ pub const Menu = struct {
             })
             .begin(ctx, @src());
         defer ymui.Overlay.end(ctx);
+
+        if (has_header) {
+            try draw_project_header(ctx, width - 2 * padding, project_info);
+            try ymui.components.Rule.put_h(ctx, @src(), ymui.components.Rule.hairline(ctx));
+        }
 
         menu.cursor = @min(menu.cursor, @as(u32, @intCast(entries.len)));
         for (entries, 0..) |entry, i| {
@@ -453,6 +468,45 @@ pub const Menu = struct {
         return null;
     }
 };
+
+fn draw_project_header(
+    ctx: *Context,
+    inner_width: f32,
+    info: ProjectInfo,
+) Error!void {
+    const sidebar = @import("sidebar.zig");
+    const pad_x: f32 = @floatFromInt(ctx.metrics.space(.sm) * 2);
+    const max_w = @max(@as(f32, 0), inner_width - pad_x);
+    var tree = elements.open(ctx);
+    defer tree.close();
+    var col = div().id("crumb_project_header").tag("crumb_project_header")
+        .flex_col().w(.grow).px(.sm).py(.xs).gap(.xs).overflow_x_hidden();
+    var root_buf: [256]u8 = undefined;
+    if (info.root.len > 0) {
+        const shown_root = sidebar.fit_text(ctx, .small, info.root, max_w, &root_buf);
+        col = col.child(div().tag("crumb_project_path").w(.grow).overflow_x_hidden()
+            .child(elements.text(shown_root).text_role(.small).text_color(.text)
+            .whitespace_nowrap()));
+    }
+    var branch_buf: [128]u8 = undefined;
+    if (info.branch.len > 0) {
+        const icon: ymui.command.Icon = .git_branch;
+        const icon_w = ctx.text_size(.small, icon.glyph()).width + ctx.metrics.gap(.xs);
+        const shown_branch = sidebar.fit_text(
+            ctx,
+            .small,
+            info.branch,
+            @max(@as(f32, 0), max_w - icon_w),
+            &branch_buf,
+        );
+        col = col.child(div().tag("crumb_project_branch_info").flex_row().w(.grow)
+            .items_center().gap(.xs).overflow_x_hidden()
+            .child(elements.text(icon.glyph()).icon(icon).text_role(.small).text_color(.muted))
+            .child(elements.text(shown_branch).text_role(.small).text_color(.muted)
+            .whitespace_nowrap()));
+    }
+    try tree.lower(ctx, col);
+}
 
 fn draw_menu_head(ctx: *Context, sizes: Sizes, label: []const u8, tag: []const u8) Error!void {
     var tree = elements.open(ctx);

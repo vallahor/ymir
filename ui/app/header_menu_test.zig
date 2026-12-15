@@ -341,3 +341,65 @@ test "header menus: keyboard wraps model list and drives mode menu with draft ke
     try testing.expectEqualStrings("full", mw3.value.string);
     try testing.expectEqualStrings("draft", app.composer.text());
 }
+
+test "header: duplicate-named projects disambiguate with branch, tooltip, and menu header" {
+    const sidebar = @import("sidebar.zig");
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project("ymir");
+    app.set_project_root("/Users/dev/projects/ymir");
+    try app.set_sessions(&.{
+        .{ .id = "s_0", .title = "Fix visual bugs", .status = .idle },
+    });
+    try app.set_current("s_0");
+    try sidebar.load_fixture(&app, .{
+        .now = "2026-11-22T10:00:00.000Z",
+        .projects = &.{
+            .{ .name = "ymir", .branch = "feat/polish", .cwd = "/Users/dev/projects/ymir" },
+            .{ .name = "ymir", .branch = "main", .cwd = "/Users/dev/work/ymir" },
+        },
+        .rows = &.{
+            .{ .id = "s_0", .project = 0 },
+        },
+    });
+
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    // Crumb shows disambiguating place ("projects/ymir") and active branch ("feat/polish").
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"projects/ymir\"") != null);
+    try testing.expect(ctx.find_tag("crumb_project_branch") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"feat/polish\"") != null);
+
+    // Hovering crumb_project reveals a Tooltip with the full project_root path.
+    try t.move_to(ctx, "crumb_project");
+    _ = try t.settle(ctx, &app);
+    t.clock_ms += 500;
+    _ = try t.settle(ctx, &app);
+    var tip_found = false;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "/Users/dev/projects/ymir")) {
+            tip_found = true;
+            break;
+        }
+    }
+    try testing.expect(tip_found);
+
+    // Clicking crumb_project opens crumb_project_choices with path & branch header at top.
+    try t.click_tag(ctx, "crumb_project");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("crumb_project_header") != null);
+    const path_box = ctx.box_of(ctx.find_tag("crumb_project_path") orelse return error.MissingPath).?;
+    const branch_box = ctx.box_of(
+        ctx.find_tag("crumb_project_branch_info") orelse return error.MissingBranch,
+    ).?;
+    const open_box = ctx.box_of(ctx.find_tag("crumb_head_open") orelse return error.MissingOpen).?;
+    try testing.expect(path_box.y < branch_box.y);
+    try testing.expect(branch_box.y < open_box.y);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"/Users/dev/projects/ymir\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"feat/polish\"") != null);
+}

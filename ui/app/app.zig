@@ -1906,8 +1906,34 @@ pub const App = struct {
         const session_open = if (app.current()) |id| app.find_session(id) != null else false;
         const menu_open = app.diff.launcher == .session and app.header_session_menu_id != .none and
             app.launcher_button == app.header_session_menu_id;
+        const group = sidebar.current_project(app);
+        const place = if (group < app.side.project_count)
+            sidebar.project_place(app, group)
+        else
+            "";
+        const branch: []const u8 = if (group < app.side.project_count and
+            app.side.projects[group].branch.len > 0)
+            app.side.projects[group].branch.get()
+        else if (group < app.side.project_count and
+            app.side.projects[group].depth > 0 and
+            app.side.projects[group].name.len > 0 and
+            !std.mem.eql(u8, app.side.projects[group].name.get(), app.project_name()))
+            app.side.projects[group].name.get()
+        else if (app.git.has_repo and app.git.branch().len > 0)
+            app.git.branch()
+        else
+            "";
+        const root = if (app.project_root_len > 0)
+            app.project_root()
+        else if (group < app.side.project_count)
+            app.side.projects[group].cwd.get()
+        else
+            "";
         return .{
             .project = app.project_name(),
+            .project_place = place,
+            .project_root = root,
+            .project_branch = branch,
             .session = app.header_title(),
             // A session that is not listed yet (it has not started) has no menu.
             .session_open = session_open,

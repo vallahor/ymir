@@ -3866,7 +3866,7 @@ fn draw_session(
     const branch_raw = if (alt_peek) session_branch_label(app, index, &branch_raw_buf) else "";
     var branch_fit_buf: [TEXT_BYTES_MAX]u8 = undefined;
     const branch_pad: f32 = if (ctx.metrics.unit == .pixel)
-        @as(f32, @floatFromInt(ctx.metrics.space(.text_pad) * 2)) + 2
+        @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2))
     else
         0;
     const min_branch_title: f32 = if (ctx.metrics.unit == .pixel) 44 else 4;
@@ -3884,7 +3884,7 @@ fn draw_session(
         (ctx.metrics.unit != .pixel or room - branch_w >= min_branch_title);
     if (show_branch) room -= branch_w;
     const assoc_pad: f32 = if (ctx.metrics.unit == .pixel)
-        @as(f32, @floatFromInt(ctx.metrics.space(.text_pad) * 2)) + 2
+        @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2))
     else
         0;
     const assoc_w: f32 = if (assoc_chip.len > 0)
@@ -3919,7 +3919,7 @@ fn draw_session(
         const branch_tag = std.mem.print(&branch_tag_buf, "session_branch_{d}", .{index}) catch
             "session_branch";
         var branch_el = div().tag(branch_tag).items_center()
-            .px(if (ctx.metrics.unit == .pixel) .text_pad else .none)
+            .px(if (ctx.metrics.unit == .pixel) .md else .none)
             .py(if (ctx.metrics.unit == .pixel) .xs else .none)
             .bg(if (ctx.metrics.unit == .pixel) .raised else .none)
             .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
@@ -3934,7 +3934,7 @@ fn draw_session(
             "session_assoc";
         var chip_el = div().with_id(assoc_chip_id).tag(assoc_tag).semantic(.button)
             .items_center()
-            .px(if (ctx.metrics.unit == .pixel) .text_pad else .none)
+            .px(if (ctx.metrics.unit == .pixel) .md else .none)
             .py(if (ctx.metrics.unit == .pixel) .xs else .none)
             .bg(if (assoc_chip_hit.hovered) .hover else .raised)
             .rounded(if (ctx.metrics.unit == .pixel) .round else .none);
@@ -4350,6 +4350,7 @@ fn draw_tree_lines(
         try tree_segment(ctx, 3 + @as(u32, @intCast(k)), .{
             .x = x - half,
             .y = 0,
+            .width = width,
             .height = height,
         }, limit);
     }
@@ -4642,7 +4643,7 @@ fn draw_child(
     const left_used = row_left + sizes.subagent_arrow + extra_indent + sizes.subagent_title_left;
     const time_w = if (took.len > 0) ctx.text_size(.small, took).width else 0;
     const chip_pad: f32 = if (ctx.metrics.unit == .pixel)
-        @as(f32, @floatFromInt(ctx.metrics.space(.text_pad) * 2)) + 2
+        @as(f32, @floatFromInt(ctx.metrics.space(.md) * 2))
     else
         0;
     const chip_gap: f32 = if (ctx.metrics.unit == .pixel) 4 else 1;
@@ -4673,7 +4674,7 @@ fn draw_child(
             "child_assoc";
         var chip_el = div().with_id(child_chip_id).tag(ctag).semantic(.button)
             .items_center()
-            .px(if (ctx.metrics.unit == .pixel) .text_pad else .none)
+            .px(if (ctx.metrics.unit == .pixel) .md else .none)
             .py(if (ctx.metrics.unit == .pixel) .xs else .none)
             .bg(if (child_chip_hit.hovered) .hover else .raised)
             .rounded(if (ctx.metrics.unit == .pixel) .round else .none);

@@ -160,7 +160,7 @@ pub fn draw(ctx: *Context, src: SourceLocation, text: []const u8, options: Optio
     const pad_x: metrics.Space = if (ctx.metrics.unit == .cell and !options.removable)
         .none
     else
-        .toolbar_pad;
+        .md;
     try element.styled_open(ctx, id, look, .{
         .tag = options.tag,
         .semantic = if (options.clickable) .button else .group,

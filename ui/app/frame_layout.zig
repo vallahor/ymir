@@ -74,9 +74,9 @@ pub const Sizes = struct {
         .title_pad_right = 3,
         .chip = 24,
         .toggle = ymui.IconButton.DEFAULT_SIDE,
-        .crumb_extra = 2 + 2 * 4,
+        .crumb_extra = 2 * 4,
         .crumb_max = 320,
-        .crumb_separator = 12 + 2 * 4,
+        .crumb_separator = 12,
     };
 
     /// The sizes in cells: a terminal keeps the sidebar of 28 cells from 100 columns on, and
