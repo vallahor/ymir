@@ -1716,8 +1716,10 @@ test "guide phase: shell command in Done when never emits bare invalid Lua" {
     ) != null);
 
     // 2. Shell command with flags and quotes escapes properly inside run{cmd="..."}.
-    try state.read_done(arena, &.{"Done when: `zig build test_server -Dui=none -Dfilter=\"guide phase\"`"});
-    const quoted_line = try state.line(arena, "");
+    try state.read_done(
+        arena,
+        &.{"Done when: `zig build test_server -Dui=none -Dfilter=\"guide phase\"`"},
+    );
     try testing.expect(std.mem.find(u8, quoted_line, "local r = zig build") == null);
     try testing.expect(std.mem.find(
         u8,

@@ -337,6 +337,10 @@ fn fail_invalid(detail: InvalidRequestDetail) GrepError {
     return error.InvalidRequest;
 }
 
+fn fail_type(field: RequestField, expected: ValueKind) GrepError {
+    return fail_invalid(.{ .wrong_type = .{ .field = field, .expected = expected } });
+}
+
 /// Parses a `GrepRequest` from a raw JSON object string, rejecting unknown keys and enum values.
 pub fn parse_request_json(arena: Allocator, raw_json: []const u8) GrepError!GrepRequest {
     last_error_detail.clear();
@@ -366,11 +370,11 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
         if (v == .null) continue;
         switch (field) {
             .pattern => {
-                if (v != .string) return fail_invalid(.{ .wrong_type = .{ .field = .pattern, .expected = .string } });
+                if (v != .string) return fail_type(.pattern, .string);
                 req.pattern = v.string;
             },
             .patterns => {
-                if (v != .array) return fail_invalid(.{ .wrong_type = .{ .field = .patterns, .expected = .array } });
+                if (v != .array) return fail_type(.patterns, .array);
                 const items = v.array.items;
                 if (items.len == 0) return fail_invalid(.{ .empty_array = .patterns });
                 if (items.len > PATTERNS_MAX) return fail_invalid(.{ .too_many_items = .{
@@ -381,18 +385,21 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
                 const list = try arena.alloc([]const u8, items.len);
                 for (items, 0..) |item, idx| {
                     if (item != .string or item.string.len == 0) {
-                        return fail_invalid(.{ .invalid_array_item = .{ .field = .patterns, .index = idx } });
+                        return fail_invalid(.{ .invalid_array_item = .{
+                            .field = .patterns,
+                            .index = idx,
+                        } });
                     }
                     list[idx] = item.string;
                 }
                 req.patterns = list;
             },
             .path => {
-                if (v != .string) return fail_invalid(.{ .wrong_type = .{ .field = .path, .expected = .string } });
+                if (v != .string) return fail_type(.path, .string);
                 req.path = v.string;
             },
             .paths => {
-                if (v != .array) return fail_invalid(.{ .wrong_type = .{ .field = .paths, .expected = .array } });
+                if (v != .array) return fail_type(.paths, .array);
                 const items = v.array.items;
                 if (items.len == 0) return fail_invalid(.{ .empty_array = .paths });
                 if (items.len > PATHS_MAX) return fail_invalid(.{ .too_many_items = .{
@@ -403,27 +410,30 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
                 const list = try arena.alloc([]const u8, items.len);
                 for (items, 0..) |item, idx| {
                     if (item != .string or item.string.len == 0) {
-                        return fail_invalid(.{ .invalid_array_item = .{ .field = .paths, .index = idx } });
+                        return fail_invalid(.{ .invalid_array_item = .{
+                            .field = .paths,
+                            .index = idx,
+                        } });
                     }
                     list[idx] = item.string;
                 }
                 req.paths = list;
             },
             .glob => {
-                if (v != .string) return fail_invalid(.{ .wrong_type = .{ .field = .glob, .expected = .string } });
+                if (v != .string) return fail_type(.glob, .string);
                 req.glob = v.string;
             },
             .ext => {
-                if (v != .string) return fail_invalid(.{ .wrong_type = .{ .field = .ext, .expected = .string } });
+                if (v != .string) return fail_type(.ext, .string);
                 req.ext = v.string;
             },
             .regex => {
-                if (v != .bool) return fail_invalid(.{ .wrong_type = .{ .field = .regex, .expected = .boolean } });
+                if (v != .bool) return fail_type(.regex, .boolean);
                 req.regex = v.bool;
                 saw_regex = true;
             },
             .literal => {
-                if (v != .bool) return fail_invalid(.{ .wrong_type = .{ .field = .literal, .expected = .boolean } });
+                if (v != .bool) return fail_type(.literal, .boolean);
                 saw_literal = v.bool;
             },
             .case => {
@@ -431,21 +441,24 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
                 req.case = try CaseMode.parse(v.string);
             },
             .count => {
-                if (v != .bool) return fail_invalid(.{ .wrong_type = .{ .field = .count, .expected = .boolean } });
+                if (v != .bool) return fail_type(.count, .boolean);
                 req.count = v.bool;
             },
             .depth => {
                 req.depth = try parse_u32(.depth, v, 0, 256);
             },
             .max, .limit => {
-                if (v != .integer) return fail_invalid(.{ .wrong_type = .{ .field = field, .expected = .integer } });
+                if (v != .integer) return fail_type(field, .integer);
                 if (v.integer < 1) return fail_invalid(.{ .out_of_range = .{
                     .field = field,
                     .min = 1,
                     .max = MAX_RESULTS_CAP,
                     .got = v.integer,
                 } });
-                req.max = if (v.integer > MAX_RESULTS_CAP) MAX_RESULTS_CAP else @intCast(v.integer);
+                req.max = if (v.integer > MAX_RESULTS_CAP)
+                    MAX_RESULTS_CAP
+                else
+                    @intCast(v.integer);
             },
             .context => {
                 req.context = try parse_u32(.context, v, 0, CONTEXT_MAX);
@@ -471,7 +484,7 @@ pub fn parse_request_value(arena: Allocator, val: JsonValue) GrepError!GrepReque
 }
 
 fn parse_u32(field: RequestField, v: JsonValue, min_val: u32, max_val: u32) GrepError!u32 {
-    if (v != .integer) return fail_invalid(.{ .wrong_type = .{ .field = field, .expected = .integer } });
+    if (v != .integer) return fail_type(field, .integer);
     if (v.integer < min_val or v.integer > max_val) {
         return fail_invalid(.{ .out_of_range = .{
             .field = field,
@@ -644,10 +657,12 @@ pub fn execute(
             .max = PATTERNS_MAX,
             .got = req.patterns.len,
         } });
-        for (req.patterns, 0..) |p, idx| if (p.len == 0) return fail_invalid(.{ .invalid_array_item = .{
-            .field = .patterns,
-            .index = idx,
-        } });
+        for (req.patterns, 0..) |p, idx| {
+            if (p.len == 0) return fail_invalid(.{ .invalid_array_item = .{
+                .field = .patterns,
+                .index = idx,
+            } });
+        }
     }
     if (req.paths.len > 0) {
         if (req.path.len > 0) return fail_invalid(.{ .mutually_exclusive = .{
@@ -659,10 +674,12 @@ pub fn execute(
             .max = PATHS_MAX,
             .got = req.paths.len,
         } });
-        for (req.paths, 0..) |p, idx| if (p.len == 0) return fail_invalid(.{ .invalid_array_item = .{
-            .field = .paths,
-            .index = idx,
-        } });
+        for (req.paths, 0..) |p, idx| {
+            if (p.len == 0) return fail_invalid(.{ .invalid_array_item = .{
+                .field = .paths,
+                .index = idx,
+            } });
+        }
     }
     const mode = req.resolve_mode();
     if (req.count and mode == .files) return fail_invalid(.count_without_pattern);
@@ -3655,7 +3672,7 @@ test "unified_grep: parallel scan across 32 files preserves deterministic order 
     try testing.expectEqualStrings("pkg/f_30.zig", cnt.rows.count[10].path);
 }
 
-test "unified_grep: patterns over PATTERNS_MAX reports exact limit and limit over MAX_RESULTS_CAP clamps" {
+test "unified_grep: patterns over cap report limit and limit over cap clamps" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3672,7 +3689,9 @@ test "unified_grep: patterns over PATTERNS_MAX reports exact limit and limit ove
 
     try testing.expectError(error.InvalidRequest, parse_request_json(arena, many_buf.items));
     const patterns_err = try format_error(arena, error.InvalidRequest, "");
-    try testing.expect(std.mem.find(u8, patterns_err, "Error: invalid grep request arguments.") != null);
+    try testing.expect(
+        std.mem.find(u8, patterns_err, "Error: invalid grep request arguments.") != null,
+    );
     try testing.expect(std.mem.find(u8, patterns_err, "patterns") != null);
     try testing.expect(std.mem.find(u8, patterns_err, "32") != null);
     try testing.expect(std.mem.find(u8, patterns_err, "35") != null);
@@ -3684,14 +3703,20 @@ test "unified_grep: patterns over PATTERNS_MAX reports exact limit and limit ove
     try testing.expectEqual(@as(?u32, MAX_RESULTS_CAP), clamped_max.max);
 
     // limit=0 still errors with field and range detail.
-    try testing.expectError(error.InvalidRequest, parse_request_json(arena, "{\"pattern\":\"x\",\"limit\":0}"));
+    try testing.expectError(
+        error.InvalidRequest,
+        parse_request_json(arena, "{\"pattern\":\"x\",\"limit\":0}"),
+    );
     const limit_err = try format_error(arena, error.InvalidRequest, "");
     try testing.expect(std.mem.find(u8, limit_err, "limit") != null);
     try testing.expect(std.mem.find(u8, limit_err, "2000") != null);
     try testing.expect(std.mem.find(u8, limit_err, "0") != null);
 
     // context=99 errors with field and cap detail.
-    try testing.expectError(error.InvalidRequest, parse_request_json(arena, "{\"pattern\":\"x\",\"context\":99}"));
+    try testing.expectError(
+        error.InvalidRequest,
+        parse_request_json(arena, "{\"pattern\":\"x\",\"context\":99}"),
+    );
     const ctx_err = try format_error(arena, error.InvalidRequest, "");
     try testing.expect(std.mem.find(u8, ctx_err, "context") != null);
     try testing.expect(std.mem.find(u8, ctx_err, "10") != null);
