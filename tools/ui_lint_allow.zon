@@ -12,7 +12,7 @@
     .{ .path = "app/composer.zig", .count = 1 },
     .{ .path = "app/crumb_menu.zig", .count = 4, .raw_scale = 4 },
     .{ .path = "app/dialogs.zig", .raw_scale = 3 },
-    .{ .path = "app/diff_body.zig", .count = 6, .raw_scale = 8 },
+    .{ .path = "app/diff_body.zig", .count = 6, .raw_scale = 6 },
     .{ .path = "app/diff_find.zig", .count = 2, .raw_scale = 3 },
     .{ .path = "app/diff_view.zig", .count = 3 },
     .{ .path = "app/files_view.zig", .count = 6 },

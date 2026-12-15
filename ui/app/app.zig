@@ -759,6 +759,7 @@ pub const App = struct {
     subagents_refresh_due: bool = false,
     subagent_event_epoch: u64 = 0,
     diff_pending: bool = false,
+    diff_focus_refresh_ms: u64 = 0,
     /// The last Git answer of each project, held against the first answer back there.
     /// The file of a turn card row to open when the turn's recorded edits arrive.
     turn_reveal_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
@@ -7088,7 +7089,17 @@ pub const App = struct {
     fn track_focus(app: *App, ctx: *Context) void {
         for (ctx.frame_events()) |event| {
             switch (event.data) {
-                .focus_gained => app.status.terminal_focused = true,
+                .focus_gained => {
+                    app.status.terminal_focused = true;
+                    if (ctx.now_ms > 0 and app.panels.shown(.right) and
+                        app.diff.source == .git and app.current() != null and
+                        (app.diff_focus_refresh_ms == 0 or
+                            ctx.now_ms >= app.diff_focus_refresh_ms + 250))
+                    {
+                        app.diff_pending = true;
+                        app.diff_focus_refresh_ms = ctx.now_ms;
+                    }
+                },
                 .focus_lost => app.status.terminal_focused = false,
                 else => {},
             }

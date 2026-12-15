@@ -263,6 +263,55 @@ test "diff selection: the comment box is opaque and no code draws under it" {
     }
 }
 
+test "diff selection: floating toolbar draws opaque card with border, shadow, and close button" {
+    for ([_]f32{ 1, 2 }) |s| {
+        var screen: Screen = .{};
+        try screen.init(.pixels(.{ .width = 1600 * s, .height = 800 * s }, s));
+        defer screen.deinit();
+        try screen.app.diff.load(&.{.{ .path = "src/entry.zig", .patch = BOX_SOURCE }}, "feat", "main");
+        try screen.settle();
+        const first = try line_box(&screen, BOX_FIRST);
+        try screen.t.click(.{ .x = first.x + 5 * s, .y = first.center().y });
+        try screen.settle();
+        const card = try tag_box(&screen, "diff_selection_card");
+        const add = try tag_box(&screen, "diff_selection_add");
+        const now = try tag_box(&screen, "diff_selection_now");
+        const close = try tag_box(&screen, "diff_selection_close");
+        try testing.expect(add.x >= card.x and right(add) < now.x);
+        try testing.expect(right(now) < close.x and right(close) <= right(card));
+        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        var has_opaque_fill = false;
+        var has_border = false;
+        var has_shadow = false;
+        for (frame.commands) |command| {
+            const same = @abs(command.box.x - card.x) < 0.5 and
+                @abs(command.box.y - card.y) < 0.5 and
+                @abs(command.box.width - card.width) < 0.5 and
+                @abs(command.box.height - card.height) < 0.5;
+            if (!same) continue;
+            switch (command.kind) {
+                .rectangle => |rect| if (rect.color.a == 255) {
+                    has_opaque_fill = true;
+                },
+                .border => |b| if (b.color.a > 0) {
+                    has_border = true;
+                },
+                .custom => |c| if (c == .popup_shadow) {
+                    has_shadow = true;
+                },
+                else => {},
+            }
+        }
+        try testing.expect(has_opaque_fill);
+        try testing.expect(has_border);
+        try testing.expect(has_shadow);
+        // Clicking the close button clears the selection and dismisses the toolbar.
+        try screen.t.click_tag(screen.ctx, "diff_selection_close");
+        try screen.settle();
+        try testing.expect(screen.app.diff.body.selection == null);
+        try testing.expect(screen.ctx.find_tag("diff_selection_card") == null);
+    }
+}
 // reference: src/gui/app_diff_sel.odin:278-297 (the opener's button is primary at the edge,
 // Prompt needs a comment) and :216-218 (Add to prompt and Prompt open the box)
 test "diff selection: Prompt needs a comment and the opener's button is primary" {

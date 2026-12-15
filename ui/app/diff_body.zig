@@ -22,6 +22,8 @@ const KEYS_HINT = "⌘Enter";
 /// Logical height of the comment box under the selected lines, with its margins
 /// (reference: src/gui/app_diff_sel.odin:63, SEL_BOX_H).
 const COMMENT_BOX_HEIGHT: f32 = 128;
+/// Logical height of the floating selection action bar (reference: src/gui/app_diff_sel.odin:64).
+const SEL_BAR_HEIGHT: f32 = 28;
 /// Logical mono line advance, including leading. Keep the fractional part across rows.
 const HUNK_LINE_PT = 19.5;
 
@@ -675,60 +677,104 @@ pub const Body = struct {
         for (body.hits[0..body.count]) |hit| {
             if (hit.row != last or hit.side != selection.side or hit.y >= box.height) continue;
             const row_h = @min(hit.height, box.height - hit.y);
-            return body.draw_selection_card(ctx, hit.y, box.width, box.height, row_h);
+            return body.draw_selection_card(ctx, box, hit.y, row_h);
         }
     }
 
     fn draw_selection_card(
         body: *Body,
         ctx: *Context,
+        list_box: ymui.metrics.Rect,
         row_y: f32,
-        width: f32,
-        height: f32,
         pitch: f32,
     ) Error!void {
-        const scale = ctx.metrics.line / 20;
-        const inset = 6 * scale;
-        const card_height = 36 * scale;
-        // Two buttons of `ymui.button`: the label, `lg` on each side, an `xs` gap and padding.
-        const pad = ctx.metrics.gap(.lg);
-        const labels = ctx.text_size(.ui, ADD_LABEL).width + ctx.text_size(.ui, NOW_LABEL).width;
-        const content = labels + 4 * pad + 3 * ctx.metrics.gap(.xs);
-        const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
-        const card_width = @min(width - 2 * inset, @ceil(content + 2 * border));
-        if (card_width <= 0 or card_height > height) return;
-        const below = row_y + pitch + inset;
-        const above = @max(0, row_y - card_height - inset);
-        const y = if (below + card_height <= height) below else above;
-        const x = width - card_width - inset;
-        body.selection_card = .{ .x = x, .y = y, .width = card_width, .height = card_height };
+        const inset = ctx.metrics.gap(.lg);
+        const gap_y = ctx.metrics.gap(.xs);
+        const card_height = SEL_BAR_HEIGHT * ctx.metrics.line / 20;
+        const max_width = list_box.width - 2 * inset;
+        if (max_width <= 0 or card_height > list_box.height) return;
+        const below = row_y + pitch + gap_y;
+        const above = @max(0, row_y - card_height - gap_y);
+        const y = if (below + card_height <= list_box.height) below else above;
         const id = try ctx.make_id(@src(), .none);
+        const parent = ctx.scope.getLastOrNull() orelse .none;
+        if (ctx.box_of(id)) |card_box| {
+            body.selection_card = .{
+                .x = card_box.x - list_box.x,
+                .y = card_box.y - list_box.y,
+                .width = card_box.width,
+                .height = card_box.height,
+            };
+        } else {
+            const fallback_w = @min(max_width, 12 * ctx.metrics.line);
+            body.selection_card = .{
+                .x = list_box.width - fallback_w - inset,
+                .y = y,
+                .width = fallback_w,
+                .height = card_height,
+            };
+        }
         var declaration = ymui.element.box_declaration(ctx, .{
-            .direction = .column,
-            .width = .{ .fixed = card_width },
+            .direction = .row,
+            .width = .fit,
+            .width_max = max_width,
             .height = .{ .fixed = card_height },
-            .padding = .xs,
+            .padding_x = .xs,
+            .padding_y = .none,
             .gap = .xs,
             .border = .thin,
-            .radius = .round,
-            .fill = .raised,
-            .align_x = .end,
+            .border_color = .border_focus,
+            .overlay_border = true,
+            .radius = .card,
+            .fill = .surface,
+            .popup_shadow = true,
+            .align_y = .center,
         });
         declaration.floating = .{
-            .offset = .{ .x = x, .y = y },
+            .offset = .{ .x = -inset, .y = y },
+            .attach_points = .{ .element = .right_top, .parent = .right_top },
             .attach_to = .parent,
             .clip_to = .attached_parent,
             .z_index = ctx.layer.z() + 3,
         };
-        try ctx.open(id, declaration, .{});
+        try ctx.open(id, declaration, .{
+            .parent = parent,
+            .color = .surface,
+            .border_color = .border_focus,
+            .border = .thin,
+            .radius = .card,
+            .popup_shadow = true,
+            .tag = try ctx.add_tag(id, "diff_selection_card"),
+        });
         defer ctx.close();
-        // Add to prompt and Prompt open the comment box; the opener's button is its primary
-        // (reference: src/gui/app_diff_sel.odin:216-218).
-        const row = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_row()
-            .gap(.xs));
-        defer row.end(ctx);
-        const add = try ymui.Button.wide(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" });
-        const now = try ymui.Button.wide(ctx, @src(), NOW_LABEL, .{ .tag = "diff_selection_now" });
+        // Add to prompt and Prompt open the comment box; the opener's button is its primary.
+        const add = try ymui.Button.draw(ctx, @src(), ADD_LABEL, .{
+            .tag = "diff_selection_add",
+            .variant = .subtle,
+            .size = .default,
+            .role = .small,
+            .icon = .plus,
+        });
+        const now = try ymui.Button.draw(ctx, @src(), NOW_LABEL, .{
+            .tag = "diff_selection_now",
+            .variant = .subtle,
+            .size = .default,
+            .role = .small,
+            .icon = .message_square,
+        });
+        const close_id = try ctx.make_id(@src(), .none);
+        const close = try ymui.IconButton.draw(ctx, close_id, .close, .{
+            .tag = "diff_selection_close",
+            .shape = .control,
+            .variant = .subtle,
+            .size = .default,
+            .accessible_label = "Clear selection",
+        });
+        if (close.fired()) {
+            body.clear_selection();
+            ctx.refresh(@src());
+            return;
+        }
         if (add or now) {
             body.comment_open = true;
             body.comment_now = now;
@@ -795,6 +841,7 @@ pub const Body = struct {
             .tag = "diff_comment_cancel",
             .variant = .subtle,
             .size = .medium,
+            .role = .small,
         })) {
             body.close_comment();
             ctx.refresh(@src());
@@ -809,6 +856,7 @@ pub const Body = struct {
                 .tag = if (send) "diff_comment_send" else "diff_comment_add",
                 .variant = if (primary) .primary else .secondary,
                 .size = .medium,
+                .role = .small,
                 .disabled = send and body.comment().len == 0,
             })) body.pick = pick;
         }

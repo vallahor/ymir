@@ -250,11 +250,19 @@ pub const PanelKeep = struct {
     tree: bool = false,
     picked_file: ?u32 = null,
     open_mask: [KEEP_FILES_MAX]bool = @splat(false),
+    open_hashes: [KEEP_FILES_MAX]u64 = @splat(0),
     open_count: u32 = 0,
     scroll: f32 = 0,
     scroll_h: f32 = 0,
     first: u32 = 0,
     selection: @FieldType(body_file.Body, "selection") = null,
+};
+
+const SourceKey = struct {
+    pick: Pick = .changes,
+    turn: u32 = 0,
+    base_hash: u64 = 0,
+    subagent_hash: u64 = 0,
 };
 
 /// The sizes of the pane in the unit of its metrics.
@@ -412,6 +420,13 @@ pub const DiffView = struct {
     paths: []u8 = &.{},
     paths_len: u32 = 0,
     viewed_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Per-(source, path) user expand/collapse overrides preserved across live diff refreshes.
+    open_choices: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    loaded_source: ?SourceKey = null,
+    default_open_latched: bool = false,
+    default_open_locked: bool = false,
+    default_open: bool = true,
+    reanchor_scroll: bool = false,
     head_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
     head_len: u8 = 0,
     base_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
@@ -478,6 +493,57 @@ pub const DiffView = struct {
         return hasher.final();
     }
 
+    fn source_key_for(view: *const DiffView, base_name: []const u8) SourceKey {
+        return .{
+            .pick = view.pick,
+            .turn = if (view.pick == .turn) view.turn else 0,
+            .base_hash = std.hash.Wyhash.hash(0, base_name),
+            .subagent_hash = if (view.subagent.active)
+                std.hash.Wyhash.hash(1, view.subagent.worktree())
+            else
+                0,
+        };
+    }
+
+    fn current_source_key(view: *const DiffView) SourceKey {
+        return view.source_key_for(view.base_bytes[0..view.base_len]);
+    }
+
+    fn section_open_key(source: SourceKey, path_bytes: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0x517cc1b727220a95);
+        const pick_tag: u8 = @backingInt(source.pick);
+        hasher.update(&.{pick_tag});
+        hasher.update(std.mem.asBytes(&source.turn));
+        hasher.update(std.mem.asBytes(&source.base_hash));
+        hasher.update(std.mem.asBytes(&source.subagent_hash));
+        hasher.update(&.{0});
+        hasher.update(path_bytes);
+        return hasher.final();
+    }
+
+    fn path_hash(path_bytes: []const u8) u64 {
+        return std.hash.Wyhash.hash(0x9e3779b97f4a7c15, path_bytes);
+    }
+
+    /// Sets `index`'s open state and remembers it across live diff reloads for this source.
+    pub fn set_file_open(view: *DiffView, index: u32, open: bool) void {
+        assert(index < view.count);
+        view.files[index].open = open;
+        const source = view.loaded_source orelse view.current_source_key();
+        view.open_choices.put(view.gpa, section_open_key(source, view.path(index)), open) catch {};
+    }
+
+    fn file_of_row(view: *const DiffView, row: u32) ?struct { file: u32, offset: u32 } {
+        for (0..view.count) |i| {
+            const idx: u32 = @intCast(i);
+            const sec = view.rows.section(idx);
+            if (row >= sec.first and row < sec.first + sec.count) {
+                return .{ .file = idx, .offset = row - sec.first };
+            }
+        }
+        return null;
+    }
+
     /// Git already put the files in its configured order. Keep it.
     pub fn load_ordered(
         view: *DiffView,
@@ -491,6 +557,87 @@ pub const DiffView = struct {
         var bytes: usize = 0;
         for (files) |file| bytes += file.path.len + file.old_path.len;
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
+
+        const next_source = view.source_key_for(base_name);
+        const same_source = if (view.loaded_source) |prev|
+            std.meta.eql(prev, next_source)
+        else
+            false;
+
+        // Capture live browsing state before replacing rows/paths on an in-place refresh.
+        var picked_buf: [1024]u8 = undefined;
+        var picked_len: usize = 0;
+        var sel_path_buf: [1024]u8 = undefined;
+        var sel_path_len: usize = 0;
+        var sel_anchor_off: u32 = 0;
+        var sel_end_off: u32 = 0;
+        var prev_selection: ?@import("diff_selection.zig").Selection = null;
+        var prev_comment_open = false;
+        var prev_comment_now = false;
+        var prev_comment_focus = false;
+        var prev_comment_len: u32 = 0;
+        var prev_comment_bytes: [4096]u8 = undefined;
+        var prev_first: u32 = 0;
+        var anchor_path_buf: [1024]u8 = undefined;
+        var anchor_path_len: usize = 0;
+        var anchor_row_off: ?u32 = null;
+        var anchor_at_end = false;
+
+        if (same_source) {
+            prev_first = view.body.first;
+            if (view.picked_file) |pf| if (pf < view.count) {
+                const p = view.path(pf);
+                if (p.len <= picked_buf.len) {
+                    @memcpy(picked_buf[0..p.len], p);
+                    picked_len = p.len;
+                }
+            };
+            if (view.scroll_anchor) |anchor| {
+                anchor_at_end = anchor.at_end;
+                if (anchor.file < view.count) {
+                    const p = view.path(anchor.file);
+                    if (p.len <= anchor_path_buf.len) {
+                        @memcpy(anchor_path_buf[0..p.len], p);
+                        anchor_path_len = p.len;
+                        if (anchor.row) |r| {
+                            const sec = view.rows.section(anchor.file);
+                            if (r >= sec.first and r < sec.first + sec.count) {
+                                anchor_row_off = r - sec.first;
+                            }
+                        }
+                    }
+                }
+            }
+            if (view.body.selection) |s| {
+                if (view.file_of_row(s.anchor.row)) |a_loc| {
+                    if (view.file_of_row(s.end.row)) |e_loc| {
+                        if (a_loc.file == e_loc.file) {
+                            const p = view.path(a_loc.file);
+                            if (p.len <= sel_path_buf.len) {
+                                @memcpy(sel_path_buf[0..p.len], p);
+                                sel_path_len = p.len;
+                                sel_anchor_off = a_loc.offset;
+                                sel_end_off = e_loc.offset;
+                                prev_selection = s;
+                                prev_comment_open = view.body.comment_open;
+                                prev_comment_now = view.body.comment_now;
+                                prev_comment_focus = view.body.comment_focus;
+                                prev_comment_len = view.body.comment_len;
+                                @memcpy(
+                                    prev_comment_bytes[0..prev_comment_len],
+                                    view.body.comment_bytes[0..prev_comment_len],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            view.default_open_latched = false;
+            view.default_open_locked = false;
+            view.default_open = true;
+        }
+
         try view.rows.load(view.gpa, files);
         view.clear_layout_cache();
         try view.files_list.resize(view.gpa, files.len);
@@ -506,7 +653,24 @@ pub const DiffView = struct {
         view.paths_len = 0;
         view.tests_count = 0;
         view.error_len = 0;
-        const default_open = view.rows.body_lines() <= DEFAULT_OPEN_LINES;
+        view.reanchor_scroll = false;
+
+        // Latch `default_open = true` once a source has <= DEFAULT_OPEN_LINES so live edits
+        // passing 400 lines never collapse files the user is reading. Only an explicit
+        // Collapse/Expand all (`default_open_locked`) locks `false` when the diff shrinks back.
+        const body_lines = view.rows.body_lines();
+        if (!view.default_open_locked and body_lines > 0) {
+            if (!view.default_open_latched) {
+                view.default_open = body_lines <= DEFAULT_OPEN_LINES;
+                view.default_open_latched = true;
+            } else if (!view.default_open and body_lines <= DEFAULT_OPEN_LINES) {
+                view.default_open = true;
+            }
+        }
+        const fallback_open = if (view.default_open_latched)
+            view.default_open
+        else
+            body_lines <= DEFAULT_OPEN_LINES;
         for (files, 0..) |file, index| {
             const start = view.paths_len;
             @memcpy(view.paths[start..][0..file.path.len], file.path);
@@ -526,6 +690,8 @@ pub const DiffView = struct {
             if (file.is_test) view.tests_count += 1;
             const hash = compute_file_hash(file);
             const is_viewed = view.viewed_hashes.contains(hash);
+            const open_pref = view.open_choices.get(section_open_key(next_source, file.path)) orelse
+                fallback_open;
             view.files[index] = .{
                 .icon = .from_path(file.path),
                 .path_start = start,
@@ -538,7 +704,7 @@ pub const DiffView = struct {
                 .is_test = file.is_test,
                 .omitted = file.omitted,
                 .binary = file.binary,
-                .open = if (file.omitted or is_viewed) false else default_open,
+                .open = if (file.omitted or is_viewed) false else open_pref,
                 .viewed = is_viewed,
                 .content_hash = hash,
             };
@@ -548,10 +714,56 @@ pub const DiffView = struct {
         view.head_len = @intCast(head_name.len);
         @memcpy(view.base_bytes[0..base_name.len], base_name);
         view.base_len = @intCast(base_name.len);
+        view.loaded_source = next_source;
         view.copied = null;
         view.reveal = null;
         view.picked_file = null;
         view.bar_file = null;
+
+        if (same_source) {
+            view.body.first = prev_first;
+            if (picked_len > 0) {
+                view.picked_file = view.find_path(picked_buf[0..picked_len]);
+            }
+            if (anchor_path_len > 0) {
+                if (view.find_path(anchor_path_buf[0..anchor_path_len])) |af| {
+                    const sec = view.rows.section(af);
+                    const remapped_row: ?u32 = if (anchor_row_off) |off|
+                        if (off < sec.count) sec.first + off else null
+                    else
+                        null;
+                    view.scroll_anchor = .{
+                        .file = af,
+                        .row = remapped_row,
+                        .at_end = anchor_at_end,
+                    };
+                    if (prev_first > 0) view.reanchor_scroll = true;
+                }
+            }
+            if (prev_selection) |saved_sel| {
+                if (sel_path_len > 0) {
+                    if (view.find_path(sel_path_buf[0..sel_path_len])) |sf| {
+                        const sec = view.rows.section(sf);
+                        if (view.files[sf].open and sel_anchor_off < sec.count and sel_end_off < sec.count) {
+                            var restored = saved_sel;
+                            restored.file = sf;
+                            restored.anchor.row = sec.first + sel_anchor_off;
+                            restored.end.row = sec.first + sel_end_off;
+                            restored.dragging = false;
+                            view.body.selection = restored;
+                            view.body.comment_open = prev_comment_open;
+                            view.body.comment_now = prev_comment_now;
+                            view.body.comment_focus = prev_comment_focus;
+                            view.body.comment_len = prev_comment_len;
+                            @memcpy(
+                                view.body.comment_bytes[0..prev_comment_len],
+                                prev_comment_bytes[0..prev_comment_len],
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A timeline path chip opens its matching section even if it was already visible.
@@ -569,7 +781,7 @@ pub const DiffView = struct {
                 .easing = .linear,
                 .pacing = .decorative,
             });
-            view.files[index].open = true;
+            view.set_file_open(index, true);
             view.reveal = .{ .file = @fromBackingInt(index), .chip = chip };
             ctx.refresh(@src());
         }
@@ -592,7 +804,7 @@ pub const DiffView = struct {
             first += 1;
             if (other.open) first += view.rows.section(@intCast(i)).count;
         }
-        view.files[file].open = true;
+        view.set_file_open(file, true);
         view.body.selection = null;
         const row = if (line) |number| view.rows.line_row(file, number) else null;
         view.body.revealed_row = row;
@@ -687,6 +899,7 @@ pub const DiffView = struct {
         view.files_list.deinit(view.gpa);
         view.paths_buf.deinit(view.gpa);
         view.viewed_hashes.deinit(view.gpa);
+        view.open_choices.deinit(view.gpa);
         view.rows.deinit(view.gpa);
         view.* = .{ .gpa = view.gpa };
     }
@@ -796,7 +1009,7 @@ pub const DiffView = struct {
                 const reverse = key.codepoint == 'p';
                 const target = view.next_unviewed(view.picked_file, reverse) orelse return false;
                 view.picked_file = target;
-                if (!view.files[target].omitted) view.files[target].open = true;
+                if (!view.files[target].omitted) view.set_file_open(target, true);
                 view.jump_to(target);
                 return true;
             },
@@ -846,6 +1059,7 @@ pub const DiffView = struct {
         keep.open_count = saved;
         for (view.files[0..saved], 0..) |file, i| {
             keep.open_mask[i] = file.open;
+            keep.open_hashes[i] = path_hash(view.path(@intCast(i)));
         }
         keep.scroll = scroll;
         keep.scroll_h = scroll_h;
@@ -857,10 +1071,18 @@ pub const DiffView = struct {
     /// src/gui/app_panel_keep.odin:159).
     pub fn put_keep(view: *DiffView, keep: *const PanelKeep) void {
         assert(keep.seen);
-        const saved = @min(view.count, KEEP_FILES_MAX);
-        if (keep.open_count == saved) {
-            for (view.files[0..saved], keep.open_mask[0..saved]) |*file, open| {
-                file.open = open;
+        const saved = @min(keep.open_count, KEEP_FILES_MAX);
+        if (saved > 0) {
+            for (0..view.count) |i| {
+                const idx: u32 = @intCast(i);
+                if (view.files[idx].omitted or view.files[idx].viewed) continue;
+                const h = path_hash(view.path(idx));
+                for (0..saved) |k| {
+                    if (keep.open_hashes[k] == h) {
+                        view.set_file_open(idx, keep.open_mask[k]);
+                        break;
+                    }
+                }
             }
         }
         view.picked_file = null;
@@ -882,9 +1104,19 @@ pub const DiffView = struct {
         view.hide_tests = keep.hide_tests;
         view.tree = keep.tree;
         view.picked_file = keep.picked_file;
-        const n = @min(@min(view.count, keep.open_count), KEEP_FILES_MAX);
-        for (0..n) |i| {
-            view.files[i].open = keep.open_mask[i];
+        const saved = @min(keep.open_count, KEEP_FILES_MAX);
+        if (saved > 0) {
+            for (0..view.count) |i| {
+                const idx: u32 = @intCast(i);
+                if (view.files[idx].omitted or view.files[idx].viewed) continue;
+                const h = path_hash(view.path(idx));
+                for (0..saved) |k| {
+                    if (keep.open_hashes[k] == h) {
+                        view.set_file_open(idx, keep.open_mask[k]);
+                        break;
+                    }
+                }
+            }
         }
     }
 };
@@ -2615,9 +2847,12 @@ fn refresh_now(pass: *ToolbarPass, _: *ToolbarCx) void {
 fn toggle_all(pass: *ToolbarPass, _: *ToolbarCx) void {
     const view = pass.view;
     const open = view.any_open();
-    for (view.files[0..view.count]) |*file| {
+    view.default_open = !open;
+    view.default_open_latched = true;
+    view.default_open_locked = true;
+    for (view.files[0..view.count], 0..) |file, i| {
         if (file.omitted or (view.hide_tests and file.is_test)) continue;
-        file.open = !open;
+        view.set_file_open(@intCast(i), !open);
     }
     if (open) view.bar_file = null;
     view.body.clear_selection();
@@ -3343,11 +3578,11 @@ fn draw_files(
     body.clear_skips();
     // A find hit opens its file and marks its row (src/gui/app_diff.odin:722).
     if (view.find.take()) |hit| {
-        view.files[hit.file].open = true;
+        view.set_file_open(hit.file, true);
         view.body.revealed_row = hit.row;
         view.jump = flat_index_of(view, hit.file, hit.row);
     }
-    // Keep the top section in view when wrap, split, or pane width changes.
+    // Keep the top section in view when wrap, split, pane width, or live diff content changes.
     const next_key: LayoutKey = .{
         .width = @intFromFloat(@round(@max(0, list_width))),
         .wrap = view.wrap,
@@ -3355,7 +3590,10 @@ fn draw_files(
         .pitch_bits = @bitCast(g.pitch),
         .valid = true,
     };
-    if (view.layout_key.valid and !std.meta.eql(view.layout_key, next_key)) {
+    const should_reanchor = view.reanchor_scroll or
+        (view.layout_key.valid and !std.meta.eql(view.layout_key, next_key));
+    view.reanchor_scroll = false;
+    if (should_reanchor) {
         if (view.jump == null and body.first > 0) {
             if (view.scroll_anchor) |anchor| {
                 if (anchor.at_end) {
@@ -3628,7 +3866,7 @@ fn file_row(view: *DiffView, ctx: *Context, index: u32, percent: u8) Error!enum 
         .none => return .none,
         .toggle => {
             if (file.omitted) return .none;
-            file.open = !file.open;
+            view.set_file_open(index, !file.open);
             view.picked_file = index;
             if (!file.open) {
                 view.body.clear_selection();
@@ -4763,9 +5001,99 @@ test "diff view: clicking and dragging vertical scrollbar scrolls without select
     try t.push(.{ .motion = .{ .position = end_pt, .button = .left } });
     try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end_pt } });
     _ = try t.settle(ctx, &screen);
-
     try testing.expect(view.body.first > 0);
     try testing.expect(view.body.selection == null);
+}
+
+test "diff view: live reload preserves open files, scroll, picked file, and valid selection" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var big_patch: std.ArrayList(u8) = .empty;
+    defer big_patch.deinit(gpa);
+    try big_patch.appendSlice(gpa, "@@ -0,0 +1,420 @@\n");
+    for (0..420) |i| {
+        try big_patch.print(gpa, "+const line_{d}: u32 = {d};\n", .{ i, i });
+    }
+    const small_patch = "@@ -1,2 +1,3 @@\n alpha\n+beta\n gamma\n";
+
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.deinit();
+
+    // Large diff (>400 lines) defaults collapsed; user opens one file and selects lines in it.
+    try view.load_ordered(&.{
+        .{ .path = "src/big.zig", .patch = big_patch.items, .add = 420 },
+        .{ .path = "src/target.zig", .patch = small_patch, .add = 1 },
+    }, "feat", "main");
+    try testing.expect(!view.files[0].open);
+    try testing.expect(!view.files[1].open);
+
+    view.set_file_open(1, true);
+    view.picked_file = 1;
+    view.body.first = 2;
+    const sec = view.rows.section(1);
+    view.body.selection = .{
+        .file = 1,
+        .anchor = .{ .row = sec.first, .byte = 0 },
+        .end = .{ .row = sec.first + 1, .byte = 0 },
+        .side = .new,
+        .lines = true,
+        .dragging = false,
+    };
+
+    // Live edit adds another file before target.zig and modifies target.zig:
+    // target.zig stays open, picked_file follows its new index, and selection remaps cleanly.
+    const edited_patch = "@@ -1,2 +1,4 @@\n alpha\n+beta\n+delta\n gamma\n";
+    try view.load_ordered(&.{
+        .{ .path = "src/a_new.zig", .patch = small_patch, .add = 1 },
+        .{ .path = "src/big.zig", .patch = big_patch.items, .add = 420 },
+        .{ .path = "src/target.zig", .patch = edited_patch, .add = 2 },
+    }, "feat", "main");
+    try testing.expect(!view.files[0].open);
+    try testing.expect(!view.files[1].open);
+    try testing.expect(view.files[2].open);
+    const new_sec = view.rows.section(2);
+    const restored_sel = view.body.selection orelse return error.SelectionLost;
+    try testing.expectEqual(@as(u32, 2), restored_sel.file);
+    try testing.expectEqual(new_sec.first, restored_sel.anchor.row);
+    try testing.expectEqual(new_sec.first + 1, restored_sel.end.row);
+    var keep: PanelKeep = .{};
+    view.save_keep(&keep, 0, 0);
+    var other: DiffView = .{ .gpa = gpa };
+    defer other.deinit();
+    try other.load_ordered(&.{
+        .{ .path = "src/big.zig", .patch = big_patch.items, .add = 420 },
+        .{ .path = "src/target.zig", .patch = edited_patch, .add = 2 },
+    }, "feat", "main");
+    other.put_keep(&keep);
+    try testing.expect(!other.files[0].open);
+    try testing.expect(other.files[1].open);
+}
+
+test "diff view: latched default_open does not collapse files when live edits cross 400 lines" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const small_patch = "@@ -1,2 +1,3 @@\n alpha\n+beta\n gamma\n";
+    var big_patch: std.ArrayList(u8) = .empty;
+    defer big_patch.deinit(gpa);
+    try big_patch.appendSlice(gpa, "@@ -0,0 +1,420 @@\n");
+    for (0..420) |i| {
+        try big_patch.print(gpa, "+const line_{d}: u32 = {d};\n", .{ i, i });
+    }
+
+    var view: DiffView = .{ .gpa = gpa };
+    defer view.deinit();
+    try view.load_ordered(&.{
+        .{ .path = "src/small.zig", .patch = small_patch, .add = 1 },
+    }, "feat", "main");
+    try testing.expect(view.files[0].open);
+
+    // A live edit adds >400 lines on the same source: untouched files stay open.
+    try view.load_ordered(&.{
+        .{ .path = "src/small.zig", .patch = small_patch, .add = 1 },
+        .{ .path = "src/big.zig", .patch = big_patch.items, .add = 420 },
+    }, "feat", "main");
+    try testing.expect(view.files[0].open);
+    try testing.expect(view.files[1].open);
 }
 
 test {
