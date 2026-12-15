@@ -3331,7 +3331,7 @@ test "view launcher: every row shares the same icon and label x with aligned sho
     const menu = try box_of(ctx, "view_menu");
     const frame = try ymui.renderer.run_frame(ctx, &t, &app);
 
-    const labels = [_][]const u8{ "Diff", "Files", "Plan", "Terminal", "Image", "/btw", "Parser" };
+    const labels = [_][]const u8{ "Diff", "Files", "Plan", "Terminal", "Image", "/btw" };
     var label_x: [labels.len]?f32 = @splat(null);
     var label_color: [labels.len]?ymui.command.Rgba = @splat(null);
     var shortcut_p: ?ymui.metrics.Rect = null;
@@ -3350,6 +3350,7 @@ test "view launcher: every row shares the same icon and label x with aligned sho
             continue;
         }
         const text = frame.bytes(cmd.kind.text.text);
+        try testing.expect(!std.mem.eql(u8, text, "Parser"));
         for (labels, 0..) |want, i| {
             if (std.mem.eql(u8, text, want)) {
                 label_x[i] = cmd.box.x;

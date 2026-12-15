@@ -943,12 +943,17 @@ test "dock strip: Files and Settings draw no second title under their tab" {
     _ = try t.settle(ctx, &app);
     app.dock_open(.files, app.dock.find(.views).leaf);
     try std.testing.expect(app.files.open(.{ .path = "src/main.zig" }));
+    app.dock_open(.file, app.dock.find(.files).leaf);
     _ = try t.settle(ctx, &app);
     _ = try drawn(t.recorded(), "text", "\"Files\"", try box(ctx, "dock_tab_files"));
     const files_title = below_tab(t.recorded(), ctx, "dock_tab_files", "\"Files\"");
     try std.testing.expectError(error.NotDrawn, files_title);
-    // The active Files tab leaves the open file for the tree, as the title button did.
+    _ = try drawn(t.recorded(), "text", "\"main.zig\"", try box(ctx, "dock_tab_file"));
+    // Clicking Files switches back to the tree; closing the File tab closes the open file.
     try t.click((try box(ctx, "dock_tab_files")).center());
+    _ = try t.settle(ctx, &app);
+    try std.testing.expectEqualStrings("src/main.zig", app.files.open_path().?);
+    try t.click((try box(ctx, "dock_close_file")).center());
     _ = try t.settle(ctx, &app);
     try std.testing.expectEqual(null, app.files.open_path());
     app.dock_open(.settings, app.dock.find(.views).leaf);
@@ -1189,4 +1194,97 @@ test "chat file link: clicking file:// link in chat opens file in a new tab in t
     const strip = try box(f.ctx, "panel_tabs");
     _ = try drawn(f.t.recorded(), "text", "\"Diff\"", strip);
     _ = try drawn(f.t.recorded(), "text", "\"agent.zig\"", strip);
+}
+
+test "dock strip: Files tree opens file in separate dock tab with FileIcon and keeps + and expand" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.set_sessions(&.{.{ .id = "s_1", .title = "Main", .status = .idle }});
+    try f.app.set_current("s_1");
+    f.app.files.receive(&.{ "README.md", "src/main.zig" });
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Open Files from the right pane's "+" launcher.
+    try f.t.click_tag(f.ctx, "surf_plus");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try f.t.click_tag(f.ctx, "view_files");
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // Dock strip has Files, "+", and expand; no duplicate panel_tabs strip.
+    try std.testing.expect(f.ctx.find_tag("dock_tab_files") != null);
+    try std.testing.expect(f.ctx.find_tag("surf_plus") != null);
+    try std.testing.expect(f.ctx.find_tag("panel_max") != null);
+    try std.testing.expectEqual(null, f.ctx.find_tag("panel_tabs"));
+
+    // Expand the src folder (if collapsed) and click main.zig in the Files tree.
+    const zig_text = drawn(f.t.recorded(), "text", "\"main.zig\"", null) catch blk: {
+        const src_folder = try drawn(f.t.recorded(), "text", "\"src\"", null);
+        try f.t.click(src_folder.center());
+        _ = try f.t.settle(f.ctx, &f.app);
+        break :blk try drawn(f.t.recorded(), "text", "\"main.zig\"", null);
+    };
+    try f.t.click(zig_text.center());
+    _ = try f.t.settle(f.ctx, &f.app);
+
+    // A dedicated .file dock tab opens beside .files in the same leaf with basename + FileIcon.zig.
+    const files_place = f.app.dock.find_opt(.files) orelse return error.MissingFilesTab;
+    const file_place = f.app.dock.find_opt(.file) orelse return error.MissingFileTab;
+    try std.testing.expectEqual(files_place.leaf, file_place.leaf);
+    const file_tab = try box(f.ctx, "dock_tab_file");
+    _ = try drawn(f.t.recorded(), "text", "\"main.zig\"", file_tab);
+    try std.testing.expectError(
+        error.NotDrawn,
+        drawn(f.t.recorded(), "text", "\"File\"", file_tab),
+    );
+    const frame = try ui.renderer.run_frame(f.ctx, &f.t, &f.app);
+    var saw_zig_icon = false;
+    for (frame.commands) |*cmd| {
+        if (cmd.kind != .text) continue;
+        if (!file_tab.contains(cmd.box.center())) continue;
+        const data = frame.user_data(cmd) orelse continue;
+        if (data.file_icon == .zig) saw_zig_icon = true;
+    }
+    try std.testing.expect(saw_zig_icon);
+
+    // "+" and expand remain visible while viewing the opened file, and expand/restore work.
+    try std.testing.expect(f.ctx.find_tag("surf_plus") != null);
+    try std.testing.expect(f.ctx.find_tag("panel_max") != null);
+    try f.t.click_tag(f.ctx, "panel_max");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.app.panel_maxed);
+    try std.testing.expect(f.ctx.find_tag("panel_restore") != null);
+    try f.t.click_tag(f.ctx, "panel_restore");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(!f.app.panel_maxed);
+
+    // Clicking Files shows the Files tree (never hijacked by open_len) while File tab stays open.
+    try f.t.click_tag(f.ctx, "dock_tab_files");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("files_refresh") != null);
+    try std.testing.expect(f.ctx.find_tag("dock_tab_file") != null);
+
+    // Switching to Diff keeps one dock strip and suppresses duplicate panel_tabs.
+    try f.t.click_tag(f.ctx, "dock_tab_views");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expect(f.ctx.find_tag("diff_toolbar") != null);
+    try std.testing.expectEqual(null, f.ctx.find_tag("panel_tabs"));
+    try std.testing.expect(f.ctx.find_tag("surf_plus") != null);
+    try std.testing.expect(f.ctx.find_tag("panel_max") != null);
+
+    // Closing Files keeps the File dock tab coherent with no resurrected open_file_tab.
+    try f.t.click_tag(f.ctx, "dock_close_files");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.dock.find_opt(.files));
+    try std.testing.expect(f.app.dock.find_opt(.file) != null);
+    try std.testing.expectEqual(null, f.ctx.find_tag("open_file_tab"));
+
+    // Closing the File dock tab closes app.files and leaves only Diff without a hidden file tab.
+    try f.t.click_tag(f.ctx, "dock_close_file");
+    _ = try f.t.settle(f.ctx, &f.app);
+    try std.testing.expectEqual(null, f.app.dock.find_opt(.file));
+    try std.testing.expectEqual(null, f.app.files.open_path());
+    try std.testing.expectEqual(null, f.ctx.find_tag("open_file_tab"));
+    try std.testing.expect(f.ctx.find_tag("surf_plus") != null);
+    try std.testing.expect(f.ctx.find_tag("panel_max") != null);
 }

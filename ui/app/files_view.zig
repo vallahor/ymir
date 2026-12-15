@@ -61,6 +61,8 @@ bar_grab: f32 = 0,
 vbar_grab: f32 = 0,
 /// The last frame drew a vertical bar: the list reserves its gutter before its box is known.
 has_vbar: bool = false,
+/// Set when the user activates a file row this frame so the host opens/activates its tab.
+opened_this_frame: bool = false,
 preview: Preview = .loading,
 markdown: MarkdownPreview = .{},
 source: std.ArrayList(u8) = .empty,
@@ -135,6 +137,11 @@ pub fn take_reveal(files: *Files) ?[]const u8 {
     return files.path(index);
 }
 
+pub fn take_opened(files: *Files) bool {
+    const opened = files.opened_this_frame;
+    files.opened_this_frame = false;
+    return opened;
+}
 pub fn wanted_path(files: *const Files) ?[]const u8 {
     if (files.preview != .loading or files.open_len == 0) return null;
     return files.open_bytes[0..files.open_len];
@@ -321,45 +328,81 @@ pub fn draw(
     width: f32,
     options: Options,
 ) Error!void {
+    if (files.open_len != 0) return files.draw_file_preview(gpa, ctx, width, options);
+    return files.draw_tree_view(ctx, options);
+}
+
+pub fn draw_tree_view(
+    files: *Files,
+    ctx: *ymui.Context,
+    options: Options,
+) Error!void {
+    return files.draw_pane(null, ctx, 0, options, .tree);
+}
+
+pub fn draw_file_preview(
+    files: *Files,
+    gpa: std.mem.Allocator,
+    ctx: *ymui.Context,
+    width: f32,
+    options: Options,
+) Error!void {
+    return files.draw_pane(gpa, ctx, width, options, .preview);
+}
+
+fn draw_pane(
+    files: *Files,
+    gpa: ?std.mem.Allocator,
+    ctx: *ymui.Context,
+    width: f32,
+    options: Options,
+    mode: enum { tree, preview },
+) Error!void {
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     defer if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     const pane = try ctx.make_id(@src(), .none);
     const column = try elements.open(ctx).begin_and_close(ctx, div().with_id(pane).flex_col()
         .tag("files_view").size_full().px(.md).py(.sm).gap(.xs).overflow_hidden());
     defer column.end(ctx);
-    if (files.open_len != 0) return files.draw_preview(gpa, ctx, width, options);
-    switch (files.result) {
-        .loading => try draw_loading(ctx, "files_loading", "files_loading_spinner"),
-        .failed => |reason| {
-            const message = switch (reason) {
-                .refused => "File search refused",
-                .unavailable => "File search unavailable",
-                .too_large => "Path list exceeds display limit",
-                .session_required => "Open a session to list project files",
-            };
-            const detail = switch (reason) {
-                .refused => "Check access settings for this folder, then try again.",
-                .unavailable => "The file index is unavailable right now.",
-                .too_large => "Narrow the project root or refresh after ignoring build folders.",
-                .session_required => "Open or start a session to browse project files.",
-            };
-            var state = kit.EmptyState.new(message)
-                .tag("files_error")
-                .icon(.triangle_alert)
-                .description(detail);
-            if (reason != .session_required) {
-                state = state.action("Retry").action_tag("files_retry");
-            }
-            if (try state.show(ctx, @src())) {
-                files.menu = null;
-                files.result = .loading;
-                ctx.refresh(@src());
-            }
+    switch (mode) {
+        .preview => {
+            if (files.open_len == 0) return;
+            try files.draw_preview(gpa.?, ctx, width, options);
         },
-        .ready => |count| {
-            if (count == 0) {
-                try files.draw_empty_project(ctx);
-            } else try files.draw_tree(ctx, pane, options);
+        .tree => switch (files.result) {
+            .loading => try draw_loading(ctx, "files_loading", "files_loading_spinner"),
+            .failed => |reason| {
+                const message = switch (reason) {
+                    .refused => "File search refused",
+                    .unavailable => "File search unavailable",
+                    .too_large => "Path list exceeds display limit",
+                    .session_required => "Open a session to list project files",
+                };
+                const detail = switch (reason) {
+                    .refused => "Check access settings for this folder, then try again.",
+                    .unavailable => "The file index is unavailable right now.",
+                    .too_large => "Narrow the project root or refresh after " ++
+                        "ignoring build folders.",
+                    .session_required => "Open or start a session to browse project files.",
+                };
+                var state = kit.EmptyState.new(message)
+                    .tag("files_error")
+                    .icon(.triangle_alert)
+                    .description(detail);
+                if (reason != .session_required) {
+                    state = state.action("Retry").action_tag("files_retry");
+                }
+                if (try state.show(ctx, @src())) {
+                    files.menu = null;
+                    files.result = .loading;
+                    ctx.refresh(@src());
+                }
+            },
+            .ready => |count| {
+                if (count == 0) {
+                    try files.draw_empty_project(ctx);
+                } else try files.draw_tree(ctx, pane, options);
+            },
         },
     }
 }
@@ -495,7 +538,9 @@ fn activate(files: *Files, ctx: *ymui.Context, id: Tree.Id) void {
     const node = files.tree.at(id);
     switch (node.kind) {
         .folder => |expanded| files.tree.folder(id, !expanded),
-        .file => _ = files.open(.{ .path = files.path(node.file) }),
+        .file => if (files.open(.{ .path = files.path(node.file) })) {
+            files.opened_this_frame = true;
+        },
     }
     ctx.refresh(@src());
 }
@@ -589,6 +634,7 @@ fn draw_matches(
         const clicked = try files.draw_path(ctx, index, base, folder, i == 0, options);
         if (clicked or (submitted and i == 0)) {
             if (files.open(.{ .path = name })) {
+                files.opened_this_frame = true;
                 if (finder) files.close_finder(ctx);
                 ctx.refresh(@src());
             }
@@ -666,12 +712,14 @@ fn draw_path(
     const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
     var tree = elements.open(ctx);
     defer tree.close();
-    const icon: ymui.command.Icon = .file;
+    const file_icon = kit.Icon.file(ymui.command.FileIcon.from_path(files.path(index)))
+        .text_color(.muted)
+        .icon_size(.normal);
     var path_row = try tree.begin(ctx, div().with_id(row).hit(hit).style(.list).selected(selected)
         .tag("files_path").w(.grow)
         .h(if (ctx.metrics.unit == .cell) .fit else .{ .fixed = height })
         .semantic(.tree_item).accessible_label(files.path(index)).items_center().gap(.sm)
-        .px(.sm).child(elements.text(icon.glyph()).icon(icon))
+        .px(.sm).child(file_icon)
         .child(elements.text(name).whitespace_nowrap())
         .child(if (folder.len > 0) kit.Label.muted(folder).whitespace_nowrap() else .none));
     defer path_row.end(ctx);
@@ -1701,4 +1749,36 @@ test "files view: vertical scrollbar drag and gutter press do not start text sel
 
     try testing.expect(files.body.first > 0);
     try testing.expectEqual(@as(?@TypeOf(files.body.selection.?), null), files.body.selection);
+}
+
+test "files view: tree rows render file-type icons for zig and markdown files" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 400, .height = 240 }, 1));
+    defer t.deinit();
+
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    files.receive(&.{ "README.md", "main.zig" });
+    const Screen = struct {
+        files: *Files,
+        pub fn run(self: *@This(), c: *ymui.Context) Error!void {
+            try self.files.draw_tree_view(c, .{ .font = 0, .focused = true, .composer = .none });
+        }
+    };
+    var screen: Screen = .{ .files = &files };
+    _ = try t.settle(ctx, &screen);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    var saw_zig = false;
+    var saw_md = false;
+    for (frame.commands) |*cmd| {
+        if (cmd.kind != .text) continue;
+        const data = frame.user_data(cmd) orelse continue;
+        if (data.file_icon == .zig) saw_zig = true;
+        if (data.file_icon == .markdown) saw_md = true;
+    }
+    try testing.expect(saw_zig);
+    try testing.expect(saw_md);
 }

@@ -89,6 +89,8 @@ pub const Options = struct {
     active: bool = false,
     /// The small icon before the label (a panel's kind); none: no icon.
     icon: Icon = .none,
+    /// Optional file-type icon before the label; overrides `icon` when non-null.
+    file_icon: ?command.FileIcon = null,
     /// A role icon before everything (a orchestrator's diamond) and its color; none: no icon.
     role_icon: Icon = .none,
     role_color: ColorToken = .muted,
@@ -162,6 +164,11 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
         try box.lower(ctx, div().h(.{ .fixed = sizes.hover_top }));
         const ink: ColorToken = if (active) .text else .muted;
         const close = options.close_tag.len > 0;
+        const has_icon = options.file_icon != null or icon != .none;
+        const tab_icon = if (options.file_icon) |file_icon|
+            components.Icon.file(file_icon).icon_size(.small).text_color(ink)
+        else
+            icon_of(icon, ink, .small);
         var pill = try box.begin(ctx, div().flex_row().h(.{ .fixed = sizes.hover_height })
             .bg(if (!active and hit.hovered) .hover else .none).rounded(.inner).items_center()
             .child(Gap.w(sizes.pad))
@@ -169,8 +176,8 @@ fn lower(ctx: *Context, window: *Window, id: Id, node: Element) Error!void {
             .child(Gap.w(if (options.role_icon != .none) sizes.gap else 0))
             .child(icon_of(if (options.pinned) .oct_pin else .none, .muted, .normal))
             .child(Gap.w(if (options.pinned) sizes.gap else 0))
-            .child(icon_of(icon, ink, .small))
-            .child(Gap.w(if (icon != .none) sizes.gap else 0))
+            .child(tab_icon)
+            .child(Gap.w(if (has_icon) sizes.gap else 0))
             .child(elements.text(meta.label).text_role(.small).text_color(ink)
                 .whitespace_nowrap())
             .child(Gap.w(if (close) sizes.gap else 0)));
