@@ -799,7 +799,13 @@ fn collect_segments(
                 const end = @min(@max(tok.end, start), src.text.len);
                 const body_dir = heredoc_dir(dirs.heredocs.items, tok.redirect_start) orelse
                     dirs.dir;
-                try push_nested(arena, &state.nested, src.text[start..end], body_dir, &state.truncated);
+                try push_nested(
+                    arena,
+                    &state.nested,
+                    src.text[start..end],
+                    body_dir,
+                    &state.truncated,
+                );
                 continue;
             },
             .word => {
