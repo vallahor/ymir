@@ -166,6 +166,7 @@ const IntegrateHost = struct {
             .result = try arena.dupe(u8, st.result),
             .@"error" = try arena.dupe(u8, st.@"error"),
             .status = st.status,
+            .verdict = st.verdict,
             .branch = try arena.dupe(u8, st.branch),
             .head = try arena.dupe(u8, st.head),
             .end_cause = st.end_cause,
@@ -694,9 +695,21 @@ test "native workflow: lane_merge without delegation stops at ready and never to
 
     var r2 = try native.step(gpa, opts);
     defer r2.deinit(gpa);
-    const summary = try expect_passed(r2);
+    try testing.expect(r2 == .wait);
+    try testing.expectEqual(run_module.TaskKind.review, host.started[1].kind);
+    try host.set_child_status(r2.wait.arg, .{
+        .id = "",
+        .state = .done,
+        .status = .pass,
+        .verdict = .approve,
+        .result = "looks good",
+    });
+
+    var r3 = try native.step(gpa, opts);
+    defer r3.deinit(gpa);
+    const summary = try expect_passed(r3);
     try testing.expect(std.mem.startsWith(u8, summary, "ready at lane777"));
-    try testing.expectEqual(native.LaneOutcome.ready, native.lane_outcome(r2.done));
+    try testing.expectEqual(native.LaneOutcome.ready, native.lane_outcome(r3.done));
     try testing.expectEqual(@as(u32, 0), host.merge_calls);
     try testing.expectEqual(@as(u32, 0), host.fast_check_calls);
     try testing.expectEqual(@as(u32, 0), host.approval_calls);
@@ -735,6 +748,18 @@ test "native workflow: lane_merge delegated publish recovers at every integratio
         .branch = "feat/lane-s8",
         .head = "lane777",
     });
+    var r2_rev = try native.step(gpa, opts);
+    defer r2_rev.deinit(gpa);
+    try testing.expect(r2_rev == .wait);
+    try testing.expectEqual(run_module.TaskKind.review, host.started[1].kind);
+    try host.set_child_status(r2_rev.wait.arg, .{
+        .id = "",
+        .state = .done,
+        .status = .pass,
+        .verdict = .approve,
+        .result = "looks good",
+    });
+
     var r2 = try native.step(gpa, opts);
     defer r2.deinit(gpa);
     try testing.expect(r2 == .wait);
@@ -796,7 +821,7 @@ test "native workflow: lane_merge delegated publish recovers at every integratio
     var r6 = try native.step(gpa, opts);
     defer r6.deinit(gpa);
     _ = try expect_passed(r6);
-    try testing.expectEqual(@as(u32, 1), host.start_calls);
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
     try testing.expectEqual(@as(u32, 1), host.merge_calls);
     try testing.expectEqual(@as(u32, 2), host.approval_calls);
     try testing.expectEqual(@as(u32, 2), host.update_calls);

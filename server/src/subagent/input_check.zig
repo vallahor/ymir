@@ -34,6 +34,7 @@ pub const StartVerb = enum {
     eval,
     summarize,
     specialist,
+    orchestrator,
     integrate,
     rework,
     repro,
@@ -57,20 +58,21 @@ pub const StartVerb = enum {
                 "{task, of, accept, query|query_skip}",
             .summarize => "subagent.summarize{task|of, audience?, scope?}",
             .specialist => "subagent.specialist{name, task, query|query_skip}",
+            .orchestrator => "subagent.orchestrator{task, accept?, query|query_skip}",
         };
     }
 
     fn requires_accept(verb: StartVerb) bool {
         return switch (verb) {
             .code, .fix, .docs, .integrate, .rework, .repro, .bench, .cleanup => true,
-            .investigate, .design, .review, .eval, .summarize, .specialist => false,
+            .investigate, .design, .review, .eval, .summarize, .specialist, .orchestrator => false,
         };
     }
 
     fn takes_of(verb: StartVerb) bool {
         return switch (verb) {
             .review, .eval, .summarize, .integrate, .rework => true,
-            .code, .fix, .investigate, .design, .docs, .specialist => false,
+            .code, .fix, .investigate, .design, .docs, .specialist, .orchestrator => false,
             .repro, .bench, .cleanup => false,
         };
     }
@@ -79,7 +81,7 @@ pub const StartVerb = enum {
         return switch (verb) {
             .eval, .integrate, .rework => true,
             .review, .summarize, .code, .fix, .investigate, .design, .docs, .specialist => false,
-            .repro, .bench, .cleanup => false,
+            .orchestrator, .repro, .bench, .cleanup => false,
         };
     }
 
@@ -88,7 +90,7 @@ pub const StartVerb = enum {
         return switch (verb) {
             .summarize => false,
             .code, .fix, .investigate, .design, .docs, .review, .eval, .specialist => true,
-            .integrate, .rework, .repro, .bench, .cleanup => true,
+            .orchestrator, .integrate, .rework, .repro, .bench, .cleanup => true,
         };
     }
 
@@ -107,6 +109,7 @@ pub const StartVerb = enum {
         if (verb == .eval) set.setUnion(.initMany(&.{ .goal, .accept, .checks }));
         if (verb == .summarize) set.setUnion(.initMany(&.{ .audience, .scope, .since }));
         if (verb == .specialist) set.insert(.specialist);
+        if (verb == .orchestrator) set.setUnion(.initMany(&.{ .accept, .goal }));
         return set;
     }
 };
@@ -375,8 +378,10 @@ pub fn validate_json(
     const of = string_of(object, .of);
     const of_given = if (of) |text| !is_blank(text) else false;
     const scope_given = if (string_of(object, .scope)) |text| !is_blank(text) else false;
+    const goal_given = if (string_of(object, .goal)) |text| !is_blank(text) else false;
     const task_optional = verb == .eval or
-        (verb == .summarize and (of_given or scope_given));
+        (verb == .summarize and (of_given or scope_given)) or
+        (verb == .orchestrator and goal_given);
     if (string_of(object, .task)) |task| {
         if (is_blank(task)) return .{ .refusal = .empty_task, .verb = verb, .field = "task" };
     } else if (!task_optional) {

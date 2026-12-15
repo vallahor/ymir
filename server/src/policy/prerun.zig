@@ -218,6 +218,13 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                 .subagent => blk: {
                     const verb = std.meta.stringToEnum(subagent_module.Verb, field) orelse
                         return null;
+                    if (verb == .orchestrator) {
+                        break :blk .{
+                            .name = "subagent",
+                            .native = false,
+                            .injected_role = @tagName(subagent_module.Role.orchestrator),
+                        };
+                    }
                     if (verb.start_role()) |role| {
                         break :blk .{
                             .name = "subagent",
@@ -1044,6 +1051,31 @@ test "policy_prerun: subagent.code refuses before earlier write" {
         try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
     try testing.expectEqual(@as(usize, 1), result.refused.len);
     try testing.expect(std.mem.find(u8, result.text, "deny spawn subagent *") != null);
+}
+
+test "policy_prerun: subagent.orchestrator refuses before earlier write under orchestrator deny" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\write{path="a.txt", content="b"}
+        \\subagent.orchestrator{task="lead", query_skip="none"}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(@as(usize, 2), calls.len);
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"spawn orchestrator *\"}]}"},
+        .{ .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
+    try testing.expectEqual(@as(usize, 1), result.refused.len);
+    try testing.expect(std.mem.find(u8, result.text, "deny spawn orchestrator *") != null);
 }
 
 test "policy_prerun: C18 workflow verbs spawn and refuse before earlier write and start" {

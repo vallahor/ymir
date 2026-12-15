@@ -6298,8 +6298,8 @@ test "codemode helpers: summarize signature and contract pinned" {
     try testing.expect(!sub_sig.failed);
     try testing.expectEqualStrings(
         "subagent.code{} | .fix{} | .investigate{} | .design{} | .docs{} | " ++
-            ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} -> " ++
-            "{run:string, role:string, text}: starts a " ++
+            ".review{of=} | .eval{of=} | .summarize{of=, since?} | .specialist{name=} | " ++
+            ".orchestrator{task} -> {run:string, role:string, text}: starts a " ++
             "subagent with role derived from the verb " ++
             "(request=N puts backlog request row N in the lane, " ++
             "and the lane's merge closes it). " ++
@@ -6362,6 +6362,11 @@ test "S7 help: contract() returns per-verb ARGUMENTS for all 9 subagent start ve
             .required = &.{ "name", "task" },
             .has_field = "specialist",
         },
+        .{
+            .name = "subagent.orchestrator",
+            .required = &.{"task"},
+            .has_field = "accept",
+        },
     };
     for (cases) |c| {
         const entry = help.ARGUMENTS.get(c.name) orelse return error.TestExpectedEqual;
@@ -6420,6 +6425,7 @@ test "help: dotted SIGNATURES resolve via signature() and WORKFLOW_GUIDE documen
         "subagent.integrate",
         "subagent.summarize",
         "subagent.specialist",
+        "subagent.orchestrator",
         "subagent.list",
         "subagent.status",
         "subagent.msg",

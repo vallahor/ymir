@@ -584,7 +584,7 @@ test "native workflow: lane fix without verified red/green blocks missing_red_gr
     }
 }
 
-test "native workflow: lane verified fix non-risky diff skips review and ends ready" {
+test "native workflow: lane verified fix non-risky diff runs reviewer before ready" {
     var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();
     const gpa = testing.allocator;
@@ -627,7 +627,25 @@ test "native workflow: lane verified fix non-risky diff skips review and ends re
 
     var r2 = try native.step(gpa, opts);
     defer r2.deinit(gpa);
-    switch (r2) {
+    try testing.expect(r2 == .wait);
+    // Independent reviewer always runs on lane code/fix diffs even when non-risky.
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
+    try testing.expectEqual(run_module.TaskKind.review, host.started[1].kind);
+    try testing.expect(!host.started[1].worktree);
+
+    const reviewer_id = try gpa.dupe(u8, r2.wait.arg);
+    defer gpa.free(reviewer_id);
+    host.set_child_status(reviewer_id, .{
+        .id = reviewer_id,
+        .state = .done,
+        .status = .pass,
+        .verdict = .approve,
+        .result = "looks good",
+    });
+
+    var r3 = try native.step(gpa, opts);
+    defer r3.deinit(gpa);
+    switch (r3) {
         .done => |o| {
             try testing.expectEqual(native.LaneOutcome.ready, native.lane_outcome(o));
             switch (o) {
@@ -640,8 +658,7 @@ test "native workflow: lane verified fix non-risky diff skips review and ends re
         },
         else => return error.TestUnexpectedResult,
     }
-    // Reviewer was skipped completely.
-    try testing.expectEqual(@as(u32, 1), host.start_calls);
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
     try testing.expectEqual(@as(u32, 0), host.resume_calls);
     try testing.expectEqual(@as(u32, 1), host.inspect_calls);
     try testing.expectEqual(@as(u32, 1), host.check_calls);
@@ -649,10 +666,10 @@ test "native workflow: lane verified fix non-risky diff skips review and ends re
     try testing.expectEqual(@as(u32, 1), host.classify_calls);
 
     // Post-completion replay invokes zero additional callbacks and returns identical outcome.
-    var r3 = try native.step(gpa, opts);
-    defer r3.deinit(gpa);
-    try testing.expect(r3 == .done and r3.done == .passed);
-    try testing.expectEqual(@as(u32, 1), host.start_calls);
+    var r4 = try native.step(gpa, opts);
+    defer r4.deinit(gpa);
+    try testing.expect(r4 == .done and r4.done == .passed);
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
     try testing.expectEqual(@as(u32, 1), host.inspect_calls);
     try testing.expectEqual(@as(u32, 1), host.check_calls);
     try testing.expectEqual(@as(u32, 1), host.prove_calls);
@@ -696,14 +713,30 @@ test "native workflow: lane code allows explicit not_checked reason when no name
 
     var r2 = try native.step(gpa, opts);
     defer r2.deinit(gpa);
-    switch (r2) {
+    try testing.expect(r2 == .wait);
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
+    try testing.expectEqual(run_module.TaskKind.review, host.started[1].kind);
+
+    const reviewer_id = try gpa.dupe(u8, r2.wait.arg);
+    defer gpa.free(reviewer_id);
+    host.set_child_status(reviewer_id, .{
+        .id = reviewer_id,
+        .state = .done,
+        .status = .pass,
+        .verdict = .approve,
+        .result = "comments approved",
+    });
+
+    var r3 = try native.step(gpa, opts);
+    defer r3.deinit(gpa);
+    switch (r3) {
         .done => |o| switch (o) {
             .passed => |summary| try testing.expect(std.mem.indexOf(u8, summary, "doc777") != null),
             .blocked, .reviewed => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
     }
-    try testing.expectEqual(@as(u32, 1), host.start_calls);
+    try testing.expectEqual(@as(u32, 2), host.start_calls);
 }
 
 test "native workflow: lane risky deleted test starts think reviewer and approves" {
@@ -1382,7 +1415,22 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     });
     var r8 = try native.step(gpa, opts);
     defer r8.deinit(gpa);
-    switch (r8) {
+    try testing.expect(r8 == .wait);
+    try testing.expectEqual(run_module.TaskKind.review, host.started[1].kind);
+
+    const reviewer_id = try gpa.dupe(u8, r8.wait.arg);
+    defer gpa.free(reviewer_id);
+    host.set_child_status(reviewer_id, .{
+        .id = reviewer_id,
+        .state = .done,
+        .status = .pass,
+        .verdict = .approve,
+        .result = "looks good after steer",
+    });
+
+    var r9 = try native.step(gpa, opts);
+    defer r9.deinit(gpa);
+    switch (r9) {
         .done => |o| switch (o) {
             .passed => |summary| try testing.expect(
                 std.mem.indexOf(u8, summary, "steer99") != null,
@@ -1393,10 +1441,10 @@ test "native workflow: lane drift level 1, level 2, and turn budget send once" {
     }
     try testing.expectEqual(@as(u32, 3), host.steer_calls);
 
-    // Replay 9: full post-completion replay skips steer rows and converges with 0 new callbacks.
-    var r9 = try native.step(gpa, opts);
-    defer r9.deinit(gpa);
-    try testing.expect(r9 == .done and r9.done == .passed);
+    // Replay 10: full post-completion replay skips steer rows and converges with 0 new callbacks.
+    var r10 = try native.step(gpa, opts);
+    defer r10.deinit(gpa);
+    try testing.expect(r10 == .done and r10.done == .passed);
     try testing.expectEqual(@as(u32, 3), host.steer_calls);
     try testing.expectEqual(@as(u32, 1), host.check_calls);
     try testing.expectEqual(@as(u32, 1), host.prove_calls);

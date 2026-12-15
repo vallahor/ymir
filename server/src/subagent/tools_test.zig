@@ -814,6 +814,61 @@ test "subagents tools: agent.orchestrator from a caller other than main is refus
     }
 }
 
+test "subagents tools: subagent.orchestrator starts an orchestrator run with role and prompt" {
+    const prompt_mod = @import("../agent/prompt.zig");
+    const description = @import("../codemode/description.zig");
+    const prompt_codemode = @import("../prompts/codemode.zig");
+
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    // Main starts an orchestrator with `task` (optional `accept`).
+    const started = try rig.go(
+        "return subagent.orchestrator{task='own the slice', accept={'tests pass'}, " ++
+            "name='lead', query_skip='no files'}",
+    );
+    try testing.expect(!started.failed);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+    const run = rig.scheduler.actor.get(0);
+    try testing.expectEqual(run_module.Role.orchestrator, run.role);
+
+    // Persisted run row in SQLite stores agent = "orchestrator".
+    const stored = (try db_module.run_get(rig.db, rig.arena.allocator(), run.id)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(run_module.Role.orchestrator, stored.role);
+
+    // Role maps to PROMPT_ORCHESTRATOR and DIRECT_DELEGATE_ORCHESTRATOR (with workflow.run{}).
+    const prole = stored.role.prompt_role();
+    try testing.expectEqual(prompt_mod.Role.orchestrator, prole);
+    const head = prompt_mod.head_of(prole, .{});
+    try testing.expect(std.mem.indexOf(u8, head, prompt_mod.PROMPT_ORCHESTRATOR) != null);
+    const desc = try description.build(rig.arena.allocator(), .{ .form = prole.form() });
+    const orch_desc = prompt_codemode.DIRECT_DELEGATE_ORCHESTRATOR;
+    try testing.expect(std.mem.indexOf(u8, desc, orch_desc) != null);
+    try testing.expect(std.mem.indexOf(u8, desc, "workflow.run{") != null);
+
+    // Also supports `goal` alias and works from a workflow caller.
+    rig.coordinator.caller.role = .workflow;
+    const from_wf = try rig.go(
+        "return subagent.orchestrator{goal='drive follow-up', query_skip='no files'}",
+    );
+    try testing.expect(!from_wf.failed);
+    try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
+    try testing.expectEqual(run_module.Role.orchestrator, rig.scheduler.actor.get(1).role);
+
+    // Non-main/non-workflow callers are refused.
+    for ([_]run_module.Role{ .orchestrator, .oracle, .subagent, .consultant }) |role| {
+        rig.coordinator.caller.role = role;
+        const refused = try rig.go(
+            "return select(2, pcall(subagent.orchestrator, {task='x', query_skip='no files'}))",
+        );
+        const want_err = "only main starts an orchestrator";
+        try testing.expect(std.mem.find(u8, refused.text, want_err) != null);
+    }
+    try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
+}
+
 test "subagents tools: coordination tools are strict: misspelt taken, missing required fails" {
     var rig: Rig = undefined;
     try rig.init();

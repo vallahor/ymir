@@ -613,7 +613,7 @@ fn spawn_role_of(
     if (std.meta.stringToEnum(SubagentTool, tool_name) != null) {
         const raw = given(string_in(document, object, "role")) orelse return .subagent;
         const sub = run_module.SubagentRole.parse(raw) catch {
-            // agent.orchestrator{} is a subagent start with role orchestrator.
+            // subagent.orchestrator{} is a subagent start with role orchestrator.
             const role = run_module.Role.parse(raw) catch return .subagent;
             return switch (role) {
                 .orchestrator => .orchestrator,
