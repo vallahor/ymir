@@ -1213,22 +1213,19 @@ test "table_render: width 0 and 1 viewports and long unbreakable words" {
         const src = "| A | B |\n|---|---|\n| 1 | 2 |\nAfter";
         var lines = Screen.Lines.init(arena, 0, .grapheme_cluster, .truecolor, pal);
         var content = markdown.Lines.init(src, true);
-        var saw_after = false;
+        var trailing: []const u8 = "";
         while (content.next()) |line| {
             switch (line.kind) {
                 .table_head => try draw(&lines, &content, line, prose),
                 .table_body => return error.UnconsumedTableBody,
-                else => {
-                    if (std.mem.eql(u8, content.bytes(line), "After")) saw_after = true;
-                },
+                else => trailing = content.bytes(line),
             }
         }
-        try testing.expect(saw_after);
+        try testing.expectEqualStrings("After", trailing);
         try testing.expectEqual(@as(usize, 0), lines.cells.items.len);
         try testing.expectEqual(@as(usize, 0), lines.lines.items.len);
     }
 
-    // Width 1: stacked card emits 1-char header/value slices without blank lines or lone ':'.
     // Width 1 (`cols = 2`, so `lines.width = cols - 1 = 1`): stacked card emits 1-char
     // header/value slices without blank lines, lone ':', or cells at x >= 1.
     {
@@ -1242,17 +1239,13 @@ test "table_render: width 0 and 1 viewports and long unbreakable words" {
         for (0..cap.line_count - 1) |y| {
             const row = try cap.row_string(gpa, @intCast(y));
             defer gpa.free(row);
-            try testing.expect(!std.mem.eql(u8, row, ":"));
+            try testing.expect(!(row.len == 1 and row[0] == ':'));
             try testing.expectEqual(@as(u21, ' '), cap.cell_cp(1, @intCast(y)));
-            if (std.mem.eql(u8, row, "A")) saw_a = true;
-            if (std.mem.eql(u8, row, "b")) saw_b = true;
-            if (std.mem.eql(u8, row, "1")) saw_1 = true;
+            if (row.len == 1 and row[0] == 'A') saw_a = true;
+            if (row.len == 1 and row[0] == 'b') saw_b = true;
+            if (row.len == 1 and row[0] == '1') saw_1 = true;
         }
         try testing.expect(saw_a and saw_b and saw_1);
-        // Header lines for "Ab" must not produce blank lines before value lines.
-        const r0 = try cap.row_string(gpa, 0);
-        defer gpa.free(r0);
-        const r1 = try cap.row_string(gpa, 1);
         defer gpa.free(r1);
         try testing.expectEqualStrings("A", r0);
         try testing.expectEqualStrings("b", r1);

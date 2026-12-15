@@ -5214,7 +5214,8 @@ test "markdown table: ragged short, wide, and over-16-cell rows keep header colu
     for (result.commands) |cmd| {
         if (cmd.kind != .text) continue;
         if (cmd.box.y < box.y or cmd.box.y >= box.y + box.height) continue;
-        try testing.expect(cmd.box.x >= box.x and cmd.box.x + cmd.box.width <= box.x + box.width + 0.5);
+        try testing.expect(cmd.box.x >= box.x and
+            cmd.box.x + cmd.box.width <= box.x + box.width + 0.5);
         const cell_text = result.bytes(cmd.kind.text.text);
         if (std.mem.eql(u8, cell_text, "short_only")) saw_short = true;
         if (std.mem.eql(u8, cell_text, "wide1")) saw_wide1 = true;
