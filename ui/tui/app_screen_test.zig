@@ -367,15 +367,22 @@ const GRID_80 =
     "▎ hello The chat leaves its last column free and keeps each word on the same\n" ++
     "▎ line when the word fits on the next line.\n" ++
     "\n" ++
-    "Bold and code. This reply has several words so the screen space stops a\n" ++
-    "timeline at a space and starts again under the label.\n" ++
-    "1234567890123456789012345678901234567890123456789012345678901234567890123456789\n" ++
-    "01234567890123456789012345678901234567890end\n" ++
-    "  zig\n" ++
-    "  const x = 1;\n" ++
-    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
+    "  Bold and code. This reply has several words so the screen space stops a\n" ++
+    "  timeline at a space and starts again under the label.\n" ++
+    "  12345678901234567890123456789012345678901234567890123456789012345678901234567\n" ++
+    "  8901234567890123456789012345678901234567890end\n" ++
+    "\n" ++
+    "╭─ zig ────────────────────────────────────────────────────────────────────────\n" ++
+    "│ const x = 1;\n" ++
+    "╰──────────────────────────────────────────────────────────────────────────────\n" ++
+    "\n" ++
+    "\n" ++
+    "✓ read src/abcdefghijabcdefghijabcdefghija…jabcdefghijabcdefghijabcdefghij.zig\n" ++
+    "\n" ++
     "✓ bash zig build test\n" ++
+    "\n" ++
     "✗ edit\n" ++
+    "\n" ++
     "── Notice " ++
     "───────────────────────" ++
     "───────────────────────" ++
@@ -386,18 +393,27 @@ const GRID_120 =
     "▎ hello The chat leaves its last column free and keeps each word on the same " ++
     "line when the word fits on the next line.\n" ++
     "\n" ++
-    "Bold and code. This reply has several words so the screen space stops a " ++
-    "timeline at a space and starts again under the\n" ++
-    "label.\n" ++
-    "123456789012345678901234567890123456789012345678901234567890" ++
-    "12345678901234567890123456789012345678901234567890123456789\n" ++
-    "0end\n" ++
-    "  zig\n" ++
-    "  const x = 1;\n" ++
-    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij" ++
-    "abcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
+    "  Bold and code. This reply has several words so the screen space stops a " ++
+    "timeline at a space and starts again under\n" ++
+    "  the label.\n" ++
+    "  123456789012345678901234567890123456789012345678901234567890" ++
+    "123456789012345678901234567890123456789012345678901234567\n" ++
+    "  890end\n" ++
+    "\n" ++
+    "╭─ zig ────────────────────────────────────────────────────────────────────────" ++
+    "────────────────────────────────────────\n" ++
+    "│ const x = 1;\n" ++
+    "╰──────────────────────────────────────────────────────────────────────────────" ++
+    "────────────────────────────────────────\n" ++
+    "\n" ++
+    "\n" ++
+    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghija…jabcdefghijabcdefghij" ++
+    "abcdefghijabcdefghijabcdefghij.zig\n" ++
+    "\n" ++
     "✓ bash zig build test\n" ++
+    "\n" ++
     "✗ edit\n" ++
+    "\n" ++
     "── Notice " ++
     "──────────────────────" ++
     "──────────────────────" ++
@@ -405,7 +421,6 @@ const GRID_120 =
     "──────────────────────" ++
     "─────────────────────\n" ++
     "  All done\n";
-
 const Request = struct {
     id: i64,
     method: wire.Method,
@@ -481,17 +496,28 @@ fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer_line2_left: []co
     }
     try testing.expectEqual(@as(usize, rows), shown_lines.items.len);
 
-    // Verify chat + framed editor + hint line exactly.
+    // Verify chat + framed editor + hint line.
     var expected_top: std.Io.Writer.Allocating = .init(gpa);
     defer expected_top.deinit();
     const chat = if (columns == 80) GRID_80 else GRID_120;
-    try expected_top.writer.writeAll(chat);
-    try expected_top.writer.splatByteAll('\n', rows - 6 - std.mem.count(u8, chat, "\n"));
+    const chat_rows = rows - 7;
+    const chat_lines = std.mem.count(u8, chat, "\n");
+    if (chat_lines > chat_rows) {
+        var skip = chat_lines - chat_rows;
+        var pos: usize = 0;
+        while (skip > 0) : (skip -= 1) {
+            pos = (std.mem.findScalarPos(u8, chat, pos, '\n') orelse chat.len) + 1;
+        }
+        try expected_top.writer.writeAll(chat[pos..]);
+    } else {
+        try expected_top.writer.writeAll(chat);
+        try expected_top.writer.splatByteAll('\n', chat_rows - chat_lines);
+    }
+    try expected_top.writer.writeByte('\n');
     for (0..columns) |_| try expected_top.writer.writeAll("─");
-    try expected_top.writer.writeAll("\n>\n");
+    try expected_top.writer.writeAll("\n > Ask anything… (/ for commands)\n");
     for (0..columns) |_| try expected_top.writer.writeAll("─");
-    try expected_top.writer.print("\n{s}", .{U1_HINT_LINE});
-
+    try expected_top.writer.print("\n {s}", .{U1_HINT_LINE});
     var actual_top: std.Io.Writer.Allocating = .init(gpa);
     defer actual_top.deinit();
     for (shown_lines.items[0 .. rows - 2], 0..) |line, idx| {
@@ -1578,7 +1604,7 @@ test "tui u1: 80x24 hint line, / fuzzy popup, and /help overlay" {
     try write_all(pty.master, "/");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Show key bindings");
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 19");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 20");
     // Typing "he" fuzzy-filters to /help; Enter opens the keymap overlay.
     try write_all(pty.master, "he");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "/quit");
@@ -1591,6 +1617,7 @@ test "tui u1: 80x24 hint line, / fuzzy popup, and /help overlay" {
     // Scroll down to verify the Overlays and Session groups, then Esc closes overlay.
     try write_all(pty.master, "\x1b[6~");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Overlays");
+    try write_all(pty.master, "\x1b[6~");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Session");
     try write_all(pty.master, "\x1b");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "Keymap");
@@ -1676,11 +1703,12 @@ test "tui u1: 120x40 / fuzzy popup, skill entry, and ? keymap overlay" {
     try write_all(pty.master, "\x1b");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "Zig 0.17.1 rules and APIs");
 
-    // Clear /zig, press ? on empty prompt -> all 4 keymap groups fit on 120x40.
+    // Clear /zig, press ? on empty prompt -> Editor/Navigation/Overlays, PgDn reveals Session.
     try write_all(pty.master, "\x7f\x7f\x7f\x7f?");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Editor");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Navigation");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Overlays");
+    try write_all(pty.master, "\x1b[6~");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Session");
     try write_all(pty.master, "\x1b");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "Keymap");
@@ -2067,10 +2095,10 @@ test "tui u2 blocks: 120x40 user card, markdown, inline code, fenced highlights,
         return error.MissingUserText;
     try vt_expect_bg_rgb(&screen.terminal, user_pos.x, user_pos.y, 0x19, 0x13, 0x19);
 
-    // 2. Assistant prose starts at col 0 (no hanging indent), default bg, zero inverse SGR.
+    // 2. Assistant prose aligns on the 2-col left rail, default bg, zero inverse SGR.
     try vt_expect_no_inverse(&screen.terminal, 34);
     const see_pos = vt_find_ascii(&screen.terminal, "See ") orelse return error.MissingProse;
-    try testing.expectEqual(@as(u16, 0), see_pos.x);
+    try testing.expectEqual(@as(u16, 2), see_pos.x);
     const see_style = vt_cell_style(&screen.terminal, see_pos.x, see_pos.y);
     try testing.expect(see_style.bg_color.value() == .none);
     const code_pos = vt_find_ascii(&screen.terminal, "build.zig") orelse
@@ -2079,12 +2107,12 @@ test "tui u2 blocks: 120x40 user card, markdown, inline code, fenced highlights,
     try testing.expect(!code_style.flags.inverse);
     try vt_expect_fg_rgb(&screen.terminal, code_pos.x, code_pos.y, 0xc5, 0x8d, 0x5d);
 
-    // 3. Markdown structures: heading, task list at col 0, quote, table, OSC 8 link.
+    // 3. Markdown structures: heading, task list on 2-col rail, quote, table, OSC 8 link.
     const head_pos = vt_find_ascii(&screen.terminal, "Plan") orelse return error.MissingHeading;
-    try testing.expectEqual(@as(u16, 0), head_pos.x);
+    try testing.expectEqual(@as(u16, 2), head_pos.x);
     try testing.expect(vt_cell_style(&screen.terminal, head_pos.x, head_pos.y).flags.bold);
     const done_pos = vt_find_codepoint(&screen.terminal, 0x2611) orelse return error.MissingDone;
-    try testing.expectEqual(@as(u16, 0), done_pos.x);
+    try testing.expectEqual(@as(u16, 2), done_pos.x);
     try testing.expect(vt_find_codepoint(&screen.terminal, 0x2610) != null); // ☐
     try testing.expect(vt_find_ascii(&screen.terminal, "Note line") != null);
     try testing.expect(vt_find_ascii(&screen.terminal, "Check") != null);
@@ -2130,9 +2158,9 @@ test "tui u2 tools: 120x40 codemode nesting, highlights, read, diff, command, Ct
     defer h.deinit();
 
     var pty: Pty = undefined;
-    try pty.open(120, 40);
+    try pty.open(120, 46);
     defer pty.close();
-    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 40 }) };
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = 120, .rows = 46 }) };
     defer screen.terminal.deinit(gpa);
     var stream = screen.terminal.vtStream();
     defer stream.deinit();
@@ -2877,18 +2905,19 @@ const REQUEST_APPROVAL_FIELDS =
     "\"reason\":\"The agent runs a build\"," ++
     "\"available_decisions\":[\"once\",\"deny\",\"cancel\"]";
 
-/// Rows 13 to 21 of the 80x24 screen while the approval card is open: the card sits on the
-/// framed editor, and the server's set has no "session" or "project" decision.
+/// Rows 12 to 21 of the 80x24 screen while the approval card is open: the card sits above
+/// the breathing row and framed editor, and the server's set has no "session" or "project".
 const REQUEST_APPROVAL_GRID =
     "── Approve command ─" ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
     "  Run zig build\n" ++
     "  The agent runs a build\n" ++
     "  [y] Allow once  [n] Deny  [Esc] Cancel\n" ++
     "  Enter: choose  Left/Right: move  Esc: cancel\n" ++
+    "\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    ">\n" ++
+    " > Ask anything… (/ for commands)\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage\n";
+    " " ++ U1_HINT_LINE ++ "\n";
 /// 20 columns of a rule.
 const RULE_20 = "────────────────────";
 
@@ -2903,7 +2932,7 @@ test "tui request approval: 80x24 card shows only available decisions; y, n, Esc
     try rig.wait_for("[y] Allow once");
     try testing.expectEqual(0, vt_count_ascii(&rig.screen.terminal, "Allow session"));
     try testing.expectEqual(0, vt_count_ascii(&rig.screen.terminal, "Allow project"));
-    try testing.expectEqualStrings(REQUEST_APPROVAL_GRID, try rig.card_rows(13, 21));
+    try testing.expectEqualStrings(REQUEST_APPROVAL_GRID, try rig.card_rows(12, 21));
     // "s" is not in the server's set: it sends nothing, so the first answer is "once".
     try write_all(rig.pty.master, "sy");
     try rig.expect_respond("r1", .{ .decision = "once" });
@@ -3213,16 +3242,19 @@ const SUBAGENT_ITEMS =
     "\"data\":{\"text\":\"Run the tests\"}}," ++
     "{\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
     "\"data\":{\"text\":\"All tests pass.\"}}]}";
+const SUBAGENTS_RULE = "  " ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "────────────────";
 const SUBAGENTS_RUNNING_GRID =
-    "Subagents (2)\n" ++
-    "Up/Down: move  Enter: transcript  Esc: close\n" ++
-    "▸ builder         worker · fake/beta          done      1m5s    $0.12\n" ++
-    "  tester          reviewer · fake/gamma       running   -\n";
+    "  Subagents (2)\n" ++
+    SUBAGENTS_RULE ++ "\n" ++
+    "\n" ++
+    "  ▸ builder                  worker · fake/beta       done        1m5s   $0.12\n" ++
+    "    tester                   reviewer · fake/gamma    running        -\n";
 const SUBAGENTS_DONE_GRID =
-    "Subagents (2)\n" ++
-    "Up/Down: move  Enter: transcript  Esc: close\n" ++
-    "  builder         worker · fake/beta          done      1m5s    $0.12\n" ++
-    "▸ tester          reviewer · fake/gamma       done      -\n";
+    "  Subagents (2)\n" ++
+    SUBAGENTS_RULE ++ "\n" ++
+    "\n" ++
+    "    builder                  worker · fake/beta       done        1m5s   $0.12\n" ++
+    "  ▸ tester                   reviewer · fake/gamma    done           -\n";
 const SUBAGENT_TRANSCRIPT_HEAD =
     "Transcript · tester · read-only\n" ++
     "PgUp/PgDn: scroll  Esc: back\n";
@@ -3240,14 +3272,13 @@ test "tui subagents: 80x24 Ctrl+S lists runs, updates states, Enter shows a tran
     try testing.expectEqualStrings(REQUEST_SESSION, list.params.object.get("session").?.string);
     try respond(rig.peer, list.id, SUBAGENTS_LIST);
     try rig.wait_for("Subagents (2)");
-    try testing.expectEqualStrings(SUBAGENTS_RUNNING_GRID, try rig.card_rows(0, 3));
+    try testing.expectEqualStrings(SUBAGENTS_RUNNING_GRID, try rig.card_rows(0, 4));
 
     // The drawer follows `subagent.updated`: the ended run shows as done.
     try write_all(rig.pty.master, "\x1b[B");
     try send(rig.peer, SUBAGENT_DONE_EVENT);
     try rig.wait_gone("running");
-    try testing.expectEqualStrings(SUBAGENTS_DONE_GRID, try rig.card_rows(0, 3));
-
+    try testing.expectEqualStrings(SUBAGENTS_DONE_GRID, try rig.card_rows(0, 4));
     try write_all(rig.pty.master, "\r");
     const items = try request(rig.peer, arena, .@"session/items");
     try testing.expectEqualStrings("yw_b", items.params.object.get("session").?.string);
@@ -3271,11 +3302,10 @@ const DIFF_MESSAGES = 1500;
 const DIFF_FRAME_BYTES_MAX = 256;
 /// Rows 16 to 19 after the key: the last messages, the rule and the editor.
 const DIFF_GRID =
-    "Message 1498: the build passed and the tests ran.\n" ++
-    "Message 1499: the build passed and the tests ran.\n" ++
+    "  Message 1499: the build passed and the tests ran.\n" ++
+    "\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    "> x\n";
-
+    " > x\n";
 /// Waits until the program writes nothing for `quiet_ms`; the bytes it wrote stay counted.
 fn settle(rig: *RequestRig, quiet_ms: i32) !void {
     for (0..POLLS_MAX * 4) |_| {
@@ -3327,21 +3357,20 @@ const START_BLANK_ROWS = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
 /// Rows 0 to 21 before the host answers the calls that load the session: the chat holds
 /// the loading line, and the editor is ready.
 const START_LOADING_GRID =
-    START_LOADING_LINE ++ "\n" ++
+    "  " ++ START_LOADING_LINE ++ "\n" ++
     START_BLANK_ROWS ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    ">\n" ++
+    " > Ask anything… (/ for commands)\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    U1_HINT_LINE ++ "\n";
+    " " ++ U1_HINT_LINE ++ "\n";
 /// Rows 0 to 21 after the answers: the empty session.
 const START_READY_GRID =
     "\n" ++
     START_BLANK_ROWS ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    ">\n" ++
+    " > Ask anything… (/ for commands)\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    U1_HINT_LINE ++ "\n";
-
+    " " ++ U1_HINT_LINE ++ "\n";
 test "tui start: 80x24 the first frame shows before the host answers the session calls" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
@@ -3378,14 +3407,14 @@ const RECONNECT_LOST_LINE = "Host link lost; reconnecting (try 1 of 5)";
 const RECONNECT_BACK_LINE = "Reconnected to the host";
 /// Rows 0 to 21 after the link is back and the replay sent the next event.
 const RECONNECT_GRID =
-    "Built after the reconnect.\n" ++
-    RECONNECT_BACK_LINE ++ "\n" ++
-    START_BLANK_ROWS[1..] ++
+    "  Built after the reconnect.\n" ++
+    "\n" ++
+    "  " ++ RECONNECT_BACK_LINE ++ "\n" ++
+    START_BLANK_ROWS[2..] ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    ">\n" ++
+    " > Ask anything… (/ for commands)\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    U1_HINT_LINE ++ "\n";
-
+    " " ++ U1_HINT_LINE ++ "\n";
 test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows a notice" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
@@ -3424,17 +3453,17 @@ test "tui reconnect: 80x24 a lost link links again, replays after its seq, shows
 /// Rows 18 to 21 after Ctrl+G: the editor appended to the prompt file.
 const EDITOR_GRID =
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    "> first and more\n" ++
+    " > first and more\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    U1_HINT_LINE ++ "\n";
+    " " ++ U1_HINT_LINE ++ "\n";
 
-/// Waits until the prompt row is `> ` and `shown`.
+/// Waits until the prompt row shows `shown` (or the dim placeholder when empty).
 fn expect_prompt(rig: *RequestRig, shown: []const u8) !void {
     var buffer: [128]u8 = undefined;
-    const row = try std.mem.print(&buffer, ">{s}{s}\n", .{
-        if (shown.len > 0) " " else "",
-        shown,
-    });
+    const row = if (shown.len > 0)
+        try std.mem.print(&buffer, " > {s}\n", .{shown})
+    else
+        " > Ask anything… (/ for commands)\n";
     for (0..POLLS_MAX) |_| {
         if (std.mem.eql(u8, row, try rig.card_rows(19, 19))) return;
         try settle(rig, 50);
@@ -3442,7 +3471,6 @@ fn expect_prompt(rig: *RequestRig, shown: []const u8) !void {
     std.debug.print("prompt row: {s}\nwanted: {s}", .{ try rig.card_rows(19, 19), row });
     return error.PromptNotSeen;
 }
-
 test "tui editor: 80x24 word keys, kill ring, undo, Ctrl+C, Ctrl+G and Ctrl+D" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
@@ -3493,26 +3521,27 @@ test "tui editor: 80x24 word keys, kill ring, undo, Ctrl+C, Ctrl+G and Ctrl+D" {
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rig.tui.term());
 }
 
-/// Rows 15 to 21 while a turn runs with a steer and a follow-up in the queue.
+/// Rows 14 to 21 while a turn runs with a steer and a follow-up in the queue.
 const QUEUE_GRID =
     "  [steer] nudge\n" ++
     "  [follow-up] later\n" ++
     "  Alt+Up: edit the last one\n" ++
+    "\n" ++
     ACTIVITY_RULE ++ "\n" ++
-    ">\n" ++
+    " > Ask anything… (/ for commands)\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    U1_HINT_LINE ++ "\n";
+    " " ++ U1_HINT_LINE ++ "\n";
 
-/// Rows 15 to 21 after Alt+Up took the follow-up back into the editor.
+/// Rows 14 to 21 after Alt+Up took the follow-up back into the editor.
 const DEQUEUED_GRID =
     "\n" ++
     "  [steer] nudge\n" ++
     "  Alt+Up: edit the last one\n" ++
+    "\n" ++
     ACTIVITY_RULE ++ "\n" ++
-    "> later\n" ++
+    " > later\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    U1_HINT_LINE ++ "\n";
-
+    " " ++ U1_HINT_LINE ++ "\n";
 /// A `queue.updated` event with `entries`, the JSON objects of the queue.
 fn send_queue(rig: *RequestRig, seq: u32, entries: []const u8) !void {
     var buffer: [1024]u8 = undefined;
@@ -3564,7 +3593,7 @@ test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back
     try send_queue(&rig, 2, QUEUED_STEER ++ "," ++ QUEUED_FOLLOW_UP);
     try rig.wait_for("[follow-up] later");
     try expect_prompt(&rig, "");
-    const queued = try rig.card_rows(15, 21);
+    const queued = try rig.card_rows(14, 21);
     try testing.expectEqualStrings(QUEUE_GRID, try mask_activity(arena, queued));
     // Alt+Up cancels the newest entry and puts its text in the editor.
     try write_all(master, "\x1b[1;3A");
@@ -3575,7 +3604,7 @@ test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back
     try send_queue(&rig, 3, QUEUED_STEER);
     try expect_prompt(&rig, "later");
     try rig.wait_gone("[follow-up]");
-    const dequeued = try rig.card_rows(15, 21);
+    const dequeued = try rig.card_rows(14, 21);
     try testing.expectEqualStrings(DEQUEUED_GRID, try mask_activity(arena, dequeued));
     try write_all(master, "\x15");
     try expect_prompt(&rig, "");
@@ -3585,10 +3614,9 @@ test "tui queue: 80x24 Enter steers, Alt+Enter queues, badges, Alt+Up takes back
 /// Rows 18 to 21 with a large paste in the prompt: one token on one row.
 const PASTE_GRID =
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    "> [Pasted 40 lines] tail\n" ++
+    " > [Pasted 40 lines] tail\n" ++
     RULE_20 ++ RULE_20 ++ RULE_20 ++ RULE_20 ++ "\n" ++
-    U1_HINT_LINE ++ "\n";
-
+    " " ++ U1_HINT_LINE ++ "\n";
 test "tui paste: 80x24 a large paste is one token; Backspace erases it, Enter sends it all" {
     // skip: missing test_options.ymir_tui build artifact.
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
@@ -3714,7 +3742,7 @@ test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill"
     // The popup lists the built-ins the host serves: 13 of 20, with 5 server commands and
     // 1 skill. No `/fork`, `/clone`, `/compact`, `/export`, `/undo`, `/login` or `/logout`.
     try write_all(master, "/");
-    try rig.wait_for("1-8 of 19");
+    try rig.wait_for("1-8 of 21");
     try write_all(master, "na");
     try expect_prompt(&rig, "/na");
     try rig.wait_gone("/help");
@@ -3736,8 +3764,7 @@ test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill"
     try write_all(master, "/session\r");
     try exchange(rig.peer, arena, .@"session/stats", STATS);
     try rig.wait_for(SLASH_SESSION_NOTICE);
-    try testing.expectEqualStrings(SLASH_SESSION_NOTICE ++ "\n", try row_of(&rig, "s_req"));
-
+    try testing.expectEqualStrings("  " ++ SLASH_SESSION_NOTICE ++ "\n", try row_of(&rig, "s_req"));
     // /copy puts the last reply on the clipboard with OSC 52.
     try send(rig.peer, SLASH_REPLY_EVENT);
     try rig.wait_for(SLASH_REPLY);
@@ -4270,4 +4297,50 @@ test "tui access: rejected net_allow add rolls back and empty settings/read clea
     try write_all(master, "\x1b");
     try rig.wait_gone("Settings / Access & Security");
     try rig.quit();
+}
+
+test "tui controls: Esc closes /settings, Ctrl+C interrupts before quit, unknown /foo rejected" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // 1. Unknown /foo is rejected locally with a notice (no turn/start RPC sent).
+    try write_all(master, "/foo\r");
+    try rig.wait_for("Unknown command: /foo");
+    try expect_prompt(&rig, "");
+
+    // 2. Next normal prompt clears the stale notice and starts a turn.
+    try write_all(master, "hello\r");
+    try rig.expect_turn("hello", "steer");
+    try rig.wait_gone("Unknown command: /foo");
+
+    // 3. Ctrl+C while busy with empty prompt interrupts the active turn instead of quitting.
+    try write_all(master, "\x03");
+    const intr = try request(rig.peer, arena, .@"turn/interrupt");
+    try testing.expectEqualStrings(REQUEST_SESSION, intr.params.object.get("session").?.string);
+    try respond(rig.peer, intr.id, "{}");
+    try complete_turn(&rig, "interrupted");
+    try testing.expect(!rig.tui.poll_end());
+
+    // 4. Open /settings, then Esc cleanly closes it (returning to the main screen).
+    try write_all(master, "/settings\r");
+    try exchange(rig.peer, arena, .@"settings/read", REQUEST_SETTINGS);
+    try exchange(
+        rig.peer,
+        arena,
+        .@"model/list",
+        "{\"models\":[{\"provider\":\"fake\",\"id\":\"alpha\",\"name\":\"Alpha\"}]}",
+    );
+    try rig.wait_for("Settings / Model");
+    try write_all(master, "\x1b");
+    try rig.wait_gone("Settings / Model");
+
+    // 5. Ctrl+C when idle and empty quits cleanly with exit 0.
+    try write_all(master, "\x03");
+    try wait_end_event(&rig.screen, &rig.stream, &rig.pty, &rig.tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rig.tui.term());
 }

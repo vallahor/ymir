@@ -203,6 +203,7 @@ pastes: Pastes = .{},
 recall_index: ?u32 = null,
 setting: ?Setting = null,
 choice: u32 = 0,
+setting_scroll: u32 = 0,
 resume_picker: popup.ResumePicker,
 model_picker: popup.ModelPicker = .{},
 fork_picker: popup.ForkPicker,
@@ -210,6 +211,10 @@ access_popup: popup.AccessPopup,
 command_popup: popup.CommandPopup,
 help_overlay: popup.HelpOverlay = .{},
 subagents: Subagents,
+btw_parent_bytes: [SESSION_BYTES_MAX]u8 = undefined,
+btw_parent_len: u8 = 0,
+btw_side_bytes: [SESSION_BYTES_MAX]u8 = undefined,
+btw_side_len: u8 = 0,
 page_offset: u32 = 0,
 page_rows: u32 = 1,
 session_serial: u32 = 0,
@@ -342,6 +347,35 @@ pub fn is_full_mode(app: *const App) bool {
     return app.status.current[MODE] == @backingInt(status_file.Mode.full);
 }
 
+pub fn tools_mode_all(app: *const App) bool {
+    const idx = status_file.setting_index("tools_mode") orelse return false;
+    const val = app.status.value_name(idx) orelse return false;
+    return std.mem.eql(u8, val, "all");
+}
+
+pub fn is_btw_session(app: *const App) bool {
+    if (app.session_len == 0 or app.btw_side_len == 0) return false;
+    return std.mem.eql(u8, app.session(), app.btw_side_bytes[0..app.btw_side_len]);
+}
+
+pub fn has_open_overlay(app: *const App) bool {
+    return app.setting != null or app.status.usage.shown or
+        app.resume_picker.open or app.model_picker.open or app.fork_picker.open or
+        app.access_popup.open or app.help_overlay.open or app.subagents.open;
+}
+
+pub fn close_overlays(app: *App) void {
+    app.setting = null;
+    app.setting_scroll = 0;
+    app.status.usage.shown = false;
+    app.resume_picker.close();
+    app.model_picker.close();
+    app.fork_picker.close();
+    app.access_popup.close();
+    app.help_overlay.close();
+    app.subagents.close();
+    app.command_popup.close();
+}
 pub fn branch(app: *const App) []const u8 {
     return app.branch_bytes[0..app.branch_len];
 }
@@ -983,6 +1017,7 @@ fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
         .@"turn.started" => {
             app.busy = true;
             app.login_pending = false;
+            if (!app.host_closing) app.set_notice("");
         },
         .@"turn.completed" => {
             app.busy = false;
@@ -1286,13 +1321,11 @@ fn request_input(
 /// A typed built-in command and the text after its name.
 const Typed = struct { command: Command, argument: []const u8 };
 
-/// The built-in of a prompt such as `/name Build fixes`; null for a prompt or another command.
-fn typed_command(prompt: []const u8) ?Typed {
+/// Splits a prompt starting with `/` into its command token and trimmed argument.
+fn split_slash(prompt: []const u8) struct { name: []const u8, argument: []const u8 } {
     const end = std.mem.findAny(u8, prompt, " \t\r\n") orelse prompt.len;
-    const command = Command.parse(prompt[0..end]) orelse return null;
     const argument = std.mem.trim(u8, prompt[end..], " \t\r\n");
-    if (argument.len > 0 and command.info().argument == .none) return null;
-    return .{ .command = command, .argument = argument };
+    return .{ .name = prompt[0..end], .argument = argument };
 }
 
 const ShellCommand = struct {
@@ -1315,10 +1348,58 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
     const prompt = try app.pastes.expand(arena, app.editor.text());
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0) return .stay;
+    if (!app.host_closing) app.set_notice("");
     var outcome: InputOutcome = .stay;
-    if (typed_command(trimmed)) |typed| {
-        outcome = try app.run_command(client, arena, typed.command, typed.argument);
-        if (outcome == .quit) return .quit;
+    if (trimmed[0] == '/') {
+        const parts = split_slash(trimmed);
+        if (Command.parse(parts.name)) |command| {
+            if (parts.argument.len > 0 and command.info().argument == .none) {
+                var note: [NOTICE_BYTES_MAX]u8 = undefined;
+                app.set_notice(std.mem.print(&note, "{s} does not take arguments", .{
+                    command.info().name,
+                }) catch "Command does not take arguments");
+            } else {
+                outcome = try app.run_command(client, arena, command, parts.argument);
+                if (outcome == .quit) return .quit;
+            }
+        } else if (std.mem.startsWith(u8, trimmed, "/skill:")) {
+            const skill_name = std.mem.trim(u8, trimmed["/skill:".len..], " \t");
+            if (!client.serves(.@"skills/set")) {
+                app.set_notice("This host does not support /skill:");
+            } else if (skill_name.len == 0) {
+                app.set_notice("Usage: /skill:<name>");
+            } else {
+                if (app.session_len == 0) try app.create(client, arena);
+                const next_on = !(app.command_popup.skill_on(skill_name) orelse false);
+                _ = try client.call(arena, .@"skills/set", .{
+                    .session = app.session(),
+                    .name = skill_name,
+                    .on = next_on,
+                });
+                app.command_popup.set_skill_on(skill_name, next_on);
+                var note: [NOTICE_BYTES_MAX]u8 = undefined;
+                const msg = std.mem.print(&note, "Skill {s}: {s}", .{
+                    skill_name,
+                    if (next_on) "on" else "off",
+                }) catch "Skill updated";
+                app.set_notice(msg);
+            }
+        } else if (app.command_popup.is_remote_command(parts.name)) {
+            if (app.session_len == 0) try app.create(client, arena);
+            const started = try client.call(arena, .@"turn/start", .{
+                .session = app.session(),
+                .input = .{ .text = prompt },
+                .mode = mode,
+            });
+            if (started.item.len > 0 or started.queued) app.busy = true;
+        } else {
+            var note: [NOTICE_BYTES_MAX]u8 = undefined;
+            app.set_notice(std.mem.print(
+                &note,
+                "Unknown command: {s} (type /help for commands)",
+                .{parts.name},
+            ) catch "Unknown command (type /help for commands)");
+        }
     } else if (if (client.serves(.@"command/exec")) shell_command(trimmed) else null) |shell| {
         if (app.session_len == 0) try app.create(client, arena);
         const started = try client.call(arena, .@"command/exec", .{
@@ -1330,24 +1411,6 @@ fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Err
         if (started.item.len <= COMMAND_ITEM_BYTES_MAX) {
             @memcpy(app.command_item_bytes[0..started.item.len], started.item);
             app.command_item_len = @intCast(started.item.len);
-        }
-    } else if (std.mem.startsWith(u8, trimmed, "/skill:") and client.serves(.@"skills/set")) {
-        const skill_name = std.mem.trim(u8, trimmed["/skill:".len..], " \t");
-        if (skill_name.len > 0) {
-            if (app.session_len == 0) try app.create(client, arena);
-            const next_on = !(app.command_popup.skill_on(skill_name) orelse false);
-            _ = try client.call(arena, .@"skills/set", .{
-                .session = app.session(),
-                .name = skill_name,
-                .on = next_on,
-            });
-            app.command_popup.set_skill_on(skill_name, next_on);
-            var note: [NOTICE_BYTES_MAX]u8 = undefined;
-            const msg = std.mem.print(&note, "Skill {s}: {s}", .{
-                skill_name,
-                if (next_on) "on" else "off",
-            }) catch "Skill updated";
-            app.set_notice(msg);
         }
     } else {
         if (app.session_len == 0) try app.create(client, arena);
@@ -1396,6 +1459,9 @@ fn run_command(
         .fork => try app.open_fork(),
         .clone => try app.clone_session(client, arena),
         .resume_session => try app.open_resume(client, arena),
+        .btw => try app.run_btw(client, arena, argument),
+        .model => try app.open_model_picker(client, arena),
+        .subagents => try app.open_subagents(client, arena),
         .settings => try app.open_settings(client, arena),
         .access => try app.run_access(client, arena, argument),
         .compact => try app.compact(client, arena, argument),
@@ -1413,6 +1479,67 @@ fn run_command(
     return .stay;
 }
 
+fn run_btw(app: *App, client: *Client, arena: Allocator, question: []const u8) Error!void {
+    if (app.session_len == 0) {
+        app.set_notice("/btw starts after the session's first message");
+        return;
+    }
+    const in_side = app.is_btw_session();
+    if (in_side and question.len == 0) {
+        var parent_buf: [SESSION_BYTES_MAX]u8 = undefined;
+        const plen = app.btw_parent_len;
+        @memcpy(parent_buf[0..plen], app.btw_parent_bytes[0..plen]);
+        try app.open(client, parent_buf[0..plen]);
+        app.set_notice("Returned to main session");
+        return;
+    }
+    const has_existing_side = !in_side and app.btw_parent_len > 0 and app.btw_side_len > 0 and
+        std.mem.eql(u8, app.session(), app.btw_parent_bytes[0..app.btw_parent_len]);
+    if (!in_side) {
+        if (has_existing_side) {
+            var side_buf: [SESSION_BYTES_MAX]u8 = undefined;
+            const slen = app.btw_side_len;
+            @memcpy(side_buf[0..slen], app.btw_side_bytes[0..slen]);
+            try app.open(client, side_buf[0..slen]);
+            if (question.len == 0) {
+                app.set_notice("Switched to /btw side chat (/btw to return)");
+                return;
+            }
+        } else {
+            var parent_buf: [SESSION_BYTES_MAX]u8 = undefined;
+            const plen = app.session_len;
+            @memcpy(parent_buf[0..plen], app.session_bytes[0..plen]);
+            const forked = client.call(arena, .@"session/fork", .{
+                .session = parent_buf[0..plen],
+                .root = app.project.root,
+                .side = "btw",
+            }) catch |err| switch (err) {
+                error.Remote => return app.report(client, err),
+                else => |rest| return rest,
+            };
+            const side_id = forked.session.id;
+            if (side_id.len <= SESSION_BYTES_MAX) {
+                @memcpy(app.btw_parent_bytes[0..plen], parent_buf[0..plen]);
+                app.btw_parent_len = plen;
+                @memcpy(app.btw_side_bytes[0..side_id.len], side_id);
+                app.btw_side_len = @intCast(side_id.len);
+            }
+            try app.open(client, side_id);
+            if (question.len == 0) {
+                app.set_notice("Opened /btw side chat (/btw to return)");
+                return;
+            }
+        }
+    }
+    if (question.len > 0) {
+        const started = try client.call(arena, .@"turn/start", .{
+            .session = app.session(),
+            .input = .{ .text = question },
+            .mode = .steer,
+        });
+        if (started.item.len > 0 or started.queued) app.busy = true;
+    }
+}
 fn rename(app: *App, client: *Client, arena: Allocator, new_title: []const u8) Error!void {
     if (app.session_len == 0) try app.create(client, arena);
     const updated = try client.call(arena, .@"session/update", .{
@@ -1637,20 +1764,12 @@ fn open_fork(app: *App) Error!void {
         app.set_notice("No session to fork");
         return;
     }
-    app.setting = null;
-    app.status.usage.shown = false;
-    app.resume_picker.close();
-    app.model_picker.close();
-    app.access_popup.close();
-    app.help_overlay.close();
-    app.subagents.close();
-    app.command_popup.close();
+    app.close_overlays();
     try app.fork_picker.open_from_timeline(&app.timeline);
     if (!app.fork_picker.open) {
         app.set_notice("No user messages to fork from");
     }
 }
-
 fn fork_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Error!void {
     switch (app.fork_picker.handle_key(key, app.page_rows)) {
         .none, .close => {},
@@ -1694,14 +1813,7 @@ fn open_model_picker(app: *App, client: *Client, arena: Allocator) Error!void {
         app.set_notice("This host does not support model selection");
         return;
     }
-    app.setting = null;
-    app.status.usage.shown = false;
-    app.resume_picker.close();
-    app.fork_picker.close();
-    app.access_popup.close();
-    app.help_overlay.close();
-    app.subagents.close();
-    app.command_popup.close();
+    app.close_overlays();
     if (app.session_len == 0) try app.create(client, arena);
     app.models = &.{};
     _ = app.models_arena.reset(.retain_capacity);
@@ -1711,7 +1823,6 @@ fn open_model_picker(app: *App, client: *Client, arena: Allocator) Error!void {
     app.models = list.models[0..@min(list.models.len, MODELS_MAX)];
     try app.model_picker.open_with(app.gpa, app.models, app.status.model());
 }
-
 fn model_picker_input(
     app: *App,
     client: *Client,
@@ -1925,21 +2036,24 @@ pub fn input(
             return .stay;
         },
         .paste => |paste| {
-            if (app.open_request()) |head| {
+            const pasted = events.text(paste.text);
+            if (app.resume_picker.open) {
+                app.resume_picker.paste(pasted);
+            } else if (app.model_picker.open) {
+                try app.model_picker.paste(app.gpa, app.models, pasted);
+            } else if (app.access_popup.open) {
+                app.access_popup.paste(pasted);
+            } else if (app.has_open_overlay()) {
+                // Other overlays have no text input.
+            } else if (app.open_request()) |head| {
                 switch (head.form()) {
-                    .input, .editor => if (!app.request_editor.insert(
-                        events.text(paste.text),
-                        .block,
-                    )) {
+                    .input, .editor => if (!app.request_editor.insert(pasted, .block)) {
                         app.set_notice("Answer is too long");
                     },
                     .approval, .select, .confirm => {},
                 }
-            } else if (app.setting == null and !app.status.usage.shown and
-                !app.resume_picker.open and !app.model_picker.open and !app.fork_picker.open and
-                !app.access_popup.open and !app.help_overlay.open and !app.subagents.open)
-            {
-                try app.insert_paste(events.text(paste.text));
+            } else {
+                try app.insert_paste(pasted);
                 try app.command_popup.sync_editor(app.editor.text());
                 try app.find_mentions(client);
             }
@@ -1947,21 +2061,54 @@ pub fn input(
         },
         else => return .stay,
     };
-    // Ctrl+C clears a draft first; on an empty prompt it ends the program.
+    // Ctrl+C priority: (1) close open overlay -> (2) clear non-empty draft ->
+    // (3) interrupt active request/command/turn -> (4) quit when idle & empty.
     if (is_ctrl(key, 'c')) {
-        if (app.editor.len == 0) return .quit;
-        app.editor.discard();
-        app.pastes.clear(app.gpa);
-        app.recall_index = null;
-        try app.command_popup.sync_editor("");
-        return .stay;
+        if (app.has_open_overlay()) {
+            app.close_overlays();
+            return .stay;
+        }
+        if (app.editor.len > 0) {
+            app.editor.discard();
+            app.pastes.clear(app.gpa);
+            app.recall_index = null;
+            try app.command_popup.sync_editor("");
+            return .stay;
+        }
+        if (app.open_request()) |head| {
+            switch (head.form()) {
+                .approval => {
+                    const fallback: wire.ApprovalDecision =
+                        if (head.decisions.contains(.cancel)) .cancel else .deny;
+                    try app.answer_approval(client, arena, fallback);
+                },
+                .select, .confirm, .input, .editor => try app.answer_dialog(client, arena, null),
+            }
+            return .stay;
+        }
+        if (app.running_command()) |item| {
+            _ = try client.call(arena, .@"command/interrupt", .{
+                .session = app.session(),
+                .item = item,
+            });
+            return .stay;
+        }
+        if (app.busy) {
+            _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
+            return .stay;
+        }
+        return .quit;
     }
     const usage = &app.status.usage;
-    if (key.code == .f3 and app.setting == null and !app.resume_picker.open and
-        !app.model_picker.open and !app.fork_picker.open and !app.access_popup.open and
-        !app.help_overlay.open and !app.subagents.open and usage.available())
-    {
-        if (key.action == .press) usage.shown = !usage.shown;
+    if (key.code == .f3 and usage.available()) {
+        if (key.action == .press) {
+            if (usage.shown) {
+                usage.shown = false;
+            } else if (!app.has_open_overlay()) {
+                app.close_overlays();
+                usage.shown = true;
+            }
+        }
         return .stay;
     }
     if (usage.shown) {
@@ -2106,6 +2253,18 @@ pub fn input(
         return .stay;
     }
     const editor = &app.editor;
+    if (key.code == .end and !key.mods.alt and !key.mods.super and
+        (app.page_offset > 0 or editor.len == 0))
+    {
+        app.page_offset = 0;
+        return .stay;
+    }
+    if (key.code == .home and !key.mods.alt and !key.mods.super and
+        (editor.len == 0 or key.mods.ctrl))
+    {
+        app.page_offset = std.math.maxInt(u32);
+        return .stay;
+    }
     if (is_ctrl(key, 'd')) {
         if (editor.len == 0) return .quit;
         app.edit_prompt(.delete_forward);
@@ -2168,13 +2327,7 @@ fn complete_command(
 }
 
 fn open_help(app: *App) void {
-    app.setting = null;
-    app.status.usage.shown = false;
-    app.resume_picker.close();
-    app.model_picker.close();
-    app.fork_picker.close();
-    app.access_popup.close();
-    app.command_popup.close();
+    app.close_overlays();
     app.help_overlay.show();
 }
 
@@ -2185,15 +2338,13 @@ pub fn chat_timeline(app: *const App) *const Timeline {
 }
 
 fn open_subagents(app: *App, client: *Client, arena: Allocator) Error!void {
-    app.setting = null;
-    app.status.usage.shown = false;
-    app.help_overlay.close();
-    app.resume_picker.close();
-    app.model_picker.close();
-    app.fork_picker.close();
-    app.access_popup.close();
-    app.command_popup.close();
+    app.close_overlays();
     app.subagents.show();
+    if (!client.serves(.@"subagents/list")) {
+        app.set_notice("This host does not serve subagents");
+        return;
+    }
+    if (app.session_len == 0) return;
     const result = client.call(arena, .@"subagents/list", .{ .session = app.session() }) catch |err|
         switch (err) {
             error.Remote => return app.report(client, err),
@@ -2221,17 +2372,39 @@ fn subagents_input(app: *App, client: *Client, arena: Allocator, key: event.Key)
             };
             try app.subagents.show_transcript(arena, index, page);
         },
+        .cancel => |index| {
+            if (!client.serves(.@"subagents/cancel")) {
+                app.set_notice("This host does not support cancelling subagents");
+                return;
+            }
+            const run_id = app.subagents.list()[index].session();
+            _ = client.call(arena, .@"subagents/cancel", .{
+                .session = run_id,
+            }) catch |err| switch (err) {
+                error.Remote => return app.report(client, err),
+                else => |rest| return rest,
+            };
+            app.set_notice("Cancelled subagent");
+        },
+        .resume_run => |index| {
+            if (!client.serves(.@"subagents/resume")) {
+                app.set_notice("This host does not support resuming subagents");
+                return;
+            }
+            const run_id = app.subagents.list()[index].session();
+            _ = client.call(arena, .@"subagents/resume", .{
+                .session = run_id,
+            }) catch |err| switch (err) {
+                error.Remote => return app.report(client, err),
+                else => |rest| return rest,
+            };
+            app.set_notice("Resumed subagent");
+        },
     }
 }
 
 fn open_resume(app: *App, client: *Client, arena: Allocator) Error!void {
-    app.setting = null;
-    app.status.usage.shown = false;
-    app.help_overlay.close();
-    app.model_picker.close();
-    app.fork_picker.close();
-    app.access_popup.close();
-    app.command_popup.close();
+    app.close_overlays();
     app.resume_picker.reset_open();
     if (!client.serves(.@"project/sessions")) {
         app.set_notice("This host does not support /resume");
@@ -2243,7 +2416,6 @@ fn open_resume(app: *App, client: *Client, arena: Allocator) Error!void {
         if (app.resume_picker.next_cursor == null) break;
     }
 }
-
 fn fetch_resume_page(app: *App, client: *Client, arena: Allocator) Error!u32 {
     if (!client.serves(.@"project/sessions")) return 0;
     const listed = try client.call(arena, .@"project/sessions", .{
@@ -2349,11 +2521,7 @@ fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
 }
 
 fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {
-    app.help_overlay.close();
-    app.model_picker.close();
-    app.fork_picker.close();
-    app.access_popup.close();
-    app.command_popup.close();
+    app.close_overlays();
     if (app.session_len == 0) try app.create(client, arena);
     try app.read_settings(client, arena);
     app.models = &.{};
@@ -2364,7 +2532,6 @@ fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     app.models = list.models[0..@min(list.models.len, MODELS_MAX)];
     app.select_setting(.model);
 }
-
 fn read_access_settings(app: *App, client: *Client, arena: Allocator) Error!void {
     if (!client.serves(.@"settings/read")) return;
     const read = try client.call(arena, .@"settings/read", .{
@@ -2376,19 +2543,11 @@ fn read_access_settings(app: *App, client: *Client, arena: Allocator) Error!void
 }
 
 fn open_access(app: *App, client: *Client, arena: Allocator) Error!void {
-    app.setting = null;
-    app.status.usage.shown = false;
-    app.help_overlay.close();
-    app.resume_picker.close();
-    app.model_picker.close();
-    app.fork_picker.close();
-    app.subagents.close();
-    app.command_popup.close();
+    app.close_overlays();
     if (app.session_len == 0) try app.create(client, arena);
     try app.read_access_settings(client, arena);
     app.access_popup.show();
 }
-
 fn run_access(app: *App, client: *Client, arena: Allocator, argument: []const u8) Error!void {
     switch (popup.parse_access_command(argument)) {
         .open_popup => try app.open_access(client, arena),
@@ -2632,6 +2791,7 @@ fn write_access_net_allow(
 fn select_setting(app: *App, setting: Setting) void {
     app.setting = setting;
     app.choice = 0;
+    app.setting_scroll = 0;
     for (0..app.choice_count(setting)) |index| {
         var buffer: [256]u8 = undefined;
         const value = app.choice_value(&buffer, setting, @intCast(index));
@@ -2641,7 +2801,6 @@ fn select_setting(app: *App, setting: Setting) void {
         }
     }
 }
-
 pub fn setting_value(app: *const App, setting: Setting) []const u8 {
     return switch (setting) {
         .model => app.status.model(),
@@ -2685,6 +2844,10 @@ fn settings_input(
     key: event.Key,
 ) Error!void {
     switch (key.code) {
+        .escape => {
+            app.setting = null;
+            app.setting_scroll = 0;
+        },
         .tab, .left, .right => {
             const reverse = key.code == .left or key.mods.shift;
             if ((setting == .mode and !reverse) or (setting == .model and reverse)) {
@@ -2707,6 +2870,7 @@ fn settings_input(
             if (value.len == 0) return;
             try app.write_setting(client, arena, setting, value);
             app.setting = null;
+            app.setting_scroll = 0;
         },
         else => {},
     }

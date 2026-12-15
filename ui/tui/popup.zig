@@ -56,6 +56,7 @@ pub const ResumePicker = struct {
     open: bool = false,
     mode: Mode = .browse,
     selected: u32 = 0,
+    scroll: u32 = 0,
     filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
     filter_len: u16 = 0,
     rename_bytes: [RENAME_BYTES_MAX]u8 = undefined,
@@ -79,6 +80,7 @@ pub const ResumePicker = struct {
         picker.open = true;
         picker.mode = .browse;
         picker.selected = 0;
+        picker.scroll = 0;
         picker.filter_len = 0;
         picker.rename_len = 0;
         picker.rename_cursor = 0;
@@ -87,6 +89,7 @@ pub const ResumePicker = struct {
     pub fn close(picker: *ResumePicker) void {
         picker.open = false;
         picker.mode = .browse;
+        picker.scroll = 0;
         picker.filter_len = 0;
         picker.rename_len = 0;
         picker.rename_cursor = 0;
@@ -258,6 +261,7 @@ pub const ResumePicker = struct {
             .backspace => {
                 picker.filter_len = pop_utf8(&picker.filter_bytes, picker.filter_len);
                 picker.selected = 0;
+                picker.scroll = 0;
                 picker.clamp_selection();
                 return .none;
             },
@@ -294,6 +298,7 @@ pub const ResumePicker = struct {
                         typed,
                     );
                     picker.selected = 0;
+                    picker.scroll = 0;
                     picker.clamp_selection();
                 }
                 return .none;
@@ -428,14 +433,90 @@ pub const ResumePicker = struct {
             else => return .none,
         }
     }
+
+    pub fn paste(picker: *ResumePicker, text: []const u8) void {
+        switch (picker.mode) {
+            .browse => {
+                const next = paste_append(&picker.filter_bytes, picker.filter_len, text);
+                if (next != picker.filter_len) {
+                    picker.filter_len = next;
+                    picker.selected = 0;
+                    picker.scroll = 0;
+                    picker.clamp_selection();
+                }
+            },
+            .rename => {
+                paste_insert(
+                    &picker.rename_bytes,
+                    &picker.rename_len,
+                    &picker.rename_cursor,
+                    text,
+                );
+            },
+            .confirm_trash => {},
+        }
+    }
 };
+
+/// Keeps `scroll` fixed unless `selected` moves outside `[scroll, scroll + page)`.
+pub fn adjust_scroll(scroll: *u32, selected: u32, total: u32, page: u32) void {
+    const visible = @max(1, page);
+    if (selected < scroll.*) {
+        scroll.* = selected;
+    } else if (selected >= scroll.* + visible) {
+        scroll.* = selected + 1 - visible;
+    }
+    const max_scroll = total -| visible;
+    if (scroll.* > max_scroll) scroll.* = max_scroll;
+}
+
+fn paste_append(buffer: []u8, len: u16, text: []const u8) u16 {
+    var out_len = len;
+    var i: usize = 0;
+    while (i < text.len) {
+        const b = text[i];
+        if (b == '\r' or b == '\n') break;
+        if (b < 0x20 or b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > text.len) break;
+        if (out_len + seq_len > buffer.len) break;
+        @memcpy(buffer[out_len..][0..seq_len], text[i..][0..seq_len]);
+        out_len += @intCast(seq_len);
+        i += seq_len;
+    }
+    return out_len;
+}
+
+fn paste_insert(buffer: []u8, len: *u16, cursor: *u16, text: []const u8) void {
+    var tmp: [512]u8 = undefined;
+    const take = paste_append(&tmp, 0, text);
+    if (take == 0) return;
+    const room = buffer.len - len.*;
+    var fit = @min(@as(usize, take), room);
+    while (fit > 0 and fit < take and tmp[fit] & 0xc0 == 0x80) fit -= 1;
+    if (fit == 0) return;
+    const size: u16 = @intCast(fit);
+    const tail = len.* - cursor.*;
+    @memmove(
+        buffer[cursor.* + size ..][0..tail],
+        buffer[cursor.*..][0..tail],
+    );
+    @memcpy(buffer[cursor.*..][0..size], tmp[0..size]);
+    len.* += size;
+    cursor.* += size;
+}
 
 fn append_bytes(buffer: []u8, len: u16, bytes: []const u8) u16 {
     if (bytes.len > buffer.len - len) return len;
     @memcpy(buffer[len..][0..bytes.len], bytes);
     return len + @as(u16, @intCast(bytes.len));
 }
-
 fn pop_utf8(buffer: []const u8, len: u16) u16 {
     return prev_utf8(buffer, len);
 }
@@ -629,6 +710,9 @@ pub const Command = enum {
     new,
     fork,
     clone,
+    btw,
+    model,
+    subagents,
     settings,
     access,
     compact,
@@ -676,6 +760,22 @@ pub const Command = enum {
             .name = "/clone",
             .description = "Clone the full session",
             .method = .@"session/fork",
+        },
+        .btw = .{
+            .name = "/btw",
+            .description = "Ask a side question without polluting this chat: /btw [question]",
+            .method = .@"session/fork",
+            .argument = .optional,
+        },
+        .model = .{
+            .name = "/model",
+            .description = "Choose the session model",
+            .method = .@"model/list",
+        },
+        .subagents = .{
+            .name = "/subagents",
+            .description = "Show subagent runs and transcripts",
+            .method = .@"subagents/list",
         },
         .settings = .{
             .name = "/settings",
@@ -1144,6 +1244,15 @@ pub const CommandPopup = struct {
         return false;
     }
 
+    /// True when `name` matches a server-advertised slash command from `commands/list`.
+    pub fn is_remote_command(popup: *const CommandPopup, name: []const u8) bool {
+        for (popup.remote.items) |entry| {
+            if (entry.source == .server and std.ascii.eqlIgnoreCase(entry.name, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
     pub fn set_remote(popup: *CommandPopup, listed: wire.CommandsListResult) Allocator.Error!void {
         popup.remote.clearRetainingCapacity();
         _ = popup.arena.reset(.retain_capacity);
@@ -1627,6 +1736,7 @@ pub const ModelPicker = struct {
     filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
     filter_len: u16 = 0,
     selected: u32 = 0,
+    scroll: u32 = 0,
     matches: std.ArrayList(Match) = .empty,
 
     pub fn deinit(picker: *ModelPicker, gpa: Allocator) void {
@@ -1637,6 +1747,7 @@ pub const ModelPicker = struct {
         picker.open = false;
         picker.filter_len = 0;
         picker.selected = 0;
+        picker.scroll = 0;
     }
 
     pub fn filter(picker: *const ModelPicker) []const u8 {
@@ -1652,6 +1763,7 @@ pub const ModelPicker = struct {
         picker.open = true;
         picker.filter_len = 0;
         picker.selected = 0;
+        picker.scroll = 0;
         try picker.rebuild(gpa, models);
         var buf: [256]u8 = undefined;
         for (picker.matches.items, 0..) |m, idx| {
@@ -1720,7 +1832,7 @@ pub const ModelPicker = struct {
             },
             .backspace => {
                 if (picker.filter_len > 0) {
-                    picker.filter_len -= 1;
+                    picker.filter_len = pop_utf8(&picker.filter_bytes, picker.filter_len);
                     try picker.rebuild(gpa, models);
                 }
             },
@@ -1737,11 +1849,9 @@ pub const ModelPicker = struct {
                     return .none;
                 }
                 if (!key.mods.ctrl and !key.mods.alt and !key.mods.super and typed.len > 0) {
-                    const room = picker.filter_bytes.len - picker.filter_len;
-                    const take = @min(room, typed.len);
-                    if (take > 0) {
-                        @memcpy(picker.filter_bytes[picker.filter_len..][0..take], typed[0..take]);
-                        picker.filter_len += @intCast(take);
+                    const next = append_bytes(&picker.filter_bytes, picker.filter_len, typed);
+                    if (next != picker.filter_len) {
+                        picker.filter_len = next;
                         try picker.rebuild(gpa, models);
                     }
                 }
@@ -1751,6 +1861,18 @@ pub const ModelPicker = struct {
         return .none;
     }
 
+    pub fn paste(
+        picker: *ModelPicker,
+        gpa: Allocator,
+        models: []const wire.ModelInfo,
+        text: []const u8,
+    ) Allocator.Error!void {
+        const next = paste_append(&picker.filter_bytes, picker.filter_len, text);
+        if (next != picker.filter_len) {
+            picker.filter_len = next;
+            try picker.rebuild(gpa, models);
+        }
+    }
     fn rebuild(
         picker: *ModelPicker,
         gpa: Allocator,
@@ -1788,8 +1910,8 @@ pub const ModelPicker = struct {
             }.less_than);
         }
         picker.selected = 0;
+        picker.scroll = 0;
     }
-
     fn score_text(candidate: []const u8, q: []const u8) ?i32 {
         if (q.len == 0) return 0;
         const len_penalty: i32 = @intCast(@min(candidate.len, 256));
@@ -1820,6 +1942,7 @@ pub const ForkPicker = struct {
     entries: std.ArrayList(Entry) = .empty,
     open: bool = false,
     selected: u32 = 0,
+    scroll: u32 = 0,
 
     pub fn init(gpa: Allocator) ForkPicker {
         return .{ .arena = .init(gpa) };
@@ -1833,8 +1956,8 @@ pub const ForkPicker = struct {
     pub fn close(picker: *ForkPicker) void {
         picker.open = false;
         picker.selected = 0;
+        picker.scroll = 0;
     }
-
     pub fn open_from_timeline(
         picker: *ForkPicker,
         timeline: *const client_file.timeline.Timeline,
@@ -1866,9 +1989,9 @@ pub const ForkPicker = struct {
             turn_num -= 1;
         }
         picker.selected = 0;
+        picker.scroll = 0;
         picker.open = picker.entries.items.len > 0;
     }
-
     pub fn handle_key(picker: *ForkPicker, key: event.Key, page_rows: u32) Action {
         const page = @max(1, page_rows);
         const count: u32 = @intCast(picker.entries.items.len);
@@ -2441,11 +2564,11 @@ pub const AccessPopup = struct {
     open: bool = false,
     scope: wire.WriteScope = .session,
     selected: u32 = 0,
+    scroll: u32 = 0,
     editing: ?EditTarget = null,
     input_bytes: [INPUT_BYTES_MAX]u8 = @splat(0),
     input_len: u16 = 0,
     input_cursor: u16 = 0,
-
     policy_enabled_layers: std.EnumArray(Layer, ?PolicySwitch) = .initFill(null),
     policy_default_layers: std.EnumArray(Layer, ?PolicyDefault) = .initFill(null),
     sandbox_layers: std.EnumArray(Layer, ?PolicySwitch) = .initFill(null),
@@ -2469,6 +2592,7 @@ pub const AccessPopup = struct {
 
     pub fn show(self: *AccessPopup) void {
         self.open = true;
+        self.scroll = 0;
         self.editing = null;
         self.input_len = 0;
         self.input_cursor = 0;
@@ -2477,11 +2601,16 @@ pub const AccessPopup = struct {
 
     pub fn close(self: *AccessPopup) void {
         self.open = false;
+        self.scroll = 0;
         self.editing = null;
         self.input_len = 0;
         self.input_cursor = 0;
     }
 
+    pub fn paste(self: *AccessPopup, text: []const u8) void {
+        if (self.editing == null) return;
+        paste_insert(&self.input_bytes, &self.input_len, &self.input_cursor, text);
+    }
     /// Clears cached server settings (scalar layers, policy rules, and allowed hosts).
     /// Call on session switch and before applying a full access `settings/read` snapshot.
     pub fn clear_settings(self: *AccessPopup) void {
@@ -2902,6 +3031,7 @@ pub const AccessPopup = struct {
             .project => if (reverse) .global else .session,
             .session => if (reverse) .project else .global,
         };
+        self.scroll = 0;
         self.clamp_selection();
     }
 
@@ -3369,20 +3499,19 @@ test "tui u1: command popup merges builtins, server commands, skills, and fuzzy 
             .{ .name = "zig-lang", .description = "Zig 0.17.1 guidance", .on = false },
         },
     });
-    // 8 builtins + 2 unique server commands + 1 skill = 11 total.
-    try testing.expectEqual(@as(u32, 11), cmd.total_count());
+    // 9 builtins + 2 unique server commands + 1 skill = 12 total.
+    try testing.expectEqual(@as(u32, 12), cmd.total_count());
 
     try cmd.sync_editor("/");
     try testing.expect(cmd.open);
-    try testing.expectEqual(@as(u32, 11), cmd.match_count());
+    try testing.expectEqual(@as(u32, 12), cmd.match_count());
     try testing.expectEqualStrings("/help", cmd.selected_entry().?.name);
 
     // Move down past visible window (8 rows) scrolls window smoothly.
-    for (0..10) |_| cmd.move_down();
-    try testing.expectEqual(@as(u32, 10), cmd.selected);
-    try testing.expectEqual(@as(u32, 3), cmd.scroll);
+    for (0..11) |_| cmd.move_down();
+    try testing.expectEqual(@as(u32, 11), cmd.selected);
+    try testing.expectEqual(@as(u32, 4), cmd.scroll);
     try testing.expectEqualStrings("/skill:zig-lang", cmd.selected_entry().?.name);
-
     // Fuzzy query "he" ranks /help first.
     try cmd.sync_editor("/he");
     try testing.expectEqualStrings("/help", cmd.selected_entry().?.name);
@@ -3678,4 +3807,47 @@ test "tui access: project storage label, clear_settings, and OOM propagation in 
         @as(usize, 0),
         ap.net_allow_scopes.getPtrConst(.project).items.items.len,
     );
+}
+
+test "tui popup: ModelPicker UTF-8 backspace and paste keep valid UTF-8 and scroll persists" {
+    const gpa = testing.allocator;
+    const models = [_]wire.ModelInfo{
+        .{ .provider = "fake", .id = "alpha", .name = "Alpha" },
+        .{ .provider = "fake", .id = "beta", .name = "Beta" },
+        .{ .provider = "fake", .id = "gamma", .name = "Gamma" },
+    };
+    var picker: ModelPicker = .{};
+    defer picker.deinit(gpa);
+    try picker.open_with(gpa, &models, "fake/alpha");
+
+    // Multi-byte UTF-8 input followed by Backspace removes one full codepoint, never splits bytes.
+    _ = try picker.handle_key(gpa, &models, .{ .code = .codepoint, .codepoint = 'c' }, "c", 10);
+    _ = try picker.handle_key(
+        gpa,
+        &models,
+        .{ .code = .codepoint, .codepoint = 0x00e9 },
+        "é",
+        10,
+    );
+    try testing.expectEqualStrings("cé", picker.filter());
+    try testing.expect(std.unicode.utf8ValidateSlice(picker.filter()));
+
+    _ = try picker.handle_key(gpa, &models, .{ .code = .backspace }, "", 10);
+    try testing.expectEqualStrings("c", picker.filter());
+    try testing.expect(std.unicode.utf8ValidateSlice(picker.filter()));
+
+    // Bracketed paste appends single-line UTF-8 cleanly and ignores trailing newlines.
+    _ = try picker.handle_key(gpa, &models, .{ .code = .backspace }, "", 10);
+    try picker.paste(gpa, &models, "beta\nignored");
+    try testing.expectEqualStrings("beta", picker.filter());
+    try testing.expectEqual(@as(u32, 1), picker.visible_count());
+
+    // Persistent scroll helper keeps top offset fixed while moving within visible window.
+    var scroll: u32 = 0;
+    adjust_scroll(&scroll, 4, 20, 5);
+    try testing.expectEqual(@as(u32, 0), scroll);
+    adjust_scroll(&scroll, 5, 20, 5);
+    try testing.expectEqual(@as(u32, 1), scroll);
+    adjust_scroll(&scroll, 3, 20, 5);
+    try testing.expectEqual(@as(u32, 1), scroll);
 }

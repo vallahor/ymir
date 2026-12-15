@@ -101,15 +101,26 @@ pub const Action = union(enum) {
     close,
     /// Read the transcript of the entry at this index.
     open_transcript: u8,
+    /// Cancel the running subagent at this index.
+    cancel: u8,
+    /// Resume the paused/ended subagent at this index.
+    resume_run: u8,
 };
+
+/// Overflow session id hashes tracked to avoid double-counting repeated updates.
+const OVERFLOW_HASHES_MAX = 128;
 
 entries: [ENTRIES_MAX]Entry = undefined,
 count: u8 = 0,
 /// Runs the host sent past `ENTRIES_MAX`.
 left_out: u32 = 0,
+overflow_hashes: [OVERFLOW_HASHES_MAX]u64 = undefined,
+overflow_hash_count: u8 = 0,
 open: bool = false,
 view: View = .list,
 choice: u8 = 0,
+/// Top visible row index in list view (persistent scroll offset).
+list_scroll: u32 = 0,
 /// The entry of the transcript view.
 shown: u8 = 0,
 /// Rows above the bottom of the transcript.
@@ -129,6 +140,8 @@ pub fn deinit(drawer: *Drawer) void {
 pub fn reset(drawer: *Drawer) void {
     drawer.count = 0;
     drawer.left_out = 0;
+    drawer.overflow_hash_count = 0;
+    drawer.list_scroll = 0;
     drawer.close();
 }
 
@@ -141,6 +154,7 @@ pub fn show(drawer: *Drawer) void {
 pub fn close(drawer: *Drawer) void {
     drawer.open = false;
     drawer.view = .list;
+    drawer.list_scroll = 0;
     drawer.transcript.clear();
 }
 
@@ -148,6 +162,7 @@ pub fn close(drawer: *Drawer) void {
 pub fn replace(drawer: *Drawer, infos: []const wire.SubagentInfo) void {
     drawer.count = 0;
     drawer.left_out = 0;
+    drawer.overflow_hash_count = 0;
     for (infos) |info| drawer.update(info);
     drawer.choice = @min(drawer.choice, drawer.count -| 1);
 }
@@ -162,6 +177,14 @@ pub fn update(drawer: *Drawer, info: wire.SubagentInfo) void {
         }
     }
     if (drawer.count == ENTRIES_MAX) {
+        const hash = std.hash.Wyhash.hash(0, info.session);
+        for (drawer.overflow_hashes[0..drawer.overflow_hash_count]) |seen| {
+            if (seen == hash) return;
+        }
+        if (drawer.overflow_hash_count < OVERFLOW_HASHES_MAX) {
+            drawer.overflow_hashes[drawer.overflow_hash_count] = hash;
+            drawer.overflow_hash_count += 1;
+        }
         drawer.left_out += 1;
         return;
     }
@@ -189,8 +212,24 @@ pub fn show_transcript(
     drawer.view = .transcript;
 }
 
+pub fn active_count(drawer: *const Drawer) u32 {
+    var active: u32 = 0;
+    for (drawer.entries[0..drawer.count]) |*entry| {
+        const st = entry.state orelse continue;
+        if (!st.ended()) active += 1;
+    }
+    return active;
+}
+
+pub fn shown_session(drawer: *const Drawer) []const u8 {
+    if (!drawer.open or drawer.view != .transcript or drawer.shown >= drawer.count) return "";
+    return drawer.entries[drawer.shown].session();
+}
+
 pub fn handle_key(drawer: *Drawer, key: event.Key, page_rows: u32) Action {
     assert(drawer.open);
+    const page: u32 = @max(1, page_rows);
+    const plain = !key.mods.ctrl and !key.mods.alt and !key.mods.super;
     switch (drawer.view) {
         .list => switch (key.code) {
             .escape => return .close,
@@ -198,8 +237,34 @@ pub fn handle_key(drawer: *Drawer, key: event.Key, page_rows: u32) Action {
             .down => if (drawer.choice + 1 < drawer.count) {
                 drawer.choice += 1;
             },
+            .page_up => {
+                const delta: u8 = @intCast(@min(page, std.math.maxInt(u8)));
+                drawer.choice -|= delta;
+            },
+            .page_down => if (drawer.count > 0) {
+                const delta: u8 = @intCast(@min(page, std.math.maxInt(u8)));
+                drawer.choice = @min(drawer.choice +| delta, drawer.count - 1);
+            },
+            .home => drawer.choice = 0,
+            .end => if (drawer.count > 0) {
+                drawer.choice = drawer.count - 1;
+            },
             .enter => if (drawer.choice < drawer.count) {
                 return .{ .open_transcript = drawer.choice };
+            },
+            .codepoint => if (plain) switch (key.codepoint) {
+                'q' => return .close,
+                'k' => drawer.choice -|= 1,
+                'j' => if (drawer.choice + 1 < drawer.count) {
+                    drawer.choice += 1;
+                },
+                'c' => if (drawer.choice < drawer.count) {
+                    return .{ .cancel = drawer.choice };
+                },
+                'r' => if (drawer.choice < drawer.count) {
+                    return .{ .resume_run = drawer.choice };
+                },
+                else => {},
             },
             else => {},
         },
@@ -208,8 +273,15 @@ pub fn handle_key(drawer: *Drawer, key: event.Key, page_rows: u32) Action {
                 drawer.view = .list;
                 drawer.transcript.clear();
             },
-            .page_up, .up => drawer.scroll +|= if (key.code == .up) 1 else page_rows,
-            .page_down, .down => drawer.scroll -|= if (key.code == .down) 1 else page_rows,
+            .page_up, .up => drawer.scroll +|= if (key.code == .up) 1 else page,
+            .page_down, .down => drawer.scroll -|= if (key.code == .down) 1 else page,
+            .home => drawer.scroll = std.math.maxInt(u32),
+            .end => drawer.scroll = 0,
+            .codepoint => if (plain) switch (key.codepoint) {
+                'k' => drawer.scroll +|= 1,
+                'j' => drawer.scroll -|= 1,
+                else => {},
+            },
             else => {},
         },
     }
@@ -250,5 +322,9 @@ test "tui subagents: states parse, updates replace, the limit counts left-out ru
         drawer.update(.{ .session = id, .state = "queued" });
     }
     try testing.expectEqual(ENTRIES_MAX, drawer.count);
+    try testing.expectEqual(3, drawer.left_out);
+    // Repeated updates for an already overflowed session must not double-count `left_out`.
+    drawer.update(.{ .session = "r64", .state = "running" });
+    drawer.update(.{ .session = "r64", .state = "done" });
     try testing.expectEqual(3, drawer.left_out);
 }
