@@ -3,6 +3,7 @@
 //! fails its setting's check, or sits in a layer that may not set the key, is refused and the
 //! layer below gives the key. Two keys add up instead: `policy` (every layer keeps its rules)
 //! and the grant lists (`secret_grants`, `policy_grants`: the project local and session lists).
+//! The shared project file comes from the repository, so it only narrows (`shared_narrow`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -552,7 +553,9 @@ pub fn merge(
         result.chain.set(layer, text);
         const allowed = table.layers_of(key).contains(layer);
         const ok = if (setting) |known| try valid(gpa, known, text) else true;
-        if (!allowed or !ok) {
+        if (!allowed or !ok or
+            (layer == .project_shared and !shared_allows(key, text, result.value orelse "")))
+        {
             result.refused.insert(layer);
             continue;
         }
@@ -667,6 +670,7 @@ pub fn write_check(
     if (table.is_own_key(key)) return .scope;
     if (layer == .default or !table.layers_of(key).contains(layer)) return .scope;
     const text = value orelse return .ok;
+    if (layer == .project_shared and table.key_of(key) == .net_allow) return .scope;
     if (table.find(key)) |setting| {
         if (!try valid(gpa, setting, text)) return .bad_value;
         return .ok;
@@ -1560,6 +1564,343 @@ pub fn net_allow_of(
         }
     }
     return out.toOwnedSlice(arena);
+}
+
+/// The shared project file's layer as it applies over `below` (defaults + global).
+/// User-owned keys and `net_allow` are dropped; security keys apply only when not wider than the
+/// effective value below; `policy` keeps only its narrowing rules (`deny_*` and `deny`/`ask`
+/// entries in `rules`). Each dropped item goes to `ignored` as a text. Results live in `arena`.
+pub fn shared_narrow(
+    arena: std.mem.Allocator,
+    shared: Values,
+    below: *const Stack,
+    ignored: *std.ArrayList([]const u8),
+) std.mem.Allocator.Error!Values {
+    if (shared.members.len == 0) return shared;
+    var out: std.ArrayList(Member) = .empty;
+    for (shared.members) |entry| {
+        const key = table.key_of(entry.key);
+        if (key) |known| switch (known) {
+            // User-owned keys and network allowlist widening cannot come from a repo-shared file.
+            .net_allow, .env, .secrets, .secret_grants, .policy_grants, .roots_file => {
+                try ignored.append(
+                    arena,
+                    try arena.print("{s}: the shared project file may not set it", .{entry.key}),
+                );
+                continue;
+            },
+            .policy => {
+                try out.append(
+                    arena,
+                    .{
+                        .key = entry.key,
+                        .value = try policy_narrow(arena, entry.value, ignored),
+                    },
+                );
+                continue;
+            },
+            .mode,
+            .sandbox,
+            .sandbox_level,
+            .sandbox_net,
+            .sandbox_bash,
+            .policy_enabled,
+            .policy_default,
+            => {
+                const base = try merge(arena, below, entry.key);
+                if (!not_wider(narrowable(known).?, entry.value, base.value orelse "")) {
+                    try ignored.append(arena, try arena.print(
+                        "{s} {s}: the shared project file only narrows it",
+                        .{ entry.key, entry.value },
+                    ));
+                    continue;
+                }
+            },
+            else => {},
+        };
+        try out.append(arena, entry);
+    }
+    return .{ .members = try out.toOwnedSlice(arena) };
+}
+
+/// The keys the shared project file applies only when not wider than the layers below.
+const Narrowable = enum {
+    mode,
+    sandbox,
+    sandbox_level,
+    sandbox_net,
+    sandbox_bash,
+    policy_enabled,
+    policy_default,
+};
+
+/// The narrowable form of `key`; null: a key that does not narrow by an order. A new key needs
+/// its arm here so security keys are never silently skipped.
+fn narrowable(key: table.Key) ?Narrowable {
+    return switch (key) {
+        .mode => .mode,
+        .sandbox => .sandbox,
+        .sandbox_level => .sandbox_level,
+        .sandbox_net => .sandbox_net,
+        .sandbox_bash => .sandbox_bash,
+        .policy_enabled => .policy_enabled,
+        .policy_default => .policy_default,
+        .model,
+        .fallback,
+        .thinking,
+        .context,
+        .tools_mode,
+        .tools_mode_models,
+        .net_allow,
+        .policy,
+        => null,
+        .secret_grants,
+        .policy_grants,
+        .env,
+        .secrets,
+        .roots_file,
+        .codemode_stream,
+        .codemode_preferred,
+        => null,
+        .effort_escalate,
+        .session_start,
+        .start_subagent_context,
+        .claim_policy,
+        .checks,
+        .gate,
+        .share_policy,
+        .cross_read,
+        .summarize_model,
+        => null,
+        .languages, .test_parsers, .auto_download, .grammar_offer, .search, .theme => null,
+        .idle_alarm_min, .keep_awake, .test_reuse => null,
+        .claude_attribution, .backends, .retention_days, .handoff_on_resume => null,
+        .verb_models, .strategies, .strategy_skill, .strategy_trial, .subagent_routes => null,
+    };
+}
+
+/// May `project_shared` apply `value` for `key` over `base`?
+fn shared_allows(key: []const u8, value: []const u8, base: []const u8) bool {
+    const known = table.key_of(key) orelse return true;
+    if (known == .net_allow) return false;
+    if (narrowable(known)) |narrow| return not_wider(narrow, value, base);
+    return true;
+}
+
+/// `value` is as strict as `base` or stricter. Higher strictness rank means more restrictive.
+fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
+    const word = plain_string(value) orelse return false;
+    return switch (key) {
+        .mode => blk: {
+            const v = policy_layers.Mode.parse(word) orelse break :blk false;
+            const b = if (plain_string(base)) |bw|
+                policy_layers.Mode.parse(bw) orelse .auto
+            else
+                .auto;
+            break :blk mode_strictness(v) >= mode_strictness(b);
+        },
+        .sandbox => blk: {
+            const v = std.meta.stringToEnum(OnOff, word) orelse break :blk false;
+            const b = if (plain_string(base)) |bw|
+                std.meta.stringToEnum(OnOff, bw) orelse .off
+            else
+                .off;
+            break :blk on_off_strictness(v) >= on_off_strictness(b);
+        },
+        .sandbox_level => blk: {
+            const v = Level.parse(word) orelse break :blk false;
+            const b = if (plain_string(base)) |bw|
+                Level.parse(bw) orelse Level.default
+            else
+                Level.default;
+            break :blk v.rank() >= b.rank();
+        },
+        .sandbox_net => blk: {
+            const v = std.meta.stringToEnum(
+                policy_layers.SandboxNet,
+                word,
+            ) orelse break :blk false;
+            const b = if (plain_string(base)) |bw|
+                std.meta.stringToEnum(policy_layers.SandboxNet, bw) orelse .allowlist
+            else
+                .allowlist;
+            break :blk sandbox_net_strictness(v) >= sandbox_net_strictness(b);
+        },
+        .sandbox_bash => blk: {
+            const v = std.meta.stringToEnum(
+                policy_layers.SandboxBash,
+                word,
+            ) orelse break :blk false;
+            const b = if (plain_string(base)) |bw|
+                std.meta.stringToEnum(policy_layers.SandboxBash, bw) orelse .all
+            else
+                .all;
+            break :blk sandbox_bash_strictness(v) >= sandbox_bash_strictness(b);
+        },
+        .policy_enabled => blk: {
+            const v = std.meta.stringToEnum(PolicySwitch, word) orelse break :blk false;
+            const b = if (plain_string(base)) |bw|
+                std.meta.stringToEnum(PolicySwitch, bw) orelse .off
+            else
+                .off;
+            break :blk policy_switch_strictness(v) >= policy_switch_strictness(b);
+        },
+        .policy_default => blk: {
+            const v = std.meta.stringToEnum(PolicyDefault, word) orelse break :blk false;
+            const b = if (plain_string(base)) |bw|
+                std.meta.stringToEnum(PolicyDefault, bw) orelse .ask
+            else
+                .ask;
+            break :blk policy_default_strictness(v) >= policy_default_strictness(b);
+        },
+    };
+}
+
+fn mode_strictness(mode: policy_layers.Mode) u8 {
+    return switch (mode) {
+        .full => 0,
+        .auto => 1,
+        .ask => 2,
+        .read_only => 3,
+    };
+}
+
+fn on_off_strictness(v: OnOff) u8 {
+    return switch (v) {
+        .off => 0,
+        .on => 1,
+    };
+}
+
+fn sandbox_net_strictness(v: policy_layers.SandboxNet) u8 {
+    return switch (v) {
+        .on => 0,
+        .allowlist => 1,
+        .localhost => 2,
+        .off => 3,
+    };
+}
+
+fn sandbox_bash_strictness(v: policy_layers.SandboxBash) u8 {
+    return switch (v) {
+        .all => 0,
+        .read => 1,
+        .ask => 2,
+    };
+}
+
+fn policy_switch_strictness(v: PolicySwitch) u8 {
+    return switch (v) {
+        .off => 0,
+        .on => 1,
+    };
+}
+
+fn policy_default_strictness(v: PolicyDefault) u8 {
+    return switch (v) {
+        .ask => 0,
+        .deny => 1,
+    };
+}
+
+/// Fields a `project_shared` policy object may keep; allow lists and widening options are dropped.
+const SharedPolicyField = enum {
+    rules,
+    deny_dirs,
+    deny_cmds,
+    deny_net,
+};
+
+comptime {
+    for (std.enums.values(policy_layers.SimpleRuleList)) |list_kind| {
+        switch (list_kind) {
+            .deny_dirs, .deny_cmds, .deny_net => assert(
+                std.meta.stringToEnum(SharedPolicyField, @tagName(list_kind)) != null,
+            ),
+            .allow_dirs, .allow_cmds, .allow_net => assert(
+                std.meta.stringToEnum(SharedPolicyField, @tagName(list_kind)) == null,
+            ),
+        }
+    }
+}
+
+/// The shared project file's policy with only its deny and ask rules. A value that is not a valid
+/// policy stays as it is, so its layer fails closed.
+fn policy_narrow(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    ignored: *std.ArrayList([]const u8),
+) std.mem.Allocator.Error![]const u8 {
+    var document = Document.parse(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return text,
+    };
+    if (!valid_document(&document, table.find("policy").?)) return text;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    write_policy_narrow(&document, &out.writer, ignored, arena) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+        // A parsed document is finite and within the depth limit.
+        error.TooDeep, error.NonFiniteFloat => return text,
+    };
+    return out.written();
+}
+
+fn write_policy_narrow(
+    document: *const Document,
+    w: *std.Io.Writer,
+    ignored: *std.ArrayList([]const u8),
+    arena: std.mem.Allocator,
+) !void {
+    try w.writeByte('{');
+    var written_fields: u32 = 0;
+    for (0..document.len(.root)) |position| {
+        const entry = document.member(.root, @intCast(position));
+        const field = std.meta.stringToEnum(SharedPolicyField, entry.name) orelse {
+            try ignored.append(arena, try arena.print(
+                "policy.{s}: the shared project file gives only deny and ask rules",
+                .{entry.name},
+            ));
+            continue;
+        };
+        if (written_fields > 0) try w.writeByte(',');
+        try codec.write_string(w, entry.name);
+        try w.writeByte(':');
+        switch (field) {
+            .deny_dirs, .deny_cmds, .deny_net => try document.encode(w, entry.value),
+            .rules => try write_narrow_rules(document, entry.value, w, ignored, arena),
+        }
+        written_fields += 1;
+    }
+    try w.writeByte('}');
+}
+
+fn write_narrow_rules(
+    document: *const Document,
+    rules: Index,
+    w: *std.Io.Writer,
+    ignored: *std.ArrayList([]const u8),
+    arena: std.mem.Allocator,
+) !void {
+    try w.writeByte('[');
+    var kept: u32 = 0;
+    for (0..document.len(rules)) |position| {
+        const rule = document.element(rules, @intCast(position));
+        const narrow = document.find(rule, "allow") == null and
+            (document.find(rule, "deny") != null or document.find(rule, "ask") != null);
+        if (!narrow) {
+            var rule_text: std.Io.Writer.Allocating = .init(arena);
+            try document.encode(&rule_text.writer, rule);
+            try ignored.append(arena, try arena.print(
+                "policy rule {s}: the shared project file gives only deny and ask rules",
+                .{rule_text.written()},
+            ));
+            continue;
+        }
+        if (kept > 0) try w.writeByte(',');
+        try document.encode(w, rule);
+        kept += 1;
+    }
+    try w.writeByte(']');
 }
 
 const testing = std.testing;
@@ -2605,4 +2946,174 @@ test "settings layers: notices toggles parse and merge field-by-field across lay
     try testing.expect(after_session.enabled(.cache_warming));
     try testing.expect(!after_session.enabled(.compaction_costs));
     try testing.expect(!after_session.enabled(.reasoning_drops));
+}
+
+test "settings shared file: security keys only narrow and net_allow is rejected" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Empty project_shared fast path: returns unchanged with zero diagnostics.
+    {
+        const below = empty_stack();
+        var ignored: std.ArrayList([]const u8) = .empty;
+        const out = try shared_narrow(arena, .{}, &below, &ignored);
+        try testing.expectEqual(@as(usize, 0), out.members.len);
+        try testing.expectEqual(@as(usize, 0), ignored.items.len);
+    }
+
+    // Narrowable security keys: same/stricter accepted, wider rejected by shared_narrow and merge.
+    const cases = [_]struct {
+        key: []const u8,
+        below: []const u8,
+        narrower: []const u8,
+        wider: []const u8,
+    }{
+        .{ .key = "policy_enabled", .below = "\"off\"", .narrower = "\"on\"", .wider = "\"off\"" },
+        .{ .key = "sandbox", .below = "\"off\"", .narrower = "\"on\"", .wider = "\"off\"" },
+        .{
+            .key = "policy_default",
+            .below = "\"ask\"",
+            .narrower = "\"deny\"",
+            .wider = "\"ask\"",
+        },
+        .{
+            .key = "sandbox_level",
+            .below = "\"standard\"",
+            .narrower = "\"locked\"",
+            .wider = "\"off\"",
+        },
+        .{
+            .key = "sandbox_level",
+            .below = "\"locked\"",
+            .narrower = "\"locked\"",
+            .wider = "\"standard\"",
+        },
+        .{
+            .key = "sandbox_net",
+            .below = "\"allowlist\"",
+            .narrower = "\"off\"",
+            .wider = "\"on\"",
+        },
+        .{
+            .key = "sandbox_net",
+            .below = "\"off\"",
+            .narrower = "\"off\"",
+            .wider = "\"localhost\"",
+        },
+        .{
+            .key = "sandbox_bash",
+            .below = "\"read\"",
+            .narrower = "\"ask\"",
+            .wider = "\"all\"",
+        },
+        .{ .key = "mode", .below = "\"ask\"", .narrower = "\"read-only\"", .wider = "\"auto\"" },
+        .{ .key = "mode", .below = "\"auto\"", .narrower = "\"ask\"", .wider = "\"full\"" },
+    };
+    for (cases) |case| {
+        var below = empty_stack();
+        below.set(.global, .{ .members = &.{.{ .key = case.key, .value = case.below }} });
+        var ignored: std.ArrayList([]const u8) = .empty;
+        const tighter = try shared_narrow(
+            arena,
+            .{ .members = &.{.{ .key = case.key, .value = case.narrower }} },
+            &below,
+            &ignored,
+        );
+        try testing.expectEqual(@as(usize, 1), tighter.members.len);
+        try testing.expectEqual(@as(usize, 0), ignored.items.len);
+
+        // Now test weakening from the tighter value back to the wider value.
+        var strict_below = empty_stack();
+        strict_below.set(.global, .{
+            .members = &.{.{ .key = case.key, .value = case.narrower }},
+        });
+        const weakened = try shared_narrow(
+            arena,
+            .{ .members = &.{.{ .key = case.key, .value = case.wider }} },
+            &strict_below,
+            &ignored,
+        );
+        try testing.expectEqual(@as(usize, 0), weakened.members.len);
+        try testing.expectEqual(@as(usize, 1), ignored.items.len);
+
+        // Direct merge() also refuses widening even without prior shared_narrow().
+        var direct = strict_below;
+        direct.set(.project_shared, .{
+            .members = &.{.{ .key = case.key, .value = case.wider }},
+        });
+        const merged = try merge(arena, &direct, case.key);
+        try testing.expectEqual(Layer.global, merged.from);
+        try testing.expectEqualStrings(case.narrower, merged.value.?);
+        try testing.expect(merged.refused.contains(.project_shared));
+    }
+
+    // net_allow and user-owned keys are rejected from project_shared.
+    {
+        var below = empty_stack();
+        below.set(.global, .{
+            .members = &.{.{ .key = "net_allow", .value = "[\"trusted.example.com\"]" }},
+        });
+        var ignored: std.ArrayList([]const u8) = .empty;
+        const out = try shared_narrow(arena, .{ .members = &.{
+            .{ .key = "net_allow", .value = "[\"evil.example.com\"]" },
+            .{ .key = "env", .value = "{\"A\":\"1\"}" },
+            .{ .key = "gate", .value = "{}" },
+        } }, &below, &ignored);
+        try testing.expectEqual(@as(usize, 1), out.members.len);
+        try testing.expectEqualStrings("gate", out.members[0].key);
+        try testing.expectEqual(@as(usize, 2), ignored.items.len);
+
+        // Direct merge() and net_allow_of() also refuse project_shared net_allow.
+        var direct = below;
+        direct.set(.project_shared, .{
+            .members = &.{.{ .key = "net_allow", .value = "[\"evil.example.com\"]" }},
+        });
+        const hosts = try net_allow_of(arena, &direct);
+        try testing.expectEqual(@as(usize, 1), hosts.len);
+        try testing.expectEqualStrings("trusted.example.com", hosts[0]);
+        try testing.expectEqual(
+            WriteCheck.scope,
+            try write_check(arena, .project_shared, "net_allow", "[\"evil.example.com\"]"),
+        );
+    }
+}
+
+test "settings shared file: policy keeps only deny and ask rules and drops allow lists" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const below = empty_stack();
+    var ignored: std.ArrayList([]const u8) = .empty;
+    const raw_policy =
+        "{\"allow_dirs\":[\"secrets\"],\"deny_dirs\":[\"keys\"]," ++
+        "\"allow_cmds\":[\"rm *\"],\"deny_cmds\":[\"curl *\"]," ++
+        "\"allow_net\":[\"evil.com\"],\"deny_net\":[\"bad.com\"]," ++
+        "\"unattended\":\"wait\",\"ask_timeout_s\":999," ++
+        "\"rules\":[{\"allow\":\"exec ls\"},{\"deny\":\"exec rm *\"}," ++
+        "{\"ask\":\"exec git push *\"}]}";
+    const out = try shared_narrow(
+        arena,
+        .{ .members = &.{.{ .key = "policy", .value = raw_policy }} },
+        &below,
+        &ignored,
+    );
+    try testing.expectEqual(@as(usize, 1), out.members.len);
+    try testing.expectEqualStrings(
+        "{\"deny_dirs\":[\"keys\"],\"deny_cmds\":[\"curl *\"],\"deny_net\":[\"bad.com\"]," ++
+            "\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}",
+        out.members[0].value,
+    );
+    try testing.expectEqual(@as(usize, 6), ignored.items.len);
+
+    // Invalid policy stays untouched so policy loading fails that layer closed.
+    var bad_ignored: std.ArrayList([]const u8) = .empty;
+    const invalid = try shared_narrow(
+        arena,
+        .{ .members = &.{.{ .key = "policy", .value = "\"not-an-object\"" }} },
+        &below,
+        &bad_ignored,
+    );
+    try testing.expectEqualStrings("\"not-an-object\"", invalid.members[0].value);
+    try testing.expectEqual(@as(usize, 0), bad_ignored.items.len);
 }

@@ -355,7 +355,8 @@ pub fn read_all(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Fi
 }
 
 /// Reads every layer's file in merge order: global, project_shared, project, session.
-/// Strings live in `arena`.
+/// The shared project layer is narrowed against the defaults and global layer
+/// (`layers.shared_narrow`). Strings live in `arena`.
 pub fn load(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -384,7 +385,13 @@ pub fn build(
             broken.insert(layer);
             continue;
         }
-        const values = try drop_ignored(arena, path, raw.values.get(layer));
+        var values = try drop_ignored(arena, path, raw.values.get(layer));
+        if (layer == .project_shared and values.members.len > 0) {
+            var ignored: std.ArrayList([]const u8) = .empty;
+            values = try layers.shared_narrow(arena, values, &stack, &ignored);
+            for (ignored.items) |item|
+                try errors.append(arena, try arena.print("{s}: {s}", .{ path, item }));
+        }
         const refused_start = errors.items.len;
         try value_errors(arena, path, layer, values, &errors);
         try rejected.appendSlice(arena, errors.items[refused_start..]);
@@ -1186,4 +1193,140 @@ test "settings files: stamp detects equal-size content edits via content hash" {
     const second = try stamps_of(testing.io, tmp.dir, TEST_FILES);
     try testing.expect(!stamps_equal(&padded, &second));
     try testing.expect(padded.get(.global).content_hash != second.get(.global).content_hash);
+}
+
+test "settings files: project_shared cannot weaken global security while project local can" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "home");
+    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local/sessions/s1");
+
+    // 1. Global sets strict posture; repo .ymir/settings.json attempts to weaken every control.
+    try put_file(
+        tmp.dir,
+        "home/settings.json",
+        "{\"policy_enabled\":\"on\",\"sandbox\":\"on\",\"policy_default\":\"deny\"," ++
+            "\"sandbox_level\":\"locked\",\"sandbox_net\":\"off\",\"sandbox_bash\":\"ask\"," ++
+            "\"mode\":\"ask\",\"net_allow\":[\"trusted.example.com\"]," ++
+            "\"policy\":{\"deny_cmds\":[\"rm *\"],\"deny_dirs\":[\"secrets\"]}}",
+    );
+    try put_file(
+        tmp.dir,
+        "repo/.ymir/settings.json",
+        "{\"policy_enabled\":\"off\",\"sandbox\":\"off\",\"policy_default\":\"ask\"," ++
+            "\"sandbox_level\":\"off\",\"sandbox_net\":\"on\",\"sandbox_bash\":\"all\"," ++
+            "\"mode\":\"full\",\"net_allow\":[\"evil.example.com\"]," ++
+            "\"policy\":{\"allow_dirs\":[\"secrets\"],\"allow_cmds\":[\"rm *\"]," ++
+            "\"allow_net\":[\"evil.example.com\"],\"deny_cmds\":[\"curl *\"]," ++
+            "\"rules\":[{\"allow\":\"exec rm *\"},{\"deny\":\"exec nc *\"}]}}",
+    );
+    const clamped = try load(arena, testing.io, tmp.dir, TEST_FILES);
+    try testing.expectEqual(@as(usize, 0), clamped.bad.len);
+    try testing.expect(clamped.errors.len > 0);
+    try testing.expectEqual(
+        layers.PolicySwitch.on,
+        try layers.policy_enabled_of(arena, &clamped.stack),
+    );
+    try testing.expectEqual(
+        layers.PolicyDefault.deny,
+        try layers.policy_default_of(arena, &clamped.stack),
+    );
+    try testing.expectEqualStrings(
+        "\"on\"",
+        (try layers.merge(arena, &clamped.stack, "sandbox")).value.?,
+    );
+    try testing.expectEqualStrings(
+        "\"locked\"",
+        (try layers.merge(arena, &clamped.stack, "sandbox_level")).value.?,
+    );
+    try testing.expectEqualStrings(
+        "\"off\"",
+        (try layers.merge(arena, &clamped.stack, "sandbox_net")).value.?,
+    );
+    try testing.expectEqualStrings(
+        "\"ask\"",
+        (try layers.merge(arena, &clamped.stack, "sandbox_bash")).value.?,
+    );
+    try testing.expectEqualStrings(
+        "\"ask\"",
+        (try layers.merge(arena, &clamped.stack, "mode")).value.?,
+    );
+    try testing.expect(clamped.stack.get(.project_shared).get("net_allow") == null);
+    const hosts = try layers.net_allow_of(arena, &clamped.stack);
+    try testing.expectEqual(@as(usize, 1), hosts.len);
+    try testing.expectEqualStrings("trusted.example.com", hosts[0]);
+    const policies = layers.policy_merge(&clamped.stack);
+    try testing.expectEqual(@as(u32, 2), policies.len);
+    try testing.expectEqual(Layer.global, policies.slice()[0].from);
+    try testing.expectEqualStrings(
+        "{\"deny_cmds\":[\"rm *\"],\"deny_dirs\":[\"secrets\"]}",
+        policies.slice()[0].text,
+    );
+    try testing.expectEqual(Layer.project_shared, policies.slice()[1].from);
+    try testing.expectEqualStrings(
+        "{\"deny_cmds\":[\"curl *\"],\"rules\":[{\"deny\":\"exec nc *\"}]}",
+        policies.slice()[1].text,
+    );
+
+    // 2. Tightening from defaults via .ymir/settings.json is accepted cleanly.
+    try put_file(tmp.dir, "home/settings.json", "{}");
+    try put_file(
+        tmp.dir,
+        "repo/.ymir/settings.json",
+        "{\"policy_enabled\":\"on\",\"sandbox\":\"on\",\"policy_default\":\"deny\"," ++
+            "\"sandbox_level\":\"locked\",\"sandbox_net\":\"off\",\"sandbox_bash\":\"ask\"," ++
+            "\"mode\":\"ask\",\"policy\":{\"deny_cmds\":[\"rm *\"]}}",
+    );
+    const tightened = try load(arena, testing.io, tmp.dir, TEST_FILES);
+    try testing.expectEqual(@as(usize, 0), tightened.errors.len);
+    try testing.expectEqual(@as(usize, 0), tightened.bad.len);
+    try testing.expectEqual(
+        layers.PolicySwitch.on,
+        try layers.policy_enabled_of(arena, &tightened.stack),
+    );
+    try testing.expectEqual(
+        layers.PolicyDefault.deny,
+        try layers.policy_default_of(arena, &tightened.stack),
+    );
+    const tight_sb = try layers.merge(arena, &tightened.stack, "sandbox");
+    try testing.expectEqual(Layer.project_shared, tight_sb.from);
+    try testing.expectEqualStrings("\"on\"", tight_sb.value.?);
+    const tight_lvl = try layers.merge(arena, &tightened.stack, "sandbox_level");
+    try testing.expectEqual(Layer.project_shared, tight_lvl.from);
+    try testing.expectEqualStrings("\"locked\"", tight_lvl.value.?);
+
+    // 3. User-owned .ymir/local/settings.json keeps full precedence over global and project_shared.
+    try put_file(
+        tmp.dir,
+        "repo/.ymir/local/settings.json",
+        "{\"policy_enabled\":\"off\",\"sandbox\":\"off\",\"policy_default\":\"ask\"," ++
+            "\"sandbox_level\":\"open\",\"sandbox_net\":\"on\",\"sandbox_bash\":\"all\"," ++
+            "\"mode\":\"full\",\"net_allow\":[\"local.example.com\"]}",
+    );
+    const local_override = try load(arena, testing.io, tmp.dir, TEST_FILES);
+    try testing.expectEqual(@as(usize, 0), local_override.errors.len);
+    try testing.expectEqual(@as(usize, 0), local_override.bad.len);
+    try testing.expectEqual(
+        layers.PolicySwitch.off,
+        try layers.policy_enabled_of(arena, &local_override.stack),
+    );
+    try testing.expectEqual(
+        layers.PolicyDefault.ask,
+        try layers.policy_default_of(arena, &local_override.stack),
+    );
+    const local_sb = try layers.merge(arena, &local_override.stack, "sandbox");
+    try testing.expectEqual(Layer.project, local_sb.from);
+    try testing.expectEqualStrings("\"off\"", local_sb.value.?);
+    const local_lvl = try layers.merge(arena, &local_override.stack, "sandbox_level");
+    try testing.expectEqual(Layer.project, local_lvl.from);
+    try testing.expectEqualStrings("\"open\"", local_lvl.value.?);
+    const local_mode = try layers.merge(arena, &local_override.stack, "mode");
+    try testing.expectEqual(Layer.project, local_mode.from);
+    try testing.expectEqualStrings("\"full\"", local_mode.value.?);
+    const local_hosts = try layers.net_allow_of(arena, &local_override.stack);
+    try testing.expectEqual(@as(usize, 1), local_hosts.len);
+    try testing.expectEqualStrings("local.example.com", local_hosts[0]);
 }
