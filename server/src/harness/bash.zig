@@ -21,8 +21,6 @@ const bash_known = @import("bash_known.zig");
 const Harness = @import("harness.zig");
 const TestReuse = Harness.TestReuse;
 const proc_stacks = @import("../platform/proc_stacks.zig");
-const failure_lines = @import("failure_lines.zig");
-const PromptVariant = @import("../settings/table.zig").PromptVariant;
 const Result = catalog.Result;
 const Args = files.Args;
 
@@ -47,13 +45,6 @@ pub const Presentation = enum { direct, script, user };
 
 /// The last line of a user's shell line whose output is cut.
 pub const USER_CUT = "[truncated]";
-/// Most bytes read from the start of a spill file when extracting a failure block.
-const FAILURE_READ_MAX: u32 = 4 * 1024 * 1024;
-/// Notice appended under `shell_result` when a heavy build is piped to grep, head or tail.
-const FILTERED_BUILD_LINE =
-    "[filtered output: run the build without the pipe; " ++
-    "a failure shows its first errors and keeps the log]\n";
-
 /// What a call's details hold.
 const status = @import("status.zig");
 const build_gate = @import("build_gate.zig");
@@ -634,136 +625,6 @@ fn facts_of(
 
 /// A foreground command's end as a result: its output, then the trailer. A script's call
 /// (`presentation == .script`) that ended well gives its output alone.
-fn filtered_heavy_build(command: []const u8) bool {
-    if (!build_gate.is_heavy(command)) return false;
-    var quote: u8 = 0;
-    var seg_start: usize = 0;
-    var pipeline_heavy = false;
-    var i: usize = 0;
-    while (i < command.len) : (i += 1) {
-        const c = command[i];
-        const next: u8 = if (i + 1 < command.len) command[i + 1] else 0;
-        if (quote != 0) {
-            if (c == '\\' and quote == '"') {
-                i += 1;
-            } else if (c == quote) {
-                quote = 0;
-            }
-            continue;
-        }
-        if (c == '\\') {
-            i += 1;
-            continue;
-        }
-        if (c == '\'' or c == '"') {
-            quote = c;
-            continue;
-        }
-        if (c == ';' or c == '\n' or (c == '&' and next == '&') or (c == '|' and next == '|')) {
-            const seg = command[seg_start..i];
-            if (pipeline_heavy and segment_is_pipe_filter(seg)) return true;
-            pipeline_heavy = false;
-            if ((c == '&' and next == '&') or (c == '|' and next == '|')) i += 1;
-            seg_start = i + 1;
-            continue;
-        }
-        if (c == '|') {
-            const seg = command[seg_start..i];
-            if (pipeline_heavy and segment_is_pipe_filter(seg)) return true;
-            if (!pipeline_heavy and build_gate.is_heavy(seg)) pipeline_heavy = true;
-            if (next == '&') i += 1;
-            seg_start = i + 1;
-        }
-    }
-    const tail_seg = command[@min(seg_start, command.len)..];
-    return pipeline_heavy and segment_is_pipe_filter(tail_seg);
-}
-
-fn segment_is_pipe_filter(segment: []const u8) bool {
-    const Wrapper = enum { command, env };
-    const Filter = enum { grep, head, tail };
-    var words = std.mem.tokenizeAny(u8, segment, " \t\r\n");
-    const word = while (words.next()) |token| {
-        const assignment = std.mem.findScalar(u8, token, '=') != null and token[0] != '-';
-        if (!assignment and std.meta.stringToEnum(Wrapper, token) == null) break token;
-    } else return false;
-    const base_name = word[if (std.mem.findScalarLast(u8, word, '/')) |at| at + 1 else 0..];
-    return std.meta.stringToEnum(Filter, base_name) != null;
-}
-
-fn read_start(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-) error{OutOfMemory}![]const u8 {
-    if (path.len == 0) return "";
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "";
-    defer file.close(io);
-    const size = (file.stat(io) catch return "").size;
-    const length: usize = @intCast(@min(size, FAILURE_READ_MAX));
-    const buffer = try arena.alloc(u8, length);
-    const got = file.readPositionalAll(io, buffer, 0) catch 0;
-    return buffer[0..got];
-}
-
-fn failure_source_text(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    finished: Procs.Finished,
-    streams: Streams,
-) error{OutOfMemory}![]const u8 {
-    if (!finished.cut and !finished.err.cut) {
-        if (streams.out.head.len == 0) return streams.err.head;
-        if (streams.err.head.len == 0) return streams.out.head;
-        return arena.print("{s}\n{s}", .{ streams.out.head, streams.err.head });
-    }
-    if (finished.spill.len > 0) {
-        const raw_spill = try read_start(arena, io, finished.spill);
-        if (raw_spill.len > 0) return (try model_text.clean(arena, raw_spill)).text;
-    }
-    return arena.print("{s}\n{s}\n{s}\n{s}", .{
-        streams.out.head, streams.out.tail, streams.err.head, streams.err.tail,
-    });
-}
-
-fn write_failure_block(
-    writer: *std.Io.Writer,
-    code: i64,
-    ms: u64,
-    block: failure_lines.Block,
-    spill_path: []const u8,
-    total_lines: u64,
-) std.Io.Writer.Error!void {
-    try writer.print("exit {d}, ", .{code});
-    try bash_facts.write_time(writer, ms);
-    try writer.writeAll("; ");
-    if (block.errors > 0) {
-        try writer.print("{d} {s}", .{
-            block.errors,
-            if (block.errors == 1) "error" else "errors",
-        });
-        if (block.failed_tests > 0) try writer.writeAll(", ");
-    }
-    if (block.failed_tests > 0) {
-        try writer.print("{d} {s} failed", .{
-            block.failed_tests,
-            if (block.failed_tests == 1) "test" else "tests",
-        });
-    }
-    if (spill_path.len > 0) {
-        try writer.print("; log {s} ({d} {s})", .{
-            spill_path,
-            total_lines,
-            if (total_lines == 1) "line" else "lines",
-        });
-    }
-    try writer.writeByte('\n');
-    for (block.lines) |line| {
-        try writer.writeAll(line);
-        try writer.writeByte('\n');
-    }
-}
-
 fn command_end(
     arena: std.mem.Allocator,
     spill: *Spill,
@@ -777,7 +638,6 @@ fn command_end(
     changed: []const []const u8,
     known: ?bash_known.Context,
     stack: []const u8,
-    prompt_variant: PromptVariant,
 ) error{OutOfMemory}!Result {
     var finished = raw;
     if (raw.end == .failed_start and raw.missing.count() == 0) {
@@ -846,65 +706,19 @@ fn command_end(
         .script => facts.failed(),
         .user => false,
     };
-    const shell_result = prompt_variant == .shell_result and presentation != .user;
-    const filtered_build = shell_result and filtered_heavy_build(command);
-    var effective_preview = preview;
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
-    var used_failure_block = false;
-    if (shell_result and !filtered_build and facts.stop == .none and
-        facts.code != 0 and facts.benign == .none)
-    {
-        const source = try failure_source_text(arena, spill.io, finished, streams);
-        const source_shown = try cwd_relative(arena, source, relative_base);
-        const block = try failure_lines.parse_block(arena, source_shown);
-        if (block.lines.len > 0) {
-            used_failure_block = true;
-            const log_path = if (preview.spill.len > 0)
-                preview.spill
-            else
-                try whole_spill(arena, spill, call_id, finished);
-            effective_preview.spill = log_path;
-            write_failure_block(
-                writer,
-                facts.code,
-                facts.ms,
-                block,
-                log_path,
-                streams.size().lines,
-            ) catch return error.OutOfMemory;
-            if (facts.files.len > 0) {
-                const changed_shown_max: usize = 30;
-                writer.writeAll("[changed: ") catch return error.OutOfMemory;
-                const shown_files = facts.files[0..@min(facts.files.len, changed_shown_max)];
-                for (shown_files, 0..) |file_path, index| {
-                    if (index > 0) writer.writeAll(", ") catch return error.OutOfMemory;
-                    writer.writeAll(file_path) catch return error.OutOfMemory;
-                }
-                writer.writeAll("]\n") catch return error.OutOfMemory;
-            }
-        }
+    const line_end = shown.text.len > 0 and shown.text[shown.text.len - 1] != '\n';
+    writer.writeAll(shown.text) catch return error.OutOfMemory;
+    if (trailer) {
+        if (line_end) writer.writeByte('\n') catch return error.OutOfMemory;
+        bash_facts.write_trailer(writer, facts) catch return error.OutOfMemory;
     }
-    if (!used_failure_block) {
-        const line_end = shown.text.len > 0 and shown.text[shown.text.len - 1] != '\n';
-        writer.writeAll(shown.text) catch return error.OutOfMemory;
-        if (trailer) {
-            if (line_end) writer.writeByte('\n') catch return error.OutOfMemory;
-            bash_facts.write_trailer(writer, facts) catch return error.OutOfMemory;
-        }
-        // The marker of a script's cut ends the text, after the trailer.
-        if (script) |cut| writer.writeAll(cut.mark) catch return error.OutOfMemory;
-        if (presentation == .user and preview.cut) {
-            if (line_end) writer.writeByte('\n') catch return error.OutOfMemory;
-            writer.writeAll(USER_CUT) catch return error.OutOfMemory;
-        }
-        if (filtered_build) {
-            const written = out.written();
-            if (written.len > 0 and written[written.len - 1] != '\n') {
-                writer.writeByte('\n') catch return error.OutOfMemory;
-            }
-            writer.writeAll(FILTERED_BUILD_LINE) catch return error.OutOfMemory;
-        }
+    // The marker of a script's cut ends the text, after the trailer.
+    if (script) |cut| writer.writeAll(cut.mark) catch return error.OutOfMemory;
+    if (presentation == .user and preview.cut) {
+        if (line_end) writer.writeByte('\n') catch return error.OutOfMemory;
+        writer.writeAll(USER_CUT) catch return error.OutOfMemory;
     }
     const details = if (want.structured)
         try details_of(
@@ -912,7 +726,7 @@ fn command_end(
             finished,
             streams,
             details_facts,
-            effective_preview,
+            preview,
             presentation,
             want.output,
         )
@@ -924,7 +738,7 @@ fn command_end(
         .failed = facts.failed(),
         .test_passed = finished.stop == .none and finished.end == .exited and
             finished.end.exited == 0 and !finished.cut and !finished.err.cut and
-            changed.len == 0 and effective_preview.spill.len == 0 and !filtered_build,
+            changed.len == 0 and preview.spill.len == 0,
     };
 }
 
@@ -1234,7 +1048,6 @@ pub fn run(
             &.{},
             null,
             "",
-            reuse.harness.prompt_variant,
         );
     };
     const structured = want.structured;
@@ -1252,7 +1065,6 @@ pub fn run(
         job,
         structured,
         stop,
-        reuse.harness.prompt_variant,
     );
     // A command that is not a string is no command.
     const command = args.string("command") orelse "";
@@ -1484,7 +1296,6 @@ pub fn run(
         changed_files,
         known,
         stack,
-        harness.prompt_variant,
     );
     cache.end_effect(io);
     running = false;
@@ -1644,7 +1455,6 @@ pub fn user_end(
             &.{},
             null,
             "",
-            .reference,
         );
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
@@ -1660,7 +1470,6 @@ fn run_job(
     given: []const u8,
     structured: bool,
     stop: *const std.atomic.Value(bool),
-    prompt_variant: PromptVariant,
 ) error{OutOfMemory}!Result {
     const number = job_number_of(given) orelse return unknown_job(arena, shells, given);
     const job = shells.find_job(number) orelse return unknown_job(arena, shells, given);
@@ -1689,11 +1498,10 @@ fn run_job(
         number,
         peek,
         args.boolean("status_only"),
-        prompt_variant,
     );
     if (!structured) result.details_json = "";
     if (done) shells.retire(job.slot);
-    if (prompt_variant != .shell_result and peek.end == null and
+    if (peek.end == null and
         wait_s > @as(f64, @floatFromInt(WAIT_S_MAX)))
     {
         result.text = try arena.print(
@@ -1811,7 +1619,6 @@ fn job_result(
     number: u32,
     peek: Procs.Peek,
     status_only: bool,
-    prompt_variant: PromptVariant,
 ) error{OutOfMemory}!Result {
     var state: ?outcome.State = null;
     var code: i64 = bash_facts.EXIT_UNKNOWN;
@@ -1829,12 +1636,10 @@ fn job_result(
     }
     const killed: []const u8 = if (state) |s| killed_of(s) orelse "" else "";
     var read: ?JobRead = null;
-    var last_line: []const u8 = "";
     if (!status_only) {
         const end = try read_end(arena, io, peek.spill);
         const cleaned = (try model_text.clean(arena, end.bytes)).text;
         const text = try redact_text(arena, redactor, cleaned);
-        last_line = last_non_empty_line(text);
         read = .{
             .bytes = end.size,
             .tail = bash_facts.text_tail(text, bash_facts.TAIL_LINES, bash_facts.TAIL_BYTES),
@@ -1843,72 +1648,12 @@ fn job_result(
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
-    var used_failure_block = false;
-    if (prompt_variant == .shell_result and !status_only and
-        state != null and state.? == .failed and code != 0 and peek.spill.len > 0)
-    {
-        const raw_spill = try read_start(arena, io, peek.spill);
-        if (raw_spill.len > 0) {
-            const clean_raw = (try model_text.clean(arena, raw_spill)).text;
-            const cleaned = try redact_text(arena, redactor, clean_raw);
-            const block = try failure_lines.parse_block(arena, cleaned);
-            if (block.lines.len > 0) {
-                used_failure_block = true;
-                const total_lines = if (read) |r|
-                    r.lines orelse cap.Size.of_text(cleaned).lines
-                else
-                    cap.Size.of_text(cleaned).lines;
-                write_failure_block(
-                    writer,
-                    code,
-                    peek.ms,
-                    block,
-                    peek.spill,
-                    total_lines,
-                ) catch return error.OutOfMemory;
-            }
-        }
+    if (read) |r| {
+        if (r.tail.len > 0) writer.print("{s}\n", .{r.tail}) catch
+            return error.OutOfMemory;
     }
-    if (!used_failure_block) {
-        if (prompt_variant == .shell_result) {
-            const secs = peek.ms / std.time.ms_per_s;
-            if (state) |ended| {
-                switch (ended) {
-                    .timed_out => writer.print(
-                        "b{d} timed out, {d} s\n",
-                        .{ number, secs },
-                    ) catch return error.OutOfMemory,
-                    .killed, .interrupted => writer.print(
-                        "b{d} cancelled, {d} s\n",
-                        .{ number, secs },
-                    ) catch return error.OutOfMemory,
-                    .passed, .failed, .not_started, .machine_error => writer.print(
-                        "b{d} exit {d}, {d} s\n",
-                        .{ number, code, secs },
-                    ) catch return error.OutOfMemory,
-                }
-                if (read) |r| {
-                    if (r.tail.len > 0) writer.print("{s}\n", .{r.tail}) catch
-                        return error.OutOfMemory;
-                }
-            } else {
-                const total_lines = job_line_count(read, peek);
-                writer.print(
-                    "b{d} running {d} s, {d} {s}",
-                    .{ number, secs, total_lines, if (total_lines == 1) "line" else "lines" },
-                ) catch return error.OutOfMemory;
-                write_last_line(writer, last_line) catch return error.OutOfMemory;
-                writer.writeByte('\n') catch return error.OutOfMemory;
-            }
-        } else {
-            if (read) |r| {
-                if (r.tail.len > 0) writer.print("{s}\n", .{r.tail}) catch
-                    return error.OutOfMemory;
-            }
-            write_status(writer, number, state, code, peek.ms, peek.limit_ns, peek.spill) catch
-                return error.OutOfMemory;
-        }
-    }
+    write_status(writer, number, state, code, peek.ms, peek.limit_ns, peek.spill) catch
+        return error.OutOfMemory;
     var details: std.Io.Writer.Allocating = .init(arena);
     write_job_details(&details.writer, .{
         .number = number,
@@ -2436,7 +2181,6 @@ fn cap_test_result(
         changed,
         null,
         "",
-        .reference,
     );
 }
 

@@ -1413,21 +1413,6 @@ comptime {
         assert(std.meta.stringToEnum(StreamMode, text) != null);
 }
 
-/// Select the hint from the most specific settings layer with a valid choice.
-pub fn prompt_variant(
-    gpa: std.mem.Allocator,
-    stack: *const Stack,
-) std.mem.Allocator.Error!table.PromptVariant {
-    const merged = try merge(gpa, stack, "prompt_variant");
-    // The merge accepts only a JSON string with a known tag or supplies the default.
-    var document = Document.parse(gpa, merged.value.?) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => unreachable,
-    };
-    defer document.deinit(gpa);
-    return std.meta.stringToEnum(table.PromptVariant, document.string(.root)).?;
-}
-
 pub const TestReuseMode = enum { on, off };
 
 /// Reuse is on unless a settings layer turns it off.

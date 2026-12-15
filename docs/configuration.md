@@ -83,9 +83,6 @@ closed. It releases the assertion after about a minute without work. On a Mac co
 power this also prevents clamshell sleep. The screen can still sleep, and lock settings do not
 change. Set `"keep_awake": "never"` and restart the host to leave system sleep to the OS.
 
-`prompt_variant` is read at startup, before a new session pins its prompt and tools.
-Use a fresh session for each experiment. A settings reload does not change this choice.
-
 <!-- settings table: rendered from server/src/settings/table.zig -->
 | Name | Value | Default | Layers | Effect |
 |---|---|---|---|---|
@@ -126,7 +123,6 @@ Use a fresh session for each experiment. A settings reload does not change this 
 | `languages` | an array of language entries, each an object with a non-empty "id" | none | global, project shared, project local, session | What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, "remove": true removes the id, a new id goes first. |
 | `test_parsers` | an object of format name to Lua source, a .lua file or null | none | global, project shared, project local, session | Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file. |
 | `test_reuse` | one of "on", "off" | `"on"` | global, project shared, project local, session | Reuse passing test results when no project file changed; off always runs. |
-| `prompt_variant` | one of "reference", "batch_reads", "ready_edit", "exact_anchor", "scout_at_search", "shell_pairs", "check_in_edit_call", "guide_single_read", "shell_result", "lean", "direct" | `"direct"` | global, project local | Select the prompt variant for a new session. Direct is the default; lean and reference keep older prompt text. |
 | `auto_download` | one of "off", "on" | `"off"` | global, project local | Install a pinned tree-sitter grammar the first time a file needs it: the server downloads its files and compiles them. Off, nothing downloads or compiles by itself; the grammar stays not installed and its files get the line finder. |
 | `grammar_offer` | one of "ask", "never" | `"ask"` | global, project local | Whether a client offers the missing tree-sitter grammars of the project's languages when it opens the project. never: no offer card; the grammars command still shows it. |
 | `search` | one of "fff", "rg", "builtin" | `"fff"` | global, project shared, project local, session | Where grep and find look for files first: fff, then rg, then the server's own walk. YMIR_SEARCH overrides this setting with fff, rg or builtin. rg starts at rg, builtin uses the walk alone. A backend that is missing or cannot take a search gives way to the next one. Every backend skips the files that .rgignore, .ignore, .gitignore (in each folder from the project root down) or .git/info/exclude ignores; read and edit still take them by path. |

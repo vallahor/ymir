@@ -254,33 +254,15 @@ test "contract parity 2: description.zig matches runtime verbs, signatures, and 
             const arg = main_text[start..end];
             pos = end + 1;
             if (std.mem.findScalar(u8, arg, '<') != null) continue;
+            // `signature("name")` is the placeholder of the discovery line.
+            if (std.mem.eql(u8, arg, "name")) continue;
             const sig = try helpers.signature(arena, full.tools, arg);
             errdefer std.debug.print("description ref {s}{s}\") missing\n", .{ prefix, arg });
             try testing.expect(sig == .text);
         }
     }
 
-    // Bidirectional verb coverage in main description for all namespace enums.
-    for (std.enums.values(git_ops.Verb)) |v| {
-        const name = @tagName(v);
-        errdefer std.debug.print("git verb missing from description.zig: {s}\n", .{name});
-        try testing.expect(std.mem.find(u8, main_text, name) != null);
-    }
-    for (std.enums.values(subagent_module.Verb)) |v| {
-        const name = @tagName(v);
-        errdefer std.debug.print("subagent verb missing from description.zig: {s}\n", .{name});
-        try testing.expect(std.mem.find(u8, main_text, name) != null);
-    }
-    for (std.enums.values(subagent_module.AgentAction)) |v| {
-        const name = @tagName(v);
-        errdefer std.debug.print("agent verb missing from description.zig: {s}\n", .{name});
-        try testing.expect(std.mem.find(u8, main_text, name) != null);
-    }
-    for (std.enums.values(workflow_root.WorkflowAction)) |v| {
-        const name = @tagName(v);
-        errdefer std.debug.print("workflow verb missing from description.zig: {s}\n", .{name});
-        try testing.expect(std.mem.find(u8, main_text, name) != null);
-    }
+    // The description names only hot verbs; the cold ones come from help() and signature().
 
     // Concrete Lua examples shown in description.zig must parse and pass static_check.
     var parser: Parser = undefined;
@@ -753,10 +735,10 @@ test "contract parity 8: prompts emit no stale codemode API shapes" {
     for (prompt_guides.COMPOSITE_TEXT.values) |t| try expect_no_stale_codemode_api(t);
 
     try expect_no_stale_codemode_api(prompt_codemode.DESC_HEAD);
-    try expect_no_stale_codemode_api(prompt_codemode.TAIL);
-    try expect_no_stale_codemode_api(prompt_codemode.ORCHESTRATOR_TAIL);
-    try expect_no_stale_codemode_api(prompt_codemode.SUBAGENT_TAIL_REPORT);
-    try expect_no_stale_codemode_api(prompt_codemode.ORACLE_TAIL);
+    try expect_no_stale_codemode_api(prompt_codemode.DIRECT_DELEGATE_MAIN);
+    try expect_no_stale_codemode_api(prompt_codemode.DIRECT_DELEGATE_ORCHESTRATOR);
+    try expect_no_stale_codemode_api(prompt_codemode.DIRECT_SUBAGENT_REPORT);
+    try expect_no_stale_codemode_api(prompt_codemode.DIRECT_ORACLE);
     try expect_no_stale_codemode_api(prompt_system.PROMPT_HEAD);
     try expect_no_stale_codemode_api(prompt_system.PROMPT_MAIN);
 }

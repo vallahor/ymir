@@ -20,30 +20,19 @@ const description = @import("../codemode/description.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const cache_watch = @import("cache_watch.zig");
 const prompts = @import("../prompts/system.zig");
-const codemode_prompts = @import("../prompts/codemode.zig");
 
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const PROMPT_HEAD = prompts.PROMPT_HEAD;
-pub const PROMPT_HEAD_EDIT = prompts.PROMPT_HEAD_EDIT;
 pub const PROMPT_HEAD_READ = prompts.PROMPT_HEAD_READ;
-pub const PROMPT_HEAD_LEAN = prompts.PROMPT_HEAD_LEAN;
-pub const PROMPT_HEAD_EDIT_LEAN = prompts.PROMPT_HEAD_EDIT_LEAN;
-pub const PROMPT_HEAD_READ_LEAN = prompts.PROMPT_HEAD_READ_LEAN;
-pub const PROMPT_HEAD_DIRECT = prompts.PROMPT_HEAD_DIRECT;
-pub const PROMPT_HEAD_EDIT_DIRECT = prompts.PROMPT_HEAD_EDIT_DIRECT;
-pub const PROMPT_HEAD_READ_DIRECT = prompts.PROMPT_HEAD_READ_DIRECT;
 pub const PROMPT_MAIN = prompts.PROMPT_MAIN;
-pub const PROMPT_START_SCOUT = prompts.PROMPT_START_SCOUT;
-pub const PROMPT_STYLE = prompts.PROMPT_STYLE;
 pub const PROMPT_ORCHESTRATOR = prompts.PROMPT_ORCHESTRATOR;
 pub const PROMPT_ORACLE = prompts.PROMPT_ORACLE;
 pub const PROMPT_SUBAGENT = prompts.PROMPT_SUBAGENT;
 pub const PROMPT_REVIEWER = prompts.PROMPT_REVIEWER;
 pub const PROMPT_EVAL = prompts.PROMPT_EVAL;
 pub const PROMPT_SUMMARIZE = prompts.PROMPT_SUMMARIZE;
-pub const PROMPT_SCRATCH = prompts.PROMPT_SCRATCH;
 pub const PROMPT_GUIDE = prompts.PROMPT_GUIDE;
 pub const OUTCOME_TPL = prompts.OUTCOME_TPL;
 
@@ -97,118 +86,26 @@ fn role_text(comptime role: Role) []const u8 {
     };
 }
 
-fn role_text_direct(comptime role: Role) []const u8 {
-    return switch (role) {
-        .main => prompts.PROMPT_MAIN_DIRECT,
-        .orchestrator => prompts.PROMPT_ORCHESTRATOR_DIRECT,
-        .subagent => prompts.PROMPT_SUBAGENT_DIRECT,
-        .reviewer => prompts.PROMPT_REVIEWER_DIRECT,
-        .eval => prompts.PROMPT_EVAL_DIRECT,
-        .summarize => prompts.PROMPT_SUMMARIZE_DIRECT,
-        .oracle => prompts.PROMPT_ORACLE_DIRECT,
-    };
-}
-const CHECK_EDIT_OLD = "Check edited code before builds/tests.";
-const CHECK_EDIT_NEW = "Check edited code in the call that edits it, before builds/tests.";
-
-fn with_check_in_edit(comptime head: []const u8) []const u8 {
-    @setEvalBranchQuota(50_000);
-    comptime assert(std.mem.count(u8, head, CHECK_EDIT_OLD) == 1);
-    const first = comptime std.mem.find(u8, head, CHECK_EDIT_OLD).?;
-    return head[0..first] ++ CHECK_EDIT_NEW ++ head[first + CHECK_EDIT_OLD.len ..];
-}
-const PROMPT_HEAD_CHECK_IN_EDIT = with_check_in_edit(PROMPT_HEAD);
-const PROMPT_HEAD_EDIT_CHECK_IN_EDIT = with_check_in_edit(PROMPT_HEAD_EDIT);
-
-const HeadStyle = enum { standard, check_in_edit, lean, direct };
-
-/// The common head for the role's capabilities: read-only roles get no edit, claim or
-/// delegation text; subagents get no delegation text.
-fn prompt_head_for(comptime role: Role, comptime style: HeadStyle) []const u8 {
-    if (!role.can_edit()) {
-        return switch (style) {
-            .direct => PROMPT_HEAD_READ_DIRECT,
-            .lean => PROMPT_HEAD_READ_LEAN,
-            .standard, .check_in_edit => PROMPT_HEAD_READ,
-        };
-    }
-    if (!role.can_delegate()) {
-        return switch (style) {
-            .direct => PROMPT_HEAD_EDIT_DIRECT,
-            .lean => PROMPT_HEAD_EDIT_LEAN,
-            .check_in_edit => PROMPT_HEAD_EDIT_CHECK_IN_EDIT,
-            .standard => PROMPT_HEAD_EDIT,
-        };
-    }
-    return switch (style) {
-        .direct => PROMPT_HEAD_DIRECT,
-        .lean => PROMPT_HEAD_LEAN,
-        .check_in_edit => PROMPT_HEAD_CHECK_IN_EDIT,
-        .standard => PROMPT_HEAD,
-    };
-}
-
-fn head_text(
-    comptime role: Role,
-    comptime line: OutcomeLine,
-    comptime style: HeadStyle,
-) []const u8 {
+/// The common head for the role's capabilities, the outcome line, the role text and the guide
+/// line: read-only roles get no edit text.
+fn head_text(comptime role: Role, comptime line: OutcomeLine) []const u8 {
     const tpl = if (line == .tpl) "\n" ++ OUTCOME_TPL else "";
     const guide = if (line == .guide and role.can_edit()) PROMPT_GUIDE else "";
-    if (style == .direct) {
-        return prompt_head_for(role, style) ++
-            tpl ++
-            role_text_direct(role) ++
-            guide;
-    }
-    return prompt_head_for(role, style) ++
-        tpl ++
-        role_text(role) ++
-        guide ++
-        "\n\n" ++
-        PROMPT_STYLE;
+    const head = if (role.can_edit()) PROMPT_HEAD else PROMPT_HEAD_READ;
+    return head ++ tpl ++ role_text(role) ++ guide;
 }
 
 /// The fixed head of `role` with the outcome pieces in force.
 pub fn head_of(role: Role, pieces: outcome_pieces.Pieces) []const u8 {
-    return head_of_variant(role, pieces, .reference);
-}
-
-/// The fixed head of `role` with the outcome pieces and prompt variant in force.
-pub fn head_of_variant(
-    role: Role,
-    pieces: outcome_pieces.Pieces,
-    variant: description.PromptVariant,
-) []const u8 {
     const line: OutcomeLine = if (pieces.contains(.guide))
         .guide
     else if (pieces.contains(.tpl))
         .tpl
     else
         .none;
-    const style: HeadStyle = switch (variant) {
-        .check_in_edit_call => .check_in_edit,
-        .lean => .lean,
-        .direct => .direct,
-        .reference,
-        .batch_reads,
-        .ready_edit,
-        .exact_anchor,
-        .scout_at_search,
-        .shell_pairs,
-        .guide_single_read,
-        .shell_result,
-        => .standard,
-    };
     return switch (role) {
         inline else => |known_role| switch (line) {
-            inline else => |known_line| switch (style) {
-                inline else => |known_style| comptime head_text(
-                    known_role,
-                    known_line,
-                    known_style,
-                ),
-            },
+            inline else => |known_line| comptime head_text(known_role, known_line),
         },
     };
 }
@@ -220,18 +117,7 @@ pub fn shell_head(
     pieces: outcome_pieces.Pieces,
     version: ?@import("../harness/procs.zig").PowerShellVersion,
 ) std.mem.Allocator.Error![]const u8 {
-    return shell_head_variant(arena, role, pieces, .reference, version);
-}
-
-/// Only a PowerShell session adds a shell note to the system prompt, with a prompt variant.
-pub fn shell_head_variant(
-    arena: std.mem.Allocator,
-    role: Role,
-    pieces: outcome_pieces.Pieces,
-    variant: description.PromptVariant,
-    version: ?@import("../harness/procs.zig").PowerShellVersion,
-) std.mem.Allocator.Error![]const u8 {
-    const base = head_of_variant(role, pieces, variant);
+    const base = head_of(role, pieces);
     const powershell = version orelse return base;
     // pi 1.6.0 dist/core/tools/powershell.js:12-14 supplies the prompt snippet.
     return arena.print("{s}\n\nExecute PowerShell commands with run{{}} in codemode " ++
@@ -239,7 +125,7 @@ pub fn shell_head_variant(
 }
 
 /// The head of the main role with the default outcome pieces: fixed text only.
-pub const HEAD_MAIN = head_text(.main, .guide, .standard);
+pub const HEAD_MAIN = head_text(.main, .guide);
 
 /// The most instruction files in the tail.
 pub const INSTRUCTIONS_MAX: u32 = 32;
@@ -422,16 +308,11 @@ pub const Prefix = struct {
 };
 
 /// The codemode preference the tool descriptions were built with: the codemode description starts
-/// with the preference head. The head, not the whole text: the tools mode `codemode` drops the
-/// direct clause from its middle. False without a codemode tool.
+/// with its intro. False without a codemode tool.
 pub fn preferred_of(tools: []const types.ToolSchema) bool {
     for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, "codemode"))
-            return std.mem.startsWith(u8, tool.description, description.PREFERENCE_HEAD) or
-                std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH) or
-                std.mem.startsWith(u8, tool.description, description.PREFERENCE_POWERSHELL) or
-                std.mem.startsWith(u8, tool.description, description.PREFERENCE_BATCH_POWERSHELL) or
-                std.mem.startsWith(u8, tool.description, codemode_prompts.DIRECT_INTRO);
+            return std.mem.startsWith(u8, tool.description, description.INTRO);
     }
     return false;
 }
@@ -655,7 +536,7 @@ test "agent prompt: tail parts, user digest and the head holds no session text" 
         out.written(),
     );
     try testing.expect(std.mem.find(u8, HEAD_MAIN, "Working directory") == null);
-    try testing.expect(std.mem.endsWith(u8, HEAD_MAIN, "</language_style>\n"));
+    try testing.expect(std.mem.find(u8, HEAD_MAIN, "<language_style>") == null);
     var next = parts;
     next.date = "2026-11-22";
     try testing.expectEqual(user_digest(parts), user_digest(next));
@@ -669,13 +550,8 @@ test "codemode_api_descriptions: the description and the head teach plain calls"
     const arena = state.allocator();
     // The form without the outcome pieces holds the whole call-order clause.
     const plain = try description.build(arena, .{ .form = .main, .outcome = .empty });
-    try testing.expect(std.mem.find(u8, plain, "Call globals directly; independent " ++
-        "calls already run in parallel, and a value is awaited only when the code uses it.") != null);
-    try testing.expect(std.mem.find(
-        u8,
-        PROMPT_HEAD,
-        "independent calls in one script already run in parallel",
-    ) != null);
+    try testing.expect(std.mem.find(u8, plain, "Bounded Lua 5.4 over bare Ymir globals") != null);
+    try testing.expect(std.mem.find(u8, PROMPT_HEAD, "MUST: use codemode built-ins") != null);
 }
 
 test "agent prompt: outcome pieces toggle template and guide lines" {
@@ -716,9 +592,8 @@ test "agent prompt: read-only heads carry no edit, claim or delegation text" {
     const ro_roles = [_]Role{ .reviewer, .eval, .oracle, .summarize };
     const forbidden = [_][]const u8{
         "claim{}",
-        "When editing or creating files",
-        "Read before editing",
-        "Delegate independent work",
+        "seen=true",
+        "Delegate slices",
         "Done when:",
         "edit{paths=r.qid}",
     };
@@ -729,31 +604,10 @@ test "agent prompt: read-only heads carry no edit, claim or delegation text" {
         }
     }
     const sub = head_of(.subagent, .initOne(.guide));
-    try testing.expect(std.mem.find(u8, sub, "claim{}") != null);
+    try testing.expect(std.mem.find(u8, sub, "seen=true") != null);
     try testing.expect(std.mem.find(u8, sub, "Done when:") != null);
-    try testing.expect(std.mem.find(u8, sub, "Delegate independent work") == null);
-    try testing.expect(std.mem.find(u8, sub, "lane (subagent.*)") == null);
-    try testing.expect(
-        std.mem.find(u8, PROMPT_HEAD, "blockers. Delegate independent work") != null,
-    );
-}
-
-test "agent prompt: scratch rule is present only for spawned roles" {
-    for (std.meta.tags(Role)) |role| {
-        const head = head_of(role, outcome_pieces.DEFAULT);
-        const spawned = switch (role) {
-            .main, .oracle => false,
-            .orchestrator, .subagent, .reviewer, .eval, .summarize => true,
-        };
-        try testing.expectEqual(
-            @as(usize, @intFromBool(spawned)),
-            std.mem.count(u8, head, PROMPT_SCRATCH),
-        );
-        try testing.expectEqual(
-            spawned,
-            std.mem.find(u8, head, "$YMIR_SCRATCH") != null,
-        );
-    }
+    try testing.expect(std.mem.find(u8, sub, "Delegate slices") == null);
+    try testing.expect(std.mem.find(u8, HEAD_MAIN, "Delegate slices") != null);
 }
 
 test "agent prompt: the pin keeps code text changes and adopts the six causes" {
@@ -895,12 +749,11 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
 
 test "agent prompt: the preference is read from the head of the codemode description" {
     const on = [_]types.ToolSchema{
-        .{ .name = "bash", .description = description.PREFERENCE_HEAD, .schema = "{}" },
-        .{ .name = "codemode", .description = description.PREFERENCE_HEAD ++
-            "Harness", .schema = "{}" },
+        .{ .name = "bash", .description = description.INTRO, .schema = "{}" },
+        .{ .name = "codemode", .description = description.INTRO ++ "\nHarness", .schema = "{}" },
     };
     const off = [_]types.ToolSchema{.{ .name = "codemode", .description = "Harness: " ++
-        description.PREFERENCE_HEAD, .schema = "{}" }};
+        description.INTRO, .schema = "{}" }};
     try testing.expect(preferred_of(&on));
     try testing.expect(!preferred_of(&off));
     try testing.expect(!preferred_of(on[0..1]));
@@ -911,18 +764,12 @@ test "PowerShell preference: the rendered codemode head keeps the preference" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    for ([_]description.PromptVariant{ .reference, .batch_reads }) |variant| {
-        const rendered = try description.build(arena, .{
-            .form = .main,
-            .variant = variant,
-            .powershell = true,
-        });
-        try testing.expect(preferred_of(&.{.{
-            .name = "codemode",
-            .description = rendered,
-            .schema = "{}",
-        }}));
-    }
+    const rendered = try description.build(arena, .{ .form = .main, .powershell = true });
+    try testing.expect(preferred_of(&.{.{
+        .name = "codemode",
+        .description = rendered,
+        .schema = "{}",
+    }}));
 }
 
 // reference: src/agent_core/guide_test.odin:450
@@ -962,88 +809,29 @@ test "agent prompt: tail includes Run output folder only when set" {
     try testing.expect(std.mem.find(u8, out_without.written(), "Run output folder:") == null);
 }
 
-test "orch-verbs eval: eval role prompt text is pinned" {
+test "orch-verbs eval: the eval head holds the eval role text" {
     const role = std.meta.stringToEnum(Role, "eval") orelse return error.TestExpectedEqual;
     try testing.expectEqual(description.Form.subagent, role.form());
-    const want_role =
-        "\n\nRole: evaluator. Verify the delivered run's outcome against its goal and " ++
-        "acceptance criteria; do not edit files.\n" ++
-        "Re-run the checks yourself via steps{} or tests{} and do not trust reported exits.\n" ++
-        "Anti-shortcut checks (derive at least 1 independent check from the user request before " ++
-        "reading production code):\n" ++
-        "- Catch happy-path stubs, hardcoded returns, or silent fallbacks masking failures.\n" ++
-        "- Catch skipped, weakened, or tautological tests and relaxed assertions.\n" ++
-        "- Catch model hacking (fixture overfitting or guard bypasses).\n" ++
-        "- Catch zero-match test filters; verify nonzero pass counts for every filter run.\n" ++
-        "Record one verdict per criterion (pass, fail, or unverified when it cannot be proven) " ++
-        "with evidence (command run or path and line), and a rework hint for every failed " ++
-        "criterion.\n" ++
-        "Use pushed mail; wait only when the user explicitly asks you to wait or when blocked " ++
-        "with no useful work, not in polling or wait loops. Every answer re-reads your whole " ++
-        "context, so put all the independent reads you need next in one answer.\n" ++
-        "End work with done{status=\"pass\"|\"issues\"|\"blocked\", verdict=\"pass\"|\"fail\", " ++
-        "summary=\"...\", criteria={{text=\"...\", verdict=\"pass\"|\"fail\"|\"unverified\", " ++
-        "evidence={cmd=\"...\"}|{path=\"...\", line=1}}}, rework={{criterion=\"1\", hint=\"...\"}}}." ++
-        PROMPT_SCRATCH;
-    try testing.expectEqualStrings(want_role, PROMPT_EVAL);
+    try testing.expect(std.mem.startsWith(u8, PROMPT_EVAL, "\n\nRole: eval."));
     const head = head_of(role, .empty);
-    try testing.expect(std.mem.find(u8, head, want_role) != null);
+    try testing.expect(std.mem.endsWith(u8, head, PROMPT_EVAL));
+    try testing.expect(std.mem.startsWith(u8, head, PROMPT_HEAD_READ));
 }
 
-test "orch-verbs summarize: summarizer role prompt text is pinned" {
+test "orch-verbs summarize: the summarizer head holds the summarizer role text" {
     const role: Role = .summarize;
     try testing.expectEqual(description.Form.subagent, role.form());
-    const want_role =
-        "\n\nRole: summarizer. Condense the provided facts read-only; " ++
-        "do not edit files or invent claims.\n" ++
-        "Report via done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
-        "done_since={{item=\"...\", evidence=\"<item id>\"}}, blockers={...}, " ++
-        "decisions_needed={...}, next={...}, cursor=\"<cursor>\"}.\n" ++
-        "Every done_since item must cite an exact item id from the provided facts; " ++
-        "omit claims that are not in the facts.\n" ++
-        PROMPT_SCRATCH;
-    try testing.expectEqualStrings(want_role, PROMPT_SUMMARIZE);
+    try testing.expect(std.mem.startsWith(u8, PROMPT_SUMMARIZE, "\n\nRole: summarizer."));
     const head = head_of(role, .empty);
-    try testing.expect(std.mem.find(u8, head, want_role) != null);
+    try testing.expect(std.mem.endsWith(u8, head, PROMPT_SUMMARIZE));
 }
 
-test "agent prompt: subagent role head has canonical role line and role-aware done guidance" {
-    try testing.expect(std.mem.find(u8, PROMPT_SUBAGENT, "Role: subagent.") != null);
+test "agent prompt: subagent role head has canonical role line and done guidance" {
+    try testing.expect(std.mem.startsWith(u8, PROMPT_SUBAGENT, "\n\nRole: subagent."));
     try testing.expect(std.mem.find(u8, PROMPT_SUBAGENT, "checks=\"from_run\"") == null);
-    try testing.expect(std.mem.find(
-        u8,
-        PROMPT_SUBAGENT,
-        "using the exact fields required by your role/brief",
-    ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        PROMPT_SUBAGENT,
-        "for code/fix roles, host auto-fills checks, red_green, git, and not_checked",
-    ) != null);
-}
-
-test "agent prompt: lean omits glossary and routing while keeping guardrails and role text" {
-    const ref_main = head_of_variant(.main, outcome_pieces.DEFAULT, .reference);
-    const lean_main = head_of_variant(.main, outcome_pieces.DEFAULT, .lean);
-    try testing.expectEqualStrings(head_of(.main, outcome_pieces.DEFAULT), ref_main);
-    try testing.expect(std.mem.find(u8, ref_main, "Ymir Glossary:") != null);
-    try testing.expect(std.mem.find(u8, ref_main, "\nRouting:\n") != null);
-    try testing.expect(std.mem.find(u8, lean_main, "Ymir Glossary:") == null);
-    try testing.expect(std.mem.find(u8, lean_main, "\nRouting:\n") == null);
-    try testing.expect(std.mem.startsWith(u8, lean_main, "Guardrails:\n"));
-    try testing.expect(std.mem.find(u8, lean_main, "MUST: use codemode built-ins") != null);
-    try testing.expect(std.mem.find(u8, lean_main, PROMPT_MAIN) != null);
-    try testing.expect(std.mem.find(u8, lean_main, PROMPT_GUIDE) != null);
-    try testing.expect(std.mem.find(u8, lean_main, PROMPT_STYLE) != null);
-    try testing.expect(lean_main.len < ref_main.len);
-    // Subagent and read-only roles also omit glossary/routing under lean.
-    for ([_]Role{ .subagent, .reviewer, .oracle }) |role| {
-        const lean = head_of_variant(role, outcome_pieces.DEFAULT, .lean);
-        try testing.expect(std.mem.find(u8, lean, "Ymir Glossary:") == null);
-        try testing.expect(std.mem.find(u8, lean, "\nRouting:\n") == null);
-        try testing.expect(std.mem.startsWith(u8, lean, "Guardrails:\n"));
-        try testing.expect(std.mem.find(u8, lean, "MUST: use codemode built-ins") != null);
-    }
+    try testing.expect(std.mem.find(u8, PROMPT_SUBAGENT, "End with done{status=") != null);
+    const fills = "host fills checks, git, not_checked";
+    try testing.expect(std.mem.find(u8, PROMPT_SUBAGENT, fills) != null);
 }
 
 test "agent prompt: tail includes Model line only when Parts.model is provided" {
@@ -1071,18 +859,14 @@ test "agent prompt: tail includes Model line only when Parts.model is provided" 
     );
 }
 
-test "agent prompt: direct omits language_style and keeps the MUST and ONLY run{} rules" {
-    const ref_main = head_of_variant(.main, outcome_pieces.DEFAULT, .reference);
-    const direct_main = head_of_variant(.main, outcome_pieces.DEFAULT, .direct);
-    try testing.expect(direct_main.len < ref_main.len);
-
-    for ([_]Role{ .main, .subagent, .orchestrator, .reviewer, .eval, .summarize, .oracle }) |role| {
-        const direct = head_of_variant(role, outcome_pieces.DEFAULT, .direct);
-        try testing.expect(std.mem.find(u8, direct, "<language_style>") == null);
-        try testing.expect(std.mem.find(u8, direct, "MUST: use codemode built-ins") != null);
+test "agent prompt: the head omits language_style and keeps the MUST and ONLY run{} rules" {
+    for (std.meta.tags(Role)) |role| {
+        const head = head_of(role, outcome_pieces.DEFAULT);
+        try testing.expect(std.mem.find(u8, head, "<language_style>") == null);
+        try testing.expect(std.mem.find(u8, head, "MUST: use codemode built-ins") != null);
         try testing.expect(std.mem.find(
             u8,
-            direct,
+            head,
             "run{} is ONLY for builds, tests, and project scripts",
         ) != null);
     }

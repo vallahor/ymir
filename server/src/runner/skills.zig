@@ -8,7 +8,6 @@
 
 const std = @import("std");
 const protocol = @import("../wire/protocol.zig");
-const PromptVariant = @import("../settings/table.zig").PromptVariant;
 pub const DEPTH_MAX = 4;
 /// Folders walked up from the working folder.
 pub const LEVELS_MAX = 32;
@@ -289,22 +288,6 @@ pub fn load_text(
 }
 
 const PROMPT_HEAD =
-    "\n\n<skills>\nThis is the installed skill catalog, not permission to activate " ++
-    "skills. Select or load a skill only when the user explicitly asks for it in their " ++
-    "prompt, when the project's instruction files (AGENTS.md, CLAUDE.md and the like) " ++
-    "ask for it by name, or when it was already selected through the client or " ++
-    "inherited from that user selection. Never select or load a new skill merely " ++
-    "because its description, language, paths or commands match the task. Use " ++
-    "skill{select=\"name\"} to record an explicit user request without loading text. " ++
-    "Plan steps and subagents may choose when to load an already selected skill, but " ++
-    "their metadata never authorizes an additional skill. Delegate selected skills as " ++
-    "dormant authorization, not forced loads. Use codemode's skill{load=\"name\"} when " ++
-    "needed (not a read of its file: a read is not tracked and cannot be dropped). " ++
-    "Active skills stay loaded across step endings and folds until an explicit " ++
-    "unload/remove command or request. drop unloads text but preserves task selection; " ++
-    "only an explicit client Remove or user-requested deselect revokes it. Paths in a " ++
-    "skill are relative to its folder.\n<available_skills>\n";
-const PROMPT_HEAD_DIRECT =
     "\n\n<skills>\nInstalled skill catalog (not auto-loaded). Call bare skill{load=\"name\"} " ++
     "only when asked (auto-outputs status & injects text; returns string).\n" ++
     "<available_skills>\n";
@@ -325,16 +308,8 @@ fn description_head(description: []const u8) []const u8 {
 }
 
 pub fn prompt(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMemory}![]const u8 {
-    return prompt_variant(arena, entries, .reference);
-}
-
-pub fn prompt_variant(
-    arena: std.mem.Allocator,
-    entries: []const Entry,
-    variant: PromptVariant,
-) error{OutOfMemory}![]const u8 {
     std.debug.assert(entries.len <= ENTRIES_MAX);
-    const head = if (variant == .direct) PROMPT_HEAD_DIRECT else PROMPT_HEAD;
+    const head = PROMPT_HEAD;
     var out: std.ArrayList(u8) = .empty;
     for (entries) |entry| {
         if (entry.hidden or entry.sub) continue;
@@ -502,7 +477,7 @@ test "skills catalog: discovery reads only frontmatter and does not retain full 
     try testing.expect(arena_state.queryCapacity() < body_size / 4);
 }
 
-test "skills prompt_variant: direct uses compact 2-line skills header" {
+test "skills prompt: compact 2-line skills header" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -516,10 +491,9 @@ test "skills prompt_variant: direct uses compact 2-line skills header" {
         .hidden = false,
         .sub = false,
     }};
-    const std_text = try prompt_variant(arena, &entries, .lean);
-    const dir_text = try prompt_variant(arena, &entries, .direct);
-    try testing.expect(PROMPT_HEAD_DIRECT.len <= 200);
-    try testing.expect(dir_text.len + 700 < std_text.len);
-    try testing.expect(std.mem.find(u8, dir_text, "skill{load=\"name\"}") != null);
-    try testing.expect(std.mem.find(u8, dir_text, "<name>zig-lang</name>") != null);
+    const text = try prompt(arena, &entries);
+    try testing.expect(PROMPT_HEAD.len <= 200);
+    try testing.expect(std.mem.startsWith(u8, text, PROMPT_HEAD));
+    try testing.expect(std.mem.find(u8, text, "skill{load=\"name\"}") != null);
+    try testing.expect(std.mem.find(u8, text, "<name>zig-lang</name>") != null);
 }

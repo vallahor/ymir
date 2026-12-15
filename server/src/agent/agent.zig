@@ -570,8 +570,6 @@ pub const Config = struct {
     fold_keep: u64 = 0,
     /// Tokens before the fold trigger at which one pre-fold notice is appended; 0: off.
     fold_notice: u64 = 0,
-    /// Experimental prompt variant (`prompt_variant` setting); `.reference` keeps default text.
-    prompt_variant: @import("../settings/table.zig").PromptVariant = .reference,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     git_env: ?*const std.process.Environ.Map = null,
     /// Optional shared private-index cache for fast git status in guide and turn tree prints.

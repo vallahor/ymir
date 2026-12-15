@@ -1408,7 +1408,6 @@ pub fn run(
         .launch = launch,
         .home = folders.home,
     };
-    const prompt_variant = try settings_layers.prompt_variant(arena, &loaded.stack);
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -1420,20 +1419,18 @@ pub fn run(
         .session = session_id,
         .stats_session_path = own_db,
         .skills = &skills,
-        .head = try prompt.shell_head_variant(
+        .head = try prompt.shell_head(
             arena,
             prompt_role,
             outcome,
-            prompt_variant,
             session_tools.harness.powershell_version(),
         ),
-        .prompt_variant = prompt_variant,
         .oracle = prompt_role == .oracle,
         .parts = .{
             .cwd = launch,
             .project_root = launch_root,
             .run_dir = prompt_run_dir_of(prompt_role, run_folder),
-            .skills = try skill_catalog.prompt_variant(arena, installed_skills, prompt_variant),
+            .skills = try skill_catalog.prompt(arena, installed_skills),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
                 system_clock.clock().wall_ms(),
@@ -1857,7 +1854,6 @@ pub fn run(
         try session_catalog.describe(.{
             .form = prompt_role.form(),
             .can_edit = prompt_role.can_edit(),
-            .variant = prompt_variant,
             .report = if (subagent_run) |run_row| Status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
             .project_lines = try description.project_lines(scratch.allocator(), io, launch),
@@ -5930,11 +5926,7 @@ const ReloadFeed = struct {
             switch (err) {
                 error.OutOfMemory, error.CatalogFull => return error.OutOfMemory,
             };
-        const catalog = try skill_catalog.prompt_variant(
-            arena,
-            entries,
-            feed.models.base.prompt_variant,
-        );
+        const catalog = try skill_catalog.prompt(arena, entries);
         errdefer comptime unreachable;
         var parts = feed.models.base.parts;
         parts.skills = catalog;

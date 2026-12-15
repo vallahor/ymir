@@ -53,8 +53,6 @@ search: Searcher,
 /// The hidden-path grant and the ask_user{} state for a refused bash command's lines. Set
 /// after `init`.
 sandbox_lines: bash.SandboxLines = .{},
-/// Experimental prompt variant (`prompt_variant` setting); `.reference` keeps default text.
-prompt_variant: @import("../settings/table.zig").PromptVariant = .reference,
 /// Optional git environment for tree proofs; null inherits the process environment.
 git_env: ?*const std.process.Environ.Map = null,
 

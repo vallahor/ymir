@@ -3503,216 +3503,6 @@ fn described_codemode(arena: std.mem.Allocator, options: description.Options) ![
     return arena.dupe(u8, sent[1].description);
 }
 
-fn expect_prompt_variant(value: ?[]const u8, old: []const u8, new: []const u8) !void {
-    const layers = @import("../settings/layers.zig");
-    var stack = layers.empty_stack();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const key = "prompt_variant";
-    if (value) |json| stack.set(.global, .{ .members = &.{.{ .key = key, .value = json }} });
-    const variant = try layers.prompt_variant(arena, &stack);
-    const base = try described_codemode(
-        arena,
-        .{ .form = .main, .variant = .reference, .tree_sitter = true },
-    );
-    const expected = if (old.len == 0) base else changed: {
-        const offset = std.mem.find(u8, base, old) orelse return error.MissingReferenceText;
-        break :changed try arena.print("{s}{s}{s}", .{
-            base[0..offset], new, base[offset + old.len ..],
-        });
-    };
-    const actual = try described_codemode(
-        arena,
-        .{ .form = .main, .variant = variant, .tree_sitter = true },
-    );
-    try testing.expectEqualStrings(expected, actual);
-    try testing.expect(prompt.preferred_of(&.{.{
-        .name = "codemode",
-        .description = actual,
-        .schema = "{}",
-    }}));
-}
-
-// no reference test: git grep -n 'prompt_variant' a0301b53d -- src
-// The default setting is `direct`; `reference` still pins the full description byte-for-byte.
-test "prompt variant: default resolves to direct and reference keeps every byte" {
-    try expect_prompt_variant("\"reference\"", "", "");
-    const layers = @import("../settings/layers.zig");
-    for ([_]?[]const u8{ null, "\"invalid\"" }) |value| {
-        var stack = layers.empty_stack();
-        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        if (value) |json| {
-            stack.set(.global, .{ .members = &.{.{ .key = "prompt_variant", .value = json }} });
-        }
-        const variant = try layers.prompt_variant(arena, &stack);
-        try testing.expectEqual(.direct, variant);
-        const expected = try described_codemode(
-            arena,
-            .{ .form = .main, .variant = .direct, .tree_sitter = true },
-        );
-        const actual = try described_codemode(
-            arena,
-            .{ .form = .main, .variant = variant, .tree_sitter = true },
-        );
-        try testing.expectEqualStrings(expected, actual);
-        try testing.expect(prompt.preferred_of(&.{.{
-            .name = "codemode",
-            .description = actual,
-            .schema = "{}",
-        }}));
-    }
-}
-// no reference test: git grep -n 'prompt_variant' a0301b53d -- src
-test "prompt variant: batch_reads changes only the preference sentence" {
-    try expect_prompt_variant(
-        "\"batch_reads\"",
-        "Prefer codemode over bash and single calls for 2+ reads or searches, " ++
-            "loops, output filtering and any ;, && or | chain. ",
-        "Use one codemode script for reads, searches and lookups needed for the next decision, " ++
-            "including follow-ups you can select in Lua; prefer it to bash for loops, output " ++
-            "filtering and any ;, && or | chain. ",
-    );
-}
-
-// no reference test: git grep -n 'prompt_variant' a0301b53d -- src
-test "prompt variant: ready_edit changes only the edit example" {
-    try expect_prompt_variant(
-        "\"ready_edit\"",
-        "Edit and check: local p=\"src/a.c\"; ",
-        "Edit and check on a path ready for editing: local p=\"src/a.c\"; ",
-    );
-}
-
-// no reference test: git grep -n 'prompt_variant' a0301b53d -- src
-test "prompt variant: exact_anchor changes only the old sentence" {
-    try expect_prompt_variant(
-        "\"exact_anchor\"",
-        "inclusive lines from read{};",
-        "Build old from the exact file bytes (including tabs and spaces), " ++
-            "with enough unchanged context to match once.",
-    );
-}
-
-test "prompt variant: scout_at_search changes only the search line" {
-    try expect_prompt_variant(
-        "\"scout_at_search\"",
-        "  Search: grep{pattern?|patterns?, path?, glob?, ext?, regex?, literal?, " ++
-            "case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, limit?, depth?, " ++
-            "context?, expand?, body?} -> {rows,paths,qid,total,text}",
-        "  Search (a count, a file list, or a pattern in a known file; an unknown " ++
-            "place goes to query{}): grep{pattern?|patterns?, path?, glob?, ext?, " ++
-            "regex?, literal?, case?=\"smart\"|\"sensitive\"|\"insensitive\", count?, " ++
-            "limit?, depth?, context?, expand?, body?} -> {rows,paths,qid,total,text}",
-    );
-}
-
-test "prompt variant: shell_pairs changes only the shell-to-codemode line" {
-    try expect_prompt_variant(
-        "\"shell_pairs\"",
-        "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
-            "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total",
-        "  cat/sed/head -> read{path=\"src/a.c\",lines={10,40}}; " ++
-            "wc -l -> read({path=\"src/a.c\",limit=1},{structured=true}).total; " ++
-            "grep/rg -> grep{} or query{from=\"refs\",path=\"src\",where={name=\"X\"}}; " ++
-            "find/ls -> grep{path=\"src\",glob=\"*.c\"}; git log/diff/show -> git{}",
-    );
-}
-
-test "prompt variant: check_in_edit_call changes only the system prompt edit-check line" {
-    try expect_prompt_variant("\"check_in_edit_call\"", "", "");
-    const layers = @import("../settings/layers.zig");
-    var stack = layers.empty_stack();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    stack.set(.global, .{ .members = &.{.{
-        .key = "prompt_variant",
-        .value = "\"check_in_edit_call\"",
-    }} });
-    const variant = try layers.prompt_variant(arena, &stack);
-    try testing.expectEqual(.check_in_edit_call, variant);
-    const base = prompt.head_of(.main, outcome_pieces.DEFAULT);
-    const old = "Check edited code before builds/tests.";
-    const new = "Check edited code in the call that edits it, before builds/tests.";
-    const offset = std.mem.find(u8, base, old) orelse return error.MissingReferenceText;
-    const expected = try arena.print("{s}{s}{s}", .{
-        base[0..offset], new, base[offset + old.len ..],
-    });
-    try testing.expectEqualStrings(
-        expected,
-        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),
-    );
-    try testing.expectEqualStrings(
-        base,
-        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, .reference),
-    );
-}
-
-test "prompt variant: guide_single_read keeps description and system prompt byte-identical" {
-    try expect_prompt_variant("\"guide_single_read\"", "", "");
-    const layers = @import("../settings/layers.zig");
-    var stack = layers.empty_stack();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    stack.set(.global, .{ .members = &.{.{
-        .key = "prompt_variant",
-        .value = "\"guide_single_read\"",
-    }} });
-    const variant = try layers.prompt_variant(arena, &stack);
-    try testing.expectEqual(.guide_single_read, variant);
-    try testing.expectEqualStrings(
-        prompt.head_of(.main, outcome_pieces.DEFAULT),
-        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),
-    );
-}
-
-test "prompt variant: shell_result keeps description and system prompt byte-identical" {
-    try expect_prompt_variant("\"shell_result\"", "", "");
-    const layers = @import("../settings/layers.zig");
-    var stack = layers.empty_stack();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    stack.set(.global, .{ .members = &.{.{
-        .key = "prompt_variant",
-        .value = "\"shell_result\"",
-    }} });
-    const variant = try layers.prompt_variant(arena, &stack);
-    try testing.expectEqual(.shell_result, variant);
-    try testing.expectEqualStrings(
-        prompt.head_of(.main, outcome_pieces.DEFAULT),
-        prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant),
-    );
-}
-
-test "prompt variant: lean parses from settings and shrinks description and system prompt" {
-    const layers = @import("../settings/layers.zig");
-    var stack = layers.empty_stack();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    stack.set(.global, .{ .members = &.{.{
-        .key = "prompt_variant",
-        .value = "\"lean\"",
-    }} });
-    const variant = try layers.prompt_variant(arena, &stack);
-    try testing.expectEqual(.lean, variant);
-
-    const ref_head = prompt.head_of_variant(.main, outcome_pieces.DEFAULT, .reference);
-    const lean_head = prompt.head_of_variant(.main, outcome_pieces.DEFAULT, variant);
-    try testing.expect(lean_head.len < ref_head.len);
-    try testing.expect(std.mem.find(u8, lean_head, "Ymir Glossary:") == null);
-
-    const ref_desc = try described_codemode(arena, .{ .form = .main, .variant = .reference });
-    const lean_desc = try described_codemode(arena, .{ .form = .main, .variant = .lean });
-    const saved_pct = ((ref_desc.len - lean_desc.len) * 100) / ref_desc.len;
-    try testing.expect(saved_pct >= 45 and saved_pct <= 52);
-}
-
 test "session catalog: codemode descriptions gate delegation and report helper by role" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -3721,14 +3511,11 @@ test "session catalog: codemode descriptions gate delegation and report helper b
     const main = try described_codemode(arena, .{ .form = .main, .tree_sitter = true });
     const orch = try described_codemode(arena, .{ .form = .orchestrator, .tree_sitter = true });
     try testing.expect(!std.mem.eql(u8, main, orch));
-    try testing.expect(std.mem.find(u8, main, description.DELEGATE) != null);
-    try testing.expect(std.mem.find(u8, main, description.REPORT_HELPER) == null);
+    try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
     try testing.expect(std.mem.find(u8, main, "done{") == null);
-    try testing.expect(std.mem.find(u8, main, description.TS_LINE) != null);
     try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
     try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);
-    try testing.expect(std.mem.find(u8, orch, description.DELEGATE_ORCHESTRATOR) != null);
-    try testing.expect(std.mem.find(u8, orch, description.REPORT_HELPER) != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, orch, "done{"));
 
     const subagent = try described_codemode(
         arena,
@@ -3744,10 +3531,10 @@ test "session catalog: codemode descriptions gate delegation and report helper b
         },
     );
     try testing.expect(!std.mem.eql(u8, subagent, reviewer));
-    try testing.expect(std.mem.find(u8, subagent, description.DELEGATE) == null);
-    try testing.expect(std.mem.find(u8, subagent, description.REPORT_HELPER) != null);
+    try testing.expect(std.mem.find(u8, subagent, "subagent.code") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, subagent, "done{"));
     try testing.expect(std.mem.find(u8, reviewer, "edit{") == null);
-    try testing.expect(std.mem.find(u8, reviewer, description.REPORT_HELPER) != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, reviewer, "done{"));
 
     const subagent_plain = try described_codemode(
         arena,
@@ -3755,12 +3542,12 @@ test "session catalog: codemode descriptions gate delegation and report helper b
     );
     const oracle = try described_codemode(arena, .{ .form = .oracle, .tree_sitter = true });
     try testing.expect(!std.mem.eql(u8, subagent_plain, oracle));
-    try testing.expect(std.mem.find(u8, oracle, description.DELEGATE) == null);
-    try testing.expect(std.mem.find(u8, oracle, description.REPORT_HELPER) == null);
+    try testing.expect(std.mem.find(u8, oracle, "subagent.code") == null);
+    try testing.expect(std.mem.find(u8, oracle, "done{") == null);
     try testing.expect(std.mem.find(u8, oracle, "edit{") == null);
 }
 
-test "session catalog: preference off leaves bash unchanged and drops codemode's first line" {
+test "session catalog: preference off leaves the codemode description unchanged" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3770,10 +3557,8 @@ test "session catalog: preference off leaves bash unchanged and drops codemode's
         arena,
         .{ .form = .main, .preferred = false, .tree_sitter = true },
     );
-    const first_nl = std.mem.findScalar(u8, on, '\n') orelse return error.MissingPreferenceLine;
-    try testing.expect(std.mem.startsWith(u8, on, description.PREFERENCE_HEAD));
-    try testing.expect(std.mem.find(u8, off, description.PREFERENCE_HEAD) == null);
-    try testing.expectEqualStrings(on[first_nl + 1 ..], off);
+    try testing.expect(std.mem.startsWith(u8, on, description.INTRO));
+    try testing.expectEqualStrings(on, off);
 }
 
 test "codemode helpers: blame with an empty dir reads in the working directory" {
@@ -5300,11 +5085,8 @@ test "reference: settings file refreshes the prepared catalog for each role" {
             u8,
             (try ledger_schema(initial_schemas, "codemode")).description,
         );
-        try testing.expect(std.mem.startsWith(u8, full, description.PREFERENCE_HEAD));
-        try testing.expect(std.mem.find(u8, full, description.TS_LINE) != null);
+        try testing.expect(std.mem.startsWith(u8, full, description.INTRO));
         try testing.expect(std.mem.find(u8, full, description.PROJECT_HEAD) == null);
-        const first_newline = std.mem.findScalar(u8, full, '\n') orelse
-            return error.MissingPreferenceLine;
         const expected_count = project.session.tools().schemas().len;
         var stable: [2]?[]const u8 = @splat(null);
         for ([_]bool{ true, false, true, false }) |enabled| {
@@ -5323,19 +5105,16 @@ test "reference: settings file refreshes the prepared catalog for each role" {
             try testing.expectEqual(enabled, preferred);
             project.session.set_preferred(preferred);
             const system = try ReferenceSystem.read(&project);
-            try testing.expectEqual(0, std.mem.count(u8, system, description.PREFERENCE_HEAD));
+            try testing.expectEqual(0, std.mem.count(u8, system, description.INTRO));
             const schemas = native_agent.schemas_for(project.session.tools().schemas(), .all);
             try testing.expectEqual(expected_count, schemas.len);
             const cm = try ledger_schema(schemas, "codemode");
-            try testing.expectEqualStrings(
-                if (enabled) full else full[first_newline + 1 ..],
-                cm.description,
-            );
+            try testing.expectEqualStrings(full, cm.description);
             try testing.expectEqualStrings(AgentTool.SCHEMA, cm.schema);
             const delegates = std.mem.find(
                 u8,
                 cm.description,
-                "Isolate edits in subagent.code{}",
+                "\nDelegation: ",
             ) != null;
             try testing.expectEqual(form != .subagent, delegates);
             for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine| {
@@ -5351,8 +5130,8 @@ test "reference: settings file refreshes the prepared catalog for each role" {
                 const is_cm = std.mem.eql(u8, schema.name, "codemode");
                 const is_bash = std.mem.eql(u8, schema.name, "bash");
                 try testing.expectEqual(
-                    @intFromBool(enabled and is_cm),
-                    std.mem.count(u8, schema.description, description.PREFERENCE_HEAD),
+                    @intFromBool(is_cm),
+                    std.mem.count(u8, schema.description, description.INTRO),
                 );
                 try testing.expectEqual(
                     @intFromBool(enabled and is_bash),

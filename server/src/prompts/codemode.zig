@@ -3,21 +3,6 @@
 
 const std = @import("std");
 
-/// The preference head, first when the setting `codemode_preferred` is on (or absent).
-const PREFERENCE_START = "Prefer codemode over ";
-const PREFERENCE_END = " and single calls for 2+ reads or searches, " ++
-    "loops, output filtering and any ;, && or | chain. ";
-const BATCH_START =
-    "Use one codemode script for reads, searches and lookups needed for the next decision, " ++
-    "including follow-ups you can select in Lua; prefer it to ";
-const BATCH_END = " for loops, output filtering and any ;, && or | chain. ";
-pub const PREFERENCE_HEAD = PREFERENCE_START ++ "bash" ++ PREFERENCE_END;
-pub const PREFERENCE_BATCH = BATCH_START ++ "bash" ++ BATCH_END;
-pub const PREFERENCE_POWERSHELL = PREFERENCE_START ++ "powershell" ++ PREFERENCE_END;
-pub const PREFERENCE_BATCH_POWERSHELL = BATCH_START ++ "powershell" ++ BATCH_END;
-/// Left out of the preference head when codemode is the only tool sent.
-pub const DIRECT_CLAUSE = "Direct calls stay for one isolated operation or a project script; ";
-pub const PREFERENCE_TAIL = "ymir_* tools run only in codemode.";
 /// The end of bash's description while the preference is on, after a space: the choice is made
 /// where bash is picked.
 pub const BASH_PREFERENCE = "One command or project script; chains of grep, sed, cat, ls or git " ++
@@ -41,30 +26,9 @@ const HEAD_CALLS_POST =
     "r.failures, r.leaks, r.log) are for decisions in the script.\n" ++
     "  Call globals directly";
 pub const HEAD_CALLS = HEAD_CALLS_PRE ++ "edit{}, write{}, " ++ HEAD_CALLS_POST;
-pub const HEAD_CALLS_RO = HEAD_CALLS_PRE ++ HEAD_CALLS_POST;
-/// Lean head up to the call-order clause (`PromptVariant.lean`).
-const HEAD_CALLS_LEAN_PRE =
-    "Bounded Lua 5.4 over Ymir bare globals (native permissions apply; completed effects are " ++
-    "not rolled back).\n" ++
-    "Calls: call built-ins as bare globals (read{}, ";
-const HEAD_CALLS_LEAN_POST =
-    "grep{}, query{}, git{}, run{}, http{}, help(), continue{}, " ++
-    "mcp.<server>.<tool>{}). read{} and run{} return text-printable tables with fields " ++
-    "(read: path,first,last,total,lines,text or items for symbol/outline/region; run: " ++
-    "ok,exit,state,text,tail,ms,job). Wrong fields list valid ones. help(\"topic\"), " ++
-    "signature(name), contract(name): live docs.\n" ++
-    "  tests{packages?, names?, seconds?} -> r; text(r.text) prints counts/failures/leaks; " ++
-    "fields (r.ok, r.passed, r.ran, r.cached, r.failed, r.failures, r.leaks, r.log) drive " ++
-    "branching.\n" ++
-    "  Call globals directly";
-pub const HEAD_CALLS_LEAN = HEAD_CALLS_LEAN_PRE ++ "edit{}, write{}, " ++ HEAD_CALLS_LEAN_POST;
-pub const HEAD_CALLS_RO_LEAN = HEAD_CALLS_LEAN_PRE ++ HEAD_CALLS_LEAN_POST;
 /// The call-order clause of the head without the `order` piece.
 pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited " ++
     "only when the code uses it.";
-/// The `order` piece: the explicit call order, in place of `ORDER_FROM`.
-pub const ORDER = ". Script order: reads (query, read, grep, git, db) " ++
-    "may start early; edits, run, checks, tests, http and MCP wait and stop after an error.";
 
 /// The head from the failures paragraph to the exploration lines.
 const HEAD_FAILURES_TOP =
@@ -91,13 +55,6 @@ const WHEN_RW =
     "  verify -> check{paths={p}} while editing; narrow tests{names={...}} at most once after " ++
     "the last edit (skip for docs/copy)\n" ++
     "  a script stopped -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
-/// The same for read-only roles.
-const WHEN_RO =
-    "Rule: name the exact spot (path, lines, symbol, qid); the tool infers the rest.\n" ++
-    "When -> tool (why):\n" ++
-    WHEN_READS ++
-    "  history of a line or symbol -> query{from=\"blame\"|\"symbol_history\"|\"git_churn\"}\n" ++
-    "  verify a claim -> local r = check{paths={p}}; text(r), or tests{names={...}}\n";
 const WHEN_READS =
     "  you know the files -> read{paths={...}} whole, in one script (one round trip)\n" ++
     "  you know a name -> query{from=\"symbols\"|\"refs\"|\"callers\"} (AST rows, no noise)\n" ++
@@ -138,66 +95,6 @@ const QUERY_LINE =
     "continue=r.qid, from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
 pub const HEAD_FAILURES =
     HEAD_FAILURES_TOP ++ WHEN_RW ++ FILES_READ ++ FILES_WRITE ++ QUERY_LINE;
-pub const HEAD_FAILURES_RO = HEAD_FAILURES_TOP ++ WHEN_RO ++ FILES_READ ++ ".\n" ++ QUERY_LINE;
-/// Lean failures, intent table, files, and hot query tables (`PromptVariant.lean`).
-const HEAD_FAILURES_LEAN_TOP =
-    "\n" ++
-    "Failures: syntax errors run no code; pcall catches errors, not effects; catch " ++
-    "read-only misses with pcall. Unchecked run{} failures stop before the next effect " ++
-    "(check r.ok/r.exit/r.state or pass expect=\"any\"). check{}/tests{} return failures " ++
-    "without raising: inspect before acting.\n" ++
-    "CRITICAL: never replay writes that already ran. MUST: patch a stopped script with " ++
-    "resume{run=\"rN\", ...}; resume a paused wait with continue{run=\"rN\"} alone.\n" ++
-    "Output: text()/print()/return prints; a silent script echoes the last call. " ++
-    "check{paths?={...}} -> {ok,report,items,text}: emit r.text, not only r.ok. " ++
-    "Keep failures/logs; never repeat effects for output.\n\n";
-const WHEN_LEAN_READS =
-    "  known files -> read{paths={...}} whole in one script (400 lines/file; read{path} 800)\n" ++
-    "  known symbol -> read{path, symbol=\"name\"|symbols={...}} or " ++
-    "query{from=\"symbols\"|\"refs\"|\"callers\"}\n" ++
-    "  text search -> grep{pattern, body=true} (hits + whole definitions)\n";
-const WHEN_LEAN_RW =
-    "When -> tool:\n" ++
-    WHEN_LEAN_READS ++
-    "  edit read lines -> edit{path, lines={a,b}, replace=...} | line=N, before|after=... | " ++
-    "edits={{lines={a,b}, replace=...}, ...}\n" ++
-    "  multi-file edit -> edit{glob|paths|qid, steps={...}, expect=N}; write{path, content}\n" ++
-    "  git -> git{} / git.<verb>{} (add, commit, push, status, diff, log, ...) " ++
-    "(not git in run{})\n" ++
-    "  verify -> check{paths={p}} while editing; narrow tests{} once at end (skip docs/copy)\n" ++
-    "  stopped script -> resume{run=\"rN\", ...} (applied writes stay applied)\n";
-const WHEN_LEAN_RO =
-    "When -> tool:\n" ++
-    WHEN_LEAN_READS ++
-    "  git / history -> git{} / git.<verb>{}, query{from=\"blame\"|\"commits\"} " ++
-    "(not git in run{})\n" ++
-    "  verify -> local r = check{paths={p}}; text(r); tests{names={...}}\n";
-const FILES_LEAN_READ =
-    "  Files: MUST: batch every read the next step needs in one script; use lines={a,b} " ++
-    "only past 800 lines. read{path, lines?, whole?, json?, jsonl?, tail?, match?, region?, " ++
-    "symbol?, symbols?, outline?, paths?, qid?}; unchanged re-reads return only new lines";
-const FILES_LEAN_WRITE =
-    ". MUST: after reading, edit by position (inclusive lines from read{}; validated before " ++
-    "write). edits={...} applies disjoint ranges bottom-up (highest lines first, same " ++
-    "snapshot). write{}, formatters (zig fmt), and file-modifying run{} invalidate prior " ++
-    "read{} snapshots: re-read (read{path, lines={a,b}}) before edit{}, or pass " ++
-    "seen=\"lint\"|true (e.g. edit{path=p, lines={a,b}, replace=..., seen=true}) for fresh " ++
-    "check/lint/diff lines (current disk lines, no remap). After edit/check without " ++
-    "re-reading, only lines before earlier edits keep original numbers; re-read " ++
-    "changed/later lines or pass seen=\"check\"|true. Never guess unread lines.\n";
-const QUERY_LEAN =
-    "  Query: query{from=..., path?, paths?, glob?, where?, select?, agg?, group?, order?, " ++
-    "limit?} -> {rows,count,more,qid,text}. Filter ops: where={col=val|{ne|contains|like|" ++
-    "prefix|suffix|gt|gte|lt|lte|one_of|[\"in\"]|not_in|between|null|[\"not\"]=...}}. " ++
-    "Tables: files (kind=\"dir\", depth=1), symbols, refs, callers, commits, blame; " ++
-    "Ymir: sessions, runs, events, messages, mail, plans, steps, backlog, decisions (of=); " ++
-    "SQLite: db=\"session\"|\"project\"|\"ymir\"|\"<file.db>\" (from=\"sqlite_master\" lists " ++
-    "tables). " ++
-    "Pipe/page: from|paths|continue=r.qid; help(\"query\") / contract(\"query\")";
-pub const HEAD_FAILURES_LEAN =
-    HEAD_FAILURES_LEAN_TOP ++ WHEN_LEAN_RW ++ FILES_LEAN_READ ++ FILES_LEAN_WRITE ++ QUERY_LEAN;
-pub const HEAD_FAILURES_RO_LEAN =
-    HEAD_FAILURES_LEAN_TOP ++ WHEN_LEAN_RO ++ FILES_LEAN_READ ++ ".\n" ++ QUERY_LEAN;
 /// Appended to the Query line only when the agent can delegate (`subagent.code`).
 pub const SCOUT_CLONE_HANDOFF =
     "; handoff: subagent.code{task=..., accept={\"<check>\"}, query={{clone=r.qid}}}";
@@ -314,167 +211,16 @@ const HELPERS_RW =
     "(build cache folders only, never other files), " ++
     "check, claim (parallel lanes only), search, stacks, wait_for, procs, changes, " ++
     "me(), parent(), siblings(), transcript{id, last?, grep?}.";
-const HELPERS_RO =
-    "Helpers (\"-> a, b\": multi-return): query, grep, read, run, git, " ++
-    "http, help, continue, resume, pick, lines(path), stat, disk, " ++
-    "disk_free, check, search, stacks, wait_for, procs, changes, " ++
-    "me(), parent(), siblings(), transcript{id, last?, grep?}.";
 pub const HEAD_SEARCH =
     SEARCH_PRE ++ "read/edit" ++ SEARCH_POST ++ COMBOS_WRITE_1 ++ COMBOS_MID ++
     COMBOS_WRITE_2 ++ SHELL_AND_LUA_PRE ++ BULK_LINE ++ LUA_BLOCK ++ HELPERS_RW;
-pub const HEAD_SEARCH_RO =
-    SEARCH_PRE ++ "read" ++ SEARCH_POST ++ COMBOS_MID ++
-    SHELL_AND_LUA_PRE ++ LUA_BLOCK ++ HELPERS_RO;
-/// Lean search, forge, run/Lua note, and 3 high-value combos (`PromptVariant.lean`).
-const SEARCH_LEAN_PRE =
-    "  Search & Forge: grep{pattern?|patterns?, path?, glob?, ext?, regex?, literal?, " ++
-    "count?, limit?, depth?, context?, expand?, body?} -> {rows,paths,qid,total,text} " ++
-    "(pipes to ";
-const SEARCH_LEAN_POST =
-    " via paths=r.qid; context/expand/body return text, no qid). " ++
-    "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / " ++
-    "git.<verb>{dir?, flags?, ...} (status, diff, log, show, add, commit, push, pull, fetch, " ++
-    "switch, branch, stash, restore, reset; git.log{limit=N}, signature(\"git\")); " ++
-    "query{db=\"session\"|\"project\"|\"ymir\"|\"app.db\", " ++
-    "schema=true|sql=...} (raw SQLite; call schema=true before writing SQL, never guess " ++
-    "table/column names; prefer query{from=...} for Ymir state); " ++
-    "lessons{}; lesson{}; skill{load|select|drop|deselect=\"name\"}.\n" ++
-    "  Run & Lua: run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
-    "{ok,exit,state,text,tail,ms,job} stays ONLY for builds, tests, and project scripts; " ++
-    "MUST: use codemode built-ins and Lua 5.4 instead of shelling out in run{} " ++
-    "(read{}/grep{}/query{}/edit{}/git{}/git.<verb>{}, never " ++
-    "cat/sed/rg/find/ls/jq/git or inline python/node/ruby/perl, blocked). " ++
-    "http{...}; mcp.<server>.<tool>{...}; resume{run?=\"rN\", edit?, " ++
-    "lines?|line?, replace?}. " ++
-    "Lua: .. and table.concat join numbers/booleans/results directly (never tostring(); " ++
-    "nil in .. gives [err#N]); results always have non-nil text/tail and rows/paths/lines/items " ++
-    "(no `or \"\"`/`or {}`, pass r directly to text(r) or ..); " ++
-    "[=[...]=] ([==[...]==] if text holds ]=] or [=[; avoid [[...]] around ]]), " ++
-    "fmt(\"%s %d %v\", ...), re.* (RE2), string.* (Lua patterns), " ++
-    "lines(path), s:lines(), json.encode/decode, pick(), store()/load(); no io/os/require; " ++
-    "help(\"topic\") for more.\n\n" ++
-    "Combos:\n";
-const COMBOS_LEAN_RW =
-    "Batch read + edit + check: text(read{paths={\"src/a.c\",\"src/b.c\"}}); " ++
-    "edit{path=\"src/a.c\",lines={10,14},replace=\"...\"}; " ++
-    "text(check{paths={\"src/a.c\"}})\n" ++
-    "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
-    "text(read{paths=g.qid})\n" ++
-    "Multi-file refactor: text(edit{glob=\"src/**/*.c\",steps={{find=[=[\\bold\\b]=]," ++
-    "with=\"new\",regex=true,kinds={\"code\"}}},expect=3})";
-const COMBOS_LEAN_RO =
-    "Batch read: text(read{paths={\"src/a.c\",\"src/b.c\"}})\n" ++
-    "Grep->read: local g=grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}; " ++
-    "text(read{paths=g.qid})\n" ++
-    "Pipeline: local s=query{from=\"symbols\",path=\"src\",where={name=\"send\"}}; " ++
-    "text(query{from=s.qid,to=\"callers\",callee=\"send\"})";
-pub const HEAD_SEARCH_LEAN =
-    SEARCH_LEAN_PRE ++ "read/edit" ++ SEARCH_LEAN_POST ++ COMBOS_LEAN_RW;
-pub const HEAD_SEARCH_RO_LEAN =
-    SEARCH_LEAN_PRE ++ "read" ++ SEARCH_LEAN_POST ++ COMBOS_LEAN_RO;
-/// The head with every optional line and the parallel-calls clause.
+/// The older full head: models no longer read it; the golden tests run its published examples.
 pub const DESC_HEAD =
     HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ SCOUT_CLONE_HANDOFF ++ ".\n" ++
     TS_LINE ++ HEAD_SEARCH;
 
-/// Delegation block shared prefix for main and orchestrators.
-const DELEGATE_TOP =
-    "\nIsolate edits in subagent.code{} (managed worktree; no manual git worktree add).\n" ++
-    "GitHub auto-hydration: subagent.fix{issue=\"#N\"}, subagent.fix{pr=\"#N\"}, or " ++
-    "subagent.code{fix=\"#N\"} auto-hydrate issue/PR details, checks, comments.\n" ++
-    "Review: subagent.review{of=\"<finished_child_id>\", task=...} (finished child id, " ++
-    "never self).\n" ++
-    "Handoff: pass query={{clone=r.qid}} OR name target paths in task (no query/query_skip " ++
-    "needed; query_skip=\"<why>\" ONLY without checkout source). ";
-/// Main session delegation block (async `workflow.start{}`).
-pub const DELEGATE =
-    DELEGATE_TOP ++
-    "Multi-step/fan-out: workflow.start{name=\"<saved-or-native>\", args={...}} or " ++
-    "workflow.start{code=[=[...]=], args={...}}.\n" ++
-    "CRITICAL: never poll subagents; their ends arrive as pushed mail. Wait only when " ++
-    "blocked or asked.";
-/// Orchestrator delegation block (`workflow.run{}`).
-pub const DELEGATE_ORCHESTRATOR =
-    DELEGATE_TOP ++
-    "Multi-step/fan-out: workflow.run{name=\"<saved-or-native>\", args={...}} or " ++
-    "workflow.run{code=[=[...]=], args={...}}.\n" ++
-    "CRITICAL: never poll subagents; their ends arrive as pushed mail. Wait only when " ++
-    "blocked or asked.";
-/// Tail for main sessions (never `done{}`, never `msg{to?=parent}`, never `workflow.run`).
-pub const TAIL =
-    "\n" ++
-    "Coordination (implicit run/plan/step): " ++
-    "subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=}|summarize{of=}|" ++
-    "specialist{name=} -> {run,role,text}; " ++
-    "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
-    "workflow.start|resume|patch (signature(\"workflow\")).\n" ++
-    "msg{to=\"<child_id>\",text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.status{}, ask_user.
-    ;
-/// Tail for main sessions without subagent delegation in their catalog.
-pub const MAIN_RESTRICTED_TAIL =
-    "\n" ++
-    "Coordination (implicit run/plan/step): " ++
-    "wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
-    ;
-/// Tail for orchestrator sessions (`workflow.run`, `msg{to?=parent}`, `done{}` once).
-pub const ORCHESTRATOR_TAIL =
-    "\n" ++
-    "Coordination (implicit run/plan/step/parent): " ++
-    "subagent.code|fix|investigate|design|docs|review{of?=}|eval{of=}|summarize{of=}|" ++
-    "specialist{name=} -> {run,role,text}; " ++
-    "subagent.list|status{id}|msg|cancel{id}|wait{ids}|handoff{id}|cleanup.\n" ++
-    "workflow.run|resume|patch (signature(\"workflow\")).\n" ++
-    "MUST end work with done{status=\"pass\", summary=\"...\"} (or \"issues\"|\"blocked\"; " ++
-    "host fills checks, red_green, git, not_checked).\n" ++
-    "msg{to?=parent,text,call?,reply?,urgent?} (ended child: resumes); wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; agent.status{}, ask_user.
-    ;
-/// The single `done{}` clause included in subagent descriptions when `options.report == true`.
-pub const REPORT_HELPER =
-    "MUST end work with done{status=\"pass\", summary=\"...\"} " ++
-    "(or \"issues\"|\"blocked\"; host fills checks, red_green, git, not_checked).";
-/// Tail for subagents when `options.report == true` (`done{}` appears once).
-pub const SUBAGENT_TAIL_REPORT =
-    "\n" ++
-    "Coordination (implicit run/plan/step/parent): " ++
-    REPORT_HELPER ++ " " ++
-    "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
-    ;
-/// Tail for subagents when `options.report == false`.
-pub const SUBAGENT_TAIL =
-    "\n" ++
-    "Coordination (implicit run/plan/step/parent): " ++
-    "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
-    ;
-/// Tail for read-only oracle sessions (never `done{}`, never write tools).
-pub const ORACLE_TAIL =
-    "\n" ++
-    "Coordination (implicit run/plan/step/parent): " ++
-    "msg{to?=parent,text,call?,reply?,urgent?}; wait{mail=true}. " ++
-    \\Reads: query{from="steps"|"runs"|"mail"|...}; ask_user.
-    ;
 /// The head of the project's own lines (`.ymir/notes.json`, key `codemode`).
 pub const PROJECT_HEAD = "\nShell to codemode in this project:";
-
-/// The `expect` piece, before the other outcome lines.
-pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or " ++
-    "\"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run " ++
-    "before the next call with effects; reads still run. A read that raises stops only the " ++
-    "calls with effects after it and the statements that use its value: the other reads " ++
-    "still run. Any other uncaught error stops the whole script. Give a read that can miss " ++
-    "expect=\"any\". expect=\"fail\" or \"any\" gives a raising call's error as its value. A " ++
-    "call with always=true runs even after a stop (a restore).";
-
-pub const EXPECT_LEAN =
-    "Outcomes: expect=\"ok\"|\"fail\"|\"any\" and always=true control error stops " ++
-    "(help(\"expect\")).";
-
-pub const TPL = "One call: verify, and in the same script read the failing lines if it fails: " ++
-    "local r=tests{...}; if not r.ok then <read the failure ranges with lines={a,b}> end";
 
 pub const DATA_POINTER = "\nAs data (fields, required ones, return modes): contract(\"{s}\").";
 /// A copy-paste call of the tools models call most, by bare name. In a run of an agent
@@ -591,8 +337,8 @@ pub const WORKFLOW_GUIDE =
     \\return w.runs[1].result .. "; " .. w.runs[2].result
     ;
 
-/// Direct variant (`PromptVariant.direct`): compact intro, fill-in-the-blank turn-saving
-/// recipes, Core 7 signatures, 1-line JIT discovery pointer, and compact role tails.
+/// The codemode description: compact intro, fill-in-the-blank turn-saving recipes, Core 7
+/// signatures, 1-line JIT discovery pointer, and compact role tails.
 pub const DIRECT_INTRO =
     "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; " ++
     "emit via text()/print()/return).\n" ++

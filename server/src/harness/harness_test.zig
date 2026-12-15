@@ -4479,236 +4479,6 @@ fn write_fake_zig(fixture: *Fixture, script_body: []const u8) !void {
     try f.setPermissions(io, .fromMode(0o755));
 }
 
-fn parse_log_path(text: []const u8) ?[]const u8 {
-    const marker = "; log ";
-    const start = (std.mem.find(u8, text, marker) orelse return null) + marker.len;
-    const rest = text[start..];
-    const end = std.mem.find(u8, rest, " (") orelse return null;
-    return rest[0..end];
-}
-
-test "bash: a failed build puts the first error lines and their notes before the tail" {
-    try skip_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    fixture.harness.prompt_variant = .shell_result;
-
-    try write_fake_zig(
-        &fixture,
-        "#!/bin/sh\n" ++
-            "cat <<'EOF' >&2\n" ++
-            "ui/ymui/kit/menu.zig:412:17: error: expected type 'u32', found 'usize'\n" ++
-            "    const x: u32 = len;\n" ++
-            "                   ^~~\n" ++
-            "ui/ymui/kit/menu.zig:412:17: note: unsigned 64-bit int cannot represent " ++
-            "all possible unsigned 32-bit values\n" ++
-            "ui/ymui/kit/menu.zig:455:9: error: unused local constant\n" ++
-            "FAIL kit: Menu type-ahead\n" ++
-            "Build Summary: 0/2 steps succeeded; 1 failed\n" ++
-            "tail-summary-noise-line\n" ++
-            "EOF\n" ++
-            "exit 1\n",
-    );
-    const res = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build test"}
-    );
-    errdefer std.debug.print("got:\n{s}\n", .{res.text});
-    try testing.expect(res.failed);
-    try testing.expect(std.mem.startsWith(u8, res.text, "exit 1, "));
-    try testing.expect(std.mem.find(u8, res.text, "; 2 errors, 1 test failed; log ") != null);
-    const expected_body =
-        "ui/ymui/kit/menu.zig:412:17: error: expected type 'u32', found 'usize'\n" ++
-        "  note: unsigned 64-bit int cannot represent all possible unsigned 32-bit values\n" ++
-        "ui/ymui/kit/menu.zig:455:9: error: unused local constant\n" ++
-        "FAIL kit: Menu type-ahead\n";
-    try testing.expect(std.mem.endsWith(u8, res.text, expected_body));
-    try testing.expect(std.mem.find(u8, res.text, "tail-summary-noise-line") == null);
-    try testing.expect(std.mem.find(u8, res.text, "Build Summary:") == null);
-
-    // Finished background job also starts with the failure block.
-    const started = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build test","background":true}
-    );
-    try testing.expect(!started.failed);
-    const sd = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        started.details_json,
-        .{},
-    );
-    defer sd.deinit();
-    const job_id = sd.value.object.get("job").?.string;
-    const wait_args = try fixture.arena_state.allocator().print(
-        "{{\"job\":\"{s}\",\"wait\":10}}",
-        .{job_id},
-    );
-    const ended = fixture.bash(wait_args);
-    errdefer std.debug.print("job got:\n{s}\n", .{ended.text});
-    try testing.expect(std.mem.startsWith(u8, ended.text, "exit 1, "));
-    try testing.expect(std.mem.find(u8, ended.text, "; 2 errors, 1 test failed; log ") != null);
-    try testing.expect(std.mem.endsWith(u8, ended.text, expected_body));
-    try testing.expect(std.mem.find(u8, ended.text, "tail-summary-noise-line") == null);
-}
-
-test "bash: a failed build keeps the whole output and names the log" {
-    try skip_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    fixture.harness.prompt_variant = .shell_result;
-
-    try write_fake_zig(
-        &fixture,
-        "#!/bin/sh\n" ++
-            "echo 'small-stdout-header'\n" ++
-            "echo 'src/a.zig:10:5: error: undeclared identifier' >&2\n" ++
-            "echo 'src/a.zig:10:5: note: declared nowhere' >&2\n" ++
-            "echo 'Build Summary: 0/1 steps succeeded; 1 failed' >&2\n" ++
-            "exit 1\n",
-    );
-    const res = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build check"}
-    );
-    errdefer std.debug.print("got:\n{s}\n", .{res.text});
-    try testing.expect(res.failed);
-    const log_path = parse_log_path(res.text) orelse return error.MissingLogPath;
-    try testing.expect(log_path.len > 0);
-    const details = try std.json.parseFromSlice(
-        std.json.Value,
-        testing.allocator,
-        res.details_json,
-        .{},
-    );
-    defer details.deinit();
-    try testing.expectEqualStrings(log_path, details.value.object.get("spill").?.string);
-
-    const saved = try Io.Dir.cwd().readFileAlloc(
-        testing.io,
-        log_path,
-        fixture.arena_state.allocator(),
-        .limited(64 * 1024),
-    );
-    try testing.expect(std.mem.find(u8, saved, "small-stdout-header") != null);
-    try testing.expect(
-        std.mem.find(u8, saved, "src/a.zig:10:5: error: undeclared identifier") != null,
-    );
-    try testing.expect(
-        std.mem.find(u8, saved, "Build Summary: 0/1 steps succeeded; 1 failed") != null,
-    );
-}
-
-test "bash: a passed command is unchanged" {
-    try skip_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-
-    fixture.harness.prompt_variant = .reference;
-    const ref_res = fixture.bash(
-        \\{"command":"printf 'hello\\nworld\\n'"}
-    );
-    fixture.harness.prompt_variant = .shell_result;
-    const sr_res = fixture.bash(
-        \\{"command":"printf 'hello\\nworld\\n'"}
-    );
-    try testing.expect(!ref_res.failed);
-    try testing.expect(!sr_res.failed);
-    try testing.expectEqualStrings(ref_res.text, sr_res.text);
-    try testing.expect(std.mem.find(u8, sr_res.text, "; log ") == null);
-    try testing.expect(std.mem.find(u8, sr_res.text, "[filtered output:") == null);
-}
-
-test "bash: a build piped to grep gets the filtered line" {
-    try skip_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    fixture.harness.prompt_variant = .shell_result;
-
-    try write_fake_zig(
-        &fixture,
-        "#!/bin/sh\n" ++
-            "echo 'src/a.zig:10:5: error: boom' >&2\n" ++
-            "echo 'other-line' >&2\n" ++
-            "exit 1\n",
-    );
-    const want_note = "[filtered output: run the build without the pipe; " ++
-        "a failure shows its first errors and keeps the log]";
-
-    const piped_grep = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build check 2>&1 | grep error"}
-    );
-    errdefer std.debug.print("grep got:\n{s}\n", .{piped_grep.text});
-    try testing.expect(std.mem.find(u8, piped_grep.text, "src/a.zig:10:5: error: boom") != null);
-    try testing.expect(std.mem.find(u8, piped_grep.text, want_note) != null);
-
-    const piped_tail = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build check 2>&1 | tail -n 1"}
-    );
-    try testing.expect(std.mem.find(u8, piped_tail.text, "other-line") != null);
-    try testing.expect(std.mem.find(u8, piped_tail.text, want_note) != null);
-
-    const piped_head = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build check 2>&1 | head -n 1"}
-    );
-    try testing.expect(std.mem.find(u8, piped_head.text, "src/a.zig:10:5: error: boom") != null);
-    try testing.expect(std.mem.find(u8, piped_head.text, want_note) != null);
-
-    // Non-heavy commands piped to grep do not get the filtered line.
-    const non_heavy = fixture.bash(
-        \\{"command":"printf 'alpha\\nbeta\\n' | grep alpha"}
-    );
-    try testing.expect(std.mem.find(u8, non_heavy.text, want_note) == null);
-
-    // Under reference, a piped build does not get the filtered line.
-    fixture.harness.prompt_variant = .reference;
-    const ref_piped = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build check 2>&1 | grep error"}
-    );
-    try testing.expect(std.mem.find(u8, ref_piped.text, want_note) == null);
-}
-
-test "bash: the variant reference gives the old text" {
-    try skip_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-
-    try write_fake_zig(
-        &fixture,
-        "#!/bin/sh\n" ++
-            "cat <<'EOF' >&2\n" ++
-            "src/a.zig:10:5: error: expected 'u32'\n" ++
-            "src/a.zig:10:5: note: found 'usize'\n" ++
-            "Build Summary: 0/1 steps succeeded; 1 failed\n" ++
-            "EOF\n" ++
-            "exit 1\n",
-    );
-
-    // Default variant is reference.
-    try testing.expectEqual(.reference, fixture.harness.prompt_variant);
-    const ref_res = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build check"}
-    );
-    errdefer std.debug.print("ref got:\n{s}\n", .{ref_res.text});
-    try testing.expect(ref_res.failed);
-    try testing.expect(!std.mem.startsWith(u8, ref_res.text, "exit 1, "));
-    try testing.expect(std.mem.find(u8, ref_res.text, "[exit 1 · ") != null);
-    try testing.expect(std.mem.find(u8, ref_res.text, "[errors: 2]") != null);
-    try testing.expect(std.mem.find(u8, ref_res.text, "Build Summary:") != null);
-    try testing.expect(std.mem.find(u8, ref_res.text, "; log ") == null);
-
-    // Under shell_result, the same command uses the new failure block.
-    fixture.harness.prompt_variant = .shell_result;
-    const sr_res = fixture.bash(
-        \\{"command":"PATH=\"$PWD:$PATH\" zig build check"}
-    );
-    try testing.expect(sr_res.failed);
-    try testing.expect(std.mem.startsWith(u8, sr_res.text, "exit 1, "));
-    try testing.expect(std.mem.find(u8, sr_res.text, "; 1 error; log ") != null);
-}
-
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 const FifoGate = struct {
@@ -4851,7 +4621,6 @@ test "bash job: one wait of 270 s gets the end of a 200 s job" {
     var fixture: Fixture = undefined;
     try fixture.init_with_clock(step_clock.clock());
     defer fixture.deinit();
-    fixture.harness.prompt_variant = .shell_result;
     const arena = fixture.arena_state.allocator();
 
     var ready = try FifoGate.create_in(arena, fixture.root, "ready", false);
@@ -4880,13 +4649,12 @@ test "bash job: one wait of 270 s gets the end of a 200 s job" {
     errdefer std.debug.print("ended:\n{s}\ndetails:\n{s}\n", .{ ended.text, ended.details_json });
     try testing.expect(!ended.failed);
     try testing.expectEqualStrings("ended", try background_detail(arena, ended, "state"));
-    try testing.expectEqualStrings("b1 exit 0, 200 s\nstarted\nfinished\n", ended.text);
+    try testing.expect(std.mem.startsWith(u8, ended.text, "started\nfinished\n"));
 
     // Another session cannot read this session's job.
     var other: Fixture = undefined;
     try other.init_at_root("/bin/bash", &.{null}, "", fixture.root);
     defer other.deinit();
-    other.harness.prompt_variant = .shell_result;
     const isolated = other.bash(wait_args);
     try testing.expect(isolated.failed);
     try testing.expect(std.mem.find(u8, isolated.text, "no background job") != null);
@@ -4898,7 +4666,6 @@ test "bash: a foreground command past the default limit goes on as a job" {
     var fixture: Fixture = undefined;
     try fixture.init_with_clock(step_clock.clock());
     defer fixture.deinit();
-    fixture.harness.prompt_variant = .shell_result;
     const arena = fixture.arena_state.allocator();
 
     var ready = try FifoGate.create_in(arena, fixture.root, "ready", true);
@@ -4938,11 +4705,9 @@ test "bash: a foreground command past the default limit goes on as a job" {
     errdefer std.debug.print("ended:\n{s}\n", .{ended.text});
     try testing.expect(!ended.failed);
     try testing.expectEqualStrings("ended", try background_detail(arena, ended, "state"));
-    try testing.expect(std.mem.startsWith(u8, ended.text, "b1 exit 0, 180 s\n"));
     try testing.expect(std.mem.find(u8, ended.text, "all done") != null);
 
-    // Under reference, a foreground command past the default limit also promotes to a job.
-    fixture.harness.prompt_variant = .reference;
+    // A second foreground command past the default limit also promotes to a job.
     var ready2 = try FifoGate.create_in(arena, fixture.root, "ready2", true);
     defer ready2.close();
     var go2 = try FifoGate.create_in(arena, fixture.root, "go2", false);
@@ -4969,13 +4734,12 @@ test "bash: a foreground command past the default limit goes on as a job" {
     try testing.expect(!ref_ended.failed);
 }
 
-test "bash: default-timeout foreground command promotes to a job under direct variant" {
+test "bash: default-timeout foreground command promotes to a job" {
     try skip_windows();
     var step_clock: StepClock = .{};
     var fixture: Fixture = undefined;
     try fixture.init_with_clock(step_clock.clock());
     defer fixture.deinit();
-    fixture.harness.prompt_variant = .direct;
     const arena = fixture.arena_state.allocator();
 
     var ready = try FifoGate.create_in(arena, fixture.root, "ready", true);
@@ -5013,7 +4777,7 @@ test "bash: default-timeout foreground command promotes to a job under direct va
     try testing.expectEqualStrings("ended", try background_detail(arena, ended, "state"));
     try testing.expect(std.mem.find(u8, ended.text, "all done") != null);
 
-    // Explicit timeout=N still hard-kills under direct variant.
+    // Explicit timeout=N still hard-kills.
     var ready2 = try FifoGate.create_in(arena, fixture.root, "ready2", true);
     defer ready2.close();
     var go2 = try FifoGate.create_in(arena, fixture.root, "go2", false);
@@ -5039,7 +4803,6 @@ test "bash: timeout=N still ends the command" {
     var fixture: Fixture = undefined;
     try fixture.init_with_clock(step_clock.clock());
     defer fixture.deinit();
-    fixture.harness.prompt_variant = .shell_result;
     const arena = fixture.arena_state.allocator();
 
     var ready = try FifoGate.create_in(arena, fixture.root, "ready", true);
@@ -5068,13 +4831,12 @@ test "bash: timeout=N still ends the command" {
     try testing.expectEqual(@as(usize, 0), shells.job_numbers(&numbers).len);
 }
 
-test "bash job: a read of a running job is one line" {
+test "bash job: a read of a running job past the wait cap names the cap" {
     try skip_windows();
     var step_clock: StepClock = .{};
     var fixture: Fixture = undefined;
     try fixture.init_with_clock(step_clock.clock());
     defer fixture.deinit();
-    fixture.harness.prompt_variant = .shell_result;
     const arena = fixture.arena_state.allocator();
 
     var ready = try FifoGate.create_in(arena, fixture.root, "ready", true);
@@ -5088,7 +4850,7 @@ test "bash job: a read of a running job is one line" {
     );
     try testing.expect(!started.failed);
 
-    // A wait past WAIT_S_MAX (300 > 270) that ends while running still produces strictly one line.
+    // A wait past WAIT_S_MAX (300 > 270) that ends while running keeps the tail and names the cap.
     step_clock.arm(&ready, &.{
         .{ .at_ns = 271 * std.time.ns_per_s },
     });
@@ -5098,34 +4860,14 @@ test "bash job: a read of a running job is one line" {
     step_clock.disarm();
     errdefer std.debug.print("running:\n{s}\ndetails:\n{s}\n", .{ running.text, running.details_json });
     try testing.expect(!running.failed);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, running.text, "\n"));
-    try testing.expectEqualStrings(
-        "b1 running 271 s, 3 lines, last: [301/340] kit: TextField caret\n",
-        running.text,
-    );
-    try testing.expect(std.mem.find(u8, running.text, "line 1") == null);
-    try testing.expect(std.mem.find(u8, running.text, "at most") == null);
-    try testing.expectEqualStrings("running", try background_detail(arena, running, "state"));
-
-    // Under reference, reading a running job keeps the tail, facts line, and cap notice (with 270 s).
-    fixture.harness.prompt_variant = .reference;
-    step_clock.set_s(0);
-    step_clock.arm(null, &.{
-        .{ .at_ns = 271 * std.time.ns_per_s },
-    });
-    const ref_running = fixture.bash(
-        \\{"job":"b1","wait":300}
-    );
-    step_clock.disarm();
-    errdefer std.debug.print("ref_running:\n{s}\n", .{ref_running.text});
-    try testing.expect(!ref_running.failed);
-    try testing.expect(std.mem.find(u8, ref_running.text, "line 1\nline 2\n") != null);
-    try testing.expect(std.mem.find(u8, ref_running.text, "[job b1 · running · ") != null);
+    try testing.expect(std.mem.find(u8, running.text, "line 1\nline 2\n") != null);
+    try testing.expect(std.mem.find(u8, running.text, "[job b1 · running · ") != null);
     try testing.expect(std.mem.find(
         u8,
-        ref_running.text,
+        running.text,
         "[a call waits at most 270 s: call run{job=\"b1\", wait=N} again]\n",
     ) != null);
+    try testing.expectEqualStrings("running", try background_detail(arena, running, "state"));
 
     // End the job cleanly.
     go.signal();

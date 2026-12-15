@@ -535,7 +535,6 @@ pub const SessionCatalog = struct {
     /// The codemode description of `options` in the agent's schemas from now on, with the
     /// tree-sitter line of the file types `tooling_block` listed against the probe now.
     pub fn describe(session: *SessionCatalog, options: description.Options) Allocator.Error!void {
-        session.harness.prompt_variant = options.variant;
         var full = options;
         full.powershell = session.harness.powershell_version() != null;
         full.tree_sitter = session.covers(.tree_sitter);
@@ -1865,45 +1864,33 @@ test "session catalog: preference and tooling changes rebuild the descriptions" 
     var lines = [_][]const u8{ &first, &second };
     try agent_tools.describe(.{ .form = .main, .tree_sitter = true, .project_lines = &lines });
     const main = try arena.dupe(u8, agent_tools.tools().schemas()[1].description);
-    try testing.expect(std.mem.startsWith(
-        u8,
-        main,
-        description.PREFERENCE_HEAD ++ description.DIRECT_CLAUSE,
-    ));
-    try testing.expect(std.mem.find(u8, main, description.DELEGATE) != null);
-    try testing.expect(std.mem.find(u8, main, description.TS_LINE) != null);
+    try testing.expect(std.mem.startsWith(u8, main, description.INTRO));
+    try testing.expect(std.mem.find(u8, main, "subagent.code") != null);
     try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
     try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);
     // The caller can release the project notes before the settings rebuild.
     @memset(&first, ' ');
     @memset(&second, ' ');
     lines = @splat("");
-    // The preference off: the next schema read drops the head and bash's line.
+    // The preference off: the next schema read drops bash's line and keeps the codemode text.
     agent_tools.set_preferred(false);
     var sent = agent_tools.tools().schemas();
     try testing.expectEqualStrings(model_tools.harness(.bash).description, sent[0].description);
-    const first_nl = std.mem.findScalar(u8, main, '\n') orelse return error.MissingPreferenceLine;
-    try testing.expectEqualStrings(main[first_nl + 1 ..], sent[1].description);
-    // On again: both come back, keeping the owned project lines.
+    try testing.expectEqualStrings(main, sent[1].description);
+    // On again: bash's line comes back, keeping the owned project lines.
     agent_tools.set_preferred(true);
     sent = agent_tools.tools().schemas();
     const bash = comptime model_tools.harness(.bash).description;
     try testing.expectEqualStrings(bash ++ " " ++ description.BASH_PREFERENCE, sent[0].description);
     try testing.expectEqualStrings(main, sent[1].description);
-    // The tooling: no grammar covers a type now.
+    // The tooling and the tools mode codemode keep the same codemode text.
     try agent_tools.retool(false);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.find(u8, sent[1].description, description.TS_LINE) == null);
-    // The tools mode codemode: the head leaves out the direct-call clause; all brings it back.
+    try testing.expectEqualStrings(main, sent[1].description);
     agent_tools.set_tools_only(true);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++
-        description.PREFERENCE_TAIL ++ "\n"));
-    try testing.expect(std.mem.find(u8, sent[1].description, description.DIRECT_CLAUSE) == null);
+    try testing.expectEqualStrings(main, sent[1].description);
     agent_tools.set_tools_only(false);
-    sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++
-        description.DIRECT_CLAUSE));
 }
 
 test "session catalog: every native tool is a fields tool; another tool is not" {

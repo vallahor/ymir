@@ -1,4 +1,4 @@
-//! Failure-line extraction shared by `bash` (`shell_result` variant) and `steps{}` lane rows.
+//! Failure-line extraction for `steps{}` lane rows and check reports.
 //! Extracts the first compiler `error:` lines with their attached `note:` lines, followed by
 //! failed test names, bounded at `FAILURE_LINES_MAX` lines.
 

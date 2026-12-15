@@ -159,25 +159,6 @@ pub const OFF_ON = [_][]const u8{ "off", "on" };
 pub const GRAMMAR_OFFER_VALUES = [_][]const u8{ "ask", "never" };
 /// The tags of `stream.Mode` (codemode/stream.zig; layers.zig checks that they agree).
 pub const CODEMODE_STREAM_VALUES = [_][]const u8{ "on", "reads", "off" };
-pub const PromptVariant = enum(u8) {
-    reference,
-    batch_reads,
-    ready_edit,
-    exact_anchor,
-    scout_at_search,
-    shell_pairs,
-    check_in_edit_call,
-    guide_single_read,
-    shell_result,
-    lean,
-    direct,
-};
-const PROMPT_VARIANT_VALUES = values: {
-    const variants = std.enums.values(PromptVariant);
-    var names: [variants.len][]const u8 = undefined;
-    for (variants, &names) |variant, *name| name.* = @tagName(variant);
-    break :values names;
-};
 /// The keys of `verb_models`: the start verbs, and `default` for the fields a verb does not set.
 pub const VerbModelKey = enum {
     default,
@@ -300,7 +281,6 @@ pub const Key = enum(u8) {
     languages,
     test_parsers,
     test_reuse,
-    prompt_variant,
     auto_download,
     grammar_offer,
     search,
@@ -563,14 +543,6 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .test_parsers = .{ .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers " ++
             "in Lua by format name, over the bundled ones; null removes a name. Only the " ++
             "global layer may name a .lua file." },
-        .prompt_variant = .{
-            .kind = .choice,
-            .choices = &PROMPT_VARIANT_VALUES,
-            .default = "\"direct\"",
-            .layers = NO_SESSION,
-            .effect = "Select the prompt variant for a new session. " ++
-                "Direct is the default; lean and reference keep older prompt text.",
-        },
         .test_reuse = .{
             .kind = .choice,
             .choices = &ON_OFF,

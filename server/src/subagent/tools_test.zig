@@ -3046,7 +3046,7 @@ fn expect_prompt_role_line(row: run_module.Run, expected_line: []const u8) !void
     const process_mod = @import("../runner/process.zig");
     const prompt_mod = @import("../agent/prompt.zig");
     const prompt_role = process_mod.prompt_role_of(row, false);
-    const head = prompt_mod.head_of_variant(prompt_role, .{}, .reference);
+    const head = prompt_mod.head_of(prompt_role, .{});
     try testing.expect(std.mem.find(u8, head, expected_line) != null);
 }
 
@@ -4201,7 +4201,7 @@ test "orch-verbs eval: subagent.eval fills defaults, target result, and skips sc
     try testing.expect(!eval_run.worktree);
     try testing.expectEqualStrings(subagent_id, eval_run.of);
     try testing.expectEqualStrings("", eval_run.scout_seed);
-    try expect_prompt_role_line(eval_run.*, "Role: evaluator.");
+    try expect_prompt_role_line(eval_run.*, "Role: eval.");
     try testing.expect(std.mem.find(u8, eval_run.task, "Goal: Build widget") != null);
     try testing.expect(std.mem.find(u8, eval_run.task, "Target result (code):") != null);
     try testing.expect(std.mem.find(u8, eval_run.task, "abc12345") != null);
