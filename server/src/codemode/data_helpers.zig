@@ -1,0 +1,882 @@
+//! Data helpers of codemode scripts: filter, map, flat_map, pick, count, uniq, group_by, sort_by,
+//! keys and split. Each one is a pure built-in that makes a new value and never changes its
+//! input, so a script shapes rows for a TOON table without a loop of its own.
+//!
+//! Shared rules:
+//! - A nil list (or nil text) is an empty input: the result is `{}` or 0, so a pipeline of helpers
+//!   does not fail on a missing field. Any other value that is not a table is an argument error.
+//! - A result list is dense: a nil element or a nil result of a callback is not stored.
+//! - A callback is called as `fn(item, i)` with the 1-based index of the item in the input.
+//! - A field is read as `item[key]` does (with `__index`); an item that is not a table has no
+//!   field. A match pattern `{k = v, ...}` matches a table item when each `item[k]` is raw-equal
+//!   to `v`.
+//! - A list of more than `ITEMS_MAX` items is an error, on input and on output.
+const std = @import("std");
+const assert = std.debug.assert;
+const value = @import("../lua/value.zig");
+const eval = @import("../lua/eval.zig");
+const lib = @import("../lua/lib.zig");
+const meta = @import("../lua/meta.zig");
+const table_meta = @import("../lua/table_meta.zig");
+const string_pattern = @import("../lua/string_pattern.zig");
+
+const Eval = eval.Eval;
+const Value = value.Value;
+const FuncId = value.FuncId;
+const TableId = value.TableId;
+const NIL = value.NIL;
+const arg = lib.arg;
+
+pub const Error = value.Error;
+
+/// The most items one helper reads from a list or puts in a result.
+pub const ITEMS_MAX: i64 = 262144;
+/// The most matches `count` counts in a text.
+pub const MATCHES_MAX: i64 = 1048576;
+/// The most keys of a match pattern or of a key list of `pick`.
+pub const KEYS_MAX: u32 = 256;
+
+pub const HELPER_NAMES = [_][]const u8{
+    "filter", "map",      "flat_map", "pick", "count",
+    "uniq",   "group_by", "sort_by",  "keys", "split",
+};
+
+const BUILTINS = [_]value.Builtin{
+    lib_filter, lib_map,      lib_flat_map, lib_pick, lib_count,
+    lib_uniq,   lib_group_by, lib_sort_by,  lib_keys, lib_split,
+};
+
+comptime {
+    assert(HELPER_NAMES.len == BUILTINS.len);
+}
+
+/// The characters that make a Lua pattern more than a literal text.
+const PATTERN_MAGIC = "^$()%.[]*+-?";
+
+/// Sets the helpers as globals of `ev`.
+pub fn register(ev: *Eval) Error!void {
+    for (HELPER_NAMES, BUILTINS) |name, builtin| try lib.set_fn(ev, ev.globals, name, builtin);
+}
+
+// ---- arguments
+
+const List = struct { t: TableId, n: i64 };
+
+fn too_many(ev: *Eval, name: []const u8, n: i64) Error {
+    @branchHint(.cold);
+    const msg = try ev.arena.print(
+        "{s}: {d} items, over the {d} one call takes; do the work in parts",
+        .{ name, n, ITEMS_MAX },
+    );
+    return eval.throw_at_caller(ev, msg);
+}
+
+/// The list argument i with its length; null for nil.
+fn list_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!?List {
+    const v = arg(args, i);
+    switch (v.kind) {
+        .nil => return null,
+        .table => {},
+        else => return lib.type_error(ev, args, i, name, "table"),
+    }
+    const n = try table_meta.tlen(ev, v.u.t);
+    if (n < 0) return lib.arg_error(ev, i, name, "negative length");
+    if (n > ITEMS_MAX) return too_many(ev, name, n);
+    return .{ .t = v.u.t, .n = n };
+}
+
+/// How a helper gets a value from an item: the item, a field of it, or a callback's result.
+const Selector = union(enum) { identity, key: Value, func: Value };
+
+fn selector_arg(
+    ev: *Eval,
+    args: []const Value,
+    i: usize,
+    name: []const u8,
+    optional: bool,
+) Error!Selector {
+    const v = arg(args, i);
+    switch (v.kind) {
+        .string, .int => return .{ .key = v },
+        .function => return .{ .func = v },
+        .nil => if (optional) return .identity,
+        else => {},
+    }
+    return lib.type_error(ev, args, i, name, "string, integer, or function");
+}
+
+fn call_item(ev: *Eval, func: Value, item: Value, index: i64) Error!Value {
+    const pair = [2]Value{ item, value.int_value(index) };
+    const results = try eval.call_value(ev, func, &pair);
+    return if (results.len > 0) results[0] else NIL;
+}
+
+fn select(ev: *Eval, selector: Selector, item: Value, index: i64) Error!Value {
+    switch (selector) {
+        .identity => return item,
+        .key => |key| {
+            if (item.kind != .table) return NIL;
+            return eval.index_value(ev, item, key, null);
+        },
+        .func => |func| return call_item(ev, func, item, index),
+    }
+}
+
+/// Which items a helper keeps: all, the ones a match pattern matches, or a callback's choice.
+const Predicate = union(enum) { all, pattern: TableId, func: Value };
+
+fn predicate_arg(
+    ev: *Eval,
+    args: []const Value,
+    i: usize,
+    name: []const u8,
+    optional: bool,
+) Error!Predicate {
+    const v = arg(args, i);
+    switch (v.kind) {
+        .table => return .{ .pattern = v.u.t },
+        .function => return .{ .func = v },
+        .nil => if (optional) return .all,
+        else => {},
+    }
+    return lib.type_error(ev, args, i, name, "table or function");
+}
+
+fn pattern_matches(ev: *Eval, pattern: TableId, item: Value) Error!bool {
+    if (item.kind != .table) return false;
+    var key = NIL;
+    for (0..KEYS_MAX + 1) |_| {
+        const entry = value.table_next(&ev.o, pattern, key) orelse
+            return eval.throw_at_caller(ev, "the match pattern changed during the call");
+        if (entry.k.kind == .nil) return true;
+        const got = try eval.index_value(ev, item, entry.k, null);
+        if (!value.raw_equal(&ev.o, got, entry.v)) return false;
+        key = entry.k;
+    }
+    const msg = try ev.arena.print("the match pattern has over {d} keys", .{KEYS_MAX});
+    return eval.throw_at_caller(ev, msg);
+}
+
+fn matches(ev: *Eval, predicate: Predicate, item: Value, index: i64) Error!bool {
+    switch (predicate) {
+        .all => return true,
+        .pattern => |pattern| return pattern_matches(ev, pattern, item),
+        .func => |func| return value.truthy(try call_item(ev, func, item, index)),
+    }
+}
+
+// ---- results
+
+/// A result list and its length.
+const Out = struct { t: TableId, n: i64 = 0 };
+
+fn new_out(ev: *Eval) Error!Out {
+    return .{ .t = try value.new_table(&ev.o, ev.arena, 0, .array) };
+}
+
+/// Appends v; a nil is not stored, so the list stays dense.
+fn push(ev: *Eval, out: *Out, name: []const u8, v: Value) Error!void {
+    if (v.kind == .nil) return;
+    if (out.n >= ITEMS_MAX) return too_many(ev, name, out.n + 1);
+    out.n += 1;
+    try value.raw_set(&ev.o, ev.arena, out.t, value.int_value(out.n), v);
+}
+
+fn ret_out(ev: *Eval, out: Out) []const Value {
+    return lib.ret1(ev, value.table_value(out.t));
+}
+
+fn is_nan(v: Value) bool {
+    return v.kind == .float and std.math.isNan(v.u.f);
+}
+
+// ---- filter, map, flat_map
+
+/// filter(list, pred): the items a callback accepts or a match pattern matches.
+fn lib_filter(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "filter";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, name);
+    const predicate = try predicate_arg(ev, args, 1, name, false);
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        if (try matches(ev, predicate, item, i)) try push(ev, &out, name, item);
+    }
+    return ret_out(ev, out);
+}
+
+/// map(list, key_or_fn): `item[key]` or `fn(item, i)` of each item; a nil is left out.
+fn lib_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "map";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, name);
+    const selector = try selector_arg(ev, args, 1, name, false);
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        try push(ev, &out, name, try select(ev, selector, item, i));
+    }
+    return ret_out(ev, out);
+}
+
+/// True when t has one or more entries.
+fn has_entries(ev: *const Eval, t: TableId) bool {
+    const entry = value.table_next(&ev.o, t, NIL) orelse return false;
+    return entry.k.kind != .nil;
+}
+
+/// flat_map(list, key_or_fn): as map, with each list result spliced in. A table with no item 1
+/// that has fields is one object and is appended whole; an empty table adds nothing.
+fn lib_flat_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "flat_map";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, name);
+    const selector = try selector_arg(ev, args, 1, name, false);
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        const sub = try select(ev, selector, item, i);
+        if (sub.kind != .table) {
+            try push(ev, &out, name, sub);
+            continue;
+        }
+        const sub_n = try table_meta.tlen(ev, sub.u.t);
+        if (sub_n > ITEMS_MAX) return too_many(ev, name, sub_n);
+        if (sub_n == 0) {
+            if (has_entries(ev, sub.u.t)) try push(ev, &out, name, sub);
+            continue;
+        }
+        var j: i64 = 1;
+        while (j <= sub_n) : (j += 1) {
+            try eval.tick(ev, 0);
+            try push(ev, &out, name, try table_meta.tget(ev, sub.u.t, j));
+        }
+    }
+    return ret_out(ev, out);
+}
+
+// ---- pick
+
+/// The string keys of the key list argument i, in the run arena.
+fn key_list_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error![]const Value {
+    const t = try lib.check_table(ev, args, i, name);
+    const n = try table_meta.tlen(ev, t);
+    if (n < 0) return lib.arg_error(ev, i, name, "negative length");
+    if (n > KEYS_MAX) {
+        const msg = try ev.arena.print("{s}: {d} keys, over the {d} one call takes", .{
+            name, n, KEYS_MAX,
+        });
+        return eval.throw_at_caller(ev, msg);
+    }
+    const keys = try ev.arena.alloc(Value, @intCast(n));
+    for (keys, 1..) |*key, k| {
+        key.* = try table_meta.tget(ev, t, @intCast(k));
+        if (key.kind != .string) {
+            const msg = try ev.arena.print(
+                "{s}: key {d} of the key list is a {s}; the keys are strings",
+                .{ name, k, value.type_name(key.*) },
+            );
+            return eval.throw_at_caller(ev, msg);
+        }
+    }
+    return keys;
+}
+
+/// A new object with the fields of item that keys names and item has.
+fn project(ev: *Eval, item: Value, keys: []const Value) Error!Value {
+    assert(item.kind == .table);
+    const t = try value.new_table(&ev.o, ev.arena, 0, .object);
+    for (keys) |key| {
+        const v = try eval.index_value(ev, item, key, null);
+        if (v.kind != .nil) try value.raw_set(&ev.o, ev.arena, t, key, v);
+    }
+    return value.table_value(t);
+}
+
+/// pick(rows_or_object, {"k1", "k2"}): the rows (or the one object) with only the named fields.
+/// The first argument is a list of rows when it has an item 1 or is a list result (of a helper
+/// or of JSON); else it is one object. A row that is not a table is left out.
+fn lib_pick(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "pick";
+    try eval.check_stop(ev, 0);
+    const source = arg(args, 0);
+    switch (source.kind) {
+        .nil, .table => {},
+        else => return lib.type_error(ev, args, 0, name, "table"),
+    }
+    const keys = try key_list_arg(ev, args, 1, name);
+    var out = try new_out(ev);
+    if (source.kind == .nil) return ret_out(ev, out);
+    const first = try table_meta.tget(ev, source.u.t, 1);
+    const tagged_list = ev.o.tables.items(.meta)[@backingInt(source.u.t)] == .array;
+    if (first.kind == .nil and !tagged_list) return lib.ret1(ev, try project(ev, source, keys));
+    const n = try table_meta.tlen(ev, source.u.t);
+    if (n > ITEMS_MAX) return too_many(ev, name, n);
+    var i: i64 = 1;
+    while (i <= n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, source.u.t, i);
+        if (item.kind == .table) try push(ev, &out, name, try project(ev, item, keys));
+    }
+    return ret_out(ev, out);
+}
+
+// ---- count
+
+fn too_many_matches(ev: *Eval) Error {
+    @branchHint(.cold);
+    const msg = try ev.arena.print(
+        "count: over {d} matches, the most one call counts; count parts of the text",
+        .{MATCHES_MAX},
+    );
+    return eval.throw_at_caller(ev, msg);
+}
+
+/// The matches of the Lua pattern (argument 2) in text, not overlapping. A pattern with no magic
+/// character is counted as literal text; any other one is counted by string.gsub, which also
+/// reports a pattern error.
+fn count_text(ev: *Eval, args: []const Value, text: Value, f: FuncId) Error!i64 {
+    assert(text.kind == .string);
+    const pattern = arg(args, 1);
+    if (pattern.kind != .string) return lib.type_error(ev, args, 1, "count", "string");
+    const needle = value.as_str(&ev.o, pattern);
+    if (needle.len > 0 and std.mem.findAny(u8, needle, PATTERN_MAGIC) == null) {
+        const haystack = value.as_str(&ev.o, text);
+        var n: i64 = 0;
+        var at: usize = 0;
+        while (std.mem.findPos(u8, haystack, at, needle)) |hit| {
+            if (n >= MATCHES_MAX) return too_many_matches(ev);
+            n += 1;
+            at = hit + needle.len;
+        }
+        return n;
+    }
+    const empty = try value.str_copy(&ev.o, ev.arena, "");
+    const gsub_args = [4]Value{ text, pattern, empty, value.int_value(MATCHES_MAX + 1) };
+    const results = try string_pattern.lib_gsub(ev, &gsub_args, f);
+    assert(results.len == 2);
+    assert(results[1].kind == .int);
+    const n = results[1].u.i;
+    if (n > MATCHES_MAX) return too_many_matches(ev);
+    return n;
+}
+
+/// The entries of t; more than `ITEMS_MAX` is an error.
+fn count_entries(ev: *Eval, t: TableId) Error!i64 {
+    var n: i64 = 0;
+    var key = NIL;
+    while (n <= ITEMS_MAX) : (n += 1) {
+        try eval.tick(ev, 0);
+        const entry = value.table_next(&ev.o, t, key) orelse return n;
+        if (entry.k.kind == .nil) return n;
+        key = entry.k;
+    }
+    return too_many(ev, "count", n);
+}
+
+fn count_table(ev: *Eval, args: []const Value, t: TableId) Error!i64 {
+    const predicate = try predicate_arg(ev, args, 1, "count", true);
+    const n = try table_meta.tlen(ev, t);
+    if (predicate == .all) return if (n > 0) n else count_entries(ev, t);
+    if (n > ITEMS_MAX) return too_many(ev, "count", n);
+    var hits: i64 = 0;
+    var i: i64 = 1;
+    while (i <= n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, t, i);
+        if (try matches(ev, predicate, item, i)) hits += 1;
+    }
+    return hits;
+}
+
+/// count(text, pattern): the matches of a Lua pattern. count(t): `#t`, or the entries of a table
+/// with no item 1. count(list, pred): the items filter(list, pred) keeps. count(nil): 0.
+fn lib_count(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    const name = "count";
+    try eval.check_stop(ev, 0);
+    const target = try string_pattern.as_text(ev, arg(args, 0));
+    const n: i64 = switch (target.kind) {
+        .nil => 0,
+        .string => try count_text(ev, args, target, f),
+        .table => try count_table(ev, args, target.u.t),
+        else => return lib.type_error(ev, args, 0, name, "string or table"),
+    };
+    return lib.ret1(ev, value.int_value(n));
+}
+
+// ---- uniq, group_by
+
+/// uniq(list, key_or_fn?): the first item of each distinct value (or `item[key]`, or
+/// `fn(item, i)`), in the order of the input. An item with a nil or NaN key is left out.
+fn lib_uniq(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "uniq";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, name);
+    const selector = try selector_arg(ev, args, 1, name, true);
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    const seen = try value.new_table(&ev.o, ev.arena, 0, .none);
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        const key = try select(ev, selector, item, i);
+        if (key.kind == .nil or is_nan(key)) continue;
+        if (value.raw_get(&ev.o, seen, key).kind != .nil) continue;
+        try value.raw_set(&ev.o, ev.arena, seen, key, value.TRUE);
+        try push(ev, &out, name, item);
+    }
+    return ret_out(ev, out);
+}
+
+/// group_by(list, key_or_fn): an object from each group key to the list of its items; the groups
+/// are in the order of their first item. Each group key is a string, so the result is a JSON
+/// object: a string key is kept, a number key is its text ("7", "1.5"), a boolean key is
+/// "true" or "false", an item with a nil or NaN key is left out, any other key is an error.
+fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "group_by";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, name);
+    const selector = try selector_arg(ev, args, 1, name, false);
+    const groups = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const l = list orelse return lib.ret1(ev, value.table_value(groups));
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        if (item.kind == .nil) continue;
+        var key = try select(ev, selector, item, i);
+        switch (key.kind) {
+            .nil => continue,
+            .string => {},
+            .int => key = try meta.tostring_value(ev, key),
+            .float => {
+                if (is_nan(key)) continue;
+                key = try meta.tostring_value(ev, key);
+            },
+            .bool => key = try value.str_copy(&ev.o, ev.arena, if (key.u.b) "true" else "false"),
+            else => {
+                const msg = try ev.arena.print(
+                    "group_by: the group key of item {d} is a {s}; use a string or a number",
+                    .{ i, value.type_name(key) },
+                );
+                return eval.throw_at_caller(ev, msg);
+            },
+        }
+        var group = value.raw_get(&ev.o, groups, key);
+        if (group.kind == .nil) {
+            group = value.table_value(try value.new_table(&ev.o, ev.arena, 0, .array));
+            try value.raw_set(&ev.o, ev.arena, groups, key, group);
+        }
+        const at = value.raw_len(&ev.o, group.u.t) + 1;
+        try value.raw_set(&ev.o, ev.arena, group.u.t, value.int_value(at), item);
+    }
+    return lib.ret1(ev, value.table_value(groups));
+}
+
+// ---- sort_by, keys
+
+/// The order of the kinds of sort keys: numbers, strings, false then true, any other value (in
+/// the order of the input), and nil last in both directions.
+const KeyClass = enum(u8) { number, string, boolean, other, nil };
+
+fn key_class(v: Value) KeyClass {
+    return switch (v.kind) {
+        .nil => .nil,
+        .int => .number,
+        // NaN has no place among the numbers
+        .float => if (std.math.isNan(v.u.f)) .other else .number,
+        .string => .string,
+        .bool => .boolean,
+        else => .other,
+    };
+}
+
+const Entry = struct { key: Value, item: Value, class: KeyClass };
+
+/// The sort order. The objects pointer lives for one sort, during which no string is made.
+const Order = struct { o: *const value.Objects, desc: bool };
+
+fn entry_less(order: Order, a: Entry, b: Entry) bool {
+    if (a.class != b.class) {
+        if (a.class == .nil or b.class == .nil) return b.class == .nil;
+        const less = @backingInt(a.class) < @backingInt(b.class);
+        return if (order.desc) !less else less;
+    }
+    const x = if (order.desc) b.key else a.key;
+    const y = if (order.desc) a.key else b.key;
+    return switch (a.class) {
+        .number => value.lt_num(x, y),
+        .string => std.mem.order(u8, value.as_str(order.o, x), value.as_str(order.o, y)) == .lt,
+        .boolean => !x.u.b and y.u.b,
+        .other, .nil => false,
+    };
+}
+
+/// sort_by(list, key_or_fn?, desc?): a new list in the order of `item[key]`, `fn(item, i)` or
+/// the item itself; `list` stays as it is. Numbers come before strings, a nil key is last, and
+/// items with equal keys keep the order of the input.
+fn lib_sort_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "sort_by";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, name);
+    const selector = try selector_arg(ev, args, 1, name, true);
+    const desc = value.truthy(arg(args, 2));
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    var entries: std.ArrayList(Entry) = .empty;
+    try entries.ensureTotalCapacity(ev.arena, @intCast(l.n));
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        if (item.kind == .nil) continue;
+        const key = try select(ev, selector, item, i);
+        entries.appendAssumeCapacity(.{ .key = key, .item = item, .class = key_class(key) });
+    }
+    std.sort.block(Entry, entries.items, Order{ .o = &ev.o, .desc = desc }, entry_less);
+    for (entries.items) |entry| try push(ev, &out, name, entry.item);
+    return ret_out(ev, out);
+}
+
+/// keys(t): the keys of t, numbers in rising order, then strings in byte order, then any other
+/// key in the table's order.
+fn lib_keys(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "keys";
+    try eval.check_stop(ev, 0);
+    const source = arg(args, 0);
+    var out = try new_out(ev);
+    switch (source.kind) {
+        .nil => return ret_out(ev, out),
+        .table => {},
+        else => return lib.type_error(ev, args, 0, name, "table"),
+    }
+    var entries: std.ArrayList(Entry) = .empty;
+    var key = NIL;
+    while (true) {
+        try eval.tick(ev, 0);
+        const entry = value.table_next(&ev.o, source.u.t, key) orelse break;
+        if (entry.k.kind == .nil) break;
+        key = entry.k;
+        if (entries.items.len >= ITEMS_MAX) {
+            return too_many(ev, name, @intCast(entries.items.len + 1));
+        }
+        try entries.append(ev.arena, .{ .key = key, .item = key, .class = key_class(key) });
+    }
+    std.sort.block(Entry, entries.items, Order{ .o = &ev.o, .desc = false }, entry_less);
+    for (entries.items) |entry| try push(ev, &out, name, entry.item);
+    return ret_out(ev, out);
+}
+
+// ---- split
+
+/// split(text, sep?): the parts of text between each literal `sep` (default "\n"). Two
+/// separators in a row, or one at an end, give an empty part; text with no separator is one part.
+fn lib_split(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "split";
+    try eval.check_stop(ev, 0);
+    const text = try string_pattern.as_text(ev, arg(args, 0));
+    const sep = arg(args, 1);
+    var out = try new_out(ev);
+    switch (text.kind) {
+        .nil, .string => {},
+        else => return lib.type_error(ev, args, 0, name, "string"),
+    }
+    switch (sep.kind) {
+        .nil, .string => {},
+        else => return lib.type_error(ev, args, 1, name, "string"),
+    }
+    if (sep.kind == .string and sep.n == 0) return eval.throw_at_caller(
+        ev,
+        "split: the separator is empty; give one or more characters (the default is \"\\n\")",
+    );
+    if (text.kind == .nil) return ret_out(ev, out);
+    var at: usize = 0;
+    // Bounded by ITEMS_MAX: the part after it throws.
+    while (true) {
+        try eval.tick(ev, 0);
+        // read again each time: a new string can move the byte store
+        const bytes = value.as_str(&ev.o, text);
+        const needle = if (sep.kind == .string) value.as_str(&ev.o, sep) else "\n";
+        const hit = std.mem.findPos(u8, bytes, at, needle);
+        const end = hit orelse bytes.len;
+        if (out.n >= ITEMS_MAX) return too_many(ev, name, out.n + 1);
+        try push(ev, &out, name, try value.str_copy(&ev.o, ev.arena, bytes[at..end]));
+        if (hit == null) break;
+        at = end + needle.len;
+    }
+    return ret_out(ev, out);
+}
+
+// ---- tests
+
+const testing = std.testing;
+const engine = @import("../lua/engine.zig");
+const host = @import("../lua/host.zig");
+
+/// Runs script with the helpers set and compares all its output (text, results and the error).
+fn expect_output(script: []const u8, expected: []const u8) !void {
+    const gpa = testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var writer_host: host.WriterHost = .{
+        .text = &out.writer,
+        .console = &out.writer,
+        .err = &out.writer,
+    };
+    _ = try engine.run(gpa, writer_host.host(), script, .{ .setup = register });
+    try testing.expectEqualStrings(expected, out.written());
+}
+
+test "data helpers: register sets each name as a global function" {
+    inline for (HELPER_NAMES) |name| {
+        try expect_output("print(type(" ++ name ++ "))", "function\n");
+    }
+}
+
+test "data helpers: the tool call pipeline gives a TOON table" {
+    try expect_output(
+        \\local rows = {
+        \\  {role = "user", content = "hi"},
+        \\  {role = "assistant", content = {
+        \\    {type = "text", text = "ok"},
+        \\    {type = "toolCall", name = "codemode", code = "a\nb\nc"}}},
+        \\  {role = "assistant", content = {{type = "toolCall", name = "read", code = "x"}}},
+        \\  {role = "toolResult", content = {{type = "toolCall", name = "no", code = ""}}},
+        \\}
+        \\local calls = filter(flat_map(filter(rows, {role = "assistant"}), "content"),
+        \\  {type = "toolCall"})
+        \\print(map(calls, function(c, i)
+        \\  return {n = i, tool = c.name, lines = count(c.code, "\n") + 1}
+        \\end))
+        \\print(pick(calls, {"name", "type", "absent"}))
+    ,
+        \\[2]{lines,n,tool}:
+        \\  3,1,codemode
+        \\  1,2,read
+        \\[2]{name,type}:
+        \\  codemode,toolCall
+        \\  read,toolCall
+        \\
+    );
+}
+
+test "data helpers: filter, map and flat_map" {
+    try expect_output(
+        \\local list = {5, 6, 7, 8}
+        \\print(table.concat(filter(list, function(v, i) return v % 2 == 0 and i > 2 end), ","))
+        \\local rows = {{k = "a", v = 1}, "text", {k = "b"}, {k = "a", v = 3}}
+        \\print(#filter(rows, {k = "a"}), #filter(rows, {k = "a", v = 3}), #filter(rows, {}))
+        \\print(table.concat(map(rows, "v"), ","))
+        \\print(table.concat(map(rows, function(r, i) if i ~= 2 then return r.k .. i end end), ","))
+        \\local nested = {{t = {1, 2}}, {t = "s"}, {}, {t = {}}, {t = {x = 1}}, {t = {3}}}
+        \\local flat = flat_map(nested, "t")
+        \\print(#flat, flat[1], flat[2], flat[3], flat[4].x, flat[5])
+        \\print(table.concat(flat_map({1, 2}, function(v) return {v, v * 10} end), ","))
+        \\print(#list, #rows)
+    ,
+        \\8
+        \\2 1 3
+        \\1,3
+        \\a1,b3,a4
+        \\5 1 2 s 1 3
+        \\1,10,2,20
+        \\4 4
+        \\
+    );
+}
+
+test "data helpers: pick and count" {
+    try expect_output(
+        \\local one = pick({a = 1, b = 2, c = 3}, {"a", "c", "z"})
+        \\print(one.a, one.b, one.c, count(one))
+        \\local rows = pick({{a = 1, b = 2}, 7, {b = 3}}, {"a"})
+        \\print(#rows, rows[1].a, rows[1].b, count(rows[2]))
+        \\print(#pick(filter({}, {a = 1}), {"a"}))
+        \\print(count("a\nb\nc", "\n"), count("aXbXXc", "X"), count("a1b22c333", "%d+"))
+        \\print(count("abc", ""), count("", "x"), count("a.b.c", "%."))
+        \\local list = {{ok = true}, {ok = false}, {ok = true}, 4}
+        \\print(count(list), count({x = 1, y = 2}), count({}), count(nil))
+        \\print(count(list, {ok = true}), count(list, function(v, i) return i > 1 end))
+    ,
+        \\1 nil 3 2
+        \\2 1 nil 0
+        \\0
+        \\2 3 3
+        \\4 0 2
+        \\4 2 0 0
+        \\2 3
+        \\
+    );
+}
+
+test "data helpers: uniq and group_by" {
+    try expect_output(
+        \\print(table.concat(uniq({3, "a", 3, 1.5, "a", 1.5, 3.0, true, true}), ","))
+        \\local rows = {{k = "b", n = 1}, {k = "a", n = 2}, {k = "b", n = 3}, {n = 4},
+        \\  {k = 7, n = 5}}
+        \\print(table.concat(map(uniq(rows, "k"), "n"), ","))
+        \\print(table.concat(map(uniq(rows, function(r) return r.n % 2 end), "n"), ","))
+        \\local groups = group_by(rows, "k")
+        \\print(table.concat(keys(groups), ","))
+        \\print(table.concat(map(groups.b, "n"), ","), #groups.a, groups["7"][1].n, groups[7])
+        \\local by_fn = group_by(rows, function(r) return r.n > 2 end)
+        \\print(#by_fn["true"], #by_fn["false"], #rows)
+        \\print(group_by({{code = 200}, {code = 1.5}, {code = 200}}, "code"))
+    ,
+        \\3,a,1.5,true
+        \\1,2,5
+        \\1,2
+        \\7,a,b
+        \\1,3 1 5 nil
+        \\3 2 5
+        \\{"1.5":[{"code":1.5}],"200":[{"code":200},{"code":200}]}
+        \\
+    );
+}
+
+test "data helpers: sort_by, keys and split" {
+    try expect_output(
+        \\local rows = {{k = "b", n = 2}, {k = "a", n = 10}, {n = 0}, {k = "c", n = 2.5},
+        \\  {k = "a", n = 2}}
+        \\print(table.concat(map(sort_by(rows, "n"), "n"), ","))
+        \\print(table.concat(map(sort_by(rows, "n", true), "n"), ","))
+        \\print(table.concat(map(sort_by(rows, "k"), "n"), ","))
+        \\print(table.concat(map(sort_by(rows, "k", true), "n"), ","))
+        \\print(table.concat(map(sort_by(rows, function(r) return -r.n end), "n"), ","))
+        \\print(table.concat(map(rows, "n"), ","))
+        \\print(table.concat(sort_by({3, "b", 1, "a", 2}), ","))
+        \\print(table.concat(keys({b = 1, [10] = 1, a = 1, [2] = 1, "x"}), ","))
+        \\print(table.concat(split("a\nb\n\nc"), "|"), #split("a\n"), #split(""))
+        \\print(table.concat(split("a, b, c", ", "), "|"), table.concat(split("a.b", "."), "|"))
+    ,
+        \\0,2,2,2.5,10
+        \\10,2.5,2,2,0
+        \\10,2,2,2.5,0
+        \\2.5,2,10,2,0
+        \\10,2.5,2,2,0
+        \\2,10,0,2.5,2
+        \\1,2,3,a,b
+        \\1,2,10,a,b
+        \\a|b||c 2 1
+        \\a|b|c a|b
+        \\
+    );
+}
+
+test "data helpers: nil inputs give empty results" {
+    try expect_output(
+        \\print(#filter(nil, {}), #map(nil, "k"), #flat_map(nil, "k"), #pick(nil, {"k"}))
+        \\print(count(nil), #uniq(nil), count(group_by(nil, "k")), #sort_by(nil, "k"))
+        \\print(#keys(nil), #split(nil), #keys({}), #sort_by({}))
+    ,
+        \\0 0 0 0
+        \\0 0 0 0
+        \\0 0 0 0
+        \\
+    );
+}
+
+test "data helpers: argument errors" {
+    const prefix = "false [string \"codemode\"]:1: ";
+    const cases = [_]struct { script: []const u8, message: []const u8 }{
+        .{
+            .script = "print(pcall(filter, 'x', {}))",
+            .message = "bad argument #1 to 'filter' (table expected, got string)",
+        },
+        .{
+            .script = "print(pcall(filter, {}))",
+            .message = "bad argument #2 to 'filter' (table or function expected, got no value)",
+        },
+        .{
+            .script = "print(pcall(map, {}, true))",
+            .message = "bad argument #2 to 'map' (string, integer, or function expected, " ++
+                "got boolean)",
+        },
+        .{
+            .script = "print(pcall(sort_by, setmetatable({}, {__len = function() return -1 end})))",
+            .message = "bad argument #1 to 'sort_by' (negative length)",
+        },
+        .{
+            .script = "print(pcall(pick, {}, " ++
+                "setmetatable({}, {__len = function() return -1 end})))",
+            .message = "bad argument #2 to 'pick' (negative length)",
+        },
+        .{
+            .script = "print(pcall(pick, {}, 'k'))",
+            .message = "bad argument #2 to 'pick' (table expected, got string)",
+        },
+        .{
+            .script = "print(pcall(pick, {}, {1}))",
+            .message = "pick: key 1 of the key list is a number; the keys are strings",
+        },
+        .{
+            .script = "print(pcall(count, 'abc'))",
+            .message = "bad argument #2 to 'count' (string expected, got no value)",
+        },
+        .{
+            .script = "print(pcall(count, 5))",
+            .message = "bad argument #1 to 'count' (string or table expected, got number)",
+        },
+        .{
+            .script = "print(pcall(group_by, {{k = {}}}, 'k'))",
+            .message = "group_by: the group key of item 1 is a table; use a string or a number",
+        },
+        .{
+            .script = "print(pcall(split, 'a', ''))",
+            .message = "split: the separator is empty; give one or more characters " ++
+                "(the default is \"\\n\")",
+        },
+        .{
+            .script = "print(pcall(split, string.rep('\\n', 262144)))",
+            .message = "split: 262145 items, over the 262144 one call takes; " ++
+                "do the work in parts",
+        },
+        .{
+            .script = "print(pcall(keys, 'x'))",
+            .message = "bad argument #1 to 'keys' (table expected, got string)",
+        },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        const expected = try std.mem.print(&buffer, "{s}{s}\n", .{ prefix, case.message });
+        try expect_output(case.script, expected);
+    }
+}
+
+test "data helpers: a list with __len and __index is read through its metatable" {
+    try expect_output(
+        \\local list = setmetatable({}, {
+        \\  __len = function() return 3 end,
+        \\  __index = function(t, i) return i * 10 end})
+        \\print(table.concat(sort_by(list, nil, true), ","))
+        \\local names = setmetatable({}, {
+        \\  __len = function() return 1 end,
+        \\  __index = function() return "a" end})
+        \\local one = pick({a = 1, b = 2}, names)
+        \\print(one.a, one.b)
+    ,
+        \\30,20,10
+        \\1 nil
+        \\
+    );
+}
