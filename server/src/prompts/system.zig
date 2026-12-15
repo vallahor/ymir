@@ -102,10 +102,12 @@ pub const PROMPT_HEAD_READ_LEAN = GUARDRAILS_HEAD ++ GUARD_TOOLING_READ_LEAN ++ 
 
 const DIRECT_INTRO =
     "Understand the goal, make the minimal surgical change, and verify in minimal turns.\n" ++
-    "Use codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}, stat{}, procs{}, " ++
-    "disk_free{}, tests{}) and write loops, parsing, or timing (run{}.ms) directly in Lua " ++
-    "instead of run{} (no git/cat/sed/rg/find/ls/ps/df/jq/sleep or inline py/pl/node/rb); " ++
-    "load non-core topics via help{load=\"...\"} in 1st call.\n\n" ++
+    "MUST: use codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}, http{}, " ++
+    "stat{}, procs{}, disk_free{}) and Lua 5.4 for loops, parsing, and timing (run{}.ms) " ++
+    "instead of shelling out. run{} is ONLY for builds, tests, and project scripts: never " ++
+    "wrap reads, searches, listings, git, or HTTP in it (no sh -c, cat, ls, find, grep, rg, " ++
+    "sed, curl, jq, sqlite3, ps, df, sleep, or inline python/node/ruby/perl).\n" ++
+    "Load non-core topics via help{load=\"...\"} in the 1st call.\n\n" ++
     "Guardrails:\n";
 const DIRECT_GUARD_EDIT =
     "- Locate unknown paths first; edit directly with seen=true when lines are already in " ++

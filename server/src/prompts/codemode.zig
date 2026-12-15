@@ -637,8 +637,8 @@ pub const DIRECT_CORE_EDIT =
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/scripts ONLY; no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or " ++
-    "py/node/rb/pl)\n" ++
+    "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
+    "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
@@ -655,8 +655,8 @@ pub const DIRECT_CORE_RO =
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(builds/scripts ONLY; no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or " ++
-    "py/node/rb/pl)\n" ++
+    "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
+    "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`; use text(r)/`.. r`). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if text has ]=]/[=[; no [[...]] on ]]).";
