@@ -20,6 +20,9 @@ const tool_fields = @import("tool_fields.zig");
 const name_check = @import("name_check.zig");
 const catalog = @import("catalog.zig");
 const Tool = catalog.Tool;
+const subagent_module = @import("../subagent/subagent.zig");
+const route = @import("../subagent/route.zig");
+const ParentAction = @import("../prompts/coordination.zig").ParentAction;
 /// The most problems one check names; the rest are counted.
 pub const PROBLEMS_SHOWN: u32 = 8;
 
@@ -231,6 +234,55 @@ const RunField = enum {
         };
     }
 };
+
+/// The keys of `run{}` that take the command: one shell line, or a list of arguments that
+/// runs with no shell (as `argv`).
+const RunCommandKey = enum { cmd, command };
+
+const RUN_COMMAND_NEXT = "\nNext step: run{cmd=\"zig build check\"} or " ++
+    "run{argv={\"zig\", \"build\", \"check\"}}";
+
+/// The problems of the command fields of one literal `run{}` call, in the words of the run: a
+/// command that is no text and no list, two command keys, and a command list with `argv`.
+/// `lead` is the position and the name of the call.
+fn run_command_problems(
+    arena: Allocator,
+    tree: *const Ast,
+    fields: []const Field,
+    lead: []const u8,
+    problems: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    var has_cmd = false;
+    var has_command = false;
+    var has_list = false;
+    var has_argv = false;
+    for (fields) |field| {
+        if (std.meta.stringToEnum(RunField, field.key)) |run_field| switch (run_field) {
+            .argv => has_argv = true,
+            .cmd, .cwd, .dir, .env => {},
+        };
+        const key = std.meta.stringToEnum(RunCommandKey, field.key) orelse continue;
+        switch (key) {
+            .cmd => has_cmd = true,
+            .command => has_command = true,
+        }
+        const got = literal_type(tree.nodes.items(.kind)[field.value]) orelse continue;
+        switch (got) {
+            .string, .number => {},
+            .table => has_list = true,
+            .boolean => try problems.append(arena, try arena.print(
+                "{s}: {t} must be a string or a list of strings, not a boolean{s}",
+                .{ lead, key, RUN_COMMAND_NEXT },
+            )),
+        }
+    }
+    if (has_cmd and has_command) try problems.append(arena, try std.mem.concat(arena, u8, &.{
+        lead, ": pass either cmd or command, not both", RUN_COMMAND_NEXT,
+    }));
+    if (has_list and has_argv) try problems.append(arena, try std.mem.concat(arena, u8, &.{
+        lead, ": pass either cmd/command or argv, not both", RUN_COMMAND_NEXT,
+    }));
+}
 
 /// The problems of one call, each with its line prefix.
 fn call_problems(
@@ -668,7 +720,15 @@ fn tool_problems(
         );
     }
     var types: std.ArrayList([]const u8) = .empty;
+    if (is_run_alias) try run_command_problems(
+        arena,
+        tree,
+        fields,
+        try std.mem.concat(arena, u8, &.{ prefix, call_prefix, display_name }),
+        &types,
+    );
     for (fields) |field| {
+        if (is_run_alias and std.meta.stringToEnum(RunCommandKey, field.key) != null) continue;
         const got = literal_type(tree.nodes.items(.kind)[field.value]) orelse continue;
         if (schema_type(schema, field.key) orelse
             (if (is_run_alias)
@@ -676,9 +736,6 @@ fn tool_problems(
             else
                 null)) |want|
         {
-            const RunCmdKey = enum { cmd, command };
-            if (is_run_alias and got == .table and
-                std.meta.stringToEnum(RunCmdKey, field.key) != null) continue;
             if (!wrong_type(want, got)) continue;
             const article = switch (want) {
                 .integer, .array, .object => "an",
@@ -862,6 +919,68 @@ fn wrong_type(want: SchemaType, got: LiteralType) bool {
     };
 }
 
+/// The names of the `subagent.<verb>` calls, in the order of the verbs.
+const SUBAGENT_VERB_NAMES = blk: {
+    const names = @typeInfo(subagent_module.Verb).@"enum".field_names;
+    var out: [names.len][]const u8 = undefined;
+    for (names, 0..) |name, i| out[i] = name;
+    break :blk out;
+};
+
+const SUBAGENT_VERB_NEXT = "call one of these verbs; text(subagent.list{}) shows the runs.";
+
+/// A `subagent.<name>` that is no verb, with the call that does what the name says.
+const SubagentVerbMeant = enum {
+    activity,
+    brief,
+    steer,
+    send,
+    @"resume",
+    restart,
+    stop,
+    kill,
+    start,
+
+    fn fix(self: SubagentVerbMeant) []const u8 {
+        return switch (self) {
+            .activity => ParentAction.text(.activity, ParentAction.ANY_ID),
+            .brief => ParentAction.text(.brief, ParentAction.ANY_ID),
+            .steer, .send => ParentAction.text(.message, ParentAction.ANY_ID),
+            .@"resume", .restart => ParentAction.text(.@"resume", ParentAction.ANY_ID),
+            .stop, .kill => ParentAction.text(.cancel, ParentAction.ANY_ID),
+            .start => "subagent.code{task=\"...\"}",
+        };
+    }
+};
+
+/// The problem of a `subagent.<name>` call whose name is no verb: the call that is meant (or
+/// the verb the name is near), each verb, and the next step.
+fn subagent_verb_unknown(
+    arena: Allocator,
+    verb_name: []const u8,
+    lead: []const u8,
+) Allocator.Error![]const u8 {
+    const verbs = try std.mem.join(arena, ", ", &SUBAGENT_VERB_NAMES);
+    if (std.meta.stringToEnum(SubagentVerbMeant, verb_name)) |meant| {
+        return arena.print(
+            "{s}: unknown verb (did you mean {s}?); verbs: {s}\nNext step: {s}",
+            .{ lead, meant.fix(), verbs, meant.fix() },
+        );
+    }
+    const near = tool_fields.typo_of(verb_name, &SUBAGENT_VERB_NAMES, &.{}, true);
+    if (near.len > 0) {
+        return arena.print(
+            "{s}: unknown verb (did you mean subagent.{s}?); verbs: {s}\n" ++
+                "Next step: subagent.{s}{{...}}",
+            .{ lead, near, verbs, near },
+        );
+    }
+    return arena.print(
+        "{s}: unknown verb; verbs: {s}\nNext step: {s}",
+        .{ lead, verbs, SUBAGENT_VERB_NEXT },
+    );
+}
+
 const SubagentManageVerb = enum {
     list,
     status,
@@ -906,7 +1025,20 @@ fn check_namespace_verb_call(
 
     switch (ns) {
         .subagent => {
-            const verb = std.meta.stringToEnum(SubagentManageVerb, verb_name) orelse return;
+            const verb = std.meta.stringToEnum(SubagentManageVerb, verb_name) orelse {
+                // A start verb or msg: its run checks the fields.
+                if (std.meta.stringToEnum(subagent_module.Verb, verb_name) != null) return;
+                // A removed name: the name check names its replacement.
+                if (route.RemovedCall.parse_subagent_field(verb_name) != null) return;
+                if (defined.runtime_names) return;
+                const prefix = try positions.prefix(arena, line, display);
+                try problems.append(arena, try subagent_verb_unknown(
+                    arena,
+                    verb_name,
+                    try std.mem.concat(arena, u8, &.{ prefix, display }),
+                ));
+                return;
+            };
             const fields = try literal_fields(arena, tree, call) orelse return;
             if (try helper_problem(arena, tree, verb.helper(), display, fields)) |problem| {
                 const prefix = try positions.prefix(arena, line, display);
@@ -983,12 +1115,13 @@ fn check_git_verb_fields(
     if (parts.items.len == 0) return;
     const prefix = try positions.prefix(arena, line, display);
     try problems.append(arena, try arena.print(
-        "{s}{s}: {s}; fields: {s}",
+        "{s}{s}: {s}; fields: {s}\nNext step: {s}",
         .{
             prefix,
             display,
             try std.mem.join(arena, "; ", parts.items),
             try std.mem.join(arena, ", ", allowed),
+            verb.example_call(),
         },
     ));
 }
@@ -1269,6 +1402,11 @@ const BARE_TOOLS = [_]Tool{
     },
 };
 
+/// The problem text of a check that must find one.
+fn problem_of(found: ?[]const u8) error{TestUnexpectedResult}![]const u8 {
+    return found orelse error.TestUnexpectedResult;
+}
+
 fn check_bare_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]const u8 {
     try testing.expect(try parser.parse(source, .{}));
     return check(arena, &parser.ast, &BARE_TOOLS);
@@ -1322,7 +1460,8 @@ test "codemode static check: bare globals validate required fields, types, and o
         (try check_bare_source(arena, &parser, "read{path='a.zig', limit=true}")).?,
     );
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1:1: run: cmd must be a string, not a boolean",
+        "[string \"codemode\"]:1:1: run: cmd must be a string or a list of strings, not a " ++
+            "boolean" ++ RUN_COMMAND_NEXT,
         (try check_bare_source(arena, &parser, "run{cmd=true}")).?,
     );
     try testing.expectEqualStrings(
@@ -1566,9 +1705,121 @@ test "codemode static check: run accepts string array in cmd while rejecting boo
         @as(?[]const u8, null),
         try check_bare_source(arena, &parser, "run{cmd={'zig', 'build', 'check'}}"),
     );
-    try testing.expect(std.mem.find(
-        u8,
-        (try check_bare_source(arena, &parser, "run{cmd=true}")).?,
-        "run: cmd must be a string, not a boolean",
-    ) != null);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(arena, &parser, "run{command={'zig', 'build', 'check'}}"),
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: run: cmd must be a string or a list of strings, not a " ++
+            "boolean\nNext step: run{cmd=\"zig build check\"} or " ++
+            "run{argv={\"zig\", \"build\", \"check\"}}",
+        try problem_of(try check_bare_source(arena, &parser, "run{cmd=true}")),
+    );
+    // The run refuses these too; the check names them before any call runs.
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: run: pass either cmd/command or argv, not both" ++
+            RUN_COMMAND_NEXT,
+        try problem_of(try check_bare_source(arena, &parser, "run{cmd={'zig'}, argv={'build'}}")),
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: run: pass either cmd or command, not both" ++
+            RUN_COMMAND_NEXT,
+        try problem_of(try check_bare_source(arena, &parser, "run{cmd='zig', command='zig'}")),
+    );
+}
+
+test "codemode static check: an unknown subagent verb names the verbs and the call meant" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const verbs = "code, fix, investigate, design, docs, review, eval, summarize, specialist, " ++
+        "orchestrator, list, status, msg, cancel, wait, handoff, cleanup";
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: subagent.steer: unknown verb (did you mean " ++
+            "msg{to=\"...\", text=\"...\"}?); verbs: " ++ verbs ++
+            "\nNext step: msg{to=\"...\", text=\"...\"}",
+        try problem_of(try check_source(arena, &parser, "subagent.steer{id='yw_a', text='go on'}")),
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: subagent.activity: unknown verb (did you mean " ++
+            "subagent.status{id=\"...\", activity=true}?); verbs: " ++ verbs ++
+            "\nNext step: subagent.status{id=\"...\", activity=true}",
+        try problem_of(try check_source(arena, &parser, "subagent.activity{id='yw_a'}")),
+    );
+    // A name near a verb names that verb; a far name names the verbs only.
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: subagent.statsu: unknown verb (did you mean " ++
+            "subagent.status?); verbs: " ++ verbs ++ "\nNext step: subagent.status{...}",
+        try problem_of(try check_source(arena, &parser, "subagent.statsu{id='yw_a'}")),
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: subagent.zzqqxx: unknown verb; verbs: " ++ verbs ++
+            "\nNext step: " ++ SUBAGENT_VERB_NEXT,
+        try problem_of(try check_source(arena, &parser, "subagent.zzqqxx{}")),
+    );
+    // Each verb passes, and so does a table of the script's own.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(
+            arena,
+            &parser,
+            "subagent.code{task='x'} subagent.msg{to='yw_a', text='x'} subagent.list{}",
+        ),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "subagent = {steer = print} subagent.steer{id='yw_a'}"),
+    );
+}
+
+test "codemode static check: an unknown git verb field names the fields and the next step" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    try testing.expectEqualStrings(
+        try arena.print(
+            "[string \"codemode\"]:1:1: git.log: unknown field zzqqxx; fields: {s}\n" ++
+                "Next step: text(git.log{{limit=10}})",
+            .{try std.mem.join(arena, ", ", git_ops.Verb.log.allowed_fields())},
+        ),
+        try problem_of(try check_source(arena, &parser, "git.log{zzqqxx=1}")),
+    );
+}
+
+// The contract of `ParentAction`: the host tells a parent these calls, so each must be a call
+// that the check takes, with fields that the check knows.
+test "codemode static check: every parent action is a call the check takes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    for (std.enums.values(ParentAction.Tag)) |tag| {
+        const shown = try arena.print("{f}", .{ParentAction.of(tag, "yw_a")});
+        errdefer std.debug.print("parent action {t}: {s}\n", .{ tag, shown });
+        // `N` stands for a number that the parent gives.
+        const call = if (std.mem.find(u8, shown, "=N")) |at|
+            try std.mem.concat(arena, u8, &.{ shown[0..at], "=1", shown[at + 2 ..] })
+        else
+            shown;
+        try testing.expect(std.mem.endsWith(u8, call, "}"));
+        try testing.expectEqual(
+            @as(?[]const u8, null),
+            try check_bare_source(arena, &parser, call),
+        );
+        // The check reads this call: a field that is none of its fields is a problem.
+        const wrong = try std.mem.concat(arena, u8, &.{
+            call[0 .. call.len - 1], ", zzqqxx=1}",
+        });
+        const problem = (try check_bare_source(arena, &parser, wrong)) orelse
+            return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, problem, "unknown field zzqqxx") != null);
+    }
 }

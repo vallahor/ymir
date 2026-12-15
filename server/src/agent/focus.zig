@@ -27,8 +27,8 @@ tokens: std.ArrayList([]const u8) = .empty,
 dirs: std.ArrayList([]const u8) = .empty,
 /// The /tmp/<name> folders the agent made itself (its scratch, not an outside use).
 own_tmp: std.ArrayList([]const u8) = .empty,
-/// "path offset limit" of each read since the last progress or fold: the text the model
-/// still has.
+/// The path and the selectors (`read_range`) of each read since the last progress or fold:
+/// the text the model still has.
 reads: std.StringHashMapUnmanaged(void) = .empty,
 /// The read keys of the last round when one of its scripts failed: a script sent again
 /// repeats them, and they are not rereads.
@@ -320,6 +320,25 @@ const Round = struct {
     reads: std.ArrayList(Read) = .empty,
 };
 
+/// The fields of a read that choose the text it returns.
+const ReadSelector = enum {
+    offset,
+    limit,
+    whole,
+    full,
+    lines,
+    tail,
+    match,
+    match_regex,
+    outline,
+    symbol,
+    symbols,
+    region,
+    json,
+    jsonl,
+    max_bytes,
+};
+
 const Args = struct {
     value: ?std.json.ObjectMap,
 
@@ -342,11 +361,21 @@ const Args = struct {
         return if (value == .string) value.string else "";
     }
 
-    /// An integer field as text; "-": none.
-    fn number(args: Args, arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
+    /// The selectors that a read gives, each as `name=value` in the order of `ReadSelector`;
+    /// "-": none (the whole file). Two reads of one file with one different selector value
+    /// return different text, and so have different ranges.
+    fn read_range(args: Args, arena: Allocator) Allocator.Error![]const u8 {
         const object = args.value orelse return "-";
-        const value = object.get(key) orelse return "-";
-        return if (value == .integer) arena.print("{d}", .{value.integer}) else "-";
+        var out: std.ArrayList(u8) = .empty;
+        for (std.enums.values(ReadSelector)) |selector| {
+            const value = object.get(@tagName(selector)) orelse continue;
+            if (out.items.len > 0) try out.append(arena, ' ');
+            try out.print(arena, "{t}={s}", .{
+                selector,
+                try std.json.Stringify.valueAlloc(arena, value, .{}),
+            });
+        }
+        return if (out.items.len > 0) out.items else "-";
     }
 };
 
@@ -605,11 +634,8 @@ fn round_call(
         ),
         .read => {
             const args = try Args.parse(arena, args_json);
-            const key = try arena.print(
-                "{s} {s}",
-                .{ try args.number(arena, "offset"), try args.number(arena, "limit") },
-            );
-            try focus.round_read(arena, round, cwd, args.string("path"), key);
+            const range = try args.read_range(arena);
+            try focus.round_read(arena, round, cwd, args.string("path"), range);
         },
         .grep, .find, .ls => try focus.round_read(
             arena,
@@ -922,6 +948,40 @@ test "focus: an edit of a file starts its reads again" {
     try testing.expectEqual(0, t.focus.count.get(.reread));
     _ = try t.round(&.{read_a}, 0);
     try testing.expectEqual(1, t.focus.count.get(.reread));
+}
+
+test "focus: reads of other ranges of one file are not rereads; the same range again is" {
+    var t = try Fixture.init(.subagent, "Fix src/a.zig.");
+    defer t.deinit();
+    const arena = t.arena_state.allocator();
+    const selectors = [_][]const u8{
+        "\"lines\":[1,50]",
+        "\"lines\":[51,100]",
+        "\"lines\":[101,150]",
+        "\"lines\":[151,200]",
+        "\"lines\":[201,250]",
+        "\"lines\":[[1,10],[40,50]]",
+        "\"outline\":true",
+        "\"tail\":40",
+        "\"tail\":80",
+        "\"match\":\"fn init\"",
+        "\"match\":\"fn deinit\"",
+        "\"symbol\":\"init\"",
+        "\"symbols\":[\"init\",\"deinit\"]",
+    };
+    for (selectors) |selector| {
+        const args = try arena.print("{{\"path\":\"src/a.zig\",{s}}}", .{selector});
+        _ = try t.round(&.{test_call("read", args)}, 0);
+    }
+    try testing.expectEqual(0, t.focus.count.get(.reread));
+    try testing.expectEqual(0, t.drifts.items.len);
+    // The same range again is a reread, and the limit of them is a drift.
+    const again: notes.Call = test_call("read", "{\"path\":\"src/a.zig\",\"lines\":[1,50]}");
+    for (0..limit(.subagent, .reread)) |_| _ = try t.round(&.{again}, 0);
+    try testing.expectEqual(limit(.subagent, .reread), t.focus.count.get(.reread));
+    try testing.expectEqual(1, t.drifts.items.len);
+    try testing.expectEqual(Signal.reread, t.drifts.items[0].signal.?);
+    try testing.expectEqual(1, t.drifts.items[0].level);
 }
 
 test "focus: a fold forgets the reads: the first read after it is not a reread" {

@@ -13,9 +13,9 @@ friction found" is a good result: create nothing then. Propose first; change not
 user or the owner agrees.
 
 Reach: `query{}` sees your own session tree only (runs, reports, mail, plans), and `lessons{}`
-sees the whole project. A worker sees little; the main session sees the most. Files in run
-folders (`handoff.md`, `review.md`) are not in `query{}`: search them with `bash` and `grep`.
-The run folders are in the main checkout (`<repo>/.ymir/local/runs/`), not in a worktree.
+sees the whole project. A worker sees little; the main session sees the most. The handoff of a
+run and the result of a review are rows in the project db, not files in a run folder: read
+them with `query{from="reports"}` and `query{from="runs"}` (`full=true` gives the whole text).
 
 ## 1. Inventory what exists
 
@@ -45,12 +45,13 @@ text(query{from="reports", where={status="issues", summary={like="%flaky%"}},
   select={"run", "summary"}, limit=5}.text)
 ```
 
-Files of the run folders, one line per run (set `R` to the main checkout's folder):
+The handoffs and review results behind a count, one row per run (`full=true` keeps the whole
+summary; without it a long summary is cut):
 
 ```lua
-local R = "/path/to/repo/.ymir/local/runs"
-text(run{cmd="cd "..R.." && grep -l -i -E 'flaky' */handoff*.md */review*.md | "
-  .."sed 's#/.*##' | sort -u | wc -l"})
+text(query{from="reports", where={summary={like="%flaky%"}}, select={"run", "status"}}.text)
+text(query{from="reports", where={run="yw_..."}, full=true}.text)   -- one handoff, whole
+text(query{from="runs", where={id="yw_..."}, full=true}.text)       -- its name and state
 ```
 
 Reading a result:

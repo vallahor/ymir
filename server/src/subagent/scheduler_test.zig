@@ -278,7 +278,9 @@ test "subagents scheduler: a stalled run's parent gets one urgent mail" {
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expect(mails[0].urgent);
     try testing.expectEqualStrings("[ymir] subagent yw_q has said nothing for 10 min while no " ++
-        "tool runs (stalled): check on it (subagent status), steer or cancel it.", mails[0].text);
+        "tool runs (stalled): check on it (subagent.status{id=\"yw_q\"}), steer it " ++
+        "(msg{to=\"yw_q\", text=\"...\"}) or cancel it (subagent.cancel{id=\"yw_q\"}).", mails[0]
+        .text);
 }
 
 // reference: src/agent_core/subagents_test.odin:782
@@ -721,7 +723,8 @@ test "subagents scheduler: a drift sets the status; its second level tells the p
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
         try testing.expectEqualStrings("[ymir focus] subagent yw_d drifts (idle, past its " ++
-            "threshold twice): t2. Read its activity (subagent activity id=yw_d), then steer it " ++
+            "threshold twice): t2. Read its activity (subagent.status{id=\"yw_d\", " ++
+            "activity=true}), then steer it (msg{to=\"yw_d\", text=\"...\"}) " ++
             "back to one concrete deliverable and check, or one bounded finding for read-only " ++
             "work. Do not force edits or cancel solely on this heuristic.", mails[0].text);
         try testing.expect(mails[0].urgent);
@@ -753,8 +756,9 @@ test "subagents scheduler: a turn without report tells the parent its last text,
         try testing.expectEqualStrings(
             "[ymir_subagent no_report] **subagent** (runId `yw_w`) wa\n\n" ++
                 "Status: queued: report_nudge\nIts turn ended without report{}; the host asked " ++
-                "it once to call report{}. Next: wait for its end (it comes next), or steer or " ++
-                "cancel it.\n\nLast text:\nREPORT ALPHA",
+                "it once to call report{}. Next: wait for its end (it comes next), or steer it " ++
+                "(msg{to=\"yw_w\", text=\"...\"}) or cancel it (subagent.cancel{id=\"yw_w\"})." ++
+                "\n\nLast text:\nREPORT ALPHA",
             mails[0].text,
         );
     }
@@ -1519,7 +1523,7 @@ test "subagents scheduler: the parent and monitor hear only the crash that stays
         "[ymir_subagent FAILED] **subagent** (runId `yw_crash`, exit 1) (died: the agent exited " ++
             "(code 9) before finishing) · attempt 3 · cause crash\n\nIt crashed again after 2 " ++
             "automatic restart(s) (at most 2 in 10 min): it stays down. " ++
-            "Resume it (subagent resume) " ++
+            "Resume it (subagent.handoff{id=\"...\", restart=true, text=\"...\"}) " ++
             "once what kills it is fixed, or do its task another way.\n" ++
             "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
             "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++

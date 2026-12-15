@@ -7,6 +7,7 @@ const Status = @This();
 const std = @import("std");
 const run_module = @import("run.zig");
 const Run = run_module.Run;
+const ParentAction = @import("../prompts/coordination.zig").ParentAction;
 
 phase: Phase,
 reason: Reason,
@@ -247,29 +248,39 @@ pub fn write_long_check(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!
 
 /// What the parent can do now; empty: nothing, the run goes on by itself.
 pub fn next(reason: Reason) []const u8 {
+    // No caller gives an id: the status line that this text follows names the run.
+    const id = ParentAction.ANY_ID;
+    const message = comptime ParentAction.text(.message, id);
+    const cancel = comptime ParentAction.text(.cancel, id);
+    const restart = comptime ParentAction.text(.@"resume", id);
     return switch (reason) {
-        .slot => "it starts when a slot frees; subagent limit raises the tree's limit, " ++
-            "or cancel it",
+        .slot => "it starts when a slot frees; " ++ comptime ParentAction.text(.raise_limit, id) ++
+            " raises the tree's limit, or cancel it (" ++ cancel ++ ")",
         .retry_wait => "the host resumes it after a backoff; cancel it to stop",
         .report_nudge => "it was asked once to call report{}; its end comes next",
         .waiting_lock => "it waits for a claim another run holds; the holder's end or release " ++
             "frees it",
         .retrying_provider => "its runner retries the provider; steer or cancel it if this lasts",
-        .stalled => "steer it (subagent steer) or cancel it",
+        .stalled => "steer it (" ++ message ++ ") or cancel it (" ++ cancel ++ ")",
         .long_running => "its tool call runs long; the host checks its progress and tells " ++
             "you when it stops; steer or cancel it if it should not take this long",
-        .drifting => "read its activity; steer it back to its task (subagent steer) or cancel it",
+        .drifting => "read its activity (" ++ comptime ParentAction.text(.activity, id) ++
+            "); steer it back to its task (" ++ message ++ ") or cancel it (" ++ cancel ++ ")",
+        // Pinned byte for byte by a test of the runner (runner/coordination.zig): the call
+        // is `ParentAction.message`.
         .waiting_message => "a message wakes it (msg send)",
-        .paused => "resume it (subagent resume)",
+        .paused => "resume it (" ++ restart ++ ")",
         .no_report => "read its answer; resume it with text that asks for report{}, or accept " ++
             "the answer",
         .needs_user => "the user ends its cleanup (cleanup_resolve keep, retry or discard)",
-        .needs_answer => "answer its call (msg reply)",
+        .needs_answer => "answer its call (" ++ comptime ParentAction.text(.reply, id) ++ ")",
         .reported_blocked => "read its summary; remove what blocks it and resume it, or " ++
             "reassign the work",
-        .provider => "fix the provider (login, quota, network), then subagent resume",
-        .context_limit => "start a fresh subagent from brief_of{id}",
-        .step_limit => "resume it to continue (subagent resume)",
+        .provider => "fix the provider (login, quota, network), then resume it (" ++ restart ++
+            ")",
+        .context_limit => "start a fresh subagent from its brief (" ++
+            comptime ParentAction.text(.brief, id) ++ ")",
+        .step_limit => "resume it to continue (" ++ restart ++ ")",
         .limit => "read the historical error; resume it if the task still applies",
         .crash, .start, .tool, .host_restart, .other => "read its error; resume it once the " ++
             "cause is fixed, or do the task another way",
@@ -483,7 +494,8 @@ test "subagents status: the status table" {
 
 test "subagents status: the status text names the detail; next says what the parent can do" {
     try expect_text(.{ .held = .tree, .held_max = 3 }, .{}, "queued: slot (tree limit 3)", "it " ++
-        "starts when a slot frees; subagent limit raises the tree's limit, or cancel it");
+        "starts when a slot frees; subagent.handoff{limit=N} raises the tree's limit, or " ++
+        "cancel it (subagent.cancel{id=\"...\"})");
     const retried: Run = .{ .state = .running, .activity = .retry, .retry_n = 2, .retry_of = 4 };
     const retrying = "its runner retries the provider; steer or cancel it if this lasts";
     try expect_text(retried, .{}, "running: retrying_provider (attempt 2 of 4)", retrying);
@@ -496,7 +508,16 @@ test "subagents status: the status text names the detail; next says what the par
     try expect_text(.{ .state = .running, .nudged = true }, .{}, "running: report_nudge", "it " ++
         "was asked once to call report{}; its end comes next");
     try expect_text(.{ .state = .running, .drift = .idle }, .{}, "running: drifting (idle)", "" ++
-        "read its activity; steer it back to its task (subagent steer) or cancel it");
+        "read its activity (subagent.status{id=\"...\", activity=true}); steer it back to its " ++
+        "task (msg{to=\"...\", text=\"...\"}) or cancel it (subagent.cancel{id=\"...\"})");
+    try expect_text(.{ .state = .running, .stalled = true }, .{}, "running: stalled", "steer " ++
+        "it (msg{to=\"...\", text=\"...\"}) or cancel it (subagent.cancel{id=\"...\"})");
+    try expect_text(
+        .{ .state = .sleeping, .wait_kind = .reply },
+        .{ .asks_parent = true },
+        "blocked: needs_answer",
+        "answer its call (msg{reply=N, text=\"...\"})",
+    );
     const no_report = "read its answer; resume it with text that asks for report{}, or " ++
         "accept the answer";
     try expect_text(
@@ -510,12 +531,13 @@ test "subagents status: the status text names the detail; next says what the par
         "read its summary; remove what blocks it and resume it, or reassign the work");
     try expect_text(.{ .state = .done, .report = .pass }, .{}, "done: pass", "");
     try expect_text(.{ .state = .failed, .cause = .quota }, .{}, "failed: provider (quota)", "" ++
-        "fix the provider (login, quota, network), then subagent resume");
+        "fix the provider (login, quota, network), then resume it " ++
+        "(subagent.handoff{id=\"...\", restart=true, text=\"...\"})");
     try expect_text(
         .{ .state = .failed, .cause = .context_limit },
         .{},
         "failed: context_limit",
-        "start a fresh subagent from brief_of{id}",
+        "start a fresh subagent from its brief (subagent.status{id=\"...\", brief=true})",
     );
     try expect_text(.{ .state = .cancelled }, .{}, "failed: cancelled", "");
     try expect_text(.{ .state = .cancelled, .cause = .limit }, .{}, "failed: limit", "read the " ++
@@ -526,13 +548,13 @@ test "subagents status: the status text names the detail; next says what the par
         .{ .state = .sleeping, .wait_kind = .paused },
         .{},
         "idle: paused (manual)",
-        "resume it (subagent resume)",
+        "resume it (subagent.handoff{id=\"...\", restart=true, text=\"...\"})",
     );
     try expect_text(
         .{ .state = .sleeping, .wait_kind = .paused, .pause_cause = .host_restart },
         .{},
         "idle: paused (host_restart)",
-        "resume it (subagent resume)",
+        "resume it (subagent.handoff{id=\"...\", restart=true, text=\"...\"})",
     );
     try expect_text(
         .{ .state = .sleeping, .wait_kind = .message },
@@ -561,7 +583,7 @@ test "subagents status: a step limit end is not a provider failure" {
         .{ .state = .failed, .cause = cause },
         .{},
         "failed: step_limit",
-        "resume it to continue (subagent resume)",
+        "resume it to continue (subagent.handoff{id=\"...\", restart=true, text=\"...\"})",
     );
     // Typed end_cause wins regardless of failure text; untyped text does not match step_limit.
     const typed_other_text: wire.End = .{

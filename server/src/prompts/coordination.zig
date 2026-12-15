@@ -4,6 +4,90 @@
 
 const std = @import("std");
 
+/// What the parent of a subagent can do with it: the closed set of the calls that a host
+/// notice or a status line names. `format` makes the codemode call of each one, and no other
+/// text spells one out, so a notice cannot name a call that does not exist. A payload is the id
+/// of the subagent.
+pub const ParentAction = union(enum) {
+    /// Read its phase and reason.
+    status: []const u8,
+    /// Read its latest calls.
+    activity: []const u8,
+    /// Read the brief it started from.
+    brief: []const u8,
+    /// Send it text: this steers a live run and wakes one that waits for a message.
+    message: []const u8,
+    /// Answer the call it made to its parent; the status names the number of the call.
+    reply,
+    /// Start it again with text.
+    @"resume": []const u8,
+    /// End it.
+    cancel: []const u8,
+    /// Raise the subagents-at-once limit of its tree (the main session only).
+    raise_limit,
+
+    pub const Tag = std.meta.Tag(ParentAction);
+
+    /// The id in a text that has no run to name: the line before the text names the run.
+    pub const ANY_ID = "...";
+    /// Stands for the id while `fmt` doubles the braces of the call.
+    const ID_MARK = "\x01";
+
+    /// The call as codemode Lua. Use with `{f}`.
+    pub fn format(action: ParentAction, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (action) {
+            .status => |id| try w.print("subagent.status{{id=\"{s}\"}}", .{id}),
+            .activity => |id| try w.print("subagent.status{{id=\"{s}\", activity=true}}", .{id}),
+            .brief => |id| try w.print("subagent.status{{id=\"{s}\", brief=true}}", .{id}),
+            .message => |id| try w.print("msg{{to=\"{s}\", text=\"...\"}}", .{id}),
+            .reply => try w.writeAll("msg{reply=N, text=\"...\"}"),
+            .@"resume" => |id| try w.print(
+                "subagent.handoff{{id=\"{s}\", restart=true, text=\"...\"}}",
+                .{id},
+            ),
+            .cancel => |id| try w.print("subagent.cancel{{id=\"{s}\"}}", .{id}),
+            .raise_limit => try w.writeAll("subagent.handoff{limit=N}"),
+        }
+    }
+
+    /// The action of `tag` for the subagent `id`; an action with no payload ignores `id`.
+    pub fn of(tag: Tag, id: []const u8) ParentAction {
+        return switch (tag) {
+            .reply => .reply,
+            .raise_limit => .raise_limit,
+            inline .status,
+            .activity,
+            .brief,
+            .message,
+            .@"resume",
+            .cancel,
+            => |with_id| @unionInit(ParentAction, @tagName(with_id), id),
+        };
+    }
+
+    /// The call of `tag` as constant text, with `id` in the place of the subagent.
+    pub fn text(comptime tag: Tag, comptime id: []const u8) []const u8 {
+        return std.fmt.comptimePrint("{f}", .{comptime of(tag, id)});
+    }
+
+    /// The call of `tag` as a part of a format string: its braces are doubled, and `id_hole`
+    /// (`{s}`, or `{0s}` for an argument the text names again) takes the id.
+    pub fn fmt(comptime tag: Tag, comptime id_hole: []const u8) []const u8 {
+        comptime {
+            var out: []const u8 = "";
+            for (text(tag, ID_MARK)) |byte| {
+                const piece: []const u8 = switch (byte) {
+                    '{' => "{{",
+                    '}' => "}}",
+                    ID_MARK[0] => id_hole,
+                    else => &.{byte},
+                };
+                out = out ++ piece;
+            }
+            return out;
+        }
+    }
+};
 /// Route refusal prose and format templates for `server/src/subagent/route.zig`.
 pub const route = struct {
     pub const Removed = enum {
@@ -200,25 +284,29 @@ pub const scheduler = struct {
     pub const END_TEMPORARY_NOT_RESTARTED = "\n\nIt was temporary: not restarted.";
     pub const END_CRASHED_AGAIN_FMT =
         "\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it " ++
-        "stays down. Resume it (subagent resume) once what kills it is fixed, or do its " ++
-        "task another way.";
+        "stays down. Resume it (" ++ ParentAction.fmt(.@"resume", ParentAction.ANY_ID) ++
+        ") once what kills it is fixed, or do its task another way.";
     pub const END_NEXT_RESUME_FMT =
-        "\nNext: resume it: subagent.handoff{{id=\"{s}\", restart=true, text=\"...\"}}";
+        "\nNext: resume it: " ++ ParentAction.fmt(.@"resume", "{s}");
     pub const NUDGE_TEXT_FMT =
         "[ymir_subagent no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: " ++
         "report_nudge\n" ++
         "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: " ++
-        "wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}";
+        "wait for its end (it comes next), or steer it (" ++ ParentAction.fmt(.message, "{1s}") ++
+        ") or cancel it (" ++ ParentAction.fmt(.cancel, "{1s}") ++ ").\n\nLast text:\n{s}";
     pub const DOWN_TEXT_FMT = "[ymir down] {s} ({t}) ended: {t}";
     pub const DOWN_TEXT_ERROR_FMT = "[ymir down] {s} ({t}) ended: {t} — {s}";
     pub const DRIFT_NOTICE_FMT =
         "[ymir focus] subagent {s} drifts ({t}, past its threshold " ++
-        "twice): {s} Read its activity (subagent activity id={s}), then steer it back to one " ++
+        "twice): {s} Read its activity (" ++ ParentAction.fmt(.activity, "{s}") ++
+        "), then steer it (" ++ ParentAction.fmt(.message, "{0s}") ++ ") back to one " ++
         "concrete deliverable and check, or one bounded finding for read-only work. Do not " ++
         "force edits or cancel solely on this heuristic.";
     pub const STALL_NOTICE_FMT =
         "[ymir] subagent {s} has said nothing for {d} min while no " ++
-        "tool runs (stalled): check on it (subagent status), steer or cancel it.";
+        "tool runs (stalled): check on it (" ++ ParentAction.fmt(.status, "{0s}") ++
+        "), steer it (" ++ ParentAction.fmt(.message, "{0s}") ++ ") or cancel it (" ++
+        ParentAction.fmt(.cancel, "{0s}") ++ ").";
     pub const IDLE_NOTICE_FMT = "{s} ({s}): idle {d} min, 0 running children";
     pub const CHANGE_MODEL_REFUSED =
         "only the parent or a orchestrator of the subagent can change its model or effort";
