@@ -28,6 +28,8 @@ pub const Mode = layers.Mode;
 pub const Role = layers.Role;
 pub const PolicySwitch = layers.PolicySwitch;
 pub const PolicyDefault = layers.PolicyDefault;
+pub const Capability = layers.Capability;
+pub const CapabilitySet = layers.CapabilitySet;
 pub const SimpleRuleList = layers.SimpleRuleList;
 pub const floor_paths = layers.floor_paths;
 

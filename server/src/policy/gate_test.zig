@@ -2161,3 +2161,196 @@ test "policy gate: default-off hot path bypasses evaluation in O(1); decoupled f
         .args = "{\"command\":\"echo hello\"}",
     }) == .ask);
 }
+test "policy capability: deny_caps parsing, wildcard inference, and subagent_chain" {
+    const gpa = testing.allocator;
+    const roots: layers.Roots = .{ .workspace = "/repo" };
+    // 1. Valid deny_caps parse and expose disabled capabilities when enabled.
+    var valid = try Policy.load(gpa, &.{
+        "{\"deny_caps\":[\"http\",\"git\"]}",
+    }, roots);
+    defer valid.deinit();
+    try testing.expectEqual(@as(usize, 0), valid.errors.len);
+    try testing.expect(valid.closed.count() == 0);
+    valid.enabled = .on;
+    const valid_caps = valid.disabled_capabilities(false);
+    try testing.expect(valid_caps.contains(.http));
+    try testing.expect(valid_caps.contains(.git));
+    try testing.expect(!valid_caps.contains(.shell));
+    try testing.expect(!valid_caps.contains(.write));
+    try testing.expect(!valid_caps.contains(.subagent));
+    try testing.expect(!valid_caps.contains(.mcp));
+
+    // When policy is OFF and sandbox_net_off is false -> always empty (0 cache/prompt impact).
+    valid.enabled = .off;
+    try testing.expectEqual(@as(usize, 0), valid.disabled_capabilities(false).count());
+    // When sandbox_net_off is true even with policy OFF -> disables .http only.
+    const sb_net_off = valid.disabled_capabilities(true);
+    try testing.expect(sb_net_off.contains(.http));
+    try testing.expectEqual(@as(usize, 1), sb_net_off.count());
+
+    // 2. Unknown capability name is cleanly rejected as a layer parse error (closes layer).
+    var unknown = try Policy.load(gpa, &.{
+        "{\"deny_caps\":[\"http\",\"telepathy\"]}",
+    }, roots);
+    defer unknown.deinit();
+    try testing.expect(unknown.closed.contains(.global));
+    try testing.expectEqual(@as(usize, 1), unknown.errors.len);
+    try testing.expect(std.mem.find(u8, unknown.errors[0], "unknown capability") != null);
+    try testing.expect(std.mem.find(u8, unknown.errors[0], "telepathy") != null);
+
+    // 3. Wildcard `*` / `**` inference across all 6 capabilities.
+    var wild = try Policy.load(gpa, &.{
+        "{\"deny_net\":[\"*\"],\"deny_cmds\":[\"*\"]," ++
+            "\"rules\":[" ++
+            "{\"deny\":\"git *\"}," ++
+            "{\"deny\":\"spawn *\"}," ++
+            "{\"deny\":\"mcp *\"}," ++
+            "{\"deny\":\"file.write **\"}" ++
+            "]}",
+    }, roots);
+    defer wild.deinit();
+    wild.enabled = .on;
+    const wild_caps = wild.disabled_capabilities(false);
+    for (std.enums.values(layers.Capability)) |cap| {
+        try testing.expect(wild_caps.contains(cap));
+    }
+
+    // `file.write *` also infers `.write`.
+    var wild_star = try Policy.load(gpa, &.{
+        "{\"rules\":[{\"deny\":\"file.write *\"}]}",
+    }, roots);
+    defer wild_star.deinit();
+    wild_star.enabled = .on;
+    try testing.expect(wild_star.disabled_capabilities(false).contains(.write));
+
+    // 4. More local user-owned allow rule overrides global wildcard deny; narrow layer does not.
+    var overridden = try Policy.load(gpa, &.{
+        "{\"deny_net\":[\"*\"]}", // global
+        null, // project_shared
+        null, // project_local
+        "{\"allow_net\":[\"api.github.com\"]}", // session
+    }, roots);
+    defer overridden.deinit();
+    overridden.enabled = .on;
+    try testing.expect(!overridden.disabled_capabilities(false).contains(.http));
+
+    var narrow_wild = try Policy.load(gpa, &.{
+        null, // global
+        "{\"deny_net\":[\"*\"]}", // project_shared (narrow)
+        null, // project_local
+        "{\"allow_net\":[\"api.github.com\"]}", // session
+    }, roots);
+    defer narrow_wild.deinit();
+    narrow_wild.enabled = .on;
+    try testing.expect(narrow_wild.disabled_capabilities(false).contains(.http));
+
+    // 5. subagent_chain propagates deny_caps to child policy JSON.
+    valid.enabled = .on;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var diag: layers.ChainDiagnostics = .{};
+    const chain_json = try layers.subagent_chain(arena_state.allocator(), &valid, "", &diag);
+    try testing.expect(std.mem.find(u8, chain_json, "\"deny_caps\"") != null);
+    try testing.expect(std.mem.find(u8, chain_json, "\"http\"") != null);
+    try testing.expect(std.mem.find(u8, chain_json, "\"git\"") != null);
+}
+
+test "policy capability: PolicyGate enforces deny_caps across action.Kind with O(1) OFF bypass" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const roots: layers.Roots = .{ .workspace = "/repo" };
+    var base = try Policy.load(gpa, &.{}, roots);
+    base.enabled = .off;
+    var clock: FakeClock = .{ .wall = 100 };
+    var gate = PolicyGate.init(gpa, io, base, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
+        .{
+            .key = "policy",
+            .value = "{\"deny_caps\":[\"git\",\"http\",\"shell\",\"write\",\"subagent\",\"mcp\"]}",
+        },
+    } });
+    try gate.swap_settings(&stack, false);
+    try testing.expect(gate.is_enabled());
+    const disabled = gate.disabled_capabilities(false);
+    for (std.enums.values(layers.Capability)) |cap| {
+        try testing.expect(disabled.contains(cap));
+    }
+
+    // git capability blocks `bash` running git via `.git` and `git_op`.
+    var git_only_stack = settings_layers.empty_stack();
+    git_only_stack.set(.session, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"on\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
+        .{ .key = "policy", .value = "{\"deny_caps\":[\"git\"]}" },
+    } });
+    try gate.swap_settings(&git_only_stack, false);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-git-bash",
+        .name = "bash",
+        .args = "{\"command\":\"git status\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-git-op",
+        .name = "git_op",
+        .args = "{\"action\":\"status\"}",
+    }) == .deny);
+    // Non-git bash still allowed when only git is denied.
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-non-git-bash",
+        .name = "bash",
+        .args = "{\"command\":\"echo hi\"}",
+    }) == .allow);
+
+    // All 6 capabilities enforced across their action kinds.
+    try gate.swap_settings(&stack, false);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-http",
+        .name = "http",
+        .args = "{\"url\":\"https://api.github.com/repos\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-shell-bash",
+        .name = "bash",
+        .args = "{\"command\":\"echo hi\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-shell-ps",
+        .name = "powershell",
+        .args = "{\"command\":\"Get-Date\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-write",
+        .name = "write",
+        .args = "{\"path\":\"/repo/notes.txt\",\"content\":\"hi\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-subagent",
+        .name = "subagent",
+        .args = "{\"action\":\"start\",\"kind\":\"code\",\"task\":\"do thing\"}",
+    }) == .deny);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-mcp",
+        .name = "mcp__github__list_issues",
+        .args = "{}",
+    }) == .deny);
+
+    // O(1) fast-path OFF bypass allows everything and reports empty disabled capabilities.
+    gate.set_enabled(.off);
+    try testing.expect(!gate.is_enabled());
+    try testing.expectEqual(@as(usize, 0), gate.disabled_capabilities(false).count());
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-off-http",
+        .name = "http",
+        .args = "{\"url\":\"https://api.github.com/repos\"}",
+    }) == .allow);
+    try testing.expect(gate.agent_gate().check(.{
+        .id = "cap-off-bash",
+        .name = "bash",
+        .args = "{\"command\":\"git status\"}",
+    }) == .allow);
+}

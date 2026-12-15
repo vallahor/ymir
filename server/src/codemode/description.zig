@@ -10,7 +10,10 @@ const Allocator = std.mem.Allocator;
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const PromptVariant = @import("../settings/table.zig").PromptVariant;
 const prompts = @import("../prompts/codemode.zig");
+const policy_layers = @import("../policy/layers.zig");
 
+pub const Capability = policy_layers.Capability;
+pub const CapabilitySet = policy_layers.CapabilitySet;
 pub const PREFERENCE_HEAD = prompts.PREFERENCE_HEAD;
 pub const PREFERENCE_BATCH = prompts.PREFERENCE_BATCH;
 pub const PREFERENCE_POWERSHELL = prompts.PREFERENCE_POWERSHELL;
@@ -88,12 +91,17 @@ pub const Options = struct {
     commitment_available: ?bool = null,
     /// Whether the role/catalog can edit or write files. `form == .oracle` implies read-only.
     can_edit: bool = true,
+    /// Capabilities disabled by active access policy / sandbox network posture.
+    /// Empty (the default) produces byte-for-byte identical output with zero cache impact.
+    disabled_caps: CapabilitySet = CapabilitySet.empty,
 
     pub fn can_delegate(options: Options) bool {
+        if (options.disabled_caps.contains(.subagent)) return false;
         return options.subagent_available orelse options.form.plans();
     }
 
     pub fn allows_edit(options: Options) bool {
+        if (options.disabled_caps.contains(.write)) return false;
         return options.can_edit and options.form != .oracle;
     }
 };
@@ -259,9 +267,9 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     if (options.outcome.contains(.tpl) and !options.outcome.contains(.guide)) {
         try out.appendSlice(arena, "\n" ++ TPL);
     }
-    return out.items;
+    if (options.disabled_caps.count() == 0) return out.items;
+    return project_disabled_non_direct(arena, out.items, options.disabled_caps);
 }
-
 fn build_direct(
     arena: Allocator,
     options: Options,
@@ -305,8 +313,153 @@ fn build_direct(
         try out.appendSlice(arena, PROJECT_HEAD);
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
     }
-    return out.items;
+    if (options.disabled_caps.count() == 0) return out.items;
+    return project_disabled_direct(arena, out.items, options.disabled_caps);
 }
+
+fn replace_all(
+    arena: Allocator,
+    text: []const u8,
+    needle: []const u8,
+    replacement: []const u8,
+) Allocator.Error![]const u8 {
+    if (std.mem.find(u8, text, needle) == null) return text;
+    return std.mem.replaceOwned(u8, arena, text, needle, replacement);
+}
+
+/// Removes full lines starting with `prefix` (including their leading `\n`).
+fn remove_prefixed_line(
+    arena: Allocator,
+    text: []const u8,
+    prefix: []const u8,
+) Allocator.Error![]const u8 {
+    var cur = text;
+    while (std.mem.find(u8, cur, prefix)) |start| {
+        const line_end = std.mem.indexOfScalarPos(u8, cur, start + 1, '\n') orelse cur.len;
+        const head = cur[0..start];
+        const tail = cur[line_end..];
+        cur = try std.mem.concat(arena, u8, &.{ head, tail });
+    }
+    return cur;
+}
+
+fn project_disabled_direct(
+    arena: Allocator,
+    rendered: []const u8,
+    disabled_caps: CapabilitySet,
+) Allocator.Error![]const u8 {
+    var out = rendered;
+    if (disabled_caps.contains(.write)) {
+        out = try replace_all(arena, out, " 1 call/known edit, <=2 multi-file.", "");
+    }
+    if (disabled_caps.contains(.http)) {
+        out = try replace_all(arena, out, "help{load=\"http\"}|", "");
+    }
+    if (disabled_caps.contains(.git)) {
+        out = try remove_prefixed_line(arena, out, "\n- git.<verb>");
+        out = try replace_all(arena, out, "query/git/check", "query/check");
+        out = try replace_all(arena, out, "no git/cat/", "no cat/");
+    }
+    if (disabled_caps.contains(.shell)) {
+        out = try remove_prefixed_line(arena, out, "\n- run{cmd,");
+        out = try replace_all(arena, out, "procs{match?}, ", "");
+        out = try replace_all(arena, out, "/tests/run;", "/tests;");
+    }
+    return out;
+}
+
+fn project_disabled_non_direct(
+    arena: Allocator,
+    rendered: []const u8,
+    disabled_caps: CapabilitySet,
+) Allocator.Error![]const u8 {
+    var out = rendered;
+    if (disabled_caps.contains(.http)) {
+        out = try replace_all(arena, out, "http{}, ", "");
+        out = try replace_all(
+            arena,
+            out,
+            "http{method?, url, headers?, body?, auth?, credential_bindings?} " ++
+                "(vault-backed HTTPS with response redaction). ",
+            "",
+        );
+        out = try replace_all(arena, out, "http{...}; ", "");
+    }
+    if (disabled_caps.contains(.mcp)) {
+        out = try replace_all(arena, out, ", mcp.<server>.<tool>{}", "");
+        out = try replace_all(arena, out, "mcp.<server>.<tool>{}, ", "");
+        out = try replace_all(arena, out, "mcp.<server>.<tool>{...} calls MCP endpoints. ", "");
+        out = try replace_all(arena, out, "mcp.<server>.<tool>{...}; ", "");
+    }
+    if (disabled_caps.contains(.git)) {
+        out = try replace_all(arena, out, "git{}, ", "");
+        out = try replace_all(arena, out, ", git{}", "");
+        out = try replace_all(arena, out, "/git{}/git.<verb>{}", "");
+        out = try remove_prefixed_line(arena, out, "\n  git -> ");
+        out = try remove_prefixed_line(arena, out, "\n  git / history -> ");
+        out = try replace_all(arena, out, "Repo state: text(git{})\n\n", "");
+        out = try replace_all(
+            arena,
+            out,
+            "git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
+                "blame={path,from?,to?},history={path,symbol,n?}} -> text (e.g. " ++
+                "git{staged=true,hunks=true}); 25 typed verbs " ++
+                "git.status|diff|log|show|blame|branches|tags|stashes|add|commit|" ++
+                "switch|branch|tag|stash|" ++
+                "merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv -> " ++
+                "{ok,exit,action,sha?,branch?,changed?,conflicts?,text} (signature(\"git\")). ",
+            "",
+        );
+        out = try replace_all(
+            arena,
+            out,
+            "git{rev?, base?, range?, staged?, hunks?, paths?, log?, show?} / " ++
+                "git.<verb>{dir?, flags?, ...} (status, diff, log, show, add, commit, push, " ++
+                "pull, fetch, " ++
+                "switch, branch, stash, restore, reset; git.log{limit=N}, signature(\"git\")); ",
+            "",
+        );
+    }
+    if (disabled_caps.contains(.shell)) {
+        out = try replace_all(arena, out, "run{}, ", "");
+        out = try replace_all(arena, out, " and run{}", "");
+        out = try replace_all(arena, out, "procs, ", "");
+        out = try replace_all(arena, out, "; procs{match=\"X\",regex?}", "");
+        out = try replace_all(
+            arena,
+            out,
+            "run{cmd=..., argv?, timeout?, background?, job?, wait?} " ++
+                "(native fast-path for unambiguous reads; shell fallback for " ++
+                "builds/tests/scripts; " ++
+                "{structured=true} -> {ok,exit,text,tail,spill,ms,timed_out,job,state}). ",
+            "",
+        );
+        out = try replace_all(
+            arena,
+            out,
+            "run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
+                "{ok,exit,state,text,tail,ms,job} stays ONLY for builds, tests, " ++
+                "and project scripts; " ++
+                "MUST: use codemode built-ins and Lua 5.4 instead of shelling out in run{} " ++
+                "(read{}/grep{}/query{}/edit{}/git{}/git.<verb>{}, never " ++
+                "cat/sed/rg/find/ls/jq/git or inline python/node/ruby/perl, blocked). ",
+            "",
+        );
+        out = try replace_all(
+            arena,
+            out,
+            "run{cmd=..., argv?, timeout?, background?, job?, wait=N} -> " ++
+                "{ok,exit,state,text,tail,ms,job} stays ONLY for builds, tests, " ++
+                "and project scripts; " ++
+                "MUST: use codemode built-ins and Lua 5.4 instead of shelling out in run{} " ++
+                "(read{}/grep{}/query{}/edit{}, never " ++
+                "cat/sed/rg/find/ls/jq/git or inline python/node/ruby/perl, blocked). ",
+            "",
+        );
+    }
+    return out;
+}
+
 fn append_variant(
     out: *std.ArrayList(u8),
     arena: Allocator,
@@ -952,4 +1105,69 @@ test "codemode description: direct meets strict byte caps and omits cold tools u
         direct_orch,
         "{task,accept={...},query|query_skip}",
     ) != null);
+}
+test "codemode description: capability projection preserves empty cache-hit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Empty CapabilitySet is byte-for-byte identical to default options across variants/forms.
+    for ([_]PromptVariant{ .direct, .lean, .reference }) |variant| {
+        for ([_]Form{ .main, .orchestrator, .subagent, .oracle }) |form| {
+            const base = try build(arena, .{ .form = form, .variant = variant });
+            const explicit_empty = try build(arena, .{
+                .form = form,
+                .variant = variant,
+                .disabled_caps = CapabilitySet.empty,
+            });
+            try testing.expectEqualStrings(base, explicit_empty);
+        }
+    }
+
+    // 2. Disabling .http removes http from direct and reference/lean descriptions.
+    var no_http: CapabilitySet = .empty;
+    no_http.insert(.http);
+    const direct_no_http = try build(arena, .{
+        .form = .main,
+        .variant = .direct,
+        .disabled_caps = no_http,
+    });
+    try testing.expect(direct_no_http.len <= 2800);
+    try testing.expect(std.mem.find(u8, direct_no_http, "http") == null);
+    try testing.expect(std.mem.find(u8, direct_no_http, "help(\"topic\")") != null);
+
+    const ref_no_http = try build(arena, .{
+        .form = .main,
+        .variant = .reference,
+        .disabled_caps = no_http,
+    });
+    try testing.expect(std.mem.find(u8, ref_no_http, "http{") == null);
+
+    // 3. Disabling .shell, .write, .git, .subagent, .mcp omits each surface under byte caps.
+    var all_disabled: CapabilitySet = .empty;
+    for (std.enums.values(Capability)) |cap| all_disabled.insert(cap);
+    const direct_locked = try build(arena, .{
+        .form = .main,
+        .variant = .direct,
+        .disabled_caps = all_disabled,
+    });
+    try testing.expect(direct_locked.len <= 2400);
+    try testing.expect(std.mem.find(u8, direct_locked, "help{load=\"http\"}") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "- run{") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "procs{") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "- git.<verb>") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "- edit{") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "- write{") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "subagent.") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "workflow.") == null);
+
+    const ref_locked = try build(arena, .{
+        .form = .main,
+        .variant = .reference,
+        .disabled_caps = all_disabled,
+    });
+    try testing.expect(std.mem.find(u8, ref_locked, "http{") == null);
+    try testing.expect(std.mem.find(u8, ref_locked, "mcp.<server>") == null);
+    try testing.expect(std.mem.find(u8, ref_locked, "subagent.code") == null);
+    try testing.expect(std.mem.find(u8, ref_locked, "workflow.start") == null);
 }

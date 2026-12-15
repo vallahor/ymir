@@ -26,6 +26,9 @@ pub const Input = struct {
     sandbox_level: sandbox_level.Level = .off,
     sandbox_net: layers.SandboxNet = .allowlist,
     policy: ?*const layers.Policy = null,
+    /// Optional explicit override for disabled capabilities; null derives from `policy` and
+    /// `sandbox_enabled and sandbox_net == .off`.
+    disabled_caps: ?layers.CapabilitySet = null,
     writable_dirs: []const []const u8 = &.{},
     net_allow: []const []const u8 = &.{},
     policy_grants: []const []const u8 = &.{},
@@ -106,6 +109,26 @@ pub fn render(gpa: std.mem.Allocator, input: Input) std.mem.Allocator.Error![]u8
     var ask_rules: std.ArrayList([]const u8) = .empty;
     var deny_rules: std.ArrayList([]const u8) = .empty;
     var closed_layers: std.ArrayList([]const u8) = .empty;
+    var disabled_caps: std.ArrayList([]const u8) = .empty;
+
+    const sandbox_net_off = input.sandbox_enabled and input.sandbox_net == .off;
+    const effective_disabled: layers.CapabilitySet = if (input.disabled_caps) |explicit|
+        explicit
+    else if (input.policy) |policy| blk: {
+        var caps = policy.disabled_capabilities(sandbox_net_off);
+        if (input.policy_enabled == .off) {
+            caps = .empty;
+            if (sandbox_net_off) caps.insert(.http);
+        }
+        break :blk caps;
+    } else blk: {
+        var caps: layers.CapabilitySet = .empty;
+        if (sandbox_net_off) caps.insert(.http);
+        break :blk caps;
+    };
+    for (std.enums.values(layers.Capability)) |cap| {
+        if (effective_disabled.contains(cap)) try disabled_caps.append(scratch, cap.name());
+    }
 
     if (input.sandbox_enabled) {
         for (input.net_allow) |host| try append_unique(scratch, &net_allow, host);
@@ -162,8 +185,8 @@ pub fn render(gpa: std.mem.Allocator, input: Input) std.mem.Allocator.Error![]u8
         .ask_rules = ask_rules.items,
         .deny_rules = deny_rules.items,
         .closed_layers = closed_layers.items,
+        .disabled_caps = disabled_caps.items,
     }) catch return error.OutOfMemory;
-
     return out.toOwnedSlice();
 }
 
@@ -178,8 +201,8 @@ const Sections = struct {
     ask_rules: []const []const u8,
     deny_rules: []const []const u8,
     closed_layers: []const []const u8,
+    disabled_caps: []const []const u8,
 };
-
 fn write_block(w: *std.Io.Writer, s: Sections) std.Io.Writer.Error!void {
     const input = s.input;
     try w.writeAll(OPEN);
@@ -196,6 +219,7 @@ fn write_block(w: *std.Io.Writer, s: Sections) std.Io.Writer.Error!void {
     try w.writeByte('\n');
 
     var budget: u32 = BLOCK_BYTES_MAX;
+    try write_list(w, &budget, "disabled_caps", s.disabled_caps);
     if (input.policy_enabled == .on) {
         try write_list(w, &budget, "closed_layers", s.closed_layers);
         try write_list(w, &budget, "allow_dirs", s.allow_dirs);
@@ -412,4 +436,50 @@ test "toon_context: both on and dynamic update transitions cleanly including bac
     const cleared = try from_stack(gpa, &stack, &policy, .off, true);
     defer gpa.free(cleared);
     try testing.expectEqual(@as(usize, 0), cleared.len);
+}
+
+test "toon_context: disabled_caps emitted only when non-empty and 0 bytes when OFF" {
+    const gpa = testing.allocator;
+
+    // 1. Policy on with explicit deny_caps + wildcard inference emits disabled_caps.
+    var policy = try layers.Policy.load(gpa, &.{
+        "{\"deny_caps\":[\"git\",\"mcp\"],\"deny_net\":[\"*\"]}",
+    }, .{ .workspace = "/repo" });
+    defer policy.deinit();
+    policy.enabled = .on;
+
+    const rendered = try render(gpa, .{
+        .policy_enabled = .on,
+        .policy_default = .ask,
+        .sandbox_enabled = false,
+        .policy = &policy,
+    });
+    defer gpa.free(rendered);
+    try testing.expect(std.mem.find(u8, rendered, "disabled_caps[3]: http,git,mcp\n") != null);
+
+    // 2. Policy on with no disabled capabilities omits disabled_caps cleanly.
+    var clean = try layers.Policy.load(gpa, &.{
+        "{\"allow_cmds\":[\"zig *\"]}",
+    }, .{ .workspace = "/repo" });
+    defer clean.deinit();
+    clean.enabled = .on;
+
+    const clean_text = try render(gpa, .{
+        .policy_enabled = .on,
+        .policy_default = .ask,
+        .sandbox_enabled = false,
+        .policy = &clean,
+    });
+    defer gpa.free(clean_text);
+    try testing.expect(std.mem.find(u8, clean_text, "disabled_caps") == null);
+
+    // 3. Policy OFF and sandbox OFF emits 0 bytes even if policy had deny_caps.
+    policy.enabled = .off;
+    const off_text = try render(gpa, .{
+        .policy_enabled = .off,
+        .sandbox_enabled = false,
+        .policy = &policy,
+    });
+    defer gpa.free(off_text);
+    try testing.expectEqual(@as(usize, 0), off_text.len);
 }

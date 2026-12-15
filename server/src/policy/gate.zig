@@ -133,6 +133,18 @@ pub fn set_enabled(gate: *PolicyGate, switch_value: layers.PolicySwitch) void {
     gate.mutex.unlock(gate.io);
 }
 
+/// Returns capabilities disabled by the active policy and sandbox network posture.
+/// Lockless O(1) empty fast-path when policy is off and `sandbox_net_off` is false.
+pub fn disabled_capabilities(gate: *PolicyGate, sandbox_net_off: bool) layers.CapabilitySet {
+    if (!gate.is_enabled()) {
+        var caps: layers.CapabilitySet = .empty;
+        if (sandbox_net_off) caps.insert(.http);
+        return caps;
+    }
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    return gate.policy.disabled_capabilities(sandbox_net_off);
+}
 pub fn deinit(gate: *PolicyGate) void {
     for (&gate.results) |*results| results.arena.deinit();
     gate.grant_arena.deinit();
