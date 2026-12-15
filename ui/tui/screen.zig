@@ -10,6 +10,7 @@ const ProviderUsage = client_file.ProviderUsage;
 const App = @import("app.zig");
 const Subagents = @import("subagents.zig");
 const popup = @import("popup.zig");
+const hit = @import("hit.zig");
 const cells = @import("cells.zig");
 const diff = @import("diff.zig");
 const theme = @import("theme.zig");
@@ -1333,14 +1334,14 @@ fn layout_chat(
         if (nested_child(row, first)) continue;
         const fp = row_cache_fingerprint(source, row, count, &children);
         var row_lines: u32 = 0;
-        var hit = false;
+        var cache_hit = false;
         if (fp) |fingerprint| {
             if (screen.row_cache.lookup(row.index, fingerprint)) |cached| {
                 row_lines = cached.lines_len;
-                hit = true;
+                cache_hit = true;
             }
         }
-        if (!hit) {
+        if (!cache_hit) {
             measure.reset();
             measure.key = .{ .item = row.index, .part = 0 };
             try draw_row(&measure, app, source, row, count, now_s, now_ms, &children);
@@ -2769,18 +2770,30 @@ fn draw_notice_card(lines: *Lines, row: timeline.RowView, body: []const u8) !voi
     }
 }
 
-fn layout_prompt(lines: *Lines, editor: *const App.Editor) !Position {
+fn layout_prompt(
+    lines: *Lines,
+    editor: *const App.Editor,
+    spans_out: ?*std.ArrayList(hit.PromptRowSpan),
+) !Position {
     const pad: u16 = if (lines.width > 4) 1 else 0;
     const full_width = lines.width;
     const content_width: u16 = if (full_width > 4) full_width - pad else full_width;
     const hang: u16 = if (content_width > pad + 3) pad + 2 else pad;
     lines.width = content_width;
     defer lines.width = full_width;
+    const arena = lines.output.allocator;
 
     if (pad > 0) try lines.put_spaces(pad, .{});
     try lines.put("> ", .{ .fg = lines.palette.accent, .mods = .{ .bold = true } }, false);
     if (editor.len == 0) {
         const cursor = lines.position();
+        if (spans_out) |spans| {
+            try spans.append(arena, .{
+                .start_col = lines.column,
+                .byte_start = 0,
+                .byte_end = 0,
+            });
+        }
         if (lines.column < content_width) {
             try lines.put(PROMPT_PLACEHOLDER, lines.s_dim(), false);
         }
@@ -2796,22 +2809,67 @@ fn layout_prompt(lines: *Lines, editor: *const App.Editor) !Position {
             try lines.newline();
             if (hang > 0) try lines.put_spaces(hang, .{});
         }
-        if (offset <= editor.cursor and editor.cursor <= offset + part.len) {
-            const cut = editor.cursor - offset;
-            try lines.put_run(.{ .bytes = part[0..cut], .plain = lines.s_normal() }, hang);
+        const wrap_width = lines.width -| lines.right_pad;
+        var row_start_col = lines.column;
+        var row_byte_start: usize = offset;
+        var cursor_recorded = false;
+        const part_has_cursor = offset <= editor.cursor and editor.cursor <= offset + part.len;
+        const cut = if (part_has_cursor) editor.cursor - offset else 0;
+
+        var segmenter: cells.Segmenter = .{ .text = part, .method = lines.method };
+        for (0..part.len) |_| {
+            const local_off = segmenter.position;
+            if (part_has_cursor and !cursor_recorded and local_off == cut) {
+                cursor = lines.position();
+                if (cursor.x >= content_width) {
+                    cursor.x = hang;
+                    cursor.y += 1;
+                }
+                cursor_recorded = true;
+            }
+            const grapheme = segmenter.next() orelse break;
+            if (grapheme.width > wrap_width -| hang) continue;
+            if (lines.column + grapheme.width > wrap_width) {
+                if (spans_out) |spans| {
+                    try spans.append(arena, .{
+                        .start_col = row_start_col,
+                        .byte_start = @intCast(row_byte_start),
+                        .byte_end = @intCast(offset + local_off),
+                    });
+                }
+                try lines.wrap_newline(hang, "", .{}, .default);
+                row_start_col = lines.column;
+                row_byte_start = offset + local_off;
+            }
+            try lines.put_grapheme(&grapheme, lines.s_normal());
+        }
+        if (part_has_cursor and !cursor_recorded) {
             cursor = lines.position();
             if (cursor.x >= content_width) {
                 cursor.x = hang;
                 cursor.y += 1;
             }
-            try lines.put_run(.{ .bytes = part[cut..], .plain = lines.s_normal() }, hang);
-        } else {
-            try lines.put_run(.{ .bytes = part, .plain = lines.s_normal() }, hang);
+        }
+        if (spans_out) |spans| {
+            try spans.append(arena, .{
+                .start_col = row_start_col,
+                .byte_start = @intCast(row_byte_start),
+                .byte_end = @intCast(offset + part.len),
+            });
         }
         offset += part.len + 1;
     }
     try lines.newline();
-    if (cursor.y == lines.lines.items.len) try lines.newline();
+    if (cursor.y == lines.lines.items.len) {
+        if (spans_out) |spans| {
+            try spans.append(arena, .{
+                .start_col = hang,
+                .byte_start = editor.len,
+                .byte_end = editor.len,
+            });
+        }
+        try lines.newline();
+    }
     return cursor;
 }
 
@@ -2848,7 +2906,12 @@ fn put_card_run(lines: *Lines, bytes: []const u8, style: Style) !void {
 }
 
 /// The card of the oldest open request, above the editor. Returns the cursor of an input.
-fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) !?Position {
+fn layout_request(
+    lines: *Lines,
+    app: *const App,
+    head: *const App.OpenRequest,
+    hits: ?*hit.HitMap,
+) !?Position {
     const bg = lines.palette.surface;
     const text_style: Style = .{ .fg = lines.palette.text, .bg = bg };
     const dim_style: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
@@ -2882,6 +2945,11 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
         .bg = lines.palette.selection,
         .mods = .{ .bold = true, .selection = true },
     };
+    const hover_chip_style: Style = .{
+        .fg = lines.palette.strong,
+        .bg = lines.palette.selection,
+        .mods = .{ .underline = .single },
+    };
     switch (form) {
         .approval => {
             const lead: u16 = if (lines.width > 4) 2 else 0;
@@ -2900,8 +2968,27 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
                 } else if (gap > 0) {
                     try lines.put("  ", .{ .bg = bg }, false);
                 }
-                const style = if (index == app.request_choice) chosen_style else text_style;
+                const chip_row: u16 = @intCast(lines.lines.items.len);
+                const chip_x0 = lines.column;
+                const hovered = app.is_hovered(.{ .approval_chip = decision });
+                const style = if (index == app.request_choice)
+                    chosen_style
+                else if (hovered)
+                    hover_chip_style
+                else
+                    text_style;
                 try lines.put(chip, style, false);
+                const chip_x1 = lines.column;
+                if (hits) |hm| {
+                    if (chip_x1 > chip_x0) {
+                        hm.add(.{
+                            .x = chip_x0,
+                            .y = chip_row,
+                            .w = chip_x1 - chip_x0,
+                            .h = 1,
+                        }, .{ .approval_chip = decision });
+                    }
+                }
                 on_row += 1;
             }
             try lines.fill_row(bg);
@@ -2910,24 +2997,74 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
             const count = head.choice_count();
             const first = app.request_choice -| (REQUEST_OPTION_ROWS_MAX - 1);
             for (first..@min(count, first + REQUEST_OPTION_ROWS_MAX)) |index| {
+                const idx_u32: u32 = @intCast(index);
+                const row_y: u16 = @intCast(lines.lines.items.len);
                 const chosen = index == app.request_choice;
-                const style = if (chosen) chosen_style else text_style;
+                const hovered = app.is_hovered(.{ .select_option = idx_u32 });
+                const style = if (chosen)
+                    chosen_style
+                else if (hovered)
+                    hover_chip_style
+                else
+                    text_style;
+                const row_bg = if (chosen or hovered) lines.palette.selection else bg;
                 try lines.put(if (chosen) "> " else "  ", style, false);
                 try lines.put(head.options[index], style, false);
-                try lines.fill_row(if (chosen) lines.palette.selection else bg);
+                try lines.fill_row(row_bg);
+                if (hits) |hm| {
+                    hm.add(.{ .x = 0, .y = row_y, .w = lines.width, .h = 1 }, .{
+                        .select_option = idx_u32,
+                    });
+                }
             }
         },
         .confirm => {
             try lines.put_spaces(2, .{ .bg = bg });
-            const yes_style = if (app.request_choice == 0) chosen_style else text_style;
-            const no_style = if (app.request_choice == 1) chosen_style else text_style;
+            const row_y: u16 = @intCast(lines.lines.items.len);
+            const yes_hovered = app.is_hovered(.{ .confirm_choice = true });
+            const no_hovered = app.is_hovered(.{ .confirm_choice = false });
+            const yes_style = if (app.request_choice == 0)
+                chosen_style
+            else if (yes_hovered)
+                hover_chip_style
+            else
+                text_style;
+            const no_style = if (app.request_choice == 1)
+                chosen_style
+            else if (no_hovered)
+                hover_chip_style
+            else
+                text_style;
+            const yes_x0 = lines.column;
             try lines.put("[y] Yes", yes_style, false);
+            const yes_x1 = lines.column;
             try lines.put("  ", .{ .bg = bg }, false);
+            const no_x0 = lines.column;
             try lines.put("[n] No", no_style, false);
+            const no_x1 = lines.column;
             try lines.fill_row(bg);
+            if (hits) |hm| {
+                if (yes_x1 > yes_x0) {
+                    hm.add(.{
+                        .x = yes_x0,
+                        .y = row_y,
+                        .w = yes_x1 - yes_x0,
+                        .h = 1,
+                    }, .{ .confirm_choice = true });
+                }
+                if (no_x1 > no_x0) {
+                    hm.add(.{
+                        .x = no_x0,
+                        .y = row_y,
+                        .w = no_x1 - no_x0,
+                        .h = 1,
+                    }, .{ .confirm_choice = false });
+                }
+            }
         },
         .input, .editor => {
             const editor = &app.request_editor;
+            const input_y0: u16 = @intCast(lines.lines.items.len);
             const accent: Style = .{ .fg = lines.palette.accent, .bg = bg, .mods = bold };
             var offset: usize = 0;
             var parts = std.mem.splitScalar(u8, editor.text(), '\n');
@@ -2948,6 +3085,17 @@ fn layout_request(lines: *Lines, app: *const App, head: *const App.OpenRequest) 
                 }
                 try lines.fill_row(bg);
                 offset += part.len + 1;
+            }
+            const input_y1: u16 = @intCast(lines.lines.items.len);
+            if (hits) |hm| {
+                if (input_y1 > input_y0) {
+                    hm.add(.{
+                        .x = 0,
+                        .y = input_y0,
+                        .w = lines.width,
+                        .h = input_y1 - input_y0,
+                    }, .request_input_area);
+                }
             }
         },
     }
@@ -3099,23 +3247,73 @@ fn settings_hint(tab: popup.SettingsTab, editing: bool, inner_w: u16) []const u8
     };
 }
 
-fn put_settings_tab_bar(lines: *Lines, margin: u16, active: popup.SettingsTab) !void {
+const RowHighlight = enum {
+    normal,
+    hovered,
+    selected,
+
+    fn from(chosen: bool, is_hovered: bool) RowHighlight {
+        if (chosen) return .selected;
+        if (is_hovered) return .hovered;
+        return .normal;
+    }
+};
+
+fn overlay_hover_style(lines: *const Lines) Style {
+    return .{
+        .fg = lines.palette.strong,
+        .bg = lines.palette.surface,
+    };
+}
+
+fn overlay_hover_dim(lines: *const Lines) Style {
+    return .{
+        .fg = lines.palette.text,
+        .bg = lines.palette.surface,
+        .mods = .{ .dim = true },
+    };
+}
+
+fn put_settings_tab_bar(
+    lines: *Lines,
+    app: *App,
+    margin: u16,
+    active: popup.SettingsTab,
+) !void {
     const inner_w = lines.width -| (margin * 2);
     const compact = inner_w < 54;
+    const row_y: u16 = @intCast(lines.lines.items.len);
     if (margin > 0) try lines.put_spaces(margin, .{});
     for (std.enums.values(popup.SettingsTab), 0..) |tab, i| {
         if (i > 0) try lines.put(if (compact) " " else "  ", lines.s_dim(), false);
         const name = if (compact) tab.short_label() else tab.label();
+        const start_x = lines.column;
+        const hovered = app.is_hovered(.{ .settings_tab = tab });
         var buf: [24]u8 = undefined;
         if (tab == active) {
             const text = std.mem.print(&buf, "[{d} {s}]", .{ tab.number(), name }) catch name;
             try lines.put(text, .{
                 .fg = lines.palette.accent,
-                .mods = .{ .bold = true },
+                .bg = if (hovered) lines.palette.surface else .default,
+                .mods = .{ .bold = true, .underline = if (hovered) .single else .none },
             }, false);
         } else {
             const text = std.mem.print(&buf, "{d} {s}", .{ tab.number(), name }) catch name;
-            try lines.put(text, lines.s_dim(), false);
+            const tab_style: Style = if (hovered) .{
+                .fg = lines.palette.strong,
+                .bg = lines.palette.surface,
+                .mods = .{ .underline = .single },
+            } else lines.s_dim();
+            try lines.put(text, tab_style, false);
+        }
+        const end_x = lines.column;
+        if (end_x > start_x) {
+            app.hit_map.add(.{
+                .x = start_x,
+                .y = row_y,
+                .w = end_x - start_x,
+                .h = 1,
+            }, .{ .settings_tab = tab });
         }
     }
     try lines.newline();
@@ -3124,7 +3322,7 @@ fn put_settings_tab_bar(lines: *Lines, margin: u16, active: popup.SettingsTab) !
 fn put_kv_row(
     lines: *Lines,
     margin: u16,
-    chosen: bool,
+    state: RowHighlight,
     label: []const u8,
     label_w: u16,
     value: []const u8,
@@ -3132,11 +3330,24 @@ fn put_kv_row(
     value_bold: bool,
     meta: []const u8,
 ) !void {
-    const bg: Color = if (chosen) lines.palette.selection else .default;
-    const label_s: Style = if (chosen) overlay_sel_style(lines) else lines.s_normal();
-    const dim_s: Style = if (chosen) overlay_sel_dim(lines) else lines.s_dim();
+    const chosen = state == .selected;
+    const bg: Color = switch (state) {
+        .selected => lines.palette.selection,
+        .hovered => lines.palette.surface,
+        .normal => .default,
+    };
+    const label_s: Style = switch (state) {
+        .selected => overlay_sel_style(lines),
+        .hovered => overlay_hover_style(lines),
+        .normal => lines.s_normal(),
+    };
+    const dim_s: Style = switch (state) {
+        .selected => overlay_sel_dim(lines),
+        .hovered => overlay_hover_dim(lines),
+        .normal => lines.s_dim(),
+    };
     const val_s: Style = .{
-        .fg = value_fg orelse (if (chosen) lines.palette.strong else lines.palette.text),
+        .fg = value_fg orelse (if (state != .normal) lines.palette.strong else lines.palette.text),
         .bg = bg,
         .mods = .{ .bold = chosen or value_bold, .selection = chosen },
     };
@@ -3168,7 +3379,8 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
     var cursor: ?Position = null;
 
     // Row 0: crisp tab bar with active accent highlight.
-    try put_settings_tab_bar(lines, margin, ov.tab);
+    app.hit_map.add(.{ .x = 0, .y = 0, .w = lines.width, .h = height }, .settings_overlay_area);
+    try put_settings_tab_bar(lines, app, margin, ov.tab);
     // Row 1: separator rule.
     try overlay_rule(lines, margin);
     const spacious = height >= 9;
@@ -3370,10 +3582,25 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
         const last = @min(total, first + page);
         for (first..last) |idx_usize| {
             const idx: u32 = @intCast(idx_usize);
+            const row_y: u16 = @intCast(lines.lines.items.len);
             const chosen = idx == sel;
-            const bg: Color = if (chosen) lines.palette.selection else .default;
-            const style: Style = if (chosen) overlay_sel_style(lines) else lines.s_normal();
-            const dim_s: Style = if (chosen) overlay_sel_dim(lines) else lines.s_dim();
+            const hovered = app.is_hovered(.{ .settings_row = idx });
+            const row_state = RowHighlight.from(chosen, hovered);
+            const bg: Color = switch (row_state) {
+                .selected => lines.palette.selection,
+                .hovered => lines.palette.surface,
+                .normal => .default,
+            };
+            const style: Style = switch (row_state) {
+                .selected => overlay_sel_style(lines),
+                .hovered => overlay_hover_style(lines),
+                .normal => lines.s_normal(),
+            };
+            const dim_s: Style = switch (row_state) {
+                .selected => overlay_sel_dim(lines),
+                .hovered => overlay_hover_dim(lines),
+                .normal => lines.s_dim(),
+            };
             switch (ov.row_at(idx)) {
                 .general => |grow| {
                     var mbuf: [32]u8 = undefined;
@@ -3387,7 +3614,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             try put_kv_row(
                                 lines,
                                 margin,
-                                chosen,
+                                row_state,
                                 grow.label(),
                                 label_w,
                                 val,
@@ -3399,7 +3626,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .theme => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             grow.label(),
                             label_w,
                             @tagName(app.theme_preset),
@@ -3410,7 +3637,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .thinking => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             grow.label(),
                             label_w,
                             app.setting_value(.effort),
@@ -3421,7 +3648,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .show_thinking => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             grow.label(),
                             label_w,
                             if (app.thinking_shown) "expanded" else "compact",
@@ -3432,7 +3659,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .tools_expanded => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             grow.label(),
                             label_w,
                             if (app.tools_expanded) "expanded" else "compact",
@@ -3449,7 +3676,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             try put_kv_row(
                                 lines,
                                 margin,
-                                chosen,
+                                row_state,
                                 grow.label(),
                                 label_w,
                                 val,
@@ -3467,7 +3694,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             try put_kv_row(
                                 lines,
                                 margin,
-                                chosen,
+                                row_state,
                                 grow.label(),
                                 label_w,
                                 val,
@@ -3479,7 +3706,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .test_reuse => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             grow.label(),
                             label_w,
                             ov.general.test_reuse.wire_str(),
@@ -3493,7 +3720,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .keep_awake => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             grow.label(),
                             label_w,
                             ov.general.keep_awake.wire_str(),
@@ -3504,7 +3731,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .session_start => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             grow.label(),
                             label_w,
                             ov.general.session_start.wire_str(),
@@ -3515,7 +3742,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .grammar_offer => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             grow.label(),
                             label_w,
                             ov.general.grammar_offer.wire_str(),
@@ -3533,7 +3760,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             try put_kv_row(
                                 lines,
                                 margin,
-                                chosen,
+                                row_state,
                                 mrow.label(),
                                 label_w,
                                 if (cur.len > 0) cur else "(none)",
@@ -3561,7 +3788,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             try put_kv_row(
                                 lines,
                                 margin,
-                                chosen,
+                                row_state,
                                 mrow.label(),
                                 label_w,
                                 if (prov.len > 0) prov else "(none)",
@@ -3573,7 +3800,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .thinking => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             mrow.label(),
                             label_w,
                             app.setting_value(.effort),
@@ -3584,7 +3811,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .effort_escalate => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             mrow.label(),
                             label_w,
                             ov.general.effort_escalate.wire_str(),
@@ -3597,7 +3824,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             try put_kv_row(
                                 lines,
                                 margin,
-                                chosen,
+                                row_state,
                                 mrow.label(),
                                 label_w,
                                 if (all) "all" else "codemode",
@@ -3612,7 +3839,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         .codemode_preferred => try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             mrow.label(),
                             label_w,
                             if (ov.general.codemode_preferred) "true" else "false",
@@ -3625,7 +3852,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                             try put_kv_row(
                                 lines,
                                 margin,
-                                chosen,
+                                row_state,
                                 mrow.label(),
                                 label_w,
                                 if (fb.len > 0) fb else "none",
@@ -3702,7 +3929,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                     try put_kv_row(
                         lines,
                         margin,
-                        chosen,
+                        row_state,
                         skey.label(),
                         label_w,
                         scoped orelse "inherit",
@@ -3722,7 +3949,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                     try put_kv_row(
                         lines,
                         margin,
-                        chosen,
+                        row_state,
                         cap.label(),
                         label_w,
                         if (denied) "DENIED" else "allowed",
@@ -3739,7 +3966,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                     try put_kv_row(
                         lines,
                         margin,
-                        chosen,
+                        row_state,
                         ltxt,
                         label_w,
                         "[Enter/a: add]",
@@ -3766,7 +3993,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             ltxt,
                             label_w,
                             "[Enter/a: add]",
@@ -3778,7 +4005,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             "net_allow",
                             label_w,
                             "Global/Project only",
@@ -3803,7 +4030,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             if (app.login_pending) "Cancel sign-in" else "Sign in (/login)",
                             label_w,
                             if (prov.len > 0) prov else "(no provider)",
@@ -3817,7 +4044,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             "Sign out (/logout)",
                             label_w,
                             if (prov.len > 0) prov else "(no provider)",
@@ -3829,7 +4056,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                     .refresh => try put_kv_row(
                         lines,
                         margin,
-                        chosen,
+                        row_state,
                         "Refresh auth",
                         label_w,
                         if (ov.providers.loaded) "re-check providers" else "load providers",
@@ -3855,7 +4082,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             pname,
                             label_w,
                             entry.status_label(),
@@ -3876,7 +4103,7 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         try put_kv_row(
                             lines,
                             margin,
-                            chosen,
+                            row_state,
                             "Claude Code",
                             label_w,
                             if (c.logged_in) "signed in" else "not signed in",
@@ -3886,6 +4113,15 @@ fn layout_settings_overlay(lines: *Lines, app: *App, height: u16) !?Position {
                         );
                     },
                 },
+            }
+            const row_end_y: u16 = @intCast(lines.lines.items.len);
+            if (row_end_y > row_y and row_y < height) {
+                app.hit_map.add(.{
+                    .x = 0,
+                    .y = row_y,
+                    .w = lines.width,
+                    .h = @min(row_end_y - row_y, height - row_y),
+                }, .{ .settings_row = idx });
             }
         }
     }
@@ -3924,11 +4160,27 @@ fn layout_model_picker(lines: *Lines, app: *App, height: u16) !?Position {
         const first = picker.scroll;
         const current = app.status.model();
         for (first..@min(count, first + page)) |index| {
-            const model = picker.visible_model(app.models, @intCast(index)) orelse continue;
+            const idx_u32: u32 = @intCast(index);
+            const model = picker.visible_model(app.models, idx_u32) orelse continue;
+            const row_y: u16 = @intCast(lines.lines.items.len);
             const chosen = index == picker.selected;
-            const bg: Color = if (chosen) lines.palette.selection else .default;
-            const style: Style = if (chosen) overlay_sel_style(lines) else lines.s_normal();
-            const meta_style: Style = if (chosen) overlay_sel_dim(lines) else lines.s_dim();
+            const hovered = app.is_hovered(.{ .model_row = idx_u32 });
+            const row_state = RowHighlight.from(chosen, hovered);
+            const bg: Color = switch (row_state) {
+                .selected => lines.palette.selection,
+                .hovered => lines.palette.surface,
+                .normal => .default,
+            };
+            const style: Style = switch (row_state) {
+                .selected => overlay_sel_style(lines),
+                .hovered => overlay_hover_style(lines),
+                .normal => lines.s_normal(),
+            };
+            const meta_style: Style = switch (row_state) {
+                .selected => overlay_sel_dim(lines),
+                .hovered => overlay_hover_dim(lines),
+                .normal => lines.s_dim(),
+            };
             var full_buf: [256]u8 = undefined;
             const full = std.mem.print(
                 &full_buf,
@@ -3946,6 +4198,11 @@ fn layout_model_picker(lines: *Lines, app: *App, height: u16) !?Position {
                 try lines.put(model.name, meta_style, false);
             }
             try lines.fill_row(bg);
+            if (row_y < height) {
+                app.hit_map.add(.{ .x = 0, .y = row_y, .w = lines.width, .h = 1 }, .{
+                    .model_row = idx_u32,
+                });
+            }
         }
     }
     try overlay_footer(lines, margin, "Type to filter  Enter: select  Esc: close", "", spacious);
@@ -3974,11 +4231,27 @@ fn layout_fork_picker(lines: *Lines, app: *App, height: u16) !void {
         popup.adjust_scroll(&picker.scroll, picker.selected, count, page);
         const first = picker.scroll;
         for (first..@min(count, first + page)) |index| {
+            const idx_u32: u32 = @intCast(index);
             const entry = picker.entries.items[index];
+            const row_y: u16 = @intCast(lines.lines.items.len);
             const chosen = index == picker.selected;
-            const bg: Color = if (chosen) lines.palette.selection else .default;
-            const style: Style = if (chosen) overlay_sel_style(lines) else lines.s_normal();
-            const meta_style: Style = if (chosen) overlay_sel_dim(lines) else lines.s_dim();
+            const hovered = app.is_hovered(.{ .fork_row = idx_u32 });
+            const row_state = RowHighlight.from(chosen, hovered);
+            const bg: Color = switch (row_state) {
+                .selected => lines.palette.selection,
+                .hovered => lines.palette.surface,
+                .normal => .default,
+            };
+            const style: Style = switch (row_state) {
+                .selected => overlay_sel_style(lines),
+                .hovered => overlay_hover_style(lines),
+                .normal => lines.s_normal(),
+            };
+            const meta_style: Style = switch (row_state) {
+                .selected => overlay_sel_dim(lines),
+                .hovered => overlay_hover_dim(lines),
+                .normal => lines.s_dim(),
+            };
             var idx_buf: [24]u8 = undefined;
             const label = std.mem.print(&idx_buf, "#{d} ", .{entry.turn_index}) catch "# ";
             if (margin > 0) try lines.put_spaces(margin, .{ .bg = bg });
@@ -3990,6 +4263,11 @@ fn layout_fork_picker(lines: *Lines, app: *App, height: u16) !void {
                 entry.text;
             try lines.put(first_line, style, false);
             try lines.fill_row(bg);
+            if (row_y < height) {
+                app.hit_map.add(.{ .x = 0, .y = row_y, .w = lines.width, .h = 1 }, .{
+                    .fork_row = idx_u32,
+                });
+            }
         }
     }
     try overlay_footer(
@@ -4079,11 +4357,27 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !?Position {
         const aligned = inner_right > margin + right_width + 8;
 
         for (first..@min(count, first + page)) |index| {
-            const entry = picker.visible_entry(@intCast(index)) orelse continue;
+            const idx_u32: u32 = @intCast(index);
+            const entry = picker.visible_entry(idx_u32) orelse continue;
+            const row_y: u16 = @intCast(lines.lines.items.len);
             const chosen = index == picker.selected;
-            const bg: Color = if (chosen) lines.palette.selection else .default;
-            const style: Style = if (chosen) overlay_sel_style(lines) else lines.s_normal();
-            const meta_style: Style = if (chosen) overlay_sel_dim(lines) else lines.s_dim();
+            const hovered = app.is_hovered(.{ .resume_row = idx_u32 });
+            const row_state = RowHighlight.from(chosen, hovered);
+            const bg: Color = switch (row_state) {
+                .selected => lines.palette.selection,
+                .hovered => lines.palette.surface,
+                .normal => .default,
+            };
+            const style: Style = switch (row_state) {
+                .selected => overlay_sel_style(lines),
+                .hovered => overlay_hover_style(lines),
+                .normal => lines.s_normal(),
+            };
+            const meta_style: Style = switch (row_state) {
+                .selected => overlay_sel_dim(lines),
+                .hovered => overlay_hover_dim(lines),
+                .normal => lines.s_dim(),
+            };
             var age_buf: [16]u8 = undefined;
             var size_buf: [16]u8 = undefined;
             const age = popup.format_age(entry.last_active, now_s, &age_buf);
@@ -4123,6 +4417,11 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !?Position {
                 try lines.put(size, meta_style, false);
             }
             try lines.fill_row(bg);
+            if (row_y < height) {
+                app.hit_map.add(.{ .x = 0, .y = row_y, .w = lines.width, .h = 1 }, .{
+                    .resume_row = idx_u32,
+                });
+            }
         }
     }
     const hint: []const u8 = switch (picker.mode) {
@@ -4138,8 +4437,10 @@ fn layout_resume(lines: *Lines, app: *App, height: u16, now_s: i64) !?Position {
 }
 fn layout_command_popup(
     lines: *Lines,
+    app: *const App,
     cmd: *popup.CommandPopup,
     max_rows: u16,
+    hits: ?*hit.HitMap,
 ) !void {
     if (max_rows == 0) return;
     const bg = lines.palette.surface;
@@ -4179,20 +4480,31 @@ fn layout_command_popup(
     name_col = @min(name_col, @max(12, lines.width / 2));
 
     for (first..last) |idx| {
-        const entry = cmd.matched_entry(@intCast(idx)) orelse continue;
+        const idx_u32: u32 = @intCast(idx);
+        const entry = cmd.matched_entry(idx_u32) orelse continue;
+        const row_y: u16 = @intCast(lines.lines.items.len);
         const chosen = idx == cmd.selected;
-        const row_bg = if (chosen) lines.palette.selection else bg;
+        const hovered = app.is_hovered(.{ .command_row = idx_u32 });
+        const row_bg = if (chosen or hovered) lines.palette.selection else bg;
         const chosen_style: Style = .{
             .fg = lines.palette.strong,
             .bg = row_bg,
             .mods = .{ .bold = true, .selection = true },
         };
+        const hover_style: Style = .{
+            .fg = lines.palette.strong,
+            .bg = row_bg,
+        };
         const name_style: Style = if (chosen)
             chosen_style
+        else if (hovered)
+            hover_style
         else
             .{ .fg = lines.palette.text, .bg = row_bg };
         const desc_style: Style = if (chosen)
             chosen_style
+        else if (hovered)
+            .{ .fg = lines.palette.text, .bg = row_bg, .mods = .{ .dim = true } }
         else
             .{ .fg = lines.palette.muted, .bg = row_bg, .mods = .{ .dim = true } };
         try lines.put(if (chosen) "> " else "  ", name_style, false);
@@ -4204,6 +4516,9 @@ fn layout_command_popup(
             try lines.put(entry.description, desc_style, false);
         }
         try lines.fill_row(row_bg);
+        if (hits) |hm| {
+            hm.add(.{ .x = 0, .y = row_y, .w = lines.width, .h = 1 }, .{ .command_row = idx_u32 });
+        }
     }
     if (has_scroll) {
         var indicator_buf: [96]u8 = undefined;
@@ -4224,6 +4539,7 @@ fn layout_command_popup(
 }
 
 fn layout_help(lines: *Lines, app: *App, height: u16) !void {
+    app.hit_map.add(.{ .x = 0, .y = 0, .w = lines.width, .h = height }, .help_overlay_area);
     const margin = overlay_margin(lines.width);
     const spacious = height >= 7;
     const chrome: u16 = 2 + (if (spacious) @as(u16, 2) else 0) + 1;
@@ -4341,10 +4657,26 @@ fn layout_subagents(lines: *Lines, app: *App, height: u16, now_ms: i64) !void {
         const prefix_w: u16 = margin + 2;
         const left_budget: u16 = usable_right -| prefix_w -| right_w -| 1;
         for (drawer.list()[first..end], first..) |*entry, index| {
+            const idx_u32: u32 = @intCast(index);
+            const row_y: u16 = @intCast(lines.lines.items.len);
             const selected = index == drawer.choice;
-            const bg: Color = if (selected) lines.palette.selection else .default;
-            const name_style: Style = if (selected) overlay_sel_style(lines) else lines.s_normal();
-            const dim_s: Style = if (selected) overlay_sel_dim(lines) else lines.s_dim();
+            const hovered = app.is_hovered(.{ .subagents_row = idx_u32 });
+            const row_state = RowHighlight.from(selected, hovered);
+            const bg: Color = switch (row_state) {
+                .selected => lines.palette.selection,
+                .hovered => lines.palette.surface,
+                .normal => .default,
+            };
+            const name_style: Style = switch (row_state) {
+                .selected => overlay_sel_style(lines),
+                .hovered => overlay_hover_style(lines),
+                .normal => lines.s_normal(),
+            };
+            const dim_s: Style = switch (row_state) {
+                .selected => overlay_sel_dim(lines),
+                .hovered => overlay_hover_dim(lines),
+                .normal => lines.s_dim(),
+            };
             const state_text: []const u8 = if (entry.state) |st| @tagName(st) else "unknown";
             var elapsed_buffer: [24]u8 = undefined;
             const elapsed_text = subagent_elapsed(&elapsed_buffer, entry, now_ms);
@@ -4405,6 +4737,11 @@ fn layout_subagents(lines: *Lines, app: *App, height: u16, now_ms: i64) !void {
                 try put_right_aligned(lines, cost_text, cost_col_w, name_style);
             }
             try lines.fill_row(bg);
+            if (row_y < height) {
+                app.hit_map.add(.{ .x = 0, .y = row_y, .w = lines.width, .h = 1 }, .{
+                    .subagents_row = idx_u32,
+                });
+            }
         }
     }
     if (drawer.left_out > 0) {
@@ -4417,16 +4754,28 @@ fn layout_subagents(lines: *Lines, app: *App, height: u16, now_ms: i64) !void {
     }
     try overlay_footer(lines, margin, hint, notice, spacious);
 }
-fn layout_transcript_head(lines: *Lines, app: *const App) !void {
+fn layout_transcript_head(lines: *Lines, app: *App) !void {
     const drawer = &app.subagents;
     assert(drawer.view == .transcript);
     assert(drawer.shown < drawer.count);
-    try lines.put("Transcript · ", lines.s_bold(), false);
-    try lines.put(drawer.list()[drawer.shown].name(), lines.s_bold(), false);
-    try lines.put(" · read-only", lines.s_dim(), false);
-    try lines.newline();
-    try lines.put("PgUp/PgDn: scroll  Esc: back", lines.s_dim(), false);
-    try lines.newline();
+    const hovered = app.is_hovered(.subagents_transcript_back);
+    const head_bg: Color = if (hovered) lines.palette.surface else .default;
+    const bold_s: Style = .{
+        .fg = lines.palette.strong,
+        .bg = head_bg,
+        .mods = .{ .bold = true },
+    };
+    const dim_s: Style = .{
+        .fg = if (hovered) lines.palette.text else lines.palette.muted,
+        .bg = head_bg,
+        .mods = .{ .dim = !hovered, .underline = if (hovered) .single else .none },
+    };
+    try lines.put("Transcript · ", bold_s, false);
+    try lines.put(drawer.list()[drawer.shown].name(), bold_s, false);
+    try lines.put(" · read-only", dim_s, false);
+    try lines.fill_row(head_bg);
+    try lines.put("PgUp/PgDn: scroll  Esc: back", dim_s, false);
+    try lines.fill_row(head_bg);
 }
 
 fn subagent_state_color(pal: theme.Palette, state: ?Subagents.State) Color {
@@ -4551,7 +4900,7 @@ pub fn format_footer_tokens(stats: *const status_file.Status, buf: []u8) []const
     return tw.buffered();
 }
 
-fn footer_two_line(lines: *Lines, app: *const App) !void {
+fn footer_two_line(lines: *Lines, app: *const App, hits: ?*hit.HitMap) !void {
     const bg = lines.palette.surface;
     const stats = &app.status;
     const full_width = lines.width;
@@ -4613,17 +4962,27 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     }
     lines.width = full_width;
 
+    const line1_y: u16 = @intCast(lines.lines.items.len);
     if (show_chips) {
         const target = inner_right - chips_width;
         if (lines.column < target) {
             try lines.put_spaces(target - lines.column, .{ .bg = bg });
         }
         if (app.login_pending) {
-            try lines.put(
-                "[login]",
-                .{ .fg = lines.palette.warning, .bg = bg, .mods = .{ .bold = true } },
-                false,
-            );
+            const x0 = lines.column;
+            const hov = app.is_hovered(.{ .footer_chip = .login });
+            try lines.put("[login]", .{
+                .fg = lines.palette.warning,
+                .bg = if (hov) lines.palette.selection else bg,
+                .mods = .{ .bold = true, .underline = if (hov) .single else .none },
+            }, false);
+            if (hits) |hm| {
+                if (lines.column > x0) {
+                    hm.add(.{ .x = x0, .y = line1_y, .w = lines.column - x0, .h = 1 }, .{
+                        .footer_chip = .login,
+                    });
+                }
+            }
             try lines.put("  ", .{ .bg = bg }, false);
         }
         if (is_btw) {
@@ -4635,30 +4994,71 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
             try lines.put("  ", .{ .bg = bg }, false);
         }
         if (tools_all) {
-            try lines.put(
-                "[tools:all]",
-                .{ .fg = lines.palette.warning, .bg = bg, .mods = .{ .bold = true } },
-                false,
-            );
+            const x0 = lines.column;
+            const hov = app.is_hovered(.{ .footer_chip = .tools_all });
+            try lines.put("[tools:all]", .{
+                .fg = lines.palette.warning,
+                .bg = if (hov) lines.palette.selection else bg,
+                .mods = .{ .bold = true, .underline = if (hov) .single else .none },
+            }, false);
+            if (hits) |hm| {
+                if (lines.column > x0) {
+                    hm.add(.{ .x = x0, .y = line1_y, .w = lines.column - x0, .h = 1 }, .{
+                        .footer_chip = .tools_all,
+                    });
+                }
+            }
             try lines.put("  ", .{ .bg = bg }, false);
         }
         if (sub_badge.len > 0) {
-            try lines.put(
-                sub_badge,
-                .{
-                    .fg = if (sub_active > 0) lines.palette.warning else lines.palette.muted,
-                    .bg = bg,
-                    .mods = .{ .bold = sub_active > 0 },
+            const x0 = lines.column;
+            const hov = app.is_hovered(.{ .footer_chip = .subagents });
+            try lines.put(sub_badge, .{
+                .fg = if (sub_active > 0)
+                    lines.palette.warning
+                else if (hov)
+                    lines.palette.strong
+                else
+                    lines.palette.muted,
+                .bg = if (hov) lines.palette.selection else bg,
+                .mods = .{
+                    .bold = sub_active > 0 or hov,
+                    .underline = if (hov) .single else .none,
                 },
-                false,
-            );
+            }, false);
+            if (hits) |hm| {
+                if (lines.column > x0) {
+                    hm.add(.{ .x = x0, .y = line1_y, .w = lines.column - x0, .h = 1 }, .{
+                        .footer_chip = .subagents,
+                    });
+                }
+            }
             try lines.put("  ", .{ .bg = bg }, false);
         }
-        try lines.put(mode_text, .{
-            .fg = if (is_full_mode) lines.palette.warning else lines.palette.muted,
-            .bg = bg,
-            .mods = .{ .bold = is_full_mode },
-        }, false);
+        {
+            const x0 = lines.column;
+            const hov = app.is_hovered(.{ .footer_chip = .mode });
+            try lines.put(mode_text, .{
+                .fg = if (is_full_mode)
+                    lines.palette.warning
+                else if (hov)
+                    lines.palette.strong
+                else
+                    lines.palette.muted,
+                .bg = if (hov) lines.palette.selection else bg,
+                .mods = .{
+                    .bold = is_full_mode or hov,
+                    .underline = if (hov) .single else .none,
+                },
+            }, false);
+            if (hits) |hm| {
+                if (lines.column > x0) {
+                    hm.add(.{ .x = x0, .y = line1_y, .w = lines.column - x0, .h = 1 }, .{
+                        .footer_chip = .mode,
+                    });
+                }
+            }
+        }
         if (app.busy) {
             try lines.put("  ", .{ .bg = bg }, false);
             const run_s: Style = .{
@@ -4670,7 +5070,6 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
         }
     }
     try lines.fill_row(bg);
-
     // Footer Line 2: tokens, cost, context %, usage meter, and (provider) model · effort.
     if (margin > 0) try lines.put_spaces(margin, .{ .bg = bg });
     const sep: []const u8 = if (full_width >= 48) "  " else " ";
@@ -4705,24 +5104,42 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
         }
     }
 
+    const line2_y: u16 = @intCast(lines.lines.items.len);
     if (stats.usage.snapshot) |*snapshot| {
         if (snapshot.count > 0) {
             var u_buf: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
             const compact = stats.usage.compact(&snapshot.rows()[0], &u_buf);
+            const hov = app.is_hovered(.{ .footer_chip = .usage });
+            const u_bg = if (hov) lines.palette.selection else bg;
             const u_style: Style = if (snapshot.state == .stale)
-                .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } }
+                .{
+                    .fg = if (hov) lines.palette.text else lines.palette.muted,
+                    .bg = u_bg,
+                    .mods = .{ .dim = !hov, .underline = if (hov) .single else .none },
+                }
             else
-                .{ .fg = lines.palette.text, .bg = bg };
+                .{
+                    .fg = if (hov) lines.palette.strong else lines.palette.text,
+                    .bg = u_bg,
+                    .mods = .{ .underline = if (hov) .single else .none },
+                };
             if (need_sep) try lines.put(sep, .{ .bg = bg }, false);
+            const x0 = lines.column;
             if (compact.label.len > 0) {
                 try lines.put(compact.label, u_style, false);
                 try lines.put(" ", u_style, false);
             }
             try lines.put(compact.value, u_style, false);
+            if (hits) |hm| {
+                if (lines.column > x0) {
+                    hm.add(.{ .x = x0, .y = line2_y, .w = lines.column - x0, .h = 1 }, .{
+                        .footer_chip = .usage,
+                    });
+                }
+            }
             need_sep = true;
         }
     }
-
     // Right-hand side: (provider) model · effort, with graceful fallbacks on narrow widths.
     var right_buf: [160]u8 = undefined;
     var rw: Writer = .fixed(&right_buf);
@@ -4750,7 +5167,20 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
     }
     if (lines.column + right_w + 2 <= inner_right) {
         try lines.put_spaces(inner_right - right_w - lines.column, .{ .bg = bg });
-        try lines.put(chosen_right, .{ .fg = lines.palette.muted, .bg = bg }, false);
+        const x0 = lines.column;
+        const hov = app.is_hovered(.{ .footer_chip = .model });
+        try lines.put(chosen_right, .{
+            .fg = if (hov) lines.palette.strong else lines.palette.muted,
+            .bg = if (hov) lines.palette.selection else bg,
+            .mods = .{ .underline = if (hov) .single else .none },
+        }, false);
+        if (hits) |hm| {
+            if (lines.column > x0) {
+                hm.add(.{ .x = x0, .y = line2_y, .w = lines.column - x0, .h = 1 }, .{
+                    .footer_chip = .model,
+                });
+            }
+        }
     }
     try lines.fill_row(bg);
 }
@@ -4805,25 +5235,40 @@ pub fn draw(
 ) !void {
     assert(front.cols == back.cols);
     assert(front.rows == back.rows);
-    if (front.cols == 0 or front.rows == 0) return;
+    if (front.cols == 0 or front.rows == 0) {
+        app.hit_map.clear();
+        app.hover = null;
+        return;
+    }
     back.clear();
     const width = front.cols;
     const height = front.rows;
+    app.hit_map.reset(width, height, method);
     const pal = theme.palette(app.theme_preset);
     const chat_width: u16 = @max(1, width -| 1);
     var chat = Lines.init(arena, chat_width, method, depth, pal);
     var prompt = Lines.init(arena, width, method, depth, pal);
     var status = Lines.init(arena, width, method, depth, pal);
+    var status_hits: hit.HitMap = .{};
+    status_hits.reset(width, 4, method);
     const footer_margin: u16 = if (width > 4) 1 else 0;
     const workflow_available = app.workflow_text().len > 0;
     if (workflow_available) {
-        const wf_s: Style = .{ .fg = pal.muted, .bg = pal.surface, .mods = .{ .dim = true } };
-        if (footer_margin > 0) try status.put_spaces(footer_margin, .{ .bg = pal.surface });
+        const wf_hov = app.is_hovered(.footer_workflow);
+        const wf_bg = if (wf_hov) pal.selection else pal.surface;
+        const wf_s: Style = .{
+            .fg = if (wf_hov) pal.strong else pal.muted,
+            .bg = wf_bg,
+            .mods = .{ .dim = !wf_hov, .underline = if (wf_hov) .single else .none },
+        };
+        if (footer_margin > 0) try status.put_spaces(footer_margin, .{ .bg = wf_bg });
         try status.put(app.workflow_text(), wf_s, false);
-        try status.fill_row(pal.surface);
+        try status.fill_row(wf_bg);
+        status_hits.add(.{ .x = 0, .y = 0, .w = width, .h = 1 }, .footer_workflow);
     }
-    try footer_two_line(&status, app);
-    const cursor = try layout_prompt(&prompt, &app.editor);
+    try footer_two_line(&status, app, &status_hits);
+    var prompt_spans: std.ArrayList(hit.PromptRowSpan) = .empty;
+    const cursor = try layout_prompt(&prompt, &app.editor, &prompt_spans);
     const wanted_status: u16 = 2 + @as(u16, @intFromBool(workflow_available));
     const status_rows: u16 = if (height > wanted_status) wanted_status else 1;
     const text_rows = height - status_rows;
@@ -4840,17 +5285,19 @@ pub fn draw(
     const composer_gap: u16 = if (frame_rows == 2 and raw_above_prompt >= 2) 1 else 0;
     const area_above_prompt = raw_above_prompt - composer_gap;
     var cmd_lines = Lines.init(arena, width, method, depth, pal);
+    var popup_hits: hit.HitMap = .{};
+    popup_hits.reset(width, area_above_prompt, method);
     var popup_rows: u16 = 0;
     const overlay_open = app.has_open_overlay();
     const card = if (overlay_open) null else app.open_request();
     var card_cursor: ?Position = null;
     if (card) |head| {
         if (area_above_prompt > 0) {
-            card_cursor = try layout_request(&cmd_lines, app, head);
+            card_cursor = try layout_request(&cmd_lines, app, head, &popup_hits);
             popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
         }
     } else if (app.command_popup.open and area_above_prompt > 0 and !overlay_open) {
-        try layout_command_popup(&cmd_lines, &app.command_popup, area_above_prompt);
+        try layout_command_popup(&cmd_lines, app, &app.command_popup, area_above_prompt, &popup_hits);
         popup_rows = @intCast(@min(cmd_lines.lines.items.len, area_above_prompt));
     } else if (app.queue.len > 0 and area_above_prompt > 0 and !overlay_open) {
         try layout_queue(&cmd_lines, app.queue, area_above_prompt);
@@ -4870,6 +5317,7 @@ pub fn draw(
     }
     var overlay_cursor: ?Position = null;
     if (app.status.usage.shown) {
+        app.hit_map.add(.{ .x = 0, .y = 0, .w = width, .h = text_rows }, .usage_overlay_area);
         chat.width = width;
         try layout_usage(&chat, &app.status.usage, text_rows);
         paint_lines(back, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
@@ -4889,7 +5337,23 @@ pub fn draw(
                 try layout_transcript_head(&head, app);
                 const head_rows: u16 = @intCast(@min(head.lines.items.len, text_rows));
                 paint_lines(back, &head, 0, head_rows, 0);
+                if (head_rows > 0) {
+                    app.hit_map.add(.{
+                        .x = 0,
+                        .y = 0,
+                        .w = width,
+                        .h = head_rows,
+                    }, .subagents_transcript_back);
+                }
                 const body_rows = text_rows - head_rows;
+                if (body_rows > 0) {
+                    app.hit_map.add(.{
+                        .x = 0,
+                        .y = head_rows,
+                        .w = width,
+                        .h = body_rows,
+                    }, .subagents_transcript_area);
+                }
                 app.page_rows = @max(1, body_rows);
                 const drawer = &app.subagents;
                 const wanted: u32 = @as(u32, body_rows) +| @as(u32, drawer.scroll) +|
@@ -4978,9 +5442,32 @@ pub fn draw(
         const tail_start = count -| chat_rows;
         app.page_offset = @intCast(@min(app.page_offset, tail_start));
         const end = count - app.page_offset;
-        paint_cached_lines(back, &screen.chat_cache, end -| chat_rows, end, 0);
+        const visible_first = end -| chat_rows;
+        paint_cached_lines(back, &screen.chat_cache, visible_first, end, 0);
+        if (chat_rows > 0) {
+            app.hit_map.add(.{ .x = 0, .y = 0, .w = width, .h = chat_rows }, .chat_area);
+            const row_count = source.row_count();
+            for (visible_first..end, 0..) |cache_idx, offset| {
+                const screen_y: u16 = @intCast(offset);
+                if (screen_y >= chat_rows) break;
+                const item_idx = screen.chat_cache.lines.items[cache_idx].key.item;
+                if (item_idx >= row_count) continue;
+                switch (source.row(item_idx).kind) {
+                    .tool_call => app.hit_map.add(
+                        .{ .x = 0, .y = screen_y, .w = width, .h = 1 },
+                        .chat_tool_toggle,
+                    ),
+                    .reasoning => app.hit_map.add(
+                        .{ .x = 0, .y = screen_y, .w = width, .h = 1 },
+                        .chat_reasoning_toggle,
+                    ),
+                    else => {},
+                }
+            }
+        }
         if (popup_rows > 0) {
             paint_lines(back, &cmd_lines, 0, popup_rows, chat_rows);
+            app.hit_map.append_shifted(&popup_hits, chat_rows, popup_rows);
         }
         if (frame_rows == 2) {
             const focused = !app.command_popup.open and card == null;
@@ -4998,6 +5485,18 @@ pub fn draw(
         }
         if (prompt_rows > 0) {
             paint_lines(back, &prompt, prompt_start, prompt_start + prompt_rows, prompt_row);
+            app.hit_map.add(
+                .{ .x = 0, .y = prompt_row, .w = width, .h = prompt_rows },
+                .composer_area,
+            );
+            const span_end = @min(prompt_start + prompt_rows, prompt_spans.items.len);
+            if (prompt_start < span_end) {
+                for (prompt_spans.items[prompt_start..span_end], 0..) |span, offset| {
+                    var mapped = span;
+                    mapped.screen_row = prompt_row + @as(u16, @intCast(offset));
+                    app.hit_map.add_prompt_row(mapped);
+                }
+            }
         }
         if (hint_rows > 0) {
             var hint = Lines.init(arena, width, method, depth, pal);
@@ -5013,6 +5512,10 @@ pub fn draw(
         }
     }
     paint_lines(back, &status, 0, status_rows, text_rows);
+    app.hit_map.append_shifted(&status_hits, text_rows, status_rows);
+    if (app.hover) |active_hover| {
+        if (!app.hit_map.contains_kind(active_hover)) app.hover = null;
+    }
     if (clear) front.clear();
     var out: Writer.Allocating = .init(arena);
     _ = try diff.diff(front, back, &out.writer, .{
@@ -5508,7 +6011,7 @@ test "tui screen: footer line 2 preserves thinking effort on narrow 80-col width
 
     const pal = theme.palette(app.theme_preset);
     var status = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
-    try footer_two_line(&status, &app);
+    try footer_two_line(&status, &app, null);
     try testing.expectEqual(@as(usize, 2), status.lines.items.len);
     const line2 = status.row_text(1);
     try testing.expect(std.mem.find(u8, line2, "high") != null);
@@ -5786,7 +6289,7 @@ test "tui screen: approval chips wrap cleanly at 50 cols without clipping Deny o
     defer head.arena.deinit();
 
     var lines = Lines.init(arena, 50, .grapheme_cluster, .truecolor, theme.palette(.targino));
-    _ = try layout_request(&lines, &app, &head);
+    _ = try layout_request(&lines, &app, &head, null);
     const all = try test_strip_ansi(arena, lines.output.writer.buffered());
     try testing.expect(std.mem.find(u8, all, "[y] Allow once") != null);
     try testing.expect(std.mem.find(u8, all, "[n] Deny") != null);

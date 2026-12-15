@@ -14,6 +14,7 @@ pub const cli = @import("cli.zig");
 pub const model_match = @import("model_match.zig");
 pub const oneshot = @import("oneshot.zig");
 pub const usage_cli = @import("usage_cli.zig");
+pub const hit = @import("hit.zig");
 pub const popup = @import("popup.zig");
 pub const subagents = @import("subagents.zig");
 pub const theme = @import("theme.zig");

@@ -5,6 +5,8 @@ const status_file = client_file.status;
 const subagent_activity = client_file.workflow_status;
 const ProviderUsage = client_file.ProviderUsage;
 const event = @import("event.zig");
+const cells = @import("cells.zig");
+const hit = @import("hit.zig");
 const popup = @import("popup.zig");
 const renderer = @import("renderer.zig");
 const Subagents = @import("subagents.zig");
@@ -272,6 +274,10 @@ host_closing: bool = false,
 /// The prompts the host holds for the running turn, oldest first; the arena owns the text.
 queue_arena: std.heap.ArenaAllocator,
 queue: []const wire.QueueEntry = &.{},
+/// Layout-driven cell hit map populated by `Screen.draw` each frame.
+hit_map: hit.HitMap = .{},
+/// Currently hovered interactive target, or null when off-target.
+hover: ?hit.HitKind = null,
 
 pub fn init(
     gpa: Allocator,
@@ -438,6 +444,12 @@ pub fn close_overlays(app: *App) void {
     app.help_overlay.close();
     app.subagents.close();
     app.command_popup.close();
+    app.hover = null;
+}
+
+pub fn is_hovered(app: *const App, kind: hit.HitKind) bool {
+    const cur = app.hover orelse return false;
+    return cur.eql(kind);
 }
 pub fn branch(app: *const App) []const u8 {
     return app.branch_bytes[0..app.branch_len];
@@ -1254,6 +1266,7 @@ fn clear_requests(app: *App) void {
 fn focus_request(app: *App) void {
     app.request_choice = 0;
     app.request_editor = .{};
+    app.hover = null;
     const head = app.open_request() orelse return;
     switch (head.form()) {
         .select => for (head.options, 0..) |option, index| {
@@ -1908,7 +1921,16 @@ fn open_fork(app: *App) Error!void {
     }
 }
 fn fork_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Error!void {
-    switch (app.fork_picker.handle_key(key, app.page_rows)) {
+    try app.apply_fork_action(client, arena, app.fork_picker.handle_key(key, app.page_rows));
+}
+
+fn apply_fork_action(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    action: popup.ForkPicker.Action,
+) Error!void {
+    switch (action) {
         .none, .close => {},
         .fork => |entry| {
             const item_id = try arena.dupe(u8, entry.item_id);
@@ -1968,7 +1990,23 @@ fn model_picker_input(
     events: *const event.EventList,
 ) Error!void {
     const typed = if (key.text.len > 0) events.text(key.text) else "";
-    switch (try app.model_picker.handle_key(app.gpa, app.models, key, typed, app.page_rows)) {
+    const action = try app.model_picker.handle_key(
+        app.gpa,
+        app.models,
+        key,
+        typed,
+        app.page_rows,
+    );
+    try app.apply_model_picker_action(client, arena, action);
+}
+
+fn apply_model_picker_action(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    action: popup.ModelPicker.Action,
+) Error!void {
+    switch (action) {
         .none, .close => {},
         .select => |index| {
             if (index >= app.models.len) return;
@@ -2163,16 +2201,35 @@ pub fn input(
     batch: Batch,
 ) Error!InputOutcome {
     const key = switch (data) {
-        .key => |key| key,
+        .key => |key| blk: {
+            app.hover = null;
+            break :blk key;
+        },
         .focus_gained => {
             app.focused = true;
             return .stay;
         },
         .focus_lost => {
             app.focused = false;
+            app.hover = null;
+            return .stay;
+        },
+        .resize => {
+            app.hit_map.clear();
+            app.hover = null;
+            return .stay;
+        },
+        .motion => |motion| {
+            app.handle_motion(motion);
+            return .stay;
+        },
+        .mouse => |mouse| return app.handle_mouse(client, arena, mouse),
+        .wheel => |wheel| {
+            try app.handle_wheel(client, arena, wheel);
             return .stay;
         },
         .paste => |paste| {
+            app.hover = null;
             const pasted = events.text(paste.text);
             if (app.resume_picker.open) {
                 app.resume_picker.paste(pasted);
@@ -2484,7 +2541,16 @@ fn open_subagents(app: *App, client: *Client, arena: Allocator) Error!void {
 }
 
 fn subagents_input(app: *App, client: *Client, arena: Allocator, key: event.Key) Error!void {
-    switch (app.subagents.handle_key(key, app.page_rows)) {
+    try app.apply_subagents_action(client, arena, app.subagents.handle_key(key, app.page_rows));
+}
+
+fn apply_subagents_action(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    action: Subagents.Action,
+) Error!void {
+    switch (action) {
         .none => {},
         .close => app.subagents.close(),
         .open_transcript => |index| {
@@ -2565,6 +2631,15 @@ fn resume_input(
 ) Error!bool {
     const typed = if (key.text.len > 0) events.text(key.text) else "";
     const action = app.resume_picker.handle_key(key, typed, app.session_len > 0, app.page_rows);
+    return app.apply_resume_action(client, arena, action);
+}
+
+fn apply_resume_action(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    action: popup.ResumePicker.Action,
+) Error!bool {
     switch (action) {
         .none, .close => return false,
         .exit => return true,
@@ -2850,9 +2925,19 @@ fn settings_overlay_input(
     arena: Allocator,
     key: event.Key,
 ) Error!void {
+    const action = app.settings_overlay.handle_key(key, app.page_rows, app.login_pending);
+    try app.apply_settings_action(client, arena, action);
+}
+
+fn apply_settings_action(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    action: popup.SettingsOverlay.Action,
+) Error!void {
     const ov = &app.settings_overlay;
     const ap = &ov.access;
-    switch (ov.handle_key(key, app.page_rows, app.login_pending)) {
+    switch (action) {
         .none, .close => {},
         .tab_changed => |next_tab| {
             if (next_tab == .account and !ov.providers.loaded) {
@@ -2945,6 +3030,287 @@ fn settings_overlay_input(
         },
         .refresh_providers => try app.refresh_providers(client, arena, true),
     }
+}
+
+fn handle_motion(app: *App, motion: event.Motion) void {
+    if (motion.button != null or motion.mods.shift) {
+        app.hover = null;
+        return;
+    }
+    const cell = app.hit_map.point_to_cell(motion.position) orelse {
+        app.hover = null;
+        return;
+    };
+    const target = app.hit_map.hit_test(cell.x, cell.y) orelse {
+        app.hover = null;
+        return;
+    };
+    app.hover = if (target.is_hoverable()) target else null;
+}
+
+fn handle_wheel(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    wheel: event.Wheel,
+) Error!void {
+    if (!std.math.isFinite(wheel.delta.y) or wheel.delta.y == 0) return;
+    const dir: i32 = if (wheel.delta.y < 0) -1 else 1;
+    const mag_f = @min(@abs(wheel.delta.y), 16.0);
+    const raw_steps: i32 = @max(1, @as(i32, @intFromFloat(@round(mag_f))));
+    const list_delta: i32 = dir * raw_steps;
+    const text_step: u32 = @intCast(@min(raw_steps * 3, 48));
+
+    // Open full-screen overlays own wheel input exclusively (never leak to chat underneath).
+    if (app.status.usage.shown) return;
+    if (app.help_overlay.open) {
+        app.help_overlay.scroll_wheel(dir * @as(i32, @intCast(text_step)), app.page_rows);
+        return;
+    }
+    if (app.subagents.open) {
+        const sub_delta: i32 = switch (app.subagents.view) {
+            .list => list_delta,
+            .transcript => dir * @as(i32, @intCast(text_step)),
+        };
+        app.subagents.scroll_wheel(sub_delta, app.page_rows);
+        return;
+    }
+    if (app.resume_picker.open) {
+        const action = app.resume_picker.scroll_wheel(list_delta, app.page_rows);
+        _ = try app.apply_resume_action(client, arena, action);
+        return;
+    }
+    if (app.model_picker.open) {
+        app.model_picker.scroll_wheel(list_delta, app.page_rows);
+        return;
+    }
+    if (app.fork_picker.open) {
+        app.fork_picker.scroll_wheel(list_delta, app.page_rows);
+        return;
+    }
+    if (app.settings_overlay.open) {
+        app.settings_overlay.scroll_wheel(list_delta, app.page_rows);
+        return;
+    }
+
+    const hit_target: ?hit.HitKind = if (app.hit_map.point_to_cell(wheel.position)) |cell|
+        app.hit_map.hit_test(cell.x, cell.y)
+    else
+        null;
+
+    if (app.command_popup.open) {
+        if (hit_target) |target| {
+            if (target == .command_row) {
+                app.command_popup.scroll_wheel(list_delta);
+                return;
+            }
+        }
+    }
+    if (app.open_request()) |head| {
+        if (head.form() == .select) {
+            if (hit_target) |target| {
+                if (target == .select_option) {
+                    const count = head.choice_count();
+                    if (count > 0) {
+                        const step_u32: u32 = @intCast(raw_steps);
+                        if (dir < 0) {
+                            app.request_choice -|= step_u32;
+                        } else {
+                            app.request_choice = @min(app.request_choice +| step_u32, count - 1);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    if (dir < 0) {
+        app.page_offset +|= text_step;
+    } else {
+        app.page_offset -|= text_step;
+    }
+}
+
+fn handle_mouse(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    mouse: event.Mouse,
+) Error!InputOutcome {
+    if (mouse.button != .left or mouse.action != .press or mouse.mods.shift) return .stay;
+    const cell = app.hit_map.point_to_cell(mouse.position) orelse {
+        app.hover = null;
+        return .stay;
+    };
+    const target = app.hit_map.hit_test(cell.x, cell.y) orelse {
+        app.hover = null;
+        return .stay;
+    };
+
+    // Footer interactive chips are always accessible at the bottom status bar.
+    switch (target) {
+        .footer_workflow => {
+            try app.open_subagents(client, arena);
+            return .stay;
+        },
+        .footer_chip => |chip| {
+            try app.handle_footer_chip_click(client, arena, chip);
+            return .stay;
+        },
+        else => {},
+    }
+
+    // Active full-screen overlays own clicks exclusively (never leak behind overlays).
+    if (app.status.usage.shown) return .stay;
+    if (app.help_overlay.open) return .stay;
+    if (app.subagents.open) {
+        switch (target) {
+            .subagents_row => |idx| {
+                try app.apply_subagents_action(client, arena, app.subagents.select_at(idx));
+            },
+            .subagents_transcript_back => app.subagents.back_to_list(),
+            else => {},
+        }
+        return .stay;
+    }
+    if (app.resume_picker.open) {
+        switch (target) {
+            .resume_row => |idx| {
+                return .of_quit(
+                    try app.apply_resume_action(client, arena, app.resume_picker.open_at(idx)),
+                );
+            },
+            else => return .stay,
+        }
+    }
+    if (app.model_picker.open) {
+        switch (target) {
+            .model_row => |idx| {
+                try app.apply_model_picker_action(client, arena, app.model_picker.select_at(idx));
+            },
+            else => {},
+        }
+        return .stay;
+    }
+    if (app.fork_picker.open) {
+        switch (target) {
+            .fork_row => |idx| {
+                try app.apply_fork_action(client, arena, app.fork_picker.select_at(idx));
+            },
+            else => {},
+        }
+        return .stay;
+    }
+    if (app.settings_overlay.open) {
+        switch (target) {
+            .settings_tab => |tab| {
+                const action = app.settings_overlay.switch_tab(tab);
+                try app.apply_settings_action(client, arena, action);
+            },
+            .settings_row => |idx| {
+                const action = app.settings_overlay.activate_at(idx, app.login_pending);
+                try app.apply_settings_action(client, arena, action);
+            },
+            else => {},
+        }
+        return .stay;
+    }
+
+    if (app.open_request()) |head| {
+        switch (target) {
+            .approval_chip => |decision| {
+                if (head.form() == .approval and head.decisions.contains(decision)) {
+                    try app.answer_approval(client, arena, decision);
+                }
+            },
+            .select_option => |idx| {
+                if (head.form() == .select and idx < head.options.len) {
+                    app.request_choice = idx;
+                    try app.answer_dialog(client, arena, .{ .string = head.options[idx] });
+                }
+            },
+            .confirm_choice => |yes| {
+                if (head.form() == .confirm) {
+                    app.request_choice = if (yes) 0 else 1;
+                    try app.answer_dialog(client, arena, .{ .bool = yes });
+                }
+            },
+            .chat_tool_toggle => app.tools_expanded = !app.tools_expanded,
+            .chat_reasoning_toggle => app.thinking_shown = !app.thinking_shown,
+            else => {},
+        }
+        return .stay;
+    }
+
+    switch (target) {
+        .command_row => |idx| {
+            if (app.command_popup.open) {
+                if (app.command_popup.select_at(idx)) |entry| {
+                    const source = entry.source;
+                    const argument = entry_argument(entry);
+                    try app.complete_command(arena, entry);
+                    if (source == .file or source == .symbol or argument == .required) {
+                        return .stay;
+                    }
+                    return app.submit(client, arena, .steer);
+                }
+            }
+        },
+        .chat_tool_toggle => app.tools_expanded = !app.tools_expanded,
+        .chat_reasoning_toggle => app.thinking_shown = !app.thinking_shown,
+        .composer_area => app.place_composer_cursor(cell.x, cell.y),
+        else => {},
+    }
+    return .stay;
+}
+
+fn handle_footer_chip_click(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    chip: hit.FooterChip,
+) Error!void {
+    switch (chip) {
+        .login => try app.open_settings_tab(client, arena, .account, null),
+        .tools_all, .mode => try app.open_settings_tab(client, arena, .general, null),
+        .subagents => try app.open_subagents(client, arena),
+        .usage => {
+            const usage = &app.status.usage;
+            if (usage.shown) {
+                usage.shown = false;
+            } else if (usage.available()) {
+                app.close_overlays();
+                usage.shown = true;
+            }
+        },
+        .model => try app.open_model_picker(client, arena),
+    }
+}
+
+fn place_composer_cursor(app: *App, col: u16, row: u16) void {
+    if (app.editor.len == 0) return;
+    const span = app.hit_map.prompt_row_at(row) orelse return;
+    const text = app.editor.text();
+    const row_start = @min(@as(usize, span.byte_start), text.len);
+    const row_end = @min(@as(usize, span.byte_end), text.len);
+    if (row_end < row_start) return;
+    var byte_pos = row_start;
+    if (col > span.start_col) {
+        var x: u16 = span.start_col;
+        var segmenter: cells.Segmenter = .{
+            .text = text[row_start..row_end],
+            .method = app.hit_map.width_method,
+        };
+        while (segmenter.next()) |g| {
+            const next_x = x +| g.width;
+            if (col < next_x) break;
+            x = next_x;
+            byte_pos = row_start + segmenter.position;
+        }
+    }
+    const clamped: u32 = @intCast(@min(byte_pos, app.editor.len));
+    app.editor.move_to(clamped);
 }
 
 fn write_wire_setting(
