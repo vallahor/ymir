@@ -426,13 +426,38 @@ pub fn diff(front: *const Buffer, back: *const Buffer, w: *Writer, options: Opti
         try w.writeAll(CLEAR);
         started = true;
     }
+    const front_cells = front.cells.slice();
+    const f_texts = front_cells.items(.text);
+    const f_widths = front_cells.items(.width);
+    const f_styles = front_cells.items(.style);
     const back_cells = back.cells.slice();
     const texts = back_cells.items(.text);
     const widths = back_cells.items(.width);
     const styles = back_cells.items(.style);
     const cols = back.cols;
+    const fast_row_cmp = !options.clear and
+        front.graphemes.items.len == 0 and back.graphemes.items.len == 0 and
+        front.link_spans.items.len == 0 and back.link_spans.items.len == 0;
     for (0..back.rows) |row| {
         const y: u16 = @intCast(row);
+        if (fast_row_cmp) {
+            const row_start = row * cols;
+            const row_end = row_start + cols;
+            if (std.mem.eql(
+                u8,
+                std.mem.sliceAsBytes(f_texts[row_start..row_end]),
+                std.mem.sliceAsBytes(texts[row_start..row_end]),
+            ) and
+                std.mem.eql(u8, f_widths[row_start..row_end], widths[row_start..row_end]) and
+                std.mem.eql(
+                    u8,
+                    std.mem.sliceAsBytes(f_styles[row_start..row_end]),
+                    std.mem.sliceAsBytes(styles[row_start..row_end]),
+                ))
+            {
+                continue;
+            }
+        }
         for (0..cols) |column| {
             const x: u16 = @intCast(column);
             const position = back.index(x, y);

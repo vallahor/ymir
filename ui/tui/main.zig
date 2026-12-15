@@ -596,7 +596,13 @@ fn app_loop(
     var link: Link = .up;
     // The activity frame drawn last: a new tick of the running turn draws again.
     var drawn_tick: ?u64 = null;
+    // Coalesce high-frequency streaming deltas to ~60 FPS while keeping input/idle frames instant.
+    const STREAM_FRAME_INTERVAL_MS: i64 = 16;
+    const ARENA_RETAIN_BYTES: usize = 4 << 20;
+    var last_draw_ms: i64 = -STREAM_FRAME_INTERVAL_MS;
+    var pending_redraw = false;
     while (!renderer.input_ended) {
+        defer _ = arena_state.reset(.{ .retain_with_limit = ARENA_RETAIN_BYTES });
         const arena = arena_state.allocator();
         var again = false;
         const relinked = try relink(app, client, arena, &link);
@@ -615,7 +621,8 @@ fn app_loop(
         }
         const events = &renderer.event_list;
         if (renderer.take_stop()) renderer.stop();
-        const redraw = changed or events.events.items.len > 0 or renderer.clear_next;
+        const had_input = events.events.items.len > 0;
+        const redraw = changed or had_input or renderer.clear_next;
         const items = events.events.items;
         for (items, 0..) |item, index| {
             const batch: App.Batch = if (index + 1 < items.len) switch (items[index + 1].data) {
@@ -664,11 +671,20 @@ fn app_loop(
         else
             null;
         const ticked = turn_tick != drawn_tick;
-        if (redraw or updated or usage_changed or ticked) {
+        const wants_draw = pending_redraw or redraw or updated or usage_changed or ticked;
+        const elapsed_since_draw = clock.elapsed_ms - last_draw_ms;
+        const immediate = had_input or renderer.clear_next or !app.busy or
+            app.open_request() != null or elapsed_since_draw >= STREAM_FRAME_INTERVAL_MS;
+        const defer_drain = again and !had_input and elapsed_since_draw < STREAM_FRAME_INTERVAL_MS;
+        if (wants_draw and immediate and !defer_drain) {
             try draw_frame(&screen, arena, renderer, app, clock);
             if (renderer.input_ended) return .quit;
             renderer.clear_next = false;
             drawn_tick = turn_tick;
+            last_draw_ms = clock.elapsed_ms;
+            pending_redraw = false;
+        } else if (wants_draw) {
+            pending_redraw = true;
         }
         var handles: [1]u32 = undefined;
         const ready: []const u32 = if (client.wait_handle()) |handle| ready: {
@@ -690,10 +706,14 @@ fn app_loop(
             tui.activity.wait_ms(started_ms, clock.elapsed_ms)
         else
             null;
-        const delay = if (tick_delay) |tick_ms|
+        var delay: ?u32 = if (tick_delay) |tick_ms|
             @min(tick_ms, link_delay orelse tick_ms)
         else
             link_delay;
+        if (pending_redraw) {
+            const rem: u32 = @intCast(@max(0, STREAM_FRAME_INTERVAL_MS - elapsed_since_draw));
+            delay = if (delay) |d| @min(d, rem) else rem;
+        }
         _ = try renderer.wait(if (again) 0 else delay, ready);
     }
     return .quit;

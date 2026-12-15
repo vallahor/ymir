@@ -735,7 +735,7 @@ fn find_mentions(app: *App, client: *Client) Error!void {
     if (app.session_len == 0) return;
     const find = app.command_popup.find_wanted() orelse return;
     switch (find.listing) {
-        .commands, .mode_values, .theme_values => unreachable,
+        .commands, .mode_values, .thinking_values, .theme_values => unreachable,
         .files => {
             if (!client.serves(.@"x-ymir/files/find")) return;
             if (app.loading.get(.files_find)) |id| client.cancel_async_id(id);
@@ -858,6 +858,7 @@ fn create(app: *App, client: *Client, arena: Allocator) Error!void {
 
 fn apply_setting(app: *App, value: wire.SettingValue) void {
     app.status.set_setting(value);
+    app.command_popup.set_thinking_options(app.status.thinking_options());
     const ExtraKey = enum { theme };
     if (std.meta.stringToEnum(ExtraKey, value.key) == .theme) {
         if (value.value == .string) app.theme_preset = theme.Preset.parse(value.value.string);
@@ -1383,6 +1384,7 @@ fn run_command(
         .name => try app.rename(client, arena, argument),
         .session => try app.show_session(client, arena),
         .mode => try app.set_mode(client, arena, argument),
+        .thinking => try app.set_thinking(client, arena, argument),
         .theme => try app.set_theme(client, arena, argument),
         .@"export" => try app.export_session(client, arena),
         .copy => return app.copy_reply(),
@@ -1440,6 +1442,47 @@ fn set_mode(app: *App, client: *Client, arena: Allocator, name: []const u8) Erro
         "No such mode");
 }
 
+/// `/thinking <level>` writes the thinking effort; `/thinking` alone opens the effort picker.
+fn set_thinking(app: *App, client: *Client, arena: Allocator, name: []const u8) Error!void {
+    if (name.len == 0) {
+        try app.open_settings(client, arena);
+        app.select_setting(.effort);
+        return;
+    }
+    const aliases = std.StaticStringMap(status_file.Thinking).initComptime(.{
+        .{ "minimal", .low },
+        .{ "max", .xhigh },
+    });
+    const parsed = aliases.get(name) orelse std.meta.stringToEnum(status_file.Thinking, name);
+    const options = app.status.thinking_options();
+    if (parsed) |level| {
+        if (options.contains(level)) {
+            const option_name = EFFORT_NAMES[@backingInt(level)];
+            if (app.session_len == 0) try app.create(client, arena);
+            try app.write_setting(client, arena, .effort, option_name);
+            var note: [NOTICE_BYTES_MAX]u8 = undefined;
+            app.set_notice(
+                std.mem.print(&note, "Thinking: {s}", .{option_name}) catch "Thinking updated",
+            );
+            return;
+        }
+    }
+    var list_buf: [128]u8 = undefined;
+    var lw: std.Io.Writer = .fixed(&list_buf);
+    var opts_iter = options.iterator();
+    var first = true;
+    while (opts_iter.next()) |option| {
+        if (!first) lw.writeAll(", ") catch break;
+        first = false;
+        lw.writeAll(EFFORT_NAMES[@backingInt(option)]) catch break;
+    }
+    var note: [NOTICE_BYTES_MAX]u8 = undefined;
+    app.set_notice(std.mem.print(
+        &note,
+        "Thinking {s} not available; options: {s}",
+        .{ name, lw.buffered() },
+    ) catch "Invalid thinking level");
+}
 fn export_session(app: *App, client: *Client, arena: Allocator) Error!void {
     if (app.session_len == 0) {
         app.set_notice("No session to export");
@@ -1979,13 +2022,13 @@ pub fn input(
             else => {},
         }
     }
-    if (key.code == .codepoint and key.codepoint == 'o' and
+    if (key.code == .codepoint and (key.codepoint == 'o' or key.codepoint == 'O') and
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) app.tools_expanded = !app.tools_expanded;
         return .stay;
     }
-    if (key.code == .codepoint and key.codepoint == 't' and
+    if (key.code == .codepoint and (key.codepoint == 't' or key.codepoint == 'T') and
         key.mods.ctrl and !key.mods.alt and !key.mods.super)
     {
         if (key.action == .press) app.thinking_shown = !app.thinking_shown;
@@ -2391,6 +2434,7 @@ fn write_setting(
         .value = .{ .string = value },
         .scope = .session,
     });
+    app.command_popup.set_thinking_options(app.status.thinking_options());
 }
 
 test "tui: workflow line formats from subagent info and drops empty parts" {

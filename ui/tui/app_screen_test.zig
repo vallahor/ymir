@@ -1577,7 +1577,7 @@ test "tui u1: 80x24 hint line, / fuzzy popup, and /help overlay" {
     try write_all(pty.master, "/");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "/help");
     try wait_for_text_event(&screen, &stream, &pty, &tui, "Show key bindings");
-    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 17");
+    try wait_for_text_event(&screen, &stream, &pty, &tui, "of 18");
     // Typing "he" fuzzy-filters to /help; Enter opens the keymap overlay.
     try write_all(pty.master, "he");
     try wait_for_text_absent_event(&screen, &stream, &pty, &tui, "/quit");
@@ -3075,6 +3075,121 @@ test "tui reasoning: 80x24 thinking row is muted, collapsed to one line, Ctrl+T 
     try rig.quit();
 }
 
+test "tui reasoning: 80x24 live thinking, redacted thinking, and codemode turn with duration" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+
+    // 1. Live thinking started with empty body must render instead of disappearing silently.
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":2,\"type\":\"item.started\",\"data\":{" ++
+            "\"id\":\"r_live\",\"kind\":\"reasoning\",\"status\":\"running\"," ++
+            "\"at\":\"2026-01-01T00:00:00Z\",\"data\":{\"text\":\"\"}}}}\n",
+    );
+    try rig.wait_for("… Thinking");
+
+    // 2. Streaming delta updates preview (stripping markdown bold) and expands live with Ctrl+T.
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":3,\"type\":\"item.delta\",\"data\":{" ++
+            "\"item\":\"r_live\",\"field\":\"text\",\"offset\":0," ++
+            "\"text\":\"**Checking build graph**\\nInspect screen.zig cache.\"}}}\n",
+    );
+    try rig.wait_for("Checking build graph");
+    try write_all(rig.pty.master, "\x14");
+    try rig.wait_for("Inspect screen.zig cache.");
+    try write_all(rig.pty.master, "\x14");
+    try rig.wait_gone("Inspect screen.zig cache.");
+
+    // 3. Completing reasoning followed by a codemode call computes duration (5s) and invalidates
+    //    the cached reasoning row cleanly.
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":4,\"type\":\"item.completed\",\"data\":{" ++
+            "\"id\":\"r_live\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+            "\"at\":\"2026-01-01T00:00:00Z\",\"data\":{" ++
+            "\"text\":\"**Checking build graph**\\nInspect screen.zig cache.\"}}}}\n",
+    );
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":5,\"type\":\"item.completed\",\"data\":{" ++
+            "\"id\":\"c1\",\"kind\":\"tool_call\",\"status\":\"completed\"," ++
+            "\"at\":\"2026-01-01T00:00:05Z\",\"data\":{\"tool\":\"codemode\"," ++
+            "\"args\":{\"code\":\"read{path='ui/tui/screen.zig'}\"},\"output\":\"ok\"}}}}\n",
+    );
+    try rig.wait_for("▸ Thinking (5s) · Checking build graph");
+    try rig.wait_for("codemode");
+
+    // 4. Redacted/empty completed reasoning followed by an assistant answer renders duration.
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":6,\"type\":\"item.completed\",\"data\":{" ++
+            "\"id\":\"r_red\",\"kind\":\"reasoning\",\"status\":\"completed\"," ++
+            "\"at\":\"2026-01-01T00:00:10Z\",\"data\":{\"text\":\"\"}}}}\n",
+    );
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":7,\"type\":\"item.completed\",\"data\":{" ++
+            "\"id\":\"a1\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+            "\"at\":\"2026-01-01T00:00:14Z\",\"data\":{\"text\":\"Done.\"}}}}\n",
+    );
+    try rig.wait_for("▸ Thinking (4s)");
+    try rig.wait_for("Done.");
+    try rig.quit();
+}
+
+test "tui slash: 80x24 /thinking and /effort complete and write thinking level" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // Switch active model to an Anthropic model offering adaptive|off|low|medium|high.
+    try send(
+        rig.peer,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"" ++
+            REQUEST_SESSION ++ "\",\"seq\":2,\"type\":\"settings.updated\",\"data\":{" ++
+            "\"scope\":\"session\",\"key\":\"model\",\"value\":\"anthropic/claude-opus-4-6\"}}}\n",
+    );
+    try rig.wait_for("claude-opus-4-6");
+
+    // `/thinking h` completes `/thinking high` and writes thinking=high.
+    try write_all(master, "/thinking h");
+    try expect_prompt(&rig, "/thinking h");
+    try rig.wait_for("/thinking high");
+    try write_all(master, "\t");
+    try expect_prompt(&rig, "/thinking high");
+    try write_all(master, "\r");
+    const write_high = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("thinking", write_high.params.object.get("key").?.string);
+    try testing.expectEqualStrings("high", write_high.params.object.get("value").?.string);
+    try respond(rig.peer, write_high.id, "{\"rev\":1,\"seq\":3}");
+    try rig.wait_for("Thinking: high");
+    try rig.wait_for("· high");
+
+    // `/effort low` alias writes thinking=low directly.
+    try write_all(master, "/effort low\r");
+    const write_low = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("thinking", write_low.params.object.get("key").?.string);
+    try testing.expectEqualStrings("low", write_low.params.object.get("value").?.string);
+    try respond(rig.peer, write_low.id, "{\"rev\":2,\"seq\":4}");
+    try rig.wait_for("Thinking: low");
+    try rig.wait_for("· low");
+    try rig.quit();
+}
+
 /// `subagents/list` of `REQUEST_SESSION`: a finished run with its cost and a running run
 /// with no start time.
 const SUBAGENTS_LIST =
@@ -3595,10 +3710,10 @@ test "tui slash: 80x24 popup filter, Tab, /name, /session, /copy OSC 52, /skill"
     const arena = rig.arena_state.allocator();
     const master = rig.pty.master;
 
-    // The popup lists the built-ins the host serves: 11 of 18, with 5 server commands and
+    // The popup lists the built-ins the host serves: 12 of 19, with 5 server commands and
     // 1 skill. No `/fork`, `/clone`, `/compact`, `/export`, `/undo`, `/login` or `/logout`.
     try write_all(master, "/");
-    try rig.wait_for("1-8 of 17");
+    try rig.wait_for("1-8 of 18");
     try write_all(master, "na");
     try expect_prompt(&rig, "/na");
     try rig.wait_gone("/help");

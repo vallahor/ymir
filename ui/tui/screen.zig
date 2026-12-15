@@ -57,9 +57,13 @@ const Line = struct { end: u32, cells_end: u32, key: Key };
 /// A cell of a laid-out line, for the frame buffer.
 const LineCell = struct {
     x: u16,
-    /// The grapheme in `Lines.cell_text`; length 0: a blank.
-    text_start: u32,
-    text_len: u8,
+    /// Non-zero for single-codepoint cells (ASCII, box-drawing, icons, CJK): avoids `cell_text`
+    /// storage and skips re-segmentation during `paint_lines`.
+    codepoint: u21 = 0,
+    width: u2 = 1,
+    /// Multi-codepoint cluster in `Lines.cell_text`; len 0 with `codepoint == 0`: blank.
+    text_start: u32 = 0,
+    text_len: u8 = 0,
     style: Style,
     link: []const u8,
 };
@@ -120,11 +124,11 @@ const Lines = struct {
     depth: diff.Depth,
     palette: theme.Palette,
     style: Style = .{},
+    last_raw_style: Style = .{},
     active_link: []const u8 = "",
     width: u16,
     column: u16 = 0,
     key: Key = .{ .item = 0, .part = 0 },
-
     fn init(
         arena: Allocator,
         width: u16,
@@ -148,6 +152,7 @@ const Lines = struct {
         lines.cells.clearRetainingCapacity();
         lines.cell_text.clearRetainingCapacity();
         lines.style = .{};
+        lines.last_raw_style = .{};
         lines.active_link = "";
         lines.column = 0;
     }
@@ -173,10 +178,22 @@ const Lines = struct {
             return;
         }
         const arena = lines.output.allocator;
+        if (grapheme.codepoints == 1) {
+            try lines.cells.append(arena, .{
+                .x = x,
+                .codepoint = grapheme.first,
+                .width = grapheme.width,
+                .style = style,
+                .link = lines.active_link,
+            });
+            return;
+        }
         const start: u32 = @intCast(lines.cell_text.items.len);
         try lines.cell_text.appendSlice(arena, grapheme.slice());
         try lines.cells.append(arena, .{
             .x = x,
+            .codepoint = 0,
+            .width = grapheme.width,
             .text_start = start,
             .text_len = @intCast(grapheme.slice().len),
             .style = style,
@@ -206,6 +223,8 @@ const Lines = struct {
     }
 
     fn apply_style(lines: *Lines, style: Style) !void {
+        if (style.eql(lines.last_raw_style)) return;
+        lines.last_raw_style = style;
         lines.style = try theme.write_sgr(&lines.output.writer, lines.style, style, lines.depth);
     }
 
@@ -227,6 +246,7 @@ const Lines = struct {
             try w.writeAll(RESET);
             lines.style = .{};
         }
+        lines.last_raw_style = .{};
         try lines.lines.append(lines.output.allocator, .{
             .end = @intCast(w.end),
             .cells_end = @intCast(lines.cells.items.len),
@@ -310,6 +330,19 @@ const Lines = struct {
         wrap_prefix_style: Style,
         wrap_bg: Color,
     ) !void {
+        if (text.links.len == 0 and lines.active_link.len == 0 and
+            cells.is_printable_ascii(text.bytes))
+        {
+            return lines.put_ascii_run_with_wrap(
+                text.bytes,
+                text.plain,
+                text.styles,
+                indent,
+                wrap_prefix,
+                wrap_prefix_style,
+                wrap_bg,
+            );
+        }
         var segmenter: cells.Segmenter = .{ .text = text.bytes, .method = lines.method };
         for (0..text.bytes.len) |_| {
             const offset = segmenter.position;
@@ -329,6 +362,68 @@ const Lines = struct {
             try lines.put_grapheme(&grapheme, style);
         }
         if (lines.active_link.len > 0) try lines.apply_link("");
+    }
+
+    fn put_ascii_run_with_wrap(
+        lines: *Lines,
+        bytes: []const u8,
+        plain: Style,
+        styles: []const Style,
+        indent: ?u16,
+        wrap_prefix: []const u8,
+        wrap_prefix_style: Style,
+        wrap_bg: Color,
+    ) !void {
+        const arena = lines.output.allocator;
+        var pos: usize = 0;
+        while (pos < bytes.len) {
+            if (lines.column >= lines.width) {
+                const target_indent = indent orelse break;
+                if (target_indent >= lines.width) break;
+                try lines.wrap_newline(target_indent, wrap_prefix, wrap_prefix_style, wrap_bg);
+            }
+            const avail: usize = lines.width -| lines.column;
+            if (avail == 0) break;
+            const line_end = @min(bytes.len, pos + avail);
+            try lines.cells.ensureUnusedCapacity(arena, line_end - pos);
+            while (pos < line_end) {
+                const style = if (styles.len == 0) plain else styles[pos];
+                var run_end = pos + 1;
+                if (styles.len == 0) {
+                    run_end = line_end;
+                } else {
+                    while (run_end < line_end and styles[run_end].eql(style)) : (run_end += 1) {}
+                }
+                const chunk = bytes[pos..run_end];
+                const plain_default = style.eql(.{});
+                try lines.apply_style(style);
+                try lines.output.writer.writeAll(chunk);
+                for (chunk, 0..) |byte, offset| {
+                    const x = lines.column + @as(u16, @intCast(offset));
+                    if (byte == ' ') {
+                        if (!plain_default) {
+                            lines.cells.appendAssumeCapacity(.{
+                                .x = x,
+                                .codepoint = 0,
+                                .width = 1,
+                                .style = style,
+                                .link = "",
+                            });
+                        }
+                    } else {
+                        lines.cells.appendAssumeCapacity(.{
+                            .x = x,
+                            .codepoint = byte,
+                            .width = 1,
+                            .style = style,
+                            .link = "",
+                        });
+                    }
+                }
+                lines.column += @intCast(chunk.len);
+                pos = run_end;
+            }
+        }
     }
 
     fn put_grapheme(lines: *Lines, grapheme: *const cells.Grapheme, style: Style) !void {
@@ -480,6 +575,67 @@ const Lines = struct {
         fallback_fg: Color,
     ) !void {
         var span_idx = first_span_at(spans, base_offset);
+        if (lines.active_link.len == 0 and cells.is_printable_ascii(slice)) {
+            const avail: usize = lines.width -| lines.column;
+            const take = @min(slice.len, avail);
+            if (take == 0) return;
+            const arena = lines.output.allocator;
+            try lines.cells.ensureUnusedCapacity(arena, take);
+            var pos: usize = 0;
+            while (pos < take) {
+                const abs_off: u32 = base_offset + @as(u32, @intCast(pos));
+                while (span_idx < spans.len and
+                    spans[span_idx].start + spans[span_idx].len <= abs_off)
+                {
+                    span_idx += 1;
+                }
+                const in_span = span_idx < spans.len and
+                    abs_off >= spans[span_idx].start and
+                    abs_off < spans[span_idx].start + spans[span_idx].len;
+                const fg = if (in_span)
+                    lines.palette.code.get(spans[span_idx].role)
+                else
+                    fallback_fg;
+                const run_limit: usize = if (in_span) blk: {
+                    const span_end = spans[span_idx].start + spans[span_idx].len - base_offset;
+                    break :blk @min(take, @as(usize, span_end));
+                } else if (span_idx < spans.len and spans[span_idx].start > base_offset)
+                    @min(take, @as(usize, spans[span_idx].start - base_offset))
+                else
+                    take;
+                const run_end = @max(pos + 1, run_limit);
+                const chunk = slice[pos..run_end];
+                const style: Style = .{ .fg = fg, .bg = bg };
+                const plain_default = style.eql(.{});
+                try lines.apply_style(style);
+                try lines.output.writer.writeAll(chunk);
+                for (chunk, 0..) |byte, offset| {
+                    const x = lines.column + @as(u16, @intCast(offset));
+                    if (byte == ' ') {
+                        if (!plain_default) {
+                            lines.cells.appendAssumeCapacity(.{
+                                .x = x,
+                                .codepoint = 0,
+                                .width = 1,
+                                .style = style,
+                                .link = "",
+                            });
+                        }
+                    } else {
+                        lines.cells.appendAssumeCapacity(.{
+                            .x = x,
+                            .codepoint = byte,
+                            .width = 1,
+                            .style = style,
+                            .link = "",
+                        });
+                    }
+                }
+                lines.column += @intCast(chunk.len);
+                pos = run_end;
+            }
+            return;
+        }
         var segmenter: cells.Segmenter = .{ .text = slice, .method = lines.method };
         for (0..slice.len) |_| {
             const local_off = segmenter.position;
@@ -551,6 +707,8 @@ pub const CacheContext = struct {
 
 const CachedCell = struct {
     x: u16,
+    codepoint: u21 = 0,
+    width: u2 = 1,
     text_start: u32,
     text_len: u8,
     style: Style,
@@ -580,9 +738,8 @@ const CachedRow = struct {
 /// Bounded cache of rendered immutable timeline rows so redrawing unchanged viewport lines skips
 /// re-measuring and re-formatting markdown, syntax highlights, diffs, and graphemes.
 pub const RowCache = struct {
-    pub const SLOTS = 64;
-    const BYTES_MAX: usize = 512 << 10;
-
+    pub const SLOTS = 256;
+    const BYTES_MAX: usize = 2 << 20;
     context: CacheContext = .{},
     initialized: bool = false,
     slots: [SLOTS]CachedRow = @splat(.{}),
@@ -666,6 +823,8 @@ pub const RowCache = struct {
             }
             try cache.cells.append(gpa, .{
                 .x = cell.x,
+                .codepoint = cell.codepoint,
+                .width = cell.width,
                 .text_start = cell.text_start,
                 .text_len = cell.text_len,
                 .style = cell.style,
@@ -706,6 +865,8 @@ pub const RowCache = struct {
                 "";
             dst.cells.appendAssumeCapacity(.{
                 .x = cell.x,
+                .codepoint = cell.codepoint,
+                .width = cell.width,
                 .text_start = base_text + cell.text_start,
                 .text_len = cell.text_len,
                 .style = cell.style,
@@ -724,6 +885,276 @@ pub const RowCache = struct {
         dst.key = .{ .item = item, .part = entry.lines_len };
         dst.column = 0;
         dst.style = .{};
+        dst.last_raw_style = .{};
+        dst.active_link = "";
+    }
+};
+
+const ChatCacheKey = struct {
+    source_ptr: usize = 0,
+    timeline_revision: u32 = 0,
+    session_serial: u32 = 0,
+    width: u16 = 0,
+    method: cells.WidthMethod = .wcwidth,
+    depth: diff.Depth = .truecolor,
+    theme_preset: theme.Preset = .targino,
+    tools_expanded: bool = false,
+    thinking_shown: bool = false,
+    subagent_transcript: bool = false,
+    loading_session: bool = false,
+    notice_hash: u64 = 0,
+    notice_len: usize = 0,
+};
+
+/// Whole-chat laid-out snapshot retained across frames when the timeline and layout inputs are
+/// unchanged (e.g. while typing in the composer or ticking the busy spinner).
+const ChatCache = struct {
+    valid: bool = false,
+    key: ChatCacheKey = .{},
+    timer_now_s: i64 = 0,
+    has_live_timer: bool = false,
+    stable_end: u32 = 0,
+    reached_first: bool = false,
+    covered_start: u32 = 0,
+    wanted_covered: u32 = 0,
+    spool_all_covered: bool = false,
+    method: cells.WidthMethod = .wcwidth,
+    output: std.ArrayList(u8) = .empty,
+    lines: std.ArrayList(Line) = .empty,
+    cells: std.ArrayList(CachedCell) = .empty,
+    cell_text: std.ArrayList(u8) = .empty,
+    link_bytes: std.ArrayList(u8) = .empty,
+    hits: u64 = 0,
+    misses: u64 = 0,
+
+    fn deinit(cache: *ChatCache, gpa: Allocator) void {
+        cache.output.deinit(gpa);
+        cache.lines.deinit(gpa);
+        cache.cells.deinit(gpa);
+        cache.cell_text.deinit(gpa);
+        cache.link_bytes.deinit(gpa);
+        cache.* = .{};
+    }
+
+    fn matches(
+        cache: *const ChatCache,
+        key: ChatCacheKey,
+        now_s: i64,
+        wanted: u32,
+        spool_from: Spool,
+    ) bool {
+        if (!cache.valid) return false;
+        if (!std.meta.eql(cache.key, key)) return false;
+        if (cache.has_live_timer and cache.timer_now_s != now_s) return false;
+        if (!cache.reached_first and wanted > cache.wanted_covered) return false;
+        return switch (spool_from) {
+            .off => true,
+            .all => cache.spool_all_covered or cache.reached_first,
+            .after => |after_key| cache.reached_first or
+                cache.covered_start <= after_key.item or
+                cache.lines.items.len >= wanted + SCROLLBACK_LINES_MAX,
+        };
+    }
+
+    fn capture(
+        cache: *ChatCache,
+        gpa: Allocator,
+        src: *const Lines,
+        key: ChatCacheKey,
+        now_s: i64,
+        meta: LayoutMeta,
+        wanted: u32,
+        spool_from: Spool,
+    ) Allocator.Error!void {
+        cache.output.clearRetainingCapacity();
+        cache.lines.clearRetainingCapacity();
+        cache.cells.clearRetainingCapacity();
+        cache.cell_text.clearRetainingCapacity();
+        cache.link_bytes.clearRetainingCapacity();
+        const out_bytes = src.output.writer.buffered();
+        try cache.output.appendSlice(gpa, out_bytes);
+        try cache.lines.appendSlice(gpa, src.lines.items);
+        try cache.cell_text.appendSlice(gpa, src.cell_text.items);
+        try cache.cells.ensureTotalCapacity(gpa, src.cells.items.len);
+        for (src.cells.items) |cell| {
+            var link_start: u32 = 0;
+            var link_len: u16 = 0;
+            if (cell.link.len > 0 and cell.link.len <= std.math.maxInt(u16)) {
+                link_start = @intCast(cache.link_bytes.items.len);
+                link_len = @intCast(cell.link.len);
+                try cache.link_bytes.appendSlice(gpa, cell.link);
+            }
+            cache.cells.appendAssumeCapacity(.{
+                .x = cell.x,
+                .codepoint = cell.codepoint,
+                .width = cell.width,
+                .text_start = cell.text_start,
+                .text_len = cell.text_len,
+                .style = cell.style,
+                .link_start = link_start,
+                .link_len = link_len,
+            });
+        }
+        cache.valid = true;
+        cache.key = key;
+        cache.timer_now_s = now_s;
+        cache.has_live_timer = meta.has_live_timer;
+        cache.stable_end = meta.stable_end;
+        cache.reached_first = meta.reached_first;
+        cache.covered_start = meta.covered_start;
+        cache.wanted_covered = wanted;
+        cache.spool_all_covered = spool_from == .all;
+        cache.method = src.method;
+    }
+
+    fn row_text(cache: *const ChatCache, index: usize) []const u8 {
+        const start = if (index > 0) cache.lines.items[index - 1].end else 0;
+        return cache.output.items[start..cache.lines.items[index].end];
+    }
+};
+
+const LayoutMeta = struct {
+    stable_end: u32 = 0,
+    has_live_timer: bool = false,
+    reached_first: bool = false,
+    covered_start: u32 = 0,
+};
+
+/// Single-pass adjacency list mapping parent codemode rows to their nested child tool rows.
+const ChildIndex = struct {
+    const NONE = std.math.maxInt(u32);
+
+    first: u32 = 0,
+    count: u32 = 0,
+    head: []u32 = &.{},
+    next: []u32 = &.{},
+
+    fn build(
+        arena: Allocator,
+        source: *const timeline.Timeline,
+        first: u32,
+        count: u32,
+    ) Allocator.Error!ChildIndex {
+        const len = count - first;
+        if (len == 0) return .{ .first = first, .count = count };
+        const head = try arena.alloc(u32, len);
+        const tail = try arena.alloc(u32, len);
+        const next = try arena.alloc(u32, len);
+        @memset(head, NONE);
+        @memset(tail, NONE);
+        @memset(next, NONE);
+        for (first..count) |idx| {
+            const row = source.row(@intCast(idx));
+            if (row.kind != .tool_call or row.detail != .tool) continue;
+            const parent = row.detail.tool.parent.get() orelse continue;
+            if (parent < first or parent >= count or parent == idx) continue;
+            const p_slot = parent - first;
+            const c_slot = idx - first;
+            if (head[p_slot] == NONE) {
+                head[p_slot] = @intCast(idx);
+            } else {
+                next[tail[p_slot] - first] = @intCast(idx);
+            }
+            tail[p_slot] = @intCast(idx);
+            next[c_slot] = NONE;
+        }
+        return .{ .first = first, .count = count, .head = head, .next = next };
+    }
+
+    fn first_child(index: *const ChildIndex, parent: u32) u32 {
+        if (parent < index.first or parent >= index.count or index.head.len == 0) return NONE;
+        return index.head[parent - index.first];
+    }
+
+    fn next_child(index: *const ChildIndex, child: u32) u32 {
+        if (child < index.first or child >= index.count or index.next.len == 0) return NONE;
+        return index.next[child - index.first];
+    }
+};
+
+/// Arena-backed per-frame staging buffer so uncached (e.g. streaming/running) rows rendered in
+/// the backward measure pass are emitted directly in the forward pass without laying out twice.
+const FrameStaging = struct {
+    entries: std.ArrayList(CachedRow) = .empty,
+    output: std.ArrayList(u8) = .empty,
+    lines: std.ArrayList(CachedLine) = .empty,
+    cells: std.ArrayList(LineCell) = .empty,
+    cell_text: std.ArrayList(u8) = .empty,
+
+    fn store(
+        staging: *FrameStaging,
+        arena: Allocator,
+        item: u32,
+        src: *const Lines,
+    ) Allocator.Error!void {
+        const out_bytes = src.output.writer.buffered();
+        const output_start: u32 = @intCast(staging.output.items.len);
+        const lines_start: u32 = @intCast(staging.lines.items.len);
+        const cells_start: u32 = @intCast(staging.cells.items.len);
+        const cell_text_start: u32 = @intCast(staging.cell_text.items.len);
+        try staging.output.appendSlice(arena, out_bytes);
+        try staging.cell_text.appendSlice(arena, src.cell_text.items);
+        try staging.cells.appendSlice(arena, src.cells.items);
+        try staging.lines.ensureUnusedCapacity(arena, src.lines.items.len);
+        for (src.lines.items) |line| {
+            staging.lines.appendAssumeCapacity(.{ .end = line.end, .cells_end = line.cells_end });
+        }
+        try staging.entries.append(arena, .{
+            .valid = true,
+            .item = item,
+            .output_start = output_start,
+            .output_len = @intCast(out_bytes.len),
+            .lines_start = lines_start,
+            .lines_len = @intCast(src.lines.items.len),
+            .cells_start = cells_start,
+            .cells_len = @intCast(src.cells.items.len),
+            .cell_text_start = cell_text_start,
+            .cell_text_len = @intCast(src.cell_text.items.len),
+        });
+    }
+
+    fn find(staging: *const FrameStaging, item: u32) ?*const CachedRow {
+        for (staging.entries.items) |*entry| {
+            if (entry.item == item) return entry;
+        }
+        return null;
+    }
+
+    fn emit(staging: *const FrameStaging, entry: *const CachedRow, dst: *Lines, item: u32) !void {
+        const arena = dst.output.allocator;
+        const base_out: u32 = @intCast(dst.output.writer.end);
+        const base_cells: u32 = @intCast(dst.cells.items.len);
+        const base_text: u32 = @intCast(dst.cell_text.items.len);
+        const out_slice = staging.output.items[entry.output_start..][0..entry.output_len];
+        try dst.output.writer.writeAll(out_slice);
+        const text_slice = staging.cell_text.items[entry.cell_text_start..][0..entry.cell_text_len];
+        try dst.cell_text.appendSlice(arena, text_slice);
+        const staged_cells = staging.cells.items[entry.cells_start..][0..entry.cells_len];
+        try dst.cells.ensureUnusedCapacity(arena, staged_cells.len);
+        for (staged_cells) |cell| {
+            dst.cells.appendAssumeCapacity(.{
+                .x = cell.x,
+                .codepoint = cell.codepoint,
+                .width = cell.width,
+                .text_start = base_text + cell.text_start,
+                .text_len = cell.text_len,
+                .style = cell.style,
+                .link = cell.link,
+            });
+        }
+        const staged_lines = staging.lines.items[entry.lines_start..][0..entry.lines_len];
+        try dst.lines.ensureUnusedCapacity(arena, staged_lines.len);
+        for (staged_lines, 0..) |line, part| {
+            dst.lines.appendAssumeCapacity(.{
+                .end = base_out + line.end,
+                .cells_end = base_cells + line.cells_end,
+                .key = .{ .item = item, .part = @intCast(part) },
+            });
+        }
+        dst.key = .{ .item = item, .part = entry.lines_len };
+        dst.column = 0;
+        dst.style = .{};
+        dst.last_raw_style = .{};
         dst.active_link = "";
     }
 };
@@ -731,94 +1162,44 @@ pub const RowCache = struct {
 exported: ?Key = null,
 session_serial: u32 = 0,
 row_cache: RowCache = .{},
+chat_cache: ChatCache = .{},
 
 pub fn deinit(screen: *Screen, gpa: Allocator) void {
     screen.row_cache.deinit(gpa);
+    screen.chat_cache.deinit(gpa);
 }
 
 fn row_bytes(row: timeline.RowView) usize {
     return @min(row.body.len, BODY_BYTES_MAX) + @min(row.extra.len, BODY_BYTES_MAX) + 512;
 }
 
-fn hash_str(h: *std.hash.Wyhash, s: []const u8) void {
-    const len: u64 = s.len;
-    h.update(std.mem.asBytes(&len));
-    h.update(s);
-}
-
-fn hash_row_fields(h: *std.hash.Wyhash, row: timeline.RowView) void {
-    h.update(std.mem.asBytes(&row.index));
-    const kind = @backingInt(row.kind);
-    const state = @backingInt(row.state);
-    h.update(std.mem.asBytes(&kind));
-    h.update(std.mem.asBytes(&state));
-    hash_str(h, row.id);
-    hash_str(h, row.title);
-    hash_str(h, row.body);
-    hash_str(h, row.extra);
-    hash_str(h, row.block);
-    hash_str(h, row.subject);
-    hash_str(h, row.patch);
-    hash_str(h, row.tool_verb);
-    hash_str(h, row.executed);
-    h.update(std.mem.sliceAsBytes(row.body_code));
-    h.update(std.mem.sliceAsBytes(row.block_code));
-    h.update(std.mem.sliceAsBytes(row.patch_code));
-    switch (row.detail) {
-        .tool => |t| {
-            h.update(&.{1});
-            const verb = @backingInt(t.verb);
-            const block_kind = @backingInt(t.block_kind);
-            h.update(std.mem.asBytes(&verb));
-            h.update(std.mem.asBytes(&block_kind));
-            h.update(std.mem.asBytes(&t.retained));
-            h.update(std.mem.asBytes(&t.duration_ms));
-            h.update(std.mem.asBytes(&t.parent));
-            h.update(std.mem.asBytes(&t.depth));
-            h.update(std.mem.asBytes(&t.is_message));
-        },
-        .command => |cmd| {
-            h.update(&.{2});
-            h.update(std.mem.asBytes(&cmd.exit));
-            h.update(std.mem.asBytes(&cmd.exclude));
-        },
-        .compaction => |comp| {
-            h.update(&.{3});
-            h.update(std.mem.asBytes(&comp.tokens_before));
-            h.update(std.mem.asBytes(&comp.tokens_after));
-            const red = @backingInt(comp.reduction_kind);
-            h.update(std.mem.asBytes(&red));
-        },
-        .notice => |notice| {
-            h.update(&.{4});
-            const level = @backingInt(notice.level);
-            const code = @backingInt(notice.code);
-            h.update(std.mem.asBytes(&level));
-            h.update(std.mem.asBytes(&code));
-        },
-        else => h.update(&.{0}),
-    }
-}
-
-/// Computes a content fingerprint for `row` (and any nested tool children). Returns null when the
-/// row or any of its nested children is still live (`running` / `pending`) and must not be cached.
+/// Computes an O(1) revision fingerprint for `row` (and its nested tool children / reasoning
+/// duration). Returns null when the row or any nested child is live (`running` / `pending`).
 fn row_cache_fingerprint(
     source: *const timeline.Timeline,
     row: timeline.RowView,
     count: u32,
+    children: *const ChildIndex,
 ) ?u64 {
     if (row.state == .running or row.state == .pending) return null;
     var h = std.hash.Wyhash.init(0);
-    hash_row_fields(&h, row);
-    if (row.kind == .tool_call) {
+    h.update(std.mem.asBytes(&row.index));
+    const rev = source.row_revision(row.index);
+    h.update(std.mem.asBytes(&rev));
+    const kind = @backingInt(row.kind);
+    h.update(std.mem.asBytes(&kind));
+    if (row.kind == .reasoning) {
+        const dur = thought_seconds(source, row.index, count) orelse -1;
+        h.update(std.mem.asBytes(&dur));
+    } else if (row.kind == .tool_call) {
         var nested: usize = 0;
-        for (row.index + 1..count) |idx| {
-            const child = source.row(@intCast(idx));
-            if (child.kind != .tool_call or child.detail != .tool) continue;
-            const parent = child.detail.tool.parent.get() orelse continue;
-            if (parent != row.index) continue;
+        var cur = children.first_child(row.index);
+        while (cur != ChildIndex.NONE) : (cur = children.next_child(cur)) {
+            const child = source.row(cur);
             if (child.state == .running or child.state == .pending) return null;
-            hash_row_fields(&h, child);
+            h.update(std.mem.asBytes(&cur));
+            const child_rev = source.row_revision(cur);
+            h.update(std.mem.asBytes(&child_rev));
             nested += 1;
             if (nested >= NESTED_CHILDREN_MAX) break;
         }
@@ -842,7 +1223,7 @@ fn layout_chat(
     now_s: i64,
     lines_wanted: u32,
     spool_from: Spool,
-) !u32 {
+) !LayoutMeta {
     const source = app.chat_timeline();
     const count = source.row_count();
     var first = count;
@@ -852,11 +1233,17 @@ fn layout_chat(
         if (bytes > CHAT_BYTES_MAX) break;
         first -= 1;
     }
+    const arena = lines.output.allocator;
+    const children = try ChildIndex.build(arena, source, first, count);
     var stable_end = count;
+    var has_live_timer = false;
     for (first..count) |index| {
         const row = source.row(@intCast(index));
         if (row.state == .running or row.state == .pending) {
             stable_end = @min(stable_end, row.index);
+            if (row.kind == .tool_call or (row.kind == .reasoning and row.index + 1 >= count)) {
+                has_live_timer = true;
+            }
         }
     }
     screen.row_cache.sync_context(.{
@@ -871,8 +1258,8 @@ fn layout_chat(
     });
     const now_ms = now_s * 1000;
     // Measure the rows from the end: the rows above the start would not show.
-    const arena = lines.output.allocator;
     var measure = Lines.init(arena, lines.width, lines.method, lines.depth, lines.palette);
+    var staging: FrameStaging = .{};
     const lines_max = lines_wanted + SCROLLBACK_LINES_MAX;
     var start = count;
     var measured: u32 = 0;
@@ -888,7 +1275,7 @@ fn layout_chat(
         start -= 1;
         const row = source.row(start);
         if (nested_child(row, first)) continue;
-        const fp = if (start < stable_end) row_cache_fingerprint(source, row, count) else null;
+        const fp = row_cache_fingerprint(source, row, count, &children);
         if (fp) |fingerprint| {
             if (screen.row_cache.lookup(row.index, fingerprint)) |cached| {
                 measured += cached.lines_len;
@@ -897,16 +1284,26 @@ fn layout_chat(
         }
         measure.reset();
         measure.key = .{ .item = row.index, .part = 0 };
-        try draw_row(&measure, app, row, first, count, now_ms);
+        try draw_row(&measure, app, source, row, count, now_s, now_ms, &children);
+        var stored_in_cache = false;
         if (fp) |fingerprint| {
             try screen.row_cache.store(app.gpa, row.index, fingerprint, &measure);
+            stored_in_cache = screen.row_cache.lookup(row.index, fingerprint) != null;
+        }
+        if (!stored_in_cache) {
+            try staging.store(arena, row.index, &measure);
         }
         measured += @intCast(measure.lines.items.len);
     }
     for (start..count) |index| {
         const row = source.row(@intCast(index));
         if (nested_child(row, first)) continue;
-        const fp = if (index < stable_end) row_cache_fingerprint(source, row, count) else null;
+        if (staging.find(row.index)) |staged| {
+            try staging.emit(staged, lines, row.index);
+            screen.row_cache.misses += 1;
+            continue;
+        }
+        const fp = row_cache_fingerprint(source, row, count, &children);
         if (fp) |fingerprint| {
             if (screen.row_cache.lookup(row.index, fingerprint)) |cached| {
                 try screen.row_cache.emit(cached, lines, row.index);
@@ -916,7 +1313,7 @@ fn layout_chat(
         }
         screen.row_cache.misses += 1;
         lines.key = .{ .item = row.index, .part = 0 };
-        try draw_row(lines, app, row, first, count, now_ms);
+        try draw_row(lines, app, source, row, count, now_s, now_ms, &children);
     }
     if (app.loading_session()) {
         lines.key = .{ .item = count, .part = 0 };
@@ -928,15 +1325,23 @@ fn layout_chat(
         try lines.put(app.notice(), lines.s_dim(), false);
         try lines.newline();
     }
-    return stable_end;
+    return .{
+        .stable_end = stable_end,
+        .has_live_timer = has_live_timer,
+        .reached_first = start == first,
+        .covered_start = start,
+    };
 }
+
 fn draw_row(
     lines: *Lines,
     app: *const App,
+    source: *const timeline.Timeline,
     row: timeline.RowView,
-    first: u32,
     count: u32,
+    now_s: i64,
     now_ms: i64,
+    children: *const ChildIndex,
 ) !void {
     const body = markdown.clip_utf8(row.body, BODY_BYTES_MAX);
     switch (row.kind) {
@@ -948,9 +1353,17 @@ fn draw_row(
             if (body.len == 0 and row.extra.len == 0) return;
             try draw_agent_block(lines, body, row.extra, row.body_code);
         },
-        .tool_call => try draw_tool_card(lines, app, row, body, first, count, now_ms),
+        .tool_call => try draw_tool_card(lines, app, row, body, now_ms, children),
         .command => try draw_command_card(lines, app, row, body),
-        .reasoning => try draw_reasoning(lines, body, app.thinking_shown),
+        .reasoning => try draw_reasoning(
+            lines,
+            source,
+            row,
+            body,
+            count,
+            now_s,
+            app.thinking_shown,
+        ),
         .notice, .compaction, .request => {
             if (row.kind == .request and row.state != .running) return;
             try draw_notice_card(lines, row, body);
@@ -959,25 +1372,137 @@ fn draw_row(
     }
 }
 
-/// A thinking row: muted and dim. Collapsed, it is one line with the first line of the text;
-/// Ctrl+T shows the whole text of every thinking row.
-fn draw_reasoning(lines: *Lines, body: []const u8, shown: bool) !void {
+/// How long the reasoning row at `index` took until the next non-user row, in seconds.
+fn thought_seconds(source: *const timeline.Timeline, index: u32, count: u32) ?i64 {
+    if (index + 1 >= count) return null;
+    const row = source.row(index);
+    const next = source.row(index + 1);
+    if (next.kind == .user_message) return null;
+    const start = row.at_s orelse return null;
+    const end = next.at_s orelse return null;
+    if (end <= start) return null;
+    return end - start;
+}
+
+fn format_thought_duration(buf: *[24]u8, seconds: i64) []const u8 {
+    if (seconds < 60) {
+        return std.mem.print(buf, "{d}s", .{seconds}) catch "";
+    }
+    if (seconds < 3600) {
+        return std.mem.print(buf, "{d}m {d}s", .{
+            @divFloor(seconds, 60),
+            @mod(seconds, 60),
+        }) catch "";
+    }
+    return std.mem.print(buf, "{d}h {d}m", .{
+        @divFloor(seconds, 3600),
+        @mod(@divFloor(seconds, 60), 60),
+    }) catch "";
+}
+
+/// First non-empty line of a thought as plain text up to the first sentence end (no heading,
+/// quote, list, bold, or inline-code markers).
+fn thinking_preview(buffer: *[512]u8, text: []const u8) []const u8 {
+    var iter = std.mem.splitScalar(u8, text, '\n');
+    var line: []const u8 = "";
+    while (iter.next()) |each| {
+        line = std.mem.trim(u8, each, " \t\r");
+        if (line.len > 0) break;
+    }
+    line = std.mem.trimStart(u8, line, "#>-+ ");
+    if (std.mem.startsWith(u8, line, "**")) {
+        if (std.mem.find(u8, line[2..], "**")) |end| {
+            const tail = line[2 + end + 2 ..];
+            if (tail.len == 0 or std.mem.startsWith(u8, tail, "**")) line = line[2 .. 2 + end];
+        }
+    }
+    line = markdown.clip_utf8(line, buffer.len);
+    @memcpy(buffer[0..line.len], line);
+    var plain = buffer[0..line.len];
+    for ([_][]const u8{ "*", "__", "`" }) |mark| {
+        var write: usize = 0;
+        var read_pos: usize = 0;
+        while (read_pos < plain.len) {
+            if (std.mem.startsWith(u8, plain[read_pos..], mark)) {
+                read_pos += mark.len;
+            } else {
+                plain[write] = plain[read_pos];
+                write += 1;
+                read_pos += 1;
+            }
+        }
+        plain = plain[0..write];
+    }
+    const trimmed = std.mem.trim(u8, plain, "_ ");
+    if (std.mem.find(u8, trimmed, ". ")) |end| return trimmed[0 .. end + 1];
+    return trimmed;
+}
+
+/// A thinking row: muted and dim. Collapsed, it shows live progress or elapsed duration and the
+/// first line of the text (or a redacted/empty fallback); Ctrl+T shows the whole text.
+fn draw_reasoning(
+    lines: *Lines,
+    source: *const timeline.Timeline,
+    row: timeline.RowView,
+    body: []const u8,
+    count: u32,
+    now_s: i64,
+    shown: bool,
+) !void {
     const text = std.mem.trim(u8, body, " \t\r\n");
-    if (text.len == 0) return;
+    const live = (row.state == .running or row.state == .pending) and row.index + 1 >= count;
+    const dur_s: ?i64 = if (live)
+        (if (row.at_s) |start_s| if (now_s > start_s) now_s - start_s else null else null)
+    else
+        thought_seconds(source, row.index, count);
+    var dur_buf: [24]u8 = undefined;
+    const dur: []const u8 = if (dur_s) |s| format_thought_duration(&dur_buf, s) else "";
     const style = lines.s_dim();
+    const live_glyph_style: Style = .{ .fg = lines.palette.accent, .mods = .{ .bold = true } };
     if (!shown) {
-        const first_end = std.mem.findScalar(u8, text, '\n') orelse text.len;
-        try lines.put("▸ Thinking · ", style, false);
-        try lines.put(std.mem.trimEnd(u8, text[0..first_end], "\r"), style, false);
+        if (live) {
+            try lines.put("… ", live_glyph_style, false);
+            try lines.put("Thinking", style, false);
+        } else {
+            try lines.put("▸ Thinking", style, false);
+        }
+        if (dur.len > 0) {
+            try lines.put(" (", style, false);
+            try lines.put(dur, style, false);
+            try lines.put(")", style, false);
+        } else if (live and text.len == 0) {
+            try lines.put("…", style, false);
+        }
+        if (text.len > 0) {
+            var preview_buf: [512]u8 = undefined;
+            const preview = thinking_preview(&preview_buf, text);
+            if (preview.len > 0) {
+                try lines.put(" · ", style, false);
+                try lines.put(preview, style, false);
+            }
+        }
         try lines.newline();
         return;
     }
-    try lines.put("▾ Thinking", style, false);
+    if (live) {
+        try lines.put("▾ ", live_glyph_style, false);
+        try lines.put("Thinking", style, false);
+    } else {
+        try lines.put("▾ Thinking", style, false);
+    }
+    if (dur.len > 0) {
+        try lines.put(" (", style, false);
+        try lines.put(dur, style, false);
+        try lines.put(")", style, false);
+    } else if (live) {
+        try lines.put("…", style, false);
+    }
     try lines.newline();
+    if (text.len == 0) return;
     const indent: u16 = if (lines.width > 4) 2 else 0;
-    var source = std.mem.splitScalar(u8, text, '\n');
+    var iter = std.mem.splitScalar(u8, text, '\n');
     for (0..text.len + 1) |_| {
-        const line = std.mem.trimEnd(u8, source.next() orelse break, "\r");
+        const line = std.mem.trimEnd(u8, iter.next() orelse break, "\r");
         try lines.put_spaces(indent, .{});
         if (line.len > 0) try lines.put_words(.{ .bytes = line, .plain = style }, indent);
         try lines.newline();
@@ -1326,13 +1851,12 @@ fn draw_tool_card(
     app: *const App,
     row: timeline.RowView,
     body: []const u8,
-    first: u32,
-    count: u32,
     now_ms: i64,
+    children_index: *const ChildIndex,
 ) !void {
     const tool = if (row.detail == .tool) row.detail.tool else timeline.Tool{};
     if (tool.verb == .codemode) {
-        return draw_codemode_card(lines, app, row, body, first, count, now_ms);
+        return draw_codemode_card(lines, app, row, body, now_ms, children_index);
     }
     const bg = lines.palette.surface;
     const icon_style: Style = .{
@@ -1446,9 +1970,8 @@ fn draw_codemode_card(
     app: *const App,
     row: timeline.RowView,
     body: []const u8,
-    first: u32,
-    count: u32,
     now_ms: i64,
+    children_index: *const ChildIndex,
 ) !void {
     const bg = lines.palette.surface;
     const tool = row.detail.tool;
@@ -1458,19 +1981,17 @@ fn draw_codemode_card(
         .mods = .{ .dim = true },
     };
 
-    // Collect nested child rows belonging to this codemode call.
+    // Collect nested child rows belonging to this codemode call in O(children).
     var children: [NESTED_CHILDREN_MAX]u32 = undefined;
     var child_count: usize = 0;
     var verbs: [4][]const u8 = undefined;
     var verb_count: usize = 0;
-    const self_index = timeline.RowIndex.of(row.index);
-    for (first..count) |idx| {
-        if (idx == row.index) continue;
-        const candidate = app.chat_timeline().row(@intCast(idx));
-        if (candidate.kind != .tool_call or candidate.detail != .tool) continue;
-        if (candidate.detail.tool.parent != self_index) continue;
+    const source = app.chat_timeline();
+    var cur = children_index.first_child(row.index);
+    while (cur != ChildIndex.NONE) : (cur = children_index.next_child(cur)) {
+        const candidate = source.row(cur);
         if (child_count < NESTED_CHILDREN_MAX) {
-            children[child_count] = @intCast(idx);
+            children[child_count] = cur;
             child_count += 1;
         }
         const vname = if (candidate.tool_verb.len > 0) candidate.tool_verb else candidate.title;
@@ -2366,7 +2887,7 @@ fn layout_command_popup(
     const dim_bg: Style = .{ .fg = lines.palette.muted, .bg = bg, .mods = .{ .dim = true } };
     if (total == 0) {
         const none: []const u8 = switch (cmd.listing) {
-            .commands, .mode_values, .theme_values => "  No matching commands",
+            .commands, .mode_values, .thinking_values, .theme_values => "  No matching commands",
             .files => "  No matching files",
             .symbols => "  No matching definitions",
         };
@@ -2793,20 +3314,34 @@ fn footer_two_line(lines: *Lines, app: *const App) !void {
         }
     }
 
-    // Right-hand side: (provider) model · effort.
+    // Right-hand side: (provider) model · effort, with graceful fallbacks on narrow widths.
     var right_buf: [160]u8 = undefined;
     var rw: Writer = .fixed(&right_buf);
     const provider = app.provider_name();
     const model = stats.model_chip_name();
+    const model_label = if (model.len > 0) model else "model ?";
     const effort = app.setting_value(.effort);
     if (provider.len > 0) buf_print(&rw, "({s}) ", .{provider});
-    buf_write(&rw, if (model.len > 0) model else "model ?");
+    buf_write(&rw, model_label);
     buf_print(&rw, " · {s}", .{effort});
-    const right_text = rw.buffered();
-    const right_w = lines.measure(right_text);
+    var chosen_right: []const u8 = rw.buffered();
+    var right_w = lines.measure(chosen_right);
+    var short_buf: [128]u8 = undefined;
+    if (lines.column + right_w + 2 > full_width and provider.len > 0) {
+        var sw: Writer = .fixed(&short_buf);
+        buf_print(&sw, "{s} · {s}", .{ model_label, effort });
+        chosen_right = sw.buffered();
+        right_w = lines.measure(chosen_right);
+    }
+    if (lines.column + right_w + 2 > full_width) {
+        var ew: Writer = .fixed(&short_buf);
+        buf_print(&ew, "· {s}", .{effort});
+        chosen_right = ew.buffered();
+        right_w = lines.measure(chosen_right);
+    }
     if (lines.column + right_w + 2 <= full_width) {
         try lines.put_spaces(full_width - right_w - lines.column, .{ .bg = bg });
-        try lines.put(right_text, .{ .fg = lines.palette.muted, .bg = bg }, false);
+        try lines.put(chosen_right, .{ .fg = lines.palette.muted, .bg = bg }, false);
     }
     try lines.fill_row(bg);
 }
@@ -2818,10 +3353,10 @@ fn at(terminal: *tty.Tty, row: u16, column: u16) tty.Error!void {
     try terminal.write(sequence);
 }
 
-fn spool(
+fn spool_cached(
     screen: *Screen,
     terminal: *tty.Tty,
-    chat: *const Lines,
+    chat: *const ChatCache,
     height: u16,
     tail_start: usize,
     stable_end: u32,
@@ -2976,18 +3511,55 @@ pub fn draw(
         else
             .all;
         const wanted: u32 = chat_rows + @as(u32, @intCast(app.page_offset)) + VIEW_MARGIN_LINES;
-        const stable_end = try layout_chat(screen, &chat, app, now_s, wanted, spool_from);
-        const count = chat.lines.items.len;
+        const notice_text = app.notice();
+        const source = app.chat_timeline();
+        const chat_key: ChatCacheKey = .{
+            .source_ptr = @intFromPtr(source),
+            .timeline_revision = source.revision,
+            .session_serial = app.session_serial,
+            .width = chat.width,
+            .method = method,
+            .depth = depth,
+            .theme_preset = app.theme_preset,
+            .tools_expanded = app.tools_expanded,
+            .thinking_shown = app.thinking_shown,
+            .subagent_transcript = app.subagents.open and app.subagents.view == .transcript,
+            .loading_session = app.loading_session(),
+            .notice_hash = std.hash.Wyhash.hash(0, notice_text),
+            .notice_len = notice_text.len,
+        };
+        if (screen.chat_cache.matches(chat_key, now_s, wanted, spool_from)) {
+            screen.chat_cache.hits += 1;
+        } else {
+            screen.chat_cache.misses += 1;
+            const meta = try layout_chat(screen, &chat, app, now_s, wanted, spool_from);
+            try screen.chat_cache.capture(
+                app.gpa,
+                &chat,
+                chat_key,
+                now_s,
+                meta,
+                wanted,
+                spool_from,
+            );
+        }
+        const count = screen.chat_cache.lines.items.len;
         if (popup_rows == 0) {
             const tail_start = count -| area_above_prompt;
-            const spooled = try screen.spool(terminal, &chat, height, tail_start, stable_end);
+            const spooled = try screen.spool_cached(
+                terminal,
+                &screen.chat_cache,
+                height,
+                tail_start,
+                screen.chat_cache.stable_end,
+            );
             // Each spooled line scrolled the terminal up by one row.
             front.scroll_up(spooled);
         }
         const tail_start = count -| chat_rows;
         app.page_offset = @intCast(@min(app.page_offset, tail_start));
         const end = count - app.page_offset;
-        paint_lines(back, &chat, end -| chat_rows, end, 0);
+        paint_cached_lines(back, &screen.chat_cache, end -| chat_rows, end, 0);
         if (popup_rows > 0) {
             paint_lines(back, &cmd_lines, 0, popup_rows, chat_rows);
         }
@@ -3040,22 +3612,43 @@ pub fn draw(
 
 /// Puts the lines `first` to `end` in `back` from `row` down; rows past the screen clip.
 fn paint_lines(back: *cells.Buffer, lines: *const Lines, first: usize, end: usize, row: u16) void {
+    const back_cells = back.cells.slice();
+    const texts = back_cells.items(.text);
+    const widths = back_cells.items(.width);
+    const styles = back_cells.items(.style);
+    const cols = back.cols;
+    const rows = back.rows;
+    const full_clip = back.clip.left == 0 and back.clip.top == 0 and
+        back.clip.right == cols and back.clip.bottom == rows;
     for (first..end, 0..) |index, offset| {
-        const y: i32 = @as(i32, row) + @as(i32, @intCast(offset));
+        const y_u32 = @as(u32, row) + @as(u32, @intCast(offset));
+        if (y_u32 >= rows) break;
+        const y: i32 = @intCast(y_u32);
+        const row_base = y_u32 * cols;
         const cells_first = if (index > 0) lines.lines.items[index - 1].cells_end else 0;
         const line_cells = lines.cells.items[cells_first..lines.lines.items[index].cells_end];
         for (line_cells) |cell| {
             var style = cell.style;
-            style.link = back.add_link(cell.link);
+            if (cell.link.len > 0) style.link = back.add_link(cell.link);
+            if (full_clip and cell.x < cols and cell.width == 1 and
+                (cell.codepoint != 0 or cell.text_len == 0))
+            {
+                const pos = row_base + cell.x;
+                if (widths[pos] == 1) {
+                    texts[pos] = if (cell.codepoint != 0) .codepoint(cell.codepoint) else .blank;
+                    styles[pos] = style;
+                    continue;
+                }
+            }
+            if (cell.codepoint != 0) {
+                back.put(cell.x, y, .codepoint(cell.codepoint), cell.width, style);
+                continue;
+            }
             if (cell.text_len == 0) {
                 back.put(cell.x, y, .blank, 1, style);
                 continue;
             }
             const bytes = lines.cell_text.items[cell.text_start..][0..cell.text_len];
-            if (bytes.len == 1 and bytes[0] >= 0x20 and bytes[0] < 0x7f) {
-                back.put(cell.x, y, .codepoint(bytes[0]), 1, style);
-                continue;
-            }
             var segmenter: cells.Segmenter = .{ .text = bytes, .method = lines.method };
             const grapheme = segmenter.next() orelse continue;
             back.put_grapheme(cell.x, y, &grapheme, style);
@@ -3063,6 +3656,60 @@ fn paint_lines(back: *cells.Buffer, lines: *const Lines, first: usize, end: usiz
     }
 }
 
+/// Puts cached chat lines `first` to `end` in `back` from `row` down without rebuilding `Lines`.
+fn paint_cached_lines(
+    back: *cells.Buffer,
+    chat: *const ChatCache,
+    first: usize,
+    end: usize,
+    row: u16,
+) void {
+    const back_cells = back.cells.slice();
+    const texts = back_cells.items(.text);
+    const widths = back_cells.items(.width);
+    const styles = back_cells.items(.style);
+    const cols = back.cols;
+    const rows = back.rows;
+    const full_clip = back.clip.left == 0 and back.clip.top == 0 and
+        back.clip.right == cols and back.clip.bottom == rows;
+    for (first..end, 0..) |index, offset| {
+        const y_u32 = @as(u32, row) + @as(u32, @intCast(offset));
+        if (y_u32 >= rows) break;
+        const y: i32 = @intCast(y_u32);
+        const row_base = y_u32 * cols;
+        const cells_first = if (index > 0) chat.lines.items[index - 1].cells_end else 0;
+        const line_cells = chat.cells.items[cells_first..chat.lines.items[index].cells_end];
+        for (line_cells) |cell| {
+            var style = cell.style;
+            if (cell.link_len > 0) {
+                const link = chat.link_bytes.items[cell.link_start..][0..cell.link_len];
+                style.link = back.add_link(link);
+            }
+            if (full_clip and cell.x < cols and cell.width == 1 and
+                (cell.codepoint != 0 or cell.text_len == 0))
+            {
+                const pos = row_base + cell.x;
+                if (widths[pos] == 1) {
+                    texts[pos] = if (cell.codepoint != 0) .codepoint(cell.codepoint) else .blank;
+                    styles[pos] = style;
+                    continue;
+                }
+            }
+            if (cell.codepoint != 0) {
+                back.put(cell.x, y, .codepoint(cell.codepoint), cell.width, style);
+                continue;
+            }
+            if (cell.text_len == 0) {
+                back.put(cell.x, y, .blank, 1, style);
+                continue;
+            }
+            const bytes = chat.cell_text.items[cell.text_start..][0..cell.text_len];
+            var segmenter: cells.Segmenter = .{ .text = bytes, .method = chat.method };
+            const grapheme = segmenter.next() orelse continue;
+            back.put_grapheme(cell.x, y, &grapheme, style);
+        }
+    }
+}
 pub fn finish(terminal: *tty.Tty, height: u16) tty.Error!void {
     try at(terminal, height -| 1, 0);
     try terminal.write("\r\n");
@@ -3156,4 +3803,333 @@ test "tui screen: format_footer_tokens formats input, output, cache read and cac
 
     st = .{ .cache_write = 500 };
     try testing.expectEqualStrings("↑0 ↓0 W500", format_footer_tokens(&st, &buf));
+}
+
+test "tui screen: benchmark 120-turn timeline typing, streaming, and spinner" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var setup_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+
+    const turns: u32 = 120;
+    var items: std.ArrayList(wire.Item) = .empty;
+    for (0..turns) |t| {
+        const u_id = try std.fmt.allocPrint(sa, "u{d}", .{t});
+        const r_id = try std.fmt.allocPrint(sa, "r{d}", .{t});
+        const c_id = try std.fmt.allocPrint(sa, "c{d}", .{t});
+        const ch_id = try std.fmt.allocPrint(sa, "ch{d}", .{t});
+        const a_id = try std.fmt.allocPrint(sa, "a{d}", .{t});
+
+        var u_obj: std.json.ObjectMap = .empty;
+        try u_obj.put(sa, "text", .{ .string = "Inspect ui/tui/screen.zig and optimize frames." });
+        try items.append(sa, .{
+            .id = u_id,
+            .kind = .user_message,
+            .status = .completed,
+            .data = .{ .object = u_obj },
+        });
+
+        var r_obj: std.json.ObjectMap = .empty;
+        try r_obj.put(sa, "text", .{
+            .string = "Check layout_chat and row caching.\nVerify streaming deltas.",
+        });
+        try items.append(sa, .{
+            .id = r_id,
+            .kind = .reasoning,
+            .status = .completed,
+            .data = .{ .object = r_obj },
+        });
+
+        var c_args: std.json.ObjectMap = .empty;
+        try c_args.put(sa, "code", .{
+            .string = "local r = read{path=\"ui/tui/screen.zig\", lines={1, 80}}\ntext(r.text)",
+        });
+        var c_obj: std.json.ObjectMap = .empty;
+        try c_obj.put(sa, "tool", .{ .string = "codemode" });
+        try c_obj.put(sa, "args", .{ .object = c_args });
+        try c_obj.put(sa, "output", .{ .string = "read 80 lines from ui/tui/screen.zig" });
+        try items.append(sa, .{
+            .id = c_id,
+            .kind = .tool_call,
+            .status = .completed,
+            .data = .{ .object = c_obj },
+        });
+
+        var ch_args: std.json.ObjectMap = .empty;
+        try ch_args.put(sa, "path", .{ .string = "ui/tui/screen.zig" });
+        var ch_obj: std.json.ObjectMap = .empty;
+        try ch_obj.put(sa, "tool", .{ .string = "read" });
+        try ch_obj.put(sa, "parent", .{ .string = c_id });
+        try ch_obj.put(sa, "args", .{ .object = ch_args });
+        try items.append(sa, .{
+            .id = ch_id,
+            .kind = .tool_call,
+            .status = .completed,
+            .data = .{ .object = ch_obj },
+        });
+
+        var a_obj: std.json.ObjectMap = .empty;
+        try a_obj.put(sa, "text", .{
+            .string = "Updated `layout_chat` and `RowCache`:\n\n```zig\n" ++
+                "pub fn render(screen: *Screen, width: u16) !void {\n" ++
+                "    for (0..width) |col| _ = col;\n" ++
+                "}\n```\n\nAll **checks** pass on `ui/tui/screen.zig`.",
+        });
+        try items.append(sa, .{
+            .id = a_id,
+            .kind = .agent_message,
+            .status = .completed,
+            .data = .{ .object = a_obj },
+        });
+    }
+    try app.timeline.load(sa, .{
+        .snapshot_seq = turns * 5,
+        .session = .{
+            .id = "s_bench",
+            .title = "Bench",
+            .status = .idle,
+            .last_seq = turns * 5,
+        },
+        .items = items.items,
+    });
+
+    const devnull = try std.Io.Dir.cwd().openFile(
+        testing.io,
+        "/dev/null",
+        .{ .mode = .write_only },
+    );
+    defer devnull.close(testing.io);
+    var terminal: tty.Tty = .{ .fd = devnull.handle };
+    var front = try cells.Buffer.init(gpa, 120, 40);
+    defer front.deinit(gpa);
+    var back = try cells.Buffer.init(gpa, 120, 40);
+    defer back.deinit(gpa);
+
+    var screen: Screen = .{};
+    defer screen.deinit(gpa);
+    var frame_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer frame_arena.deinit();
+
+    // 1. Cold frame
+    const t0 = std.Io.Timestamp.now(testing.io, .awake);
+    try screen.draw(
+        frame_arena.allocator(),
+        &terminal,
+        &app,
+        &front,
+        &back,
+        true,
+        .grapheme_cluster,
+        .truecolor,
+        1000,
+        1000_000,
+    );
+    const t1 = std.Io.Timestamp.now(testing.io, .awake);
+    _ = frame_arena.reset(.retain_capacity);
+
+    // 2. Typing 50 keystrokes in idle 120-turn session
+    const type_start = std.Io.Timestamp.now(testing.io, .awake);
+    for (0..50) |i| {
+        const ch: u8 = @intCast('a' + (i % 26));
+        _ = app.editor.insert(&.{ch}, .typed);
+        const awake_ms: i64 = 1000_000 + @as(i64, @intCast(i * 20));
+        try screen.draw(
+            frame_arena.allocator(),
+            &terminal,
+            &app,
+            &front,
+            &back,
+            false,
+            .grapheme_cluster,
+            .truecolor,
+            1000,
+            awake_ms,
+        );
+        _ = frame_arena.reset(.retain_capacity);
+    }
+    const type_end = std.Io.Timestamp.now(testing.io, .awake);
+
+    // 3. Streaming 100 deltas into a live assistant message with code fence (~6 KB total)
+    app.busy = true;
+    app.turn_started_ms = 2000_000;
+    var live_start_obj: std.json.ObjectMap = .empty;
+    try live_start_obj.put(sa, "text", .{ .string = "" });
+    const start_item_json = try std.json.Stringify.valueAlloc(sa, wire.Item{
+        .id = "a_live",
+        .kind = .agent_message,
+        .status = .running,
+        .data = .{ .object = live_start_obj },
+    }, .{});
+    const start_val = try std.json.parseFromSliceLeaky(std.json.Value, sa, start_item_json, .{});
+    _ = try app.timeline.apply(sa, .{
+        .session = "s_bench",
+        .seq = turns * 5 + 1,
+        .type = .@"item.started",
+        .data = start_val,
+    });
+    const chunk = "Streaming line with `code` and **bold** text across cells.\n";
+    var offset: i64 = 0;
+    const stream_start = std.Io.Timestamp.now(testing.io, .awake);
+    for (0..100) |i| {
+        const d_json = try std.json.Stringify.valueAlloc(sa, wire.ItemDeltaData{
+            .item = "a_live",
+            .field = "text",
+            .offset = offset,
+            .text = chunk,
+        }, .{});
+        const d_val = try std.json.parseFromSliceLeaky(std.json.Value, sa, d_json, .{});
+        _ = try app.timeline.apply(sa, .{
+            .session = "s_bench",
+            .seq = turns * 5 + 2 + @as(i64, @intCast(i)),
+            .type = .@"item.delta",
+            .data = d_val,
+        });
+        offset += @intCast(chunk.len);
+        const awake_ms: i64 = 2000_000 + @as(i64, @intCast(i * 16));
+        try screen.draw(
+            frame_arena.allocator(),
+            &terminal,
+            &app,
+            &front,
+            &back,
+            false,
+            .grapheme_cluster,
+            .truecolor,
+            1001,
+            awake_ms,
+        );
+        _ = frame_arena.reset(.retain_capacity);
+    }
+    const stream_end = std.Io.Timestamp.now(testing.io, .awake);
+
+    // 4. 50 spinner ticks (100ms each) while live message sits open with no new deltas
+    const spin_start = std.Io.Timestamp.now(testing.io, .awake);
+    for (0..50) |i| {
+        const now_s: i64 = 1002 + @as(i64, @intCast(i / 10));
+        const awake_ms: i64 = 2002_000 + @as(i64, @intCast(i * 100));
+        try screen.draw(
+            frame_arena.allocator(),
+            &terminal,
+            &app,
+            &front,
+            &back,
+            false,
+            .grapheme_cluster,
+            .truecolor,
+            now_s,
+            awake_ms,
+        );
+        _ = frame_arena.reset(.retain_capacity);
+    }
+    const spin_end = std.Io.Timestamp.now(testing.io, .awake);
+    try testing.expect(t1.nanoseconds >= t0.nanoseconds);
+    try testing.expect(type_end.nanoseconds >= type_start.nanoseconds);
+    try testing.expect(stream_end.nanoseconds >= stream_start.nanoseconds);
+    try testing.expect(spin_end.nanoseconds >= spin_start.nanoseconds);
+    // 50 typing frames + 50 spinner frames must hit the whole-chat layout cache 100%.
+    try testing.expectEqual(@as(u64, 100), screen.chat_cache.hits);
+    try testing.expectEqual(@as(u64, 101), screen.chat_cache.misses);
+    // Unchanged completed rows hit the O(1) row cache across cold + streaming frames.
+    try testing.expect(screen.row_cache.hits >= 500);
+}
+
+test "tui screen: footer line 2 preserves thinking effort on narrow 80-col widths" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    app.status.set_setting(.{
+        .key = "model",
+        .value = .{ .string = "claude-subscription/claude-opus-4-6" },
+        .scope = .session,
+    });
+    app.status.set_setting(.{
+        .key = "thinking",
+        .value = .{ .string = "high" },
+        .scope = .session,
+    });
+    app.status.input = 42_500;
+    app.status.output = 12_400;
+    app.status.cache_read = 180_000;
+    app.status.cache_write = 12_000;
+    app.status.context_tokens = 420_000;
+    app.status.context_window = 1_000_000;
+    app.raw_cost = 1.25;
+
+    const pal = theme.palette(app.theme_preset);
+    var status = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try footer_two_line(&status, &app);
+    try testing.expectEqual(@as(usize, 2), status.lines.items.len);
+    const line2 = status.row_text(1);
+    try testing.expect(std.mem.find(u8, line2, "high") != null);
+}
+
+test "tui screen: live and redacted reasoning rows render without dropping empty text" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    try app.timeline.load(arena, .{
+        .snapshot_seq = 3,
+        .session = .{ .id = "s_think", .title = "Think", .status = .running, .last_seq = 3 },
+        .items = &.{
+            .{
+                .id = "r_redacted",
+                .kind = .reasoning,
+                .status = .completed,
+                .at = "2026-01-01T00:00:00Z",
+                .data = .{ .object = blk: {
+                    var obj: std.json.ObjectMap = .empty;
+                    try obj.put(arena, "text", .{ .string = "" });
+                    break :blk obj;
+                } },
+            },
+            .{
+                .id = "a1",
+                .kind = .agent_message,
+                .status = .completed,
+                .at = "2026-01-01T00:00:06Z",
+                .data = .{ .object = blk: {
+                    var obj: std.json.ObjectMap = .empty;
+                    try obj.put(arena, "text", .{ .string = "Answer." });
+                    break :blk obj;
+                } },
+            },
+            .{
+                .id = "r_live",
+                .kind = .reasoning,
+                .status = .running,
+                .at = "2026-01-01T00:00:10Z",
+                .data = .{ .object = blk: {
+                    var obj: std.json.ObjectMap = .empty;
+                    try obj.put(arena, "text", .{ .string = "" });
+                    break :blk obj;
+                } },
+            },
+        },
+    });
+
+    var screen: Screen = .{};
+    defer screen.deinit(gpa);
+    const pal = theme.palette(app.theme_preset);
+    var lines = Lines.init(arena, 79, .grapheme_cluster, .truecolor, pal);
+    const live_now_s = client_file.time.epoch_seconds("2026-01-01T00:00:13Z").?;
+    const meta = try layout_chat(&screen, &lines, &app, live_now_s, 20, .off);
+    try testing.expect(meta.has_live_timer);
+    const out = lines.output.writer.buffered();
+    try testing.expect(std.mem.find(u8, out, "▸ Thinking (6s)") != null);
+    try testing.expect(std.mem.find(u8, out, "Thinking (3s)") != null);
 }

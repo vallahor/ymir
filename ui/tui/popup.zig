@@ -634,6 +634,7 @@ pub const Command = enum {
     name,
     session,
     mode,
+    thinking,
     theme,
     @"export",
     copy,
@@ -703,6 +704,12 @@ pub const Command = enum {
             .method = .@"settings/write",
             .argument = .optional,
         },
+        .thinking = .{
+            .name = "/thinking",
+            .description = "Set thinking effort: /thinking <level>",
+            .method = .@"settings/write",
+            .argument = .optional,
+        },
         .theme = .{
             .name = "/theme",
             .description = "Switch TUI theme: /theme [targino|terminal]",
@@ -735,8 +742,11 @@ pub const Command = enum {
 
     const BY_NAME: std.StaticStringMap(Command) = .initComptime(pairs: {
         const values = std.enums.values(Command);
-        var list: [values.len]struct { []const u8, Command } = undefined;
-        for (values, &list) |command, *pair| pair.* = .{ INFOS.get(command).name, command };
+        var list: [values.len + 1]struct { []const u8, Command } = undefined;
+        for (values, list[0..values.len]) |command, *pair| {
+            pair.* = .{ INFOS.get(command).name, command };
+        }
+        list[values.len] = .{ "/effort", .thinking };
         break :pairs list;
     });
 
@@ -768,9 +778,16 @@ pub const CommandPopup = struct {
         symbol,
     };
 
-    /// What the popup lists: the commands, the values of `/mode`, or the paths and the
-    /// definitions that the host finds for an `@` mention.
-    pub const Listing = enum(u8) { commands, mode_values, theme_values, files, symbols };
+    /// What the popup lists: the commands, the values of `/mode`, `/thinking`, or `/theme`,
+    /// or the paths and definitions that the host finds for an `@` mention.
+    pub const Listing = enum(u8) {
+        commands,
+        mode_values,
+        thinking_values,
+        theme_values,
+        files,
+        symbols,
+    };
 
     /// A find call the mention in the editor needs.
     pub const Find = struct {
@@ -788,6 +805,17 @@ pub const CommandPopup = struct {
             .description = "",
             .source = .argument,
             .command = .mode,
+        };
+        break :entries list;
+    };
+    const THINKING_VALUES = client_file.status.SETTINGS[client_file.status.THINKING_SETTING].values;
+    const THINKING_ENTRIES: [THINKING_VALUES.len]Entry = entries: {
+        var list: [THINKING_VALUES.len]Entry = undefined;
+        for (THINKING_VALUES, &list) |value, *entry| entry.* = .{
+            .name = "/thinking " ++ value,
+            .description = "",
+            .source = .argument,
+            .command = .thinking,
         };
         break :entries list;
     };
@@ -827,6 +855,8 @@ pub const CommandPopup = struct {
     /// The built-ins whose wire method the host serves, in the order of `Command`.
     builtins: [COMMANDS_COUNT]Entry = undefined,
     builtin_count: u8 = 0,
+    thinking_entries: [THINKING_VALUES.len]Entry = THINKING_ENTRIES,
+    thinking_count: u8 = THINKING_VALUES.len,
     remote: std.ArrayList(Entry) = .empty,
     /// The paths or definitions the last find reply gave; their text is in `found_arena`.
     found_arena: std.heap.ArenaAllocator,
@@ -873,6 +903,28 @@ pub const CommandPopup = struct {
         popup.scroll = 0;
     }
 
+    /// Limits `/thinking ` completions to the thinking levels supported by the active model.
+    pub fn set_thinking_options(
+        popup: *CommandPopup,
+        options: client_file.status.ThinkingSet,
+    ) void {
+        var count: u8 = 0;
+        var iter = options.iterator();
+        while (iter.next()) |level| {
+            const idx = @backingInt(level);
+            if (idx < THINKING_ENTRIES.len) {
+                popup.thinking_entries[count] = THINKING_ENTRIES[idx];
+                count += 1;
+            }
+        }
+        if (count == 0) {
+            popup.thinking_entries = THINKING_ENTRIES;
+            popup.thinking_count = THINKING_VALUES.len;
+        } else {
+            popup.thinking_count = count;
+        }
+    }
+
     pub fn deinit(popup: *CommandPopup) void {
         const gpa = popup.arena.child_allocator;
         popup.matches.deinit(gpa);
@@ -902,6 +954,7 @@ pub const CommandPopup = struct {
         return switch (popup.listing) {
             .commands => @intCast(popup.builtin_count + popup.remote.items.len),
             .mode_values => MODE_ENTRIES.len,
+            .thinking_values => popup.thinking_count,
             .theme_values => THEME_ENTRIES.len,
             .files, .symbols => @intCast(popup.found.items.len),
         };
@@ -911,6 +964,7 @@ pub const CommandPopup = struct {
         switch (popup.listing) {
             .commands => {},
             .mode_values => return &MODE_ENTRIES[index],
+            .thinking_values => return &popup.thinking_entries[index],
             .theme_values => return &THEME_ENTRIES[index],
             .files, .symbols => return &popup.found.items[index],
         }
@@ -933,7 +987,7 @@ pub const CommandPopup = struct {
     pub fn find_wanted(popup: *const CommandPopup) ?Find {
         if (!popup.open) return null;
         switch (popup.listing) {
-            .commands, .mode_values, .theme_values => return null,
+            .commands, .mode_values, .thinking_values, .theme_values => return null,
             .files, .symbols => {},
         }
         const mention = popup.query();
@@ -1085,6 +1139,7 @@ pub const CommandPopup = struct {
         if (std.mem.findAny(u8, word, " \t\r\n") != null) return null;
         return switch (cmd) {
             .mode => .{ .mode_values, word, @intCast(end + 1) },
+            .thinking => .{ .thinking_values, word, @intCast(end + 1) },
             .theme => .{ .theme_values, word, @intCast(end + 1) },
             else => null,
         };
@@ -1395,6 +1450,11 @@ pub const HelpOverlay = struct {
             .group = .session,
             .keys = "/compact [text]",
             .description = "Compact conversation context",
+        },
+        .{
+            .group = .session,
+            .keys = "/thinking [level]",
+            .description = "Set or pick thinking effort (/effort)",
         },
         .{
             .group = .session,
@@ -1898,4 +1958,25 @@ test "tui popup: @ mention query guards hyphen-prefixed queries" {
     try testing.expectEqual(CommandPopup.Listing.symbols, sym_find.listing);
     try testing.expectEqualStrings("ui/tui/my-file.zig", sym_find.path);
     try testing.expectEqualStrings("my_fn", sym_find.query);
+}
+
+test "tui popup: /thinking and /effort parse and filter model thinking options" {
+    try testing.expectEqual(Command.thinking, Command.parse("/thinking").?);
+    try testing.expectEqual(Command.thinking, Command.parse("/effort").?);
+
+    var cmd = CommandPopup.init(testing.allocator);
+    defer cmd.deinit();
+    const opts = client_file.status.thinking_options_for("anthropic", "claude-opus-4-6");
+    cmd.set_thinking_options(opts);
+
+    try cmd.sync_editor("/thinking ");
+    try testing.expect(cmd.open);
+    try testing.expectEqual(CommandPopup.Listing.thinking_values, cmd.listing);
+    try testing.expectEqual(@as(u32, 5), cmd.match_count());
+
+    try cmd.sync_editor("/effort hi");
+    try testing.expect(cmd.open);
+    try testing.expectEqual(CommandPopup.Listing.thinking_values, cmd.listing);
+    try testing.expectEqual(@as(u32, 1), cmd.match_count());
+    try testing.expectEqualStrings("/thinking high", cmd.selected_entry().?.name);
 }
