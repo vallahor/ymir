@@ -20,6 +20,7 @@ pub const theme = @import("theme.zig");
 pub const Editor = @import("editor.zig");
 pub const App = @import("app.zig");
 pub const Screen = @import("screen.zig");
+pub const table_render = @import("table_render.zig");
 
 test {
     std.testing.refAllDecls(@This());

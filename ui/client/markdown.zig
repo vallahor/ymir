@@ -21,6 +21,7 @@ pub const Lines = struct {
     position: u32 = 0,
     in_code: bool = false,
     table_columns: u8 = 0,
+    table_aligns: [TABLE_COLUMNS_MAX]TableAlign = @splat(.left),
 
     pub fn init(text: []const u8, markdown: bool) Lines {
         std.debug.assert(text.len <= std.math.maxInt(u32));
@@ -39,19 +40,34 @@ pub const Lines = struct {
         var kind: Kind = .text;
         if (lines.markdown) {
             if (!lines.in_code) {
-                const cells = table_cells(line_bytes);
-                if (cells.count > 0 and cells.count == lines.table_columns) {
-                    return .{ .kind = .table_body, .start = start, .len = @intCast(len) };
+                if (lines.table_columns > 0) {
+                    const trimmed = std.mem.trim(u8, line_bytes, " \t\r");
+                    if (trimmed.len > 0 and
+                        !is_fence(line_bytes) and
+                        heading_of(line_bytes) == null and
+                        !is_rule(line_bytes) and
+                        scan_table_pipes(trimmed).has_pipe)
+                    {
+                        return .{ .kind = .table_body, .start = start, .len = @intCast(len) };
+                    }
+                    lines.table_columns = 0;
+                    lines.table_aligns = @splat(.left);
                 }
-                lines.table_columns = 0;
-                if (cells.count > 0) {
-                    const tail = lines.text[lines.position..];
-                    const sep_len = std.mem.findScalar(u8, tail, '\n') orelse tail.len;
-                    const sep = table_cells(tail[0..sep_len]);
-                    if (sep.count == cells.count and sep.is_rule()) {
-                        lines.table_columns = cells.count;
-                        lines.position += @intCast(@min(sep_len + 1, tail.len));
-                        return .{ .kind = .table_head, .start = start, .len = @intCast(len) };
+                if (!is_fence(line_bytes) and
+                    heading_of(line_bytes) == null and
+                    !is_rule(line_bytes))
+                {
+                    const cells = table_cells(line_bytes);
+                    if (cells.count > 0) {
+                        const tail = lines.text[lines.position..];
+                        const sep_len = std.mem.findScalar(u8, tail, '\n') orelse tail.len;
+                        const sep = parse_table_rule(tail[0..sep_len]);
+                        if (sep.count == cells.count) {
+                            lines.table_columns = cells.count;
+                            lines.table_aligns = sep.aligns;
+                            lines.position += @intCast(@min(sep_len + 1, tail.len));
+                            return .{ .kind = .table_head, .start = start, .len = @intCast(len) };
+                        }
                     }
                 }
             }
@@ -195,18 +211,44 @@ pub fn list_item_of(line: []const u8) ?ListItem {
 }
 
 pub const TABLE_COLUMNS_MAX = 16;
+
+pub const TableAlign = enum(u8) { left, center, right };
+
+pub const TableRule = struct {
+    aligns: [TABLE_COLUMNS_MAX]TableAlign = @splat(.left),
+    count: u8 = 0,
+};
+
 pub const TableCells = struct {
     values: [TABLE_COLUMNS_MAX][]const u8 = undefined,
     count: u8 = 0,
-
-    fn is_rule(cells: *const TableCells) bool {
-        for (cells.values[0..cells.count]) |cell| {
-            const marks = std.mem.trim(u8, cell, ":");
-            if (marks.len < 3 or std.mem.trim(u8, marks, "-").len != 0) return false;
-        }
-        return cells.count > 0;
-    }
 };
+
+/// Parses a GFM table delimiter row (`:---`, `:---:`, `---:`, `---`), returning column count
+/// and per-column alignments. Returns `count = 0` when the line is not a valid delimiter row.
+pub fn parse_table_rule(bytes: []const u8) TableRule {
+    const cells = table_cells(bytes);
+    if (cells.count == 0) return .{};
+    var rule: TableRule = .{ .count = cells.count };
+    for (cells.values[0..cells.count], 0..) |cell, idx| {
+        if (cell.len == 0) return .{};
+        const left = cell[0] == ':';
+        const right = cell.len > 1 and cell[cell.len - 1] == ':';
+        const start: usize = if (left) 1 else 0;
+        const end: usize = if (right) cell.len - 1 else cell.len;
+        if (start >= end) return .{};
+        for (cell[start..end]) |byte| {
+            if (byte != '-') return .{};
+        }
+        rule.aligns[idx] = if (left and right)
+            .center
+        else if (right)
+            .right
+        else
+            .left;
+    }
+    return rule;
+}
 
 /// Returns whether `bytes[index]` is preceded by an odd number of backslashes.
 fn is_escaped(bytes: []const u8, index: usize) bool {
@@ -265,12 +307,43 @@ pub const UnescapedPipeSlices = struct {
     }
 };
 
-/// A row with more columns than the display limit stays ordinary text.
-pub fn table_cells(bytes: []const u8) TableCells {
+const PipeScan = struct {
+    has_pipe: bool = false,
+    trailing_pipe: bool = false,
+};
+
+/// Scans `row` for unescaped `|` characters outside inline code spans.
+fn scan_table_pipes(row: []const u8) PipeScan {
+    var has_pipe = false;
+    var last_pipe: usize = 0;
+    var i: usize = 0;
+    while (i < row.len) {
+        if (row[i] == '`' and !is_escaped(row, i)) {
+            var ticks: usize = 0;
+            while (i + ticks < row.len and row[i + ticks] == '`') ticks += 1;
+            i = find_closing_backticks(row, i + ticks, ticks) orelse i + ticks;
+            continue;
+        }
+        if (row[i] == '|' and !is_escaped(row, i)) {
+            has_pipe = true;
+            last_pipe = i;
+        }
+        i += 1;
+    }
+    return .{
+        .has_pipe = has_pipe,
+        .trailing_pipe = has_pipe and row.len > 0 and last_pipe == row.len - 1,
+    };
+}
+
+fn parse_table_cells(bytes: []const u8, limit: u8, reject_overflow: bool) TableCells {
     const row = std.mem.trim(u8, bytes, " \t\r");
-    if (row.len < 2 or row[0] != '|' or row[row.len - 1] != '|') return .{};
-    if (is_escaped(row, row.len - 1)) return .{};
-    const inner = row[1 .. row.len - 1];
+    if (row.len < 2 or limit == 0) return .{};
+    const scan = scan_table_pipes(row);
+    if (!scan.has_pipe) return .{};
+    const start: usize = if (row[0] == '|') 1 else 0;
+    const end: usize = if (scan.trailing_pipe and row.len - 1 >= start) row.len - 1 else row.len;
+    const inner = row[start..end];
     var cells: TableCells = .{};
     var cell_start: usize = 0;
     var i: usize = 0;
@@ -282,7 +355,7 @@ pub fn table_cells(bytes: []const u8) TableCells {
             continue;
         }
         if (inner[i] == '|' and !is_escaped(inner, i)) {
-            if (cells.count == TABLE_COLUMNS_MAX) return .{};
+            if (cells.count == limit) return if (reject_overflow) .{} else cells;
             cells.values[cells.count] = std.mem.trim(u8, inner[cell_start..i], " \t");
             cells.count += 1;
             i += 1;
@@ -291,9 +364,28 @@ pub fn table_cells(bytes: []const u8) TableCells {
         }
         i += 1;
     }
-    if (cells.count == TABLE_COLUMNS_MAX) return .{};
+    if (cells.count == limit) return if (reject_overflow) .{} else cells;
     cells.values[cells.count] = std.mem.trim(u8, inner[cell_start..], " \t");
     cells.count += 1;
+    return cells;
+}
+
+/// Parses GFM pipe table cells with optional leading and trailing pipes. Requires at least one
+/// unescaped non-code `|`. A row with more columns than the display limit stays ordinary text.
+pub fn table_cells(bytes: []const u8) TableCells {
+    return parse_table_cells(bytes, TABLE_COLUMNS_MAX, true);
+}
+
+/// Parses a table row normalized to `columns` cells: pads missing cells with `""` and drops
+/// excess cells beyond `columns`.
+pub fn table_cells_for(bytes: []const u8, columns: u8) TableCells {
+    assert(columns <= TABLE_COLUMNS_MAX);
+    if (columns == 0) return .{};
+    var cells = parse_table_cells(bytes, columns, false);
+    while (cells.count < columns) {
+        cells.values[cells.count] = "";
+        cells.count += 1;
+    }
     return cells;
 }
 
@@ -319,11 +411,16 @@ pub fn table_source(source: []const u8, start: u32) []const u8 {
 pub fn write_table_csv(source: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void {
     var lines: Lines = .init(source, true);
     var records: u32 = 0;
+    var cols: u8 = 0;
     while (lines.next()) |line| {
         if (line.kind != .table_head and line.kind != .table_body) break;
         if (records > 0) try out.writeAll("\r\n");
         records += 1;
-        const cells = table_cells(lines.bytes(line));
+        const cells = if (line.kind == .table_head) blk: {
+            const head = table_cells(lines.bytes(line));
+            cols = head.count;
+            break :blk head;
+        } else table_cells_for(lines.bytes(line), cols);
         for (cells.values[0..cells.count], 0..) |cell, index| {
             if (index > 0) try out.writeByte(',');
             try write_csv_field(cell, out);
@@ -1034,6 +1131,7 @@ pub fn write_plain(
     var plain: Plain = .{ .source = source, .lo = lo, .hi = hi, .out = out };
     var lines: Lines = .init(source, true);
     var code_block: u32 = 0;
+    var table_cols: u8 = 0;
     while (lines.next()) |line| {
         if (line.start >= hi) break;
         const bytes = lines.bytes(line);
@@ -1047,8 +1145,16 @@ pub fn write_plain(
             .list => try plain.parts((list_item_of(bytes) orelse unreachable).content),
             .quote => try plain.parts(bytes["> ".len..]),
             .text => try plain.parts(std.mem.trimStart(u8, bytes, " \t")),
-            .table_head, .table_body => {
+            .table_head => {
                 const cells = table_cells(bytes);
+                table_cols = cells.count;
+                for (cells.values[0..cells.count]) |cell| try plain.table_cell(cell);
+            },
+            .table_body => {
+                const cells = if (table_cols > 0)
+                    table_cells_for(bytes, table_cols)
+                else
+                    table_cells(bytes);
                 for (cells.values[0..cells.count]) |cell| try plain.table_cell(cell);
             },
         }
@@ -1558,13 +1664,18 @@ test "markdown: the plain text of a range is its drawn text" {
 }
 
 test "markdown: lists, chips, tables, quotes" {
-    try expect_lines("1. item\n> text\n| a | b |\n|---|:---:|\n| c | d |\n|not a table|", true, &.{
-        .{ .list, "1. item" },
-        .{ .quote, "> text" },
-        .{ .table_head, "| a | b |" },
-        .{ .table_body, "| c | d |" },
-        .{ .text, "|not a table|" },
-    });
+    try expect_lines(
+        "1. item\n> text\n| a | b |\n|---|:---:|\n| c | d |\n\n|not a table|",
+        true,
+        &.{
+            .{ .list, "1. item" },
+            .{ .quote, "> text" },
+            .{ .table_head, "| a | b |" },
+            .{ .table_body, "| c | d |" },
+            .{ .text, "" },
+            .{ .text, "|not a table|" },
+        },
+    );
     try expect_spans("*one* `src/main.zig` _two_", &.{
         .{ .italic, "one", "" }, .{ .text, " ", "" },     .{ .path, "src/main.zig", "" },
         .{ .text, " ", "" },     .{ .italic, "two", "" },
@@ -1630,7 +1741,11 @@ test "markdown: escaped backslash before pipe still splits table columns" {
     try testing.expectEqualStrings("a \\\\\\| b", odd.values[0]);
 
     const open_tail = table_cells("| a \\|");
-    try testing.expectEqual(@as(u8, 0), open_tail.count);
+    try testing.expectEqual(@as(u8, 1), open_tail.count);
+    try testing.expectEqualStrings("a \\|", open_tail.values[0]);
+
+    const only_escaped = table_cells("a \\| b");
+    try testing.expectEqual(@as(u8, 0), only_escaped.count);
 }
 
 test "markdown: unclosed backtick in a table cell does not swallow separators" {
@@ -1672,6 +1787,124 @@ test "markdown: write_table_csv and table_source handle escaped and code-span pi
             "note,a | b",
         out.buffered(),
     );
+}
+
+test "markdown: pipe-optional GFM tables and column alignments" {
+    const src =
+        "Col A | Col B | Col C | Col D\n" ++
+        ":--- | :---: | ---: | ---\n" ++
+        "left | mid | 42 | def\n" ++
+        "| lead | only | row | ok\n" ++
+        "trail | only | row | ok |\n" ++
+        "plain after";
+    var iter = Lines.init(src, true);
+    const head = iter.next().?;
+    try testing.expectEqual(Kind.table_head, head.kind);
+    try testing.expectEqualStrings("Col A | Col B | Col C | Col D", iter.bytes(head));
+    try testing.expectEqual(@as(u8, 4), iter.table_columns);
+    try testing.expectEqual(TableAlign.left, iter.table_aligns[0]);
+    try testing.expectEqual(TableAlign.center, iter.table_aligns[1]);
+    try testing.expectEqual(TableAlign.right, iter.table_aligns[2]);
+    try testing.expectEqual(TableAlign.left, iter.table_aligns[3]);
+
+    const r1 = iter.next().?;
+    try testing.expectEqual(Kind.table_body, r1.kind);
+    const c1 = table_cells_for(iter.bytes(r1), 4);
+    try testing.expectEqualStrings("left", c1.values[0]);
+    try testing.expectEqualStrings("mid", c1.values[1]);
+    try testing.expectEqualStrings("42", c1.values[2]);
+    try testing.expectEqualStrings("def", c1.values[3]);
+
+    const r2 = iter.next().?;
+    try testing.expectEqual(Kind.table_body, r2.kind);
+    const c2 = table_cells_for(iter.bytes(r2), 4);
+    try testing.expectEqualStrings("lead", c2.values[0]);
+    try testing.expectEqualStrings("ok", c2.values[3]);
+
+    const r3 = iter.next().?;
+    try testing.expectEqual(Kind.table_body, r3.kind);
+    const c3 = table_cells_for(iter.bytes(r3), 4);
+    try testing.expectEqualStrings("trail", c3.values[0]);
+    try testing.expectEqualStrings("ok", c3.values[3]);
+
+    const after = iter.next().?;
+    try testing.expectEqual(Kind.text, after.kind);
+    try testing.expectEqualStrings("plain after", iter.bytes(after));
+    try testing.expectEqual(@as(?Line, null), iter.next());
+
+    const rule = parse_table_rule(" :--- | :-: | --: | - ");
+    try testing.expectEqual(@as(u8, 4), rule.count);
+    try testing.expectEqual(TableAlign.left, rule.aligns[0]);
+    try testing.expectEqual(TableAlign.center, rule.aligns[1]);
+    try testing.expectEqual(TableAlign.right, rule.aligns[2]);
+    try testing.expectEqual(TableAlign.left, rule.aligns[3]);
+
+    try testing.expectEqual(@as(u8, 0), parse_table_rule("---").count);
+    try testing.expectEqual(@as(u8, 0), parse_table_rule("| : | --- |").count);
+    try testing.expectEqual(@as(u8, 0), parse_table_rule("| ::--- | --- |").count);
+    try testing.expectEqual(@as(u8, 0), table_cells("`a|b`").count);
+    try testing.expectEqual(@as(u8, 0), table_cells("no pipes here").count);
+}
+
+test "markdown: ragged GFM table rows pad missing cells and drop excess cells" {
+    const src =
+        "A | B | C\n" ++
+        "--- | --- | ---\n" ++
+        "| short |\n" ++
+        "| one | two | three | four | five |\n" ++
+        "two | cols\n" ++
+        "# Heading | Not a row\n" ++
+        "| A | B |\n" ++
+        "|---|---|\n" ++
+        "```zig\n" ++
+        "const x = 1 | 2;\n" ++
+        "```";
+    try expect_lines(src, true, &.{
+        .{ .table_head, "A | B | C" },
+        .{ .table_body, "| short |" },
+        .{ .table_body, "| one | two | three | four | five |" },
+        .{ .table_body, "two | cols" },
+        .{ .heading, "# Heading | Not a row" },
+        .{ .table_head, "| A | B |" },
+        .{ .fence, "```zig" },
+        .{ .code, "const x = 1 | 2;" },
+        .{ .fence, "```" },
+    });
+
+    const short = table_cells_for("| short |", 3);
+    try testing.expectEqual(@as(u8, 3), short.count);
+    try testing.expectEqualStrings("short", short.values[0]);
+    try testing.expectEqualStrings("", short.values[1]);
+    try testing.expectEqualStrings("", short.values[2]);
+
+    const wide = table_cells_for("| one | two | three | four | five |", 3);
+    try testing.expectEqual(@as(u8, 3), wide.count);
+    try testing.expectEqualStrings("one", wide.values[0]);
+    try testing.expectEqualStrings("two", wide.values[1]);
+    try testing.expectEqualStrings("three", wide.values[2]);
+
+    var csv_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&csv_buf);
+    try write_table_csv("A | B | C\n---|---|---\n| short |\n| 1 | 2 | 3 | 4 |", &out);
+    try testing.expectEqualStrings("A,B,C\r\nshort,,\r\n1,2,3", out.buffered());
+}
+
+test "markdown: escaped and inline-code pipes work in pipe-optional tables" {
+    const src =
+        "Expr | Meaning\n" ++
+        "--- | ---\n" ++
+        "a \\| b | `x|y` and `m\\|n`\n" ++
+        "plain | `a|b|c`";
+    try expect_lines(src, true, &.{
+        .{ .table_head, "Expr | Meaning" },
+        .{ .table_body, "a \\| b | `x|y` and `m\\|n`" },
+        .{ .table_body, "plain | `a|b|c`" },
+    });
+    const row = table_cells("a \\| b | `x|y` and `m\\|n`");
+    try testing.expectEqual(@as(u8, 2), row.count);
+    try testing.expectEqualStrings("a \\| b", row.values[0]);
+    try testing.expectEqualStrings("`x|y` and `m\\|n`", row.values[1]);
+    try expect_plain("Expr\tMeaning\n\na | b\tx|y and m|n\nplain\ta|b|c", src, 0, src.len);
 }
 
 fn expect_link(text: []const u8, at: usize, expected: []const u8) !void {
