@@ -347,8 +347,10 @@ pub const DIRECT_INTRO =
 
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
-    "- Batch reads: read{paths={\"a\",\"b\"}} (whole <=400L) or " ++
-    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs).\n" ++
+    "- Batch reads: read{path=\"a\"} (whole <=800L, omit lines) or " ++
+    "read{paths={\"a\",\"b\"}} (<=400L each) or " ++
+    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs); " ++
+    "never split a <=800L file across slices.\n" ++
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", " ++
     "before|after=[=[...]=]}.\n" ++
     "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=[...]=]}}, " ++
@@ -361,11 +363,12 @@ pub const DIRECT_PATTERNS_EDIT =
 
 pub const DIRECT_PATTERNS_RO =
     "\nRecipes (1 call):\n" ++
-    "- Batch reads: read{paths={\"a\",\"b\"}} (whole <=400L) or " ++
-    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs).\n" ++
+    "- Batch reads: read{path=\"a\"} (whole <=800L, omit lines) or " ++
+    "read{paths={\"a\",\"b\"}} (<=400L each) or " ++
+    "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs); " ++
+    "never split a <=800L file across slices.\n" ++
     "- Filter in Lua: local g = grep{pattern=\"sym\", path=\"src\"}; text(read{paths=g.qid}).\n" ++
     "- Recover a stopped read script: resume{run=\"rN\"}.";
-
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
@@ -373,10 +376,12 @@ pub const DIRECT_CORE_EDIT =
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
-    "\"lessons\", db?, sql?, schema?, path?, where?, limit?} -> " ++
-    "{rows,count,qid,text} (files: depth=1 lists dir)\n" ++
-    "- edit (no mix): edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
-    "replace|before|after, edits?, seen?, force?} OR " ++
+    "\"lessons\", db?, sql?, schema?, path?, glob?, where?, limit?} -> " ++
+    "{rows,count,qid,text} (where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
+    "files: depth=1 lists dir)\n" ++
+    "- edit (no mix): positional on read files: edit{path, " ++
+    "lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
+    "replace|before|after, edits?, seen?, force?} (no old text); multi-file/literal only: " ++
     "edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
     "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
@@ -399,8 +404,9 @@ pub const DIRECT_CORE_RO =
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
-    "\"lessons\", db?, sql?, schema?, path?, where?, limit?} -> " ++
-    "{rows,count,qid,text} (files: depth=1 lists dir)\n" ++
+    "\"lessons\", db?, sql?, schema?, path?, glob?, where?, limit?} -> " ++
+    "{rows,count,qid,text} (where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
+    "files: depth=1 lists dir)\n" ++
     "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
     "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, branch\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
@@ -421,10 +427,12 @@ pub const DIRECT_DELEGATE_MAIN =
     "Do not duplicate child work; review delegated code diffs before merging " ++
     "(subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review).\n" ++
     "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
-    "Pipelines: workflow.start{name|code, args?}. Ask user: ask_user{question=\"...\"}.\n" ++
+    "Pipelines: workflow.start{name|code, args?}. " ++
+    "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}.\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.";
 pub const DIRECT_MAIN_RESTRICTED =
-    "\nCoordination: ask_user{question=\"...\"}; wait{mail=true}.";
+    "\nCoordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}; " ++
+    "wait{mail=true}.";
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\nDelegation: run children via workflow.run{name|code, args?} using " ++

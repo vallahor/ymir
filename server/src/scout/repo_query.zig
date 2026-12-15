@@ -1383,6 +1383,12 @@ fn execute_single(
                         }
                     }
                 }
+                if (find_plain_where_wildcard(obj)) |guess| {
+                    var notes: std.ArrayList([]const u8) = .empty;
+                    try notes.appendSlice(arena, fallback_notes);
+                    try notes.append(arena, try format_wildcard_hint(arena, guess));
+                    fallback_notes = notes.items;
+                }
             }
         }
     }
@@ -4591,6 +4597,93 @@ fn collect_search_terms(
         }
     }
 }
+const WildcardKind = enum {
+    sql_like,
+    glob,
+};
+
+const WildcardGuess = struct {
+    col: []const u8,
+    raw: []const u8,
+    core: []const u8,
+    kind: WildcardKind,
+};
+
+fn classify_plain_wildcard(s: []const u8) ?WildcardKind {
+    if (std.mem.findScalar(u8, s, '%') != null) return .sql_like;
+    if (std.mem.findScalar(u8, s, '*') != null) return .glob;
+    return null;
+}
+
+fn strip_wildcard_core(s: []const u8) []const u8 {
+    return std.mem.trim(u8, s, "%*");
+}
+
+fn find_plain_where_wildcard(obj: std.json.ObjectMap) ?WildcardGuess {
+    const wv = obj.get("where") orelse return null;
+    if (wv != .object) return null;
+    var it = wv.object.iterator();
+    while (it.next()) |entry| {
+        const col = entry.key_ptr.*;
+        if (std.meta.stringToEnum(WhereLogic, col) != null) continue;
+        if (entry.value_ptr.* != .string) continue;
+        const raw = entry.value_ptr.string;
+        const kind = classify_plain_wildcard(raw) orelse continue;
+        const core = strip_wildcard_core(raw);
+        if (core.len == 0) continue;
+        return .{ .col = col, .raw = raw, .core = core, .kind = kind };
+    }
+    return null;
+}
+
+fn format_wildcard_hint(arena: Allocator, guess: WildcardGuess) Allocator.Error![]const u8 {
+    const plain_core = std.mem.findAny(u8, guess.core, "%*_?") == null;
+    return switch (guess.kind) {
+        .sql_like => if (plain_core)
+            try std.fmt.allocPrint(
+                arena,
+                "plain string where={{{s}=\"{s}\"}} matches literally (not SQL LIKE); " ++
+                    "use where={{{s}={{like=\"{s}\"}}}} or where={{{s}={{contains=\"{s}\"}}}}",
+                .{ guess.col, guess.raw, guess.col, guess.raw, guess.col, guess.core },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena,
+                "plain string where={{{s}=\"{s}\"}} matches literally (not SQL LIKE); " ++
+                    "use where={{{s}={{like=\"{s}\"}}}}",
+                .{ guess.col, guess.raw, guess.col, guess.raw },
+            ),
+        .glob => if (plain_core)
+            try std.fmt.allocPrint(
+                arena,
+                "plain string where={{{s}=\"{s}\"}} matches literally (not glob); " ++
+                    "use glob=\"{s}\" or where={{{s}={{contains=\"{s}\"}}}}",
+                .{ guess.col, guess.raw, guess.raw, guess.col, guess.core },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena,
+                "plain string where={{{s}=\"{s}\"}} matches literally (not glob); " ++
+                    "use glob=\"{s}\"",
+                .{ guess.col, guess.raw, guess.raw },
+            ),
+    };
+}
+
+fn fallback_term_matches(txt: []const u8, term: []const u8) bool {
+    if (contains_ci(txt, term)) return true;
+    const kind = classify_plain_wildcard(term) orelse return false;
+    const matched_pat = switch (kind) {
+        .sql_like => sql_like(term, txt),
+        .glob => glob_match(term, txt),
+    };
+    if (matched_pat) return true;
+    const core = strip_wildcard_core(term);
+    if (core.len > 0 and std.mem.findAny(u8, core, "%*_?") == null) {
+        return contains_ci(txt, core);
+    }
+    return false;
+}
 
 fn build_zero_hit_fallback(
     arena: Allocator,
@@ -4610,10 +4703,11 @@ fn build_zero_hit_fallback(
             if (matched.items.len >= FALLBACK_HITS_MAX) break;
             var hit = false;
             for (search_cols) |col| {
-                const cell = row.get(col) orelse continue;
+                const cell = row_cell(row, col);
+                if (cell == .null) continue;
                 const txt = try cell.format_text(arena);
                 for (terms.items) |term| {
-                    if (contains_ci(txt, term)) {
+                    if (fallback_term_matches(txt, term)) {
                         hit = true;
                         break;
                     }
@@ -4641,7 +4735,6 @@ fn build_zero_hit_fallback(
     );
     return .{ .rows = pool[0..take], .note = note };
 }
-
 fn parse_string_list(arena: Allocator, val: ?JsonValue) Allocator.Error![]const []const u8 {
     const v = val orelse return &.{};
     var out: std.ArrayList([]const u8) = .empty;
@@ -5543,9 +5636,15 @@ fn append_where_value_terms(
     out: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     switch (v) {
-        .string => |s| if (s.len > 0) try out.append(arena, s),
+        .string => |s| {
+            const clean = strip_wildcard_core(s);
+            if (clean.len > 0) try out.append(arena, clean);
+        },
         .array => |arr| for (arr.items) |it_val| {
-            if (it_val == .string and it_val.string.len > 0) try out.append(arena, it_val.string);
+            if (it_val == .string) {
+                const clean = strip_wildcard_core(it_val.string);
+                if (clean.len > 0) try out.append(arena, clean);
+            }
         },
         .object => |ops| {
             var oit = ops.iterator();
@@ -5557,7 +5656,10 @@ fn append_where_value_terms(
                     }
                 }
                 switch (oentry.value_ptr.*) {
-                    .string => |s| if (s.len > 0) try out.append(arena, s),
+                    .string => |s| {
+                        const clean = strip_wildcard_core(s);
+                        if (clean.len > 0) try out.append(arena, clean);
+                    },
                     .array => |arr| for (arr.items) |it_val| {
                         if (it_val == .string and it_val.string.len > 0) {
                             try out.append(arena, it_val.string);

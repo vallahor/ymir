@@ -2516,3 +2516,44 @@ test "repo_query: files glob=*/log/* prunes deep sibling trees without exhaustin
     try std.testing.expectEqualStrings("a/log/hit.txt", rows[0].object.get("path").?.string);
     try std.testing.expect(!parsed.object.get("partial").?.bool);
 }
+
+test "repo_query: plain wildcard in where returns matching fallback rows and operator hint" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx = try TestFixture.init(arena);
+    defer fx.deinit();
+    try TestFixture.write_file(fx.tmp.dir, "src/agent/activity.zig", "pub fn a() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/agent/adapter.zig", "pub fn b() void {}\n");
+    try TestFixture.write_file(fx.tmp.dir, "src/agent/api_events_test.zig", "pub fn c() void {}\n");
+
+    // 1. SQL LIKE guess where={name="%api%"} yields 0 exact rows, returns api_events_test.zig
+    //    in fallback, and teaches the exact where operator syntax.
+    const r_like = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"path\":\"src/agent\",\"where\":{\"name\":\"%api%\"}}",
+        true,
+    );
+    try std.testing.expect(!r_like.failed);
+    try std.testing.expect(std.mem.find(u8, r_like.text, "api_events_test.zig") != null);
+    try std.testing.expect(std.mem.find(u8, r_like.text, "not SQL LIKE") != null);
+    try std.testing.expect(
+        std.mem.find(u8, r_like.text, "where={name={like=\"%api%\"}}") != null,
+    );
+    try std.testing.expect(
+        std.mem.find(u8, r_like.text, "where={name={contains=\"api\"}}") != null,
+    );
+
+    // 2. Glob guess where={path="*api*"} returns api_events_test.zig and teaches glob/contains.
+    const r_glob = try run_repo_query(
+        &fx.scout,
+        arena,
+        "{\"from\":\"files\",\"path\":\"src/agent\",\"where\":{\"path\":\"*api*\"}}",
+        true,
+    );
+    try std.testing.expect(!r_glob.failed);
+    try std.testing.expect(std.mem.find(u8, r_glob.text, "api_events_test.zig") != null);
+    try std.testing.expect(std.mem.find(u8, r_glob.text, "not glob") != null);
+    try std.testing.expect(std.mem.find(u8, r_glob.text, "glob=\"*api*\"") != null);
+}

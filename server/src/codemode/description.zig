@@ -364,6 +364,8 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "git.<verb>{dir?, flags?}:") != null);
         try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
         try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
+        try testing.expect(std.mem.find(u8, desc, "where: {col=v} exact") != null);
+        try testing.expect(std.mem.find(u8, desc, "never split a <=800L file") != null);
         try testing.expect(
             std.mem.find(u8, desc, "regex?=true") != null and
                 std.mem.find(u8, desc, "regex=false for code") != null,
@@ -419,6 +421,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         direct_main,
         "workflow.start{name=\"lane\", ...}",
     ) != null);
+    try testing.expect(std.mem.find(u8, direct_main, "ask_user{questions=") != null);
     try testing.expect(std.mem.find(
         u8,
         direct_orch,
