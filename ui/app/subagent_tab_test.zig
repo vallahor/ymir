@@ -1783,7 +1783,7 @@ test "main_strip: leaving an unpinned subagent tab via Main, /btw, or launcher d
     try T.expectEqual(@as(?u32, null), app.active_subagent_tab());
     try T.expectEqual(@as(u32, 0), app.subagent_tab_count());
 
-    // 3. Picking an already-open pinned subagent in the center launcher while an unpinned tab is
+    // 3. Picking an already-open pinned subagent in the sidebar while an unpinned tab is
     // active closes the unpinned tab after the strip loop.
     app.open_subagent(0);
     app.toggle_subagent_tab_pin(0);
@@ -1791,11 +1791,45 @@ test "main_strip: leaving an unpinned subagent tab via Main, /btw, or launcher d
     try T.expectEqual(@as(u32, 2), app.subagent_tab_count());
     try T.expectEqual(@as(?u32, 1), app.active_subagent_tab());
     _ = try t.settle(ctx, &app);
-    try t.click_tag(ctx, "center_plus");
-    _ = try t.settle(ctx, &app);
-    try t.click_tag(ctx, "subagent_open_0");
+    try t.click_tag(ctx, "child_0_0");
     _ = try t.settle(ctx, &app);
     try T.expectEqual(@as(u32, 1), app.subagent_tab_count());
     try T.expectEqual(@as(?u32, 0), app.active_subagent_tab());
     try T.expectEqualStrings("w_pin", app.subagent_tab_id(0));
+}
+
+test "view launcher: + menu contains zero subagent entries when subagents exist" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    try app.set_sessions(&.{.{ .id = "root", .status = .idle }});
+    try app.set_current("root");
+    try app.update_subagent(.{ .session = "w_alpha", .name = "Alpha worker", .state = "running" });
+    try app.update_subagent(.{ .session = "w_beta", .name = "Beta worker", .state = "done" });
+    try T.expectEqual(@as(u32, 2), app.subagent_count());
+    _ = try t.settle(ctx, &app);
+
+    for ([_][]const u8{ "center_plus", "surf_plus" }) |plus_tag| {
+        try t.click_tag(ctx, plus_tag);
+        _ = try t.settle(ctx, &app);
+        const menu_id = ctx.find_tag("view_menu") orelse return error.MissingViewMenu;
+        const menu_box = ctx.box_of(menu_id) orelse return error.MissingViewMenuBox;
+        try T.expect(ctx.find_tag("view_diff") != null);
+        try T.expect(ctx.find_tag("view_files") != null);
+        try T.expect(ctx.find_tag("view_plan") != null);
+        try T.expectEqual(@as(?ymui.Id, null), ctx.find_tag("subagent_open_0"));
+        try T.expectEqual(@as(?ymui.Id, null), ctx.find_tag("subagent_open_1"));
+        for (ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            if (!menu_box.contains(cmd.box.center())) continue;
+            const label = ctx.event_text(cmd.kind.text.text);
+            try T.expect(std.mem.find(u8, label, "Alpha worker") == null);
+            try T.expect(std.mem.find(u8, label, "Beta worker") == null);
+        }
+        try t.click_tag(ctx, plus_tag);
+        _ = try t.settle(ctx, &app);
+    }
 }

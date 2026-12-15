@@ -2832,9 +2832,21 @@ pub const App = struct {
         app.files.scroll_x = 0;
         app.files.active_line = null;
         app.diff.file_shown = false;
-        if (keep.len == 0) return;
+        if (keep.len == 0) {
+            if (app.dock.find_opt(.file) != null) app.dock_close(.file);
+            return;
+        }
         if (app.files.open(.{ .path = keep.bytes[0..keep.len] })) {
-            app.diff.file_shown = keep.shown;
+            const docked_files = app.dock.find_opt(.files);
+            if (docked_files) |place| {
+                if (app.dock.find_opt(.file) == null) {
+                    const shown = app.dock.leaf(place.leaf).?.shown();
+                    app.dock_open(.file, place.leaf);
+                    if (!keep.shown) app.dock.show(shown);
+                }
+            }
+            app.diff.file_shown = keep.shown and
+                app.dock.find_opt(.file) == null and docked_files == null;
             app.files.body.first = keep.first_row;
             app.files.scroll_x = keep.scroll_x;
             app.files.active_line = keep.active_line;
@@ -2843,6 +2855,8 @@ pub const App = struct {
             app.files.find.len = qlen;
             @memcpy(app.files.find.query[0..qlen], keep.find_query[0..qlen]);
             app.files.find.synced = false;
+        } else if (app.dock.find_opt(.file) != null) {
+            app.dock_close(.file);
         }
     }
 
@@ -3063,6 +3077,7 @@ pub const App = struct {
         app.session_path_checked = false;
         app.files.result = .loading;
         app.files.open_len = 0;
+        if (app.dock.find_opt(.file) != null) app.dock_close(.file);
         app.crumb_title_len = 0;
         if (!keep_subagents) app.subagents.clear();
         app.subagents_refresh_due = false;
@@ -4492,6 +4507,10 @@ pub const App = struct {
             ctx.redo_frame(@src());
         }
         try app.files.draw_finder(ctx);
+        if (app.files.take_opened()) {
+            app.show_file();
+            ctx.refresh(@src());
+        }
         try app.draw_quick_switcher(ctx);
         const toast_action = try toasts_file.draw(&app.toasts, ctx);
         app.apply_toast_action(ctx, toast_action);
@@ -4568,7 +4587,10 @@ pub const App = struct {
         if (app.diff.launcher != .closed) {
             app.launcher_button = switch (app.diff.launcher) {
                 .center => ctx.find_tag("center_plus") orelse .none,
-                .right => ctx.find_tag("surf_plus") orelse .none,
+                .right => if (app.diff.launcher_button_id != .none)
+                    app.diff.launcher_button_id
+                else
+                    ctx.find_tag("surf_plus") orelse .none,
                 .subagent => app.diff.subagent_menu_owner,
                 .session => app.launcher_button,
                 .closed => unreachable,
@@ -5212,7 +5234,7 @@ pub const App = struct {
     }
 
     /// The right pane's card: an image, a terminal or the surface the views show.
-    fn draw_views_card(app: *App, ctx: *Context, width: f32) Error!void {
+    fn draw_views_card(app: *App, ctx: *Context, width: f32, show_strip: bool) Error!void {
         const zone = ctx.zone_begin(@src());
         defer ctx.zone_end(zone);
         try frame_layout.card_begin(ctx, @src(), .right, width);
@@ -5222,10 +5244,11 @@ pub const App = struct {
             app.image_viewport_id = ctx.find_tag("image_viewport") orelse .none;
             break :image .none;
         } else if (app.terminals.selected != null)
-            try app.draw_terminal(ctx)
+            try app.draw_terminal(ctx, show_strip)
         else switch (app.diff.surface) {
-            .diff => if (app.diff.file_shown and app.files.open_path() != null)
-                try app.draw_files(ctx, width)
+            .diff => if (app.diff.file_shown and app.files.open_path() != null and
+                app.dock.find_opt(.file) == null and app.dock.find_opt(.files) == null)
+                try app.draw_files(ctx, width, show_strip)
             else diff: {
                 const subagent_active = app.active_subagent_tab() != null;
                 if (app.diff.subagent.active != subagent_active) {
@@ -5249,12 +5272,13 @@ pub const App = struct {
                     .files = &app.files,
                     .turns = turns,
                     .loading = app.diff_pending,
+                    .show_strip = show_strip,
                 });
             },
-            .files => try app.draw_files(ctx, width),
-            .git => try app.draw_git(ctx, width),
-            .plan => try app.draw_plan(ctx, width),
-            .pulls => try app.draw_pulls(ctx, width),
+            .files => try app.draw_files(ctx, width, show_strip),
+            .git => try app.draw_git(ctx, width, show_strip),
+            .plan => try app.draw_plan(ctx, width, show_strip),
+            .pulls => try app.draw_pulls(ctx, width, show_strip),
         };
         if (pane_action != .none) ctx.refresh(@src());
         switch (pane_action) {
@@ -5280,19 +5304,22 @@ pub const App = struct {
     }
 
     /// The Files surface, or an opened file in its own tab beside Diff.
-    fn draw_files(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+    fn draw_files(app: *App, ctx: *Context, width: f32, show_strip: bool) Error!diff_view.Action {
         const view = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .tag("diff_view").flex_col().size_full());
         defer view.end(ctx);
-        const strip = try diff_view.panel_strip(
-            &app.diff,
-            ctx,
-            .of(&ctx.metrics),
-            app.panel_maxed,
-            app,
-            &app.files,
-            &app.terminals,
-        );
+        const strip: diff_view.Action = if (show_strip)
+            try diff_view.panel_strip(
+                &app.diff,
+                ctx,
+                .of(&ctx.metrics),
+                app.panel_maxed,
+                app,
+                &app.files,
+                &app.terminals,
+            )
+        else
+            .none;
         try app.files.draw(app.gpa, ctx, width, .{
             .font = app.code_font,
             .focused = app.focus == .diff_view,
@@ -5426,7 +5453,8 @@ pub const App = struct {
         var tabs_box: ?elements.Tree = null;
         if (tabs_shown) {
             const area = placed.rects[@backingInt(node)];
-            tabs_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src()).flex_col()
+            tabs_box = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
+                .key(@backingInt(node)).flex_col()
                 .w(.{ .fixed = area.width }).h(.{ .fixed = area.height }));
             // A closed panel goes from the tree; this frame still draws the body, as before.
             _ = try app.draw_dock_strip(ctx, node, area.width);
@@ -5439,7 +5467,7 @@ pub const App = struct {
                 center.width = rect.width;
                 try app.draw_center(ctx, center);
             },
-            .views => try app.draw_views_card(ctx, rect.width),
+            .views => try app.draw_views_card(ctx, rect.width, !tabs_shown),
             .files, .file, .plan, .subagent, .settings => try app.draw_dock_panel(
                 ctx,
                 item,
@@ -5456,6 +5484,19 @@ pub const App = struct {
             std.log.warn("The panel did not open: {t}", .{err});
             return;
         };
+        if (item == .files) {
+            app.diff.file_shown = false;
+            if (app.files.open_path() != null and app.dock.find_opt(.file) == null) {
+                if (app.dock.find_opt(.files)) |place| {
+                    app.dock.open(.file, place.leaf) catch |err| {
+                        std.log.warn("The file panel did not open: {t}", .{err});
+                    };
+                    app.dock.show(.files);
+                }
+            }
+        } else if (item == .file) {
+            app.diff.file_shown = false;
+        }
         app.ui_state.docks.last = app.dock;
         app.dock_redraw = true;
     }
@@ -5469,6 +5510,13 @@ pub const App = struct {
                 return;
             },
         };
+        if (item == .file) {
+            app.files.close();
+            app.diff.file_shown = false;
+        } else if (item == .files and app.dock.find_opt(.file) == null) {
+            app.files.close();
+            app.diff.file_shown = false;
+        }
         app.ui_state.docks.last = app.dock;
         app.dock_redraw = true;
     }
@@ -5496,7 +5544,7 @@ pub const App = struct {
                 const view = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
                     .tag("diff_view").flex_col().size_full());
                 defer view.end(ctx);
-                try app.files.draw(app.gpa, ctx, rect.width, .{
+                const opts: @TypeOf(app.files).Options = .{
                     .font = app.code_font,
                     .focused = app.focus == .diff_view,
                     .composer = ctx.find_tag("prompt_card") orelse .none,
@@ -5505,7 +5553,12 @@ pub const App = struct {
                     .session = app.current(),
                     .root = app.project_root(),
                     .wrap_lines = app.client_settings.wrap_lines,
-                });
+                };
+                if (item == .files) {
+                    try app.files.draw_tree_view(ctx, opts);
+                } else {
+                    try app.files.draw_file_preview(app.gpa, ctx, rect.width, opts);
+                }
                 try app.finish_files_frame(ctx);
             },
             .plan => try app.draw_plan_body(ctx, rect.width),
@@ -5585,57 +5638,165 @@ pub const App = struct {
         defer diff_view.strip_end(ctx);
         const stack = app.dock.leaf(node).?;
         assert(stack.len > 0);
-        const share = width / @as(f32, @floatFromInt(stack.len));
+        const tab_gap: f32 = if (ctx.metrics.unit == .pixel)
+            @floatFromInt(ctx.metrics.space(.tab_gap))
+        else
+            0;
+        const sides = app.dock.sides();
+        const is_right = node == sides.right;
+        const show_plus = node != sides.left and stack.shown() != .chat;
+        const expand_width: f32 = if (!is_right)
+            0
+        else if (app.panel_maxed)
+            ctx.text_size(.ui, "Restore layout").width + sizes.strip_button + tab_gap
+        else
+            sizes.strip_button + tab_gap;
+        const plus_width: f32 = if (show_plus) sizes.strip_button + tab_gap else 0;
+        const controls_width = plus_width + expand_width;
+        const TerminalTabs = @TypeOf(app.terminals);
+        var views_slot: ?u8 = null;
+        for (stack.slice(), 0..) |item, slot| {
+            if (item == .views) views_slot = @intCast(slot);
+        }
+        var term_ids: [TerminalTabs.TABS_MAX]TerminalTabs.Id = undefined;
+        var term_count: usize = 0;
+        if (views_slot != null) {
+            for (app.terminals.slots) |slot| {
+                const tab = slot orelse continue;
+                term_ids[term_count] = tab.id;
+                term_count += 1;
+            }
+            var i: usize = 1;
+            while (i < term_count) : (i += 1) {
+                const key = term_ids[i];
+                var j = i;
+                while (j > 0 and @backingInt(term_ids[j - 1]) > @backingInt(key)) : (j -= 1) {
+                    term_ids[j] = term_ids[j - 1];
+                }
+                term_ids[j] = key;
+            }
+        }
+        const tabs_width = @max(0, width - controls_width);
+        const share = tabs_width / @as(f32, @floatFromInt(stack.len + term_count));
         // A label keeps at least its "…".
         const chrome = ymui.components.Tab.chrome(.of(&ctx.metrics));
         const room = @max(ctx.text_size(.small, "…").width, share - chrome);
-        var tree = ymui.elements.open(ctx);
-        defer tree.close();
         var picked: ?u8 = null;
-        for (stack.slice(), 0..) |item, slot| {
-            const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
-            app.dock_handles.set(item, id);
-            var label_buffer: [64]u8 = undefined;
-            const label = sidebar.fit_text(ctx, .small, item.label(), room, &label_buffer);
-            const tag = switch (item) {
-                inline else => |each| "dock_tab_" ++ @tagName(each),
-            };
-            try tree.lower(ctx, ymui.components.Tab.new(label, .{
-                .icon = dock_icon(item),
-                // The views tab closes as the Changes tab does (reference:
-                // src/gui/app_panel.odin:84-86): its × hides the panel and keeps it docked.
-                .close_tag = if (!item.optional() and item != .views) "" else switch (item) {
-                    inline else => |each| "dock_close_" ++ @tagName(each),
-                },
-                .active = slot == stack.active,
-                .join = if (slot == 0) .flush_left else .curved,
-                .drag = .both,
-            }).with_id(id).tag(tag));
-            switch (ymui.components.Tab.action(ctx, id)) {
-                .none => {},
-                .select => {
-                    // The strip's tab names the panel: the active Files tab leaves an open
-                    // file for the tree, as a title button under the strip would.
-                    const files_shown = switch (item) {
-                        .files, .file => slot == stack.active,
-                        else => false,
-                    };
-                    if (files_shown) app.files.open_len = 0;
-                    picked = @intCast(slot);
-                },
-                .close => {
-                    switch (item) {
-                        .views => app.toggle_side(.right),
-                        else => app.dock_close(item),
-                    }
-                    ctx.refresh(@src());
-                    return false;
-                },
+        var picked_terminal: ?TerminalTabs.Id = null;
+        var closed_terminal: ?TerminalTabs.Id = null;
+        {
+            var tree = ymui.elements.open(ctx);
+            defer tree.close();
+            for (stack.slice(), 0..) |item, slot| {
+                const id = try ctx.make_id(@src(), .{ .number = @backingInt(item) });
+                app.dock_handles.set(item, id);
+                const open_path = if (item == .file) app.files.open_path() else null;
+                const raw_label = if (open_path) |path|
+                    std.fs.path.basenamePosix(path)
+                else
+                    item.label();
+                const file_icon: ?ymui.command.FileIcon = if (open_path) |path|
+                    ymui.command.FileIcon.from_path(path)
+                else
+                    null;
+                var label_buffer: [64]u8 = undefined;
+                const label = sidebar.fit_text(ctx, .small, raw_label, room, &label_buffer);
+                const tag = switch (item) {
+                    inline else => |each| "dock_tab_" ++ @tagName(each),
+                };
+                try tree.lower(ctx, ymui.components.Tab.new(label, .{
+                    .icon = dock_icon(item),
+                    .file_icon = file_icon,
+                    // The views tab closes as the Changes tab does (reference:
+                    // src/gui/app_panel.odin:84-86): its × hides the panel and keeps it docked.
+                    .close_tag = if (!item.optional() and item != .views) "" else switch (item) {
+                        inline else => |each| "dock_close_" ++ @tagName(each),
+                    },
+                    .active = slot == stack.active and
+                        !(item == .views and app.terminals.selected != null),
+                    .join = if (slot == 0) .flush_left else .curved,
+                    .drag = .both,
+                }).with_id(id).tag(tag));
+                switch (ymui.components.Tab.action(ctx, id)) {
+                    .none => {},
+                    .select => picked = @intCast(slot),
+                    .close => {
+                        switch (item) {
+                            .views => app.toggle_side(.right),
+                            else => app.dock_close(item),
+                        }
+                        ctx.refresh(@src());
+                        return false;
+                    },
+                }
+            }
+            for (term_ids[0..term_count]) |tid| {
+                const id = try ctx.make_id(@src(), .{ .number = @backingInt(tid) });
+                var raw_buf: [24]u8 = undefined;
+                const raw_label = std.mem.print(
+                    &raw_buf,
+                    "Terminal {d}",
+                    .{@backingInt(tid)},
+                ) catch unreachable;
+                var label_buffer: [64]u8 = undefined;
+                const label = sidebar.fit_text(ctx, .small, raw_label, room, &label_buffer);
+                try tree.lower(ctx, ymui.components.Tab.new(label, .{
+                    .active = stack.shown() == .views and app.terminals.selected == tid,
+                    .close_tag = "terminal_close",
+                    .join = .curved,
+                }).with_id(id).tag("terminal_tab"));
+                switch (ymui.components.Tab.action(ctx, id)) {
+                    .none => {},
+                    .select => picked_terminal = tid,
+                    .close => closed_terminal = tid,
+                }
             }
         }
         if (picked) |slot| {
             stack.active = slot;
+            if (stack.slice()[slot] == .views) {
+                app.terminals.selected = null;
+                app.diff.file_shown = false;
+            }
             ctx.refresh(@src());
+        }
+        if (picked_terminal) |tid| {
+            if (views_slot) |slot| stack.active = slot;
+            app.terminals.selected = tid;
+            app.composer.image_preview.shown = false;
+            app.images.panel_on = false;
+            app.focus_terminal(ctx);
+        }
+        if (closed_terminal) |tid| {
+            app.terminals.close(app.gpa, tid);
+            if (app.terminals.selected != null and stack.shown() == .views) {
+                app.focus_terminal(ctx);
+            }
+            ctx.refresh(@src());
+        }
+        if (show_plus or is_right) {
+            const plus_tag: []const u8 = if (is_right) "surf_plus" else "dock_plus";
+            switch (try diff_view.strip_controls(
+                &app.diff,
+                ctx,
+                sizes,
+                app.panel_maxed,
+                is_right,
+                @backingInt(node),
+                plus_tag,
+                app,
+                &app.terminals,
+            )) {
+                .maximize => {
+                    app.panel_maxed = true;
+                    ctx.refresh(@src());
+                },
+                .restore => {
+                    app.panel_maxed = false;
+                    ctx.refresh(@src());
+                },
+                else => {},
+            }
         }
         return true;
     }
@@ -7805,8 +7966,13 @@ pub const App = struct {
                     if (key.action != .press) continue;
                     if (key.code != .escape) {
                         const owner = app.diff.launcher;
+                        const leaf = app.diff.launcher_leaf;
                         const choice = app.launcher_key(ctx, key) orelse continue;
-                        app.open_launcher_choice(ctx, choice, owner);
+                        app.open_launcher_choice(ctx, .{
+                            .choice = choice,
+                            .owner = owner,
+                            .leaf = leaf,
+                        });
                     }
                 },
                 .mouse => |mouse| {
@@ -7817,6 +7983,8 @@ pub const App = struct {
                         if (rect.contains(mouse.position)) break;
                     } else {
                         app.diff.launcher = .closed;
+                        app.diff.launcher_leaf = null;
+                        app.diff.launcher_button_id = .none;
                         ctx.refresh(@src());
                     }
                     continue;
@@ -7888,7 +8056,7 @@ pub const App = struct {
     fn take_launcher_request(app: *App, ctx: *Context) void {
         const req = app.diff.launcher_request orelse return;
         app.diff.launcher_request = null;
-        app.open_launcher_choice(ctx, req.choice, req.owner);
+        app.open_launcher_choice(ctx, req);
     }
 
     fn ensure_dock_leaf_shown(app: *App, leaf: dock_file.Index) void {
@@ -7900,10 +8068,16 @@ pub const App = struct {
     fn open_launcher_choice(
         app: *App,
         ctx: *Context,
-        choice: diff_view.LauncherChoice,
-        owner: diff_view.Launcher,
+        req: diff_view.LauncherRequest,
     ) void {
-        const target = switch (owner) {
+        const target = if (req.leaf) |raw| blk: {
+            const candidate: dock_file.Index = @fromBackingInt(raw);
+            if (app.dock.leaf(candidate) != null) break :blk candidate;
+            break :blk if (app.dock.find_opt(.views)) |place|
+                place.leaf
+            else
+                app.dock.first_leaf();
+        } else switch (req.owner) {
             .center => if (app.dock.find_opt(.chat)) |place|
                 place.leaf
             else
@@ -7913,7 +8087,7 @@ pub const App = struct {
             else
                 app.dock.first_leaf(),
         };
-        switch (choice) {
+        switch (req.choice) {
             .diff => {
                 app.diff.surface = .diff;
                 app.diff.file_shown = false;
@@ -7971,19 +8145,22 @@ pub const App = struct {
         }
     }
 
-    fn draw_terminal(app: *App, ctx: *Context) Error!diff_view.Action {
+    fn draw_terminal(app: *App, ctx: *Context, show_strip: bool) Error!diff_view.Action {
         const view = try elements.open(ctx).begin_and_close(ctx, div().at(@src())
             .tag("diff_view").flex_col().size_full());
         defer view.end(ctx);
-        const strip = try diff_view.panel_strip(
-            &app.diff,
-            ctx,
-            .of(&ctx.metrics),
-            app.panel_maxed,
-            app,
-            &app.files,
-            &app.terminals,
-        );
+        const strip: diff_view.Action = if (show_strip)
+            try diff_view.panel_strip(
+                &app.diff,
+                ctx,
+                .of(&ctx.metrics),
+                app.panel_maxed,
+                app,
+                &app.files,
+                &app.terminals,
+            )
+        else
+            .none;
         try app.draw_terminal_body(ctx);
         return strip;
     }
@@ -7994,22 +8171,25 @@ pub const App = struct {
         try app.terminals.draw(ctx, app.gpa, app.focus == .diff_view and !app.modal_shown);
     }
 
-    fn draw_plan(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+    fn draw_plan(app: *App, ctx: *Context, width: f32, show_strip: bool) Error!diff_view.Action {
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "diff_view",
             .width = .grow,
             .height = .grow,
         });
         defer ymui.column_end(ctx);
-        const strip = try diff_view.panel_strip(
-            &app.diff,
-            ctx,
-            .of(&ctx.metrics),
-            app.panel_maxed,
-            app,
-            null,
-            &app.terminals,
-        );
+        const strip: diff_view.Action = if (show_strip)
+            try diff_view.panel_strip(
+                &app.diff,
+                ctx,
+                .of(&ctx.metrics),
+                app.panel_maxed,
+                app,
+                null,
+                &app.terminals,
+            )
+        else
+            .none;
         if (app.diff.surface != .plan) return strip;
         try app.draw_plan_body(ctx, width);
         return strip;
@@ -8044,7 +8224,7 @@ pub const App = struct {
         if (app.plan.read_pending) app.ask(.read_plan);
     }
 
-    fn draw_git(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+    fn draw_git(app: *App, ctx: *Context, width: f32, show_strip: bool) Error!diff_view.Action {
         if (!app.git.has_repo and !app.diff.no_git) {
             const group: usize = if (app.current()) |id|
                 if (app.find_session(id)) |i| app.sessions.items[i].project else 0
@@ -8062,15 +8242,18 @@ pub const App = struct {
             .height = .grow,
         });
         defer ymui.column_end(ctx);
-        const strip = try diff_view.panel_strip(
-            &app.diff,
-            ctx,
-            .of(&ctx.metrics),
-            app.panel_maxed,
-            app,
-            null,
-            &app.terminals,
-        );
+        const strip: diff_view.Action = if (show_strip)
+            try diff_view.panel_strip(
+                &app.diff,
+                ctx,
+                .of(&ctx.metrics),
+                app.panel_maxed,
+                app,
+                null,
+                &app.terminals,
+            )
+        else
+            .none;
         // A choice in the right-hand launcher can have changed the surface this frame.
         if (app.diff.surface != .git) return strip;
         try app.git.draw(ctx, width);
@@ -8139,22 +8322,25 @@ pub const App = struct {
         }
     }
 
-    fn draw_pulls(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+    fn draw_pulls(app: *App, ctx: *Context, width: f32, show_strip: bool) Error!diff_view.Action {
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "diff_view",
             .width = .grow,
             .height = .grow,
         });
         defer ymui.column_end(ctx);
-        const action = try diff_view.panel_strip(
-            &app.diff,
-            ctx,
-            .of(&ctx.metrics),
-            app.panel_maxed,
-            app,
-            null,
-            &app.terminals,
-        );
+        const action: diff_view.Action = if (show_strip)
+            try diff_view.panel_strip(
+                &app.diff,
+                ctx,
+                .of(&ctx.metrics),
+                app.panel_maxed,
+                app,
+                null,
+                &app.terminals,
+            )
+        else
+            .none;
         if (app.diff.pull_tab != app.pulls.selected) app.pulls.open(app.diff.pull_tab);
         // A choice in the right-hand launcher can have changed the surface this frame.
         if (app.diff.surface != .pulls) return action;
@@ -8203,10 +8389,19 @@ pub const App = struct {
     /// An opened file: over Diff it gets its own tab and Diff keeps its tab
     /// (reference: src/gui/app_surfaces.odin:132-135, surf_show); over another view it shows
     /// in Files.
-    fn show_file(app: *App) void {
+    pub fn show_file(app: *App) void {
         if (app.dock.find_opt(.file)) |place| {
+            app.diff.file_shown = false;
             app.dock.show(.file);
             app.ensure_dock_leaf_shown(place.leaf);
+            app.focus = .diff_view;
+            return;
+        }
+        if (app.dock.find_opt(.files)) |place| {
+            app.diff.file_shown = false;
+            app.dock_open(.file, place.leaf);
+            app.ensure_dock_leaf_shown(place.leaf);
+            app.focus = .diff_view;
             return;
         }
         if (app.diff.surface != .diff) return app.show_files();
@@ -8251,6 +8446,10 @@ pub const App = struct {
     }
 
     fn finish_files_frame(app: *App, ctx: *Context) Error!void {
+        if (app.files.take_opened()) {
+            app.show_file();
+            ctx.refresh(@src());
+        }
         if (app.files.markdown.take_source()) |target| app.open_source(ctx, target);
         if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
         switch (app.files.body.pick) {
@@ -8260,7 +8459,9 @@ pub const App = struct {
         }
         if (app.files.wanted_path() != null) {
             app.ask(.read_path);
-        } else if (app.files.result == .loading and app.files.open_len == 0) {
+        } else if (app.files.result == .loading and
+            (app.files.open_len == 0 or app.dock_item_shown(.files)))
+        {
             app.ask(.list_paths);
         }
     }

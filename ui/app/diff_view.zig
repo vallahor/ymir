@@ -225,7 +225,7 @@ pub const Action = union(enum) {
 pub const Launcher = enum { closed, center, right, subagent, session };
 pub const Surface = enum(u8) { diff, git, files, plan, pulls };
 pub const LauncherChoice = enum(u8) { diff, files, plan, terminal };
-pub const LauncherRequest = struct { choice: LauncherChoice, owner: Launcher };
+pub const LauncherRequest = struct { choice: LauncherChoice, owner: Launcher, leaf: ?u32 = null };
 const TerminalTabs = @import("TerminalTabs.zig");
 
 /// Optional inline staging action requested from a file row in `DiffView`.
@@ -402,6 +402,8 @@ pub const DiffView = struct {
     scroll_anchor: ?ScrollAnchor = null,
     layout_key: LayoutKey = .{},
     launcher: Launcher = .closed,
+    launcher_leaf: ?u32 = null,
+    launcher_button_id: ymui.Id = .none,
     subagent_menu_owner: ymui.Id = .none,
     /// The tabs that drag a panel to another dock place: Main (the chat) and the panel tab.
     dock_main: ymui.Id = .none,
@@ -1191,6 +1193,8 @@ pub const DrawOptions = struct {
     turns: []const TurnRef = &.{},
     /// A diff load waits.
     loading: bool = false,
+    /// False when a surrounding dock tab strip already draws the strip chrome.
+    show_strip: bool = true,
 };
 
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
@@ -1215,7 +1219,10 @@ pub fn draw(
         break :blk 0;
     } else 0;
     const pane_width = @max(width - cell_border, 0);
-    const action = try panel_strip(view, ctx, sizes, maxed, app, options.files, options.terminals);
+    const action: Action = if (options.show_strip)
+        try panel_strip(view, ctx, sizes, maxed, app, options.files, options.terminals)
+    else
+        .none;
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     if (view.subagent.active) try draw_subagent_source_context(view, ctx, sizes, pane_width);
@@ -1626,7 +1633,16 @@ pub fn main_strip(
             .show(ctx);
         btw_action = Tab.action(ctx, btw_id);
     }
-    const launched = try view_launcher(view, ctx, sizes, .center, app, &app.terminals);
+    const picked_diff_or_files = try view_launcher(
+        view,
+        ctx,
+        sizes,
+        .center,
+        null,
+        "center_plus",
+        app,
+        &app.terminals,
+    );
     var act: TabAction = .none;
     var index: u32 = 0;
     for (0..sub_count) |i| {
@@ -1710,7 +1726,7 @@ pub fn main_strip(
         if (active != null) app.activate_subagent_tab(null);
         if (btw_on) app.ask(.btw_leave);
         if (active != null or btw_on) ctx.refresh(@src());
-        return launched.picked_diff_or_files;
+        return picked_diff_or_files;
     }
     switch (btw_action) {
         .none => {},
@@ -1718,20 +1734,16 @@ pub fn main_strip(
             if (active != null) app.activate_subagent_tab(null);
             if (!btw_on) app.ask(.{ .btw = .side });
             ctx.refresh(@src());
-            return launched.picked_diff_or_files;
+            return picked_diff_or_files;
         },
         .close => {
             app.ask(.btw_close);
             ctx.refresh(@src());
-            return launched.picked_diff_or_files;
+            return picked_diff_or_files;
         },
     }
-    if (launched.open_subagent) |subagent| {
-        app.open_subagent(subagent);
-        return launched.picked_diff_or_files;
-    }
     switch (act) {
-        .none => return launched.picked_diff_or_files,
+        .none => return picked_diff_or_files,
         .select => app.activate_subagent_tab(index),
         .close => app.close_subagent_tab(index),
         .pin => app.toggle_subagent_tab_pin(index),
@@ -1759,7 +1771,7 @@ pub fn main_strip(
         },
     }
     ctx.refresh(@src());
-    return launched.picked_diff_or_files;
+    return picked_diff_or_files;
 }
 
 const SUBAGENT_TAB_RUNES: usize = 28;
@@ -1955,7 +1967,16 @@ pub fn panel_strip(
     const StripScroll = @import("tabs.zig").StripScroll;
     var action: Action = .none;
     const pixels = ctx.metrics.unit == .pixel;
-    const opened = if (files) |state| state.open_path() else null;
+    const dock_manages_file = if (app) |current|
+        current.dock.find_opt(.file) != null or current.dock.find_opt(.files) != null
+    else
+        false;
+    const opened = if (dock_manages_file)
+        null
+    else if (files) |state|
+        state.open_path()
+    else
+        null;
     // reference: src/gui/app_panel.odin:91-110: over Diff an opened file is its own tab. A click
     // on Diff hides the file (surf_hide), a click on the file tab shows it (surf_show).
     const beside_diff = view.surface == .diff and opened != null;
@@ -2188,6 +2209,7 @@ pub fn panel_strip(
                         try tree.lower(ctx, Tab.new(std.fs.path.basenamePosix(name), .{
                             .active = file_on and !terminal_on,
                             .icon = .file,
+                            .file_icon = ymui.command.FileIcon.from_path(name),
                             .pinned = entry.pinned,
                             .close_tag = "file_tab_close",
                             .join = if (i == 0) .flush_left else .curved,
@@ -2263,21 +2285,18 @@ pub fn panel_strip(
         btn_box.end(ctx);
     }
 
-    try ymui.spacer(ctx, @src(), .none);
-    if ((try view_launcher(view, ctx, sizes, .right, app, terminals)).open_subagent) |subagent| {
-        if (app) |current| current.open_subagent(subagent);
-    }
-    if (maxed) {
-        if (try ymui.Button.wide(ctx, @src(), "Restore layout", .{
-            .tag = "panel_restore",
-            .variant = .subtle,
-            .on = true,
-        })) {
-            action = .restore;
-        }
-    } else if (try square(ctx, @src(), .expand, sizes.strip_button, false, false, "panel_max")) {
-        action = .maximize;
-    }
+    const controls_action = try strip_controls(
+        view,
+        ctx,
+        sizes,
+        maxed,
+        true,
+        null,
+        "surf_plus",
+        app,
+        terminals,
+    );
+    if (controls_action != .none) action = controls_action;
     switch (menu_action) {
         .none => {},
         .pin => {
@@ -2342,10 +2361,34 @@ pub fn panel_strip(
 
     return action;
 }
-const LauncherResult = struct {
-    picked_diff_or_files: bool = false,
-    open_subagent: ?u32 = null,
-};
+/// Right-side tab strip controls: spacer, `+` view launcher, and optional expand/restore button.
+pub fn strip_controls(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    maxed: bool,
+    show_expand: bool,
+    leaf: ?u32,
+    plus_tag: []const u8,
+    app: ?*App,
+    terminals: ?*TerminalTabs,
+) Error!Action {
+    try ymui.spacer(ctx, @src(), .none);
+    _ = try view_launcher(view, ctx, sizes, .right, leaf, plus_tag, app, terminals);
+    if (!show_expand) return .none;
+    if (maxed) {
+        if (try ymui.Button.wide(ctx, @src(), "Restore layout", .{
+            .tag = "panel_restore",
+            .variant = .subtle,
+            .on = true,
+        })) {
+            return .restore;
+        }
+    } else if (try square(ctx, @src(), .expand, sizes.strip_button, false, false, "panel_max")) {
+        return .maximize;
+    }
+    return .none;
+}
 
 /// Both strips open the same choices. Keep rows disabled until their views exist.
 fn view_launcher(
@@ -2353,32 +2396,34 @@ fn view_launcher(
     ctx: *Context,
     sizes: Sizes,
     owner: Launcher,
+    leaf: ?u32,
+    tag: []const u8,
     app: ?*App,
     terminals: ?*TerminalTabs,
-) Error!LauncherResult {
+) Error!bool {
     assert(owner != .closed);
-    const tag = if (owner == .center) "center_plus" else "surf_plus";
     // Center the launcher in the same content lane as the tab label. Its hit box
     // remains the button size; the strip, not the icon, provides the alignment.
     const center = owner == .center;
+    const is_open = view.launcher == owner and view.launcher_leaf == leaf;
     const row = try elements.open(ctx).begin_and_close(ctx, div().id(tag)
         .h(if (center) .{ .fixed = sizes.tab_height } else .fit)
         .pt(if (center) .xs else .none).pb(if (center) .tab_gap else .none).items_center());
     defer row.end(ctx);
-    if (try square(ctx, @src(), .plus, sizes.strip_button, view.launcher == owner, false, tag)) {
-        view.launcher = if (view.launcher == owner) .closed else owner;
+    if (try square(ctx, @src(), .plus, sizes.strip_button, is_open, false, tag)) {
+        view.launcher = if (is_open) .closed else owner;
+        view.launcher_leaf = if (is_open) null else leaf;
+        view.launcher_button_id = if (is_open) .none else row.id;
         view.launcher_choice = null;
         ctx.refresh(@src());
     }
-    const subagents_max = 64;
-    const EntryAction = union(enum) { diff, files, plan, terminal, image, btw, subagent: u32 };
-    const items_max = 6 + subagents_max;
+    const EntryAction = enum { diff, files, plan, terminal, image, btw };
+    const items_max = 6;
     comptime assert(items_max <= ymui.Menu.ITEMS_MAX);
-    var open = view.launcher == owner;
+    var open = view.launcher == owner and view.launcher_leaf == leaf;
+    if (open) view.launcher_button_id = row.id;
     var items: [items_max]ymui.Menu.Item = undefined;
     var actions: [items_max]EntryAction = undefined;
-    var subagent_tags: [subagents_max][TAG_BYTES_MAX]u8 = undefined;
-    var subagent_titles: [subagents_max][subagent_activity.DISPLAY_TITLE_BUF_MAX]u8 = undefined;
     var count: usize = 0;
     if (open) {
         items[count] = .{ .label = "Diff", .tag = "view_diff", .icon = .file_diff };
@@ -2418,76 +2463,68 @@ fn view_launcher(
         };
         actions[count] = .btw;
         count += 1;
-        if (app) |current| {
-            const subagent_n = @min(current.subagent_count(), subagents_max);
-            for (0..subagent_n) |i| {
-                const subagent: u32 = @intCast(i);
-                const meta = &current.subagents.meta[subagent];
-                const subagent_tag = std.mem.print(
-                    &subagent_tags[i],
-                    "subagent_open_{d}",
-                    .{subagent},
-                ) catch unreachable;
-                items[count] = .{
-                    .label = current.subagent_display_title(subagent, &subagent_titles[i]),
-                    .tag = subagent_tag,
-                    .icon = subagent_activity.subagent_role_icon(meta.role, meta.specialty),
-                };
-                actions[count] = .{ .subagent = subagent };
-                count += 1;
-            }
-        }
     }
+    const menu_key: u64 = if (leaf) |leaf_id|
+        0x100 + @as(u64, leaf_id)
+    else
+        @backingInt(owner);
     const result = try ymui.Menu.new()
         .tag("view_menu")
-        .key(.{ .number = @backingInt(owner) })
+        .key(.{ .number = menu_key })
         .side(.below)
         .align_to(if (owner == .center) .start else .end)
         .width(sizes.launcher_width)
         .show(ctx, @src(), row.id, &open, items[0..count]);
-    if (!open and view.launcher == owner) {
+    if (!open and view.launcher == owner and view.launcher_leaf == leaf) {
         view.launcher = .closed;
+        view.launcher_leaf = null;
+        view.launcher_button_id = .none;
         view.launcher_choice = null;
     }
-    var outcome: LauncherResult = .{};
+    var picked_diff_or_files = false;
     if (result.picked) |picked| {
         switch (actions[picked]) {
             .diff => {
                 if (terminals) |tabs| tabs.selected = null;
-                launch(view, ctx, owner, .diff);
-                outcome.picked_diff_or_files = true;
+                launch(view, ctx, owner, leaf, .diff);
+                picked_diff_or_files = true;
             },
             .files => {
                 if (terminals) |tabs| tabs.selected = null;
-                launch(view, ctx, owner, .files);
-                outcome.picked_diff_or_files = true;
+                launch(view, ctx, owner, leaf, .files);
+                picked_diff_or_files = true;
             },
             .plan => {
                 if (terminals) |tabs| tabs.selected = null;
-                launch(view, ctx, owner, .plan);
+                launch(view, ctx, owner, leaf, .plan);
             },
-            .terminal => launch(view, ctx, owner, .terminal),
+            .terminal => launch(view, ctx, owner, leaf, .terminal),
             .image => {},
             .btw => if (app) |current| {
                 current.ask(.{ .btw = .side });
                 current.focus = .composer;
                 view.launcher = .closed;
-                ctx.refresh(@src());
-            },
-            .subagent => |subagent| if (app != null) {
-                outcome.open_subagent = subagent;
-                view.launcher = .closed;
+                view.launcher_leaf = null;
+                view.launcher_button_id = .none;
                 ctx.refresh(@src());
             },
         }
     }
-    return outcome;
+    return picked_diff_or_files;
 }
 
 /// Closes the launcher and asks for `choice` in `owner`'s place.
-fn launch(view: *DiffView, ctx: *Context, owner: Launcher, choice: LauncherChoice) void {
-    view.launcher_request = .{ .choice = choice, .owner = owner };
+fn launch(
+    view: *DiffView,
+    ctx: *Context,
+    owner: Launcher,
+    leaf: ?u32,
+    choice: LauncherChoice,
+) void {
+    view.launcher_request = .{ .choice = choice, .owner = owner, .leaf = leaf };
     view.launcher = .closed;
+    view.launcher_leaf = null;
+    view.launcher_button_id = .none;
     ctx.refresh(@src());
 }
 
