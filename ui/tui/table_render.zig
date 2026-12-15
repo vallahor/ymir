@@ -1246,6 +1246,10 @@ test "table_render: width 0 and 1 viewports and long unbreakable words" {
             if (row.len == 1 and row[0] == '1') saw_1 = true;
         }
         try testing.expect(saw_a and saw_b and saw_1);
+        // Header lines for "Ab" must not produce blank lines before value lines.
+        const r0 = try cap.row_string(gpa, 0);
+        defer gpa.free(r0);
+        const r1 = try cap.row_string(gpa, 1);
         defer gpa.free(r1);
         try testing.expectEqualStrings("A", r0);
         try testing.expectEqualStrings("b", r1);
