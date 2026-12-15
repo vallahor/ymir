@@ -14,6 +14,7 @@ const settings_table = @import("../settings/table.zig");
 const frame = @import("../wire/frame.zig");
 const subagent_db = @import("../subagent/db.zig");
 const Run = @import("../subagent/run.zig").Run;
+const metric = @import("../metric.zig");
 
 const TestDir = struct {
     tmp: testing.TmpDir,
@@ -1292,4 +1293,196 @@ test "session: an open drops the subagent rows that a later row of the same run 
         @as(i64, 7),
         try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null),
     );
+}
+
+const BURST_EVENTS = 100;
+
+const BurstItem = struct { id: []const u8, kind: protocol.ItemKind };
+
+/// Appends a burst of `BURST_EVENTS` events: a turn, tool items that start and complete, and
+/// subagent updates that supersede each other.
+fn append_burst(arena: std.mem.Allocator, writer: *session.Writer) !void {
+    _ = try writer.append(T0, raw_event(.@"turn.started", "t_1", "{\"id\":\"t_1\"}"), null);
+    for (1..BURST_EVENTS - 1) |index| {
+        const item: BurstItem = .{
+            .id = try arena.print("i_{d}", .{index / 3}),
+            .kind = .tool_call,
+        };
+        switch (index % 3) {
+            0 => _ = try writer.append(T0, try subagent_event(arena, "yw_a", "running"), null),
+            1 => _ = try writer.append(T0, raw_event(.@"item.started", "t_1", "{}"), item),
+            else => _ = try writer.append(T0, raw_event(.@"item.completed", "t_1", "{}"), item),
+        }
+    }
+    _ = try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null);
+}
+
+/// Each event row and each item row of `db` as one line, in seq order, then id order.
+fn stored_rows(arena: std.mem.Allocator, db: session.Db) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var events = try db.prepare("SELECT seq, type, turn, item, author, at, data FROM event " ++
+        "ORDER BY seq");
+    defer events.finalize();
+    while (try events.step()) {
+        try text.print(arena, "{d} {s} {s} {s} {s} {d} {s}\n", .{
+            events.column_int(0),  events.column_text(1), events.column_text(2),
+            events.column_text(3), events.column_text(4), events.column_int(5),
+            events.column_text(6),
+        });
+    }
+    var items = try db.prepare("SELECT id, seq, kind, data FROM item ORDER BY id");
+    defer items.finalize();
+    while (try items.step()) {
+        try text.print(arena, "{s} {d} {s} {s}\n", .{
+            items.column_text(0), items.column_int(1), items.column_text(2), items.column_text(3),
+        });
+    }
+    return text.items;
+}
+
+/// The table's last seq (0: no event).
+fn top_seq(db: session.Db) !i64 {
+    var statement = try db.prepare("SELECT COALESCE(MAX(seq), 0) FROM event");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    return statement.column_int(0);
+}
+
+fn replay_from_zero(path: [:0]const u8, id: []const u8) !session.SubscribeResult {
+    return session.read_subscribe(testing.allocator, .{
+        .db_path = path,
+        .session = id,
+        .project_id = "p_1",
+        .runner_ready = true,
+        .after_seq = 0,
+    });
+}
+
+test "session batch: a burst in one batch stores the rows and replay of one commit per event" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const single_path = try dir.db("s_1");
+    defer testing.allocator.free(single_path);
+    const batch_path = try dir.db("s_2");
+    defer testing.allocator.free(batch_path);
+    var single = try session.Writer.open(testing.allocator, testing.io, single_path, "s_1", T0);
+    defer single.close();
+    var batch = try session.Writer.open(testing.allocator, testing.io, batch_path, "s_2", T0);
+    defer batch.close();
+
+    const single_start = std.Io.Timestamp.now(testing.io, .awake);
+    try append_burst(arena, &single);
+    const single_ns = single_start.untilNow(testing.io, .awake).nanoseconds;
+
+    const batch_start = std.Io.Timestamp.now(testing.io, .awake);
+    try batch.begin_batch();
+    try testing.expect(batch.batch_open());
+    try append_burst(arena, &batch);
+    // Before the commit, a reader sees no event of the batch.
+    {
+        var early = try replay_from_zero(batch_path, "s_2");
+        defer early.deinit(testing.allocator);
+        try testing.expectEqual(session.Failure.none, early.failure);
+        try testing.expectEqual(@as(usize, 0), early.events.len);
+    }
+    try batch.commit_batch();
+    const batch_ns = batch_start.untilNow(testing.io, .awake).nanoseconds;
+    try testing.expect(!batch.batch_open());
+    try testing.expect(!batch.db.in_transaction());
+
+    try testing.expectEqual(single.last_seq, batch.last_seq);
+    try testing.expectEqualStrings(
+        try stored_rows(arena, single.db),
+        try stored_rows(arena, batch.db),
+    );
+    var single_replay = try replay_from_zero(single_path, "s_1");
+    defer single_replay.deinit(testing.allocator);
+    var batch_replay = try replay_from_zero(batch_path, "s_2");
+    defer batch_replay.deinit(testing.allocator);
+    try testing.expect(single_replay.events.len > 0);
+    try testing.expectEqual(single_replay.events.len, batch_replay.events.len);
+    for (single_replay.events, batch_replay.events) |expected, actual| {
+        try testing.expectEqual(expected.seq, actual.seq);
+        try testing.expectEqualStrings(expected.line, actual.line);
+    }
+    try metric.line(
+        "metric session append {d} events: one commit each {d:.3} ms, one batch {d:.3} ms",
+        .{
+            BURST_EVENTS,
+            @as(f64, @floatFromInt(single_ns)) / 1e6,
+            @as(f64, @floatFromInt(batch_ns)) / 1e6,
+        },
+    );
+}
+
+test "session batch: a rollback drops the batch; a failed append or commit leaves no open batch" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try writer.db.exec("CREATE TABLE scratch (n INTEGER PRIMARY KEY)");
+    try testing.expectEqual(
+        @as(i64, 1),
+        try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+    );
+
+    // A rollback drops every append of the batch; the seq goes on after the last stored one.
+    try writer.begin_batch();
+    for (0..3) |_| _ = try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null);
+    try testing.expectEqual(@as(i64, 4), writer.last_seq);
+    writer.rollback_batch();
+    try testing.expect(!writer.batch_open());
+    try testing.expect(!writer.db.in_transaction());
+    try testing.expectEqual(@as(i64, 1), writer.last_seq);
+    try testing.expectEqual(@as(i64, 1), try top_seq(writer.db));
+    try testing.expectEqual(
+        @as(i64, 2),
+        try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+    );
+
+    // A failed append in a batch undoes only itself: the appends before and after it commit.
+    try writer.begin_batch();
+    try testing.expectEqual(
+        @as(i64, 3),
+        try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+    );
+    try writer.db.exec("PRAGMA query_only = ON");
+    try testing.expectError(
+        error.Store,
+        writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+    );
+    try writer.db.exec("PRAGMA query_only = OFF");
+    try testing.expect(writer.db.in_transaction());
+    try testing.expectEqual(
+        @as(i64, 4),
+        try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null),
+    );
+    try writer.commit_batch();
+    try testing.expectEqual(@as(i64, 4), try top_seq(writer.db));
+
+    // A failed commit rolls the batch back, unlocks once, and the next append goes in.
+    try writer.begin_batch();
+    try testing.expectEqual(
+        @as(i64, 5),
+        try writer.append(T0, raw_event(.@"turn.started", "t_2", "{}"), null),
+    );
+    {
+        var active = try writer.db.prepare("INSERT INTO scratch DEFAULT VALUES RETURNING n");
+        defer active.finalize();
+        try testing.expect(try active.step());
+        try testing.expectError(error.Store, writer.commit_batch());
+    }
+    try testing.expect(!writer.batch_open());
+    try testing.expect(!writer.db.in_transaction());
+    try testing.expectEqual(@as(i64, 4), writer.last_seq);
+    try testing.expectEqual(
+        @as(i64, 5),
+        try writer.append(T0, raw_event(.@"turn.started", "t_2", "{}"), null),
+    );
+    try testing.expectEqual(@as(i64, 5), try top_seq(writer.db));
 }
