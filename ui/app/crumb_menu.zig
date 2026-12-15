@@ -491,7 +491,7 @@ fn draw_project_header(
     var branch_buf: [128]u8 = undefined;
     if (info.branch.len > 0) {
         const icon: ymui.command.Icon = .git_branch;
-        const icon_w = ctx.text_size(.small, icon.glyph()).width + ctx.metrics.gap(.xs);
+        const icon_w = icon.side(&ctx.metrics) + ctx.metrics.gap(.xs);
         const shown_branch = sidebar.fit_text(
             ctx,
             .small,

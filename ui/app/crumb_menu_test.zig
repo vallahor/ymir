@@ -336,12 +336,14 @@ test "title strip: compact muted separator and symmetric crumb_part insets at s1
         try testing.expectApproxEqAbs(sizes.crumb_separator, sep.width, 0.01);
 
         var sep_color: ?ymui.command.ColorToken = null;
+        var sep_icon: ?ymui.metrics.Rect = null;
         for (s.ctx.commands.items) |cmd| {
             if (cmd.kind != .text or cmd.data == .none) continue;
             const data = s.ctx.data.items[@backingInt(cmd.data)];
             if (data.icon != .chevron_right) continue;
             if (sep.contains(cmd.box.center())) {
                 sep_color = data.color;
+                sep_icon = cmd.box;
                 break;
             }
         }
@@ -349,6 +351,14 @@ test "title strip: compact muted separator and symmetric crumb_part insets at s1
             ymui.command.ColorToken.muted,
             sep_color orelse return error.MissingSep,
         );
+        const icon_box = sep_icon orelse return error.MissingSep;
+        const eps = 0.5 / density;
+        try testing.expect(icon_box.x >= sep.x - eps);
+        try testing.expect(icon_box.y >= sep.y - eps);
+        try testing.expect(icon_box.x + icon_box.width <= sep.x + sep.width + eps);
+        try testing.expect(icon_box.y + icon_box.height <= sep.y + sep.height + eps);
+        try testing.expectApproxEqAbs(sep.center().x, icon_box.center().x, eps);
+        try testing.expectApproxEqAbs(sep.center().y, icon_box.center().y, eps);
 
         // P1 / M4: symmetric Space.sm insets on crumb_project with zero trailing slack.
         const proj = try s.box("crumb_project");

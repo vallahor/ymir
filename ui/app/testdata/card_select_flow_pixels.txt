@@ -1,10 +1,10 @@
 frame pixel 900x500
 rectangle 0,0 900x500 color=tab_bar radius=none tag=app
 rectangle 2,2 896x30 color=title_bar radius=none tag=title
-scissor_start 380.5,5 122x24
-text 384.5,9 112x16 role=ui color=strong "Fix the parser"
+scissor_start 381.5,5 120x24
+text 385.5,9 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-text 506.5,9 16x16 role=ui color=muted "⋯" icon=more
+text 505.5,9 16x16 role=ui color=muted "⋯" icon=more
 rectangle 849,5 46x24 color=surface radius=group tag=panel_pair
 rectangle 851,7 20x20 color=selection radius=inner tag=toggle_side
 text 853,9 16x16 role=ui color=strong "◧" icon=panel_left

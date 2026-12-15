@@ -1,10 +1,10 @@
 frame pixel 800x720
 rectangle 0,0 800x720 color=tab_bar radius=none tag=app
 rectangle 2,2 796x30 color=title_bar radius=none tag=title
-scissor_start 342.5,5 98x24
-text 346.5,9 88x16 role=ui color=strong "New session"
+scissor_start 343.5,5 96x24
+text 347.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 444.5,9 16x16 role=ui color=muted "⋯" icon=more
+text 443.5,9 16x16 role=ui color=muted "⋯" icon=more
 rectangle 749,5 46x24 color=surface radius=group tag=panel_pair
 rectangle 751,7 20x20 color=selection radius=inner tag=toggle_side
 text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
@@ -54,66 +54,66 @@ text 759,84.75 16x16 role=ui color=muted "▾" icon=chevron_down
 text 192,108.25 16x16 role=ui color=muted "ϟ" icon=zap
 text 216,108.25 48x16 role=ui color=tool "Script"
 text 272,108.25 176x16 role=mono color=text "-- rename in two files"
-scissor_start 188,139 586x215.5
-rectangle 188,139 586x215.5 color=title_bar radius=card tag=markdown_fence
-text 202,145 16x16 role=ui color=muted "▯" icon=file
-text 202,167 176x16 role=mono color=text "-- rename in two files" code=comment
-text 202,186.5 40x16 role=mono color=text "local" code=keyword
-text 250,186.5 64x16 role=mono color=text "paths = "
-text 314,186.5 8x16 role=mono color=text "{" code=punct_bracket
-text 322,186.5 56x16 role=mono color=text "\"a.zig\"" code=string
-text 378,186.5 16x16 role=mono color=text ", "
-text 394,186.5 56x16 role=mono color=text "'b.zig'" code=string
-text 450,186.5 8x16 role=mono color=text "}" code=punct_bracket
-text 202,206 24x16 role=mono color=text "for" code=keyword_control
-text 234,206 32x16 role=mono color=text "i = "
-text 266,206 8x16 role=mono color=text "1" code=number
-text 274,206 72x16 role=mono color=text ", #paths "
-text 346,206 16x16 role=mono color=text "do" code=keyword_control
-text 218,225.5 32x16 role=mono color=text "edit" code=function
-text 250,225.5 192x16 role=mono color=text "{path = paths[i], old = "
-text 442,225.5 24x16 role=mono color=text "\"x\"" code=string
-text 466,225.5 64x16 role=mono color=text ", new = "
-text 530,225.5 24x16 role=mono color=text "[[y" code=string
-text 202,245 24x16 role=mono color=text "z]]" code=string
-text 226,245 8x16 role=mono color=text "}"
-text 202,264.5 24x16 role=mono color=text "end" code=keyword
-text 202,284 104x16 role=mono color=text "--[==[ a long" code=comment
-text 202,303.5 96x16 role=mono color=text "comment ]==]" code=comment
-text 306,303.5 48x16 role=mono color=text "return" code=keyword_control
-text 362,303.5 32x16 role=mono color=text "0x1F" code=number
-text 402,303.5 16x16 role=mono color=text "+ "
-text 418,303.5 40x16 role=mono color=text "2.5e3" code=number
-text 202,323 32x16 role=mono color=text "text" code=function
-text 234,323 8x16 role=mono color=text "("
-text 242,323 48x16 role=mono color=text "\"done\"" code=string
-text 290,323 8x16 role=mono color=text ")"
+scissor_start 188,139 586x221.5
+rectangle 188,139 586x221.5 color=title_bar radius=card tag=markdown_fence
+text 202,148 16x16 role=ui color=muted "▯" icon=file
+text 202,173 176x16 role=mono color=text "-- rename in two files" code=comment
+text 202,192.5 40x16 role=mono color=text "local" code=keyword
+text 250,192.5 64x16 role=mono color=text "paths = "
+text 314,192.5 8x16 role=mono color=text "{" code=punct_bracket
+text 322,192.5 56x16 role=mono color=text "\"a.zig\"" code=string
+text 378,192.5 16x16 role=mono color=text ", "
+text 394,192.5 56x16 role=mono color=text "'b.zig'" code=string
+text 450,192.5 8x16 role=mono color=text "}" code=punct_bracket
+text 202,212 24x16 role=mono color=text "for" code=keyword_control
+text 234,212 32x16 role=mono color=text "i = "
+text 266,212 8x16 role=mono color=text "1" code=number
+text 274,212 72x16 role=mono color=text ", #paths "
+text 346,212 16x16 role=mono color=text "do" code=keyword_control
+text 218,231.5 32x16 role=mono color=text "edit" code=function
+text 250,231.5 192x16 role=mono color=text "{path = paths[i], old = "
+text 442,231.5 24x16 role=mono color=text "\"x\"" code=string
+text 466,231.5 64x16 role=mono color=text ", new = "
+text 530,231.5 24x16 role=mono color=text "[[y" code=string
+text 202,251 24x16 role=mono color=text "z]]" code=string
+text 226,251 8x16 role=mono color=text "}"
+text 202,270.5 24x16 role=mono color=text "end" code=keyword
+text 202,290 104x16 role=mono color=text "--[==[ a long" code=comment
+text 202,309.5 96x16 role=mono color=text "comment ]==]" code=comment
+text 306,309.5 48x16 role=mono color=text "return" code=keyword_control
+text 362,309.5 32x16 role=mono color=text "0x1F" code=number
+text 402,309.5 16x16 role=mono color=text "+ "
+text 418,309.5 40x16 role=mono color=text "2.5e3" code=number
+text 202,329 32x16 role=mono color=text "text" code=function
+text 234,329 8x16 role=mono color=text "("
+text 242,329 48x16 role=mono color=text "\"done\"" code=string
+text 290,329 8x16 role=mono color=text ")"
 scissor_end 0,0 0x0
-text 208,361.75 8x16 role=ui color=muted "▾"
-text 218,361.75 144x16 role=ui color=muted "Executed calls (1)"
-text 208,389.75 16x16 role=ui color=faint "●" icon=dot
-text 228,390.75 42x14 role=small color=muted "Edited"
-text 274,390.75 35x14 role=small color=faint_text "a.zig"
-rectangle 188,408.5 586x21.5 color=diff_remove radius=none
-rectangle 188,408.5 2x21.5 color=danger radius=none
-text 208,408.5 8x16 role=mono color=danger "-"
-text 224,408.5 8x16 role=mono color=text "x"
-rectangle 188,430 586x21.5 color=diff_add radius=none
-rectangle 188,430 2x21.5 color=success radius=none
-text 208,430 8x16 role=mono color=success "+"
-text 224,430 8x16 role=mono color=text "y"
-rectangle 188,451.5 586x21.5 color=diff_add radius=none
-rectangle 188,451.5 2x21.5 color=success radius=none
-text 208,451.5 8x16 role=mono color=success "+"
-text 224,451.5 8x16 role=mono color=text "z"
-text 208,482.25 8x16 role=ui color=muted "▾"
-text 218,482.25 48x16 role=ui color=muted "Output"
-scissor_start 188,503.5 586x43.5
-rectangle 188,503.5 586x43.5 color=title_bar radius=card tag=tool_output
-text 202,515.5 32x16 role=mono color=muted "done"
+text 208,367.75 8x16 role=ui color=muted "▾"
+text 218,367.75 144x16 role=ui color=muted "Executed calls (1)"
+text 208,395.75 16x16 role=ui color=faint "●" icon=dot
+text 228,396.75 42x14 role=small color=muted "Edited"
+text 274,396.75 35x14 role=small color=faint_text "a.zig"
+rectangle 188,414.5 586x21.5 color=diff_remove radius=none
+rectangle 188,414.5 2x21.5 color=danger radius=none
+text 208,414.5 8x16 role=mono color=danger "-"
+text 224,414.5 8x16 role=mono color=text "x"
+rectangle 188,436 586x21.5 color=diff_add radius=none
+rectangle 188,436 2x21.5 color=success radius=none
+text 208,436 8x16 role=mono color=success "+"
+text 224,436 8x16 role=mono color=text "y"
+rectangle 188,457.5 586x21.5 color=diff_add radius=none
+rectangle 188,457.5 2x21.5 color=success radius=none
+text 208,457.5 8x16 role=mono color=success "+"
+text 224,457.5 8x16 role=mono color=text "z"
+text 208,488.25 8x16 role=ui color=muted "▾"
+text 218,488.25 48x16 role=ui color=muted "Output"
+scissor_start 188,509.5 586x43.5
+rectangle 188,509.5 586x43.5 color=title_bar radius=card tag=tool_output
+text 202,521.5 32x16 role=mono color=muted "done"
 scissor_end 0,0 0x0
-text 702,553.25 28x14 role=small color=faint_text "Wrap"
-text 742,553.25 28x14 role=small color=faint_text "Copy"
+text 702,559.25 28x14 role=small color=faint_text "Wrap"
+text 742,559.25 28x14 role=small color=faint_text "Copy"
 scissor_end 0,0 0x0
 composer_hill 465,592 32x18
 text 474,596 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

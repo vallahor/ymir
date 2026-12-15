@@ -117,7 +117,7 @@ pub fn draw(
                 crumbs.project_place
             else
                 crumbs.project;
-            const proj_branch = if (ctx.metrics.unit == .cell or ctx.metrics.size.width >= 680)
+            const proj_branch = if (ctx.metrics.size.width >= sizes.crumb_branch_min_width)
                 crumbs.project_branch
             else
                 "";
@@ -278,9 +278,8 @@ fn crumb_part(
     var inner_w = primary_w;
     if (secondary.len > 0) {
         const gap = ctx.metrics.gap(.sm);
-        const min_sec: f32 = if (ctx.metrics.unit == .pixel) 24 else 4;
         const avail = max_inner - primary_w - gap;
-        if (avail >= min_sec) {
+        if (avail >= sizes.crumb_secondary_min) {
             const fitted = sidebar.fit_text(ctx, .small, secondary, avail, &sec_buf);
             if (fitted.len > 0) {
                 shown_sec = fitted;
@@ -327,6 +326,7 @@ fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes, tag: []const u8) 
         .role = .small,
         .color = .muted,
         .icon = icon,
+        .icon_size = .small,
         .wrap = .none,
     });
     box.end(ctx);

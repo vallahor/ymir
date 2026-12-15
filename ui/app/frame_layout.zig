@@ -54,10 +54,13 @@ pub const Sizes = struct {
     chip: f32,
     /// The width of a toggle button in the pill.
     toggle: f32,
-    /// A breadcrumb part's width beyond its text, its widest, and the separator's width.
-    crumb_extra: f32,
+    /// A breadcrumb part's widest extent, the separator's width, the minimum frame width for
+    /// showing the active project's branch beside its name, and the minimum width left for that
+    /// secondary label before hiding it.
     crumb_max: f32,
     crumb_separator: f32,
+    crumb_branch_min_width: f32,
+    crumb_secondary_min: f32,
 
     /// The sizes in logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
@@ -74,9 +77,10 @@ pub const Sizes = struct {
         .title_pad_right = 3,
         .chip = 24,
         .toggle = ymui.IconButton.DEFAULT_SIDE,
-        .crumb_extra = 2 * 4,
         .crumb_max = 320,
         .crumb_separator = 12,
+        .crumb_branch_min_width = 680,
+        .crumb_secondary_min = 24,
     };
 
     /// The sizes in cells: a terminal keeps the sidebar of 28 cells from 100 columns on, and
@@ -95,9 +99,10 @@ pub const Sizes = struct {
         .title_pad_right = 1,
         .chip = 1,
         .toggle = 1,
-        .crumb_extra = 2,
         .crumb_max = 40,
         .crumb_separator = 3,
+        .crumb_branch_min_width = 0,
+        .crumb_secondary_min = 4,
     };
 
     pub fn of(frame_metrics: *const Metrics) Sizes {

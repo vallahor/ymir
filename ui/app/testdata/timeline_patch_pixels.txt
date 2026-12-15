@@ -1,10 +1,10 @@
 frame pixel 800x880
 rectangle 0,0 800x880 color=tab_bar radius=none tag=app
 rectangle 2,2 796x30 color=title_bar radius=none tag=title
-scissor_start 342.5,5 98x24
-text 346.5,9 88x16 role=ui color=strong "New session"
+scissor_start 343.5,5 96x24
+text 347.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 444.5,9 16x16 role=ui color=muted "⋯" icon=more
+text 443.5,9 16x16 role=ui color=muted "⋯" icon=more
 rectangle 749,5 46x24 color=surface radius=group tag=panel_pair
 rectangle 751,7 20x20 color=selection radius=inner tag=toggle_side
 text 753,9 16x16 role=ui color=strong "◧" icon=panel_left

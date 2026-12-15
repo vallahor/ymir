@@ -1906,29 +1906,35 @@ pub const App = struct {
         const session_open = if (app.current()) |id| app.find_session(id) != null else false;
         const menu_open = app.diff.launcher == .session and app.header_session_menu_id != .none and
             app.launcher_button == app.header_session_menu_id;
-        const group = sidebar.current_project(app);
-        const place = if (group < app.side.project_count)
-            sidebar.project_place(app, group)
-        else
-            "";
-        const branch: []const u8 = if (group < app.side.project_count and
-            app.side.projects[group].branch.len > 0)
-            app.side.projects[group].branch.get()
-        else if (group < app.side.project_count and
-            app.side.projects[group].depth > 0 and
-            app.side.projects[group].name.len > 0 and
-            !std.mem.eql(u8, app.side.projects[group].name.get(), app.project_name()))
-            app.side.projects[group].name.get()
+        const app_root = app.project_root();
+        const matched: ?u8 = blk: {
+            if (app_root.len == 0) break :blk null;
+            const idx = sidebar.current_project(app);
+            if (idx < app.side.project_count and
+                std.mem.eql(u8, app.side.projects[idx].cwd.get(), app_root))
+            {
+                break :blk idx;
+            }
+            break :blk null;
+        };
+        const place = if (matched) |idx| sidebar.project_place(app, idx) else "";
+        const project_branch: []const u8 = if (matched) |idx| blk: {
+            const p = &app.side.projects[idx];
+            if (p.branch.len > 0) break :blk p.branch.get();
+            if (p.depth > 0 and p.name.len > 0 and
+                !std.mem.eql(u8, p.name.get(), app.project_name()))
+            {
+                break :blk p.name.get();
+            }
+            break :blk "";
+        } else "";
+        const branch: []const u8 = if (project_branch.len > 0)
+            project_branch
         else if (app.git.has_repo and app.git.branch().len > 0)
             app.git.branch()
         else
             "";
-        const root = if (app.project_root_len > 0)
-            app.project_root()
-        else if (group < app.side.project_count)
-            app.side.projects[group].cwd.get()
-        else
-            "";
+        const root = app_root;
         return .{
             .project = app.project_name(),
             .project_place = place,
