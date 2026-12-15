@@ -10,6 +10,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const git_run = @import("run.zig");
+const model_text = @import("../harness/model_text.zig");
+const assert = std.debug.assert;
 
 /// Output byte cap for a single typed git operation (1 MiB).
 pub const OUTPUT_BYTES_MAX: usize = 1 << 20;
@@ -1249,7 +1251,8 @@ pub const ActionFlag = struct {
 };
 
 /// Closed typed resolution for a CLI flag passed in `flags={...}` or mistakenly in `paths={...}`.
-/// Never passes raw strings to git argv; every accepted flag maps to typed `Input` fields.
+/// A flag of these tables maps to typed `Input` fields; only a display flag of a read-only verb
+/// (`is_display_flag`) goes to git argv as given.
 pub const ResolvedFlag = union(enum) {
     bool_field: BoolField,
     mode: []const u8,
@@ -1560,8 +1563,10 @@ pub fn list_flags(verb: Verb) []const u8 {
 }
 
 /// Expands `in.flags` into typed fields on `in`, rejecting unknown, value-requiring,
-/// refused, or conflicting flags with actionable errors.
+/// refused, blocked, or conflicting flags with actionable errors. A display flag of a
+/// read-only verb goes to `in.passthrough`.
 pub fn apply_flags(arena: Allocator, in: *Input) Allocator.Error!?[]const u8 {
+    var passthrough: std.ArrayList([]const u8) = .empty;
     for (in.flags) |raw_flag| {
         if (resolve_flag_for_verb(in.verb, raw_flag) == null) {
             if (std.mem.cutScalar(u8, raw_flag, '=')) |parts| {
@@ -1582,6 +1587,16 @@ pub fn apply_flags(arena: Allocator, in: *Input) Allocator.Error!?[]const u8 {
                 }
             }
         }
+        if (resolve_flag_for_verb(in.verb, raw_flag) == null) {
+            if (blocked_flag(raw_flag)) |blocked| {
+                const call = try arena.print("git.{s}", .{in.verb.name()});
+                return try blocked_flag_text(arena, call, raw_flag, blocked);
+            }
+            if (takes_display_flags(in.verb) and is_display_flag(raw_flag)) {
+                try passthrough.append(arena, raw_flag);
+                continue;
+            }
+        }
         const resolved = resolve_flag_for_verb(in.verb, raw_flag) orelse {
             const supported = list_flags(in.verb);
             if (supported.len == 0) {
@@ -1592,10 +1607,11 @@ pub fn apply_flags(arena: Allocator, in: *Input) Allocator.Error!?[]const u8 {
                     .{ in.verb.name(), raw_flag, in.verb.example_call() },
                 );
             }
+            const display = if (takes_display_flags(in.verb)) DISPLAY_FLAGS_HINT else "";
             return try std.fmt.allocPrint(
                 arena,
-                "Error: git.{s}: unknown flag \"{s}\" (valid flags: {s}).\nNext step: {s}",
-                .{ in.verb.name(), raw_flag, supported, in.verb.example_call() },
+                "Error: git.{s}: unknown flag \"{s}\" (valid flags: {s}{s}).\nNext step: {s}",
+                .{ in.verb.name(), raw_flag, supported, display, in.verb.example_call() },
             );
         };
         switch (resolved) {
@@ -1651,6 +1667,7 @@ pub fn apply_flags(arena: Allocator, in: *Input) Allocator.Error!?[]const u8 {
             },
         }
     }
+    in.passthrough = passthrough.items;
     // A spec with no ':' names a revision, not REV:PATH: it is the rev, so paths may follow.
     if (in.verb == .show and in.rev.len == 0 and in.spec.len > 0 and
         std.mem.findScalar(u8, in.spec, ':') == null)
@@ -1782,6 +1799,8 @@ pub const Input = struct {
     paths: []const []const u8 = &.{},
     names: []const []const u8 = &.{},
     flags: []const []const u8 = &.{},
+    /// The display flags of `flags` that go to git as given (set by `apply_flags`).
+    passthrough: []const []const u8 = &.{},
     // Refs & specs
     base: []const u8 = "",
     rev: []const u8 = "",
@@ -1979,6 +1998,8 @@ pub const Plan = struct {
     patch_argv: []const []const u8 = &.{},
     /// Structured parser mode for hybrid verbs (`branch`, `tag`, `stash`).
     parse_mode: ParseMode = .default,
+    /// The plan carries display flags from `flags`: the output is returned as git wrote it.
+    raw: bool = false,
 };
 
 pub const ParseMode = enum { default, branches, tags, stashes, stash_show };
@@ -1988,7 +2009,18 @@ pub const ParseMode = enum { default, branches, tags, stashes, stash_show };
 pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
     var in = raw_in;
     if (try apply_flags(arena, &in)) |why| return .{ .err = why };
+    var result = try validate_fields(arena, in);
+    switch (result) {
+        .ok => |*plan| if (in.passthrough.len > 0) {
+            try add_passthrough(arena, plan, in.passthrough);
+        },
+        .err => {},
+    }
+    return result;
+}
 
+/// The plan of `raw_in` from its typed fields.
+fn validate_fields(arena: Allocator, in: Input) Allocator.Error!Validation {
     var argv: std.ArrayList([]const u8) = .empty;
     const pol = classify_policy(.{
         .verb = in.verb,
@@ -3327,6 +3359,16 @@ pub fn execute(
         return res;
     }
 
+    if (cap.success and plan.raw) {
+        res.stdout = try clean_output(arena, cap.stdout);
+        res.text = (try capped_lines(
+            arena,
+            std.mem.trimEnd(u8, res.stdout, "\n"),
+            RAW_TEXT_LINES_MAX,
+        )).text;
+        return res;
+    }
+
     if (cap.success) {
         try populate_success(arena, io, env, dir, plan, in, &res);
     } else {
@@ -3946,6 +3988,1109 @@ fn is_hex_prefix(s: []const u8) bool {
     return true;
 }
 
+// The unified call `git{args={...}, dir?}`: the argv goes to git as given, after a check of the
+// flags and a risk class for the policy gate.
+
+/// The most items one `args` list carries.
+pub const ARGS_MAX: usize = 256;
+/// The most lines of output the `text` of a raw result carries; `stdout` keeps every line.
+pub const RAW_TEXT_LINES_MAX: usize = 400;
+
+/// What a git call can do, from the least to the most harm.
+pub const RiskClass = enum { read_only, mutating, network, destructive };
+
+/// The git subcommands with a known risk. A name outside this set is `other`, gated as a write.
+pub const Subcommand = enum {
+    status,
+    diff,
+    log,
+    show,
+    blame,
+    @"rev-parse",
+    @"rev-list",
+    @"ls-files",
+    @"ls-tree",
+    @"merge-base",
+    describe,
+    shortlog,
+    grep,
+    @"cat-file",
+    @"for-each-ref",
+    @"show-ref",
+    @"name-rev",
+    @"diff-tree",
+    whatchanged,
+    @"count-objects",
+    @"check-ignore",
+    @"check-attr",
+    @"range-diff",
+    cherry,
+    @"show-branch",
+    @"verify-commit",
+    @"verify-tag",
+    version,
+    // Read or write by their flags and first word.
+    branch,
+    tag,
+    stash,
+    remote,
+    reflog,
+    worktree,
+    config,
+    clean,
+    // Write.
+    add,
+    commit,
+    merge,
+    rebase,
+    @"cherry-pick",
+    revert,
+    @"switch",
+    checkout,
+    restore,
+    reset,
+    rm,
+    mv,
+    init,
+    apply,
+    am,
+    notes,
+    // Network.
+    fetch,
+    pull,
+    push,
+    clone,
+    @"ls-remote",
+    /// Not a name of this set (also a git alias, which can run a program).
+    other,
+};
+
+/// The risk of one `args` list and its actions for the policy gate.
+pub const ArgsPolicy = struct {
+    subcommand: Subcommand,
+    /// `args[0]` as given.
+    name: []const u8,
+    risk: RiskClass,
+    mutates: bool,
+    network: bool,
+    /// The same actions and hard lock as `classify_policy` gives the typed verb.
+    policy: PolicySpec,
+
+    /// True when the call can change the repository, the work tree or a remote.
+    pub fn might_mutate(policy: ArgsPolicy) bool {
+        return policy.mutates;
+    }
+
+    /// True when the call contacts a remote.
+    pub fn is_network(policy: ArgsPolicy) bool {
+        return policy.network;
+    }
+
+    /// True when the call can lose work or history.
+    pub fn is_destructive(policy: ArgsPolicy) bool {
+        return policy.risk == .destructive;
+    }
+};
+
+/// The class of an `args` list, or the text of the refusal.
+pub const ArgsClass = union(enum) {
+    ok: ArgsPolicy,
+    err: []const u8,
+};
+
+/// Why a flag never goes to git.
+pub const BlockedFlag = enum {
+    /// `-C`: the folder is the `dir` field.
+    chdir,
+    /// Sets git config for one run (a config key can name a program).
+    config,
+    /// Points git at another repository or work tree.
+    repository,
+    /// Names or allows a program that git runs.
+    program,
+    /// Reads or writes a file outside the repository.
+    outside_file,
+
+    fn reason(blocked: BlockedFlag) []const u8 {
+        return switch (blocked) {
+            .chdir => "the folder is the dir field",
+            .config => "it sets git config for one run",
+            .repository => "it points git at another repository or work tree",
+            .program => "it makes git run a program",
+            .outside_file => "it reads or writes a file outside the repository",
+        };
+    }
+};
+
+const BLOCKED_FLAGS = std.StaticStringMap(BlockedFlag).initComptime(.{
+    .{ "-C", .chdir },
+    .{ "-c", .config },
+    .{ "--config-env", .config },
+    .{ "--git-dir", .repository },
+    .{ "--work-tree", .repository },
+    .{ "--separate-git-dir", .repository },
+    .{ "--exec-path", .program },
+    .{ "--upload-pack", .program },
+    .{ "--receive-pack", .program },
+    .{ "--exec", .program },
+    .{ "--ext-diff", .program },
+    .{ "--textconv", .program },
+    .{ "--open-files-in-pager", .program },
+    .{ "--output", .outside_file },
+    .{ "--no-index", .outside_file },
+});
+
+/// The long options whose whole name starts the name of a blocked flag and is not that flag
+/// (`--text` is not `--textconv`): git takes the exact name first.
+const BLOCKED_PREFIX_EXEMPT = std.StaticStringMap(void).initComptime(.{
+    .{ "--text", {} },
+});
+
+/// The name of a long option (`--name` or `--name=value`), or null for any other item.
+fn long_name(arg: []const u8) ?[]const u8 {
+    if (arg.len < 3 or arg[0] != '-' or arg[1] != '-') return null;
+    return if (std.mem.cutScalar(u8, arg, '=')) |parts| parts[0] else arg;
+}
+
+/// True when git can read the long option `name` as `canonical`: git takes a unique prefix of
+/// a long option name (`--har` is `--hard`). A prefix that is not unique counts too.
+fn long_matches(name: []const u8, canonical: []const u8) bool {
+    if (canonical.len < 3 or canonical[1] != '-') return false;
+    return name.len >= 3 and std.mem.startsWith(u8, canonical, name);
+}
+
+/// True when `arg` is a short flag or a group of short flags that holds `letter`. A letter of
+/// an attached value counts: the caller refuses on it.
+fn short_has(arg: []const u8, letter: u8) bool {
+    if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return false;
+    return std.mem.findScalar(u8, arg[1..], letter) != null;
+}
+
+/// The block on `arg` (`--name`, `--name=value` or a prefix of the name), or null. For the
+/// items before `--` only.
+pub fn blocked_flag(arg: []const u8) ?BlockedFlag {
+    if (arg.len < 2 or arg[0] != '-') return null;
+    const name = long_name(arg) orelse return BLOCKED_FLAGS.get(arg);
+    if (BLOCKED_FLAGS.get(name)) |blocked| return blocked;
+    if (BLOCKED_PREFIX_EXEMPT.has(name)) return null;
+    for (BLOCKED_FLAGS.keys(), BLOCKED_FLAGS.values()) |canonical, blocked| {
+        if (long_matches(name, canonical)) return blocked;
+    }
+    return null;
+}
+
+/// True when `arg` names a file by an absolute path or through a `..` folder: such a path can
+/// be outside the repository. A revision range (`main..topic`) is not a `..` folder.
+fn is_outside_path(arg: []const u8) bool {
+    if (arg.len == 0) return false;
+    if (arg[0] == '/' or arg[0] == '\\') return true;
+    if (arg.len >= 3 and std.ascii.isAlphabetic(arg[0]) and arg[1] == ':') {
+        if (arg[2] == '/' or arg[2] == '\\') return true;
+    }
+    var parts = std.mem.tokenizeAny(u8, arg, "/\\");
+    while (parts.next()) |part| {
+        if (part.len == 2 and part[0] == '.' and part[1] == '.') return true;
+    }
+    return false;
+}
+
+/// The refusal of the flags and paths that only one subcommand has, or null. `flags` are the
+/// items between the subcommand and `--`.
+fn subcommand_block(
+    arena: Allocator,
+    sub: Subcommand,
+    args: []const []const u8,
+    flags: []const []const u8,
+) Allocator.Error!?[]const u8 {
+    switch (sub) {
+        // `-O` is `--open-files-in-pager`; `-f` and `--file` read patterns from any file.
+        .grep => for (flags) |arg| {
+            if (short_has(arg, 'O')) return try blocked_flag_text(arena, "git", arg, .program);
+            if (short_has(arg, 'f') or long_matches(long_name(arg) orelse "", "--file")) {
+                return try blocked_flag_text(arena, "git", arg, .outside_file);
+            }
+        },
+        .config => for (flags) |arg| {
+            if (short_has(arg, 'f') or long_matches(long_name(arg) orelse "", "--file")) {
+                return try blocked_flag_text(arena, "git", arg, .outside_file);
+            }
+        },
+        .blame => for (flags) |arg| {
+            if (long_matches(long_name(arg) orelse "", "--contents")) {
+                return try blocked_flag_text(arena, "git", arg, .outside_file);
+            }
+        },
+        // With a path outside the repository, diff compares two files (as `--no-index`).
+        .diff => for (args[1..]) |arg| {
+            if (is_outside_path(arg)) {
+                return try arena.print(
+                    "Error: git: path \"{s}\" is blocked ({s}).\n" ++
+                        "Next step: pass a path inside the repository, without \"..\".",
+                    .{ arg, BlockedFlag.outside_file.reason() },
+                );
+            }
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// The refusal of a blocked flag; `call` is `git` or `git.<verb>`.
+fn blocked_flag_text(
+    arena: Allocator,
+    call: []const u8,
+    flag: []const u8,
+    blocked: BlockedFlag,
+) Allocator.Error![]const u8 {
+    return switch (blocked) {
+        .chdir => arena.print(
+            "Error: {s}: use dir=\"...\" instead of -C.\n" ++
+                "Next step: git{{args={{\"status\"}}, dir=\"path/to/repo\"}}",
+            .{call},
+        ),
+        .config => arena.print(
+            "Error: {s}: flag \"{s}\" is blocked ({s}).\nNext step: remove the flag; for a " ++
+                "new branch use --create (switch) or -b (checkout).",
+            .{ call, flag, blocked.reason() },
+        ),
+        .repository, .program, .outside_file => arena.print(
+            "Error: {s}: flag \"{s}\" is blocked ({s}).\nNext step: remove the flag.",
+            .{ call, flag, blocked.reason() },
+        ),
+    };
+}
+
+/// The flags that raise the risk of a call. One letter can mean two things (`-n` is
+/// `--no-verify` for commit and `--dry-run` for clean): the subcommand decides. A flag that
+/// lowers the risk (`--dry-run`, `--list`, `--staged`) is not in this set: it counts only as
+/// a whole item (`has_standalone`), never as a letter of a group or a prefix.
+const RiskFlag = enum {
+    force,
+    hard,
+    delete,
+    delete_force,
+    move_force,
+    mirror,
+    prune,
+    no_verify,
+    worktree,
+    /// A flag that makes branch or tag write.
+    write,
+    a,
+    d,
+    n,
+    p,
+    x,
+};
+
+const RiskFlags = std.EnumSet(RiskFlag);
+
+const RISK_FLAGS = std.StaticStringMap(RiskFlag).initComptime(.{
+    .{ "--force", .force },
+    .{ "-f", .force },
+    .{ "--force-with-lease", .force },
+    .{ "--force-if-includes", .force },
+    .{ "--discard-changes", .force },
+    .{ "--hard", .hard },
+    .{ "--delete", .delete },
+    .{ "-D", .delete_force },
+    .{ "-M", .move_force },
+    .{ "--mirror", .mirror },
+    .{ "--prune", .prune },
+    .{ "--prune-tags", .prune },
+    .{ "--no-verify", .no_verify },
+    .{ "--worktree", .worktree },
+    .{ "-W", .worktree },
+    .{ "-a", .a },
+    .{ "-d", .d },
+    .{ "-n", .n },
+    .{ "-p", .p },
+    .{ "-x", .x },
+    .{ "-m", .write },
+    .{ "--move", .write },
+    .{ "--copy", .write },
+    .{ "-u", .write },
+    .{ "--set-upstream-to", .write },
+    .{ "--unset-upstream", .write },
+    .{ "--edit-description", .write },
+    .{ "-t", .write },
+    .{ "--track", .write },
+    .{ "--create-reflog", .write },
+    .{ "--annotate", .write },
+    .{ "-s", .write },
+    .{ "--sign", .write },
+    .{ "--message", .write },
+    .{ "-F", .write },
+    .{ "--file", .write },
+    .{ "--local-user", .write },
+    .{ "-e", .write },
+    .{ "--edit", .write },
+});
+
+/// The risk flags among `flags` (the items between the subcommand and `--`). A long option
+/// counts by each name that it is a prefix of. A group of short flags (`-fd`) counts each
+/// letter; the letters after one of `value_letters` are its value (`-mnice` is the message
+/// "nice").
+fn risk_flags(flags: []const []const u8, value_letters: []const u8) RiskFlags {
+    var seen: RiskFlags = .empty;
+    for (flags) |arg| {
+        if (arg.len < 2 or arg[0] != '-') continue;
+        if (RISK_FLAGS.get(arg)) |flag| {
+            seen.insert(flag);
+            continue;
+        }
+        if (arg[1] == '-') {
+            const name = long_name(arg) orelse continue;
+            for (RISK_FLAGS.keys(), RISK_FLAGS.values()) |canonical, flag| {
+                if (long_matches(name, canonical)) seen.insert(flag);
+            }
+            continue;
+        }
+        for (arg[1..]) |letter| {
+            if (!std.ascii.isAlphabetic(letter)) break;
+            if (RISK_FLAGS.get(&.{ '-', letter })) |flag| seen.insert(flag);
+            if (std.mem.findScalar(u8, value_letters, letter) != null) break;
+        }
+    }
+    return seen;
+}
+
+/// The flags that take no value in a next item: an item after one of them is not its value.
+const VALUELESS_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "-a", {} },
+    .{ "--all", {} },
+    .{ "-r", {} },
+    .{ "--remotes", {} },
+    .{ "-v", {} },
+    .{ "-vv", {} },
+    .{ "--verbose", {} },
+    .{ "-i", {} },
+    .{ "--ignore-case", {} },
+    .{ "-q", {} },
+    .{ "--quiet", {} },
+    .{ "-l", {} },
+    .{ "--list", {} },
+    .{ "--show-current", {} },
+    .{ "-z", {} },
+    .{ "--null", {} },
+    .{ "--global", {} },
+    .{ "--local", {} },
+    .{ "--system", {} },
+    .{ "--worktree", {} },
+    .{ "--name-only", {} },
+    .{ "--show-origin", {} },
+    .{ "--show-scope", {} },
+    .{ "--includes", {} },
+    .{ "-S", {} },
+    .{ "--staged", {} },
+});
+
+const BRANCH_LIST_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "--list", {} },
+    .{ "--contains", {} },
+    .{ "--no-contains", {} },
+    .{ "--merged", {} },
+    .{ "--no-merged", {} },
+    .{ "--points-at", {} },
+    .{ "--show-current", {} },
+});
+
+const TAG_LIST_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "-l", {} },
+    .{ "--list", {} },
+});
+
+const STAGED_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "-S", {} },
+    .{ "--staged", {} },
+});
+
+const CLEAN_DRY_RUN_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "-n", {} },
+    .{ "--dry-run", {} },
+});
+
+/// The flags of clean that take no value. With any other flag, clean is not a dry run: the
+/// `-n` can be the value of that flag (`-e -n`, `-en`).
+const CLEAN_PLAIN_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "-n", {} },
+    .{ "--dry-run", {} },
+    .{ "-d", {} },
+    .{ "-f", {} },
+    .{ "--force", {} },
+    .{ "-x", {} },
+    .{ "-X", {} },
+    .{ "-q", {} },
+    .{ "--quiet", {} },
+    .{ "-fd", {} },
+    .{ "-df", {} },
+    .{ "-fx", {} },
+    .{ "-fX", {} },
+    .{ "-dx", {} },
+    .{ "-dX", {} },
+    .{ "-fdx", {} },
+    .{ "-fdX", {} },
+});
+
+/// True when an item of `flags` is one of `names` as a whole item (`--name` or
+/// `--name=value`, with the full name) and the item before it cannot take it as a value.
+fn has_standalone(flags: []const []const u8, names: std.StaticStringMap(void)) bool {
+    for (flags, 0..) |arg, index| {
+        if (!names.has(long_name(arg) orelse arg)) continue;
+        if (index == 0) return true;
+        const before = flags[index - 1];
+        if (before.len < 2 or before[0] != '-') return true;
+        if (std.mem.findScalar(u8, before, '=') != null) return true;
+        if (VALUELESS_FLAGS.has(before)) return true;
+    }
+    return false;
+}
+
+/// True when clean only lists: a whole `-n` or `--dry-run`, and no flag that takes a value.
+fn clean_is_dry_run(flags: []const []const u8) bool {
+    var dry_run = false;
+    for (flags) |arg| {
+        if (arg.len < 2 or arg[0] != '-') continue;
+        // No flag here takes a value, so a whole `-n` is the flag.
+        if (!CLEAN_PLAIN_FLAGS.has(arg)) return false;
+        if (CLEAN_DRY_RUN_FLAGS.has(arg)) dry_run = true;
+    }
+    return dry_run;
+}
+
+/// The first words of config (git 2.46 and later).
+const ConfigAction = enum { get, list, set, unset, @"rename-section", @"remove-section", edit };
+
+const CONFIG_READ_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "--list", {} },
+    .{ "-l", {} },
+    .{ "--get", {} },
+    .{ "--get-all", {} },
+    .{ "--get-regexp", {} },
+    .{ "--get-urlmatch", {} },
+    .{ "--show-origin", {} },
+    .{ "--show-scope", {} },
+});
+
+const CONFIG_WRITE_FLAGS = [_][]const u8{
+    "--add",
+    "--replace-all",
+    "--unset",
+    "--unset-all",
+    "--rename-section",
+    "--remove-section",
+    "--edit",
+};
+
+/// True when config only reads: a read word or a whole read flag, no write word, no write
+/// flag, and fewer than two other words (`config KEY VALUE` writes). `positionals` is the
+/// count of the items that are not flags.
+fn config_reads(flags: []const []const u8, positionals: usize) bool {
+    var reads = has_standalone(flags, CONFIG_READ_FLAGS);
+    var values = positionals;
+    if (first_word(flags)) |text| {
+        if (std.meta.stringToEnum(ConfigAction, text)) |known| switch (known) {
+            .get, .list => {
+                assert(values >= 1);
+                reads = true;
+                values -= 1;
+            },
+            .set, .unset, .@"rename-section", .@"remove-section", .edit => return false,
+        };
+    }
+    if (!reads or values >= 2) return false;
+    for (flags) |arg| {
+        if (short_has(arg, 'e')) return false;
+        const name = long_name(arg) orelse continue;
+        for (CONFIG_WRITE_FLAGS) |canonical| {
+            if (long_matches(name, canonical)) return false;
+        }
+    }
+    return true;
+}
+
+/// The first words that select what stash, remote, reflog and worktree do.
+const Action = enum {
+    list,
+    show,
+    get,
+    @"get-url",
+    exists,
+    drop,
+    clear,
+    expire,
+    delete,
+    remove,
+    rm,
+    prune,
+    update,
+};
+
+/// The first item of `flags` that is not a flag, or null.
+fn first_word(flags: []const []const u8) ?[]const u8 {
+    for (flags) |arg| {
+        if (arg.len > 0 and arg[0] != '-') return arg;
+    }
+    return null;
+}
+
+fn is_whole_tree(arg: []const u8) bool {
+    return restores_whole_worktree(&.{arg});
+}
+
+/// Classifies `args` (the subcommand first, as on the git command line) for the policy gate.
+/// Refuses an empty list, a flag in place of the subcommand, and each flag before `--` that
+/// leaves the folder or runs a program. Runs nothing.
+pub fn classify_args(arena: Allocator, args: []const []const u8) Allocator.Error!ArgsClass {
+    if (args.len == 0 or args[0].len == 0) {
+        return .{ .err = "Error: git: args is empty; the first item is the git subcommand.\n" ++
+            "Next step: git{args={\"status\", \"--short\"}}" };
+    }
+    if (args.len > ARGS_MAX) {
+        return .{ .err = try arena.print(
+            "Error: git: args has {d} items; the limit is {d}.\n" ++
+                "Next step: pass fewer paths, or a pathspec that names their folder.",
+            .{ args.len, ARGS_MAX },
+        ) };
+    }
+    var flags_end: usize = args.len;
+    for (args, 0..) |arg, index| {
+        if (std.mem.findScalar(u8, arg, 0) != null) {
+            return .{ .err = "Error: git: an item of args holds a NUL byte.\n" ++
+                "Next step: remove the NUL byte." };
+        }
+        if (flags_end == args.len and std.mem.eql(u8, arg, "--")) flags_end = index;
+    }
+    for (args[0..flags_end]) |arg| {
+        if (blocked_flag(arg)) |blocked| {
+            return .{ .err = try blocked_flag_text(arena, "git", arg, blocked) };
+        }
+    }
+    if (args[0][0] == '-') {
+        return .{ .err = try arena.print(
+            "Error: git: the first item of args is the git subcommand, not the flag \"{s}\".\n" ++
+                "Next step: git{{args={{\"status\", \"--short\"}}}}",
+            .{args[0]},
+        ) };
+    }
+    assert(flags_end >= 1);
+
+    const name = args[0];
+    const sub = std.meta.stringToEnum(Subcommand, name) orelse .other;
+    const flags = args[1..flags_end];
+    if (try subcommand_block(arena, sub, args, flags)) |why| return .{ .err = why };
+    // `-m` and `-F` take a value for these subcommands only.
+    const value_letters: []const u8 = switch (sub) {
+        .commit, .tag, .merge, .stash, .notes => "mF",
+        else => "",
+    };
+    const seen = risk_flags(flags, value_letters);
+    const word = first_word(flags);
+    const action: ?Action = if (word) |text| std.meta.stringToEnum(Action, text) else null;
+    // The items that are not flags: those before `--` without a dash, and each one after it.
+    var positionals: usize = args.len - flags_end - @intFromBool(flags_end < args.len);
+    for (flags) |arg| {
+        if (arg.len < 2 or arg[0] != '-') positionals += 1;
+    }
+    const forced = seen.contains(.force);
+    if (sub == .rebase and seen.contains(.x)) {
+        return .{ .err = try blocked_flag_text(arena, "git", "-x", .program) };
+    }
+
+    var risk: RiskClass = .mutating;
+    var mutates = true;
+    var network = false;
+    var exec_target: ?[]const u8 = null;
+    var git_target: []const u8 = name;
+    var lock: ?[]const u8 = null;
+    switch (sub) {
+        .status,
+        .diff,
+        .log,
+        .show,
+        .blame,
+        .@"rev-parse",
+        .@"rev-list",
+        .@"ls-files",
+        .@"ls-tree",
+        .@"merge-base",
+        .describe,
+        .shortlog,
+        .grep,
+        .@"cat-file",
+        .@"for-each-ref",
+        .@"show-ref",
+        .@"name-rev",
+        .@"diff-tree",
+        .whatchanged,
+        .@"count-objects",
+        .@"check-ignore",
+        .@"check-attr",
+        .@"range-diff",
+        .cherry,
+        .@"show-branch",
+        .@"verify-commit",
+        .@"verify-tag",
+        .version,
+        => risk = .read_only,
+        .branch => {
+            const delete = seen.contains(.delete) or seen.contains(.delete_force) or
+                seen.contains(.d);
+            const overwrite = forced or seen.contains(.move_force);
+            const writes = delete or overwrite or seen.contains(.write);
+            // A display flag (`-v`, `--sort=`) with a name makes the branch.
+            const lists = positionals == 0 or has_standalone(flags, BRANCH_LIST_FLAGS);
+            if (!writes and lists) {
+                risk = .read_only;
+                exec_target = "git for-each-ref";
+            } else if (delete) {
+                risk = .destructive;
+                exec_target = "git branch -d";
+                git_target = "branch.delete";
+            } else if (overwrite) {
+                risk = .destructive;
+            }
+        },
+        .tag => {
+            const delete = seen.contains(.delete) or seen.contains(.d);
+            const writes = delete or forced or seen.contains(.write) or seen.contains(.a);
+            const lists = positionals == 0 or has_standalone(flags, TAG_LIST_FLAGS);
+            if (!writes and lists) {
+                risk = .read_only;
+                exec_target = "git tag.list";
+            } else if (delete or forced) {
+                risk = .destructive;
+            }
+        },
+        .stash => {
+            // Only the item after `stash` is the action: a later word can be the value of a
+            // flag (`stash -m list` is a push with the message "list").
+            const stash_word: ?[]const u8 =
+                if (flags.len > 0 and flags[0].len > 0 and flags[0][0] != '-') flags[0] else null;
+            const stash_action: ?Action =
+                if (stash_word) |text| std.meta.stringToEnum(Action, text) else null;
+            git_target = try arena.print("stash.{s}", .{stash_word orelse "push"});
+            exec_target = try arena.print("git stash {s}", .{stash_word orelse "push"});
+            if (stash_action) |known| switch (known) {
+                .list => {
+                    risk = .read_only;
+                    exec_target = "git stash.list";
+                },
+                .show => {
+                    risk = .read_only;
+                    exec_target = "git stash.show";
+                },
+                .drop, .clear => risk = .destructive,
+                else => {},
+            };
+        },
+        .remote => {
+            if (word) |text| {
+                git_target = try arena.print("remote.{s}", .{text});
+                exec_target = try arena.print("git remote {s}", .{text});
+            } else {
+                risk = .read_only;
+            }
+            if (action) |known| switch (known) {
+                .@"get-url" => risk = .read_only,
+                // `remote show NAME` asks the remote.
+                .show => {
+                    risk = .network;
+                    mutates = false;
+                    network = true;
+                },
+                .update => {
+                    risk = .network;
+                    network = true;
+                },
+                .prune => {
+                    risk = .destructive;
+                    network = true;
+                },
+                .remove, .rm => risk = .destructive,
+                else => {},
+            };
+        },
+        .reflog => {
+            risk = .read_only;
+            // Any word can be the action: a flag before it does not hide it.
+            for (flags) |arg| {
+                const known = std.meta.stringToEnum(Action, arg) orelse continue;
+                switch (known) {
+                    .expire, .delete, .drop => {
+                        risk = .destructive;
+                        git_target = try arena.print("reflog.{s}", .{@tagName(known)});
+                    },
+                    else => {},
+                }
+            }
+        },
+        .worktree => {
+            if (word) |text| {
+                git_target = try arena.print("worktree.{s}", .{text});
+                exec_target = try arena.print("git worktree {s}", .{text});
+            }
+            if (action) |known| switch (known) {
+                .list => risk = .read_only,
+                .remove, .prune => risk = .destructive,
+                else => {},
+            };
+        },
+        .config => {
+            if (config_reads(flags, positionals)) risk = .read_only;
+        },
+        .clean => {
+            if (clean_is_dry_run(flags)) {
+                risk = .read_only;
+            } else {
+                risk = .destructive;
+                if (forced) {
+                    exec_target = "git clean -f";
+                    git_target = "clean.force";
+                    lock = "git clean -f";
+                }
+            }
+        },
+        .reset => if (seen.contains(.hard)) {
+            risk = .destructive;
+            exec_target = "git reset --hard";
+            git_target = "reset.hard";
+            lock = "git reset --hard";
+        },
+        .restore => {
+            const staged_only = has_standalone(flags, STAGED_FLAGS) and
+                !seen.contains(.worktree);
+            if (!staged_only) {
+                risk = .destructive;
+                if (restores_whole_worktree(args[1..])) {
+                    lock = "git restore . (discards every change)";
+                }
+            }
+        },
+        .checkout => {
+            const first_all = args.len > 1 and is_whole_tree(args[1]);
+            const path_all = flags_end + 1 < args.len and is_whole_tree(args[flags_end + 1]);
+            if (first_all or path_all) lock = "git checkout . (discards every change)";
+            // Paths after `--` are written over the work tree.
+            if (lock != null or forced or flags_end < args.len) risk = .destructive;
+        },
+        .commit => if (seen.contains(.no_verify) or seen.contains(.n)) {
+            exec_target = "git commit --no-verify";
+            git_target = "commit.no_verify";
+            lock = "git commit --no-verify (skips git hooks)";
+        },
+        .push => {
+            network = true;
+            risk = .network;
+            var force = forced or seen.contains(.mirror) or seen.contains(.prune);
+            var delete = seen.contains(.delete) or seen.contains(.d);
+            // A refspec after `--` is a refspec too.
+            for (args[1..], 1..) |arg, index| {
+                if (index == flags_end or arg.len < 2) continue;
+                if (arg[0] == '+') force = true;
+                if (arg[0] == ':') delete = true;
+            }
+            if (force or delete) {
+                risk = .destructive;
+                lock = "git push --force / --delete / +refspec";
+                exec_target = if (force) "git push --force" else "git push --delete";
+                git_target = if (force) "push.force" else "push.delete";
+            }
+        },
+        .fetch => {
+            network = true;
+            const prunes = seen.contains(.prune) or seen.contains(.p);
+            risk = if (forced or prunes) .destructive else .network;
+        },
+        .pull, .clone => {
+            network = true;
+            risk = if (forced) .destructive else .network;
+        },
+        .@"ls-remote" => {
+            network = true;
+            risk = .network;
+            mutates = false;
+        },
+        .add,
+        .merge,
+        .rebase,
+        .@"cherry-pick",
+        .revert,
+        .@"switch",
+        .rm,
+        .mv,
+        .init,
+        .apply,
+        .am,
+        .notes,
+        .other,
+        => {
+            const loses = forced or seen.contains(.hard) or seen.contains(.delete) or
+                seen.contains(.delete_force) or seen.contains(.mirror) or seen.contains(.prune);
+            if (loses) risk = .destructive;
+        },
+    }
+    if (risk == .read_only) mutates = false;
+    if (mutates and lock == null) {
+        for (args[1..]) |arg| {
+            if (is_dot_git_path(arg)) lock = "writes to .git/";
+        }
+    }
+    return .{ .ok = .{
+        .subcommand = sub,
+        .name = name,
+        .risk = risk,
+        .mutates = mutates,
+        .network = network,
+        .policy = .{
+            .exec_target = exec_target orelse try arena.print("git {s}", .{name}),
+            .git_target = if (mutates) git_target else null,
+            .hard_lock = lock,
+            .mutating = mutates,
+        },
+    } };
+}
+
+/// The result of one `git{args={...}}` call.
+pub const ArgsResult = struct {
+    ok: bool = false,
+    /// git's exit code; -1 when git did not run or did not exit by itself.
+    exit: i32 = -1,
+    /// `args[0]` as given.
+    subcommand: []const u8 = "",
+    /// The output passed a limit: `text` is cut, or git was stopped at the byte limit.
+    truncated: bool = false,
+    /// git's stdout, with escape sequences and control bytes removed.
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
+    /// What a model reads: the output without the last line end, cut at the line limit; on a
+    /// failure the exit code and git's message.
+    text: []const u8 = "",
+};
+
+const Capped = struct { text: []const u8, cut: bool };
+
+/// `text` when it has at most `lines_max` lines, else its first `lines_max` lines and a note.
+fn capped_lines(arena: Allocator, text: []const u8, lines_max: usize) Allocator.Error!Capped {
+    assert(lines_max > 0);
+    var ends: usize = 0;
+    var keep: usize = text.len;
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, text, at, '\n')) |line_end| {
+        ends += 1;
+        if (ends == lines_max) keep = line_end;
+        at = line_end + 1;
+    }
+    const total = ends + @intFromBool(at < text.len);
+    if (total <= lines_max) return .{ .text = text, .cut = false };
+    return .{ .cut = true, .text = try arena.print(
+        "{s}\n… (cut: {d} of {d} lines shown)\nNext step: narrow the command (-n N, --stat, " ++
+            "--name-only, a path), or read r.stdout for every line.",
+        .{ text[0..keep], lines_max, total },
+    ) };
+}
+
+/// A program's output as text for a model: no escape sequences, control bytes or `\r`.
+fn clean_output(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    return (try model_text.clean(arena, bytes)).text;
+}
+
+/// Runs `git ARGS...` with no shell in `dir` (when it is null or empty: in `cwd`; a relative
+/// `dir` is under `cwd`). The caller passes a folder that the policy allows, as for `execute`.
+/// `args` is classified again here: a blocked flag gives a failed result and git does not run.
+/// The policy gate is the caller's step, before this call, with `classify_args`.
+pub fn execute_args(
+    arena: Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    cwd: []const u8,
+    dir: ?[]const u8,
+    args: []const []const u8,
+) Allocator.Error!ArgsResult {
+    const policy = switch (try classify_args(arena, args)) {
+        .ok => |policy| policy,
+        .err => |why| return .{ .text = why, .stderr = why },
+    };
+    const given = dir orelse "";
+    if (std.mem.findScalar(u8, given, 0) != null or (given.len == 0 and cwd.len == 0)) {
+        const why = "Error: git: dir is not a folder path.\nNext step: pass dir=\"path/to/repo\".";
+        return .{ .subcommand = policy.name, .text = why, .stderr = why };
+    }
+    const run_dir = if (given.len == 0)
+        cwd
+    else if (std.fs.path.isAbsolute(given) or cwd.len == 0)
+        given
+    else
+        try std.fs.path.join(arena, &.{ cwd, given });
+    const timeout_ms: i64 = if (policy.network) git_run.NETWORK_TIMEOUT_MS else git_run.TIMEOUT_MS;
+    const cap = try git_run.run_captured(
+        arena,
+        io,
+        env,
+        run_dir,
+        args,
+        OUTPUT_BYTES_MAX,
+        timeout_ms,
+    );
+    var res: ArgsResult = .{
+        .ok = cap.success,
+        .exit = cap.code,
+        .subcommand = policy.name,
+        .stdout = try clean_output(arena, cap.stdout),
+        .stderr = try clean_output(arena, cap.stderr),
+    };
+    const out = std.mem.trimEnd(u8, res.stdout, "\n");
+    if (cap.truncated) {
+        res.ok = false;
+        res.truncated = true;
+        res.text = try arena.print(
+            "git {s}: the output passed {d} KiB and git was stopped.\n" ++
+                "Next step: narrow the command (-n N, --stat, --name-only, a path).",
+            .{ policy.name, OUTPUT_BYTES_MAX >> 10 },
+        );
+        return res;
+    }
+    if (!cap.success) {
+        const detail = if (trimmed(res.stderr).len > 0) trimmed(res.stderr) else trimmed(out);
+        res.text = try arena.print(
+            "git {s} failed (exit {d})\n{s}",
+            .{ policy.name, res.exit, detail[0..@min(detail.len, 2048)] },
+        );
+        return res;
+    }
+    if (out.len == 0) {
+        // A write and a network call report on stderr.
+        const note = trimmed(res.stderr);
+        res.text = if (note.len > 0)
+            note[0..@min(note.len, 2048)]
+        else
+            try arena.print("git {s}: ok (no output)", .{policy.name});
+        return res;
+    }
+    const capped = try capped_lines(arena, out, RAW_TEXT_LINES_MAX);
+    res.text = capped.text;
+    res.truncated = capped.cut;
+    return res;
+}
+
+/// The read-only verbs: their `flags` also take the display flags, passed to git as given.
+fn takes_display_flags(verb: Verb) bool {
+    return switch (verb) {
+        .status, .diff, .log, .show, .blame, .rev_parse, .branches => true,
+        .tags,
+        .stashes,
+        .add,
+        .commit,
+        .cherry_pick,
+        .merge,
+        .rebase,
+        .@"switch",
+        .branch,
+        .tag,
+        .stash,
+        .restore,
+        .reset,
+        .fetch,
+        .pull,
+        .push,
+        .rm,
+        .mv,
+        => false,
+    };
+}
+
+const DISPLAY_FLAGS_HINT = "; also display flags such as --format=..., --oneline, --date=..., " ++
+    "--numstat, --porcelain";
+
+/// Flags that only change how a read-only verb prints.
+const DISPLAY_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{"--oneline"},
+    .{"--porcelain"},
+    .{"--short"},
+    .{"--branch"},
+    .{"--abbrev-ref"},
+    .{"--symbolic-full-name"},
+    .{"--graph"},
+    .{"--decorate"},
+    .{"--no-decorate"},
+    .{"--numstat"},
+    .{"--shortstat"},
+    .{"--summary"},
+    .{"--raw"},
+    .{"--no-abbrev"},
+    .{"--abbrev-commit"},
+    .{"--no-abbrev-commit"},
+    .{"--reverse"},
+    .{"--merges"},
+    .{"--follow"},
+    .{"--topo-order"},
+    .{"--date-order"},
+    .{"--left-right"},
+    .{"--cherry-pick"},
+    .{"--cherry-mark"},
+    .{"--full-history"},
+    .{"--word-diff"},
+    .{"--find-renames"},
+    .{"--no-renames"},
+    .{"--ignore-space-change"},
+    .{"--ignore-blank-lines"},
+    .{"--minimal"},
+    .{"--patience"},
+    .{"--histogram"},
+    .{"--show-prefix"},
+    .{"--is-inside-work-tree"},
+    .{"--line-porcelain"},
+    .{"--show-name"},
+    .{"--show-email"},
+});
+
+/// The display flags that carry a value after `=`.
+const DISPLAY_VALUE_FLAGS = [_][]const u8{
+    "--format=",       "--pretty=",    "--date=",           "--abbrev=",     "--decorate=",
+    "--diff-filter=",  "--porcelain=", "--stat=",           "--stat-width=", "--word-diff=",
+    "--find-renames=", "--sort=",      "--diff-algorithm=", "--skip=",       "--short=",
+    "--unified=",
+};
+
+fn is_display_flag(flag: []const u8) bool {
+    if (DISPLAY_FLAGS.has(flag)) return true;
+    if (has_control_byte(flag)) return false;
+    for (DISPLAY_VALUE_FLAGS) |prefix| {
+        if (flag.len > prefix.len and std.mem.startsWith(u8, flag, prefix)) return true;
+    }
+    return false;
+}
+
+/// Puts the display flags in the plan's argv, after the verb's own flags (the later flag
+/// wins in git) and before `--`; rev-parse reads flags in order, so there they come first.
+/// The output of such a plan is not parsed: `execute` returns it as git wrote it.
+fn add_passthrough(
+    arena: Allocator,
+    plan: *Plan,
+    flags: []const []const u8,
+) Allocator.Error!void {
+    assert(flags.len > 0);
+    assert(!plan.mutating);
+    assert(plan.argv.len > 0);
+    const at: usize = if (plan.verb == .rev_parse) 1 else for (plan.argv, 0..) |arg, index| {
+        if (std.mem.eql(u8, arg, "--")) break index;
+    } else plan.argv.len;
+    const argv = try arena.alloc([]const u8, plan.argv.len + flags.len);
+    @memcpy(argv[0..at], plan.argv[0..at]);
+    @memcpy(argv[at..][0..flags.len], flags);
+    @memcpy(argv[at + flags.len ..], plan.argv[at..]);
+    // The parsed log asks for one commit more than the limit, to know that more exist.
+    if (plan.verb == .log) {
+        for (argv[0..at]) |*arg| {
+            if (!std.mem.startsWith(u8, arg.*, "-n")) continue;
+            arg.* = try arena.print("-n{d}", .{plan.limit});
+        }
+    }
+    plan.argv = argv;
+    plan.patch_argv = &.{};
+    plan.raw = true;
+}
+
 const testing = std.testing;
 
 test "git ops: closed enum validation and flag-injection rejection" {
@@ -4149,4 +5294,406 @@ test "git ops: policy classification matches bash git actions and hard locks" {
         .paths = &.{"."},
     });
     try testing.expect(restore_staged_dot.hard_lock == null);
+}
+
+test "git ops: classify_args tags read-only, mutating, network and destructive calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct {
+        args: []const []const u8,
+        risk: RiskClass,
+        mutates: bool,
+        network: bool = false,
+    };
+    for ([_]Case{
+        .{ .args = &.{"status"}, .risk = .read_only, .mutates = false },
+        .{ .args = &.{ "diff", "--cached", "--stat" }, .risk = .read_only, .mutates = false },
+        .{ .args = &.{ "log", "-n", "5", "--oneline" }, .risk = .read_only, .mutates = false },
+        .{
+            .args = &.{ "show", "-s", "--format=%ct %h", "HEAD" },
+            .risk = .read_only,
+            .mutates = false,
+        },
+        .{ .args = &.{ "branch", "-a" }, .risk = .read_only, .mutates = false },
+        .{ .args = &.{ "stash", "list" }, .risk = .read_only, .mutates = false },
+        .{ .args = &.{ "clean", "-n" }, .risk = .read_only, .mutates = false },
+        .{ .args = &.{ "commit", "-m", "x" }, .risk = .mutating, .mutates = true },
+        .{ .args = &.{ "add", "a.txt" }, .risk = .mutating, .mutates = true },
+        .{ .args = &.{ "merge", "main" }, .risk = .mutating, .mutates = true },
+        .{ .args = &.{ "branch", "topic" }, .risk = .mutating, .mutates = true },
+        // A subcommand outside the closed set is gated as a write.
+        .{ .args = &.{ "frobnicate", "x" }, .risk = .mutating, .mutates = true },
+        .{ .args = &.{"fetch"}, .risk = .network, .mutates = true, .network = true },
+        .{ .args = &.{"pull"}, .risk = .network, .mutates = true, .network = true },
+        .{
+            .args = &.{ "push", "origin", "main" },
+            .risk = .network,
+            .mutates = true,
+            .network = true,
+        },
+        .{
+            .args = &.{ "ls-remote", "origin" },
+            .risk = .network,
+            .mutates = false,
+            .network = true,
+        },
+        .{ .args = &.{ "reset", "--hard" }, .risk = .destructive, .mutates = true },
+        .{
+            .args = &.{ "push", "--force" },
+            .risk = .destructive,
+            .mutates = true,
+            .network = true,
+        },
+        .{
+            .args = &.{ "push", "origin", "+main" },
+            .risk = .destructive,
+            .mutates = true,
+            .network = true,
+        },
+        .{ .args = &.{ "branch", "-D", "topic" }, .risk = .destructive, .mutates = true },
+        .{ .args = &.{ "tag", "-d", "v1" }, .risk = .destructive, .mutates = true },
+        .{ .args = &.{ "clean", "-fd" }, .risk = .destructive, .mutates = true },
+        .{ .args = &.{ "clean", "-f" }, .risk = .destructive, .mutates = true },
+        .{ .args = &.{ "stash", "drop" }, .risk = .destructive, .mutates = true },
+        .{ .args = &.{ "stash", "clear" }, .risk = .destructive, .mutates = true },
+        .{ .args = &.{ "checkout", "--", "a.txt" }, .risk = .destructive, .mutates = true },
+        .{ .args = &.{ "restore", "--staged", "a.txt" }, .risk = .mutating, .mutates = true },
+    }) |case| {
+        const last = case.args[case.args.len - 1];
+        errdefer std.debug.print("args: {s} {s}\n", .{ case.args[0], last });
+        const class = try classify_args(arena, case.args);
+        try testing.expect(class == .ok);
+        try testing.expectEqual(case.risk, class.ok.risk);
+        try testing.expectEqual(case.mutates, class.ok.might_mutate());
+        try testing.expectEqual(case.network, class.ok.is_network());
+        try testing.expectEqual(case.risk == .destructive, class.ok.is_destructive());
+        try testing.expectEqual(case.mutates, class.ok.policy.mutating);
+        try testing.expectEqual(case.mutates, class.ok.policy.git_target != null);
+    }
+
+    // The policy names and the hard locks are those of the same command in bash.
+    const reset_hard = (try classify_args(arena, &.{ "reset", "--hard" })).ok.policy;
+    try testing.expectEqualStrings("reset.hard", reset_hard.git_target.?);
+    try testing.expectEqualStrings("git reset --hard", reset_hard.hard_lock.?);
+    const push_force = (try classify_args(arena, &.{ "push", "-f" })).ok.policy;
+    try testing.expectEqualStrings("push.force", push_force.git_target.?);
+    try testing.expectEqualStrings(
+        "git push --force / --delete / +refspec",
+        push_force.hard_lock.?,
+    );
+    const branch_delete = (try classify_args(arena, &.{ "branch", "-D", "x" })).ok.policy;
+    try testing.expectEqualStrings("branch.delete", branch_delete.git_target.?);
+    const clean_force = (try classify_args(arena, &.{ "clean", "-f" })).ok.policy;
+    try testing.expectEqualStrings("git clean -f", clean_force.hard_lock.?);
+    const no_verify = (try classify_args(arena, &.{ "commit", "--no-verify", "-m", "x" })).ok;
+    try testing.expectEqualStrings("commit.no_verify", no_verify.policy.git_target.?);
+    // The letters of a message attached to -m are not flags.
+    const attached = (try classify_args(arena, &.{ "commit", "-mnice" })).ok.policy;
+    try testing.expectEqualStrings("commit", attached.git_target.?);
+    const dot_git = (try classify_args(arena, &.{ "add", ".git/config" })).ok.policy;
+    try testing.expectEqualStrings("writes to .git/", dot_git.hard_lock.?);
+    const restore_all = (try classify_args(arena, &.{ "restore", "." })).ok;
+    try testing.expectEqual(RiskClass.destructive, restore_all.risk);
+    try testing.expectEqualStrings(
+        "git restore . (discards every change)",
+        restore_all.policy.hard_lock.?,
+    );
+}
+
+test "git ops: classify_args refuses flags that leave the folder or run a program" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const []const u8{
+        &.{ "-c", "core.pager=sh", "log" },
+        &.{ "log", "-c", "core.pager=sh" },
+        &.{ "--git-dir=/tmp/x", "status" },
+        &.{ "status", "--git-dir", "/tmp/x" },
+        &.{ "status", "--work-tree=/tmp/x" },
+        &.{ "--exec-path=/tmp/x", "status" },
+        &.{ "status", "--config-env=a=B" },
+        &.{ "fetch", "--upload-pack=sh" },
+        &.{ "push", "--receive-pack=sh" },
+        &.{ "diff", "--ext-diff" },
+        &.{ "diff", "--output=/tmp/x" },
+        &.{ "diff", "--no-index", "/etc/passwd", "a" },
+        &.{ "rebase", "--exec=sh", "main" },
+        &.{ "rebase", "-x", "sh", "main" },
+    }) |args| {
+        errdefer std.debug.print("args: {s} {s}\n", .{ args[0], args[1] });
+        const class = try classify_args(arena, args);
+        try testing.expect(class == .err);
+        try testing.expect(std.mem.find(u8, class.err, "is blocked") != null);
+        try testing.expect(std.mem.find(u8, class.err, "Next step:") != null);
+    }
+
+    const chdir = try classify_args(arena, &.{ "-C", "/tmp", "status" });
+    try testing.expect(chdir == .err);
+    try testing.expectEqualStrings(
+        "Error: git: use dir=\"...\" instead of -C.\n" ++
+            "Next step: git{args={\"status\"}, dir=\"path/to/repo\"}",
+        chdir.err,
+    );
+
+    // After `--` an item is a path, not a flag.
+    const path = try classify_args(arena, &.{ "log", "--", "-c" });
+    try testing.expect(path == .ok);
+
+    const empty = try classify_args(arena, &.{});
+    try testing.expect(empty == .err);
+    const flag_first = try classify_args(arena, &.{"--version"});
+    try testing.expect(flag_first == .err);
+    try testing.expect(std.mem.find(u8, flag_first.err, "subcommand") != null);
+    const nul = try classify_args(arena, &.{ "log", "a\x00b" });
+    try testing.expect(nul == .err);
+}
+
+test "git ops: classify_args takes no lower risk from a flag value, a group or a prefix" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct { args: []const []const u8, risk: RiskClass, lock: bool = false };
+    for ([_]Case{
+        // `-e` takes "n" as its value: there is no dry run.
+        .{ .args = &.{ "clean", "-fd", "-en" }, .risk = .destructive, .lock = true },
+        .{ .args = &.{ "clean", "-f", "-e", "-n" }, .risk = .destructive, .lock = true },
+        .{ .args = &.{ "clean", "-fd", "-n" }, .risk = .read_only },
+        .{ .args = &.{ "clean", "--dry-run" }, .risk = .read_only },
+        // git takes a unique prefix of a long option.
+        .{ .args = &.{ "commit", "--no-veri", "-m", "x" }, .risk = .mutating, .lock = true },
+        .{ .args = &.{ "commit", "-on" }, .risk = .mutating, .lock = true },
+        .{ .args = &.{ "reset", "--har" }, .risk = .destructive, .lock = true },
+        .{ .args = &.{ "push", "--force-with-leas" }, .risk = .destructive, .lock = true },
+        .{ .args = &.{ "push", "--delet", "origin", "x" }, .risk = .destructive, .lock = true },
+        .{ .args = &.{ "push", "--mirro" }, .risk = .destructive, .lock = true },
+        // A refspec after `--` is a refspec.
+        .{ .args = &.{ "push", "--", "origin", "+main" }, .risk = .destructive, .lock = true },
+        .{ .args = &.{ "push", "--", "origin", ":main" }, .risk = .destructive, .lock = true },
+        // `--all` does not make config read.
+        .{ .args = &.{ "config", "set", "--all", "diff.external", "sh" }, .risk = .mutating },
+        .{ .args = &.{ "config", "unset", "--all", "user.name" }, .risk = .mutating },
+        .{ .args = &.{ "config", "user.name", "x" }, .risk = .mutating },
+        .{ .args = &.{ "config", "--get", "user.name", "x" }, .risk = .mutating },
+        .{ .args = &.{ "config", "--list", "--add", "user.name", "x" }, .risk = .mutating },
+        .{ .args = &.{ "config", "--list", "--unset-al", "user.name" }, .risk = .mutating },
+        .{ .args = &.{ "config", "--list", "-e" }, .risk = .mutating },
+        .{ .args = &.{ "config", "--get", "user.name" }, .risk = .read_only },
+        .{ .args = &.{ "config", "get", "--all", "user.name" }, .risk = .read_only },
+        .{ .args = &.{ "config", "--global", "--list" }, .risk = .read_only },
+        .{ .args = &.{ "config", "list" }, .risk = .read_only },
+        // A display flag with a ref name makes the ref.
+        .{ .args = &.{ "branch", "-v", "topic" }, .risk = .mutating },
+        .{ .args = &.{ "branch", "--sort=refname", "topic" }, .risk = .mutating },
+        .{ .args = &.{ "branch", "--format", "--list", "topic" }, .risk = .mutating },
+        .{ .args = &.{ "branch", "--", "topic" }, .risk = .mutating },
+        .{ .args = &.{ "branch", "-v" }, .risk = .read_only },
+        .{ .args = &.{ "branch", "-a", "--list", "x*" }, .risk = .read_only },
+        .{ .args = &.{ "branch", "--contains=HEAD" }, .risk = .read_only },
+        .{ .args = &.{ "tag", "--sort=refname", "v9" }, .risk = .mutating },
+        .{ .args = &.{ "tag", "--format=%(refname)", "v9" }, .risk = .mutating },
+        .{ .args = &.{ "tag", "-a", "v9" }, .risk = .mutating },
+        .{ .args = &.{ "tag", "-l", "v*" }, .risk = .read_only },
+        .{ .args = &.{ "tag", "--sort=refname" }, .risk = .read_only },
+        // The stash action is the item after `stash` only.
+        .{ .args = &.{ "stash", "-m", "list" }, .risk = .mutating },
+        .{ .args = &.{ "stash", "-m", "show" }, .risk = .mutating },
+        .{ .args = &.{"stash"}, .risk = .mutating },
+        .{ .args = &.{ "stash", "-q", "drop" }, .risk = .mutating },
+        .{ .args = &.{ "stash", "show", "-p" }, .risk = .read_only },
+        // `-s` takes "S" as its value: the work tree is written.
+        .{ .args = &.{ "restore", "-sS", "a.txt" }, .risk = .destructive },
+        .{ .args = &.{ "restore", "--pathspec-from-file", "--staged" }, .risk = .destructive },
+        .{ .args = &.{ "restore", "-q", "--staged", "a.txt" }, .risk = .mutating },
+        // The paths and flags that stay in the repository are not refused.
+        .{ .args = &.{ "diff", "main..topic" }, .risk = .read_only },
+        .{ .args = &.{ "diff", "--text", "HEAD~2..HEAD", "--", "src/a.zig" }, .risk = .read_only },
+        .{ .args = &.{ "grep", "-n", "-e", "open", "--", "src" }, .risk = .read_only },
+        .{ .args = &.{ "blame", "-L", "1,5", "a.zig" }, .risk = .read_only },
+    }) |case| {
+        const last = case.args[case.args.len - 1];
+        errdefer std.debug.print("args: {s} ... {s}\n", .{ case.args[0], last });
+        const class = try classify_args(arena, case.args);
+        try testing.expect(class == .ok);
+        try testing.expectEqual(case.risk, class.ok.risk);
+        try testing.expectEqual(case.risk != .read_only, class.ok.might_mutate());
+        try testing.expectEqual(case.lock, class.ok.policy.hard_lock != null);
+    }
+}
+
+test "git ops: classify_args refuses a prefix of a blocked flag and a path outside the folder" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const []const u8{
+        &.{ "ls-remote", "--upload-pac=sh", "origin" },
+        &.{ "fetch", "--upload-pac=sh" },
+        &.{ "rebase", "--exe", "sh", "main" },
+        &.{ "grep", "--open-files-in-pag=sh", "x" },
+        &.{ "diff", "--no-ind", "a", "b" },
+        // `-O` is the short form of `--open-files-in-pager`.
+        &.{ "grep", "-Otouch x", "x" },
+        &.{ "grep", "-O", "x" },
+        &.{ "grep", "-nO", "x" },
+        // Flags that read a file by any path.
+        &.{ "grep", "-f", "/etc/passwd" },
+        &.{ "grep", "--file=/etc/passwd" },
+        &.{ "grep", "--fil", "/etc/passwd" },
+        &.{ "config", "--file", "/etc/passwd", "--list" },
+        &.{ "config", "-f", "/etc/passwd", "--list" },
+        &.{ "blame", "--contents", "/etc/passwd", "a.zig" },
+        &.{ "blame", "--conten=/etc/passwd", "a.zig" },
+        // Two paths outside the repository make diff compare files, not revisions.
+        &.{ "diff", "/etc/passwd", "/dev/null" },
+        &.{ "diff", "--", "../secret", "a.txt" },
+        &.{ "diff", "src/../../secret", "a.txt" },
+        &.{ "diff", "C:\\secret", "a.txt" },
+    }) |args| {
+        errdefer std.debug.print("args: {s} {s}\n", .{ args[0], args[1] });
+        const class = try classify_args(arena, args);
+        try testing.expect(class == .err);
+        try testing.expect(std.mem.find(u8, class.err, "is blocked") != null);
+        try testing.expect(std.mem.find(u8, class.err, "Next step:") != null);
+    }
+}
+
+test "git ops: execute_args runs argv as given and returns git's exact output" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    const commit = [_][]const u8{
+        "-c",     "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+        "commit", "-q",          "-m", "first subject",
+    };
+    for ([_][]const []const u8{ &.{ "init", "-q" }, &.{ "add", "a.txt" }, &commit }) |argv| {
+        const made = try git_run.run(arena, io, null, dir, argv, 4096);
+        if (!made.success) return error.FixtureGitFailed;
+    }
+
+    const head = try git_run.run(arena, io, null, dir, &.{ "log", "-1", "--format=%ct %h" }, 4096);
+    try testing.expect(head.success);
+    const shown = try execute_args(
+        arena,
+        io,
+        null,
+        "/",
+        dir,
+        &.{ "show", "-s", "--format=%ct %h", "HEAD" },
+    );
+    try testing.expect(shown.ok);
+    try testing.expectEqual(0, shown.exit);
+    try testing.expectEqualStrings("show", shown.subcommand);
+    try testing.expect(!shown.truncated);
+    try testing.expectEqualStrings(head.output, shown.stdout);
+    try testing.expectEqualStrings(std.mem.trimEnd(u8, head.output, "\n"), shown.text);
+
+    const exact = try execute_args(arena, io, null, dir, null, &.{
+        "log", "-n", "5", "--format=%s|%an",
+    });
+    try testing.expect(exact.ok);
+    try testing.expectEqualStrings("first subject|t\n", exact.stdout);
+    try testing.expectEqualStrings("first subject|t", exact.text);
+
+    const quiet = try execute_args(arena, io, null, dir, null, &.{ "diff", "--cached", "--stat" });
+    try testing.expect(quiet.ok);
+    try testing.expectEqualStrings("", quiet.stdout);
+    try testing.expectEqualStrings("git diff: ok (no output)", quiet.text);
+
+    const failed = try execute_args(arena, io, null, dir, null, &.{ "show", "no-such-rev" });
+    try testing.expect(!failed.ok);
+    try testing.expectEqual(128, failed.exit);
+    try testing.expect(std.mem.startsWith(u8, failed.text, "git show failed (exit 128)\n"));
+
+    // A blocked flag does not run git.
+    const blocked = try execute_args(arena, io, null, dir, null, &.{ "-C", "/", "status" });
+    try testing.expect(!blocked.ok);
+    try testing.expectEqual(-1, blocked.exit);
+    try testing.expect(
+        std.mem.find(u8, blocked.text, "git: use dir=\"...\" instead of -C") != null,
+    );
+
+    // git.<verb> passes a display flag to git and returns the output as git wrote it.
+    const input: Input = .{ .verb = .show, .flags = &.{ "-s", "--format=%ct %h" } };
+    const plan = try validate(arena, input);
+    try testing.expect(plan == .ok);
+    try testing.expect(plan.ok.raw);
+    const verb_shown = try execute(arena, io, null, dir, plan.ok, input);
+    try testing.expect(verb_shown.ok);
+    try testing.expectEqualStrings(std.mem.trimEnd(u8, head.output, "\n"), verb_shown.text);
+}
+
+test "git ops: git.<verb> flags pass display flags and refuse blocked flags" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const log = try validate(arena, .{
+        .verb = .log,
+        .limit = 5,
+        .rev = "main",
+        .flags = &.{ "--oneline", "--date=short" },
+    });
+    try testing.expect(log == .ok);
+    try testing.expect(log.ok.raw);
+    try testing.expect(!log.ok.mutating);
+    const want = [_][]const u8{
+        "log",  "--no-color", "--no-show-signature", "-n5", "--format=%x01%h%x09%s",
+        "main", "--oneline",  "--date=short",        "--",
+    };
+    try testing.expectEqual(want.len, log.ok.argv.len);
+    for (want, log.ok.argv) |expected, actual| try testing.expectEqualStrings(expected, actual);
+
+    const rev = try validate(arena, .{ .verb = .rev_parse, .flags = &.{"--symbolic-full-name"} });
+    try testing.expect(rev == .ok);
+    try testing.expectEqualStrings("--symbolic-full-name", rev.ok.argv[1]);
+
+    const typed = try validate(arena, .{ .verb = .log, .flags = &.{"--no-merges"} });
+    try testing.expect(typed == .ok);
+    try testing.expect(!typed.ok.raw);
+
+    for ([_]Input{
+        .{ .verb = .status, .flags = &.{"-c"} },
+        .{ .verb = .log, .flags = &.{"--git-dir=/tmp/x"} },
+        .{ .verb = .diff, .flags = &.{"--exec-path=/tmp/x"} },
+        .{ .verb = .diff, .flags = &.{"--output=/tmp/x"} },
+        .{ .verb = .fetch, .flags = &.{"--upload-pack=sh"} },
+    }) |bad| {
+        const refused = try validate(arena, bad);
+        try testing.expect(refused == .err);
+        try testing.expect(std.mem.find(u8, refused.err, "is blocked") != null);
+    }
+    // A write verb takes no display flag.
+    const write = try validate(arena, .{
+        .verb = .add,
+        .paths = &.{"a"},
+        .flags = &.{"--oneline"},
+    });
+    try testing.expect(write == .err);
+    try testing.expect(std.mem.find(u8, write.err, "unknown flag") != null);
+}
+
+test "git ops: a long output is cut at the line limit with a note" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const short = try capped_lines(arena, "a\nb\nc", 3);
+    try testing.expect(!short.cut);
+    try testing.expectEqualStrings("a\nb\nc", short.text);
+    const long = try capped_lines(arena, "a\nb\nc\nd", 2);
+    try testing.expect(long.cut);
+    try testing.expectEqualStrings(
+        "a\nb\n… (cut: 2 of 4 lines shown)\n" ++
+            "Next step: narrow the command (-n N, --stat, --name-only, a path), or read " ++
+            "r.stdout for every line.",
+        long.text,
+    );
 }
