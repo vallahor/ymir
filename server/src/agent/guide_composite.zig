@@ -51,7 +51,7 @@ pub const Options = struct {
 pub fn composite(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]const u8 {
     switch (state.phase) {
         .failed => {
-            if (state.verify_call.len == 0) return "";
+            if (!phase_module.is_lua_call(state.verify_call)) return "";
             if (state.signal == .fail_again) {
                 const text = try c4(state, arena, options);
                 if (text.len > 0) return text;
@@ -105,7 +105,8 @@ fn fail_file(state: *const State) Loc {
 /// The tests to run after a check: the done call when it is a tests{} call, else the last
 /// tests{} of the session, else the placeholder.
 fn named(state: *const State) []const u8 {
-    if (std.mem.startsWith(u8, state.done_call, "tests{")) return state.done_call;
+    if (std.mem.startsWith(u8, state.done_call, "tests{") and
+        phase_module.is_lua_call(state.done_call)) return state.done_call;
     if (state.tests_call.len > 0) return state.tests_call;
     return state.tests_default();
 }
@@ -305,7 +306,9 @@ fn c9(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
     var red: []const u8 = undefined;
     var green: []const u8 = undefined;
     const done = state.done_call;
-    if (std.mem.startsWith(u8, done, "tests{") and std.mem.endsWith(u8, done, "}")) {
+    if (std.mem.startsWith(u8, done, "tests{") and std.mem.endsWith(u8, done, "}") and
+        phase_module.is_lua_call(done))
+    {
         green = done;
         red = try arena.print("{s}, expect=\"fail\"}}", .{done[0 .. done.len - 1]});
     } else if (state.declared) {
@@ -353,11 +356,9 @@ pub fn c1_resume(
     options: Options,
     texts: [][]const u8,
 ) error{OutOfMemory}!bool {
-    if (!options.revert or state.phase != .failed or !std.mem.startsWith(
-        u8,
-        state.verify_call,
-        "check",
-    ))
+    if (!options.revert or state.phase != .failed or
+        !phase_module.is_lua_call(state.verify_call) or
+        !std.mem.startsWith(u8, state.verify_call, "check"))
         return false;
     var index = texts.len;
     while (index > 0) {
