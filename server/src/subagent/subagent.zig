@@ -59,7 +59,8 @@ pub const Verb = enum {
             .review => .review,
             .eval => .eval,
             .summarize => .summarize,
-            .specialist, .orchestrator, .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
+            .specialist, .orchestrator => null,
+            .list, .status, .msg, .cancel, .wait, .handoff, .cleanup => null,
         };
     }
 };

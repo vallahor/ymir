@@ -1826,7 +1826,8 @@ fn subagent(
                 (run_module.Role.parse(rr) catch null) == .orchestrator
             else
                 false;
-            if (!is_orchestrator and (explicit_raw != null or coordination.settings_stack != null)) {
+            const has_route_source = explicit_raw != null or coordination.settings_stack != null;
+            if (!is_orchestrator and has_route_source) {
                 const kind: run_module.TaskKind = blk: {
                     if (obj.get("kind")) |kv| switch (kv) {
                         .null => {},

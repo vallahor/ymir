@@ -80,8 +80,8 @@ pub const StartVerb = enum {
     fn requires_of(verb: StartVerb) bool {
         return switch (verb) {
             .eval, .integrate, .rework => true,
-            .review, .summarize, .code, .fix, .investigate, .design, .docs, .specialist, .orchestrator => false,
-            .repro, .bench, .cleanup => false,
+            .review, .summarize, .code, .fix, .investigate, .design, .docs, .specialist => false,
+            .orchestrator, .repro, .bench, .cleanup => false,
         };
     }
 
@@ -89,8 +89,8 @@ pub const StartVerb = enum {
     fn takes_scope(verb: StartVerb) bool {
         return switch (verb) {
             .summarize => false,
-            .code, .fix, .investigate, .design, .docs, .review, .eval, .specialist, .orchestrator => true,
-            .integrate, .rework, .repro, .bench, .cleanup => true,
+            .code, .fix, .investigate, .design, .docs, .review, .eval, .specialist => true,
+            .orchestrator, .integrate, .rework, .repro, .bench, .cleanup => true,
         };
     }
 

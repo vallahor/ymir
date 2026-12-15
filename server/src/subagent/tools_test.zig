@@ -841,9 +841,11 @@ test "subagents tools: subagent.orchestrator starts an orchestrator run with rol
     // Role maps to PROMPT_ORCHESTRATOR and DIRECT_DELEGATE_ORCHESTRATOR (with workflow.run{}).
     const prole = stored.role.prompt_role();
     try testing.expectEqual(prompt_mod.Role.orchestrator, prole);
-    try testing.expect(std.mem.indexOf(u8, prompt_mod.head_of(prole, .{}), prompt_mod.PROMPT_ORCHESTRATOR) != null);
+    const head = prompt_mod.head_of(prole, .{});
+    try testing.expect(std.mem.indexOf(u8, head, prompt_mod.PROMPT_ORCHESTRATOR) != null);
     const desc = try description.build(rig.arena.allocator(), .{ .form = prole.form() });
-    try testing.expect(std.mem.indexOf(u8, desc, prompt_codemode.DIRECT_DELEGATE_ORCHESTRATOR) != null);
+    const orch_desc = prompt_codemode.DIRECT_DELEGATE_ORCHESTRATOR;
+    try testing.expect(std.mem.indexOf(u8, desc, orch_desc) != null);
     try testing.expect(std.mem.indexOf(u8, desc, "workflow.run{") != null);
 
     // Also supports `goal` alias and works from a workflow caller.
@@ -861,7 +863,8 @@ test "subagents tools: subagent.orchestrator starts an orchestrator run with rol
         const refused = try rig.go(
             "return select(2, pcall(subagent.orchestrator, {task='x', query_skip='no files'}))",
         );
-        try testing.expect(std.mem.find(u8, refused.text, "only main starts an orchestrator") != null);
+        const want_err = "only main starts an orchestrator";
+        try testing.expect(std.mem.find(u8, refused.text, want_err) != null);
     }
     try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
 }
