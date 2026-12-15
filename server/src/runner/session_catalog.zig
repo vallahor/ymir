@@ -131,6 +131,8 @@ pub const SessionCatalog = struct {
     plugin_catalog: PluginCatalog,
     codemode: AgentTool,
     policy_hooks: PolicyHooks,
+    /// The policy whose read rules the in-process path checks use; null: no policy.
+    access_policy: ?*PolicyGate,
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
     /// The project's code file types, listed once by the initial tooling census.
@@ -270,14 +272,16 @@ pub const SessionCatalog = struct {
         session.plugin_catalog.mcp_set = inputs.mcp_set;
         session.plugin_catalog.mcp_generation = inputs.mcp_set.generation;
         try session.plugin_catalog.set_skills(inputs.skills, inputs.reload);
-        const inner: Catalog = if (inputs.policy != null) .{
+        session.access_policy = inputs.policy;
+        const inner: Catalog = .{
             .context = &session.plugin_catalog,
             .vtable = &.{
                 .list = PluginCatalog.list,
                 .start = PluginCatalog.start,
                 .wait = PluginCatalog.wait,
+                .access = session_access,
             },
-        } else session.plugin_catalog.catalog();
+        };
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| top: {
             coordination.scout = &session.scout;
@@ -1446,6 +1450,40 @@ const PolicyHooks = struct {
     }
 };
 
+/// The access view of codemode's in-process effects: null in O(1) with no allocation when the
+/// policy and the sandbox are both off.
+fn session_access(context: *anyopaque, arena: Allocator) Allocator.Error!?catalog_module.Access {
+    _ = arena;
+    const plugins: *PluginCatalog = @ptrCast(@alignCast(context));
+    const session: *SessionCatalog = @fieldParentPtr("plugin_catalog", plugins);
+    const procs = &session.harness.procs;
+    const sandbox: ?@import("../sandbox/profile.zig") =
+        if (procs.profiles.len > 0) procs.profiles[0] else null;
+    const sandbox_on = sandbox != null and
+        (if (procs.sandbox) |setting| setting.on() else true);
+    const gate = session.access_policy;
+    const policy_on = if (gate) |g| g.is_enabled() else false;
+    if (!sandbox_on and !policy_on) return null;
+    return .{
+        .profile = .{
+            .cwd = procs.root,
+            .io = session.io,
+            .sandbox = sandbox,
+            .on = sandbox_on,
+            .home = session.harness.context.home,
+        },
+        .policy = if (policy_on) .{ .context = gate.?, .allows_fn = policy_allows_read } else null,
+    };
+}
+
+fn policy_allows_read(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error!bool {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    return gate.allows_read(arena, path);
+}
 fn search_read_refusal(
     context: *anyopaque,
     arena: Allocator,

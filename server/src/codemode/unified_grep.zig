@@ -162,7 +162,43 @@ pub const GrepContext = struct {
     max_output_bytes: ?usize = null,
     /// Backing GPA for per-file scratch arenas and regex VM allocations (falls back to `arena`).
     scratch_gpa: ?Allocator = null,
+    /// Per-file read check (policy rules, `.env*`, the sandbox hide list, the home secret
+    /// floor); null: every candidate is read (policy and sandbox both off).
+    allows_read: ?ReadGate = null,
 };
+
+/// The read check of one absolute candidate path; false skips the file.
+pub const ReadGate = struct {
+    context: *const anyopaque,
+    allows_fn: *const fn (
+        context: *const anyopaque,
+        arena: Allocator,
+        path: []const u8,
+    ) Allocator.Error!bool,
+
+    pub fn allows(gate: ReadGate, arena: Allocator, path: []const u8) Allocator.Error!bool {
+        return gate.allows_fn(gate.context, arena, path);
+    }
+};
+
+/// The candidates `ctx.allows_read` admits; all of them when it is null.
+fn filter_readable(
+    arena: Allocator,
+    ctx: *const GrepContext,
+    candidates: []const CandidateFile,
+) GrepError![]const CandidateFile {
+    const gate = ctx.allows_read orelse return candidates;
+    var kept: std.ArrayList(CandidateFile) = try .initCapacity(arena, candidates.len);
+    for (candidates) |cand| {
+        try check_limits(ctx);
+        const abs = if (std.fs.path.isAbsolute(cand.rel_path))
+            cand.rel_path
+        else
+            try std.fs.path.join(arena, &.{ ctx.root_path, cand.rel_path });
+        if (try gate.allows(arena, abs)) kept.appendAssumeCapacity(cand);
+    }
+    return kept.items;
+}
 
 /// Context line attached before or after a content match.
 pub const ContextLine = struct {
@@ -729,10 +765,10 @@ pub fn execute(
         };
     }
 
-    const candidates = if (effective_req.paths.len > 0)
+    const candidates = try filter_readable(arena, ctx, if (effective_req.paths.len > 0)
         try collect_candidates_multi(arena, ctx, root_dir, effective_req)
     else
-        try collect_candidates_single(arena, ctx, root_dir, effective_req.path, effective_req);
+        try collect_candidates_single(arena, ctx, root_dir, effective_req.path, effective_req));
     var result: GrepResult = if (effective_req.patterns.len > 0)
         try run_multi_pattern(
             arena,
@@ -3517,6 +3553,68 @@ test "unified_grep: paths array searches multiple files and folders with dedup" 
     );
 }
 
+test "unified_grep: the read gate hides denied folders, .env and hide trees from a root grep" {
+    const capability = @import("capability.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "secrets");
+    try tmp.dir.createDirPath(io, "private");
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secrets/key.txt", .data = "TOKEN=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "private/note.txt", .data = "TOKEN=2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = "TOKEN=3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.txt", .data = "TOKEN=4\n" });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // Policy and sandbox both off: no gate, every file is a candidate.
+    const open: GrepContext = .{ .io = io, .root_path = root_abs };
+    const all = try execute(arena, &open, try parse_request_json(arena, "{\"pattern\":\"TOKEN\"}"));
+    var saw_secret = false;
+    for (all.unique_paths) |path| {
+        if (std.mem.eql(u8, path, "secrets/key.txt")) saw_secret = true;
+    }
+    try testing.expect(saw_secret);
+
+    // The policy denies `secrets` (deny_dirs) and the sandbox hides `private`.
+    const DenyDirs = struct {
+        fn allows(_: *anyopaque, _: Allocator, path: []const u8) Allocator.Error!bool {
+            return std.mem.find(u8, path, "/secrets/") == null;
+        }
+    };
+    var deny_context: u8 = 0;
+    const hide_tree = try std.fs.path.join(arena, &.{ root_abs, "private" });
+    const filter: capability.ReadFilter = try .init(arena, .{
+        .cwd = root_abs,
+        .sandbox = .{ .hide = &.{.{ .path = hide_tree, .tree = true }} },
+        .on = true,
+    }, .{ .context = &deny_context, .allows_fn = DenyDirs.allows });
+    const Gate = struct {
+        fn allows(context: *const anyopaque, scratch: Allocator, path: []const u8) Allocator.Error!bool {
+            const read_filter: *const capability.ReadFilter = @ptrCast(@alignCast(context));
+            return read_filter.allows(scratch, path);
+        }
+    };
+    const gated: GrepContext = .{
+        .io = io,
+        .root_path = root_abs,
+        .allows_read = .{ .context = &filter, .allows_fn = Gate.allows },
+    };
+    const kept = try execute(arena, &gated, try parse_request_json(arena, "{\"pattern\":\"TOKEN\"}"));
+    try testing.expectEqual(@as(usize, 1), kept.unique_paths.len);
+    try testing.expectEqualStrings("src/a.txt", kept.unique_paths[0]);
+    // A direct path to a denied file finds nothing either.
+    const env = try execute(
+        arena,
+        &gated,
+        try parse_request_json(arena, "{\"pattern\":\"TOKEN\",\"path\":\".env\"}"),
+    );
+    try testing.expectEqual(@as(u32, 0), env.total);
+}
 test "unified_grep: word-boundary fast path and regex prefilter" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

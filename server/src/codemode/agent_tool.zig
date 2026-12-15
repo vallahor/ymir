@@ -1067,6 +1067,7 @@ pub const NestedPolicy = struct {
             .context = policy,
             .check = check,
             .ended = ended,
+            .bound_mode = policy.gate.bound_mode(),
         };
     }
 

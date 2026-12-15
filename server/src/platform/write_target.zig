@@ -81,6 +81,14 @@ pub const WriteError = ParentError || error{
     PipeBusy,
 };
 
+/// Whether a native write must carry a policy-bound `WriteTarget`.
+pub const BoundMode = enum {
+    /// No policy gate ran: the harness may open an unbound target directly.
+    optional,
+    /// The policy is on: a missing `WriteTarget` is refused instead of reopened by name, so a
+    /// link swapped in after the check cannot redirect the write (TOCTOU).
+    required,
+};
 /// Errors when opening a target directly from an absolute path.
 pub const UnboundError = ParentError || error{
     OutOfMemory,

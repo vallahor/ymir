@@ -166,7 +166,14 @@ pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
         .codemode_stream = true,
         .preview_fn = preview_call,
         .sandbox_fn = sandbox_call,
+        .bound_mode_fn = bound_mode_of,
     };
+}
+
+/// `.required` while the policy is on: a native write then needs the target the check bound.
+fn bound_mode_of(context: ?*anyopaque) agent_module.BoundMode {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return if (gate.is_enabled()) .required else .optional;
 }
 
 /// The gate of the user's own shell lines: a refusal has no guide line, which is for the

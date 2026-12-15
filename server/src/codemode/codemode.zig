@@ -237,6 +237,7 @@ pub const Prerun = struct {
 };
 
 pub const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
+pub const BoundMode = @import("../platform/write_target.zig").BoundMode;
 
 /// Outcome of `Gate.check`: refusal text (empty when allowed), bound write target, and for
 /// single-path file reads, the exact path the gate evaluated.
@@ -265,6 +266,8 @@ pub const Gate = struct {
         args_json: []const u8,
         text: []const u8,
     ) void = null,
+    /// `.required`: the policy is on and native writes refuse when `write_target` is null.
+    bound_mode: BoundMode = .optional,
 };
 
 /// A read call that started while the arguments of the codemode call streamed (stream.zig).
@@ -1775,8 +1778,10 @@ fn run_parsed(
     if (run_opts.context_window == 0) {
         run_opts.context_window = context_budget.active_window();
     }
+    // A required bound write must meet the gate first: no prefetch runs before it.
     const prefetch_allowed = run_opts.prefetched.len == 0 and
-        (run_opts.gate == null or run_opts.prerun != null);
+        (run_opts.gate == null or
+            (run_opts.gate.?.bound_mode == .optional and run_opts.prerun != null));
     const file_lease: file_cache.Lease = if (run_opts.io) |io|
         file_cache.Lease.acquire(io)
     else
@@ -3102,15 +3107,55 @@ fn effects_store(
 
 /// The capability check of op on arg: "" allowed, else the refusal line.
 fn effects_cap(
-    _: *anyopaque,
+    context: *anyopaque,
     arena: Allocator,
     op: support_io.CapOp,
     arg: []const u8,
 ) support_io.Effects.Error![]const u8 {
     return switch (op) {
         .env => capability.check_env(arena, arg),
-        .read, .write, .process => "",
+        .process => "",
+        .read, .write => access_line(runner_of(@ptrCast(@alignCast(context))), arena, op, arg),
     };
+}
+
+/// The in-process path check of `op` on `path`: "" allowed, else the refusal line. With the
+/// policy and the sandbox both off the catalog gives no access: "" in O(1), no allocation.
+fn access_line(
+    runner: *Runner,
+    arena: Allocator,
+    op: capability.Op,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const access = try runner.catalog.access(arena) orelse return "";
+    return capability.check(arena, access.profile, op, path);
+}
+
+/// The in-process path check of a harness file tool's `path` (read, write, edit): the refusal
+/// line, or null when allowed or when no check runs.
+fn catalog_access_refusal(
+    runner: *Runner,
+    arena: Allocator,
+    name: []const u8,
+    args_json: []const u8,
+) Allocator.Error!?[]const u8 {
+    const kind = harness_catalog.kind_of(name) orelse return null;
+    const op: capability.Op = switch (kind) {
+        .read => .read,
+        .write, .edit => .write,
+        .bash, .grep, .find, .ls, .powershell => return null,
+    };
+    const access = try runner.catalog.access(arena) orelse return null;
+    const Args = struct { path: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (args.path.len == 0) return null;
+    const line = try capability.check(arena, access.profile, op, args.path);
+    return if (line.len > 0) line else null;
 }
 
 /// command run by the bash tool, as data: its text and exit code. A refused or failed call
@@ -3206,6 +3251,24 @@ fn effects_rename(
     const runner = runner_of(ev);
     const source = try effect_abs_path(runner, arena, from);
     const dest = try effect_abs_path(runner, arena, to);
+    // A move into a folder writes the folder's child: check that path too.
+    if (try runner.catalog.access(arena)) |access| if (access.profile.io) |io| {
+        const stat = std.Io.Dir.cwd().statFile(io, dest, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => return .{
+                .msg = "cannot check rename destination",
+                .errno = support_io.EACCES,
+            },
+        };
+        if (stat) |found| if (found.kind == .directory) {
+            const child = try std.fs.path.join(arena, &.{ to, std.fs.path.basename(source) });
+            const line = try capability.check(arena, access.profile, .write, child);
+            if (line.len > 0) return .{
+                .msg = try arena.print("{s}: {s}", .{ child, std.mem.trimEnd(u8, line, "\n") }),
+                .errno = support_io.EACCES,
+            };
+        };
+    };
     const command = try arena.print("mv -f -- {s} {s} 2>&1", .{
         try shell_quote(arena, source),
         try shell_quote(arena, dest),
@@ -6993,6 +7056,9 @@ fn start_catalog(
         .text = try arena.print(harness_catalog.RENAMED_REFUSAL, .{ name, now, now }),
         .failed = true,
     } };
+    if (try catalog_access_refusal(runner, arena, name, args_json)) |access_text| {
+        return .{ .ready = .{ .text = access_text, .failed = true } };
+    }
     var write_target: ?WriteTarget = null;
     var target_handed_off = false;
     defer if (!target_handed_off) {
@@ -7068,6 +7134,7 @@ fn start_catalog(
             .parent_call_id = runner.options.parent_call_id,
             .line = line,
             .write_target = write_target,
+            .bound_mode = if (runner.options.gate) |g| g.bound_mode else .optional,
             .status = status: {
                 const kind = harness_catalog.kind_of(name) orelse break :status null;
                 if (harness_catalog.lane_of(kind) != .bash) break :status null;
@@ -10277,6 +10344,8 @@ fn execute_unified_read(
         const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .path = p }, .{});
         const checked = try gate_check_path(ev, "read", gate_json);
         if (checked.refused) |why| return eval.throw(ev, why);
+        const line = try access_line(runner, ev.arena, .read, p);
+        if (line.len > 0) return eval.throw(ev, line);
     }
 
     // Native unified_read path when a workspace root and Io are available.
@@ -12411,6 +12480,28 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     return out;
 }
 
+/// The per-file read filter of a grep scan (`capability.ReadFilter`).
+fn grep_allows_read(
+    context: *const anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error!bool {
+    const filter: *const capability.ReadFilter = @ptrCast(@alignCast(context));
+    return filter.allows(arena, path);
+}
+
+/// The read gate of a grep scan, its filter in `filter`. Null with the policy and the sandbox
+/// both off: the scan then runs no per-file callback.
+fn grep_read_gate(
+    runner: *Runner,
+    scratch: Allocator,
+    filter: *capability.ReadFilter,
+) Allocator.Error!?unified_grep.ReadGate {
+    const access = try runner.catalog.access(scratch) orelse return null;
+    filter.* = try .init(scratch, access.profile, access.policy);
+    return .{ .context = filter, .allows_fn = grep_allows_read };
+}
+
 fn execute_unified_grep(
     ev: *Eval,
     runner: *Runner,
@@ -12481,6 +12572,9 @@ fn execute_unified_grep(
         const backing = runner.gpa orelse runner.arena;
         var scratch_arena: std.heap.ArenaAllocator = .init(backing);
         defer scratch_arena.deinit();
+        var read_filter: capability.ReadFilter = undefined;
+        const scratch = scratch_arena.allocator();
+        const allows_read = try grep_read_gate(runner, scratch, &read_filter);
         const ctx: unified_grep.GrepContext = .{
             .io = runner.options.io.?,
             .root_path = runner.options.root,
@@ -12488,6 +12582,7 @@ fn execute_unified_grep(
             .stop = runner.options.stop,
             .deadline_ms = scan_deadline_ms(runner),
             .scratch_gpa = backing,
+            .allows_read = allows_read,
         };
         const err_path = if (req.path.len > 0)
             req.path
@@ -13161,12 +13256,14 @@ fn execute_native_fast_path(
         },
         .find_files => |ff| {
             if (ff.entry_type == .dir) return null;
+            var read_filter: capability.ReadFilter = undefined;
             const ctx: unified_grep.GrepContext = .{
                 .io = io,
                 .root_path = root,
                 .stop = runner.options.stop,
                 .deadline_ms = scan_deadline_ms(runner),
                 .scratch_gpa = runner.gpa,
+                .allows_read = try grep_read_gate(runner, scratch, &read_filter),
             };
             const res = unified_grep.execute(scratch, &ctx, .{
                 .pattern = null,
@@ -13191,12 +13288,14 @@ fn execute_native_fast_path(
             return try ev.arena.dupe(u8, res.text);
         },
         .grep => |fg| {
+            var read_filter: capability.ReadFilter = undefined;
             const ctx: unified_grep.GrepContext = .{
                 .io = io,
                 .root_path = root,
                 .stop = runner.options.stop,
                 .deadline_ms = scan_deadline_ms(runner),
                 .scratch_gpa = runner.gpa,
+                .allows_read = try grep_read_gate(runner, scratch, &read_filter),
             };
             const res = unified_grep.execute(scratch, &ctx, .{
                 .pattern = fg.pattern,
