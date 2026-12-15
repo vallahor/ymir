@@ -4208,3 +4208,65 @@ test "tui access: /access completion, popup toggles across scopes, and policy ru
 
     try rig.quit();
 }
+
+test "tui access: rejected net_allow add rolls back and empty settings/read clears stale state" {
+    // skip: missing test_options.ymir_tui build artifact.
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var rig: RequestRig = undefined;
+    try rig.start();
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const master = rig.pty.master;
+
+    // 1. Open popup and load a stale policy rule + net_allow host.
+    try write_all(master, "/access\r");
+    const r_init = try request(rig.peer, arena, .@"settings/read");
+    try respond(
+        rig.peer,
+        r_init.id,
+        "{\"settings\":[{\"key\":\"policy\",\"value\":{},\"chain\":[{\"scope\":\"session\"," ++
+            "\"value\":{\"allow_dirs\":[\"stale_dir\"]}}]}," ++
+            "{\"key\":\"net_allow\",\"value\":[],\"chain\":[{\"scope\":\"project\"," ++
+            "\"value\":[\"stale.example.com\"]}]}]}",
+    );
+    try rig.wait_for("stale_dir");
+    try write_all(master, "\x1b");
+    try rig.wait_gone("Settings / Access & Security");
+
+    // 2. Re-open popup with an empty settings/read response (e.g. external removal / fresh session):
+    // stale policy and net_allow entries must be cleared.
+    try write_all(master, "/access\r");
+    const r_empty = try request(rig.peer, arena, .@"settings/read");
+    try respond(rig.peer, r_empty.id, "{\"settings\":[]}");
+    try rig.wait_for("Settings / Access & Security");
+    try rig.wait_gone("stale_dir");
+
+    // 3. Switch to Project scope, move to net_allow row, add a host that the server rejects.
+    // Tab (Session -> Global), Tab (Global -> Project), rows: 0=Scope, 1=Policy, 2=Default,
+    // 3=Sandbox, 4=Level, 5=Net, 6=Bash, 7..12=6 rule lists, 13=net_allow.
+    try write_all(master, "\t\t");
+    for (0..13) |_| try write_all(master, "\x1b[B");
+    try write_all(master, "abad.host\r");
+    const w_bad = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("net_allow", w_bad.params.object.get("key").?.string);
+    try testing.expectEqualStrings("project", w_bad.params.object.get("scope").?.string);
+    const bad_arr = w_bad.params.object.get("value").?.array.items;
+    try testing.expectEqual(@as(usize, 1), bad_arr.len);
+    try testing.expectEqualStrings("bad.host", bad_arr[0].string);
+    try respond_error(rig.peer, w_bad.id, "invalid_params", "invalid host");
+    try rig.wait_for("invalid host");
+
+    // 4. Add a valid host immediately without re-reading: bad.host must have been rolled back.
+    try write_all(master, "agood.example.com\r");
+    const w_good = try request(rig.peer, arena, .@"settings/write");
+    try testing.expectEqualStrings("net_allow", w_good.params.object.get("key").?.string);
+    try testing.expectEqualStrings("project", w_good.params.object.get("scope").?.string);
+    const good_arr = w_good.params.object.get("value").?.array.items;
+    try testing.expectEqual(@as(usize, 1), good_arr.len);
+    try testing.expectEqualStrings("good.example.com", good_arr[0].string);
+    try respond(rig.peer, w_good.id, "{\"rev\":2,\"seq\":3}");
+
+    try write_all(master, "\x1b");
+    try rig.wait_gone("Settings / Access & Security");
+    try rig.quit();
+}

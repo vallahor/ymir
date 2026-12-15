@@ -655,6 +655,7 @@ fn read_project_draft(
             other,
         ),
     };
+    app.sandbox_view.clear_settings(app.gpa);
     for (read.settings) |setting| app.take_setting(setting);
     if (app.draft_mode) |mode| {
         app.status.current[status_file.MODE_SETTING] = @backingInt(mode);
@@ -5923,6 +5924,7 @@ fn finish_palette_async_slot(
         .settings => {
             app.palette_load.extra_pending.settings = false;
             if (client.take_async(arena, view.id, .@"settings/read")) |values| {
+                app.sandbox_view.clear_settings(app.gpa);
                 for (values.settings) |setting| app.take_setting(setting);
                 resolve_status_model_name(app);
             } else |err| switch (err) {
@@ -6312,6 +6314,7 @@ pub fn drain_async(app: *App, client: *Client, arena: Allocator, project: Projec
                     continue;
                 };
                 if (app.current() != null) continue;
+                app.sandbox_view.clear_settings(app.gpa);
                 for (read.settings) |setting| app.take_setting(setting);
                 if (app.draft_mode) |mode| {
                     app.status.current[status_file.MODE_SETTING] = @backingInt(mode);

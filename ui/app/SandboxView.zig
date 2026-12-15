@@ -90,7 +90,7 @@ pub const TargetScope = enum(u8) {
     pub fn storage_label(scope: TargetScope) []const u8 {
         return switch (scope) {
             .global => "~/.ymir/settings.json",
-            .project => ".ymir/settings.json",
+            .project => ".ymir/local/settings.json",
             .session => "Session DB override",
         };
     }
@@ -591,16 +591,20 @@ pub const PolicyScopeData = struct {
     ) Allocator.Error!wire.Value {
         var obj: std.json.ObjectMap = .empty;
         if (self.extra_json) |raw_json| {
-            if (std.json.parseFromSliceLeaky(wire.Value, arena, raw_json, .{})) |parsed| {
-                if (parsed == .object) {
-                    var it = parsed.object.iterator();
+            const parsed = std.json.parseFromSliceLeaky(wire.Value, arena, raw_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (parsed) |val| {
+                if (val == .object) {
+                    var it = val.object.iterator();
                     while (it.next()) |entry| {
                         const key_name = entry.key_ptr.*;
                         if (std.meta.stringToEnum(SimpleRuleList, key_name) != null) continue;
                         try obj.put(arena, try arena.dupe(u8, key_name), entry.value_ptr.*);
                     }
                 }
-            } else |_| {}
+            }
         }
         for (std.enums.values(SimpleRuleList)) |kind| {
             const items = self.lists.getPtrConst(kind).items;
@@ -698,6 +702,23 @@ pub fn deinit(self: *SandboxView, gpa: Allocator) void {
     }
 }
 
+/// Clears cached server settings (scalar layers, policy rules, allowed hosts, and grants).
+/// Call on session switch and before applying a full `settings/read` snapshot because omitted
+/// keys mean unset in every layer.
+pub fn clear_settings(self: *SandboxView, gpa: Allocator) void {
+    self.policy_enabled_layers = .initFill(null);
+    self.policy_default_layers = .initFill(null);
+    self.sandbox_layers = .initFill(null);
+    self.sandbox_level_layers = .initFill(null);
+    self.net_layers = .initFill(null);
+    self.bash_layers = .initFill(null);
+    for (std.enums.values(TargetScope)) |scope| {
+        self.policy_scopes.getPtr(scope).clear(gpa);
+        self.net_allow_scopes.getPtr(scope).clear(gpa);
+        self.grants.getPtr(scope).clear();
+    }
+}
+
 /// Parse `/ymir-sandbox on|off` typed in the composer.
 pub fn parse_command(text: []const u8) CommandResult {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
@@ -786,6 +807,10 @@ pub fn take_setting(self: *SandboxView, gpa: Allocator, setting: wire.SettingVal
                 if (TargetScope.from_wire_layer(wire_scope)) |scope| {
                     self.policy_scopes.getPtr(scope).load_value(gpa, setting.value);
                 }
+            } else if (setting.value == .null) {
+                for (std.enums.values(TargetScope)) |scope| {
+                    self.policy_scopes.getPtr(scope).clear(gpa);
+                }
             }
         },
         .net_allow => {
@@ -804,6 +829,9 @@ pub fn take_setting(self: *SandboxView, gpa: Allocator, setting: wire.SettingVal
                         self.net_allow_scopes.getPtr(scope).load_value(gpa, setting.value);
                     }
                 }
+            } else if (setting.value == .null) {
+                self.net_allow_scopes.getPtr(.global).clear(gpa);
+                self.net_allow_scopes.getPtr(.project).clear(gpa);
             }
         },
         .secret_grants => {
@@ -1384,7 +1412,7 @@ pub fn draw(
                     "{s}: {s}",
                     .{ kind.label(), item },
                 ) catch item;
-                const key_num: u64 = 300 + @as(u64, @backingInt(kind)) * 100 + idx;
+                const key_num: u64 = 10_000 + @as(u64, @backingInt(kind)) * 10_000 + idx;
                 _ = try SettingsRow.new(title)
                     .key(.{ .number = key_num })
                     .begin(ctx, @src());

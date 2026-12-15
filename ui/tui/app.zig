@@ -641,6 +641,7 @@ fn open(app: *App, client: *Client, id: []const u8) Error!void {
         app.model_picker.close();
         app.fork_picker.close();
         app.access_popup.close();
+        app.access_popup.clear_settings();
         app.help_overlay.close();
         app.subagents.reset();
         app.command_popup.set_served(client.served);
@@ -2370,6 +2371,7 @@ fn read_access_settings(app: *App, client: *Client, arena: Allocator) Error!void
         .session = app.session(),
         .keys = ACCESS_SETTING_KEYS,
     });
+    app.access_popup.clear_settings();
     app.take_settings(read.settings);
 }
 
@@ -2605,9 +2607,12 @@ fn write_access_net_allow(
         .value = val,
     }) catch |err| switch (err) {
         error.Remote => {
-            if (added) {} else {
+            if (added) {
+                _ = app.access_popup.net_allow_scopes.getPtr(scope).remove_by_value(app.gpa, host);
+            } else {
                 _ = try app.access_popup.net_allow_scopes.getPtr(scope).add(app.gpa, host);
             }
+            app.access_popup.clamp_selection();
             return app.report(client, err);
         },
         else => |other| return other,

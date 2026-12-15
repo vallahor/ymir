@@ -3093,6 +3093,7 @@ pub const App = struct {
         app.view.release_lines(app.gpa);
         app.status.usage.select(.quota);
         app.status.clear();
+        app.sandbox_view.clear_settings(app.gpa);
         app.settings_window.reset();
         app.usage_page.shown = false;
         app.palette_load.cancel();

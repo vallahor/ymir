@@ -2460,6 +2460,69 @@ test "settings access: policy simple rules preserve raw rules and net_allow resp
     try testing.expectEqual(wire.Value.null, try view.build_net_allow_value(arena, .global));
 }
 
+test "settings sandbox: project storage label, OOM propagation, and stale state clear" {
+    const SandboxView = @import("SandboxView.zig");
+    const wire = @import("ymir_client").wire;
+
+    try testing.expectEqualStrings(
+        ".ymir/local/settings.json",
+        SandboxView.TargetScope.project.storage_label(),
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // OOM while parsing extra_json must propagate instead of dropping raw `rules`.
+    var view: SandboxView = .{};
+    defer view.deinit(gpa);
+    const raw_pol =
+        \\{"rules":[{"match":"exec:git status","decision":"allow","why":"ok"}],"allow_dirs":["src"]}
+    ;
+    const parsed_pol = try std.json.parseFromSliceLeaky(wire.Value, arena, raw_pol, .{});
+    const parsed_hosts = try std.json.parseFromSliceLeaky(wire.Value, arena, "[\"api.github.com\"]", .{});
+    view.take_setting(gpa, .{
+        .key = "policy",
+        .chain = &.{.{ .scope = .session, .value = parsed_pol }},
+    });
+    view.take_setting(gpa, .{
+        .key = "net_allow",
+        .chain = &.{.{ .scope = .project, .value = parsed_hosts }},
+    });
+
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try testing.expectError(
+        error.OutOfMemory,
+        view.build_policy_value(failing.allocator(), .session),
+    );
+
+    // Clearing settings before a full settings/read snapshot drops omitted policy/net_allow state.
+    view.clear_settings(gpa);
+    try testing.expectEqual(@as(usize, 0), view.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
+    try testing.expect(!view.policy_scopes.getPtrConst(.session).has_raw_rules);
+    try testing.expectEqual(@as(usize, 0), view.net_allow_scopes.getPtrConst(.project).items.items.len);
+
+    // Switching to another session in App clears cached sandbox_view policy and net_allow entries.
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    try s.app.set_current("s1");
+    s.app.take_setting(.{
+        .key = "policy",
+        .chain = &.{.{ .scope = .session, .value = parsed_pol }},
+    });
+    s.app.take_setting(.{
+        .key = "net_allow",
+        .chain = &.{.{ .scope = .project, .value = parsed_hosts }},
+    });
+    try testing.expectEqual(@as(usize, 1), s.app.sandbox_view.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
+    try testing.expectEqual(@as(usize, 1), s.app.sandbox_view.net_allow_scopes.getPtrConst(.project).items.items.len);
+
+    try s.app.set_current("s2");
+    try testing.expectEqual(@as(usize, 0), s.app.sandbox_view.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
+    try testing.expectEqual(@as(usize, 0), s.app.sandbox_view.net_allow_scopes.getPtrConst(.project).items.items.len);
+}
+
 // reference: src/gui/app_settings_checks.odin:14 (page_checks); :20 (page_checks.cmd);
 // :21 (page_checks.flag).
 test "settings code checks: checkers, formatters, missing note, toggles, errors" {

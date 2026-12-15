@@ -1920,7 +1920,7 @@ pub const ForkPicker = struct {
 
 /// Interactive Access & Security popup (`/access` and `/settings` -> Access): decoupled optional
 /// Policy (agent rules) and OS Sandbox (shell isolation), both OFF by default, across
-/// Global (`~/.ymir/settings.json`), Project (`.ymir/settings.json`), and Session DB.
+/// Global (`~/.ymir/settings.json`), Project (`.ymir/local/settings.json`), and Session DB.
 pub const AccessPopup = struct {
     pub const INPUT_BYTES_MAX: u16 = 256;
 
@@ -2240,9 +2240,10 @@ pub const AccessPopup = struct {
             kind: SimpleRuleList,
             value: []const u8,
         ) bool {
+            const trimmed = std.mem.trim(u8, value, " \t\r\n");
             const list = self.lists.getPtr(kind);
             for (list.items, 0..) |item, idx| {
-                if (std.mem.eql(u8, item, value)) {
+                if (std.mem.eql(u8, item, trimmed)) {
                     gpa.free(list.orderedRemove(idx));
                     return true;
                 }
@@ -2295,9 +2296,13 @@ pub const AccessPopup = struct {
         ) Allocator.Error!wire.Value {
             var obj: std.json.ObjectMap = .empty;
             if (self.extra_json) |raw_json| {
-                if (std.json.parseFromSliceLeaky(wire.Value, arena, raw_json, .{})) |parsed| {
-                    if (parsed == .object) {
-                        var it = parsed.object.iterator();
+                const parsed = std.json.parseFromSliceLeaky(wire.Value, arena, raw_json, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                if (parsed) |val| {
+                    if (val == .object) {
+                        var it = val.object.iterator();
                         while (it.next()) |entry| {
                             if (std.meta.stringToEnum(SimpleRuleList, entry.key_ptr.*) != null) {
                                 continue;
@@ -2309,7 +2314,7 @@ pub const AccessPopup = struct {
                             );
                         }
                     }
-                } else |_| {}
+                }
             }
             for (std.enums.values(SimpleRuleList)) |kind| {
                 const items = self.lists.getPtrConst(kind).items;
@@ -2357,8 +2362,9 @@ pub const AccessPopup = struct {
         }
 
         pub fn remove_by_value(self: *HostList, gpa: Allocator, host: []const u8) bool {
+            const trimmed = std.mem.trim(u8, host, " \t\r\n");
             for (self.items.items, 0..) |existing, idx| {
-                if (std.mem.eql(u8, existing, host)) {
+                if (std.mem.eql(u8, existing, trimmed)) {
                     gpa.free(self.items.orderedRemove(idx));
                     return true;
                 }
@@ -2412,7 +2418,7 @@ pub const AccessPopup = struct {
     pub fn scope_storage(scope: wire.WriteScope) []const u8 {
         return switch (scope) {
             .global => "~/.ymir/settings.json",
-            .project => ".ymir/settings.json",
+            .project => ".ymir/local/settings.json",
             .session => "Session DB",
         };
     }
@@ -2469,6 +2475,22 @@ pub const AccessPopup = struct {
         self.editing = null;
         self.input_len = 0;
         self.input_cursor = 0;
+    }
+
+    /// Clears cached server settings (scalar layers, policy rules, and allowed hosts).
+    /// Call on session switch and before applying a full access `settings/read` snapshot.
+    pub fn clear_settings(self: *AccessPopup) void {
+        self.policy_enabled_layers = .initFill(null);
+        self.policy_default_layers = .initFill(null);
+        self.sandbox_layers = .initFill(null);
+        self.sandbox_level_layers = .initFill(null);
+        self.sandbox_net_layers = .initFill(null);
+        self.sandbox_bash_layers = .initFill(null);
+        for (std.enums.values(wire.WriteScope)) |sc| {
+            self.policy_scopes.getPtr(sc).clear(self.gpa);
+            self.net_allow_scopes.getPtr(sc).clear(self.gpa);
+        }
+        self.clamp_selection();
     }
 
     pub fn input_text(self: *const AccessPopup) []const u8 {
@@ -2538,6 +2560,10 @@ pub const AccessPopup = struct {
                     if (write_scope_of_layer(layer)) |sc| {
                         self.policy_scopes.getPtr(sc).load_value(self.gpa, setting.value);
                     }
+                } else if (setting.value == .null) {
+                    for (std.enums.values(wire.WriteScope)) |sc| {
+                        self.policy_scopes.getPtr(sc).clear(self.gpa);
+                    }
                 }
             },
             .net_allow => {
@@ -2556,6 +2582,9 @@ pub const AccessPopup = struct {
                             self.net_allow_scopes.getPtr(sc).load_value(self.gpa, setting.value);
                         }
                     }
+                } else if (setting.value == .null) {
+                    self.net_allow_scopes.getPtr(.global).clear(self.gpa);
+                    self.net_allow_scopes.getPtr(.project).clear(self.gpa);
                 }
             },
         }
@@ -3577,4 +3606,51 @@ test "tui popup: /access completion, quick parser, and AccessPopup scoped toggli
         "docs",
         built.object.get("allow_dirs").?.array.items[0].string,
     );
+}
+
+test "tui access: project storage label, clear_settings, and OOM propagation in build_wire_value" {
+    try testing.expectEqualStrings(".ymir/local/settings.json", AccessPopup.scope_storage(.project));
+
+    var ap = AccessPopup.init(testing.allocator);
+    defer ap.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw_pol =
+        \\{"rules":[{"match":"exec:git status","decision":"allow","why":"ok"}],"allow_dirs":["src"]}
+    ;
+    const parsed_pol = try std.json.parseFromSliceLeaky(wire.Value, arena, raw_pol, .{});
+    const parsed_hosts = try std.json.parseFromSliceLeaky(wire.Value, arena, "[\"api.github.com\"]", .{});
+    ap.take_setting(.{
+        .key = "policy_enabled",
+        .chain = &.{.{ .scope = .session, .value = .{ .string = "on" } }},
+    });
+    ap.take_setting(.{
+        .key = "policy",
+        .chain = &.{.{ .scope = .session, .value = parsed_pol }},
+    });
+    ap.take_setting(.{
+        .key = "net_allow",
+        .chain = &.{.{ .scope = .project, .value = parsed_hosts }},
+    });
+
+    try testing.expectEqual(AccessPopup.PolicySwitch.on, ap.combine_layers().policy_enabled);
+    try testing.expectEqual(@as(usize, 1), ap.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
+    try testing.expectEqual(@as(usize, 1), ap.net_allow_scopes.getPtrConst(.project).items.items.len);
+
+    // OOM while parsing extra_json must propagate instead of silently dropping raw rules.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(
+        error.OutOfMemory,
+        ap.policy_scopes.getPtrConst(.session).build_wire_value(failing.allocator()),
+    );
+
+    // Clearing settings removes stale policy rules, allowed hosts, and scalar overrides.
+    ap.clear_settings();
+    try testing.expectEqual(AccessPopup.PolicySwitch.off, ap.combine_layers().policy_enabled);
+    try testing.expectEqual(@as(usize, 0), ap.policy_scopes.getPtrConst(.session).items_of(.allow_dirs).len);
+    try testing.expect(!ap.policy_scopes.getPtrConst(.session).has_raw_rules);
+    try testing.expectEqual(@as(usize, 0), ap.net_allow_scopes.getPtrConst(.project).items.items.len);
 }

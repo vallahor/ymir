@@ -2710,11 +2710,13 @@ fn layout_access_popup(lines: *Lines, app: *const App, height: u16) !void {
         try lines.newline();
         try lines.put("Enter: save  Esc: cancel", lines.s_dim(), false);
         try lines.newline();
+    } else {
         try lines.put(
             "Tab: scope  Up/Down: row  Left/Right/Enter: edit  a: add  x/r: remove  Esc: close",
             lines.s_dim(),
             false,
         );
+        try lines.newline();
     }
 
     const total = ap.row_count();
@@ -4280,4 +4282,65 @@ test "tui screen: live and redacted reasoning rows render without dropping empty
     const out = lines.output.writer.buffered();
     try testing.expect(std.mem.find(u8, out, "▸ Thinking (6s)") != null);
     try testing.expect(std.mem.find(u8, out, "Thinking (3s)") != null);
+}
+
+test "tui screen: AccessPopup header layout in normal and edit modes" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const strip_ansi = struct {
+        fn run(alloc: Allocator, raw: []const u8) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i < raw.len) {
+                if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '[') {
+                    i += 2;
+                    while (i < raw.len and !(raw[i] >= '@' and raw[i] <= '~')) : (i += 1) {}
+                    if (i < raw.len) i += 1;
+                    continue;
+                }
+                try out.append(alloc, raw[i]);
+                i += 1;
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    }.run;
+
+    var app = App.init(gpa, .{ .root = "/proj", .cwd = "/proj" }, "/proj", "/home/u");
+    defer app.deinit();
+    app.access_popup.show();
+
+    const pal = theme.palette(app.theme_preset);
+
+    // Normal mode: title (0), banner (1), normal hint (2), row 0 Scope (3).
+    var normal = Lines.init(arena, 90, .grapheme_cluster, .truecolor, pal);
+    try layout_access_popup(&normal, &app, 12);
+    try testing.expect(normal.lines.items.len >= 4);
+    try testing.expectEqualStrings("Settings / Access & Security", try strip_ansi(arena, normal.row_text(0)));
+    try testing.expect(std.mem.find(u8, try strip_ansi(arena, normal.row_text(1)), "Effective: Policy OFF") != null);
+    const norm_row2 = try strip_ansi(arena, normal.row_text(2));
+    try testing.expect(std.mem.find(u8, norm_row2, "Tab: scope") != null);
+    try testing.expect(std.mem.find(u8, norm_row2, "Scope:") == null);
+    const norm_row3 = try strip_ansi(arena, normal.row_text(3));
+    try testing.expect(std.mem.find(u8, norm_row3, "Scope:") != null);
+
+    // Edit mode: title (0), banner (1), edit prompt (2), edit hint (3), row 0 Scope (4).
+    app.access_popup.editing = .{ .policy_rule = .allow_dirs };
+    @memcpy(app.access_popup.input_bytes[0..3], "src");
+    app.access_popup.input_len = 3;
+    app.access_popup.input_cursor = 3;
+
+    var editing = Lines.init(arena, 90, .grapheme_cluster, .truecolor, pal);
+    try layout_access_popup(&editing, &app, 12);
+    try testing.expect(editing.lines.items.len >= 5);
+    try testing.expectEqualStrings("Settings / Access & Security", try strip_ansi(arena, editing.row_text(0)));
+    try testing.expect(std.mem.find(u8, try strip_ansi(arena, editing.row_text(1)), "Effective: Policy OFF") != null);
+    try testing.expectEqualStrings("Add to allow_dirs (Session): src_", try strip_ansi(arena, editing.row_text(2)));
+    try testing.expectEqualStrings("Enter: save  Esc: cancel", try strip_ansi(arena, editing.row_text(3)));
+    const edit_row4 = try strip_ansi(arena, editing.row_text(4));
+    try testing.expect(std.mem.find(u8, edit_row4, "Scope:") != null);
+    try testing.expect(std.mem.find(u8, edit_row4, "Tab: scope") == null);
 }
