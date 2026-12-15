@@ -649,6 +649,10 @@ fn format_file(
         return .{ .failed = .{ .text = TIMED_OUT, .outcome = .timeout } };
     }
     if (bound_target == null) {
+        // The policy is on: the format write needs the target its check bound (no reopen).
+        if (check.gate.bound_mode() == .required) return .{
+            .failed = .{ .text = "the format change has no bound write target" },
+        };
         bound_target = write_target.open(arena, check.io, file) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.SymLinkParent => return .{

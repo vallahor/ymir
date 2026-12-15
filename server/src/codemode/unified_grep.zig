@@ -3620,6 +3620,77 @@ test "unified_grep: the read gate hides denied folders, .env and hide trees from
     );
     try testing.expectEqual(@as(u32, 0), env.total);
 }
+test "unified_grep: the read gate skips links to .env or a hidden tree and `..` to a denied path" {
+    const capability = @import("capability.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "secrets");
+    try tmp.dir.createDirPath(io, "private");
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secrets/key.txt", .data = "TOKEN=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "private/note.txt", .data = "TOKEN=2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = "TOKEN=3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.txt", .data = "TOKEN=4\n" });
+    try tmp.dir.symLink(io, ".env", "innocent.txt", .{});
+    try tmp.dir.symLink(io, "private", "view", .{ .is_directory = true });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // The policy denies the `secrets` folder by its path; the sandbox hides `private`.
+    const DenyPrefix = struct {
+        fn allows(context: *anyopaque, _: Allocator, path: []const u8) Allocator.Error!bool {
+            const prefix: *const []const u8 = @ptrCast(@alignCast(context));
+            return !std.mem.startsWith(u8, path, prefix.*);
+        }
+    };
+    var denied_prefix: []const u8 = try std.fmt.allocPrint(arena, "{s}/secrets/", .{root_abs});
+    const hide = [_]@import("../sandbox/profile.zig").Hide{.{
+        .path = try std.fs.path.join(arena, &.{ root_abs, "private" }),
+        .tree = true,
+    }};
+    const filter: capability.ReadFilter = try .init(arena, .{
+        .cwd = root_abs,
+        .io = io,
+        .sandbox = .{ .hide = &hide },
+        .on = true,
+    }, .{ .context = @ptrCast(&denied_prefix), .allows_fn = DenyPrefix.allows });
+    const Gate = struct {
+        fn allows(
+            context: *const anyopaque,
+            scratch: Allocator,
+            path: []const u8,
+        ) Allocator.Error!bool {
+            const read_filter: *const capability.ReadFilter = @ptrCast(@alignCast(context));
+            return read_filter.allows(scratch, path);
+        }
+    };
+    const gated: GrepContext = .{
+        .io = io,
+        .root_path = root_abs,
+        .allows_read = .{ .context = &filter, .allows_fn = Gate.allows },
+    };
+    const root_request = try parse_request_json(arena, "{\"pattern\":\"TOKEN\"}");
+    const kept = try execute(arena, &gated, root_request);
+    try testing.expectEqual(@as(usize, 1), kept.unique_paths.len);
+    try testing.expectEqualStrings("src/a.txt", kept.unique_paths[0]);
+    // A direct path through a link or a `..` finds nothing either.
+    const direct = [_][]const u8{ "innocent.txt", "view/note.txt", "src/../secrets/key.txt" };
+    for (direct) |path| {
+        errdefer std.debug.print("found through: {s}\n", .{path});
+        const json = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .pattern = "TOKEN", .path = path },
+            .{},
+        );
+        const res = try execute(arena, &gated, try parse_request_json(arena, json));
+        try testing.expectEqual(@as(u32, 0), res.total);
+    }
+}
+
 test "unified_grep: word-boundary fast path and regex prefilter" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

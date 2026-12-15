@@ -197,6 +197,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const McpSet = @import("../mcp/tools.zig").Set;
 const PolicyGate = @import("../policy/gate.zig");
+const SandboxProfile = @import("../sandbox/profile.zig");
 const query_session = @import("../runner/query_session.zig");
 
 fn file_catalog(
@@ -208,12 +209,26 @@ fn file_catalog(
     clock: *SystemClock,
     policy: ?*PolicyGate,
 ) error{ OutOfMemory, SystemResources, FixtureSetupFailed }!void {
+    return file_catalog_profiles(harness, session, mcp_set, arena, root, clock, policy, &.{null});
+}
+
+/// `file_catalog` with the shells' sandbox profiles; `profiles` outlives the harness.
+fn file_catalog_profiles(
+    harness: *FileHarness,
+    session: *SessionCatalog,
+    mcp_set: *McpSet,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    clock: *SystemClock,
+    policy: ?*PolicyGate,
+    profiles: []const ?SandboxProfile,
+) error{ OutOfMemory, SystemResources, FixtureSetupFailed }!void {
     try harness.init(.{
         .gpa = testing.allocator,
         .io = testing.io,
         .clock = clock.clock(),
         .guard = .{ .kind = .passthrough, .available = false },
-        .profiles = &.{null},
+        .profiles = profiles,
         .root = root,
         .home = root,
         .env = &.{"PATH=/usr/bin:/bin"},
@@ -12417,4 +12432,105 @@ test "codemode: disabled capability projection blocks globals and hides help top
     try testing.expect(!r_all.failed);
     try testing.expectEqualStrings("all-disabled-ok", r_all.text);
     try testing.expectEqual(@as(usize, 0), stub.called);
+}
+
+test "codemode sandbox: with the policy off, fast-path cat and ls, stat and direct tools refuse" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try tmp.dir.createDirPath(io, "ws/private");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/private/key.pem", .data = "SECRET-PEM" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/note.txt", .data = "hello\n" });
+    const top = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ top, "ws" });
+    const hide = [_]SandboxProfile.Hide{.{
+        .path = try std.fs.path.join(arena, &.{ root, "private" }),
+        .tree = true,
+    }};
+    const write_roots = [_][]const u8{root};
+    const profiles = [_]?SandboxProfile{.{ .write_roots = &write_roots, .hide = &hide }};
+    const script =
+        \\local ok1, e1 = pcall(run, {cmd="cat private/key.pem"})
+        \\local ok2, e2 = pcall(run, {cmd="ls private"})
+        \\local ok3, e3 = pcall(stat, {path="private/key.pem"})
+        \\local ok4 = pcall(run, {cmd="cat note.txt"})
+        \\return tostring(ok1) .. tostring(ok2) .. tostring(ok3) .. tostring(ok4) .. "\n" ..
+        \\  tostring(e1) .. "\n" .. tostring(e2) .. "\n" .. tostring(e3)
+    ;
+    const stop: std.atomic.Value(bool) = .init(false);
+    var clock = SystemClock.init(io);
+    const outside = try std.fs.path.join(arena, &.{ top, "outside", "x.txt" });
+    const write_args = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .path = outside, .content = "x" },
+        .{},
+    );
+
+    // The policy off and the sandbox on: each read of the hidden tree and each write outside
+    // the write roots is refused; a read elsewhere runs.
+    {
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog_profiles(
+            &harness,
+            &session,
+            &mcp_set,
+            arena,
+            root,
+            &clock,
+            null,
+            &profiles,
+        );
+        defer harness.deinit();
+        defer session.deinit();
+        const tools = session.tools();
+        const refused = try run_session_cm(arena, tools, &stop, script);
+        errdefer std.debug.print("sandbox on: {s}\n", .{refused.text});
+        try testing.expect(!refused.is_error);
+        try testing.expect(std.mem.startsWith(u8, refused.text, "falsefalsefalsetrue\n"));
+        try testing.expectEqual(3, std.mem.count(u8, refused.text, "is hidden by the sandbox"));
+        try testing.expect(std.mem.find(u8, refused.text, "SECRET-PEM") == null);
+        // Direct tools (no codemode): a read of the hidden tree, a write outside the roots.
+        const read = tools.run(arena, .{
+            .id = "r1",
+            .name = "read",
+            .args_json = "{\"path\":\"private/key.pem\"}",
+        }, &stop);
+        try testing.expect(read.is_error);
+        try testing.expect(std.mem.find(u8, read.text, "is hidden by the sandbox") != null);
+        const write = tools.run(arena, .{
+            .id = "w1",
+            .name = "write",
+            .args_json = write_args,
+        }, &stop);
+        try testing.expect(write.is_error);
+        try testing.expect(std.mem.startsWith(u8, write.text, "ymir: the OS sandbox profile"));
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/x.txt", .{}));
+    }
+    // The policy and the sandbox both off: no check, the same calls run.
+    {
+        var harness: FileHarness = undefined;
+        var session: SessionCatalog = undefined;
+        var mcp_set: McpSet = undefined;
+        try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+        defer harness.deinit();
+        defer session.deinit();
+        const tools = session.tools();
+        const open = try run_session_cm(arena, tools, &stop, script);
+        errdefer std.debug.print("both off: {s}\n", .{open.text});
+        try testing.expect(std.mem.startsWith(u8, open.text, "truetruetruetrue\n"));
+        const read = tools.run(arena, .{
+            .id = "r2",
+            .name = "read",
+            .args_json = "{\"path\":\"private/key.pem\"}",
+        }, &stop);
+        try testing.expect(!read.is_error);
+        try testing.expect(std.mem.find(u8, read.text, "SECRET-PEM") != null);
+    }
 }

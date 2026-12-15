@@ -3131,8 +3131,26 @@ fn access_line(
     return capability.check(arena, access.profile, op, path);
 }
 
-/// The in-process path check of a harness file tool's `path` (read, write, edit): the refusal
-/// line, or null when allowed or when no check runs.
+/// The check `access` gives `op` on `path`: "" allowed or no access view, else the refusal
+/// line. Take `access` once per call (`Catalog.access`), not once per path.
+fn access_check(
+    access: ?catalog_module.Access,
+    arena: Allocator,
+    op: capability.Op,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const view = access orelse return "";
+    return capability.check(arena, view.profile, op, path);
+}
+
+/// The in-process path check for a helper outside this file (`stat{}`): throws the refusal.
+pub fn access_guard(ev: *Eval, op: capability.Op, path: []const u8) LuaFailure!void {
+    const line = try access_line(runner_of(ev), ev.arena, op, path);
+    if (line.len > 0) return eval.throw(ev, line);
+}
+
+/// The in-process path check of a harness file tool's paths (`capability.tool_refusal`): the
+/// refusal line, or null when allowed or when no check runs.
 fn catalog_access_refusal(
     runner: *Runner,
     arena: Allocator,
@@ -3140,22 +3158,8 @@ fn catalog_access_refusal(
     args_json: []const u8,
 ) Allocator.Error!?[]const u8 {
     const kind = harness_catalog.kind_of(name) orelse return null;
-    const op: capability.Op = switch (kind) {
-        .read => .read,
-        .write, .edit => .write,
-        .bash, .grep, .find, .ls, .powershell => return null,
-    };
     const access = try runner.catalog.access(arena) orelse return null;
-    const Args = struct { path: []const u8 = "" };
-    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (args.path.len == 0) return null;
-    const line = try capability.check(arena, access.profile, op, args.path);
-    return if (line.len > 0) line else null;
+    return capability.tool_refusal(arena, access.profile, kind, args_json);
 }
 
 /// command run by the bash tool, as data: its text and exit code. A refused or failed call
@@ -10340,11 +10344,13 @@ fn execute_unified_read(
         };
         for (handle.paths) |p| try gate_paths.append(ev.arena, p);
     }
+    // One access view for the call: with the policy and the sandbox both off, it is null.
+    const access = try runner.catalog.access(ev.arena);
     for (gate_paths.items) |p| {
         const gate_json = try std.json.Stringify.valueAlloc(ev.arena, .{ .path = p }, .{});
         const checked = try gate_check_path(ev, "read", gate_json);
         if (checked.refused) |why| return eval.throw(ev, why);
-        const line = try access_line(runner, ev.arena, .read, p);
+        const line = try access_check(access, ev.arena, .read, p);
         if (line.len > 0) return eval.throw(ev, line);
     }
 
@@ -13117,6 +13123,18 @@ fn record_bash_verification(
     }
 }
 
+/// The read check of a fast-path command's path (`cat`, `head`, `tail`, `wc -l`, `ls`): throws
+/// the refusal. With the policy and the sandbox both off: no check, no allocation.
+fn fast_read_guard(
+    ev: *Eval,
+    runner: *Runner,
+    scratch: Allocator,
+    path: []const u8,
+) LuaFailure!void {
+    const line = try access_line(runner, scratch, .read, path);
+    if (line.len > 0) return eval.throw_at_caller(ev, try ev.arena.dupe(u8, line));
+}
+
 fn execute_native_fast_path(
     ev: *Eval,
     runner: *Runner,
@@ -13130,6 +13148,7 @@ fn execute_native_fast_path(
     const scratch = scratch_arena.allocator();
     switch (fast) {
         .read_file => |fr| {
+            try fast_read_guard(ev, runner, scratch, fr.path);
             const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
             const res = unified_read.execute(
                 scratch,
@@ -13145,6 +13164,7 @@ fn execute_native_fast_path(
             return try ev.arena.dupe(u8, res.text);
         },
         .read_head => |fr| {
+            try fast_read_guard(ev, runner, scratch, fr.path);
             const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
             const res = unified_read.execute(scratch, &ctx, .{
                 .path = fr.path,
@@ -13160,6 +13180,7 @@ fn execute_native_fast_path(
             return try ev.arena.dupe(u8, res.text);
         },
         .read_tail => |fr| {
+            try fast_read_guard(ev, runner, scratch, fr.path);
             const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
             const res = unified_read.execute(scratch, &ctx, .{
                 .path = fr.path,
@@ -13174,6 +13195,7 @@ fn execute_native_fast_path(
             return try ev.arena.dupe(u8, res.text);
         },
         .line_count => |fr| {
+            try fast_read_guard(ev, runner, scratch, fr.path);
             const ctx: unified_read.ReadContext = .{ .io = io, .root_path = root };
             const res = unified_read.execute(scratch, &ctx, .{
                 .path = fr.path,
@@ -13213,6 +13235,7 @@ fn execute_native_fast_path(
             return "";
         },
         .list_dir => |ld| {
+            try fast_read_guard(ev, runner, scratch, if (ld.path.len == 0) "." else ld.path);
             const rel = normalize_root_path(ld.path);
             const target_dir = if (rel.len == 0 or std.mem.eql(u8, rel, "."))
                 root

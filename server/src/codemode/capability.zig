@@ -18,6 +18,7 @@ const policy_rules = @import("../policy/rules.zig");
 const runner_module = @import("../runner/runner.zig");
 const coordination = @import("../runner/coordination.zig");
 const support_io = @import("../lua/support/io.zig");
+const harness_catalog = @import("../harness/catalog.zig");
 
 pub const Op = support_io.CapOp;
 
@@ -125,11 +126,75 @@ fn hidden(
         if (!SandboxProfile.in_tree(abs, try real_of(arena, profile, item.path))) continue;
         return arena.print(FLOOR_LINE, .{ try display(arena, profile, path), item.path });
     };
-    if (profile.home.len == 0) return "";
-    const low = try std.ascii.allocLowerString(arena, abs);
-    const home_low = try std.ascii.allocLowerString(arena, profile.home);
-    const name = try policy_check.secret_name(arena, home_low, low) orelse return "";
+    const name = try floor_name(arena, profile, abs) orelse return "";
     return arena.print(FLOOR_LINE, .{ try display(arena, profile, path), name });
+}
+
+/// The homes the floor of home secrets is checked under, in lower case: as written and real
+/// (a linked home, or macOS `/var` under `/private/var`); "" for an absent one.
+fn home_lows(arena: Allocator, profile: Profile) Allocator.Error![2][]const u8 {
+    if (profile.home.len == 0) return .{ "", "" };
+    const lexical = try absolute(arena, profile, profile.home);
+    const real = real_of(arena, profile, lexical) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathUnresolved, error.NotAbsolute => lexical,
+    };
+    return .{
+        try std.ascii.allocLowerString(arena, lexical),
+        try std.ascii.allocLowerString(arena, real),
+    };
+}
+
+/// The floor secret `abs` names under either home, else null.
+fn floor_in(
+    arena: Allocator,
+    homes: [2][]const u8,
+    abs: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (homes[0].len == 0) return null;
+    const low = try std.ascii.allocLowerString(arena, abs);
+    for (homes) |home_low| {
+        if (try policy_check.secret_name(arena, home_low, low)) |name| return name;
+    }
+    return null;
+}
+
+/// The floor secret the real path `abs` names, else null.
+fn floor_name(arena: Allocator, profile: Profile, abs: []const u8) Allocator.Error!?[]const u8 {
+    return floor_in(arena, try home_lows(arena, profile), abs);
+}
+
+/// The in-process check of a harness file tool call (`kind` with `args_json`): its `path` and
+/// `paths` are read (read, grep, find, ls) or written (write, edit). The refusal line, or null
+/// when allowed; bash and powershell run under the OS sandbox and are not checked here.
+pub fn tool_refusal(
+    arena: Allocator,
+    profile: Profile,
+    kind: harness_catalog.Kind,
+    args_json: []const u8,
+) Allocator.Error!?[]const u8 {
+    const op: Op = switch (kind) {
+        .read, .grep, .find, .ls => .read,
+        .write, .edit => .write,
+        .bash, .powershell => return null,
+    };
+    const Args = struct { path: ?[]const u8 = null, paths: []const []const u8 = &.{} };
+    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The tool refuses its own bad arguments; no path reaches a file here.
+        else => return null,
+    };
+    // A search with no path reads the project root.
+    const root: []const []const u8 = if (op == .read and args.paths.len == 0) &.{"."} else &.{};
+    const own: []const []const u8 = if (args.path) |path| &.{path} else root;
+    for ([_][]const []const u8{ own, args.paths }) |list| for (list) |path| {
+        if (path.len == 0) continue;
+        const line = try check(arena, profile, op, path);
+        if (line.len > 0) return line;
+    };
+    return null;
 }
 
 /// A write (create, change, remove or rename) of `path`.
@@ -143,12 +208,16 @@ fn write(arena: Allocator, profile: Profile, path: []const u8) SandboxProfile.Pa
     return arena.print(WRITE_LINE, .{try display(arena, profile, abs)});
 }
 
-/// The per-file read filter of a search: the hide roots resolve once for the whole call.
+/// The per-file read filter of a search: the hide roots and the homes resolve once for the
+/// whole call; each candidate is checked as written (with `..` resolved) and as its real path,
+/// so a link or a `..` cannot reach a hidden file.
 pub const ReadFilter = struct {
+    /// Resolves the candidates.
+    profile: Profile,
     /// The profile's hide trees as real paths.
     hide_roots: []const []const u8,
-    /// The home in lower case for the floor; "": no floor check.
-    home_low: []const u8,
+    /// The home as written and real, in lower case, for the floor; "": no floor check.
+    homes: [2][]const u8,
     /// The policy's read check; null: the policy is off.
     policy: ?ReadCheck,
 
@@ -168,30 +237,37 @@ pub const ReadFilter = struct {
                 roots.appendAssumeCapacity(real);
             }
         }
-        const home_low = if (profile.home.len == 0)
-            ""
-        else
-            try std.ascii.allocLowerString(arena, profile.home);
-        return .{ .hide_roots = roots.items, .home_low = home_low, .policy = policy };
+        return .{
+            .profile = profile,
+            .hide_roots = roots.items,
+            .homes = try home_lows(arena, profile),
+            .policy = policy,
+        };
     }
 
     /// Whether a search may read the absolute path `abs`: no `.env*` file, no hidden tree, no
-    /// floor secret, and the policy's read rules.
+    /// floor secret, and the policy's read rules, on the path as written and on its real path.
+    /// A path that does not resolve is not read.
     pub fn allows(
         filter: *const ReadFilter,
         arena: Allocator,
         abs: []const u8,
     ) Allocator.Error!bool {
         if (policy_rules.env_file(abs)) return false;
-        for (filter.hide_roots) |root| {
-            if (SandboxProfile.in_tree(abs, root)) return false;
+        const lexical = try absolute(arena, filter.profile, abs);
+        const real = real_of(arena, filter.profile, lexical) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PathUnresolved, error.NotAbsolute => return false,
+        };
+        for ([_][]const u8{ lexical, real }) |path| {
+            if (policy_rules.env_file(path)) return false;
+            for (filter.hide_roots) |root| {
+                if (SandboxProfile.in_tree(path, root)) return false;
+            }
+            if (try floor_in(arena, filter.homes, path) != null) return false;
+            if (filter.policy) |policy| if (!try policy.allows(arena, path)) return false;
         }
-        if (filter.home_low.len > 0) {
-            const low = try std.ascii.allocLowerString(arena, abs);
-            if (try policy_check.secret_name(arena, filter.home_low, low) != null) return false;
-        }
-        const policy = filter.policy orelse return true;
-        return policy.allows(arena, abs);
+        return true;
     }
 };
 
@@ -309,6 +385,96 @@ test "capability: the search read filter skips .env, hide trees, home secrets an
     for (denied) |path| try std.testing.expect(!try filter.allows(arena, path));
     try std.testing.expect(try filter.allows(arena, "/repo/src/main.zig"));
     try std.testing.expect(try filter.allows(arena, "/repo/.env.example"));
+}
+
+test "capability: a direct file tool's paths meet the sandbox (read, search, write, edit)" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const profile: Profile = .{
+        .cwd = "/repo",
+        .home = "/home/user",
+        .sandbox = .{
+            .write_roots = &.{"/repo"},
+            .hide = &.{.{ .path = "/repo/private", .tree = true }},
+        },
+        .on = true,
+    };
+    const refused = [_]struct { kind: harness_catalog.Kind, args: []const u8 }{
+        .{ .kind = .read, .args = "{\"path\":\"private/key.pem\"}" },
+        .{ .kind = .grep, .args = "{\"pattern\":\"x\",\"path\":\"private\"}" },
+        .{ .kind = .ls, .args = "{\"path\":\"~/.ssh/id_rsa\"}" },
+        .{ .kind = .find, .args = "{\"paths\":[\"src\",\"private/a\"]}" },
+        .{ .kind = .write, .args = "{\"path\":\"/etc/hosts\",\"content\":\"x\"}" },
+        .{ .kind = .edit, .args = "{\"path\":\"private/a\",\"old\":\"a\",\"new\":\"b\"}" },
+    };
+    for (refused) |case| {
+        errdefer std.debug.print("allowed: {t} {s}\n", .{ case.kind, case.args });
+        try std.testing.expect(try tool_refusal(arena, profile, case.kind, case.args) != null);
+    }
+    const allowed = [_]struct { kind: harness_catalog.Kind, args: []const u8 }{
+        .{ .kind = .read, .args = "{\"path\":\"src/main.zig\"}" },
+        .{ .kind = .grep, .args = "{\"pattern\":\"x\"}" },
+        .{ .kind = .edit, .args = "{\"path\":\"src/a.zig\",\"old\":\"a\",\"new\":\"b\"}" },
+        // The shells run under the OS sandbox itself.
+        .{ .kind = .bash, .args = "{\"command\":\"cat private/key.pem\"}" },
+    };
+    for (allowed) |case| {
+        errdefer std.debug.print("refused: {t} {s}\n", .{ case.kind, case.args });
+        try std.testing.expect(try tool_refusal(arena, profile, case.kind, case.args) == null);
+    }
+}
+
+test "capability: links, `..` and a linked home cannot reach a hidden path or a home secret" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "real_home/.ssh");
+    try tmp.dir.createDirPath(io, "repo/private");
+    try tmp.dir.createDirPath(io, "repo/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_home/.ssh/id_rsa", .data = "k" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/private/a.txt", .data = "p" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/main.zig", .data = "m" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.env", .data = "E=1" });
+    try tmp.dir.symLink(io, "real_home", "home", .{ .is_directory = true });
+    try tmp.dir.symLink(io, ".env", "repo/innocent.txt", .{});
+    try tmp.dir.symLink(io, "private", "repo/view", .{ .is_directory = true });
+    const top = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const repo = try std.fs.path.join(arena, &.{ top, "repo" });
+    const roots = [_][]const u8{repo};
+    const hide = [_]SandboxProfile.Hide{.{
+        .path = try std.fs.path.join(arena, &.{ repo, "private" }),
+        .tree = true,
+    }};
+    // The home is a link: its secrets are under the real folder.
+    const profile: Profile = .{
+        .cwd = repo,
+        .io = io,
+        .home = try std.fs.path.join(arena, &.{ top, "home" }),
+        .sandbox = .{ .write_roots = &roots, .hide = &hide },
+        .on = true,
+    };
+    const real_key = try std.fs.path.join(arena, &.{ top, "real_home", ".ssh", "id_rsa" });
+    try std.testing.expect((try check(arena, profile, .read, real_key)).len > 0);
+    try std.testing.expect((try check(arena, profile, .read, "view/a.txt")).len > 0);
+    try std.testing.expect((try check(arena, profile, .read, "src/../private/a.txt")).len > 0);
+    try std.testing.expectEqualStrings("", try check(arena, profile, .read, "src/main.zig"));
+
+    const filter: ReadFilter = try .init(arena, profile, null);
+    const denied = [_][]const u8{
+        "innocent.txt", "view/a.txt", "src/../private/a.txt", "src/../.env",
+    };
+    for (denied) |rel| {
+        errdefer std.debug.print("allowed: {s}\n", .{rel});
+        const abs = try std.fs.path.join(arena, &.{ repo, rel });
+        try std.testing.expect(!try filter.allows(arena, abs));
+    }
+    try std.testing.expect(!try filter.allows(arena, real_key));
+    const main_zig = try std.fs.path.join(arena, &.{ repo, "src", "main.zig" });
+    try std.testing.expect(try filter.allows(arena, main_zig));
 }
 
 test "capability: credential names are refused, other names are not" {
