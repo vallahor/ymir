@@ -972,26 +972,17 @@ fn hint_search(
 
 const SearchQuery = struct { path: []const u8, pattern: []const u8 };
 
+/// One grep per search with body=true: that call returns each hit with the whole definition
+/// it is in. read{qid=} of a grep gives the hit files, not the definitions.
 fn write_search(w: *Writer, queries: []const SearchQuery, files: i64) Writer.Error!void {
-    try w.print("Hits in {d} files, shown as lines. {s}\n", .{ files, TEXT.get(.search) });
-    if (queries.len == 1) {
-        try w.writeAll("local g = grep{pattern=");
-        try quote(w, queries[0].pattern);
-        try w.writeAll(", path=");
-        try quote(w, queries[0].path);
-        try w.writeAll("}\ntext(read{paths=g.qid})");
-        return;
-    }
-    for (queries, 1..) |query, number| {
-        try w.print("local g{d} = grep{{pattern=", .{number});
+    assert(queries.len > 0);
+    try w.print("Hits in {d} files, shown as lines. {s}", .{ files, TEXT.get(.search) });
+    for (queries) |query| {
+        try w.writeAll("\ntext(grep{pattern=");
         try quote(w, query.pattern);
         try w.writeAll(", path=");
         try quote(w, query.path);
-        try w.writeAll("}\n");
-    }
-    for (queries, 1..) |_, number| {
-        if (number > 1) try w.writeAll("; ");
-        try w.print("text(read{{paths=g{d}.qid}})", .{number});
+        try w.writeAll(", body=true})");
     }
 }
 
@@ -2212,7 +2203,8 @@ test "guide: Search uses summary thresholds and skips a batch that reads code" {
     try testing.expect(std.mem.endsWith(
         u8,
         two,
-        "text(read{paths=g1.qid}); text(read{paths=g2.qid})",
+        "\ntext(grep{pattern=\"retry\", path=\"src\", body=true})\n" ++
+            "text(grep{pattern=\"send_all\", path=\"src/net\", body=true})",
     ));
     for ([_][]const u8{ "read", "query" }) |name| {
         const reads = [_]Call{ grep, .{ .name = name } };

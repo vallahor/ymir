@@ -1,7 +1,8 @@
 //! Static system prompt prose, role texts, and context-fold prompt prose.
-//! Pure data with zero runtime dependencies.
+//! Pure data. The native workflow names in the main role text come from `NativeWorkflow`.
 
 const std = @import("std");
+const NATIVE_WORKFLOW_NAMES = @import("codemode.zig").NATIVE_WORKFLOW_NAMES;
 const INTRO =
     "Understand the goal, make the minimal surgical change, and verify in minimal turns.\n" ++
     "MUST: use codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}, http{}, " ++
@@ -30,8 +31,12 @@ pub const PROMPT_HEAD_READ = INTRO ++ GUARD_READ ++ GUARD_COMMON;
 
 /// The role texts after the head: fixed text in the cached head, not a change of tool authority.
 pub const PROMPT_MAIN = "\n\n" ++
-    "Role: main. Delegate slices via subagent.<verb>{} or pipelines via workflow.start{} " ++
-    "(pass query={{clone=r.qid}} or name paths in task; never poll, wait for pushed mail). " ++
+    "Role: main. Hierarchy: orchestrator > workflow > subagents. Delegate work with many " ++
+    "steps or lanes via subagent.orchestrator{} or workflow.start{name=..., args=...} " ++
+    "(native names: " ++ NATIVE_WORKFLOW_NAMES ++ "); delegate 1 slice via " ++
+    "subagent.<verb>{} (a 2nd concurrent raw subagent.code from main is refused: use " ++
+    "workflow.start{} or subagent.orchestrator{}). " ++
+    "Pass query={{clone=r.qid}} or name paths in task; never poll, wait for pushed mail. " ++
     "Do not duplicate child work; review delegated code diffs before merging " ++
     "(via subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review).";
 pub const PROMPT_SUBAGENT = "\n\n" ++

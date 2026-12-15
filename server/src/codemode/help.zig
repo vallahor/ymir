@@ -445,7 +445,14 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "(lists tables, columns, " ++
         "and .ymir/notes.json notes) and query{db=\"app.db\", sql=\"SELECT ...\", args?={...}, " ++
         "limit?=200} (max 2000; one SELECT or PRAGMA table_info; writes and credential tables/" ++
-        "columns refused; cells past 4000B cut; returns {columns, rows, count, more, text}).\n" ++
+        "columns refused; returns {columns, rows, count, more, text}).\n" ++
+        "- Cell cap: a cell past 4000B is cut. query{from=..., full=true} keeps up to 32768B " ++
+        "in each cell (slice=N keeps N, 1..4000); with sql= use substr(col,1,N) or " ++
+        "json_extract(col,'$.k').\n" ++
+        "- Subagent handoffs: query has no handoffs entity. A run's handoff text is " ++
+        "subagent.handoff{id=\"<run>\"}; its stored result is runs.answer " ++
+        "(query{from=\"runs\", where={id=\"<run>\"}, select={\"id\",\"state\",\"answer\"}, " ++
+        "full=true}).\n" ++
         "Operators & Safe Aliases:\n" ++
         "- Canonical keys (do not use table/filter/fields/sort): from (not table), " ++
         "where (not filter), select (not fields), order (not sort; supports \"-field\" or " ++
@@ -509,7 +516,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "workflow.start", "workflow.start{code?:string | path?:string | name?:string, " ++
         "args?:any, idempotency_key?:string, source_revision?:string} -> " ++
         "{run:string, text:string}: main only; starts a durable workflow (code, path, or " ++
-        "named workflow) that runs on its own; its end comes as mail." },
+        "named workflow) that runs on its own; its end comes as mail. " ++
+        "Hierarchy: orchestrator > workflow > subagents (the workflow starts its subagents, " ++
+        "host checks and reviews). Native names (name=), what each runs, then its args keys:" ++
+        prompts.NATIVE_WORKFLOW_ARGS ++ "\n  args of every native workflow: " ++
+        prompts.NATIVE_ARGS_COMMON ++ "." },
     .{ "workflow.run", "workflow.run{code?:string | path?:string | name?:string, args?:any, " ++
         "idempotency_key?:string, source_revision?:string} -> " ++
         "{run:string, text:string}: starts a durable workflow from inline Lua (code), a " ++
@@ -620,7 +631,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "state?:\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", brief?:string, " ++
         "accept?:string[], checks?:table[], notes?:string, action?:\"show\"|\"list\"|\"drop\"|" ++
         "\"decide\", plan?:integer} -> {plan?, text}: creates or updates a live session plan " ++
-        "(persisted in planner.db and re-injected across folds; bare call auto-outputs receipt)." },
+        "(persisted in planner.db and re-injected across folds; bare call auto-outputs " ++
+        "receipt). steps: " ++ prompts.PLAN_STEP_FORM },
     .{ "ask_user", "ask_user{questions={{question, options?|kind?}} " ++
         "(1-8 items; optional header, context, multi, allow_other, recommendation, min, " ++
         "max, unit; kind: \"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"; " ++

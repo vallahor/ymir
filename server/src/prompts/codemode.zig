@@ -1,7 +1,9 @@
 //! Static codemode tool description prose, examples, and help/workflow guides.
-//! Pure data with zero runtime dependencies.
+//! Pure data. The native workflow names and `args` lines come from `NativeWorkflow`, so a new
+//! workflow cannot be absent from a prompt or a help text.
 
 const std = @import("std");
+const NativeWorkflow = @import("../subagent/run.zig").NativeWorkflow;
 
 /// The end of bash's description while the preference is on, after a space: the choice is made
 /// where bash is picked.
@@ -223,6 +225,74 @@ pub const DESC_HEAD =
 pub const PROJECT_HEAD = "\nShell to codemode in this project:";
 
 pub const DATA_POINTER = "\nAs data (fields, required ones, return modes): contract(\"{s}\").";
+
+/// The names of the native workflows, comma-separated, in the order of `NativeWorkflow`.
+pub const NATIVE_WORKFLOW_NAMES = names: {
+    var text: []const u8 = "";
+    for (std.meta.fieldNames(NativeWorkflow), 0..) |name, index| {
+        text = text ++ (if (index > 0) ", " else "") ++ name;
+    }
+    break :names text;
+};
+
+/// The `args` keys that every native workflow reads.
+pub const NATIVE_ARGS_COMMON =
+    "task:string, kind?:string (a subagent verb; default \"code\"), name?:string, " ++
+    "model?:string, effort?:string, worktree?:boolean, group?:string";
+
+/// What one native workflow runs, then the `args` keys it reads after `NATIVE_ARGS_COMMON`.
+/// The switch has no `else`: a new `NativeWorkflow` tag does not compile without its line.
+pub fn native_workflow_args(workflow: NativeWorkflow) []const u8 {
+    return switch (workflow) {
+        .plain => "1 work subagent; no host check, no review. No more keys.",
+        .solo => "1 work subagent, then the host check; no review. No more keys.",
+        .lane => "work subagent, host check, independent reviewer, rework on issues. " ++
+            "rework_max?:integer (1), turn_budget?:integer (25).",
+        .lane_merge => "lane, then the merge of the lane tip. rework_max?:integer (1), " ++
+            "turn_budget?:integer (25), publish_delegated?:boolean (false: stops at ready, " ++
+            "main is not updated).",
+        .review => "1 read-only reviewer. review_tip?:string (the commit to review).",
+        .review_panel => "up to 3 read-only reviewers at 1 tip. review_tip?:string, " ++
+            "review_scopes?:(\"policy\"|\"tests\"|\"behavior\")[] (all 3).",
+        .finding => "1 read-only investigation. verifier_command?:string (its exit code " ++
+            "and tail attach to the finding).",
+        .finding_fan => "1 to 4 read-only sub-question subagents, then 1 synthesis. " ++
+            "sub_questions:string[] (required, 1 to 4 items).",
+        .design => "lane rules for a design: no red/green, always 1 review. " ++
+            "rework_max?:integer (1), turn_budget?:integer (25), open_decisions?:string[].",
+        .docs => "lane rules for docs: no red/green, review only for a risky diff. " ++
+            "rework_max?:integer (1), turn_budget?:integer (25).",
+        .integrate => "merges frozen tips. merge_tips:(string|{head:string, " ++
+            "branch?:string})[] (required), publish_delegated?:boolean (false: stops at " ++
+            "ready, main is not updated).",
+    };
+}
+
+/// One line for each native workflow, in the order of `NativeWorkflow`: "\n  NAME: text".
+pub const NATIVE_WORKFLOW_ARGS = lines: {
+    var text: []const u8 = "";
+    for (std.enums.values(NativeWorkflow)) |workflow| {
+        text = text ++ "\n  " ++ @tagName(workflow) ++ ": " ++ native_workflow_args(workflow);
+    }
+    break :lines text;
+};
+
+/// The multi-agent hierarchy, for the workflow and subagent help topics.
+pub const HIERARCHY =
+    "Hierarchy (orchestrator > workflow > subagents):\n" ++
+    "  - orchestrator (subagent.orchestrator{}): owns a goal with many steps or lanes; it " ++
+    "starts workflows and integrates their results.\n" ++
+    "  - workflow (workflow.start{} from main, workflow.run{} from an orchestrator): durable " ++
+    "steps from a journal; it starts the subagents, the host checks and the independent " ++
+    "reviews.\n" ++
+    "  - subagents (subagent.<verb>{}): 1 slice each; a workflow starts them, or main starts " ++
+    "1 for a single slice.\n";
+
+/// The form of one `steps` item of plan{}. The plan refusal gives the same text
+/// (`STEP_FORM` in runner/coordination.zig): keep the 2 texts equal.
+pub const PLAN_STEP_FORM = "A step is a string or {title=\"...\" (required), " ++
+    "summary?=\"...\", accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, " ++
+    "who?=\"...\"}.";
 /// A copy-paste call of the tools models call most, by bare name. In a run of an agent
 /// session signature(NAME) shows it on its `Example:` line, contract(NAME) as its `example`
 /// field and line; a run without a session keeps the recorded texts.
@@ -273,8 +343,13 @@ pub const EXAMPLES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "skill", "skill{load=\"zig-lang\"}" },
     .{
         "subagent",
-        "local s = subagent.code{task=\"fix foo\", accept={\"zig build check\"}, " ++
-            "query_skip=\"scoped\"}; text(s.text)",
+        "local s = subagent.orchestrator{task=\"fix foo, then review the diff\", " ++
+            "accept={\"zig build check\"}, query_skip=\"scoped\"}; text(s.text)",
+    },
+    .{
+        "workflow",
+        "local w = workflow.start{name=\"lane\", args={task=\"fix src/foo.zig\"}}; " ++
+            "text(w.text)",
     },
 });
 pub const PLAN_ACTIONS =
@@ -337,6 +412,18 @@ pub const WORKFLOW_GUIDE =
     \\return w.runs[1].result .. "; " .. w.runs[2].result
     ;
 
+/// The result shapes of read{}, the same line in the edit and the read-only core.
+const READ_SHAPES =
+    "path:{content,text,lines,total}; paths:{items={{path,content,text}}}; " ++
+    "outline|symbol(s):{path,items={{name,first,last}},text}\n";
+/// The Lua notes, the same lines in the edit and the read-only core. text(r) prints r and
+/// returns nil, so it is never an operand of `..`.
+const LUA_LINE =
+    "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
+    "(no `or \"\"`/`or {}`). text(r) prints r and returns nil: never `.. text(r)`, join " ++
+    "`.. r.text`. wait->str|nil,why; skill->str " ++
+    "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
+    "([==[...]==] if text has ]=]/[=[, [===[...]===] if it has ]==]; no [[...]] on ]]).";
 /// The codemode description: compact intro, fill-in-the-blank turn-saving recipes, Core 7
 /// signatures, 1-line JIT discovery pointer, and compact role tails.
 pub const DIRECT_INTRO =
@@ -354,9 +441,13 @@ pub const DIRECT_PATTERNS_EDIT =
     "- Insert (never replace to insert): edit{path=p, line=N|\"N#tag\", " ++
     "before|after=[=[...]=]}.\n" ++
     "- Edit+Verify: edit{path=p, edits={{lines={a,b}, replace=[=[...]=]}}, " ++
-    "seen=true}; text(check{paths={p}}) -- lines={a,b} after fresh read{} or " ++
+    "seen=true}; text(check{paths={p}}) -- lines={a,b} from a fresh read{}, or with " ++
+    "seen=true from fresh check{}/compiler/diff output, or " ++
     "{\"a#tag\",\"b#tag\"} (2-hex #tag copied verbatim from fresh read{}/grep{} only, " ++
     "never from memory); skip check on docs.\n" ++
+    "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
+    "text(read{qid=g.qid}); bulk: edit{qid=g.qid, steps={{find=\"old\", with=\"new\"}}, " ++
+    "expect=N}.\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
     "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
@@ -367,12 +458,13 @@ pub const DIRECT_PATTERNS_RO =
     "read{paths={\"a\",\"b\"}} (<=400L each) or " ++
     "grep{pattern=\"sym\", path=\"src\", body=true} (hits+defs); " ++
     "never split a <=800L file across slices.\n" ++
-    "- Filter in Lua: local g = grep{pattern=\"sym\", path=\"src\"}; text(read{paths=g.qid}).\n" ++
+    "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
+    "text(read{qid=g.qid}).\n" ++
     "- Recover a stopped read script: resume{run=\"rN\"}.";
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
-    "path:{content,text,lines,total}; paths:{items={{path,content,text}}}\n" ++
+    READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
@@ -384,8 +476,8 @@ pub const DIRECT_CORE_EDIT =
     "replace|before|after, edits?, seen?, force?} (no old text); multi-file/literal only: " ++
     "edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
-    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
-    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, " ++
+    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,rev?,base?,paths?}, " ++
+    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, " ++
     "add{paths?|all?|update?}, commit{message}, push, branch, switch, merge, cherry_pick, " ++
     "stash, restore, reset\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
@@ -393,44 +485,44 @@ pub const DIRECT_CORE_EDIT =
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
     "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
-    "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
-    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). wait->str|nil,why; skill->str " ++
-    "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if text has ]=]/[=[, [===[...]===] if it has ]==]; no [[...]] on ]]).";
+    LUA_LINE;
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
-    "path:{content,text,lines,total}; paths:{items={{path,content,text}}}\n" ++
+    READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
     "\"lessons\", db?, sql?, schema?, path?, glob?, where?, limit?} -> " ++
     "{rows,count,qid,text} (where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
     "files: depth=1 lists dir)\n" ++
-    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,paths?}, " ++
-    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?}, branch\n" ++
+    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,rev?,base?,paths?}, " ++
+    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, branch\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
     "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
-    "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
-    "(no `or \"\"`/`or {}`; use text(r)/`.. r`). wait->str|nil,why; skill->str " ++
-    "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if text has ]=]/[=[, [===[...]===] if it has ]==]; no [[...]] on ]]).";
+    LUA_LINE;
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
 pub const DIRECT_DELEGATE_MAIN =
-    "\nDelegation: subagent.code|fix|investigate|design|docs|orchestrator" ++
-    "{task,accept={...},query|query_skip}|review{of?=}|eval{of=} (worktree). " ++
+    "\nDelegation (orchestrator > workflow > subagents): many steps or lanes -> " ++
+    "subagent.orchestrator{task,accept={...},query|query_skip} or " ++
+    "workflow.start{name|code, args?} (native names: " ++ NATIVE_WORKFLOW_NAMES ++
+    "; workflow.start{name=\"lane\", args={task=\"...\"}} is code + independent review; " ++
+    "help{load=\"workflow\"} gives the args of each). " ++
+    "One slice -> subagent.code|fix|investigate|design|docs" ++
+    "{task,accept={...},query|query_skip}|review{of?=}|eval{of=} (worktree); a 2nd " ++
+    "concurrent raw subagent.code from main is refused: use workflow.start or " ++
+    "subagent.orchestrator. " ++
     "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so children " ++
     "skip re-discovery (or query_skip). " ++
     "Do not duplicate child work; review delegated code diffs before merging " ++
-    "(subagent.review{of=<run_id>} or workflow.start{name=\"lane\", ...} for code+review). " ++
+    "(subagent.review{of=<run_id>}; a lane workflow reviews its own diff). " ++
     "Deterministic continuation/rework: subagent.handoff{id=\"<run>\"}.\n" ++
     "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
-    "Pipelines: workflow.start{name|code, args?}. " ++
     "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}.\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.";
 pub const DIRECT_MAIN_RESTRICTED =

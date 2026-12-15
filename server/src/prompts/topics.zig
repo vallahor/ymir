@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const policy_layers = @import("../policy/layers.zig");
+const prompts = @import("codemode.zig");
 
 pub const Capability = policy_layers.Capability;
 pub const CapabilitySet = policy_layers.CapabilitySet;
@@ -145,8 +146,9 @@ pub fn card(topic: Topic) Card {
             \\  - Declarative mode: query{db="app.db", from="items", where={...}, limit=20}.
             \\  - Read-only SELECT or PRAGMA table_info only; credential columns are refused.
             \\  - limit: default 200, max 2000.
-            \\  - Cells past 4000 bytes are cut: use json_extract(col,'$.k') or substr(col,1,N)
-            \\    in SQL before passing cell values to json.decode.
+            \\  - Cells past 4000 bytes are cut: query{from=..., full=true} keeps up to 32768
+            \\    bytes per cell (slice=N keeps N, 1..4000); with sql= use
+            \\    json_extract(col,'$.k') or substr(col,1,N) before json.decode.
             \\  - Call schema=true (omit sql) first to inspect table and column names + notes.
             \\Recipe:
             \\  local s = query{db="app.db", schema=true}
@@ -177,54 +179,66 @@ pub fn card(topic: Topic) Card {
             .topic = .workflow,
             .title = "Durable workflows (workflow.start|run|resume|patch)",
             .summary = "Multi-step or fan-out durable Lua orchestration backed by a journal.",
-            .body =
-            \\Signature:
-            \\  workflow.start{code|path|name, args?, idempotency_key?} -> {run, text} (main)
-            \\  workflow.run{code|path|name, args?, idempotency_key?} -> {run, text}
-            \\  workflow.resume{ref} -> {run, text}
-            \\  workflow.patch{run, code} -> {run, text}
-            \\Native workflows (name=):
-            \\  plain, solo, lane, lane_merge, review, review_panel, finding, finding_fan,
-            \\  design, docs, integrate
-            \\Limits & rules:
-            \\  - Use workflow.start for multi-step/fan-out; use subagent.<verb>{} for one slice.
-            \\  - lane and lane_merge always run an independent reviewer by default.
-            \\  - File path must stay inside the workspace (64 KiB cap).
-            \\  - Completion arrives as pushed mail (no polling; in-script:
-            \\    local m, why = wait{mail=true} -> str | nil, why).
-            \\Recipe:
-            \\  local w = workflow.start{name="lane",
-            \\    args={task="fix src/foo.zig", accept={"zig build check"}}}
-            \\  text(w.text)
-            ,
+            .body = "Signature:\n" ++
+                "  workflow.start{code|path|name, args?, idempotency_key?} -> {run, text} " ++
+                "(main)\n" ++
+                "  workflow.run{code|path|name, args?, idempotency_key?} -> {run, text}\n" ++
+                "  workflow.resume{ref} -> {run, text}\n" ++
+                "  workflow.patch{run, code} -> {run, text}\n" ++
+                prompts.HIERARCHY ++
+                "Native workflows (name=): what each runs, then its args keys:" ++
+                prompts.NATIVE_WORKFLOW_ARGS ++ "\n" ++
+                "  args of every native workflow: " ++ prompts.NATIVE_ARGS_COMMON ++ "\n" ++
+                "Limits & rules:\n" ++
+                "  - Main: use workflow.start or subagent.orchestrator for work with many " ++
+                "steps or lanes;\n" ++
+                "    use subagent.<verb>{} for 1 slice. A 2nd concurrent raw subagent.code " ++
+                "from main is refused.\n" ++
+                "  - lane and lane_merge always run an independent reviewer by default.\n" ++
+                "  - A wrong args type or value is refused; args has no accept key: name the " ++
+                "checks in task.\n" ++
+                "  - File path must stay inside the workspace (64 KiB cap).\n" ++
+                "  - Completion arrives as pushed mail (no polling; in-script:\n" ++
+                "    local m, why = wait{mail=true} -> str | nil, why).\n" ++
+                "Recipe:\n" ++
+                "  local w = workflow.start{name=\"lane\", args={task=\"fix src/foo.zig\"}}\n" ++
+                "  text(w.text)",
         },
         .subagent => .{
             .topic = .subagent,
             .title = "Subagent lanes (subagent.<verb>{})",
             .summary = "Isolated worktree lanes with query cloning, review/eval, and mail.",
-            .body =
-            \\Signature:
-            \\  subagent.code|fix|investigate|design|docs{task, accept={...}, query|query_skip,
-            \\    name?, model?, effort?, worktree?, request?}
-            \\  subagent.orchestrator{task|goal, accept?, query|query_skip, name?, model?, effort?}
-            \\  subagent.fix{issue="#42"|pr="#88", task?, accept?}
-            \\  subagent.review{of="<run_id>", task?}
-            \\  subagent.eval{of="<run_id>", task?, accept?}
-            \\  subagent.handoff{id} (restart=true, text="..." for continuation/rework)
-            \\  subagent.cleanup{ids?|filters?, dry?, expect?, discard?}
-            \\  Manage: subagent.list{}, .status{id?}, .wait{ids}, .msg{to, text}, .cancel{id}
-            \\Returns: {run, role, text}
-            \\Rules:
-            \\  - Use verb subcalls only (never bare subagent{}).
-            \\  - Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so children
-            \\    start grounded (or name target paths in task).
-            \\  - Never poll children; completions arrive as pushed mail
-            \\    (in-script: local m, why = wait{mail=true} -> str | nil, why).
-            \\Recipe:
-            \\  local g = grep{pattern="target", path="src", regex=false}
-            \\  local s = subagent.code{task="fix src/foo.zig", query={{clone=g.qid}},
-            \\    accept={"zig build check"}}; text(s.text)
-            ,
+            .body = "Signature:\n" ++
+                "  subagent.code|fix|investigate|design|docs{task, accept={...}, " ++
+                "query|query_skip,\n" ++
+                "    name?, model?, effort?, worktree?, request?}\n" ++
+                "  subagent.orchestrator{task|goal, accept?, query|query_skip, name?, model?, " ++
+                "effort?}\n" ++
+                "  subagent.fix{issue=\"#42\"|pr=\"#88\", task?, accept?}\n" ++
+                "  subagent.review{of=\"<run_id>\", task?}\n" ++
+                "  subagent.eval{of=\"<run_id>\", task?, accept?}\n" ++
+                "  subagent.handoff{id} (restart=true, text=\"...\" for continuation/rework)\n" ++
+                "  subagent.cleanup{ids?|filters?, dry?, expect?, discard?}\n" ++
+                "  Manage: subagent.list{}, .status{id?}, .wait{ids}, .msg{to, text}, " ++
+                ".cancel{id}\n" ++
+                "Returns: {run, role, text}\n" ++
+                prompts.HIERARCHY ++
+                "Rules:\n" ++
+                "  - Use verb subcalls only (never bare subagent{}).\n" ++
+                "  - Main: 1 slice is 1 subagent.<verb>{}; work with many steps or lanes goes " ++
+                "to\n" ++
+                "    subagent.orchestrator{} or workflow.start{name=\"lane\", args={task=...}}. " ++
+                "A 2nd\n" ++
+                "    concurrent raw subagent.code from main is refused.\n" ++
+                "  - Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so " ++
+                "children\n" ++
+                "    start grounded (or name target paths in task).\n" ++
+                "  - Never poll children; completions arrive as pushed mail\n" ++
+                "    (in-script: local m, why = wait{mail=true} -> str | nil, why).\n" ++
+                "Recipe (1 slice):\n" ++
+                "  local g = grep{pattern=\"target\", path=\"src\", regex=false}\n" ++
+                "  local s = subagent.code{task=\"fix src/foo.zig\", query={{clone=g.qid}},\n" ++
+                "    accept={\"zig build check\"}}; text(s.text)",
         },
         .git => .{
             .topic = .git,
@@ -298,4 +312,33 @@ test "topics: every enum variant parses canonically and has non-empty card" {
     try testing.expectEqual(@as(?Topic, .http), parse("HTTPS"));
     try testing.expectEqual(@as(?Topic, .db), parse("sqlite"));
     try testing.expectEqual(@as(?Topic, null), parse("nonexistent"));
+}
+
+test "topics: every native workflow is in the prompts and in the workflow help" {
+    const testing = std.testing;
+    const NativeWorkflow = @import("../subagent/run.zig").NativeWorkflow;
+    const help = @import("../codemode/help.zig");
+    const system = @import("system.zig");
+    const signature = help.SIGNATURES.get("workflow.start") orelse return error.SignatureMissing;
+    const workflow_body = card(.workflow).body;
+    var names = std.mem.splitSequence(u8, prompts.NATIVE_WORKFLOW_NAMES, ", ");
+    inline for (comptime std.enums.values(NativeWorkflow)) |workflow| {
+        const name = @tagName(workflow);
+        // The name list holds each tag one time, in the order of the enum.
+        try testing.expectEqualStrings(name, names.next() orelse return error.NameMissing);
+        const line = "\n  " ++ name ++ ": " ++ comptime prompts.native_workflow_args(workflow);
+        try testing.expect(std.mem.find(u8, workflow_body, line) != null);
+        try testing.expect(std.mem.find(u8, signature, line) != null);
+    }
+    try testing.expect(names.next() == null);
+    const list = "native names: " ++ prompts.NATIVE_WORKFLOW_NAMES;
+    for ([_][]const u8{ prompts.DIRECT_DELEGATE_MAIN, system.PROMPT_MAIN }) |prompt| {
+        try testing.expect(std.mem.find(u8, prompt, list) != null);
+    }
+    for ([_]Topic{ .workflow, .subagent }) |topic| {
+        try testing.expect(std.mem.find(u8, card(topic).body, prompts.HIERARCHY) != null);
+    }
+    try testing.expect(std.mem.find(u8, signature, prompts.NATIVE_ARGS_COMMON) != null);
+    const plan = help.SIGNATURES.get("plan") orelse return error.SignatureMissing;
+    try testing.expect(std.mem.find(u8, plan, "{title=\"...\" (required)") != null);
 }

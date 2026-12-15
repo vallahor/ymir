@@ -362,6 +362,14 @@ pub const State = struct {
         try w.writeByte('}');
     }
 
+    /// The call the Failed line reruns: the failed verification itself when the state holds
+    /// it as Lua (check{...}, tests{...}), so "the same verification" is that call and not
+    /// a placeholder; else the done call or the default.
+    fn write_failed_call(state: *const State, w: *Writer) Writer.Error!void {
+        if (is_lua_call(state.verify_call)) return w.writeAll(state.verify_call);
+        return state.write_verify_call(w);
+    }
+
     fn write_line(state: *const State, w: *Writer, composite: []const u8) Writer.Error!void {
         const read = if (state.changed.items.len > 0)
             state.changed.items[0]
@@ -396,7 +404,7 @@ pub const State = struct {
                 }
                 try w.writeAll(". Next, one call: fix from this output, then rerun the same " ++
                     "verification and the wider one only if it passes:\n<the fix>\nlocal r = ");
-                try state.write_verify_call(w);
+                try state.write_failed_call(w);
                 try w.writeAll("\nif not r.ok then text(r) return end");
                 try state.write_why(w);
             },
@@ -1468,6 +1476,21 @@ test "guide phase: each phase's line names the files, the verification and the f
         "and the wider one only if it passes:\n<the fix>\nlocal r = tests{<the tests that " ++
         "cover the changed files>}\nif not r.ok then text(r) return end\n" ++ WHY ++
         WHY_EXPECT ++ ".", try state.line(arena, ""));
+    // A failed verification with a Lua form: the line reruns that call, not the default.
+    try state.step(arena, .{
+        .kind = .verify,
+        .failed = true,
+        .key = "t",
+        .loc = "src/b.zig:9",
+        .call = "tests{names={\"b\"}}",
+    });
+    try testing.expectEqualStrings("The verification failed at src/b.zig:9 after the edits of " ++
+        "src/b.zig. Next, one call: fix from this output, then rerun the same verification " ++
+        "and the wider one only if it passes:\n<the fix>\nlocal r = tests{names={\"b\"}}\n" ++
+        "if not r.ok then text(r) return end\n" ++ WHY ++ WHY_EXPECT ++ ".", try state.line(
+        arena,
+        "",
+    ));
     for ([_][]const u8{ "a.zig", "c.zig", "d.zig" }) |path|
         try state.step(arena, .{ .kind = .mutation, .path = path });
     try state.step(arena, .{ .kind = .verify, .key = "k" });

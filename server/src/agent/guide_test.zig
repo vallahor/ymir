@@ -220,8 +220,7 @@ test "guide hint reference search" {
         "result has a size budget; a long body is cut at a line, later bodies are left out, " ++
         "and the result says so.";
     try testing.expectEqualStrings("Hits in 3 files" ++ intro ++
-        "\nlocal g = grep{pattern=\"retry\", path=\"src\"}\n" ++
-        "text(read{paths=g.qid})", try hint_batch(
+        "\ntext(grep{pattern=\"retry\", path=\"src\", body=true})", try hint_batch(
         &a,
         &arena,
         HINT_CONTEXT,
@@ -230,9 +229,8 @@ test "guide hint reference search" {
     try expect_no_hint_prefix(prefix, try hint_batch(&a, &arena, HINT_CONTEXT, &.{grep}));
     try testing.expectEqualStrings(
         "Hits in 4 files" ++ intro ++
-            "\nlocal g1 = grep{pattern=\"retry\", path=\"src\"}\n" ++
-            "local g2 = grep{pattern=\"send_all\", path=\"src/net\"}\n" ++
-            "text(read{paths=g1.qid}); text(read{paths=g2.qid})",
+            "\ntext(grep{pattern=\"retry\", path=\"src\", body=true})\n" ++
+            "text(grep{pattern=\"send_all\", path=\"src/net\", body=true})",
         try hint_batch(&two, &arena, HINT_CONTEXT, &.{ grep, .{
             .name = "grep",
             .args = "{\"pattern\":\"send_all\",\"path\":\"src/net\"}",
@@ -625,8 +623,7 @@ test "guide: Search fires once for a literal grep with hits to read and no read"
     const text = try run_batch(&guide, &arena, context, &grep);
     try testing.expectEqualStrings(PREFIX ++ "Hits in 3 files, shown as lines. " ++
         comptime TEXT.get(.search) ++
-            "\nlocal g = grep{pattern=\"retry\", path=\"src\"}\n" ++
-            "text(read{paths=g.qid})", text);
+            "\ntext(grep{pattern=\"retry\", path=\"src\", body=true})", text);
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &grep));
     try testing.expectEqual(@as(u8, 1), guide.fired.get(.search));
 }
@@ -937,8 +934,8 @@ test "guide: a test_run report with ok false fails the run before it when the ru
     try testing.expectEqualStrings("tests{packages={\"src\"}}", guide.phase.tests_call);
     try testing.expectEqualStrings(PREFIX ++ "The verification failed after the edits of " ++
         "src/a.zig. Next, one call: fix from this output, then rerun the same verification " ++
-        "and the wider one only if it passes:\n<the fix>\nlocal r = steps{{\"tests\", " ++
-        "\"<the project's test command>\"}}\nif not r.ok then text(r) return end\n" ++
+        "and the wider one only if it passes:\n<the fix>\nlocal r = tests{packages={\"src\"}}" ++
+        "\nif not r.ok then text(r) return end\n" ++
         phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".", line);
 }
 
