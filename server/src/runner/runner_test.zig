@@ -5524,6 +5524,63 @@ test "runner: skill commands and skills/set share durable context without a turn
     );
 }
 
+test "runner: busy skills/set persists to session log and restores active on restart" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, ".agents/skills/busy-skill");
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".agents/skills/busy-skill/SKILL.md",
+        .data = "---\nname: busy-skill\n---\nBUSY SKILL BODY\n",
+    });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const skill_catalog = @import("skills.zig");
+    const entries = try skill_catalog.discover(arena, testing.io, fixture.root, "");
+    const SkillSession = @import("skill_session.zig");
+    var skills: SkillSession = .init(testing.allocator, testing.io, entries);
+    defer skills.deinit();
+
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+    runner.skills = &skills;
+
+    // Start a turn so runner.busy() is true when skills/set arrives.
+    const start_reply = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"working\"}}}",
+    );
+    defer testing.allocator.free(start_reply);
+    try testing.expect(runner.busy());
+
+    const set_reply = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"skills/set\"," ++
+            "\"params\":{\"session\":\"s_1\",\"name\":\"busy-skill\",\"on\":true}}",
+    );
+    defer testing.allocator.free(set_reply);
+    try testing.expectEqual(1, count(set_reply, "\"id\":2,\"result\":{\"seq\":"));
+
+    // Verify immediate durability in session.db even while the turn is still busy.
+    var log: @import("message_log.zig") = .{ .db = runner.writer.db };
+    var restored: SkillSession = .init(testing.allocator, testing.io, entries);
+    defer restored.deinit();
+    try restored.restore(log.log());
+    var info_list = [_]protocol.SkillInfo{
+        .{ .name = "busy-skill", .path = entries[0].info.path, .on = false },
+    };
+    restored.mark_loaded(&info_list);
+    try testing.expect(info_list[0].on);
+}
+
 test "runner: x-ymir/start runs the fallback with a warning when the model cannot run; the session keeps it; the value is in no file and no event" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

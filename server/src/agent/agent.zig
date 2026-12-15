@@ -3643,23 +3643,29 @@ fn fold_run(
     const no_regions = try fold_regions.regions_cut(arena, try fold.skill_lines_cut(arena, body));
     const no_recovery = try fold_scout.cut(arena, no_regions);
     const kept = (try fold_outline.outline_cut(arena, no_recovery)).rest;
-    const no_access = try fold.access_cut(arena, kept);
+    const no_access = try fold.runtime_state_cut(arena, try fold.access_cut(arena, kept));
     const no_ledger = try fold.plan_cut(
         arena,
         try fold.ledger_cut(arena, (try fold.codemode_cut(arena, no_access)).rest),
     );
     const sources = native.notes;
-    const anchor = sources.vtable.fold_anchor(sources.context);
+    const focus_anchor = sources.vtable.fold_anchor(sources.context);
+    const anchor = if (focus_anchor.len > 0)
+        focus_anchor
+    else
+        try fold.session_goal_from_messages(arena, messages);
     const access_raw = try native.access_current(arena);
     const access_block = std.mem.trim(u8, access_raw, "\r\n");
     const plan_block = try sources.vtable.fold_plan(sources.context, arena);
     const ledger = try sources.vtable.fold_ledger(sources.context, arena);
+    const runtime_state = try sources.vtable.fold_runtime_state(sources.context, arena);
     const anchored = try fold.note_text(arena, .{
         .body = no_ledger,
         .anchor = anchor,
         .access = access_block,
         .plan = plan_block,
         .ledger = ledger,
+        .runtime_state = runtime_state,
         .scout = scout,
         .outline = (try secret_mask.replace(arena, outline, native.config.secrets)).text,
         .digest = digest,

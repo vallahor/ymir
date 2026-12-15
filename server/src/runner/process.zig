@@ -1322,6 +1322,9 @@ pub fn run(
             coordination.db
         else
             null, root),
+        .skills = &skills,
+        .procs = &session_tools.harness.procs,
+        .git_cwd = launch,
     };
     defer note_sources.deinit();
     if (coordinated) note_sources.subagents = .init(
@@ -1581,10 +1584,8 @@ pub fn run(
     const catalogs_dir = try catalogs_dir_of(arena, init.environ_map, layout.root);
     models.catalogs_dir = catalogs_dir;
     backend_discovery.store_dir = catalogs_dir;
-    const backend_ledger: ?@import("../backend/fold.zig").LedgerSource = if (coordinated)
-        note_sources.ledger_source()
-    else
-        null;
+    const backend_ledger: ?@import("../backend/fold.zig").LedgerSource =
+        note_sources.ledger_source();
     var claude_driver = BackendDriver.init(gpa, io, system_clock.clock(), .{
         .product = .@"claude-code",
         .cwd = launch,
@@ -1608,6 +1609,7 @@ pub fn run(
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
+        .skills = &skills,
         .pricer = if (global_db != null) db_pricer.pricer() else .none,
         .usage_recorder = if (global_db != null) db_usage_recorder.recorder() else .none,
         .usage_run_id = subagent_run_id,
@@ -1635,6 +1637,7 @@ pub fn run(
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
+        .skills = &skills,
         .pricer = if (global_db != null) db_pricer.pricer() else .none,
         .usage_recorder = if (global_db != null) db_usage_recorder.recorder() else .none,
         .usage_run_id = subagent_run_id,
@@ -1663,6 +1666,7 @@ pub fn run(
         .thinking_level = thinking_name,
         .start_refusal = claude_refusal,
         .notes = note_sources.sources(),
+        .skills = &skills,
         .pricer = if (global_db != null) db_pricer.pricer() else .none,
         .usage_recorder = if (global_db != null) db_usage_recorder.recorder() else .none,
         .usage_run_id = subagent_run_id,

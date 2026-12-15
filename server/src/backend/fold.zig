@@ -183,7 +183,11 @@ pub fn build_handoff_capped(
 ) Allocator.Error![]u8 {
     const effective_keep = if (keep_tokens > 0) keep_tokens else DEFAULT_KEEP_TOKENS;
     const keep_bytes: usize = @intCast(@min(effective_keep * 4, std.math.maxInt(usize)));
-    const cleaned = try agent_fold.plan_cut(arena, try agent_fold.ledger_cut(arena, summary));
+    const cut_access = try agent_fold.access_cut(arena, summary);
+    const cut_skills = try agent_fold.skills_cut(arena, cut_access);
+    const cut_runtime = try agent_fold.runtime_state_cut(arena, cut_skills);
+    const cut_touched = try agent_fold.touched_cut(arena, cut_runtime);
+    const cleaned = try agent_fold.plan_cut(arena, try agent_fold.ledger_cut(arena, cut_touched));
     const trimmed = std.mem.trim(u8, cleaned, " \t\r\n");
 
     const ledger_total: usize = if (ledger.len > 0) 2 + ledger.len else 0;
@@ -201,7 +205,18 @@ pub fn build_handoff_capped(
                 first -= 1;
             }
         }
-        return format_handoff(arena, trimmed, ledger, record_entries[first..]);
+        const recent = record_entries[first..];
+        const recent_total = recent_wire_len(recent);
+        const touched = if (first > 0)
+            try summarize_dropped_paths(arena, record_entries[0..first])
+        else
+            "";
+        const effective_touched = if (touched.len > 0 and
+            base_len + 2 + touched.len + recent_total <= cap)
+            touched
+        else
+            "";
+        return format_handoff_with_touched(arena, trimmed, ledger, effective_touched, recent);
     }
 
     // Summary + ledger alone exceed `cap`: drop verbatim entries and clip summary safely
@@ -250,10 +265,84 @@ pub fn build_handoff_capped(
     return out.items;
 }
 
-fn format_handoff(
+fn recent_wire_len(recent_entries: []const []const u8) usize {
+    if (recent_entries.len == 0) return 0;
+    var total: usize = 2 + RECENT_HEAD.len;
+    for (recent_entries) |entry| total += entry.len + 2;
+    return total;
+}
+
+const MAX_TOUCHED_PATHS: usize = 12;
+const MAX_TOUCHED_BYTES: usize = 512;
+
+fn summarize_dropped_paths(
+    arena: Allocator,
+    dropped: []const []const u8,
+) Allocator.Error![]const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (dropped) |entry| {
+        if (!std.mem.startsWith(u8, entry, "Tool call ")) continue;
+        try collect_paths_from_tool_call(arena, entry, &paths);
+        if (paths.items.len >= MAX_TOUCHED_PATHS) break;
+    }
+    if (paths.items.len == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, agent_fold.TOUCHED_HEAD);
+    try out.append(arena, ' ');
+    for (paths.items, 0..) |p, idx| {
+        const sep: []const u8 = if (idx == 0) "" else ", ";
+        if (out.items.len + sep.len + p.len > MAX_TOUCHED_BYTES) break;
+        try out.appendSlice(arena, sep);
+        try out.appendSlice(arena, p);
+    }
+    if (out.items.len <= agent_fold.TOUCHED_HEAD.len + 1) return "";
+    return out.items;
+}
+
+fn collect_paths_from_tool_call(
+    arena: Allocator,
+    entry: []const u8,
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const needles = [_][]const u8{
+        "path=\"",
+        "path = \"",
+        "\"path\":\"",
+        "\"path\": \"",
+        "\"file_path\":\"",
+        "\"file_path\": \"",
+    };
+    for (needles) |needle| {
+        var cursor: usize = 0;
+        while (cursor < entry.len and out.items.len < MAX_TOUCHED_PATHS) {
+            const found = std.mem.find(u8, entry[cursor..], needle) orelse break;
+            const start = cursor + found + needle.len;
+            const close = std.mem.findScalar(u8, entry[start..], '"') orelse break;
+            const raw = entry[start .. start + close];
+            cursor = start + close + 1;
+            if (is_plausible_path(raw) and !has_path(out.items, raw)) {
+                try out.append(arena, raw);
+            }
+        }
+    }
+}
+
+fn is_plausible_path(s: []const u8) bool {
+    if (s.len == 0 or s.len > 160) return false;
+    if (std.mem.findAny(u8, s, "\r\n\t\"'\\") != null) return false;
+    return std.mem.findScalar(u8, s, '/') != null or std.mem.findScalar(u8, s, '.') != null;
+}
+
+fn has_path(items: []const []const u8, target: []const u8) bool {
+    for (items) |item| if (std.mem.eql(u8, item, target)) return true;
+    return false;
+}
+
+fn format_handoff_with_touched(
     arena: Allocator,
     trimmed_summary: []const u8,
     ledger: []const u8,
+    touched: []const u8,
     recent_entries: []const []const u8,
 ) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -262,6 +351,10 @@ fn format_handoff(
     if (ledger.len > 0) {
         try out.appendSlice(arena, "\n\n");
         try out.appendSlice(arena, ledger);
+    }
+    if (touched.len > 0) {
+        try out.appendSlice(arena, "\n\n");
+        try out.appendSlice(arena, touched);
     }
 
     if (recent_entries.len > 0) {
@@ -449,10 +542,22 @@ fn handle_summary_line(self: *FoldController, line: []const u8) Allocator.Error!
                 const const_recs = try arena.alloc([]const u8, rec_slice.len);
                 for (rec_slice, 0..) |entry, i| const_recs[i] = entry;
 
-                const ledger = if (self.config.ledger) |src|
+                const raw_ledger = if (self.config.ledger) |src|
                     try src.read_fn(src.context, arena)
                 else
                     "";
+                const goal = self.session.goal_anchor();
+                const anchor_prefix = "Task (verbatim): ";
+                const has_anchor = std.mem.startsWith(u8, raw_ledger, anchor_prefix) or
+                    std.mem.find(u8, raw_ledger, "\n" ++ anchor_prefix) != null;
+                const ledger = if (!has_anchor and goal.len > 0) blk: {
+                    if (raw_ledger.len == 0) {
+                        break :blk try std.mem.concat(arena, u8, &.{ anchor_prefix, goal });
+                    }
+                    break :blk try std.mem.concat(arena, u8, &.{
+                        anchor_prefix, goal, "\n\n", raw_ledger,
+                    });
+                } else raw_ledger;
                 const handoff = try build_handoff_capped(
                     arena,
                     trimmed,
@@ -1299,8 +1404,12 @@ test "backend_fold: handoff caps large keep_tokens across all wires" {
         try testing.expect(fold.staged_handoff.len > 0);
         try testing.expect(fold.staged_handoff.len <= HANDOFF_MAX_BYTES);
         try testing.expect(std.mem.find(u8, fold.staged_handoff, "Compact safely") != null);
-        try testing.expect(std.mem.find(u8, fold.staged_handoff, "step-084 ") != null);
-        try testing.expect(std.mem.find(u8, fold.staged_handoff, "step-000 ") == null);
+        try testing.expect(
+            std.mem.find(u8, fold.staged_handoff, "Task (verbatim): step-000 ") != null,
+        );
+        try testing.expect(std.mem.find(u8, fold.staged_handoff, "User: step-084 ") != null);
+        try testing.expect(std.mem.find(u8, fold.staged_handoff, "User: step-000 ") == null);
+        try testing.expect(std.mem.find(u8, fold.staged_handoff, "step-001 ") == null);
 
         try fold.on_line("READY:s-2");
         try sess.prompt("p-next", &.{.{ .text = "NEW_USER_MESSAGE_TAIL" }});
@@ -1308,4 +1417,112 @@ test "backend_fold: handoff caps large keep_tokens across all wires" {
         try testing.expect(std.mem.endsWith(u8, sent, "NEW_USER_MESSAGE_TAIL"));
         try testing.expect(sent.len <= Session.prompt_safe_bytes(w) + 16);
     }
+}
+
+test "backend_fold: preserves verbatim goal, active skills, and runtime state without duplication" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const StateCtx = struct {
+        version: u32 = 1,
+        fn read(ctx: *anyopaque, a: Allocator) Allocator.Error![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return std.fmt.allocPrint(
+                a,
+                "<active_skills>\nActive loaded skills: zig-lang\n" ++
+                    "<skill name=\"zig-lang\">v{d}</skill>\n</active_skills>\n\n" ++
+                    "<runtime_state>\nLive workspace state (at fold time):\n" ++
+                    "Git: feat/fold @ 1234567 (1 dirty: a.zig)\n</runtime_state>",
+                .{self.version},
+            );
+        }
+    };
+    var state_ctx: StateCtx = .{};
+
+    const desc = fold_descriptor(.acp);
+    var child = FoldFakeChild.init(testing.allocator);
+    defer child.deinit();
+    var fake = FoldFakeAdapter.init(testing.allocator);
+    var sess = try Session.init(
+        testing.allocator,
+        &desc,
+        fake.wire_adapter(),
+        child.ops(),
+        .{},
+    );
+    defer sess.deinit();
+    var fold = FoldController.init(testing.allocator, &sess, .{
+        .at_tokens = 100_000,
+        .keep_tokens = 40,
+        .ledger = .{ .context = &state_ctx, .read_fn = StateCtx.read },
+    });
+    defer fold.deinit();
+
+    try sess.open();
+    try fold.on_line("READY:s-1");
+    try sess.prompt("p1", &.{.{ .text = "Ship cache-preserving fold survival." }});
+    try fold.on_line("TEXT:working");
+    try fold.on_line("CONTEXT:120000,1000000");
+    try fold.on_line("TURN_END");
+    try testing.expectEqual(Phase.summarizing, fold.phase);
+
+    try fold.on_line("TEXT:## Progress\nFold 1 summary.");
+    try fold.on_line("TURN_END");
+    try testing.expectEqual(Phase.resetting, fold.phase);
+    try testing.expect(std.mem.find(
+        u8,
+        fold.staged_handoff,
+        "Task (verbatim): Ship cache-preserving fold survival.",
+    ) != null);
+    try testing.expect(
+        std.mem.find(u8, fold.staged_handoff, "Active loaded skills: zig-lang") != null,
+    );
+    try testing.expect(std.mem.find(u8, fold.staged_handoff, "Git: feat/fold @ 1234567") != null);
+
+    try fold.on_line("READY:s-2");
+    try testing.expectEqual(Phase.idle, fold.phase);
+
+    // Fold 2: model echoes stale <active_skills> and <runtime_state> in summary;
+    // build_handoff_capped strips stale copies and preserves original goal verbatim.
+    state_ctx.version = 2;
+    try sess.prompt("p2", &.{.{ .text = "Continue to phase 2." }});
+    try fold.on_line("TEXT:working 2");
+    try fold.on_line("CONTEXT:125000,1000000");
+    try fold.on_line("TURN_END");
+    try testing.expectEqual(Phase.summarizing, fold.phase);
+
+    try fold.on_line(
+        "TEXT:## Progress\nFold 2 summary.\n\n<active_skills>\nstale v1\n</active_skills>\n\n" ++
+            "<runtime_state>\nstale git\n</runtime_state>",
+    );
+    try fold.on_line("TURN_END");
+    try testing.expectEqual(Phase.resetting, fold.phase);
+    const h2 = fold.staged_handoff;
+    try testing.expect(h2.len <= HANDOFF_MAX_BYTES);
+    try testing.expect(
+        std.mem.find(u8, h2, "Task (verbatim): Ship cache-preserving fold survival.") != null,
+    );
+    try testing.expect(std.mem.find(u8, h2, "stale v1") == null);
+    try testing.expect(std.mem.find(u8, h2, "stale git") == null);
+    try testing.expect(std.mem.find(u8, h2, "<skill name=\"zig-lang\">v2</skill>") != null);
+
+    // Verify dropped tool-call paths are summarized when record entries overflow keep_tokens.
+    const big_pad = try arena.alloc(u8, 200);
+    @memset(big_pad, 'x');
+    const overflow_res = try std.mem.concat(arena, u8, &.{
+        "Tool result codemode: huge payload that overflows small keep budget ",
+        big_pad,
+    });
+    const recs = [_][]const u8{
+        "Tool call codemode: read{path=\"server/src/agent/fold.zig\"}",
+        overflow_res,
+        "User: latest follow-up",
+    };
+    const with_paths = try build_handoff(arena, "## Done\n- A", &recs, 16, "");
+    try testing.expect(std.mem.find(
+        u8,
+        with_paths,
+        "Files touched before fold: server/src/agent/fold.zig",
+    ) != null);
 }

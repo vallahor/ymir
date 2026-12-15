@@ -24,6 +24,7 @@ bytes: u32 = 0,
 pub const EVENTS_MAX = 8192;
 const TEXT_BYTES_MAX = 32 << 20;
 const BACK_BYTES_MAX = 20_000;
+pub const FOLD_SKILLS_MAX_BYTES: usize = 16 * 1024;
 const AGAIN = "Use the {s} skill again: its instructions above apply again.";
 const OFF = "Stop using the {s} skill: disregard its instructions from now on, " ++
     "unless it is loaded again.";
@@ -419,6 +420,71 @@ pub fn mark_loaded(session: *SkillSession, list: []@import("../wire/protocol.zig
         else
             false;
     }
+}
+
+/// Renders active loaded skills (names + full instructions, bounded safely) for CLI backend
+/// fold handoffs. Returns `""` (0 bytes) when no skills are currently active.
+pub fn active_fold_block(session: *SkillSession, arena: Allocator) Allocator.Error![]const u8 {
+    session.mutex.lockUncancelable(session.io);
+    defer session.mutex.unlock(session.io);
+
+    var active_indices: std.ArrayList(u32) = .empty;
+    for (session.names.items, 0..) |state, idx| {
+        if (state.payload == .active) try active_indices.append(arena, @intCast(idx));
+    }
+    if (active_indices.items.len == 0) return "";
+
+    const head = "<active_skills>\nActive loaded skills: ";
+    const tail = "\n</active_skills>";
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, head);
+    for (active_indices.items, 0..) |idx, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, session.names.items[idx].text);
+    }
+
+    const body_limit = FOLD_SKILLS_MAX_BYTES -| tail.len;
+    for (active_indices.items) |idx| {
+        const index: NameIndex = @fromBackingInt(idx);
+        const text = session.active_skill_text(index);
+        if (text.len == 0) continue;
+        if (out.items.len + 1 >= body_limit) break;
+        const avail = body_limit - out.items.len - 1;
+        try out.append(arena, '\n');
+        if (text.len <= avail) {
+            try out.appendSlice(arena, text);
+        } else {
+            const cut_note = "\n[... truncated ...]\n</skill>";
+            if (avail > cut_note.len + 16) {
+                var cut = avail - cut_note.len;
+                while (cut > 0 and (text[cut] & 0xc0) == 0x80) : (cut -= 1) {}
+                if (std.mem.findScalarLast(u8, text[0..cut], '\n')) |nl| {
+                    if (nl >= cut / 2) cut = nl;
+                }
+                try out.appendSlice(arena, text[0..cut]);
+                try out.appendSlice(arena, cut_note);
+            } else {
+                var cut = avail;
+                while (cut > 0 and (text[cut] & 0xc0) == 0x80) : (cut -= 1) {}
+                try out.appendSlice(arena, text[0..cut]);
+            }
+            break;
+        }
+    }
+
+    try out.appendSlice(arena, tail);
+    return out.items;
+}
+
+fn active_skill_text(session: *const SkillSession, index: NameIndex) []const u8 {
+    var at = session.events.items.len;
+    while (at > 0) {
+        at -= 1;
+        const event = session.events.items[at];
+        if (event.name != index or event.kind != .@"ymir-skill") continue;
+        if (!event.again and event.text.len > 0) return event.text;
+    }
+    return "";
 }
 
 /// The skills whose removal is noted but whose text is still in the payload, with the text
@@ -1058,4 +1124,55 @@ test "session skill: durable rows replay and hide dropped text" {
     try testing.expectEqualStrings("a", try resumed.inherited(arena));
     try testing.expectEqual(.available, resumed.names.items[0].payload);
     try testing.expectEqual(0, (try resumed.project(arena, &.{}, &.{}, null)).len);
+}
+test "session skill: active_fold_block returns 0 bytes empty and keeps reloaded text" {
+    const fold_mod = @import("../agent/fold.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "SKILL.md",
+        .data = "---\nname: zig-lang\n---\nAlways use std.Io.\n\nSecond paragraph.\n",
+    });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "SKILL.md", arena);
+    const entries = [_]skills.Entry{
+        .{
+            .info = .{ .name = "zig-lang", .path = path, .on = false },
+            .hidden = false,
+            .sub = false,
+        },
+    };
+    var session: SkillSession = .init(testing.allocator, testing.io, &entries);
+    defer session.deinit();
+
+    // Empty when nothing loaded.
+    try testing.expectEqualStrings("", try session.active_fold_block(arena));
+
+    // Load -> active_fold_block contains tag, name, and body.
+    const load_res = try session.call(arena, "{\"load\":\"zig-lang\"}");
+    try testing.expect(!load_res.failed);
+    const block = try session.active_fold_block(arena);
+    try testing.expect(std.mem.startsWith(u8, block, fold_mod.SKILLS_HEAD));
+    try testing.expect(std.mem.endsWith(u8, block, fold_mod.SKILLS_END));
+    try testing.expect(std.mem.find(u8, block, "Active loaded skills: zig-lang") != null);
+    try testing.expect(std.mem.find(u8, block, "Always use std.Io.") != null);
+    try testing.expect(block.len <= FOLD_SKILLS_MAX_BYTES);
+
+    // skills_cut removes the entire multi-paragraph block cleanly.
+    const wrapped = try std.mem.concat(arena, u8, &.{ "Summary", "\n\n", block, "\n\nTail" });
+    try testing.expectEqualStrings("Summary\n\nTail", try fold_mod.skills_cut(arena, wrapped));
+
+    // Drop -> pending (not active) -> 0 bytes.
+    const drop_res = try session.call(arena, "{\"drop\":\"zig-lang\"}");
+    try testing.expect(!drop_res.failed);
+    try testing.expectEqualStrings("", try session.active_fold_block(arena));
+
+    // Reload while pending (again = true) -> still emits full instructions, not the short stub.
+    const again_res = try session.call(arena, "{\"load\":\"zig-lang\"}");
+    try testing.expect(!again_res.failed);
+    const reloaded = try session.active_fold_block(arena);
+    try testing.expect(std.mem.find(u8, reloaded, "Always use std.Io.") != null);
+    try testing.expect(std.mem.find(u8, reloaded, "instructions above apply again") == null);
 }
