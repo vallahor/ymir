@@ -294,6 +294,9 @@ pub const Entry = struct {
     run: Run,
     preparing: bool = false,
     wait_mail_fingerprint: ?@import("db.zig").MailFingerprint = null,
+    /// The wait kind that woke this run while it is queued for its next runner.
+    waking_from_wait: WaitKind = .none,
+    waking_any_child: bool = false,
     retained_ready: bool = false,
     /// The wall time its active time was last counted; 0: not since its start.
     tick_ms: i64 = 0,
@@ -524,10 +527,12 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             }
         },
         .pause => |p| {
-            const run = actor.get(p.run);
+            const entry = &actor.entries.items[p.run];
+            const run = &entry.run;
             if (run.state.terminal()) return;
             if (run.state == .sleeping and run.wait_kind == .paused) return;
             if (run.state == .running) try out.add(.{ .kill = p.run });
+            park_clear(entry);
             run.state = .sleeping;
             run.held = .none;
             run.held_max = 0;
@@ -586,6 +591,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     // src/subagent_host/actor.odin:243, :330).
                     const text = if (r.text.len == 0) RETRY_TEXT else r.text;
                     try run.set(actor.gpa, "resume_text", text);
+                    try run.set(actor.gpa, "wait_arg", "");
                     run.resume_task = r.text.len != 0;
                     run.held = .none;
                     run.held_max = 0;
@@ -597,6 +603,8 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     run.released = false;
                     run.cleanup_asks = 0;
                     actor.entries.items[r.run].end_notice_pending = false;
+                    actor.entries.items[r.run].waking_from_wait = .none;
+                    actor.entries.items[r.run].waking_any_child = false;
                     try run.set(actor.gpa, "report_git", "");
                     try run.set(actor.gpa, "report_red_green", "");
                     actor.requeue(r.run);
@@ -605,27 +613,38 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                 .queued => if (run.wait_kind == .limit) {
                     try actor.limit_clear(r.run);
                     try out.add(.{ .persist = r.run });
+                } else if (r.text.len != 0) {
+                    if (try actor.append_wake_text(run, r.text)) {
+                        run.resume_task = true;
+                        try out.add(.{ .persist = r.run });
+                    }
                 },
                 .running => {},
             }
         },
         .mail => |m| {
-            const run = actor.get(m.run);
-            if (run.state != .sleeping) return;
-            const wakes = switch (run.wait_kind) {
-                .message => run.wait_arg.len == 0 or std.mem.eql(u8, run.wait_arg, m.sender),
+            const entry = &actor.entries.items[m.run];
+            const run = &entry.run;
+            const wait_kind, const any_child = switch (run.state) {
+                .sleeping => .{ run.wait_kind, run.wait_any_child },
+                .queued => .{ entry.waking_from_wait, entry.waking_any_child },
+                else => return,
+            };
+            const wakes = switch (wait_kind) {
+                .message => run.state == .sleeping and
+                    (run.wait_arg.len == 0 or std.mem.eql(u8, run.wait_arg, m.sender)),
                 // A wait argument that is not a call id matches no reply.
-                .reply => m.reply_to != 0 and
+                .reply => run.state == .sleeping and m.reply_to != 0 and
                     if (std.fmt.parseInt(i64, run.wait_arg, 10)) |call|
                         m.reply_to == call
                     else |_|
                         false,
-                .children => run.wait_any_child,
+                .children => any_child,
                 .none, .subagent, .timer, .typed, .paused, .limit => false,
             };
             if (wakes) try actor.wake(
                 m.run,
-                if (run.wait_kind == .reply) .{ .answer = run.wait_arg } else .message,
+                if (wait_kind == .reply) .{ .answer = run.wait_arg } else .message,
                 out,
             );
         },
@@ -760,14 +779,27 @@ fn heard(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
     if (entry.run.state != .running) return;
     entry.run.heard_ms = now_ms;
     entry.spoke = true;
+    try actor.touch_parent_heard(index, now_ms, out);
     if (!entry.run.stalled) return;
     entry.run.stalled = false;
     try out.add(.{ .persist = index });
 }
 
+/// Refreshes a running parent's `heard_ms` when a child shows life or ends, so active child
+/// delegation does not trip the parent's stall watchdog right as the last child completes.
+fn touch_parent_heard(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
+    const parent = actor.find(actor.report_to(index)) orelse return;
+    const entry = &actor.entries.items[parent];
+    if (entry.run.state != .running or !entry.spoke) return;
+    if (now_ms > entry.run.heard_ms) entry.run.heard_ms = now_ms;
+    if (!entry.run.stalled) return;
+    entry.run.stalled = false;
+    try out.add(.{ .persist = parent });
+}
+
 /// A running run that never said a word for `STALL_MS` since its start hung before its turn:
-/// it fails and its runner ends. One that went quiet later, while no tool runs, is stalled
-/// and its parent is told once.
+/// it fails and its runner ends. One that went quiet later, while no tool runs and no child is
+/// live, is stalled and its parent is told once.
 fn stalls(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
     for (actor.entries.items, 0..) |*entry, i| {
         // A due check can wait for the next tick.
@@ -778,7 +810,9 @@ fn stalls(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         if (!entry.spoke and now_ms - run.started_ms > STALL_MS) {
             try out.add(.{ .kill = index });
             try actor.end(index, .failed, .other, NEVER_ANSWERED, now_ms, out);
-        } else if (!run.stalled and !entry.tool_running and now_ms - run.heard_ms > STALL_MS) {
+        } else if (!run.stalled and !entry.tool_running and
+            actor.live_children(index) == 0 and now_ms - run.heard_ms > STALL_MS)
+        {
             run.stalled = true;
             try out.add(.{ .persist = index });
             try out.add(.{ .stall_notice = index });
@@ -875,7 +909,7 @@ fn long_check(actor: *Actor, index: u32, cpu: ?u64, now_ms: i64, out: *Effects) 
     const output_grew = entry.tool_bytes > entry.long_bytes;
     entry.long_bytes = entry.tool_bytes;
     if (output_grew) entry.long_output_ms = now_ms;
-    if (run.long_wait == .none and actor.has_running_child(run.id)) run.long_wait = .subagent;
+    if (run.long_wait == .none and actor.live_children(index) > 0) run.long_wait = .subagent;
     const check: run_module.LongCheck = if (cpu_grew or output_grew)
         .progress
     else if (run.long_wait != .none)
@@ -887,9 +921,18 @@ fn long_check(actor: *Actor, index: u32, cpu: ?u64, now_ms: i64, out: *Effects) 
     run.long_check = check;
     try out.add(.{ .persist = index });
     switch (check) {
-        .progress, .waiting => {
+        .progress => {
             run.long_progress_ms = now_ms;
             entry.long_notice_sent = false;
+            if (now_ms > run.heard_ms) run.heard_ms = now_ms;
+            run.stalled = false;
+            actor.mark_activity(index, now_ms);
+        },
+        .waiting => {
+            run.long_progress_ms = now_ms;
+            entry.long_notice_sent = false;
+            if (now_ms > run.heard_ms) run.heard_ms = now_ms;
+            run.stalled = false;
         },
         .none => {},
         .no_progress => {
@@ -1017,7 +1060,9 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             if (run.role != .workflow and run.report == .none and run.cleanup == .none and
                 actor.live_children(index) > 0)
             {
-                actor.entries.items[index].wait_mail_fingerprint = null;
+                const entry = &actor.entries.items[index];
+                park_clear(entry);
+                entry.wait_mail_fingerprint = null;
                 run.state = .sleeping;
                 run.wait_kind = .children;
                 run.wait_any_child = true;
@@ -1063,8 +1108,10 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
         },
         .failed => |f| try actor.fail(index, f.cause, f.@"error", f.progress, now_ms, out),
         .wait => |w| {
+            const entry = &actor.entries.items[index];
             run.retries = .{};
-            actor.entries.items[index].wait_mail_fingerprint = null;
+            park_clear(entry);
+            entry.wait_mail_fingerprint = null;
             run.state = .sleeping;
             run.wait_kind = w.kind;
             run.wait_any_child = false;
@@ -1107,6 +1154,7 @@ fn limit(
                 return;
             }
             if (run.state == .running) try out.add(.{ .kill = index });
+            park_clear(&actor.entries.items[index]);
             run.state = .sleeping;
             run.held = .none;
             run.held_max = 0;
@@ -1328,38 +1376,127 @@ fn retry_run(actor: *Actor, index: u32, cause: EndCause, out: *Effects) Error!vo
     try out.add(.{ .persist = index });
 }
 
+fn park_clear(entry: *Entry) void {
+    const run = &entry.run;
+    run.stalled = false;
+    run.activity = .unknown;
+    run.tool_since_ms = 0;
+    long_end(run);
+    entry.tool_running = false;
+    entry.tool_bytes = 0;
+    entry.activity_ms = null;
+    entry.idle_notice_sent = false;
+    entry.tick_ms = 0;
+    entry.spoke = false;
+    entry.waking_from_wait = .none;
+    entry.waking_any_child = false;
+}
+
+fn has_wake_segment(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    if (std.mem.eql(u8, haystack, needle)) return true;
+    var offset: usize = 0;
+    while (std.mem.findPos(u8, haystack, offset, needle)) |pos| {
+        const left_ok = pos == 0 or haystack[pos - 1] == '\n';
+        const after = pos + needle.len;
+        const right_ok = after == haystack.len or haystack[after] == '\n';
+        if (left_ok and right_ok) return true;
+        offset = pos + 1;
+    }
+    return false;
+}
+
+fn append_wake_text(actor: *Actor, run: *Run, text: []const u8) error{OutOfMemory}!bool {
+    if (text.len == 0 or has_wake_segment(run.resume_text, text)) return false;
+    if (run.resume_text.len == 0) {
+        try run.set(actor.gpa, "resume_text", text);
+        return true;
+    }
+    const combined = try std.fmt.allocPrint(actor.gpa, "{s}\n{s}", .{ run.resume_text, text });
+    actor.gpa.free(run.resume_text);
+    run.resume_text = combined;
+    return true;
+}
+
 fn requeue(actor: *Actor, index: u32) void {
-    const run = actor.get(index);
+    const entry = &actor.entries.items[index];
+    const run = &entry.run;
     run.state = .queued;
     run.retry_at = 0;
     run.wait_kind = .none;
     run.pause_cause = .manual;
     run.wait_any_child = false;
     run.wait_until = 0;
+    run.stalled = false;
+    run.held = .none;
+    run.held_max = 0;
+    run.lock_wait = false;
+    run.tool_since_ms = 0;
+    long_end(run);
+    entry.wait_mail_fingerprint = null;
+    entry.activity_ms = null;
+    entry.idle_notice_sent = false;
+    entry.tool_running = false;
+    entry.tool_bytes = 0;
+    entry.tick_ms = 0;
+    entry.spoke = false;
 }
 
 /// The run goes on in a new runner; its prompt says what woke it.
 pub fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
-    const run = actor.get(index);
+    const entry = &actor.entries.items[index];
+    const run = &entry.run;
     const text = try why.text(actor.gpa);
     defer actor.gpa.free(text);
+    switch (run.state) {
+        .running => return,
+        .queued => {
+            if (try actor.append_wake_text(run, text)) {
+                try out.add(.{ .persist = index });
+            }
+            return;
+        },
+        .sleeping => {},
+        .done, .failed, .cancelled, .died => return,
+    }
+    const prev_wait = run.wait_kind;
+    const prev_any_child = run.wait_any_child;
     try run.set(actor.gpa, "resume_text", text);
     try run.set(actor.gpa, "note", "");
+    try run.set(actor.gpa, "wait_arg", "");
     run.resume_task = false;
     actor.requeue(index);
+    entry.waking_from_wait = prev_wait;
+    entry.waking_any_child = prev_any_child;
     try out.add(.{ .persist = index });
 }
 
 fn wake_typed(actor: *Actor, ready: @FieldType(Msg, "typed_wake"), out: *Effects) Error!void {
-    const run = actor.get(ready.run);
-    assert(run.state == .sleeping);
-    assert(run.wait_kind == .typed);
+    const entry = &actor.entries.items[ready.run];
+    const run = &entry.run;
+    switch (run.state) {
+        .running => return,
+        .queued => {
+            const added = try actor.append_wake_text(run, ready.text);
+            const arg_changed = !std.mem.eql(u8, run.wait_arg, ready.arg);
+            if (arg_changed) try run.set(actor.gpa, "wait_arg", ready.arg);
+            run.wait_kind = .typed;
+            run.wait_any_child = false;
+            if (!ready.keep_wait) run.wait_until = 0;
+            if (added or arg_changed) try out.add(.{ .persist = ready.run });
+            return;
+        },
+        .sleeping => assert(run.wait_kind == .typed),
+        .done, .failed, .cancelled, .died => return,
+    }
     const deadline = run.wait_until;
     try run.set(actor.gpa, "resume_text", ready.text);
     try run.set(actor.gpa, "note", "");
     try run.set(actor.gpa, "wait_arg", ready.arg);
     run.resume_task = false;
     actor.requeue(ready.run);
+    entry.waking_from_wait = .none;
+    entry.waking_any_child = false;
     // The new process needs the delivery order, even if this wake used up the wait.
     run.wait_kind = .typed;
     run.wait_any_child = false;
@@ -1394,7 +1531,11 @@ fn end(
     run.wait_until = 0;
     try run.set(actor.gpa, "wait_arg", "");
     run.told = false;
+    run.stalled = false;
     entry.end_notice_pending = true;
+    entry.waking_from_wait = .none;
+    entry.waking_any_child = false;
+    try actor.touch_parent_heard(index, now_ms, out);
     if (message.len != 0) try run.set(actor.gpa, "error", message);
     // Each end writes its resume note head; a fresh subagent's brief shows it before any resume.
     const note = try resume_note.head(actor.gpa, state, cause, run.@"error");
@@ -1497,18 +1638,23 @@ pub fn live_children(actor: *Actor, index: u32) u32 {
 fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
     const run = actor.get(index);
     const parent = actor.find(actor.report_to(index)) orelse return;
-    const waiting = actor.get(parent);
-    if (waiting.state != .sleeping) return;
-    const wakes = switch (waiting.wait_kind) {
-        .subagent => std.mem.eql(u8, waiting.wait_arg, run.id),
-        .children => waiting.wait_any_child or actor.live_children(parent) == 0,
+    const entry = &actor.entries.items[parent];
+    const waiting = &entry.run;
+    const wait_kind, const any_child = switch (waiting.state) {
+        .sleeping => .{ waiting.wait_kind, waiting.wait_any_child },
+        .queued => .{ entry.waking_from_wait, entry.waking_any_child },
+        else => return,
+    };
+    const wakes = switch (wait_kind) {
+        .subagent => waiting.state == .sleeping and std.mem.eql(u8, waiting.wait_arg, run.id),
+        .children => any_child or actor.live_children(parent) == 0,
         .none, .message, .reply, .timer, .typed, .paused, .limit => false,
     };
     if (wakes) try actor.wake(
         parent,
-        if (waiting.wait_kind == .subagent)
+        if (wait_kind == .subagent)
             .{ .subagent_ended = waiting.wait_arg }
-        else if (waiting.wait_any_child and actor.live_children(parent) > 0)
+        else if (any_child and actor.live_children(parent) > 0)
             .{ .subagent_ended = run.id }
         else
             .children_ended,
@@ -1658,6 +1804,8 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
             continue;
         }
         entry.retained_ready = false;
+        entry.waking_from_wait = .none;
+        entry.waking_any_child = false;
         run.held = .none;
         run.held_max = 0;
         run.state = .running;
@@ -3095,4 +3243,225 @@ test "subagents actor: H22 tick retries stranded end_notice until told arrives" 
     f.now_ms += 1_000;
     try f.send(.tick);
     try testing.expect(!f.has(.{ .end_notice = child }));
+}
+
+test "subagents actor: deduplicates repeated wakes and assignments while preserving distinct ones" {
+    var f = Fixture.init(.{
+        .slots_max = 4,
+        .session_slots_max = 4,
+        .orchestrator_slots_max = 1,
+        .nudge_report = false,
+    });
+    defer f.deinit();
+
+    // Hold the sole orchestrator slot with `busy` so `o` stays `.queued` while waking.
+    const busy = try f.admit("yw_busy_o", "sup:s1", .{});
+    f.actor.get(busy).role = .orchestrator;
+    const o = try f.admit("yw_o", "sup:s1", .{});
+    f.actor.get(o).role = .orchestrator;
+    const c1 = try f.admit("yw_c1", "yw_o", .{});
+    const c2 = try f.admit("yw_c2", "yw_o", .{});
+
+    // Free the slot temporarily to let `o` spawn and then sleep waiting on its children.
+    try f.send(.{ .pause = .{ .run = busy } });
+    try testing.expectEqual(State.running, f.state(o));
+    try f.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "delegated" } } });
+    try testing.expectEqual(State.sleeping, f.state(o));
+    try f.send(.{ .@"resume" = .{ .run = busy, .text = "hold slot" } });
+    try testing.expectEqual(State.running, f.state(busy));
+
+    // c1 finishes -> wakes `o` into `.queued` (orchestrator slot is held by `busy`).
+    f.actor.get(c1).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = c1, .end = .{ .done = "c1 done" } } });
+    try f.send(.{ .told = .{ .run = c1 } });
+    try testing.expectEqual(State.queued, f.state(o));
+    try testing.expectEqualStrings("[ymir wake] yw_c1 ended", f.actor.get(o).resume_text);
+
+    // Duplicate wake for c1 while `o` is already `.queued` is a no-op (no duplicate text).
+    var dup_out: Effects = .{};
+    try f.actor.wake(o, .{ .subagent_ended = "yw_c1" }, &dup_out);
+    try testing.expectEqual(@as(u32, 0), dup_out.len);
+    try testing.expectEqualStrings("[ymir wake] yw_c1 ended", f.actor.get(o).resume_text);
+
+    // Distinct mail wake while `.queued` is preserved, and a second identical mail is deduplicated.
+    try f.send(.{ .mail = .{ .run = o, .sender = "main" } });
+    try testing.expect(f.has(.{ .persist = o }));
+    try testing.expectEqualStrings(
+        "[ymir wake] yw_c1 ended\n[ymir wake] a message came",
+        f.actor.get(o).resume_text,
+    );
+    try f.send(.{ .mail = .{ .run = o, .sender = "main" } });
+    try testing.expect(!f.has(.{ .persist = o }));
+    try testing.expectEqualStrings(
+        "[ymir wake] yw_c1 ended\n[ymir wake] a message came",
+        f.actor.get(o).resume_text,
+    );
+
+    // Distinct board assignment via `.resume` is kept; duplicate identical assignment is ignored.
+    try f.send(.{ .@"resume" = .{ .run = o, .text = "assign step 4" } });
+    try testing.expect(f.has(.{ .persist = o }));
+    try testing.expect(f.actor.get(o).resume_task);
+    try testing.expectEqualStrings(
+        "[ymir wake] yw_c1 ended\n[ymir wake] a message came\nassign step 4",
+        f.actor.get(o).resume_text,
+    );
+    try f.send(.{ .@"resume" = .{ .run = o, .text = "assign step 4" } });
+    try testing.expect(!f.has(.{ .persist = o }));
+    try testing.expectEqualStrings(
+        "[ymir wake] yw_c1 ended\n[ymir wake] a message came\nassign step 4",
+        f.actor.get(o).resume_text,
+    );
+
+    // c2 finishes while `o` is still `.queued` -> distinct `.children_ended` wake is preserved.
+    f.actor.get(c2).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = c2, .end = .{ .done = "c2 done" } } });
+    try f.send(.{ .told = .{ .run = c2 } });
+    try testing.expectEqualStrings(
+        "[ymir wake] yw_c1 ended\n[ymir wake] a message came\nassign step 4\n" ++
+            "[ymir wake] all your subagents ended",
+        f.actor.get(o).resume_text,
+    );
+
+    // Once `o` spawns and is `.running`, duplicate `wake()` or `.typed_wake` is a safe no-op.
+    try f.send(.{ .pause = .{ .run = busy } });
+    try testing.expectEqual(State.running, f.state(o));
+    var running_out: Effects = .{};
+    try f.actor.wake(o, .children_ended, &running_out);
+    try testing.expectEqual(@as(u32, 0), running_out.len);
+    try testing.expectEqual(State.running, f.state(o));
+    try f.send(.{ .typed_wake = .{
+        .run = o,
+        .text = "[ymir wake] typed",
+        .arg = "{}",
+        .keep_wait = false,
+    } });
+    try testing.expectEqual(State.running, f.state(o));
+
+    // Typed wake while `.sleeping` -> `.queued` deduplicates identical wakes and keeps new ones.
+    try f.send(.{ .turn_ended = .{
+        .run = o,
+        .end = .{ .wait = .{ .kind = .typed, .arg = "{\"k\":1}", .until_ms = f.now_ms + 60_000 } },
+    } });
+    try f.send(.{ .@"resume" = .{ .run = busy, .text = "hold slot again" } });
+    try f.send(.{ .typed_wake = .{
+        .run = o,
+        .text = "[ymir wake] mail #1",
+        .arg = "{\"handled_id\":1}",
+        .keep_wait = true,
+    } });
+    try testing.expectEqual(State.queued, f.state(o));
+    try f.send(.{ .typed_wake = .{
+        .run = o,
+        .text = "[ymir wake] mail #1",
+        .arg = "{\"handled_id\":1}",
+        .keep_wait = true,
+    } });
+    try testing.expect(!f.has(.{ .persist = o }));
+    try f.send(.{ .typed_wake = .{
+        .run = o,
+        .text = "[ymir wake] mail #2",
+        .arg = "{\"handled_id\":2}",
+        .keep_wait = false,
+    } });
+    try testing.expect(f.has(.{ .persist = o }));
+    try testing.expectEqualStrings(
+        "[ymir wake] mail #1\n[ymir wake] mail #2",
+        f.actor.get(o).resume_text,
+    );
+    try testing.expectEqual(@as(i64, 0), f.actor.get(o).wait_until);
+}
+
+test "subagents actor: parked sleeping run clears stale flags and reactivates cleanly" {
+    var f = Fixture.init(.{ .nudge_report = false, .idle_alarm_min = 10 });
+    defer f.deinit();
+
+    const p = try f.admit("yw_parked", "sup:s1", .{});
+    f.actor.entries.items[p].child_history = .some;
+    const started = f.actor.get(p).started_ms;
+    f.now_ms = started + 1_000;
+    try f.send(.{ .activity = .{ .run = p, .tool = false, .activity = .writing } });
+    // Trigger stall before parking.
+    f.now_ms = started + STALL_MS + 2_000;
+    try f.send(.tick);
+    try testing.expect(f.actor.get(p).stalled);
+
+    // Park the run waiting for a message: stale stall/activity flags clear immediately.
+    try f.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .message, .arg = "main", .until_ms = 0 } },
+    } });
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try testing.expect(!f.actor.get(p).stalled);
+    try testing.expectEqual(run_module.Activity.unknown, f.actor.get(p).activity);
+    try testing.expectEqual(@as(i64, 0), f.actor.get(p).tool_since_ms);
+
+    // Long sleep produces no stall_notice and no idle_notice.
+    f.now_ms += 3 * STALL_MS;
+    try f.send(.tick);
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try testing.expect(!f.actor.get(p).stalled);
+    try testing.expect(!f.has(.{ .stall_notice = p }));
+    for (f.out.slice()) |eff| {
+        try testing.expect(eff != .idle_notice);
+    }
+
+    // Mail reactivates cleanly to `.running` with stale `wait_arg` cleared.
+    try f.send(.{ .mail = .{ .run = p, .sender = "main" } });
+    try testing.expectEqual(State.running, f.state(p));
+    try testing.expectEqual(WaitKind.none, f.actor.get(p).wait_kind);
+    try testing.expectEqualStrings("", f.actor.get(p).wait_arg);
+    try testing.expect(!f.actor.get(p).stalled);
+    try testing.expect(f.has(.{ .spawn = p }));
+}
+
+test "subagents actor: progress-aware watchdog spares active progress and live children" {
+    var f = Fixture.init(.{ .nudge_report = false, .idle_alarm_min = 10 });
+    defer f.deinit();
+
+    // (a) Orchestrator delegating multi-wave children stays `.running` without false stall while
+    // children are live, and gets a full STALL_MS window after the last child completes.
+    const o = try f.admit("yw_orch", "sup:s1", .{});
+    f.actor.get(o).role = .orchestrator;
+    f.now_ms = f.actor.get(o).started_ms + 1_000;
+    try f.send(.{ .activity = .{ .run = o, .tool = false } });
+
+    const c1 = try f.admit("yw_wave1", "yw_orch", .{});
+    f.now_ms += 1_000;
+    try f.send(.{ .activity = .{ .run = c1, .tool = true, .name = "bash", .call = "zig build" } });
+
+    // Advance well past STALL_MS while child is live: orchestrator must not be killed or stalled.
+    f.now_ms += 2 * STALL_MS;
+    try f.send(.tick);
+    try testing.expectEqual(State.running, f.state(o));
+    try testing.expect(!f.actor.get(o).stalled);
+    try testing.expect(!f.has(.{ .stall_notice = o }));
+    try testing.expect(!f.has(.{ .kill = o }));
+
+    // Child finishes: parent's heard_ms refreshes, so immediate tick does NOT stall parent.
+    const ended_at = f.now_ms;
+    f.actor.get(c1).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = c1, .end = .{ .done = "wave1 ok" } } });
+    try f.send(.{ .told = .{ .run = c1 } });
+    f.now_ms = ended_at + 1_000;
+    try f.send(.tick);
+    try testing.expectEqual(State.running, f.state(o));
+    try testing.expect(!f.actor.get(o).stalled);
+
+    // If orchestrator then goes silent for > STALL_MS with 0 live children and no tool, it stalls.
+    f.now_ms = ended_at + STALL_MS + 1;
+    try f.send(.tick);
+    try testing.expect(f.actor.get(o).stalled);
+    try testing.expect(f.has(.{ .stall_notice = o }));
+
+    // (b) Subagent in a long tool call with real CPU progress gets neither stall nor idle alarm.
+    const w = try long_run(&f, "yw_build");
+    f.actor.entries.items[w].child_history = .some;
+    const until = f.now_ms + 3 * STALL_MS;
+    try testing.expectEqual(@as(u32, 0), try long_checks_until(&f, w, until, 5));
+    try f.send(.tick);
+    try testing.expectEqual(State.running, f.state(w));
+    try testing.expect(!f.actor.get(w).stalled);
+    for (f.out.slice()) |eff| {
+        if (eff == .idle_notice) try testing.expect(eff.idle_notice.run != w);
+    }
 }

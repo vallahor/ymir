@@ -62,9 +62,9 @@ pub fn from_run(
     plan_summary: ?protocol.SubagentPlanSummary,
     workflow: ?protocol.SubagentWorkflow,
 ) protocol.SubagentInfo {
-    const computed = status_module.status_of(run, .{});
-    const phase = run.phase orelse computed.phase;
-    const reason = if (run.phase != null) run.reason else computed.reason;
+    const resolved = status_module.read(run, .{}).status;
+    const phase = resolved.phase;
+    const reason = resolved.reason;
     const needs_you = run.needs_you();
     const paused = run.state == .sleeping and run.wait_kind == .paused;
 
@@ -721,4 +721,40 @@ test "subagents info: non-workflow run has no workflow field" {
     const subagents = try read_subagents_db(arena, path, null, "s_plain");
     try testing.expectEqual(@as(usize, 1), subagents.len);
     try testing.expectEqual(@as(?protocol.SubagentWorkflow, null), subagents[0].workflow);
+}
+
+test "subagents info: from_run ignores stale phase on parked sleeping and reactivated queued runs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Parked sleeping run with stale running/stalled phase projects as idle/waiting_children.
+    const parked: Run = .{
+        .id = "yw_parked",
+        .parent = "sup:s_1",
+        .state = .sleeping,
+        .wait_kind = .children,
+        .phase = .running,
+        .reason = .stalled,
+    };
+    const parked_info = from_run(arena, &parked, 0, null, null);
+    try testing.expectEqualStrings("sleeping", parked_info.state);
+    try testing.expectEqualStrings("idle", parked_info.phase);
+    try testing.expectEqualStrings("waiting_children", parked_info.reason);
+    try testing.expect(!parked_info.paused);
+    try testing.expectEqualStrings("", parked_info.held_by);
+
+    // Reactivated queued run with stale idle/waiting_message phase projects as queued/resume.
+    const waking: Run = .{
+        .id = "yw_waking",
+        .parent = "sup:s_1",
+        .state = .queued,
+        .attempts = 1,
+        .phase = .idle,
+        .reason = .waiting_message,
+    };
+    const waking_info = from_run(arena, &waking, 0, null, null);
+    try testing.expectEqualStrings("queued", waking_info.state);
+    try testing.expectEqualStrings("queued", waking_info.phase);
+    try testing.expectEqualStrings("resume", waking_info.reason);
 }
