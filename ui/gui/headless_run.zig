@@ -18,6 +18,7 @@ const gui = @import("gui");
 const ymui = @import("ymui");
 const ymir_app = @import("ymir_app");
 const ymir_client = @import("ymir_client");
+const qa_audit = @import("qa_audit");
 
 const headless = gui.headless;
 const agent = gui.headless_agent;
@@ -1779,6 +1780,112 @@ const Runner = struct {
 
     fn rgb_of(color: ymui.clay.Color) [3]u8 {
         return .{ @intFromFloat(color.r), @intFromFloat(color.g), @intFromFloat(color.b) };
+    }
+    const HoverDriver = struct {
+        runner: *Runner,
+
+        pub fn move_and_settle(d: *@This(), position: Point) !void {
+            try d.runner.push(.{ .motion = .{
+                .position = position,
+                .mods = modifiers_of(d.runner.held),
+            } });
+            try d.runner.settle();
+        }
+    };
+
+    fn format_audit_failure(
+        runner: *Runner,
+        verb: []const u8,
+        report: *const qa_audit.AuditReport,
+    ) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(runner.scratch());
+        const w = &out.writer;
+        try w.print("{s}: {d} violation(s) (interactive={d}, hover_swept={d}):", .{
+            verb,
+            report.total_violations,
+            report.interactive_count,
+            report.hover_targets_swept,
+        });
+        for (report.slice()) |*v| {
+            try w.writeAll("\n  - ");
+            try v.write(w);
+        }
+        return out.written();
+    }
+
+    fn audit_frame(runner: *Runner) !void {
+        const report = try qa_audit.audit_frame(
+            runner.gpa,
+            runner.ctx,
+            runner.screen.metrics(),
+            .{},
+        );
+        if (!report.ok()) {
+            return runner.fail(try runner.format_audit_failure("audit-frame", &report));
+        }
+    }
+
+    fn audit_hover_sweep(runner: *Runner, max_targets: u32) !void {
+        var driver: HoverDriver = .{ .runner = runner };
+        const report = try qa_audit.audit_hover_sweep(
+            runner.gpa,
+            runner.ctx,
+            runner.screen.metrics(),
+            &driver,
+            .{ .max_hover_targets = max_targets },
+        );
+        if (!report.ok()) {
+            return runner.fail(try runner.format_audit_failure("audit-hover-sweep", &report));
+        }
+    }
+
+    fn audit_matrix(runner: *Runner, max_targets: u32) !void {
+        const saved_w = runner.width;
+        const saved_h = runner.height;
+        const saved_d = runner.density;
+        const matrix_sizes = [_][2]f32{
+            .{ 800, 600 },
+            .{ 1024, 768 },
+            .{ 1280, 800 },
+            .{ 1440, 900 },
+        };
+        const matrix_densities = [_]f32{ 1, 2 };
+        var driver: HoverDriver = .{ .runner = runner };
+
+        for (matrix_sizes) |sz| {
+            for (matrix_densities) |dens| {
+                try runner.resize(sz[0], sz[1], dens);
+                const frame_rep = try qa_audit.audit_frame(
+                    runner.gpa,
+                    runner.ctx,
+                    runner.screen.metrics(),
+                    .{},
+                );
+                if (!frame_rep.ok()) {
+                    const msg = try runner.scratch().print("audit-matrix {d:.0}x{d:.0}@{d:.0}x", .{
+                        sz[0],
+                        sz[1],
+                        dens,
+                    });
+                    return runner.fail(try runner.format_audit_failure(msg, &frame_rep));
+                }
+                const hover_rep = try qa_audit.audit_hover_sweep(
+                    runner.gpa,
+                    runner.ctx,
+                    runner.screen.metrics(),
+                    &driver,
+                    .{ .max_hover_targets = max_targets },
+                );
+                if (!hover_rep.ok()) {
+                    const msg = try runner.scratch().print(
+                        "audit-matrix hover {d:.0}x{d:.0}@{d:.0}x",
+                        .{ sz[0], sz[1], dens },
+                    );
+                    return runner.fail(try runner.format_audit_failure(msg, &hover_rep));
+                }
+            }
+        }
+        try runner.resize(saved_w, saved_h, saved_d);
     }
 
     // Frames.
@@ -4046,6 +4153,9 @@ const Runner = struct {
                 try runner.settle();
             },
             .mic => |words| runner.mic_result = words,
+            .audit_frame => try runner.audit_frame(),
+            .audit_hover_sweep => |max_targets| try runner.audit_hover_sweep(max_targets),
+            .audit_matrix => |max_targets| try runner.audit_matrix(max_targets),
             .unsupported => |word| {
                 if (word == .@"host-wire" and runner.real == null) {
                     runner.simulated_host_wire = true;

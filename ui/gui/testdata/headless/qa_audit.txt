@@ -1,0 +1,34 @@
+# Model-free deterministic GUI QA audit script.
+# Exercises structural frame auditing, pointer hover sweep, viewport/density matrix,
+# Settings window, and Command Palette without any LLM call.
+
+size 1280 800
+scale 1
+wait "Send a prompt to start"
+audit-frame
+audit-hover-sweep 48
+
+# Sweep 800x600, 1024x768, 1280x800, 1440x900 at densities 1.0 and 2.0.
+audit-matrix 24
+
+# Open Settings, audit Security and General, then close.
+key cmd+,
+wait "Search settings"
+audit-frame
+audit-hover-sweep 32
+click "=Security"
+wait "=Security" #2
+audit-frame
+click "=Close (Esc)"
+wait-gone "Search settings"
+
+# Open Command Palette, audit, then dismiss.
+key cmd+k
+type "settings"
+wait "Actions"
+audit-frame
+audit-hover-sweep 16
+key esc
+wait-gone "Actions"
+
+quit

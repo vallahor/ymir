@@ -438,6 +438,11 @@ pub const CommandKind = enum(u8) {
     @"usage-host",
     @"usage-reply",
     @"expect-usage-meter",
+    scale,
+    @"audit-frame",
+    audit_frame,
+    @"audit-hover-sweep",
+    @"audit-matrix",
     // The reference runner's commands that this GUI does not serve.
     @"stats-reset",
     mem,
@@ -548,6 +553,12 @@ pub const Command = union(enum) {
     usage_host: struct { unix_ms: i64, methods: Span },
     usage_reply: Span,
     expect_usage_meter: struct { used: u8, tick: u8 },
+    /// `audit-frame`: check the current rendered frame for structural layout invariants.
+    audit_frame,
+    /// `audit-hover-sweep [MAX]`: sweep pointer over every visible interactive target.
+    audit_hover_sweep: u32,
+    /// `audit-matrix [MAX_HOVER]`: sweep canonical viewports and densities with frame + hover audit.
+    audit_matrix: u32,
     unsupported: Unsupported,
 };
 
@@ -1052,7 +1063,7 @@ fn decode(
             .width = if (args.len > 0) try number_of(f32, args[0].text) else null,
             .height = if (args.len > 1) try number_of(f32, args[1].text) else null,
         } },
-        .density => .{ .density = try number_of(f32, argument(args, 0)) },
+        .density, .scale => .{ .density = try number_of(f32, argument(args, 0)) },
         .wait => wait: {
             if (args.len > 0 and args[0].quoted) {
                 var timeout_at: usize = 1;
@@ -1306,6 +1317,9 @@ fn decode(
             .used = try number_of(u8, argument(args, 0)),
             .tick = try number_of(u8, argument(args, 1)),
         } },
+        .@"audit-frame", .audit_frame => .audit_frame,
+        .@"audit-hover-sweep" => .{ .audit_hover_sweep = try number_or(u32, args, 0, 96) },
+        .@"audit-matrix" => .{ .audit_matrix = try number_or(u32, args, 0, 48) },
         .@"expect-notdef" => .{ .expect_notdef = try number_or(u32, args, 0, 0) },
         .@"host-build" => .{ .host_build = try script.add_text(gpa, argument(args, 0)) },
         .window => .{
