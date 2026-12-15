@@ -46,6 +46,7 @@ const prices = @import("../spend/prices.zig");
 const usage_ledger = @import("../spend/usage_ledger.zig");
 const settings_layers = @import("../settings/layers.zig");
 const notes_module = @import("../agent/notes.zig");
+const SkillSession = @import("skill_session.zig");
 const thinking_module = @import("../agent/thinking.zig");
 const transcript = @import("../agent/transcript.zig");
 const agent_fold = @import("../agent/fold.zig");
@@ -456,6 +457,8 @@ pub const Config = struct {
     start_refusal: ?[]const u8 = null,
     /// Subagent mail/steer source (spec 3.8 #3: pushed mail becomes a steer).
     notes: ?notes_module.Sources = null,
+    /// Optional session skill tracker flushed after backend tool executions and turns.
+    skills: ?*SkillSession = null,
     /// Bounded wait (ms) for an in-browser ACP sign-in before failing the turn.
     auth_wait_ms: u64 = AcpAdapter.AUTH_WAIT_MS,
     /// Optional pricer for estimating USD cost of backend model calls from `model_price`.
@@ -2085,6 +2088,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                     t.is_error,
                     if (meta) |*m| m else null,
                 );
+                try self.flush_skills_locked();
                 // The next model call starts after this tool result returns to the backend.
                 self.begin_pending_call_locked();
 
@@ -2113,6 +2117,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 if (!c.aborted and c.error_message.len == 0) {
                     self.stats_snapshot.context_tokens = null;
                     if (self.config.codemode_tool) |tool| tool.on_fold();
+                    if (self.config.notes) |src| src.vtable.folded(src.context);
                     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
                     errdefer arena_state.deinit();
                     const a = arena_state.allocator();
@@ -2269,6 +2274,7 @@ fn drain_session_events_locked(self: *BackendDriver) Allocator.Error!bool {
                 } else {
                     self.pending_call.reset(self.gpa);
                 }
+                try self.flush_skills_locked();
                 self.turn_active = false;
                 self.runner_message_open = false;
                 self.stats_snapshot.streaming = false;
@@ -3860,6 +3866,14 @@ fn flush_pending_call_locked(self: *BackendDriver) Allocator.Error!void {
     self.log.record_request(.answer, req_time);
 }
 
+fn flush_skills_locked(self: *BackendDriver) Allocator.Error!void {
+    const skills = self.config.skills orelse return;
+    if (self.log.append_fn == null) return;
+    var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+    defer scratch.deinit();
+    _ = try skills.flush(scratch.allocator(), self.log, self.clock.wall_ms());
+}
+
 fn record_tool_result_log_locked(
     self: *BackendDriver,
     call_id: []const u8,
@@ -4405,4 +4419,175 @@ test "backend_driver: thinking message_delta emits Output.thinking without openi
         std.meta.activeTag(drv.outputs.items[1].output),
     );
     try testing.expectEqualStrings("Done.", drv.outputs.items[2].output.delta);
+}
+
+test "backend_driver: tool_execution_end and agent_settled flush SkillSession to session log" {
+    const testing = std.testing;
+    const SystemClock = @import("../clock.zig").SystemClock;
+    const store = @import("../store/store.zig");
+    const MessageLog = @import("message_log.zig");
+    const skill_catalog = @import("skills.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.md",
+        .data = "---\nname: alpha\n---\nALPHA BODY\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "b.md",
+        .data = "---\nname: beta\n---\nBETA BODY\n",
+    });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path_a = try tmp.dir.realPathFileAlloc(testing.io, "a.md", arena);
+    const path_b = try tmp.dir.realPathFileAlloc(testing.io, "b.md", arena);
+    const entries = [_]skill_catalog.Entry{
+        .{
+            .info = .{ .name = "alpha", .path = path_a, .on = false },
+            .hidden = false,
+            .sub = false,
+        },
+        .{
+            .info = .{ .name = "beta", .path = path_b, .on = false },
+            .hidden = false,
+            .sub = false,
+        },
+    };
+    var refusal: store.Refusal = .{};
+    var session_db = try store.open(.session, ":memory:", .read_write, &refusal);
+    defer session_db.close();
+    var message_log: MessageLog = .{ .db = session_db };
+
+    var skills: SkillSession = .init(testing.allocator, testing.io, &entries);
+    defer skills.deinit();
+
+    var clk: SystemClock = .{ .io = testing.io };
+    var drv = BackendDriver.init(testing.allocator, testing.io, clk.clock(), .{
+        .product = .antigravity,
+        .cwd = "/tmp",
+        .skills = &skills,
+    });
+    defer drv.deinit();
+    drv.set_log(message_log.log());
+    try drv.prepare();
+
+    // Simulate `skill{load="alpha"}` during a codemode tool call -> tool_execution_end flushes it.
+    try testing.expect(!(try skills.call(arena, "{\"load\":\"alpha\"}")).failed);
+    try drv.session.push_event(.{ .tool_execution_end = .{
+        .call_id = "c1",
+        .name = "codemode",
+        .text = "Loaded the alpha skill",
+        .is_error = false,
+    } });
+    try testing.expect(try drv.drain_session_events_locked());
+
+    var restored1: SkillSession = .init(testing.allocator, testing.io, &entries);
+    defer restored1.deinit();
+    try restored1.restore(message_log.log());
+    var list1 = [_]protocol.SkillInfo{
+        .{ .name = "alpha", .path = path_a, .on = false },
+        .{ .name = "beta", .path = path_b, .on = false },
+    };
+    restored1.mark_loaded(&list1);
+    try testing.expect(list1[0].on);
+    try testing.expect(!list1[1].on);
+
+    // Simulate another skill loaded later in the turn -> agent_settled flushes it.
+    try testing.expect(!(try skills.call(arena, "{\"load\":\"beta\"}")).failed);
+    try drv.session.push_event(.{ .agent_settled = .{
+        .stop = .end_turn,
+        .aborted = false,
+    } });
+    try testing.expect(try drv.drain_session_events_locked());
+
+    var restored2: SkillSession = .init(testing.allocator, testing.io, &entries);
+    defer restored2.deinit();
+    try restored2.restore(message_log.log());
+    var list2 = [_]protocol.SkillInfo{
+        .{ .name = "alpha", .path = path_a, .on = false },
+        .{ .name = "beta", .path = path_b, .on = false },
+    };
+    restored2.mark_loaded(&list2);
+    try testing.expect(list2[0].on);
+    try testing.expect(list2[1].on);
+}
+
+test "backend_driver: compaction_end calls notes.folded to reset lesson_hints" {
+    const testing = std.testing;
+    const NoteSources = @import("note_sources.zig");
+    const store = @import("../store/store.zig");
+    const lesson_store = @import("../lessons/store.zig");
+    const lesson_mod = @import("../lessons/lesson.zig");
+    const Hints = @import("../lessons/hints.zig");
+    const FakeClock = @import("../clock.zig").FakeClock;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = "pub fn a() void {}\n" });
+    const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var clock: FakeClock = .{ .wall = 1767323100000 };
+    var s = try lesson_store.open(db, null, testing.io, top, lesson_mod.DEFAULT_DIR, null);
+    const saved = (try lesson_store.write(arena, &s, .{
+        .topic = "render",
+        .title = "Atlas overflow",
+        .symptom = "quokka renderer glyph atlas overflowed beyond texture bounds",
+        .cause = "the atlas never grows",
+        .fix = "grow the atlas",
+        .cites = &.{"src/a.zig"},
+        .set = .initMany(&.{ .topic, .title, .symptom, .cause, .fix, .cites }),
+    }, clock.wall)).saved;
+
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = top },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), db, top),
+    };
+    defer note_sources.deinit();
+    const agent_sources = note_sources.sources();
+    const fail_call: notes_module.Call = .{
+        .name = "bash",
+        .args_json = "{}",
+        .text = "error: quokka renderer glyph atlas overflowed beyond texture\n",
+        .is_error = true,
+    };
+    const want = try Hints.line(arena, saved.id, clock.wall, "Atlas overflow", "grow the atlas");
+    try testing.expectEqualStrings(
+        want,
+        try agent_sources.vtable.lesson(agent_sources.context, arena, fail_call),
+    );
+    // Repeat before compaction is deduped.
+    try testing.expectEqualStrings(
+        "",
+        try agent_sources.vtable.lesson(agent_sources.context, arena, fail_call),
+    );
+
+    var drv = BackendDriver.init(testing.allocator, testing.io, clock.clock(), .{
+        .product = .antigravity,
+        .cwd = top,
+        .notes = agent_sources,
+    });
+    defer drv.deinit();
+    try drv.prepare();
+    try drv.session.push_event(.{ .compaction_end = .{
+        .reason = .manual,
+        .summary = "compacted summary",
+        .tokens_before = 1000,
+        .tokens_after = 200,
+    } });
+    try testing.expect(try drv.drain_session_events_locked());
+
+    // After compaction_end, notes.vtable.folded() reset lesson_hints so the hint resurfaces.
+    try testing.expectEqualStrings(
+        want,
+        try agent_sources.vtable.lesson(agent_sources.context, arena, fail_call),
+    );
 }

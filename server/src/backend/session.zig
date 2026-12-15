@@ -523,6 +523,8 @@ restart_pending: bool = false,
 fresh_next_start: bool = false,
 fold_resetting: bool = false,
 pending_handoff: []u8 = &.{},
+/// First non-summary user goal (or carried `Task (verbatim): ` anchor) preserved across folds.
+session_goal: []u8 = &.{},
 held_prompt: ?OwnedPrompt = null,
 /// On `stream_json`: steers already written to stdin waiting for `result`.
 /// On `acp`: steers queued in Ymir to be piggybacked or flushed after `turn_end`.
@@ -602,6 +604,7 @@ pub fn deinit(self: *Session) void {
     free_slice(self.gpa, &self.session_id);
     free_slice(self.gpa, &self.last_start_error);
     free_slice(self.gpa, &self.pending_handoff);
+    free_slice(self.gpa, &self.session_goal);
     free_slice(self.gpa, &self.active_codemode_id);
     if (self.held_prompt) |*hp| hp.deinit(self.gpa);
     for (self.steer_queue.items) |*s| s.deinit(self.gpa);
@@ -723,7 +726,55 @@ pub fn clear_record(self: *Session) void {
 /// Sets the handoff text to be injected once before the next prompt (skipped for `/usage`).
 pub fn set_pending_handoff(self: *Session, handoff: []const u8) Allocator.Error!void {
     try set_owned(self.gpa, &self.pending_handoff, handoff);
-    if (handoff.len > 0) self.sent_rules_hash = null;
+    if (handoff.len > 0) {
+        self.sent_rules_hash = null;
+        try self.capture_goal_from_handoff(handoff);
+    }
+}
+
+/// Returns the preserved verbatim session goal anchor (empty if none captured yet).
+pub fn goal_anchor(self: *const Session) []const u8 {
+    return self.session_goal;
+}
+
+fn capture_session_goal(self: *Session, arena: Allocator, raw: []const u8) Allocator.Error!void {
+    if (self.session_goal.len > 0) return;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+    if (std.mem.startsWith(u8, trimmed, agent_fold.NOTE_PREFIX)) return;
+    if (std.mem.startsWith(u8, trimmed, "[ymir ")) return;
+    const user_text = agent_fold.strip_leading_skill_tags(trimmed);
+    if (user_text.len == 0) return;
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, user_text, '\n');
+    while (lines.next()) |line| {
+        const clean = std.mem.trim(u8, line, " \t\r");
+        if (clean.len == 0) continue;
+        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.appendSlice(arena, clean);
+        if (out.items.len >= agent_fold.SESSION_GOAL_MAX) break;
+    }
+    if (out.items.len == 0) return;
+    const capped = try agent_fold.clip_text_to_cap(arena, out.items, agent_fold.SESSION_GOAL_MAX);
+    try set_owned(self.gpa, &self.session_goal, capped);
+}
+
+fn capture_goal_from_handoff(self: *Session, handoff: []const u8) Allocator.Error!void {
+    if (self.session_goal.len > 0) return;
+    const anchor_prefix = "Task (verbatim): ";
+    if (std.mem.find(u8, handoff, anchor_prefix)) |at| {
+        const carried = agent_fold.extract_carried_anchor(handoff[at + anchor_prefix.len ..]);
+        if (carried.len > 0) {
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const capped = try agent_fold.clip_text_to_cap(
+                arena_state.allocator(),
+                carried,
+                agent_fold.SESSION_GOAL_MAX,
+            );
+            try set_owned(self.gpa, &self.session_goal, capped);
+        }
+    }
 }
 
 /// Replaces the session's `rules_block` text; on `.every_prompt` wires, the next prompt
@@ -1782,6 +1833,7 @@ fn dispatch_prompt(self: *Session, owned: *const OwnedPrompt) Allocator.Error!vo
     try self.push_event(.{ .message_end = .{ .role = .user, .text = user_plain } });
 
     if (!owned.is_usage_only() and user_plain.len > 0) {
+        try self.capture_session_goal(arena, user_plain);
         try self.append_record_parts(&.{ "User: ", user_plain });
     }
 

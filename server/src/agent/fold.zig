@@ -833,6 +833,11 @@ pub const PLAN_HEAD =
     "Active plan (from planner.db, complete or resolve all open steps before finishing):";
 pub const ACCESS_HEAD = "<access_control>";
 pub const ACCESS_END = "</access_control>";
+pub const SKILLS_HEAD = "<active_skills>";
+pub const SKILLS_END = "</active_skills>";
+pub const RUNTIME_HEAD = "<runtime_state>";
+pub const RUNTIME_END = "</runtime_state>";
+pub const TOUCHED_HEAD = "Files touched before fold:";
 pub const SESSION_GOAL_MAX: usize = 2048;
 /// Removes a prior host-written ledger block (from `LEDGER_HEAD` to the next blank line or end)
 /// so a subsequent fold replaces it with fresh rows from the database.
@@ -846,13 +851,39 @@ pub fn plan_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return section_cut(arena, text, PLAN_HEAD);
 }
 
+/// Removes a prior `Files touched before fold:` block so a subsequent fold replaces it cleanly.
+pub fn touched_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return section_cut(arena, text, TOUCHED_HEAD);
+}
+
 /// Removes a prior `<access_control>...</access_control>` block so a subsequent fold replaces it
 /// with the live TOON access summary (or omits it cleanly when both policy and sandbox are off).
 pub fn access_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    const start = std.mem.find(u8, text, ACCESS_HEAD) orelse return text;
-    const after = text[start + ACCESS_HEAD.len ..];
-    const tail = if (std.mem.find(u8, after, ACCESS_END)) |end|
-        after[end + ACCESS_END.len ..]
+    return tag_block_cut(arena, text, ACCESS_HEAD, ACCESS_END);
+}
+
+/// Removes a prior `<active_skills>...</active_skills>` block so a subsequent CLI backend fold
+/// replaces it with currently active skills (or omits it cleanly when none are active).
+pub fn skills_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return tag_block_cut(arena, text, SKILLS_HEAD, SKILLS_END);
+}
+
+/// Removes a prior `<runtime_state>...</runtime_state>` block so a subsequent fold replaces it
+/// with the live workspace runtime snapshot (or omits it cleanly when empty).
+pub fn runtime_state_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return tag_block_cut(arena, text, RUNTIME_HEAD, RUNTIME_END);
+}
+
+fn tag_block_cut(
+    arena: Allocator,
+    text: []const u8,
+    open_tag: []const u8,
+    close_tag: []const u8,
+) Allocator.Error![]const u8 {
+    const start = std.mem.find(u8, text, open_tag) orelse return text;
+    const after = text[start + open_tag.len ..];
+    const tail = if (std.mem.find(u8, after, close_tag)) |end|
+        after[end + close_tag.len ..]
     else if (std.mem.find(u8, after, "\n\n")) |end|
         after[end..]
     else
@@ -894,18 +925,16 @@ pub fn session_goal_from_messages(
             if (std.mem.startsWith(u8, raw, NOTE_PREFIX)) {
                 const after_prefix = raw[NOTE_PREFIX.len..];
                 if (std.mem.startsWith(u8, after_prefix, ANCHOR_LINE)) {
-                    const after_anchor = after_prefix[ANCHOR_LINE.len..];
-                    const end = std.mem.find(u8, after_anchor, "\n\n") orelse
-                        std.mem.find(u8, after_anchor, "\n## ") orelse
-                        after_anchor.len;
-                    const carried = std.mem.trim(u8, after_anchor[0..end], SPACE);
+                    const carried = extract_carried_anchor(after_prefix[ANCHOR_LINE.len..]);
                     if (carried.len > 0) return clip_text_to_cap(arena, carried, SESSION_GOAL_MAX);
                 }
                 continue;
             }
             if (std.mem.startsWith(u8, raw, "[ymir ")) continue;
+            const user_text = strip_leading_skill_tags(raw);
+            if (user_text.len == 0) continue;
             var out: std.ArrayList(u8) = .empty;
-            var lines = std.mem.splitScalar(u8, raw, '\n');
+            var lines = std.mem.splitScalar(u8, user_text, '\n');
             while (lines.next()) |line| {
                 const trimmed = std.mem.trim(u8, line, " \t\r");
                 if (trimmed.len == 0) continue;
@@ -919,12 +948,45 @@ pub fn session_goal_from_messages(
     return "";
 }
 
+/// Strips any leading `<skill ...>...</skill>` blocks injected ahead of a user prompt.
+pub fn strip_leading_skill_tags(text: []const u8) []const u8 {
+    var rest = std.mem.trim(u8, text, SPACE);
+    while (std.mem.startsWith(u8, rest, "<skill ")) {
+        const close = std.mem.find(u8, rest, "</skill>") orelse return "";
+        rest = std.mem.trim(u8, rest[close + "</skill>".len ..], SPACE);
+    }
+    return rest;
+}
+
+/// Extracts the verbatim goal text following `Task (verbatim): `, stopping at the earliest
+/// section boundary so subsequent folds never absorb summary body or host blocks.
+pub fn extract_carried_anchor(after_anchor: []const u8) []const u8 {
+    var end = after_anchor.len;
+    const markers = [_][]const u8{
+        "\n\n",
+        "\n## ",
+        "\n" ++ ACCESS_HEAD,
+        "\n" ++ SKILLS_HEAD,
+        "\n" ++ RUNTIME_HEAD,
+        "\n" ++ PLAN_HEAD,
+        "\n" ++ LEDGER_HEAD,
+        "\n" ++ TOUCHED_HEAD,
+    };
+    for (markers) |marker| {
+        if (std.mem.find(u8, after_anchor[0..end], marker)) |idx| {
+            if (idx < end) end = idx;
+        }
+    }
+    return std.mem.trim(u8, after_anchor[0..end], SPACE);
+}
+
 pub const Note = struct {
     body: []const u8,
     anchor: []const u8 = "",
     access: []const u8 = "",
     plan: []const u8 = "",
     ledger: []const u8 = "",
+    runtime_state: []const u8 = "",
     scout: []const u8 = "",
     outline: []const u8 = "",
     digest: []const u8 = "",
@@ -978,6 +1040,7 @@ fn render_note_raw(arena: Allocator, note: Note) Allocator.Error![]const u8 {
         note.access,
         note.plan,
         note.ledger,
+        note.runtime_state,
         note.scout,
         note.outline,
         note.digest,
@@ -994,14 +1057,13 @@ fn render_note_raw(arena: Allocator, note: Note) Allocator.Error![]const u8 {
     try output.appendSlice(arena, NOTE_PREFIX ++ ANCHOR_LINE);
     try output.appendSlice(arena, note.anchor);
     if (body.items.len > 0) {
-        const sep = if (std.mem.findScalar(u8, note.anchor, '\n') != null) "\n\n" else "\n";
         var wrote_sep = false;
         var lines = std.mem.splitScalar(u8, body.items, '\n');
         while (lines.next()) |line| {
             if (line.len == 0 and lines.index == null) break;
             if (std.mem.startsWith(u8, std.mem.trim(u8, line, SPACE), ANCHOR_LINE)) continue;
             if (!wrote_sep) {
-                try output.appendSlice(arena, sep);
+                try output.appendSlice(arena, "\n\n");
                 try output.appendSlice(arena, line);
                 wrote_sep = true;
             } else {
@@ -1052,8 +1114,38 @@ pub fn note_text_capped(
         const candidate = try render_note_raw(arena, trimmed);
         if (candidate.len <= max_bytes) return candidate;
     }
+    // Core note (`NOTE_PREFIX`, `anchor`, `body`, `access`, `plan`, `ledger`, `runtime_state`)
+    // exceeds cap.
+    const core_with_runtime = (try render_note_raw(arena, .{
+        .body = "X",
+        .anchor = trimmed.anchor,
+        .access = trimmed.access,
+        .plan = trimmed.plan,
+        .ledger = trimmed.ledger,
+        .runtime_state = trimmed.runtime_state,
+    })).len - 1;
+    if (core_with_runtime < max_bytes) {
+        const clipped_body = try clip_text_to_cap(
+            arena,
+            trimmed.body,
+            max_bytes - core_with_runtime,
+        );
+        return render_note_raw(arena, .{
+            .body = clipped_body,
+            .anchor = trimmed.anchor,
+            .access = trimmed.access,
+            .plan = trimmed.plan,
+            .ledger = trimmed.ledger,
+            .runtime_state = trimmed.runtime_state,
+        });
+    }
 
-    // Core note (`NOTE_PREFIX`, `anchor`, `body`, `access`, `plan`, `ledger`) exceeds cap.
+    if (trimmed.runtime_state.len > 0) {
+        trimmed.runtime_state = "";
+        const candidate = try render_note_raw(arena, trimmed);
+        if (candidate.len <= max_bytes) return candidate;
+    }
+
     const core_overhead = (try render_note_raw(arena, .{
         .body = "X",
         .anchor = trimmed.anchor,
@@ -1623,7 +1715,7 @@ test "fold note puts the anchor first and appends sections in reference order" {
     defer memory.deinit();
     try testing.expectEqualStrings(
         NOTE_PREFIX ++
-            "Task (verbatim): Fix a.\nDone.\n\nscout\n\noutline\n\ndigest\n\nregions",
+            "Task (verbatim): Fix a.\n\nDone.\n\nscout\n\noutline\n\ndigest\n\nregions",
         try note_text(memory.allocator(), .{
             .body = "Done.\n  Task (verbatim): incorrect",
             .anchor = "Fix a.",

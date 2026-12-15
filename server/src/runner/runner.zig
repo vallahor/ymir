@@ -2710,6 +2710,11 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     const turn = id_buffer[0..runner.turn.items.len];
     @memcpy(turn, runner.turn.items);
     runner.turn.clearRetainingCapacity();
+    {
+        var scratch: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer scratch.deinit();
+        try runner.flush_skills(scratch.allocator());
+    }
     runner.last_status = status;
     switch (status) {
         .failed => runner.continuation.invalidate(.Provider_Error),
@@ -8090,13 +8095,24 @@ fn change_skill(
         try runner.reply_kind(id, .invalid_params, result.text);
         return false;
     }
-    if (!runner.busy()) {
-        var message_log: @import("message_log.zig") = .{ .db = runner.writer.db };
-        _ = try skills.flush(arena, message_log.log(), runner.clock.wall_ms());
+    if (!runner.busy() or is_cli_backend(runner.backend)) {
+        try runner.flush_skills(arena);
     }
     return true;
 }
 
+fn is_cli_backend(backend: Backend) bool {
+    return switch (backend) {
+        .@"claude-code", .antigravity, .codex => true,
+        .ymir, .fake => false,
+    };
+}
+
+fn flush_skills(runner: *Runner, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
+    const skills = runner.skills orelse return;
+    var message_log: @import("message_log.zig") = .{ .db = runner.writer.db };
+    _ = try skills.flush(arena, message_log.log(), runner.clock.wall_ms());
+}
 fn turn_interrupt(
     runner: *Runner,
     arena: std.mem.Allocator,

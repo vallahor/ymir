@@ -20,7 +20,12 @@ const subagent_wire = @import("../subagent/wire.zig");
 const backlog = @import("../subagent/backlog.zig");
 const planner = @import("../subagent/planner.zig");
 const FoldController = @import("../backend/fold.zig");
+const agent_fold = @import("../agent/fold.zig");
 const notice = @import("../agent/notice.zig");
+const SkillSession = @import("skill_session.zig");
+const Procs = @import("../harness/procs.zig");
+const run_module = @import("../subagent/run.zig");
+const codemode = @import("../codemode/codemode.zig");
 
 project_hints: project_notes.Source,
 lesson_hints: Hints,
@@ -28,7 +33,14 @@ lesson_hints: Hints,
 subagents: ?Subagents = null,
 /// Null: a session or a consultant, which gets no focus note.
 focus: ?Focus = null,
-
+/// Optional session skill tracker for CLI backend fold survival.
+skills: ?*SkillSession = null,
+/// Optional harness process manager for active background job fold snapshots.
+procs: ?*Procs = null,
+/// Optional codemode session store for persisting live `store()` key names across folds.
+session_store: ?*codemode.SessionStore = null,
+/// Optional workspace directory for compact live git fold snapshots (empty: disabled).
+git_cwd: []const u8 = "",
 /// The focus state of a subagent or a reviewer, and the run's folder its paths are relative to.
 pub const Focus = struct {
     state: FocusState,
@@ -146,6 +158,7 @@ const VTABLE: notes.Sources.VTable = .{
     .fold_anchor = fold_anchor,
     .fold_ledger = fold_ledger,
     .fold_plan = fold_plan,
+    .fold_runtime_state = fold_runtime_state,
     .keeper_backlog = keeper_backlog,
     .folded = folded,
     .plan_work = plan_work,
@@ -439,18 +452,22 @@ fn fold_plan(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
         };
 }
 
-/// Combines preserved goal anchor (when present), active plan snapshot, and open user requests
-/// ledger for external backend fold handoffs.
+/// Combines preserved goal anchor (when present), active plan snapshot, open user requests
+/// ledger, active loaded skills, and live workspace runtime state for external backend fold
+/// handoffs. Emits 0 bytes when all sections are empty.
 fn fold_backend_state(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const owner = from(context);
     const anchor = fold_anchor(context);
     const plan_block = try fold_plan(context, arena);
     const ledger = try fold_ledger(context, arena);
+    const skills_block = if (owner.skills) |sk| try sk.active_fold_block(arena) else "";
+    const runtime_state = try fold_runtime_state(context, arena);
     var out: std.ArrayList(u8) = .empty;
     if (anchor.len > 0) {
         try out.appendSlice(arena, "Task (verbatim): ");
         try out.appendSlice(arena, anchor);
     }
-    for ([_][]const u8{ plan_block, ledger }) |part| {
+    for ([_][]const u8{ plan_block, ledger, skills_block, runtime_state }) |part| {
         if (part.len == 0) continue;
         if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
         try out.appendSlice(arena, part);
@@ -458,6 +475,490 @@ fn fold_backend_state(context: *anyopaque, arena: Allocator) Allocator.Error![]c
     return out.items;
 }
 
+const RUNTIME_STATE_MAX_BYTES: usize = 4096;
+const RUNTIME_RUNS_MAX: usize = 16;
+const RUNTIME_DECISIONS_MAX: usize = 12;
+const RUNTIME_CLAIMS_MAX: usize = 16;
+const RUNTIME_STORE_KEYS_MAX: usize = 32;
+const RUNTIME_GIT_PATHS_MAX: usize = 8;
+const RUNTIME_GIT_TIMEOUT_MS: i64 = 2_000;
+const RUNTIME_GIT_OUTPUT_MAX: usize = 64 * 1024;
+const RUNTIME_FIELD_MAX: usize = 120;
+
+/// Renders a compact, deterministic snapshot of live workspace state (active/unmerged subagents,
+/// worktrees/workflows, recorded decisions, running background processes, held file claims,
+/// populated codemode store keys, and live git status when dirty or off main). Emits 0 bytes when
+/// all subsections are empty.
+fn fold_runtime_state(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const owner = from(context);
+    var body: std.ArrayList(u8) = .empty;
+
+    if (owner.subagents) |*subagents| {
+        try append_runtime_runs(arena, &body, subagents);
+        try append_runtime_decisions(arena, &body, subagents);
+        try append_runtime_claims(arena, &body, subagents);
+    }
+    if (owner.procs) |procs| {
+        try append_runtime_procs(arena, &body, procs);
+    }
+    if (owner.session_store) |session_store| {
+        try append_runtime_store_keys(arena, &body, owner.project_hints.io, session_store);
+    }
+    if (owner.git_cwd.len > 0) {
+        try append_runtime_git(arena, &body, owner.project_hints.io, owner.git_cwd);
+    }
+
+    if (body.items.len == 0) return "";
+
+    const head = agent_fold.RUNTIME_HEAD ++ "\nLive workspace state (at fold time):\n";
+    const tail = "\n" ++ agent_fold.RUNTIME_END;
+    const trimmed = std.mem.trimEnd(u8, body.items, "\n");
+    const max_body = RUNTIME_STATE_MAX_BYTES -| (head.len + tail.len);
+    const bounded = if (trimmed.len <= max_body)
+        trimmed
+    else
+        try agent_fold.clip_text_to_cap(arena, trimmed, max_body);
+    return std.mem.concat(arena, u8, &.{ head, bounded, tail });
+}
+
+const RunDataSummary = struct {
+    worktree: bool = false,
+    wt_branch: []const u8 = "",
+    wt_path: []const u8 = "",
+    cleanup: run_module.Cleanup = .none,
+    role: []const u8 = "",
+    workflow_name: []const u8 = "",
+};
+
+fn append_runtime_runs(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    subagents: *const Subagents,
+) Allocator.Error!void {
+    const me = subagents.push.me;
+    const session = if (std.mem.startsWith(u8, me, SESSION_PREFIX))
+        me[SESSION_PREFIX.len..]
+    else
+        me;
+    var stmt = subagents.db.prepare(
+        "SELECT id, name, state, data FROM run " ++
+            "WHERE (parent = ?1 OR session = ?2 OR orchestrator = ?2) " ++
+            "AND state IN ('queued','running','sleeping','done') " ++
+            "ORDER BY created DESC LIMIT 64",
+    ) catch return;
+    defer stmt.finalize();
+    stmt.bind_text(1, me) catch return;
+    stmt.bind_text(2, session) catch return;
+
+    var count: usize = 0;
+    while (count < RUNTIME_RUNS_MAX and (stmt.step() catch false)) {
+        const id = stmt.column_text(0);
+        if (id.len == 0 or std.mem.eql(u8, id, me)) continue;
+        const name = stmt.column_text(1);
+        const state = stmt.column_text(2);
+        const data_raw = stmt.column_text(3);
+
+        const parsed = if (data_raw.len > 0)
+            std.json.parseFromSliceLeaky(RunDataSummary, arena, data_raw, .{
+                .ignore_unknown_fields = true,
+            }) catch RunDataSummary{}
+        else
+            RunDataSummary{};
+
+        const run_state = std.meta.stringToEnum(run_module.State, state) orelse continue;
+        const is_live = run_state.live();
+        const cleanup_open = switch (parsed.cleanup) {
+            .done, .deleted => false,
+            .none, .waiting, .approved, .asked => true,
+        };
+        const is_unmerged_done = run_state == .done and
+            parsed.worktree and
+            parsed.wt_branch.len > 0 and
+            cleanup_open;
+        if (!is_live and !is_unmerged_done) continue;
+
+        if (count == 0) {
+            if (out.items.len > 0) try out.append(arena, '\n');
+            try out.appendSlice(arena, "Subagents / worktrees:\n");
+        }
+        try out.print(arena, "- {s}", .{id});
+        const label = if (name.len > 0) name else parsed.workflow_name;
+        if (label.len > 0) try out.print(arena, " ({s})", .{compact_inline(label, 48)});
+        try out.print(arena, " [{t}]", .{run_state});
+        const parsed_role = std.meta.stringToEnum(run_module.Role, parsed.role);
+        if (parsed_role == .workflow) try out.appendSlice(arena, " [workflow]");
+        if (parsed.wt_branch.len > 0) {
+            try out.print(arena, " branch={s}", .{compact_inline(parsed.wt_branch, 64)});
+        }
+        if (parsed.wt_path.len > 0) {
+            try out.print(arena, " wt={s}", .{compact_inline(parsed.wt_path, 96)});
+        }
+        try out.append(arena, '\n');
+        count += 1;
+    }
+}
+
+fn append_runtime_decisions(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    subagents: *const Subagents,
+) Allocator.Error!void {
+    const me = subagents.push.me;
+    const is_session = std.mem.startsWith(u8, me, SESSION_PREFIX);
+    const session = if (is_session) me[SESSION_PREFIX.len..] else me;
+
+    var count: usize = 0;
+
+    // 1. Planner decisions (planner.db).
+    const planner_sql = if (is_session)
+        "SELECT d.id, d.plan, d.n, d.what, d.why, d.result " ++
+            "FROM decision d JOIN plan p ON p.id = d.plan " ++
+            "WHERE p.session = ?1 ORDER BY d.updated DESC, d.id DESC LIMIT 12"
+    else
+        "SELECT d.id, d.plan, d.n, d.what, d.why, d.result " ++
+            "FROM decision d WHERE d.author = ?1 ORDER BY d.updated DESC, d.id DESC LIMIT 12";
+    if (subagents.planner_db.prepare(planner_sql)) |stmt_val| {
+        var stmt = stmt_val;
+        defer stmt.finalize();
+        if (stmt.bind_text(1, if (is_session) session else me)) |_| {
+            while (count < RUNTIME_DECISIONS_MAX and (stmt.step() catch false)) {
+                if (count == 0) {
+                    if (out.items.len > 0) try out.append(arena, '\n');
+                    try out.appendSlice(arena, "Decisions:\n");
+                }
+                const id = stmt.column_int(0);
+                const plan_id = stmt.column_int(1);
+                const step_n = stmt.column_int(2);
+                const what = compact_inline(stmt.column_text(3), RUNTIME_FIELD_MAX);
+                const why = compact_inline(stmt.column_text(4), RUNTIME_FIELD_MAX);
+                const res = compact_inline(stmt.column_text(5), 80);
+                try out.print(arena, "- D{d} (plan {d}", .{ id, plan_id });
+                if (step_n > 0) try out.print(arena, " step {d}", .{step_n});
+                try out.print(arena, "): {s}", .{what});
+                if (why.len > 0) try out.print(arena, " — {s}", .{why});
+                if (res.len > 0) try out.print(arena, " => {s}", .{res});
+                try out.append(arena, '\n');
+                count += 1;
+            }
+        } else |_| {}
+    } else |_| {}
+
+    // 2. Project session decisions (project.db).
+    if (count < RUNTIME_DECISIONS_MAX) {
+        if (subagents.db.prepare(
+            "SELECT key, question, answer FROM decision " ++
+                "WHERE session = ?1 ORDER BY id DESC LIMIT 12",
+        )) |stmt_val| {
+            var stmt = stmt_val;
+            defer stmt.finalize();
+            if (stmt.bind_text(1, session)) |_| {
+                while (count < RUNTIME_DECISIONS_MAX and (stmt.step() catch false)) {
+                    if (count == 0) {
+                        if (out.items.len > 0) try out.append(arena, '\n');
+                        try out.appendSlice(arena, "Decisions:\n");
+                    }
+                    const key = compact_inline(stmt.column_text(0), 48);
+                    const question = compact_inline(stmt.column_text(1), RUNTIME_FIELD_MAX);
+                    const answer = compact_inline(stmt.column_text(2), RUNTIME_FIELD_MAX);
+                    if (key.len > 0) {
+                        try out.print(arena, "- [{s}] {s} -> {s}\n", .{ key, question, answer });
+                    } else {
+                        try out.print(arena, "- {s} -> {s}\n", .{ question, answer });
+                    }
+                    count += 1;
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+}
+
+fn append_runtime_claims(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    subagents: *const Subagents,
+) Allocator.Error!void {
+    const me = subagents.push.me;
+    const session = if (std.mem.startsWith(u8, me, SESSION_PREFIX))
+        me[SESSION_PREFIX.len..]
+    else
+        me;
+
+    var seen: std.ArrayList([]const u8) = .empty;
+    var count: usize = 0;
+
+    // 1. Live kv `bus` holds (primary claim store).
+    if (subagent_db.bus_load(subagents.db, arena)) |bus| {
+        for (bus.holds.items) |hold| {
+            if (count >= RUNTIME_CLAIMS_MAX) break;
+            if (!std.mem.eql(u8, hold.who, me) and !std.mem.eql(u8, hold.who, session)) continue;
+            if (contains_str(seen.items, hold.pattern)) continue;
+            try seen.append(arena, hold.pattern);
+            if (count == 0) {
+                if (out.items.len > 0) try out.append(arena, '\n');
+                try out.appendSlice(arena, "File claims:\n");
+            }
+            try out.print(arena, "- {s}\n", .{compact_inline(hold.pattern, RUNTIME_FIELD_MAX)});
+            count += 1;
+        }
+    } else |_| {}
+
+    // 2. SQL `claim` table rows (when populated directly).
+    if (count < RUNTIME_CLAIMS_MAX) {
+        if (subagents.db.prepare(
+            "SELECT pattern, note FROM claim " ++
+                "WHERE owner = ?1 OR owner = ?2 ORDER BY at DESC LIMIT 16",
+        )) |stmt_val| {
+            var stmt = stmt_val;
+            defer stmt.finalize();
+            if (stmt.bind_text(1, me)) |_| {
+                if (stmt.bind_text(2, session)) |_| {
+                    while (count < RUNTIME_CLAIMS_MAX and (stmt.step() catch false)) {
+                        const pattern = try arena.dupe(u8, stmt.column_text(0));
+                        if (pattern.len == 0 or contains_str(seen.items, pattern)) continue;
+                        try seen.append(arena, pattern);
+                        const note = compact_inline(stmt.column_text(1), 80);
+                        if (count == 0) {
+                            if (out.items.len > 0) try out.append(arena, '\n');
+                            try out.appendSlice(arena, "File claims:\n");
+                        }
+                        if (note.len > 0) {
+                            try out.print(arena, "- {s} ({s})\n", .{
+                                compact_inline(pattern, RUNTIME_FIELD_MAX),
+                                note,
+                            });
+                        } else {
+                            try out.print(arena, "- {s}\n", .{
+                                compact_inline(pattern, RUNTIME_FIELD_MAX),
+                            });
+                        }
+                        count += 1;
+                    }
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+    }
+}
+
+fn append_runtime_store_keys(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    io: std.Io,
+    session_store: *codemode.SessionStore,
+) Allocator.Error!void {
+    var keys: std.ArrayList([]const u8) = .empty;
+    {
+        session_store.mutex.lockUncancelable(io);
+        defer session_store.mutex.unlock(io);
+        if (session_store.values.count() == 0) return;
+        var it = session_store.values.keyIterator();
+        while (it.next()) |key_ptr| {
+            const key = std.mem.trim(u8, key_ptr.*, " \t\r\n");
+            if (key.len == 0) continue;
+            try keys.append(arena, try arena.dupe(u8, key));
+        }
+    }
+    if (keys.items.len == 0) return;
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn less_than(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less_than);
+    if (out.items.len > 0) try out.append(arena, '\n');
+    try out.appendSlice(arena, "Store keys: ");
+    const shown = @min(keys.items.len, RUNTIME_STORE_KEYS_MAX);
+    for (keys.items[0..shown], 0..) |key, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, compact_inline(key, RUNTIME_FIELD_MAX));
+    }
+    if (keys.items.len > shown) {
+        try out.print(arena, " (+{d} more)", .{keys.items.len - shown});
+    }
+    try out.append(arena, '\n');
+}
+
+const RunningJob = struct {
+    number: u32,
+    pid: i32,
+    cmd: []const u8,
+};
+
+fn append_runtime_procs(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    procs: *Procs,
+) Allocator.Error!void {
+    var jobs: std.ArrayList(RunningJob) = .empty;
+    {
+        procs.mutex.lockUncancelable(procs.io);
+        defer procs.mutex.unlock(procs.io);
+        for (&procs.slots) |*slot| {
+            if (!slot.job) continue;
+            switch (slot.phase) {
+                .start_pending, .command_pending, .running => {
+                    const raw_cmd = if (slot.command_start <= slot.command.items.len)
+                        slot.command.items[slot.command_start..]
+                    else
+                        slot.command.items;
+                    try jobs.append(arena, .{
+                        .number = slot.job_number,
+                        .pid = slot.pid.load(.acquire),
+                        .cmd = try arena.dupe(u8, compact_inline(raw_cmd, RUNTIME_FIELD_MAX)),
+                    });
+                },
+                .free, .warming, .warm, .ended, .releasing => {},
+            }
+        }
+    }
+    if (jobs.items.len == 0) return;
+
+    std.mem.sort(RunningJob, jobs.items, {}, struct {
+        fn less_than(_: void, a: RunningJob, b: RunningJob) bool {
+            return a.number < b.number;
+        }
+    }.less_than);
+
+    if (out.items.len > 0) try out.append(arena, '\n');
+    try out.appendSlice(arena, "Background processes:\n");
+    for (jobs.items) |job| {
+        try out.print(arena, "- job #{d}", .{job.number});
+        if (job.pid > 1) try out.print(arena, " (pid {d})", .{job.pid});
+        if (job.cmd.len > 0) try out.print(arena, ": {s}", .{job.cmd});
+        try out.append(arena, '\n');
+    }
+}
+
+fn append_runtime_git(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    io: std.Io,
+    cwd: []const u8,
+) Allocator.Error!void {
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(RUNTIME_GIT_TIMEOUT_MS),
+        .clock = .awake,
+    } };
+    const res = std.process.run(arena, io, .{
+        .argv = &.{
+            "git",
+            "-C",
+            cwd,
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=normal",
+        },
+        .stdout_limit = .limited(RUNTIME_GIT_OUTPUT_MAX),
+        .stderr_limit = .limited(4096),
+        .timeout = timeout.toDeadline(io),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => {
+            io.recancel();
+            return;
+        },
+        else => return,
+    };
+    if (!res.term.success()) return;
+
+    var branch: []const u8 = "";
+    var short_sha: []const u8 = "";
+    var dirty_count: usize = 0;
+    var dirty_paths: std.ArrayList([]const u8) = .empty;
+
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "# branch.head ")) {
+            branch = std.mem.trim(u8, line["# branch.head ".len..], " \t");
+        } else if (std.mem.startsWith(u8, line, "# branch.oid ")) {
+            const oid = std.mem.trim(u8, line["# branch.oid ".len..], " \t");
+            if (!std.mem.eql(u8, oid, "(initial)")) {
+                short_sha = oid[0..@min(oid.len, 7)];
+            }
+        } else if (line[0] == '1' or line[0] == '2' or line[0] == 'u' or line[0] == '?') {
+            dirty_count += 1;
+            if (dirty_paths.items.len < RUNTIME_GIT_PATHS_MAX) {
+                if (porcelain_v2_path(line)) |path| {
+                    try dirty_paths.append(arena, compact_inline(path, 80));
+                }
+            }
+        }
+    }
+
+    const on_main = std.mem.eql(u8, branch, "main") or std.mem.eql(u8, branch, "master");
+    if (dirty_count == 0 and (branch.len == 0 or on_main)) return;
+
+    if (out.items.len > 0) try out.append(arena, '\n');
+    try out.appendSlice(arena, "Git: ");
+    if (branch.len > 0) {
+        try out.appendSlice(arena, branch);
+    } else {
+        try out.appendSlice(arena, "HEAD");
+    }
+    if (short_sha.len > 0) try out.print(arena, " @ {s}", .{short_sha});
+    if (dirty_count > 0) {
+        try out.print(arena, " ({d} dirty", .{dirty_count});
+        if (dirty_paths.items.len > 0) {
+            try out.appendSlice(arena, ": ");
+            for (dirty_paths.items, 0..) |path, idx| {
+                if (idx > 0) try out.appendSlice(arena, ", ");
+                try out.appendSlice(arena, path);
+            }
+            if (dirty_count > dirty_paths.items.len) {
+                try out.print(arena, ", +{d} more", .{dirty_count - dirty_paths.items.len});
+            }
+        }
+        try out.append(arena, ')');
+    } else {
+        try out.appendSlice(arena, " (clean)");
+    }
+    try out.append(arena, '\n');
+}
+
+fn porcelain_v2_path(line: []const u8) ?[]const u8 {
+    if (line.len < 3) return null;
+    if (line[0] == '?') return std.mem.trim(u8, line[2..], " \t");
+    // Format: `1 XY sub mH mI mW hH hI <path>` (8 space-separated fields before path)
+    // `2 XY sub mH mI mW hH hI Xscore <path>\t<origPath>` (9 fields before path)
+    // `u XY sub m1 m2 m3 mW h1 h2 h3 <path>` (10 fields before path)
+    const skip: usize = switch (line[0]) {
+        '1' => 8,
+        '2' => 9,
+        'u' => 10,
+        else => return null,
+    };
+    var spaces: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == ' ') {
+            spaces += 1;
+            if (spaces == skip) {
+                const rest = line[i + 1 ..];
+                if (line[0] == '2') {
+                    if (std.mem.findScalar(u8, rest, '\t')) |tab| return rest[0..tab];
+                }
+                return rest;
+            }
+        }
+    }
+    return null;
+}
+
+fn compact_inline(raw: []const u8, max_bytes: usize) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const first_line = if (std.mem.findAny(u8, trimmed, "\r\n")) |nl|
+        std.mem.trimEnd(u8, trimmed[0..nl], " \t")
+    else
+        trimmed;
+    if (first_line.len <= max_bytes) return first_line;
+    return first_line[0..agent_fold.utf8_floor(first_line, max_bytes)];
+}
+
+fn contains_str(list: []const []const u8, value: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, value)) return true;
+    return false;
+}
 fn keeper_backlog(context: *anyopaque) ?notes.KeeperBacklog {
     const subagents = if (from(context).subagents) |*subagents| subagents else return null;
     if (subagents.backlog_project.len == 0) return null;
@@ -935,4 +1436,188 @@ test "note sources: fold_plan and backend ledger_source surface active plan and 
     try testing.expect(std.mem.find(u8, child_plan, "1. Step one") != null);
     try testing.expect(std.mem.find(u8, child_plan, "all tests pass") != null);
     try testing.expect(std.mem.find(u8, child_plan, "2. Step two") == null);
+}
+
+test "note sources: fold_runtime_state emits 0 bytes when empty and captures live workspace state" {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner_db.close();
+    var clock: FakeClock = .{ .wall = 10_000 };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Empty NoteSources (including empty SessionStore) emits 0 bytes.
+    var empty_store: codemode.SessionStore = .{};
+    defer empty_store.deinit(testing.allocator);
+    var empty_ns: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = "/nowhere" },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
+        .subagents = .init(
+            testing.allocator,
+            testing.io,
+            clock.clock(),
+            db,
+            planner_db,
+            "sup:s_rt",
+        ),
+        .session_store = &empty_store,
+    };
+    defer empty_ns.deinit();
+    const empty_src = empty_ns.sources();
+    try testing.expectEqualStrings(
+        "",
+        try empty_src.vtable.fold_runtime_state(empty_src.context, arena),
+    );
+    const empty_ls = empty_ns.ledger_source();
+    try testing.expectEqualStrings("", try empty_ls.read_fn(empty_ls.context, arena));
+    // 2. Seed live/unmerged runs, decisions, claims, skill, job, and dirty git repo.
+    try db.exec(
+        "INSERT INTO run (id, parent, name, state, created, ended, data, session, orchestrator)" ++
+            " VALUES ('yw_live', 'sup:s_rt', 'lane-live', 'running', 100, 0, " ++
+            "'{\"worktree\":true,\"wt_branch\":\"ymir/yw_live\",\"wt_path\":\"/wt/live\"}'," ++
+            " 's_rt', 's_rt')," ++
+            "('yw_unmerged', 'sup:s_rt', 'lane-done', 'done', 90, 95, " ++
+            "'{\"worktree\":true,\"wt_branch\":\"ymir/yw_unmerged\",\"cleanup\":\"waiting\"}'," ++
+            " 's_rt', 's_rt')," ++
+            "('yw_clean', 'sup:s_rt', 'lane-merged', 'done', 80, 85, " ++
+            "'{\"worktree\":true,\"wt_branch\":\"ymir/yw_clean\",\"cleanup\":\"done\"}'," ++
+            " 's_rt', 's_rt')," ++
+            "('yw_plain', 'sup:s_rt', 'lane-plain', 'done', 70, 75, '{\"worktree\":false}'," ++
+            " 's_rt', 's_rt');",
+    );
+    try db.exec(
+        "INSERT INTO decision (at, session, key, question, answer) VALUES " ++
+            "(100, 's_rt', 'cache', 'Where to store fold blocks?', 'In message 0 only');",
+    );
+    try db.exec(
+        "INSERT INTO claim (owner, pattern, at, note) VALUES " ++
+            "('sup:s_rt', 'server/src/agent/fold.zig', 100, 'fold work');",
+    );
+    const plan_id = (try planner.create(planner_db, "/proj", "s_rt", "Fold plan", "", &.{
+        .{ .title = "Implement" },
+    }, 100)).ok;
+    _ = try planner.decide(planner_db, plan_id, .{
+        .n = 1,
+        .what = "Use tags",
+        .why = "Clean re-fold cut",
+        .evidence = "Tests",
+        .author = "sup:s_rt",
+    }, 101);
+
+    // Seed a temp skill + active SkillSession.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "SKILL.md",
+        .data = "---\nname: zig-lang\n---\nUse Zig 0.17.\n",
+    });
+    const skill_path = try tmp.dir.realPathFileAlloc(testing.io, "SKILL.md", arena);
+    const skill_mod = @import("skills.zig");
+    const skill_entries = [_]skill_mod.Entry{
+        .{
+            .info = .{ .name = "zig-lang", .path = skill_path, .on = false },
+            .hidden = false,
+            .sub = false,
+        },
+    };
+    var skill_sess: SkillSession = .init(testing.allocator, testing.io, &skill_entries);
+    defer skill_sess.deinit();
+    try testing.expect(!(try skill_sess.call(arena, "{\"load\":\"zig-lang\"}")).failed);
+
+    // Seed a temp git repo on a feature branch with one dirty file.
+    try tmp.dir.createDirPath(testing.io, "repo");
+    const repo_path = try tmp.dir.realPathFileAlloc(testing.io, "repo", arena);
+    const git_exec = @import("../subagent/git_exec.zig");
+    _ = try git_exec.git(arena, testing.io, repo_path, &.{ "init", "-b", "feat/fold-test" });
+    _ = try git_exec.git(
+        arena,
+        testing.io,
+        repo_path,
+        &.{ "config", "user.email", "t@example.com" },
+    );
+    _ = try git_exec.git(arena, testing.io, repo_path, &.{ "config", "user.name", "Test" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/init.txt", .data = "hi\n" });
+    _ = try git_exec.git(arena, testing.io, repo_path, &.{ "add", "init.txt" });
+    _ = try git_exec.git(arena, testing.io, repo_path, &.{ "commit", "-m", "init" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/dirty.zig", .data = "const x = 1;\n" });
+
+    // Seed a running background job (and an ended job that must be excluded) in Procs.
+    var procs: Procs = undefined;
+    procs.io = testing.io;
+    procs.mutex = .init;
+    for (&procs.slots) |*slot| slot.* = .{};
+    procs.slots[0].job = true;
+    procs.slots[0].phase = .running;
+    procs.slots[0].job_number = 1;
+    procs.slots[0].pid = .init(4242);
+    try procs.slots[0].command.appendSlice(arena, "sleep 30");
+    procs.slots[1].job = true;
+    procs.slots[1].phase = .ended;
+    procs.slots[1].job_number = 2;
+    try procs.slots[1].command.appendSlice(arena, "echo done");
+
+    var live_store: codemode.SessionStore = .{};
+    defer live_store.deinit(testing.allocator);
+    for ([_][]const u8{ "zeta", "alpha", "mid" }) |k| {
+        try live_store.values.put(
+            testing.allocator,
+            try testing.allocator.dupe(u8, k),
+            try testing.allocator.dupe(u8, "\"v\""),
+        );
+    }
+
+    var live_ns: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = repo_path },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, repo_path),
+        .subagents = .init(
+            testing.allocator,
+            testing.io,
+            clock.clock(),
+            db,
+            planner_db,
+            "sup:s_rt",
+        ),
+        .skills = &skill_sess,
+        .procs = &procs,
+        .session_store = &live_store,
+        .git_cwd = repo_path,
+    };
+    defer live_ns.deinit();
+    const live_src = live_ns.sources();
+    const rt = try live_src.vtable.fold_runtime_state(live_src.context, arena);
+    try testing.expect(std.mem.startsWith(u8, rt, agent_fold.RUNTIME_HEAD));
+    try testing.expect(std.mem.endsWith(u8, rt, agent_fold.RUNTIME_END));
+    try testing.expect(
+        std.mem.find(u8, rt, "yw_live (lane-live) [running] branch=ymir/yw_live") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, rt, "yw_unmerged (lane-done) [done] branch=ymir/yw_unmerged") != null,
+    );
+    try testing.expect(std.mem.find(u8, rt, "yw_clean") == null);
+    try testing.expect(std.mem.find(u8, rt, "yw_plain") == null);
+    try testing.expect(std.mem.find(u8, rt, "Use tags") != null);
+    try testing.expect(
+        std.mem.find(u8, rt, "[cache] Where to store fold blocks? -> In message 0 only") != null,
+    );
+    try testing.expect(std.mem.find(u8, rt, "server/src/agent/fold.zig (fold work)") != null);
+    try testing.expect(std.mem.find(u8, rt, "job #1") != null);
+    try testing.expect(std.mem.find(u8, rt, "sleep 30") != null);
+    try testing.expect(std.mem.find(u8, rt, "Store keys: alpha, mid, zeta") != null);
+    try testing.expect(std.mem.find(u8, rt, "Git: feat/fold-test @ ") != null);
+    try testing.expect(std.mem.find(u8, rt, "1 dirty: dirty.zig") != null);
+
+    // Backend ledger_source includes both active skills and runtime state.
+    const live_ls = live_ns.ledger_source();
+    const backend_state = try live_ls.read_fn(live_ls.context, arena);
+    try testing.expect(std.mem.find(u8, backend_state, "Active loaded skills: zig-lang") != null);
+    try testing.expect(std.mem.find(u8, backend_state, "Use Zig 0.17.") != null);
+    try testing.expect(std.mem.find(u8, backend_state, agent_fold.RUNTIME_HEAD) != null);
+
+    // runtime_state_cut strips the block cleanly for deduplication on repeated folds.
+    const stripped = try agent_fold.runtime_state_cut(arena, backend_state);
+    try testing.expect(std.mem.find(u8, stripped, agent_fold.RUNTIME_HEAD) == null);
+    try testing.expect(std.mem.find(u8, stripped, "Active loaded skills: zig-lang") != null);
 }
