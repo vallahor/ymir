@@ -3381,7 +3381,12 @@ test "runner: open tools: start, status, end and the turn end; each line after i
         .{ .thinking = "plan" },
         .{ .tool_start = .{ .call_id = "c1", .name = "read", .args = "{}" } },
         .{ .tool_start = .{ .call_id = "c2", .name = "read", .args = "{}" } },
-        .{ .tool_start = .{ .call_id = "c3", .name = "read", .args = "{}", .opens_message = true } },
+        .{ .tool_start = .{
+            .call_id = "c3",
+            .name = "read",
+            .args = "{}",
+            .opens_message = true,
+        } },
         .{ .tool_status = .{ .call_id = "c2", .text = "half" } },
         .{ .tool_end = .{ .call_id = "c2", .output = "two", .closes_message = true } },
         // A second start of an open call id ends the older item first.
