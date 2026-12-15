@@ -3594,7 +3594,11 @@ test "unified_grep: the read gate hides denied folders, .env and hide trees from
         .on = true,
     }, .{ .context = &deny_context, .allows_fn = DenyDirs.allows });
     const Gate = struct {
-        fn allows(context: *const anyopaque, scratch: Allocator, path: []const u8) Allocator.Error!bool {
+        fn allows(
+            context: *const anyopaque,
+            scratch: Allocator,
+            path: []const u8,
+        ) Allocator.Error!bool {
             const read_filter: *const capability.ReadFilter = @ptrCast(@alignCast(context));
             return read_filter.allows(scratch, path);
         }
@@ -3604,7 +3608,8 @@ test "unified_grep: the read gate hides denied folders, .env and hide trees from
         .root_path = root_abs,
         .allows_read = .{ .context = &filter, .allows_fn = Gate.allows },
     };
-    const kept = try execute(arena, &gated, try parse_request_json(arena, "{\"pattern\":\"TOKEN\"}"));
+    const request = try parse_request_json(arena, "{\"pattern\":\"TOKEN\"}");
+    const kept = try execute(arena, &gated, request);
     try testing.expectEqual(@as(usize, 1), kept.unique_paths.len);
     try testing.expectEqualStrings("src/a.txt", kept.unique_paths[0]);
     // A direct path to a denied file finds nothing either.

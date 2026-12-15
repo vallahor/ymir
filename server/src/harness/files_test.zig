@@ -4439,4 +4439,12 @@ test "bound write: a required bound mode refuses a write and an edit with no bou
         false,
     );
     try testing.expect(!allowed.failed);
+    const edit_allowed = try edit(
+        arena,
+        &ctx,
+        Args.parse(arena, "{\"path\":\"kept.txt\",\"old\":\"old\",\"new\":\"new\"}"),
+        false,
+    );
+    try testing.expect(!edit_allowed.failed);
+    try testing.expectEqualStrings("new\n", try tmp.dir.readFile(io, "kept.txt", &buf));
 }

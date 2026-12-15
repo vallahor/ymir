@@ -177,7 +177,11 @@ pub const ReadFilter = struct {
 
     /// Whether a search may read the absolute path `abs`: no `.env*` file, no hidden tree, no
     /// floor secret, and the policy's read rules.
-    pub fn allows(filter: *const ReadFilter, arena: Allocator, abs: []const u8) Allocator.Error!bool {
+    pub fn allows(
+        filter: *const ReadFilter,
+        arena: Allocator,
+        abs: []const u8,
+    ) Allocator.Error!bool {
         if (policy_rules.env_file(abs)) return false;
         for (filter.hide_roots) |root| {
             if (SandboxProfile.in_tree(abs, root)) return false;
