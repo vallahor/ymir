@@ -4,6 +4,7 @@ const testing = std.testing;
 const sqlite = @import("../store/sqlite.zig");
 const Query = @import("../subagent/query.zig");
 const backlog = @import("../subagent/backlog.zig");
+const db_module = @import("../subagent/db.zig");
 const db_read = @import("db_read.zig");
 const query_sql = @import("query_sql.zig");
 const query_session = @import("query_session.zig");
@@ -304,8 +305,9 @@ test "query_sql: db= on the state ymir.db gives the rows that db{} gives" {
     );
     try testing.expect(refused.failed);
     try testing.expectEqualStrings(
-        "Error: query: not a readable SQLite file; db{} reads name=\"project\", \"planner\", " ++
-            "\"ymir\", \"session\", a session or run id, or a .db file in this checkout\n" ++
+        "Error: query: not a readable SQLite file; query{db=...} reads db=\"project\", " ++
+            "\"planner\", \"ymir\", \"session\", a session or run id, or a .db file in this " ++
+            "checkout\n" ++
             "Next step: query{db=\"ymir\", from=\"kv\", limit=20}",
         refused.text,
     );
@@ -1563,7 +1565,7 @@ test "query_sql: admission_refusal gives accurate non-repeating Next step" {
         try testing.expect(std.mem.find(u8, next_tail, "Next step:") == null);
         try testing.expect(std.mem.find(u8, next_tail, bad) == null);
         try testing.expect(
-            std.mem.find(u8, next_tail, "db{name=\"project\", schema=true}") != null,
+            std.mem.find(u8, next_tail, "query{db=\"project\", schema=true}") != null,
         );
     }
 
@@ -1729,4 +1731,134 @@ test "query_sql: sqlite_master catalog and error prompts preserve db and list sc
         try testing.expect(res.failed);
         try testing.expect(std.mem.find(u8, res.text, "columns: id, seq, kind, data") != null);
     }
+}
+
+test "query_sql: handoffs gives the filed handoff; full=true gives the whole body" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const filler: [9000]u8 = @splat('x');
+    const body = "the summary line\n\nfindings:\n- one\n" ++ filler ++ "\nthe last line";
+    try db_module.handoff_put(f.project, .{
+        .run = "yw_h1",
+        .status = .issues,
+        .summary = "the summary line",
+        .body = body,
+        .issues_json = "[\"a test fails\"]",
+        .not_checked_json = "[\"the gui\",\"the tui\"]",
+        .created_at = 700,
+    });
+    try db_module.handoff_put(f.project, .{
+        .run = "yw_h2",
+        .status = .pass,
+        .summary = "second",
+        .body = "second\nmore",
+        .created_at = 800,
+    });
+
+    const all = try parse_details(arena, try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"handoffs\"}",
+        .{},
+    ));
+    const all_rows = all.object.get("rows").?.array.items;
+    try testing.expectEqual(2, all_rows.len);
+    try testing.expectEqualStrings("yw_h2", all_rows[0].object.get("run").?.string);
+    try testing.expectEqualStrings("second\nmore", all_rows[0].object.get("body").?.string);
+    // The default read cuts a long body.
+    try testing.expect(all_rows[1].object.get("body").?.string.len < body.len);
+
+    const full = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"handoffs\",\"where\":{\"run\":\"yw_h1\"},\"full\":true}",
+        .{},
+    );
+    try testing.expect(!full.failed);
+    try testing.expect(std.mem.find(u8, full.text, body) != null);
+    const rows = (try parse_details(arena, full)).object.get("rows").?.array.items;
+    try testing.expectEqual(1, rows.len);
+    const row = rows[0].object;
+    try testing.expectEqualStrings("yw_h1", row.get("run").?.string);
+    try testing.expectEqualStrings("issues", row.get("status").?.string);
+    try testing.expectEqualStrings("the summary line", row.get("summary").?.string);
+    try testing.expectEqualStrings(body, row.get("body").?.string);
+    try testing.expectEqualStrings("a test fails", row.get("issues").?.array.items[0].string);
+    try testing.expectEqual(2, row.get("not_checked").?.array.items.len);
+    try testing.expectEqual(700, row.get("created").?.integer);
+
+    const by_status = try parse_details(arena, try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"handoffs\",\"where\":{\"status\":\"pass\"}}",
+        .{},
+    ));
+    try testing.expectEqual(1, by_status.object.get("rows").?.array.items.len);
+
+    const refused = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"handoffs\",\"where\":{\"session\":\"s_one\"}}",
+        .{},
+    );
+    try testing.expect(refused.failed);
+    try testing.expectEqualStrings(
+        "Error: query: handoffs filters by run or status, not by 'session' (columns: run, " ++
+            "status, summary, body, issues, not_checked, created)\n" ++
+            "Next step: query{from=\"handoffs\", where={run=\"<run id>\"}, full=true}",
+        refused.text,
+    );
+}
+
+test "query_sql: an unknown field of a neighbour entity names that entity" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // `from` on messages reads as `sender`, as on mail; mail is the entity that has it.
+    const aliased = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"messages\",\"where\":{\"from\":\"yw_a1\"}}",
+        .{},
+    );
+    try testing.expect(aliased.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        aliased.text,
+        "('sender' is a field of from=\"mail\", not of from=\"messages\")\nNext step: ",
+    ) != null);
+
+    const neighbour = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"recipient\":\"yw_a1\"}}",
+        .{},
+    );
+    try testing.expect(neighbour.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        neighbour.text,
+        "('recipient' is a field of from=\"mail\", not of from=\"runs\")\nNext step: ",
+    ) != null);
+
+    // A field that no entity has gets no entity name.
+    const nowhere = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"zzz_nowhere\":1}}",
+        .{},
+    );
+    try testing.expect(nowhere.failed);
+    try testing.expect(std.mem.find(u8, nowhere.text, "is a field of from=") == null);
 }

@@ -151,10 +151,11 @@ pub fn transcript(
 pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error!Result {
     const why = switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        error.BadArguments => "bad arguments; give a SELECT or schema=true to db{}",
-        error.UnregisteredFile => "not a readable SQLite file; db{} reads name=\"project\", " ++
-            "\"planner\", \"ymir\", \"session\", a session or run id, or a .db file in " ++
-            "this checkout",
+        error.BadArguments => "bad arguments; give query{db=..., sql=\"SELECT ...\"} or " ++
+            "query{db=..., schema=true}",
+        error.UnregisteredFile => "not a readable SQLite file; query{db=...} reads " ++
+            "db=\"project\", \"planner\", \"ymir\", \"session\", a session or run id, or a .db " ++
+            "file in this checkout",
         error.NoConversation => "that session has no conversation database",
         error.ExtraStatement => "one statement per call (split the sql, or join with a subquery)",
         error.Authorization, error.ReadOnly => "only one SELECT (or a read-only PRAGMA such as " ++
@@ -1778,8 +1779,8 @@ fn open_admitted_path(
 
 fn state_file_refusal(arena: Allocator, path: []const u8) Error!Result {
     return .{
-        .text = try arena.print("db: {s} is one of ymir's own files that db{{}} does not " ++
-            "read (it reads project, planner, ymir and the session.db files of " ++
+        .text = try arena.print("db: {s} is one of ymir's own files that query{{db=...}} does " ++
+            "not read (it reads project, planner, ymir and the session.db files of " ++
             "your session tree)", .{path}),
         .failed = true,
     };
@@ -1850,12 +1851,12 @@ fn execute_db(
                 .text = if (args.name.len > 0)
                     try arena.print(
                         "db: sqlite_master cannot be joined with data tables here; query " ++
-                            "sqlite_master alone or use db{{name={s}, schema=true}}",
+                            "sqlite_master alone or use query{{db={s}, schema=true}}",
                         .{try quoted(arena, args.name)},
                     )
                 else
                     "db: sqlite_master cannot be joined with data tables here; query " ++
-                        "sqlite_master alone or use db{schema=true}",
+                        "sqlite_master alone or use query{db=..., schema=true}",
                 .failed = true,
             };
         }
@@ -3536,8 +3537,8 @@ test "db read: the state ymir.db reads by name and by its path, kv values as tex
         .{},
     );
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
-            "\"session\", a session or run id, or a .db file in this checkout",
+        "db: not a readable SQLite file; query{db=...} reads db=\"project\", \"planner\", " ++
+            "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         refused.text,
     );
     try testing.expect(refused.failed);
@@ -3551,8 +3552,9 @@ test "db read: the state ymir.db reads by name and by its path, kv values as tex
         place,
         arena,
         try std.json.Stringify.valueAlloc(arena, stray_args, .{}),
-        try arena.print("db: {s} is one of ymir's own files that db{{}} does not read (it " ++
-            "reads project, planner, ymir and the session.db files of your session tree)", .{
+        try arena.print("db: {s} is one of ymir's own files that query{{db=...}} does not " ++
+            "read (it reads project, planner, ymir and the session.db files of your session " ++
+            "tree)", .{
             stray.filename(),
         }),
     );
@@ -3650,8 +3652,8 @@ fn expect_registered_file(
     const other_args = try arena.print("{{\"name\":\"{s}\",\"sql\":\"{s}\"}}", .{ basename, sql });
     const refused = try db(place, io, arena, other_args, &stop, null, .{});
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
-            "\"session\", a session or run id, or a .db file in this checkout",
+        "db: not a readable SQLite file; query{db=...} reads db=\"project\", \"planner\", " ++
+            "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         refused.text,
     );
     try testing.expect(refused.failed);
@@ -3771,7 +3773,8 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
     const long = try arena.alloc(u8, INPUT_BYTES_MAX + 1);
     @memset(long, ' ');
     const too_long = try arena.print("{{\"sql\":\"SELECT 1{s}\"}}", .{long});
-    const bad = "db: bad arguments; give a SELECT or schema=true to db{}";
+    const bad = "db: bad arguments; give query{db=..., sql=\"SELECT ...\"} or " ++
+        "query{db=..., schema=true}";
     try expect_db(place, arena, too_long, bad);
     const files = [_][2][]const u8{
         .{ "session", "agent_message" },

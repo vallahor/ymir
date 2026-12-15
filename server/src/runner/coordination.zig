@@ -84,6 +84,8 @@ const protocol = @import("../wire/protocol.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const session_module = @import("../session/session.zig");
 const wire_ids = @import("../wire/ids.zig");
+const provider_types = @import("../providers/types.zig");
+const tool_prompts = @import("../prompts/coordination.zig").tools;
 
 gpa: Allocator,
 io: std.Io,
@@ -187,6 +189,7 @@ pub fn open(
     var db = try store.open(.project, options.project_db, .read_write, &refusal);
     errdefer db.close();
     try db_module.mail_order_init(db);
+    try db_module.handoff_schema_ensure(db);
     var planner_db = try store.open(.planner, options.planner_db, .read_write, &refusal);
     errdefer planner_db.close();
     var bell = try Bell.open(io);
@@ -1724,7 +1727,128 @@ fn format_strategy_line(
     strategy_module.format_line(&out.writer, resolved) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
+/// What a start call asks for, read once from its arguments for the admission checks.
+const StartIntent = struct {
+    /// A `subagent.code` start that is not an inline stage: one raw code lane.
+    raw_code: bool = false,
+    /// The model route that the call names; empty: none.
+    model: []const u8 = "",
+    effort: ?provider_types.Effort = null,
+};
 
+fn start_intent_of(obj: std.json.ObjectMap) StartIntent {
+    var intent: StartIntent = .{};
+    if (obj.get("model")) |given| switch (given) {
+        .string => |text| intent.model = std.mem.trim(u8, text, " \t\r\n"),
+        else => {},
+    };
+    if (obj.get("effort")) |given| switch (given) {
+        .string => |text| intent.effort = std.meta.stringToEnum(provider_types.Effort, text),
+        else => {},
+    };
+    const role: run_module.Role = if (obj.get("role")) |given| switch (given) {
+        .string => |text| run_module.Role.parse(text) catch return intent,
+        .null => .subagent,
+        else => return intent,
+    } else .subagent;
+    const kind: run_module.TaskKind = if (obj.get("kind")) |given| switch (given) {
+        .string => |text| run_module.TaskKind.parse(text) catch return intent,
+        .null => .code,
+        else => return intent,
+    } else .code;
+    const is_inline = if (obj.get("inline")) |given| given == .bool and given.bool else false;
+    const has_of = if (obj.get("of")) |given| given == .string and given.string.len > 0 else false;
+    intent.raw_code = role == .subagent and kind == .code and !is_inline and !has_of;
+    return intent;
+}
+
+/// The exact calls that replace a second raw code lane of a main session.
+pub const SECOND_CODE_LANE_ERROR_FMT =
+    "subagent.code: this session already runs the raw code lane {s}; a main session runs " ++
+    "one raw subagent.code lane at a time. For parallel lanes call " ++
+    "workflow.start{{name=\"lane\", args={{task=\"...\"}}}} for each lane, or " ++
+    "subagent.orchestrator{{task=\"...\"}} to own the lanes.";
+
+pub const ROUTE_PIN_ERROR_FMT =
+    "subagent: this session pins the model route {s}; a start on {s} is refused. " ++
+    "Start it with model=\"{s}\", or omit model.";
+
+pub const ROUTE_PIN_EFFORT_ERROR_FMT =
+    "subagent: this session pins the model route {s} at effort {t}; a start at effort {t} " ++
+    "is refused. Start it with effort=\"{t}\", or omit effort.";
+
+/// The pinned route of a session: the model, and the effort when the pin names one.
+const RoutePin = struct {
+    model: []const u8,
+    effort: ?provider_types.Effort = null,
+};
+
+/// The route pin of this session from kv, decoded once; null: the session pins none.
+fn route_pin(coordination: *Coordination, arena: Allocator) Allocator.Error!?RoutePin {
+    var buffer: [db_module.ROUTE_PIN_BYTES_MAX]u8 = undefined;
+    const session = coordination.coordinator.caller.session;
+    if (session.len == 0) return null;
+    const stored = db_module.route_pin_get(coordination.db, &buffer, session) catch |err| {
+        std.log.warn("subagents: the route pin of {s} did not read: {t}", .{ session, err });
+        return null;
+    } orelse return null;
+    const model_text, const effort_text = std.mem.cutScalar(u8, stored, '\t') orelse
+        .{ stored, "" };
+    const model = std.mem.trim(u8, model_text, " \t\r\n");
+    if (model.len == 0) return null;
+    return .{
+        .model = try arena.dupe(u8, model),
+        .effort = std.meta.stringToEnum(provider_types.Effort, effort_text),
+    };
+}
+
+/// The refusal of a start on a model route that the session does not pin, or null. A session
+/// with no pin, and a start that names no model, pass.
+fn route_pin_refusal(
+    coordination: *Coordination,
+    arena: Allocator,
+    intent: StartIntent,
+) Allocator.Error!?[]const u8 {
+    const pin = try coordination.route_pin(arena) orelse return null;
+    if (intent.model.len > 0 and !std.mem.eql(u8, intent.model, pin.model)) {
+        return try arena.print(ROUTE_PIN_ERROR_FMT, .{ pin.model, intent.model, pin.model });
+    }
+    const pinned = pin.effort orelse return null;
+    const asked = intent.effort orelse return null;
+    if (asked == pinned) return null;
+    return try arena.print(ROUTE_PIN_EFFORT_ERROR_FMT, .{ pin.model, pinned, asked, pinned });
+}
+
+/// The refusal of a second raw code lane of a main session, or null. A main session runs
+/// one raw code lane at a time (user decision 2026-12-15); a workflow and an orchestrator
+/// run parallel lanes.
+fn second_lane_refusal(
+    coordination: *Coordination,
+    arena: Allocator,
+    intent: StartIntent,
+) Allocator.Error!?[]const u8 {
+    if (!intent.raw_code) return null;
+    const caller = coordination.coordinator.caller;
+    switch (caller.role) {
+        .main => {},
+        .orchestrator, .oracle, .subagent, .reviewer, .specialist, .consultant, .workflow => {
+            return null;
+        },
+    }
+    const live = db_module.run_live_raw_code_child_ids(
+        coordination.db,
+        arena,
+        caller.id,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("subagents: the lanes of {s} did not read: {t}", .{ caller.id, err });
+            return null;
+        },
+    };
+    if (live.len == 0) return null;
+    return try arena.print(SECOND_CODE_LANE_ERROR_FMT, .{live[0]});
+}
 /// subagent.*{...}: routes through `Coordinator.subagent_start` (preserving `role` and
 /// `specialist` validation and `of=` checks). When `strategy=` is given or a project/session
 /// `strategy_trial`, `strategies` mapping for the resolved kind, or `strategy_skill` is
@@ -1736,6 +1860,7 @@ fn subagent(
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
     var forwarded = args_json;
+    var intent: StartIntent = .{};
     var strategy_line: []const u8 = "";
     var request_role: ?[]const u8 = null;
     const parsed_opt = std.json.parseFromSliceLeaky(
@@ -1747,6 +1872,15 @@ fn subagent(
     if (parsed_opt) |parsed_val| {
         if (parsed_val == .object) {
             var obj = parsed_val.object;
+            intent = start_intent_of(obj);
+            if (try coordination.route_pin_refusal(arena, intent)) |refusal| {
+                coordination.record_coord_refusal(
+                    arena,
+                    "subagent",
+                    classify_refusal_kind(refusal),
+                );
+                return .{ .text = refusal, .failed = true };
+            }
             if (obj.get("role")) |rv| switch (rv) {
                 .string => |s| if (s.len > 0) {
                     request_role = s;
@@ -2005,6 +2139,10 @@ fn subagent(
             }
         }
     }
+    if (try coordination.second_lane_refusal(arena, intent)) |refusal| {
+        coordination.record_coord_refusal(arena, "subagent", classify_refusal_kind(refusal));
+        return .{ .text = refusal, .failed = true };
+    }
     coordination.coordinator.backlog_project = coordination.backlog_project;
     const result = try coordination.coordinator.call(arena, .subagent, forwarded);
     if (result.failed) {
@@ -2150,6 +2288,61 @@ fn plan_update_problem(arena: Allocator, args: PlanArgs) Allocator.Error!?[]cons
     return null;
 }
 
+/// What plan{state=...} names: no state, a step state, or a word that is not one.
+const PlanStateGiven = union(enum) { none, state: planner.StepState, unknown };
+
+/// The words that plan{state=...} takes: the step states and the documented alias
+/// `in_progress` of `active`.
+const PlanStateWord = enum { todo, active, done, skipped, blocked, in_progress };
+
+fn plan_state_of(raw: []const u8) PlanStateGiven {
+    const word = std.mem.trim(u8, raw, " \t\r\n");
+    if (word.len == 0) return .none;
+    var buffer: [16]u8 = undefined;
+    if (word.len > buffer.len) return .unknown;
+    const lower = std.ascii.lowerString(&buffer, word);
+    const parsed = std.meta.stringToEnum(PlanStateWord, lower) orelse return .unknown;
+    return .{ .state = switch (parsed) {
+        .todo => .todo,
+        .active, .in_progress => .active,
+        .done => .done,
+        .skipped => .skipped,
+        .blocked => .blocked,
+    } };
+}
+
+/// The refusal of a plan{steps=...} value that is not a list of steps, with the step form.
+/// The wording before the form is that of the planner's own step checks.
+fn plan_steps_problem(arena: Allocator, steps: ?std.json.Value) Allocator.Error!?[]const u8 {
+    const value = steps orelse return null;
+    const items = switch (value) {
+        .null => return null,
+        .array => |list| list.items,
+        // An empty table has no array form: the planner refuses the empty list.
+        .object => |object| if (object.count() == 0) return null else return "plan: steps " ++
+            "must be a non-empty list of strings or {title=...} tables. " ++ STEP_FORM,
+        .bool, .integer, .float, .number_string, .string => return "plan: steps must be a " ++
+            "non-empty list of strings or {title=...} tables. " ++ STEP_FORM,
+    };
+    for (items, 1..) |item, index| switch (item) {
+        .string => {},
+        .object => |step| {
+            const title = step.get("title") orelse return try arena.print(
+                "plan: steps[{d}].title is required. {s}",
+                .{ index, STEP_FORM },
+            );
+            if (title != .string) return try arena.print(
+                "plan: steps[{d}].title must be a string. {s}",
+                .{ index, STEP_FORM },
+            );
+        },
+        .null, .bool, .integer, .float, .number_string, .array => return try arena.print(
+            "plan: steps[{d}] must be a string or {{title=...}} table. {s}",
+            .{ index, STEP_FORM },
+        ),
+    };
+    return null;
+}
 /// plan{title, steps} creates a live plan; plan{step=N, state?, brief?, checks?} updates a step;
 /// plan{action="list"|"drop"|"decide"|"show"} manages plans; plan{} shows the active plan.
 fn plan(
@@ -2175,6 +2368,9 @@ fn plan(
     const parsed_action = std.meta.stringToEnum(PlanAction, args.action);
     const has_create = args.title != null or args.steps != null or parsed_action == .create;
     if (has_create) {
+        if (try plan_steps_problem(arena, args.steps)) |problem| {
+            return .{ .text = problem, .failed = true };
+        }
         const result = try coordination.coordinator.call(arena, .plan, args_json);
         if (result.failed) return result;
         return with_text(arena, result, .{ .plan = .{
@@ -2198,10 +2394,17 @@ fn plan(
     }
     const has_step = fields.object.contains("step");
     const step = args.step orelse 0;
+    var state_word: []const u8 = "";
     if (has_step) {
         if (try plan_update_problem(arena, args)) |problem| {
             return .{ .text = problem, .failed = true };
         }
+        // A word that is no step state is refused before any plan is read.
+        state_word = switch (plan_state_of(args.state)) {
+            .none => "",
+            .state => |state| @tagName(state),
+            .unknown => return .{ .text = tool_prompts.PLAN_STATE_ERROR, .failed = true },
+        };
     }
     if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
@@ -2221,7 +2424,7 @@ fn plan(
         }
         const result = try coordination.forward(arena, .{ .plan_step = .{
             .step = step,
-            .state = args.state,
+            .state = state_word,
             .brief = args.brief,
             .who = args.who,
             .needs = args.needs,
@@ -4923,6 +5126,8 @@ const SubagentActivity = struct {
     plan: LookPlan = .{},
     result: ?std.json.Value = null,
     line: []const u8 = "",
+    /// The same text as `line`: every status look gives `text`.
+    text: []const u8 = "",
 };
 
 const LOOK_MINUTES = 20;
@@ -4977,11 +5182,13 @@ fn subagent_activity(
                 try writer.print("\nresult: {s}", .{json_string(filed.object.get("line"))});
             }
             activity.line = out.written();
+            activity.text = activity.line;
             return .{
                 .text = activity.line,
                 .details_json = try std.json.Stringify.valueAlloc(arena, activity, .{}),
             };
         }
+        activity.text = activity.line;
         try rows.append(arena, activity);
         if (!try row.step()) break;
     }
@@ -6327,6 +6534,8 @@ const ValidatedReport = union(enum) {
         note: []const u8,
         at_ms: i64,
         data: []const u8,
+        issues: []const []const u8 = &.{},
+        not_checked: []const []const u8 = &.{},
         autofilled: std.EnumSet(AutofillField) = .{},
         record_verdict: ?result_module.Verdict = null,
     },
@@ -6699,7 +6908,8 @@ fn validate_and_build_report(
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
         if (checks.items.len == 0 and !no_changes and
-            task_kind != .eval and task_kind != .summarize and task_kind != .review)
+            task_kind != .eval and task_kind != .summarize and
+            !try coordination.run_is_read_only(arena, task_kind, git))
         {
             const no_check_detail = if (accept_items.len > 0)
                 try arena.print(
@@ -6803,6 +7013,8 @@ fn validate_and_build_report(
         .note = built.note,
         .at_ms = at_ms,
         .data = data,
+        .issues = lists[0],
+        .not_checked = lists[1],
         .autofilled = autofilled,
         .record_verdict = built.record_verdict,
     } };
@@ -6825,7 +7037,103 @@ fn done(
     }
     return res;
 }
+/// Files the complete handoff of run `me` in `handoffs`: the summary and the body with no
+/// cut, so a parent or a workflow reads the whole text and not the clipped report line.
+fn handoff_save(
+    coordination: *Coordination,
+    arena: Allocator,
+    me: []const u8,
+    args: DoneArgs,
+    built: @FieldType(ValidatedReport, "ok"),
+) db_module.HandoffError!void {
+    const summary_given = std.mem.trim(u8, args.summary, " \t\r\n");
+    const summary = if (summary_given.len > 0)
+        summary_given
+    else
+        std.mem.trim(u8, args.text, " \t\r\n");
+    const doc_paths = [_][]const u8{args.doc_path};
+    const artifacts: []const []const u8 = if (args.doc_path.len > 0) &doc_paths else &.{};
+    try db_module.handoff_put(coordination.db, .{
+        .run = me,
+        .status = built.status,
+        .summary = summary,
+        .body = try handoff_body(arena, args, summary),
+        .issues_json = try std.json.Stringify.valueAlloc(arena, built.issues, .{}),
+        .not_checked_json = try std.json.Stringify.valueAlloc(arena, built.not_checked, .{}),
+        .artifacts_json = try std.json.Stringify.valueAlloc(arena, artifacts, .{}),
+        .created_at = built.at_ms,
+    });
+}
 
+/// The whole text of a handoff: the summary, then the text and the answer when they say
+/// more, then each list of the typed result as lines.
+fn handoff_body(
+    arena: Allocator,
+    args: DoneArgs,
+    summary: []const u8,
+) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    handoff_body_write(&out.writer, args, summary) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn handoff_body_write(
+    writer: *std.Io.Writer,
+    args: DoneArgs,
+    summary: []const u8,
+) std.Io.Writer.Error!void {
+    try writer.writeAll(summary);
+    for ([_][]const u8{ args.text, args.answer }) |given| {
+        const more = std.mem.trim(u8, given, " \t\r\n");
+        if (more.len == 0 or std.mem.eql(u8, more, summary)) continue;
+        try writer.print("\n\n{s}", .{more});
+    }
+    const Section = struct { name: []const u8, value: ?std.json.Value };
+    for ([_]Section{
+        .{ .name = "findings", .value = args.findings },
+        .{ .name = "open questions", .value = args.open_questions },
+        .{ .name = "decisions needed", .value = args.decisions_needed },
+        .{ .name = "blockers", .value = args.blockers },
+        .{ .name = "notes", .value = args.notes },
+    }) |section| {
+        const value = section.value orelse continue;
+        switch (value) {
+            .string => |text| if (text.len > 0) {
+                try writer.print("\n\n{s}:\n- {s}", .{ section.name, text });
+            },
+            .array => |list| if (list.items.len > 0) {
+                try writer.print("\n\n{s}:", .{section.name});
+                for (list.items) |item| switch (item) {
+                    .string => |text| try writer.print("\n- {s}", .{text}),
+                    else => try writer.print("\n- {f}", .{std.json.fmt(item, .{})}),
+                };
+            },
+            .null, .bool, .integer, .float, .number_string, .object => {},
+        }
+    }
+}
+
+/// True when a pass of this run needs no check for the files of its checkout: its kind only
+/// reads, or the run has no commit since the base and its transcript holds no edit call. The
+/// uncommitted files of a shared checkout then belong to other runs.
+fn run_is_read_only(
+    coordination: *Coordination,
+    arena: Allocator,
+    task_kind: run_module.TaskKind,
+    git: ?git_facts.GitFacts,
+) Allocator.Error!bool {
+    switch (task_kind) {
+        .review, .investigate, .design, .docs => return true,
+        .code, .fix, .integrate, .eval, .summarize => {},
+    }
+    const facts = git orelse return false;
+    if ((facts.ahead orelse 0) != 0) return false;
+    const rows = try coordination.look_rows(arena, coordination.coordinator.caller.id);
+    // No transcript: nothing proves that the run made no edit.
+    if (rows.len == 0) return false;
+    const scan = try look_module.scan(arena, rows, 0);
+    return scan.edits == 0 and scan.last_edit == 0;
+}
 fn done_inner(
     coordination: *Coordination,
     arena: Allocator,
@@ -6906,6 +7214,10 @@ fn done_inner(
         .{reply.@"error"},
     );
     const me = coordination.coordinator.caller.id;
+    coordination.handoff_save(arena, me, args, built) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.log.warn("subagents: the handoff of {s} was not saved: {t}", .{ me, err }),
+    };
     if (db_module.result_put(coordination.db, me, built.at_ms, built.data)) |_| {
         coordination.report_end.store(.filed, .release);
         if (task_kind == .summarize and built.status == .pass and summarize_facts_json.len > 0) {
@@ -16336,6 +16648,9 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         arena.allocator(),
         "{\"subagent\":{\"thinking\":\"minimal\"}}",
     );
+    // A main session runs one raw code lane at a time and `builder` is live: the next raw
+    // start comes from a workflow, which runs more than one lane.
+    coordination.coordinator.caller.role = .workflow;
     const default = try codemode.run(
         gpa,
         arena.allocator(),
@@ -16344,6 +16659,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
             "query_skip='no files'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
+    coordination.coordinator.caller.role = .main;
     try testing.expect(!default.failed);
     // reference: src/subagent_host/start_metadata.odin:68 (a named orchestrator agent keeps its
     //   role with no metadata object): the runner forwards agent to the host.
@@ -20843,8 +21159,8 @@ test "query reference: database classification by file" {
     );
     try testing.expect(copied.failed);
     try testing.expectEqualStrings(
-        "db: not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
-            "\"session\", a session or run id, or a .db file in this checkout",
+        "db: not a readable SQLite file; query{db=...} reads db=\"project\", \"planner\", " ++
+            "\"ymir\", \"session\", a session or run id, or a .db file in this checkout",
         copied.text,
     );
     for ([_][]const u8{ "two.db", "two_link.db" }) |name| {
@@ -20855,8 +21171,8 @@ test "query reference: database classification by file" {
         const want = if (std.mem.eql(u8, name, "two_link.db"))
             "is locked by its session settings (cross_read)"
         else
-            "not a readable SQLite file; db{} reads name=\"project\", \"planner\", \"ymir\", " ++
-                "\"session\", a session or run id, or a .db file in this checkout";
+            "not a readable SQLite file; query{db=...} reads db=\"project\", \"planner\", " ++
+                "\"ymir\", \"session\", a session or run id, or a .db file in this checkout";
         const outside = std.mem.find(u8, result.text, want) != null;
         if (!result.failed or !outside) {
             std.debug.print("{s}: {s}\n", .{ name, result.text });
@@ -28889,6 +29205,274 @@ test "runner coordination: done autofill skips stale pre-edit failures and super
     try testing.expect(!should_skip_autofill_failure(all[2], &all, "now222", true));
     // Unsuperseded failure on the current tree state must still block pass.
     try testing.expect(!should_skip_autofill_failure(all[3], &all, "now222", true));
+}
+
+/// The text of `source` run as a script of `coordination` with an empty catalog.
+fn coordination_text_of(
+    coordination: *Coordination,
+    gpa: Allocator,
+    arena: Allocator,
+    source: []const u8,
+) ![]const u8 {
+    var empty: u8 = 0;
+    const catalog_under_test = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(gpa, arena, catalog_under_test, source, .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+    });
+    return result.text;
+}
+
+const SECOND_LANE_TEST_TEXT = "subagent.code: this session already runs the raw code lane " ++
+    "yw_lane_1; a main session runs one raw subagent.code lane at a time. For parallel " ++
+    "lanes call workflow.start{name=\"lane\", args={task=\"...\"}} for each lane, or " ++
+    "subagent.orchestrator{task=\"...\"} to own the lanes.";
+
+test "runner coordination: main runs one raw code lane; a workflow and an orchestrator more" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const start_args = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"role\":\"subagent\",\"kind\":\"code\",\"task\":\"x\"}",
+        .{},
+    );
+    const raw = start_intent_of(start_args.object);
+    try testing.expect(raw.raw_code);
+    const review_args = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"role\":\"reviewer\",\"kind\":\"review\",\"of\":\"yw_lane_1\"}",
+        .{},
+    );
+    try testing.expect(!start_intent_of(review_args.object).raw_code);
+    const roles = [_]Coordinator.Role{ .main, .workflow, .orchestrator };
+    for (roles) |role| {
+        var clock: clock_module.FakeClock = .{};
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, testing.io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{ .id = "sup:test", .session = "test", .cwd = "/p", .role = role },
+        });
+        defer coordination.deinit();
+        // The first lane: no raw code lane runs.
+        try testing.expect(try coordination.second_lane_refusal(arena, raw) == null);
+        try db_module.run_put(coordination.db, gpa, &.{
+            .id = "yw_lane_1",
+            .parent = "sup:test",
+            .task = "lane one",
+            .role = .subagent,
+            .kind = .code,
+            .state = .running,
+            .created_ms = 1_000,
+        }, "test", null);
+        const refusal = try coordination.second_lane_refusal(arena, raw);
+        switch (role) {
+            .main => {
+                try testing.expectEqualStrings(
+                    SECOND_LANE_TEST_TEXT,
+                    refusal orelse return error.TestNoRefusal,
+                );
+                // The start call itself gives the same text and starts nothing.
+                try testing.expectEqualStrings(SECOND_LANE_TEST_TEXT, try coordination_text_of(
+                    &coordination,
+                    gpa,
+                    arena,
+                    "return select(2, pcall(subagent.code, " ++
+                        "{task='t', accept={'ok'}, query_skip='known'}))",
+                ));
+            },
+            .workflow, .orchestrator => try testing.expect(refusal == null),
+            .oracle, .subagent, .reviewer, .specialist, .consultant => unreachable,
+        }
+    }
+}
+
+test "runner coordination: a session route pin refuses a start on another model route" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:test", .session = "test", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    const other: StartIntent = .{ .model = "openai/model-b" };
+    try testing.expect(try coordination.route_pin_refusal(arena, other) == null);
+    try db_module.route_pin_put(coordination.db, "test", "anthropic/model-a\thigh");
+    const model_text = "subagent: this session pins the model route anthropic/model-a; a start " ++
+        "on openai/model-b is refused. Start it with model=\"anthropic/model-a\", or omit model.";
+    try testing.expectEqualStrings(
+        model_text,
+        try coordination.route_pin_refusal(arena, other) orelse return error.TestNoRefusal,
+    );
+    try testing.expectEqualStrings(model_text, try coordination_text_of(
+        &coordination,
+        gpa,
+        arena,
+        "return select(2, pcall(subagent.code, {task='t', accept={'ok'}, " ++
+            "query_skip='known', model='openai/model-b'}))",
+    ));
+    try testing.expectEqualStrings(
+        "subagent: this session pins the model route anthropic/model-a at effort high; a " ++
+            "start at effort low is refused. Start it with effort=\"high\", or omit effort.",
+        try coordination.route_pin_refusal(
+            arena,
+            .{ .model = "anthropic/model-a", .effort = .low },
+        ) orelse return error.TestNoRefusal,
+    );
+    const same: StartIntent = .{ .model = "anthropic/model-a", .effort = .high };
+    try testing.expect(try coordination.route_pin_refusal(arena, same) == null);
+    try testing.expect(try coordination.route_pin_refusal(arena, .{}) == null);
+    // The pin of another session does not bind this one, and a removed pin binds nothing.
+    try db_module.route_pin_put(coordination.db, "test", "");
+    try db_module.route_pin_put(coordination.db, "other", "anthropic/model-a");
+    try testing.expect(try coordination.route_pin_refusal(arena, other) == null);
+}
+
+test "runner coordination: plan takes the in_progress alias and names the step form" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(PlanStateGiven.none, plan_state_of(""));
+    try testing.expectEqual(PlanStateGiven{ .state = .active }, plan_state_of("in_progress"));
+    try testing.expectEqual(PlanStateGiven{ .state = .active }, plan_state_of("active"));
+    try testing.expectEqual(PlanStateGiven{ .state = .done }, plan_state_of(" Done "));
+    try testing.expectEqual(PlanStateGiven{ .state = .skipped }, plan_state_of("skipped"));
+    try testing.expectEqual(PlanStateGiven.unknown, plan_state_of("doing"));
+    try testing.expectEqual(PlanStateGiven.unknown, plan_state_of("in_progress_for_a_long_time"));
+
+    const Case = struct { steps: []const u8, problem: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .steps = "[\"a\",{\"title\":\"b\",\"accept\":[\"c\"]}]", .problem = null },
+        .{ .steps = "null", .problem = null },
+        .{ .steps = "{}", .problem = null },
+        .{
+            .steps = "[\"a\",{\"summary\":\"no title\"}]",
+            .problem = "plan: steps[2].title is required. " ++ STEP_FORM,
+        },
+        .{
+            .steps = "[{\"title\":7}]",
+            .problem = "plan: steps[1].title must be a string. " ++ STEP_FORM,
+        },
+        .{
+            .steps = "[7]",
+            .problem = "plan: steps[1] must be a string or {title=...} table. " ++ STEP_FORM,
+        },
+        .{
+            .steps = "{\"title\":\"one step, no list\"}",
+            .problem = "plan: steps must be a non-empty list of strings or {title=...} " ++
+                "tables. " ++ STEP_FORM,
+        },
+        .{
+            .steps = "\"a\"",
+            .problem = "plan: steps must be a non-empty list of strings or {title=...} " ++
+                "tables. " ++ STEP_FORM,
+        },
+    };
+    for (cases) |case| {
+        const steps = try std.json.parseFromSliceLeaky(std.json.Value, arena, case.steps, .{});
+        const problem = try plan_steps_problem(arena, steps);
+        if (case.problem) |expected| {
+            try testing.expectEqualStrings(expected, problem orelse return error.TestNoProblem);
+        } else try testing.expect(problem == null);
+    }
+    try testing.expect(try plan_steps_problem(arena, null) == null);
+    // The call gives the same text.
+    try expect_coordination_refusal(
+        .main,
+        "return select(2, pcall(plan, {title='p', steps={{summary='no title'}}}))",
+        "plan: steps[1].title is required. " ++ STEP_FORM,
+    );
+    try expect_coordination_refusal(
+        .main,
+        "return select(2, pcall(plan, {step=1, state='doing'}))",
+        tool_prompts.PLAN_STATE_ERROR,
+    );
+}
+
+test "runner coordination: a filed handoff keeps the whole summary and body in the db" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_child", .session = "test", .cwd = "/p", .role = .subagent },
+    });
+    defer coordination.deinit();
+    const long_line: [8400]u8 = @splat('d');
+    const summary = "Changed the parser.\nSecond line of the summary.\n\n" ++ long_line;
+    const args: DoneArgs = .{
+        .summary = "  " ++ summary ++ "\n",
+        .answer = "The answer\nhas two lines.",
+        .doc_path = "docs/design/parser.md",
+        .findings = try std.json.parseFromSliceLeaky(std.json.Value, arena, "[\"f1\",\"f2\"]", .{}),
+        .notes = try std.json.parseFromSliceLeaky(std.json.Value, arena, "\"one note\"", .{}),
+    };
+    try coordination.handoff_save(arena, "yw_child", args, .{
+        .status = .issues,
+        .summary = "Changed the parser.",
+        .git = null,
+        .no_changes = false,
+        .evidence = &.{},
+        .line = "",
+        .note = "",
+        .at_ms = 77,
+        .data = "{}",
+        .issues = &.{ "issue one", "issue \"two\"" },
+        .not_checked = &.{"the GUI"},
+    });
+    const filed = try db_module.handoff_latest(coordination.db, arena, "yw_child") orelse
+        return error.TestNoHandoff;
+    try testing.expectEqual(run_module.Report.issues, filed.status);
+    try testing.expectEqualStrings(summary, filed.summary);
+    try testing.expectEqualStrings(summary ++ "\n\nThe answer\nhas two lines." ++
+        "\n\nfindings:\n- f1\n- f2\n\nnotes:\n- one note", filed.body);
+    try testing.expectEqualStrings("[\"issue one\",\"issue \\\"two\\\"\"]", filed.issues_json);
+    try testing.expectEqualStrings("[\"the GUI\"]", filed.not_checked_json);
+    try testing.expectEqualStrings("[\"docs/design/parser.md\"]", filed.artifacts_json);
+    try testing.expectEqual(77, filed.created_at);
+}
+
+test "runner coordination: a read-only kind passes with no check in a dirty checkout" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_child", .session = "test", .cwd = "/p", .role = .subagent },
+    });
+    defer coordination.deinit();
+    // Seven files of other runs are dirty in the shared checkout; this run has no commit.
+    const dirty: git_facts.GitFacts = .{ .ahead = 0, .dirty = 7 };
+    try testing.expect(!dirty.no_changes());
+    for ([_]run_module.TaskKind{ .review, .investigate, .design, .docs }) |kind| {
+        try testing.expect(try coordination.run_is_read_only(arena, kind, dirty));
+    }
+    // A code run with no transcript, or with a commit of its own, has no proof: not read-only.
+    try testing.expect(!try coordination.run_is_read_only(arena, .code, dirty));
+    try testing.expect(!try coordination.run_is_read_only(arena, .code, null));
+    const committed: git_facts.GitFacts = .{ .ahead = 1, .dirty = 7 };
+    try testing.expect(!try coordination.run_is_read_only(arena, .fix, committed));
 }
 test {
     _ = @import("query_dispatch_test.zig");

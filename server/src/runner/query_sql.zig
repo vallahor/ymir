@@ -18,6 +18,8 @@ const file_query = @import("../scout/file_query.zig");
 const query_next = @import("../scout/query_next.zig");
 const query_time = @import("../scout/query_time.zig");
 const Result = @import("../codemode/catalog.zig").Result;
+const db_module = @import("../subagent/db.zig");
+const run_module = @import("../subagent/run.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -171,6 +173,7 @@ pub const YmirEntity = enum {
     commitments,
     commitment_parts,
     strategies,
+    handoffs,
 
     pub const ALL_NAMES: []const []const u8 = blk: {
         const fields = @typeInfo(YmirEntity).@"enum".field_names;
@@ -230,8 +233,17 @@ fn map_ymir_alias(from_name: []const u8, col: []const u8) []const u8 {
             .updated_at => "updated",
             else => col,
         },
-        .messages, .events => switch (alias) {
+        .messages => switch (alias) {
+            .from => "sender",
             .created_at => "at",
+            else => col,
+        },
+        .events => switch (alias) {
+            .created_at => "at",
+            else => col,
+        },
+        .handoffs => switch (alias) {
+            .created_at => "created",
             else => col,
         },
         else => col,
@@ -747,6 +759,15 @@ fn run_single(
         (if (fv == .string) fv.string else "")
     else
         "";
+    if (is_ymir) if (std.meta.stringToEnum(YmirEntity, from_name)) |entity| switch (entity) {
+        .handoffs => return run_handoffs(
+            place,
+            arena,
+            effective_obj,
+            active_budget().query_body_bytes_max,
+        ),
+        else => {},
+    };
 
     const schema_val = effective_obj.get("schema");
     const sql_val = effective_obj.get("sql");
@@ -2903,17 +2924,37 @@ fn ymir_column_next(
     ));
 }
 
+const UNKNOWN_FIELD_LEAD = "unknown field ";
+
+/// `err_text`, with the entity that has the unknown field it names when another entity has
+/// that field: the error then says where the field lives.
+fn with_neighbour_hint(
+    arena: Allocator,
+    from_name: []const u8,
+    err_text: []const u8,
+) Allocator.Error![]const u8 {
+    const lead = std.mem.find(u8, err_text, UNKNOWN_FIELD_LEAD) orelse return err_text;
+    const rest = err_text[lead + UNKNOWN_FIELD_LEAD.len ..];
+    const column = rest[0 .. std.mem.find(u8, rest, " in ") orelse return err_text];
+    const neighbour = try neighbour_entity_of(arena, from_name, column) orelse return err_text;
+    return arena.print(
+        "{s} ('{s}' is a field of from=\"{t}\", not of from=\"{s}\")",
+        .{ err_text, column, neighbour, from_name },
+    );
+}
+
 fn wrap_ymir_error_prompt(
     arena: Allocator,
     from_name: []const u8,
     obj: std.json.ObjectMap,
     err_text: []const u8,
 ) Allocator.Error![]const u8 {
+    const what = try with_neighbour_hint(arena, from_name, err_text);
     if (try ymir_column_next(arena, from_name, obj, err_text)) |next| {
-        return format_error_prompt(arena, err_text, next);
+        return format_error_prompt(arena, what, next);
     }
     if (try query_next.fix_enum_arg(arena, obj, "format", Query.FORMAT_NAMES)) |fixed| {
-        return format_error_prompt(arena, err_text, try query_next.render_call(arena, fixed));
+        return format_error_prompt(arena, what, try query_next.render_call(arena, fixed));
     }
     const all_from = comptime blk: {
         const fields = @typeInfo(YmirEntity).@"enum".field_names;
@@ -2934,7 +2975,180 @@ fn wrap_ymir_error_prompt(
         try arena.print("query{{from=\"{s}\", limit=20}}", .{from_name})
     else
         "query{from=\"runs\", limit=20}";
-    return format_error_prompt(arena, err_text, next);
+    return format_error_prompt(arena, what, next);
+}
+
+/// The other entity that has a field named `column`, when `from_name` has none: a query
+/// that asks the wrong entity for a field of its neighbour gets the neighbour's name.
+fn neighbour_entity_of(
+    arena: Allocator,
+    from_name: []const u8,
+    column: []const u8,
+) Allocator.Error!?YmirEntity {
+    const own = std.meta.stringToEnum(YmirEntity, from_name) orelse return null;
+    for (std.enums.values(YmirEntity)) |entity| {
+        if (entity == own) continue;
+        const fields: []const []const u8 = switch (entity) {
+            .handoffs => &HANDOFF_COLUMNS,
+            else => try Query.field_names_of(arena, @tagName(entity)) orelse continue,
+        };
+        for (fields) |field| {
+            if (std.mem.eql(u8, field, column)) return entity;
+        }
+    }
+    return null;
+}
+
+const HANDOFF_COLUMNS = [_][]const u8{
+    "run", "status", "summary", "body", "issues", "not_checked", "created",
+};
+const HANDOFF_COLUMN_NAMES = "run, status, summary, body, issues, not_checked, created";
+const HANDOFF_NEXT = "query{from=\"handoffs\", where={run=\"<run id>\"}, full=true}";
+const HANDOFF_ROWS_DEFAULT: u32 = 20;
+
+const HandoffWhereKey = enum { run, status };
+
+/// One handoff row as a script reads it: the lists are lists, `created` is Unix ms.
+const HandoffRow = struct {
+    run: []const u8,
+    status: []const u8,
+    summary: []const u8,
+    body: []const u8,
+    issues: Value,
+    not_checked: Value,
+    created: i64,
+};
+
+fn handoffs_refusal(arena: Allocator, what: []const u8) Allocator.Error!Result {
+    return .{ .failed = true, .text = try format_error_prompt(arena, what, HANDOFF_NEXT) };
+}
+
+/// The list in `json`, or null when the text is not JSON.
+fn handoff_list_value(arena: Allocator, json: []const u8) Allocator.Error!Value {
+    return std.json.parseFromSliceLeaky(Value, arena, json, .{
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .null,
+    };
+}
+
+fn handoff_list_count(list: Value) usize {
+    return switch (list) {
+        .array => |items| items.items.len,
+        .null, .bool, .integer, .float, .number_string, .string, .object => 0,
+    };
+}
+
+/// Serves query{from="handoffs"}: the filed handoffs of the project db, newest first, with
+/// where={run=..., status=...} and limit. The body is cut at `body_bytes_max` unless
+/// full=true, which gives the whole body in the rows and in the text.
+fn run_handoffs(
+    place: Query.Place,
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    body_bytes_max: usize,
+) Allocator.Error!Result {
+    var filter: db_module.HandoffFilter = .{ .limit = HANDOFF_ROWS_DEFAULT };
+    if (obj.get("where")) |where| switch (where) {
+        .null => {},
+        .object => |fields| {
+            var it = fields.iterator();
+            while (it.next()) |entry| {
+                const key = std.meta.stringToEnum(HandoffWhereKey, entry.key_ptr.*) orelse
+                    return handoffs_refusal(arena, try arena.print(
+                        "query: handoffs filters by run or status, not by '{s}' (columns: " ++
+                            HANDOFF_COLUMN_NAMES ++ ")",
+                        .{entry.key_ptr.*},
+                    ));
+                const text = switch (entry.value_ptr.*) {
+                    .string => |text| text,
+                    else => return handoffs_refusal(
+                        arena,
+                        "query: a handoffs filter value is a string, as in " ++
+                            "where={run=\"<run id>\"}",
+                    ),
+                };
+                switch (key) {
+                    .run => filter.run = text,
+                    .status => filter.status = std.meta.stringToEnum(run_module.Report, text) orelse
+                        return handoffs_refusal(
+                            arena,
+                            "query: a handoffs status is one of: pass, issues, blocked",
+                        ),
+                }
+            }
+        },
+        else => return handoffs_refusal(
+            arena,
+            "query: where is a table, as in where={run=\"<run id>\"}",
+        ),
+    };
+    if (obj.get("limit")) |limit| switch (limit) {
+        .null => {},
+        .integer => |count| {
+            if (count < 1 or count > db_module.HANDOFF_LIST_ROWS_MAX) return handoffs_refusal(
+                arena,
+                try arena.print(
+                    "query: a handoffs limit is 1 to {d}",
+                    .{db_module.HANDOFF_LIST_ROWS_MAX},
+                ),
+            );
+            filter.limit = @intCast(count);
+        },
+        else => return handoffs_refusal(arena, "query: limit is a whole number"),
+    };
+    const full = if (obj.get("full")) |given| given == .bool and given.bool else false;
+    const handoffs = db_module.handoff_list(place.project, arena, filter) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return handoffs_refusal(
+            arena,
+            try arena.print("query: the handoffs did not read ({t})", .{err}),
+        ),
+    };
+    const rows = try arena.alloc(HandoffRow, handoffs.len);
+    var text: Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    w.print(
+        "handoffs[{d}]{{run,status,created,issues,not_checked}}:\n",
+        .{handoffs.len},
+    ) catch return error.OutOfMemory;
+    for (handoffs, rows) |handoff, *row| {
+        row.* = .{
+            .run = handoff.run,
+            .status = @tagName(handoff.status),
+            .summary = handoff.summary,
+            .body = if (full)
+                handoff.body
+            else
+                try file_query.clip_body_text(arena, handoff.body, body_bytes_max),
+            .issues = try handoff_list_value(arena, handoff.issues_json),
+            .not_checked = try handoff_list_value(arena, handoff.not_checked_json),
+            .created = handoff.created_at,
+        };
+        w.print("  {s},{s},{d},{d},{d}\n", .{
+            row.run,
+            row.status,
+            row.created,
+            handoff_list_count(row.issues),
+            handoff_list_count(row.not_checked),
+        }) catch return error.OutOfMemory;
+    }
+    // The body of each row follows the table whole: it has lines of its own.
+    for (rows) |row| {
+        w.print("body {s} @{d}:\n{s}\n", .{ row.run, row.created, row.body }) catch
+            return error.OutOfMemory;
+    }
+    if (rows.len == 0) w.writeAll("(no handoff)\n") catch return error.OutOfMemory;
+    return .{
+        .text = std.mem.trimEnd(u8, text.written(), "\n"),
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{
+            .columns = HANDOFF_COLUMNS,
+            .rows = rows,
+            .count = rows.len,
+            .more = false,
+        }, .{}),
+    };
 }
 
 const RawTailCol = enum {
@@ -3055,7 +3269,7 @@ fn admission_refusal(
                 "{s} (internal .ymir databases are not readable via query{{db=}} or sqlite3)",
                 .{refused.text},
             );
-            const next = "db{name=\"project\", schema=true} or transcript{}";
+            const next = "query{db=\"project\", schema=true} or transcript{}";
             break :blk .{
                 .failed = true,
                 .text = try format_error_prompt(arena, what, next),

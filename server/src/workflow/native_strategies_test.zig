@@ -902,6 +902,89 @@ test "native workflow: finding read-only think subagent and deterministic verifi
     }
 }
 
+test "native workflow: finding_fan blocks when a member passes with an empty body" {
+    var tdb = try subagents_db.TestDb.init();
+    defer tdb.deinit();
+    const gpa = testing.allocator;
+    const questions = [_][]const u8{ "Where is the first part?", "Where is the second part?" };
+
+    // `filed` is true when the empty member has a handoff body in the db: the fan then passes.
+    for ([_]bool{ false, true }, [_][]const u8{
+        "yw_0000000000006311",
+        "yw_0000000000006312",
+    }) |filed, owner| {
+        var host: StrategyHost = .{};
+        const opts: native.Options = .{
+            .db = tdb.db,
+            .owner = owner,
+            .workflow = .finding_fan,
+            .task = "join two parts",
+            .sub_questions = &questions,
+            .route_table = test_route_table(),
+            .now_ms = 1_000,
+            .callbacks = host.callbacks(),
+        };
+        var r1 = try native.step(gpa, opts);
+        defer r1.deinit(gpa);
+        try testing.expectEqual(@as(u32, 2), host.start_calls);
+
+        host.set_child_status(host.started[0].id(), .{
+            .id = host.started[0].id(),
+            .state = .done,
+            .status = .pass,
+            .answer = "the first part is in native.zig",
+        });
+        // The second member ends `done` and `pass` with no answer and no report line.
+        host.set_child_status(host.started[1].id(), .{
+            .id = host.started[1].id(),
+            .state = .done,
+            .status = .pass,
+        });
+        if (filed) try subagents_db.handoff_put(tdb.db, .{
+            .run = host.started[1].id(),
+            .status = .pass,
+            .summary = "the second part",
+            .body = "the second part\n\nfindings:\n- it is in runtime.zig",
+            .created_at = 1_500,
+        });
+        var r2 = try native.step(gpa, opts);
+        defer r2.deinit(gpa);
+        try testing.expectEqual(@as(u32, 3), host.start_calls);
+        host.set_child_status(host.started[2].id(), .{
+            .id = host.started[2].id(),
+            .state = .done,
+            .status = .pass,
+            .result = "both parts joined",
+        });
+
+        var r3 = try native.step(gpa, opts);
+        defer r3.deinit(gpa);
+        const outcome = switch (r3) {
+            .done => |outcome| outcome,
+            .wait, .failed => return error.TestUnexpectedResult,
+        };
+        if (filed) switch (outcome) {
+            .passed => |summary| try testing.expectEqualStrings("both parts joined", summary),
+            .blocked, .reviewed => return error.TestUnexpectedResult,
+        } else switch (outcome) {
+            .blocked => |blocked| {
+                try testing.expectEqual(native.BlockCause.fan_member_failed, blocked.cause);
+                try testing.expectEqualStrings(
+                    try std.fmt.bufPrint(
+                        &detail_buffer,
+                        "fan member {s} completed with an empty handoff body",
+                        .{host.started[1].id()},
+                    ),
+                    blocked.detail,
+                );
+            },
+            .passed, .reviewed => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+var detail_buffer: [128]u8 = undefined;
+
 test "native workflow: finding_fan runs exec fan before think synthesis and rest_for_one" {
     var tdb = try subagents_db.TestDb.init();
     defer tdb.deinit();

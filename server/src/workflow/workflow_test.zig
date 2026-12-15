@@ -335,7 +335,8 @@ test "workflow replay: idempotent child start finds existing child after lost ro
         owner,
         "session:s1",
         "idem",
-        "local a = subagent.start{task=\"slice A\", query_skip=\"workflow test\"}\nreturn a.run",
+        "local a = subagent.start{task=\"slice A\", worktree=false, " ++
+            "query_skip=\"workflow test\"}\nreturn a.run",
     );
     const idx = try s.start(wf);
     const run = s.actor.get(idx);
@@ -385,7 +386,7 @@ test "workflow replay: wake on child end replays workflow and returns child resu
         "yw_0000000000000004",
         "session:s1",
         "waiter",
-        \\local a = subagent.start{task="do work", query_skip="workflow test"}
+        \\local a = subagent.start{task="do work", worktree=false, query_skip="workflow test"}
         \\local w = wait{runs={a.run}}
         \\return w.runs[1].state .. ":" .. w.runs[1].result
         ,
@@ -486,7 +487,7 @@ test "workflow lifecycle: host auto-resume wakes workflow at recover after offli
             owner,
             "session:s1",
             "auto-resume",
-            \\local a = subagent.start{task="work", query_skip="workflow test"}
+            \\local a = subagent.start{task="work", worktree=false, query_skip="workflow test"}
             \\local w = wait{runs={a.run}}
             \\return w.runs[1].result
             ,
@@ -527,7 +528,7 @@ test "workflow lifecycle: resume by name reruns failed workflow from its journal
         "yw_0000000000000008",
         "session:s1",
         "resumable",
-        \\local a = subagent.start{task="step1", query_skip="workflow test"}
+        \\local a = subagent.start{task="step1", worktree=false, query_skip="workflow test"}
         \\local m = state.mail{}
         \\if #m == 0 then error("waiting for go") end
         \\return a.run .. ":" .. m[1].text
@@ -593,7 +594,7 @@ test "workflow lifecycle: purge keeps children of a live workflow run" {
         "yw_0000000000000010",
         "session:s1",
         "keeper",
-        \\local a = subagent.start{task="child1", query_skip="workflow test"}
+        \\local a = subagent.start{task="child1", worktree=false, query_skip="workflow test"}
         \\local w = wait{runs={a.run}}
         \\sleep{ms=60000}
         \\return w.runs[1].result
@@ -689,7 +690,7 @@ test "workflow policy: chain copies to children and start route checks apply" {
         "yw_0000000000000012",
         "sup:s1",
         "policy-wf",
-        \\local a = subagent.start{task="slice A", query_skip="workflow test"}
+        \\local a = subagent.start{task="slice A", worktree=false, query_skip="workflow test"}
         \\return a.run
         ,
     );
@@ -708,7 +709,8 @@ test "workflow policy: chain copies to children and start route checks apply" {
         "yw_000000000000012b",
         "sup:s1",
         "bad-model-wf",
-        \\local a = subagent.start{task="slice B", model="not-a-model", query_skip="workflow test"}
+        \\local a = subagent.start{task="slice B", model="not-a-model", worktree=false,
+        \\  query_skip="workflow test"}
         \\return a.run
         ,
     );
@@ -727,7 +729,7 @@ test "workflow policy: empty workflow policy does not produce fail-closed child 
         "yw_000000000000012c",
         "sup:s1",
         "empty-policy-wf",
-        \\local a = subagent.start{task="slice C", query_skip="workflow test"}
+        \\local a = subagent.start{task="slice C", worktree=false, query_skip="workflow test"}
         \\return a.run
         ,
     );
@@ -1498,6 +1500,31 @@ test "workflow patch: a resume held by the cleanup check is saved and says it wa
     try testing.expectEqualStrings("patched", s.actor.get(wf_idx).result);
 }
 
+/// The project of a workflow whose code child is reviewed: a review reads the tree of its
+/// target, and that tree must be inside the project of the workflow.
+const EXAMPLE_PROJECT = "/example";
+const EXAMPLE_WORKTREE = EXAMPLE_PROJECT ++ "/.ymir/local/worktrees/lane";
+
+/// Readies the worktree of the next child of `parent_id` that waits for one, at `path`.
+fn prepare_child_at(s: *Scheduler, parent_id: []const u8, path: []const u8) !u32 {
+    for (s.actor.entries.items, 0..) |entry, i| {
+        if (!std.mem.eql(u8, entry.run.parent, parent_id)) continue;
+        if (!entry.run.worktree or entry.run.wt_path.len > 0) continue;
+        const idx: u32 = @intCast(i);
+        try s.send(.{ .prepared = .{
+            .run = idx,
+            .outcome = .{ .ready = .{
+                .path = path,
+                .branch = "feat/example",
+                .base = "main",
+                .notice = "",
+            } },
+        } });
+        return idx;
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "workflow examples: simple.lua reaches done in rig" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -1516,6 +1543,8 @@ test "workflow examples: simple.lua reaches done in rig" {
     const wf = try make_workflow("yw_0000000000000201", "sup:s1", "ex-simple", code);
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    // A code or fix child gets its own worktree: it spawns when the worktree is ready.
+    _ = try prepare_child_of(&s, "yw_0000000000000201");
     try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
 
     const child_idx = s.actor.find(rig.runners.spawned.items[0]).?;
@@ -1540,9 +1569,12 @@ test "workflow examples: review_loop.lua reaches done with rework on changes" {
     );
     defer gpa.free(code);
 
-    const wf = try make_workflow("yw_0000000000000202", "sup:s1", "ex-review", code);
+    var wf = try make_workflow("yw_0000000000000202", "sup:s1", "ex-review", code);
+    try wf.set(gpa, "cwd", EXAMPLE_PROJECT);
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    // A code or fix child gets its own worktree: it spawns when the worktree is ready.
+    _ = try prepare_child_at(&s, "yw_0000000000000202", EXAMPLE_WORKTREE);
     try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
 
     // 1. Coder finishes -> reviewer starts.
@@ -1557,6 +1589,7 @@ test "workflow examples: review_loop.lua reaches done with rework on changes" {
     try s.send(.{ .report = .{ .run = rev_idx, .status = .pass } });
     try s.send(.{ .turn_ended = .{ .run = rev_idx, .end = .{ .done = "changes: add test" } } });
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    _ = try prepare_child_at(&s, "yw_0000000000000202", EXAMPLE_WORKTREE);
     try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
 
     // 3. Rework child finishes -> workflow done with reworked result.
@@ -1585,6 +1618,9 @@ test "workflow examples: parallel_lanes.lua reaches done in rig" {
     const wf = try make_workflow("yw_0000000000000203", "sup:s1", "ex-parallel", code);
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    // A code or fix child gets its own worktree: it spawns when the worktree is ready.
+    _ = try prepare_child_of(&s, "yw_0000000000000203");
+    _ = try prepare_child_of(&s, "yw_0000000000000203");
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
 
     const a_idx = s.actor.find(rig.runners.spawned.items[0]).?;
@@ -1609,7 +1645,7 @@ test "workflow wait: reported child exposes status, branch, head, and verdict" {
         "yw_0000000000000301",
         "session:s1",
         "wait-reported",
-        \\local a = subagent.start{task="build feature", query_skip="workflow test"}
+        \\local a = subagent.start{task="build feature", worktree=false, query_skip="workflow test"}
         \\local w = wait{ids={a.run}}
         \\local r = w.runs[1]
         \\return r.id .. "|" .. r.state .. "|" .. r.result .. "|" .. r.error .. "|" ..
@@ -1664,7 +1700,7 @@ test "workflow wait: unreported child without ledger returns empty structured fi
         "yw_0000000000000302",
         "session:s1",
         "wait-unreported",
-        \\local a = subagent.start{task="quick note", query_skip="workflow test"}
+        \\local a = subagent.start{task="quick note", worktree=false, query_skip="workflow test"}
         \\local w = wait{ids={a.run}}
         \\local r = w.runs[1]
         \\return type(r.status) .. ":" .. r.status .. "|" ..
@@ -1696,8 +1732,9 @@ test "workflow wait: failed child preserves state, error, and report status" {
         "yw_0000000000000303",
         "session:s1",
         "wait-failed",
-        \\local a = subagent.start{task="fail with report", query_skip="workflow test"}
-        \\local b = subagent.start{task="fail plain", query_skip="workflow test"}
+        \\local a = subagent.start{task="fail with report", worktree=false,
+        \\  query_skip="workflow test"}
+        \\local b = subagent.start{task="fail plain", worktree=false, query_skip="workflow test"}
         \\local w = wait{ids={a.run, b.run}}
         \\local r1, r2 = w.runs[1], w.runs[2]
         \\return r1.state .. ":" .. r1.error .. ":" .. r1.status .. "|" ..
@@ -1796,8 +1833,10 @@ test "workflow wait: reviewer child resolves verdict from review table" {
         "yw_0000000000000305",
         "session:s1",
         "wait-reviewer",
-        \\local r1 = subagent.start{task="review lane 1", query_skip="workflow test"}
-        \\local r2 = subagent.start{task="review lane 2", query_skip="workflow test"}
+        \\local r1 = subagent.start{task="review lane 1", worktree=false,
+        \\  query_skip="workflow test"}
+        \\local r2 = subagent.start{task="review lane 2", worktree=false,
+        \\  query_skip="workflow test"}
         \\local w = wait{ids={r1.run, r2.run}}
         \\return w.runs[1].verdict .. "|" .. w.runs[1].branch .. "|" ..
         \\  w.runs[2].verdict .. "|" .. w.runs[2].branch
@@ -1848,7 +1887,7 @@ test "workflow wait: wait without ids uses list_children and returns enriched fi
         "yw_0000000000000306",
         "session:s1",
         "wait-all",
-        \\local a = subagent.start{task="lane work", query_skip="workflow test"}
+        \\local a = subagent.start{task="lane work", worktree=false, query_skip="workflow test"}
         \\local w = wait{}
         \\local r = w.runs[1]
         \\return r.status .. "|" .. r.branch .. "|" .. r.head .. "|" .. r.verdict
@@ -2068,7 +2107,8 @@ test "workflow wait: start_child after restart reuses persisted ended child" {
         owner,
         "session:s1",
         "wf4a-idem-restart",
-        "local a = subagent.start{task=\"slice A\", query_skip=\"workflow test\"}\nreturn a.run",
+        "local a = subagent.start{task=\"slice A\", worktree=false, " ++
+            "query_skip=\"workflow test\"}\nreturn a.run",
     );
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.done, s.actor.get(wf_idx).state);
@@ -2114,7 +2154,7 @@ test "workflow wait: start_child refuses when persisted run belongs to another p
         "session:s1",
         "wf4a-foreign-collision",
         \\local ok, err = pcall(function()
-        \\  return subagent.start{task="slice A", query_skip="workflow test"}
+        \\  return subagent.start{task="slice A", worktree=false, query_skip="workflow test"}
         \\end)
         \\return tostring(ok) .. "|" .. tostring(err)
         ,
@@ -4803,9 +4843,12 @@ test "workflow starter blueprints: code_review runs code, review, rework, and re
     defer s.deinit();
 
     var wf = try make_workflow("yw_0000000000000601", "sup:s1", "bp-code-review", loaded.code);
+    try wf.set(gpa, "cwd", EXAMPLE_PROJECT);
     try wf.set(gpa, "workflow_args", "{\"task\":\"add widget\",\"max_rounds\":2}");
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    // A code or fix child gets its own worktree: it spawns when the worktree is ready.
+    _ = try prepare_child_at(&s, "yw_0000000000000601", EXAMPLE_WORKTREE);
     try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
 
     // 1. Initial code child spawns as .subagent/.code with empty `of`.
@@ -4840,6 +4883,7 @@ test "workflow starter blueprints: code_review runs code, review, rework, and re
     try s.send(.{ .report = .{ .run = rev1_idx, .status = .issues } });
     try s.send(.{ .turn_ended = .{ .run = rev1_idx, .end = .{ .done = "add edge test" } } });
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    _ = try prepare_child_at(&s, "yw_0000000000000601", EXAMPLE_WORKTREE);
     try testing.expectEqual(@as(usize, 3), rig.runners.spawned.items.len);
 
     // 3. Rework spawns as .subagent/.code (NOT .reviewer), with empty `of` and prior ID in task.
@@ -4903,6 +4947,7 @@ test "workflow starter blueprints: fanout_impl runs parallel slices and fan-in r
     defer s.deinit();
 
     var wf = try make_workflow("yw_0000000000000602", "sup:s1", "bp-fanout-impl", loaded.code);
+    try wf.set(gpa, "cwd", EXAMPLE_PROJECT);
     try wf.set(
         gpa,
         "workflow_args",
@@ -4911,6 +4956,9 @@ test "workflow starter blueprints: fanout_impl runs parallel slices and fan-in r
     );
     const wf_idx = try s.start(wf);
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(wf_idx).state);
+    // A code or fix child gets its own worktree: it spawns when the worktree is ready.
+    _ = try prepare_child_at(&s, "yw_0000000000000602", EXAMPLE_WORKTREE);
+    _ = try prepare_child_at(&s, "yw_0000000000000602", EXAMPLE_WORKTREE);
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
 
     // 1. Both parallel slices spawn as .subagent/.code with empty `of`.
@@ -6100,6 +6148,155 @@ test "workflow wait: returns bounded answer alongside branch, head, and verdict"
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+const BodyMock = struct {
+    fn start_child(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: runtime.ChildSpec,
+    ) runtime.CallbackError!runtime.StartResult {
+        return .{ .refused = "unused" };
+    }
+    fn lookup_child(
+        _: *anyopaque,
+        arena: std.mem.Allocator,
+        id: []const u8,
+    ) runtime.CallbackError!?runtime.ChildStatus {
+        // The run row keeps one line of each report: this is what a join read before.
+        return .{
+            .id = try arena.dupe(u8, id),
+            .state = .done,
+            .status = .pass,
+            .result = "title line",
+        };
+    }
+    fn list_children(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+    ) runtime.CallbackError![]const runtime.ChildStatus {
+        return &.{};
+    }
+    fn read_mail(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+    ) runtime.CallbackError![]const runtime.MailItem {
+        return &.{};
+    }
+};
+
+test "workflow wait: the whole handoff body of each child survives wait{runs=...}" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try journal.ensure(rig.t.db);
+    const body_one = "title line\n\nfindings:\n- the first finding\n- the second finding\n\n" ++
+        "notes:\nthe last line of child one";
+    const body_two = "title line\nsecond line of child two\nthird line of child two";
+    try subagents_db.handoff_put(rig.t.db, .{
+        .run = "yw_body_one",
+        .status = .pass,
+        .summary = "title line",
+        .body = body_one,
+        .created_at = 10,
+    });
+    try subagents_db.handoff_put(rig.t.db, .{
+        .run = "yw_body_two",
+        .status = .pass,
+        .summary = "title line",
+        .body = body_two,
+        .created_at = 11,
+    });
+    var dummy: u8 = 0;
+    const code =
+        \\local w = wait{runs = {"yw_body_one", "yw_body_two", "yw_no_handoff"}}
+        \\assert(w.runs[3].result == "title line", "a run with no handoff keeps its report line")
+        \\return w.runs[1].result .. "\n==\n" .. w.runs[2].result
+    ;
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_wait_body00001",
+        .code = code,
+        .now_ms = 1000,
+        .callbacks = .{
+            .ctx = &dummy,
+            .start_child = BodyMock.start_child,
+            .lookup_child = BodyMock.lookup_child,
+            .list_children = BodyMock.list_children,
+            .read_mail = BodyMock.read_mail,
+        },
+    });
+    defer res.deinit(gpa);
+    switch (res) {
+        .done => |out| try testing.expectEqualStrings(body_one ++ "\n==\n" ++ body_two, out),
+        .failed => |why| {
+            std.debug.print("workflow wait failed: {s}\n", .{why});
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+const WorktreeCapture = struct {
+    kinds: [8]run_module.TaskKind = undefined,
+    worktrees: [8]bool = undefined,
+    count: u32 = 0,
+
+    fn start_child(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        spec: runtime.ChildSpec,
+    ) runtime.CallbackError!runtime.StartResult {
+        const capture: *WorktreeCapture = @ptrCast(@alignCast(ctx));
+        if (capture.count == capture.kinds.len) return error.Failed;
+        capture.kinds[capture.count] = spec.kind;
+        capture.worktrees[capture.count] = spec.worktree;
+        capture.count += 1;
+        return .{ .ok = try arena.dupe(u8, spec.id) };
+    }
+};
+
+test "workflow lua: a code or fix start with no worktree field gets its own worktree" {
+    const gpa = testing.allocator;
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try journal.ensure(rig.t.db);
+    var capture: WorktreeCapture = .{};
+    const code =
+        \\subagent.code{task = "one", accept = {"c"}}
+        \\subagent.start{kind = "fix", task = "two", accept = {"c"}}
+        \\subagent.code{task = "three", accept = {"c"}, worktree = false}
+        \\subagent.start{kind = "investigate", task = "four"}
+        \\subagent.start{kind = "investigate", task = "five", worktree = true}
+        \\return "started"
+    ;
+    var res = try runtime.replay(gpa, .{
+        .db = rig.t.db,
+        .owner = "yw_wt_default0001",
+        .code = code,
+        .now_ms = 1000,
+        .callbacks = .{
+            .ctx = &capture,
+            .start_child = WorktreeCapture.start_child,
+            .lookup_child = BodyMock.lookup_child,
+            .list_children = BodyMock.list_children,
+            .read_mail = BodyMock.read_mail,
+        },
+    });
+    defer res.deinit(gpa);
+    switch (res) {
+        .done => |out| try testing.expectEqualStrings("started", out),
+        .failed => |why| {
+            std.debug.print("workflow start failed: {s}\n", .{why});
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(5, capture.count);
+    const kinds = [_]run_module.TaskKind{ .code, .fix, .code, .investigate, .investigate };
+    const worktrees = [_]bool{ true, true, false, false, true };
+    try testing.expectEqualSlices(run_module.TaskKind, &kinds, capture.kinds[0..5]);
+    try testing.expectEqualSlices(bool, &worktrees, capture.worktrees[0..5]);
 }
 
 test "workflow verbs: check and inspect_tree journal and replay deterministically" {

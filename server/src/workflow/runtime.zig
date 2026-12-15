@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
 const provider_types = @import("../providers/types.zig");
 const branch_ledger = @import("../subagent/branch_ledger.zig");
+const db_module = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
 const lua_ast = @import("../lua/ast.zig");
 const lua_engine = @import("../lua/engine.zig");
@@ -663,6 +664,39 @@ fn bound_answer(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "{s}{s}", .{ raw[0..cut], WAIT_ANSWER_TRUNC_SUFFIX });
 }
 
+/// The most bytes of one child body that a join gives a workflow.
+pub const CHILD_BODY_BYTES_MAX: usize = 256 << 10;
+
+/// The body that the child `id` filed with done{}: the newest `handoffs` row of the run, cut at
+/// `CHILD_BODY_BYTES_MAX` with the query that reads the rest. `fallback` (the one line that the
+/// run row keeps) answers when the run filed no handoff, and when the handoff does not read:
+/// the read adds detail and must not fail the join.
+pub fn child_body(
+    db: Db,
+    arena: Allocator,
+    id: []const u8,
+    fallback: []const u8,
+) Allocator.Error![]const u8 {
+    const filed = db_module.handoff_latest(db, arena, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("workflow: the handoff of {s} did not read: {t}", .{ id, err });
+            return fallback;
+        },
+    };
+    const handoff = filed orelse return fallback;
+    const body = handoff.body;
+    if (body.len == 0) return fallback;
+    if (body.len <= CHILD_BODY_BYTES_MAX) return body;
+    var cut = CHILD_BODY_BYTES_MAX;
+    while (cut > 0 and (body[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+    return arena.print(
+        "{s}\n...[cut at {d} of {d} bytes; query{{from=\"handoffs\", where={{run=\"{s}\"}}, " ++
+            "full=true}} gives the whole body]",
+        .{ body[0..cut], cut, body.len, id },
+    );
+}
+
 fn field_str(ev: *Eval, t: lua_value.TableId, key: []const u8) []const u8 {
     const v = lua_value.raw_get_str(&ev.o, t, key);
     return if (v.kind == .string) lua_value.as_str(&ev.o, v) else "";
@@ -686,6 +720,22 @@ fn opt_field_str(
 fn field_bool(ev: *Eval, t: lua_value.TableId, key: []const u8) bool {
     const v = lua_value.raw_get_str(&ev.o, t, key);
     return v.kind == .bool and v.u.b;
+}
+
+/// Whether a run of `kind` gets its own worktree when the start names none: a run that edits
+/// code does, so parallel lanes of one workflow do not share one checkout.
+pub fn worktree_default(kind: run_module.TaskKind) bool {
+    return switch (kind) {
+        .code, .fix => true,
+        .review, .investigate, .design, .docs, .integrate, .eval, .summarize => false,
+    };
+}
+
+/// The `worktree` of a start: the given boolean, else the default of `kind`.
+fn start_worktree(ev: *Eval, t: lua_value.TableId, kind: run_module.TaskKind) bool {
+    const given = lua_value.raw_get_str(&ev.o, t, "worktree");
+    if (given.kind == .bool) return given.u.b;
+    return worktree_default(kind);
 }
 
 fn format_side_effect_fail_json(
@@ -887,7 +937,7 @@ fn binding_subagent_start(ev: *Eval, args: []const Value, f: FuncId) LuaError![]
         .base_branch = base_branch,
         .handoff = handoff,
         .from = from,
-        .worktree = field_bool(ev, tbl, "worktree"),
+        .worktree = start_worktree(ev, tbl, kind),
         .group = field_str(ev, tbl, "group"),
     }) catch |err| {
         const err_json = try std.fmt.allocPrint(
@@ -1041,7 +1091,7 @@ fn binding_wait(ev: *Eval, args: []const Value, _: FuncId) LuaError![]const Valu
         out_runs[i] = .{
             .id = st.id,
             .state = @tagName(st.state),
-            .result = st.result,
+            .result = try child_body(rt.opts.db, ev.arena, st.id, st.result),
             .@"error" = st.@"error",
             .status = if (st.status == .none) "" else @tagName(st.status),
             .branch = st.branch,

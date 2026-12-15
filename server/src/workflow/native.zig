@@ -875,7 +875,7 @@ pub fn step(gpa: Allocator, opts: Options) Allocator.Error!StepResult {
         .review => native_strategies.run_review(&runner),
         .review_panel => native_strategies.run_review_panel(&runner),
         .finding => native_strategies.run_finding(&runner),
-        .finding_fan => native_strategies.run_finding_fan(&runner),
+        .finding_fan => runner.fan_in_guard(try native_strategies.run_finding_fan(&runner)),
         .design => native_strategies.run_design(&runner),
         .docs => native_strategies.run_docs(&runner),
         .integrate => native_integrate.run_integrate(&runner),
@@ -1163,6 +1163,60 @@ pub const Runner = struct {
         return .{ .done = .{ .passed = try r.gpa.dupe(u8, summary) } };
     }
 
+    /// The input of a journaled step, as far as the fan-in check reads it.
+    const FanStepInput = struct { stage: []const u8 = "" };
+
+    /// The stages whose members a fan joins: `finding_fan` gives each sub-question step this
+    /// stage name.
+    const FanMemberStage = enum { sub_question };
+
+    /// Turns a passed fan into `fan_member_failed` when a member ended `done` and `pass` with
+    /// no answer and no handoff body: the join had nothing from that member. Each member is
+    /// terminal when a fan passes, so no run stays live behind the block.
+    fn fan_in_guard(r: *Runner, result: StepResult) Allocator.Error!StepResult {
+        var passed = result;
+        switch (passed) {
+            .wait, .failed => return result,
+            .done => |outcome| switch (outcome) {
+                .passed => {},
+                .reviewed, .blocked => return result,
+            },
+        }
+        errdefer passed.deinit(r.gpa);
+        const steps = journal.journal_load(r.opts.db, r.arena, r.opts.owner) catch |err| {
+            const msg = try std.fmt.allocPrint(r.gpa, "workflow journal load failed: {t}", .{err});
+            passed.deinit(r.gpa);
+            return .{ .failed = msg };
+        };
+        // `journal_load` gives at most `journal.STEPS_MAX` steps.
+        for (steps) |st| {
+            if (st.state != .done) continue;
+            const input = std.json.parseFromSliceLeaky(FanStepInput, r.arena, st.input, .{
+                .ignore_unknown_fields = true,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (std.meta.stringToEnum(FanMemberStage, input.stage) == null) continue;
+            const eval = r.decode_work_record(st.result orelse "{}") catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadRecord => continue,
+            };
+            if (eval.state != .done or eval.report != .pass) continue;
+            if (eval.answer.len > 0) continue;
+            const body = try runtime.child_body(r.opts.db, r.arena, eval.child_id, eval.result);
+            if (body.len > 0) continue;
+            const detail = try std.fmt.allocPrint(
+                r.gpa,
+                "fan member {s} completed with an empty handoff body",
+                .{eval.child_id},
+            );
+            passed.deinit(r.gpa);
+            return .{ .done = .{ .blocked = .{ .cause = .fan_member_failed, .detail = detail } } };
+        }
+        return passed;
+    }
+
     fn blocked_from_work(r: *Runner, work: WorkEval) Allocator.Error!?Outcome {
         if (work.refused.len > 0) {
             return .{ .blocked = .{
@@ -1432,11 +1486,12 @@ pub const Runner = struct {
             } };
         }
 
+        const body = try runtime.child_body(r.opts.db, r.arena, status.id, status.result);
         const record: WorkRecord = .{
             .child_id = status.id,
             .state = @tagName(status.state),
             .report = @tagName(status.status),
-            .result = status.result,
+            .result = body,
             .@"error" = status.@"error",
             .branch = status.branch,
             .head = status.head,
@@ -1462,7 +1517,7 @@ pub const Runner = struct {
             .child_id = status.id,
             .state = status.state,
             .report = status.status,
-            .result = status.result,
+            .result = body,
             .@"error" = status.@"error",
             .branch = status.branch,
             .head = status.head,

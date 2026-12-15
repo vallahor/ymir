@@ -126,6 +126,27 @@ pub fn run_live_child_ids(
     return live.items;
 }
 
+/// The live `subagent.code` runs that `parent` started itself, in creation order. A workflow,
+/// an orchestrator, a reviewer and a specialist are not raw code lanes; their own children
+/// name them as the parent, not `parent`.
+pub fn run_live_raw_code_child_ids(
+    db: Db,
+    arena: std.mem.Allocator,
+    parent: []const u8,
+) Error![]const []const u8 {
+    const children = try run_load_children(db, arena, parent);
+    var live: std.ArrayList([]const u8) = .empty;
+    for (children) |child| {
+        if (child.state.terminal()) continue;
+        if (child.kind != .code) continue;
+        switch (child.role) {
+            .subagent => try live.append(arena, child.id),
+            .main, .orchestrator, .oracle, .reviewer, .specialist, .consultant, .workflow => {},
+        }
+    }
+    return live.items;
+}
+
 /// All runs of the project in creation order, up to `RUNS_ALL_MAX` plus one sentinel row so
 /// callers that need the complete set can detect truncation. Owned by `gpa`, as `run_load`.
 pub fn run_load_all(db: Db, gpa: std.mem.Allocator) Error![]Run {
@@ -274,6 +295,171 @@ pub fn result_insert_unique(
         if (db.changes() == 1) return key;
     }
     return error.KeyCollision;
+}
+
+// ---- handoffs ---------------------------------------------------------------------------
+
+/// The most bytes of one handoff body that the table takes. A longer body is refused whole.
+pub const HANDOFF_BODY_BYTES_MAX: u32 = 4 << 20;
+
+/// `handoffs` holds one row for each filed handoff of a run. The primary key serves the reads
+/// by run; `handoffs_created` serves the reads by time.
+const HANDOFF_SCHEMA =
+    \\CREATE TABLE IF NOT EXISTS handoffs (run TEXT NOT NULL, status TEXT NOT NULL,
+    \\ summary TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+    \\ issues_json TEXT NOT NULL DEFAULT '[]', not_checked_json TEXT NOT NULL DEFAULT '[]',
+    \\ artifacts_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
+    \\ PRIMARY KEY (run, created_at));
+    \\CREATE INDEX IF NOT EXISTS handoffs_created ON handoffs (created_at);
+;
+
+/// The complete handoff of a run: the status, the summary and the body with no cut, and the
+/// lists as JSON arrays.
+pub const Handoff = struct {
+    run: []const u8,
+    status: run_module.Report,
+    summary: []const u8 = "",
+    body: []const u8 = "",
+    issues_json: []const u8 = "[]",
+    not_checked_json: []const u8 = "[]",
+    artifacts_json: []const u8 = "[]",
+    created_at: i64,
+};
+
+pub const HandoffError = Error || error{HandoffTooLarge};
+
+/// Makes the `handoffs` table and its index when they are absent. Safe to call again.
+pub fn handoff_schema_ensure(db: Db) Error!void {
+    try db.exec(HANDOFF_SCHEMA);
+}
+
+/// Saves the complete handoff of `handoff.run`. A second handoff of the same run at the same
+/// time replaces the first; a later one adds a row.
+pub fn handoff_put(db: Db, handoff: Handoff) HandoffError!void {
+    if (handoff.body.len > HANDOFF_BODY_BYTES_MAX) return error.HandoffTooLarge;
+    if (handoff.summary.len > HANDOFF_BODY_BYTES_MAX) return error.HandoffTooLarge;
+    try handoff_schema_ensure(db);
+    var statement = try db.prepare("INSERT OR REPLACE INTO handoffs (run, status, summary, " ++
+        "body, issues_json, not_checked_json, artifacts_json, created_at) " ++
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)");
+    defer statement.finalize();
+    try statement.bind_text(1, handoff.run);
+    try statement.bind_text(2, @tagName(handoff.status));
+    try statement.bind_text(3, handoff.summary);
+    try statement.bind_text(4, handoff.body);
+    try statement.bind_text(5, handoff.issues_json);
+    try statement.bind_text(6, handoff.not_checked_json);
+    try statement.bind_text(7, handoff.artifacts_json);
+    try statement.bind_int(8, handoff.created_at);
+    _ = try statement.step();
+}
+
+/// The newest handoff of `run`, copied into `arena`; null when the run filed none.
+pub fn handoff_latest(db: Db, arena: std.mem.Allocator, run: []const u8) Error!?Handoff {
+    try handoff_schema_ensure(db);
+    var statement = try db.prepare("SELECT status, summary, body, issues_json, " ++
+        "not_checked_json, artifacts_json, created_at FROM handoffs WHERE run = ?1 " ++
+        "ORDER BY created_at DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, run);
+    if (!try statement.step()) return null;
+    const status = std.meta.stringToEnum(run_module.Report, statement.column_text(0)) orelse
+        return error.BadRow;
+    return .{
+        .run = try arena.dupe(u8, run),
+        .status = status,
+        .summary = try arena.dupe(u8, statement.column_text(1)),
+        .body = try arena.dupe(u8, statement.column_text(2)),
+        .issues_json = try arena.dupe(u8, statement.column_text(3)),
+        .not_checked_json = try arena.dupe(u8, statement.column_text(4)),
+        .artifacts_json = try arena.dupe(u8, statement.column_text(5)),
+        .created_at = statement.column_int(6),
+    };
+}
+
+/// The most handoff rows that one list read gives.
+pub const HANDOFF_LIST_ROWS_MAX: u32 = 200;
+
+/// Which handoffs a list read keeps.
+pub const HandoffFilter = struct {
+    /// Empty: the handoffs of every run.
+    run: []const u8 = "",
+    /// Null: every status.
+    status: ?run_module.Report = null,
+    /// Cut at `HANDOFF_LIST_ROWS_MAX`.
+    limit: u32 = 20,
+};
+
+/// The handoffs that `filter` keeps, newest first, copied into `arena`.
+pub fn handoff_list(
+    db: Db,
+    arena: std.mem.Allocator,
+    filter: HandoffFilter,
+) Error![]const Handoff {
+    try handoff_schema_ensure(db);
+    var statement = try db.prepare("SELECT run, status, summary, body, issues_json, " ++
+        "not_checked_json, artifacts_json, created_at FROM handoffs " ++
+        "WHERE (?1 = '' OR run = ?1) AND (?2 = '' OR status = ?2) " ++
+        "ORDER BY created_at DESC, run LIMIT ?3");
+    defer statement.finalize();
+    try statement.bind_text(1, filter.run);
+    try statement.bind_text(2, if (filter.status) |status| @tagName(status) else "");
+    try statement.bind_int(3, @min(filter.limit, HANDOFF_LIST_ROWS_MAX));
+    var rows: std.ArrayList(Handoff) = .empty;
+    // The LIMIT of the statement bounds this loop.
+    while (try statement.step()) {
+        const status = std.meta.stringToEnum(run_module.Report, statement.column_text(1)) orelse
+            return error.BadRow;
+        try rows.append(arena, .{
+            .run = try arena.dupe(u8, statement.column_text(0)),
+            .status = status,
+            .summary = try arena.dupe(u8, statement.column_text(2)),
+            .body = try arena.dupe(u8, statement.column_text(3)),
+            .issues_json = try arena.dupe(u8, statement.column_text(4)),
+            .not_checked_json = try arena.dupe(u8, statement.column_text(5)),
+            .artifacts_json = try arena.dupe(u8, statement.column_text(6)),
+            .created_at = statement.column_int(7),
+        });
+    }
+    return rows.items;
+}
+
+// ---- session route pin ------------------------------------------------------------------
+
+/// The longest stored route pin: a model route and an effort word.
+pub const ROUTE_PIN_BYTES_MAX: u32 = 512;
+const ROUTE_PIN_KEY_PREFIX = "route_pin:";
+const ROUTE_PIN_KEY_BYTES_MAX: u32 = 256;
+
+pub const RoutePinError = Error || error{RoutePinTooLarge};
+
+/// Pins the model route of `session` in kv. `value` is `<provider/id>` or
+/// `<provider/id>\t<effort>`; an empty value removes the pin.
+pub fn route_pin_put(db: Db, session: []const u8, value: []const u8) RoutePinError!void {
+    if (value.len > ROUTE_PIN_BYTES_MAX) return error.RoutePinTooLarge;
+    var key_buffer: [ROUTE_PIN_KEY_BYTES_MAX]u8 = undefined;
+    const key = std.mem.print(&key_buffer, ROUTE_PIN_KEY_PREFIX ++ "{s}", .{session}) catch
+        return error.RoutePinTooLarge;
+    if (value.len == 0) {
+        var statement = try db.prepare("DELETE FROM kv WHERE key = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, key);
+        _ = try statement.step();
+        return;
+    }
+    try kv_put(db, key, value);
+}
+
+/// The pinned route of `session` copied into `buffer`; null when the session has no pin.
+pub fn route_pin_get(
+    db: Db,
+    buffer: *[ROUTE_PIN_BYTES_MAX]u8,
+    session: []const u8,
+) Error!?[]const u8 {
+    var key_buffer: [ROUTE_PIN_KEY_BYTES_MAX]u8 = undefined;
+    const key = std.mem.print(&key_buffer, ROUTE_PIN_KEY_PREFIX ++ "{s}", .{session}) catch
+        return null;
+    return kv_get(db, buffer, key);
 }
 
 /// An open inline stage started by `subagent.<verb>{inline=true}` for a main or oracle caller.
@@ -2976,4 +3162,116 @@ test "subagents db: request_rows_take_owned claims only matching host senders" {
     try testing.expectEqual(@as(usize, 2), remaining.len);
     try testing.expectEqualStrings("sup:s_host_a", remaining[0].sender);
     try testing.expectEqualStrings("sup:s_host_a", remaining[1].sender);
+}
+
+test "subagents db: a handoff keeps the whole body and the newest one answers" {
+    var t = try TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(try handoff_latest(t.db, arena, "yw_a") == null);
+    const filler: [9000]u8 = @splat('x');
+    const body = "line one\nline two\n\n- finding a\n- finding b\n" ++ filler;
+    try handoff_put(t.db, .{
+        .run = "yw_a",
+        .status = .issues,
+        .summary = "first",
+        .body = "old body",
+        .created_at = 10,
+    });
+    try handoff_put(t.db, .{
+        .run = "yw_a",
+        .status = .pass,
+        .summary = "line one\nline two",
+        .body = body,
+        .issues_json = "[\"i1\"]",
+        .not_checked_json = "[\"n1\",\"n2\"]",
+        .artifacts_json = "[\"docs/a.md\"]",
+        .created_at = 20,
+    });
+    try handoff_put(t.db, .{ .run = "yw_b", .status = .blocked, .created_at = 30 });
+    // The schema call is safe to repeat, and the rows stay after a restart.
+    try handoff_schema_ensure(t.db);
+    try t.reopen();
+    const latest = try handoff_latest(t.db, arena, "yw_a") orelse return error.TestNoHandoff;
+    try testing.expectEqual(run_module.Report.pass, latest.status);
+    try testing.expectEqualStrings("line one\nline two", latest.summary);
+    try testing.expectEqualStrings(body, latest.body);
+    try testing.expectEqualStrings("[\"i1\"]", latest.issues_json);
+    try testing.expectEqualStrings("[\"n1\",\"n2\"]", latest.not_checked_json);
+    try testing.expectEqualStrings("[\"docs/a.md\"]", latest.artifacts_json);
+    try testing.expectEqual(20, latest.created_at);
+    // A body over the limit is refused whole: no cut row.
+    const large = try arena.alloc(u8, HANDOFF_BODY_BYTES_MAX + 1);
+    @memset(large, 'y');
+    try testing.expectError(error.HandoffTooLarge, handoff_put(t.db, .{
+        .run = "yw_c",
+        .status = .pass,
+        .body = large,
+        .created_at = 40,
+    }));
+    try testing.expect(try handoff_latest(t.db, arena, "yw_c") == null);
+}
+
+test "subagents db: a session route pin is set, read and removed" {
+    var t = try TestDb.init();
+    defer t.deinit();
+    var buffer: [ROUTE_PIN_BYTES_MAX]u8 = undefined;
+    try testing.expect(try route_pin_get(t.db, &buffer, "s_one") == null);
+    try route_pin_put(t.db, "s_one", "anthropic/model-a\thigh");
+    const pin = try route_pin_get(t.db, &buffer, "s_one") orelse return error.TestNoPin;
+    try testing.expectEqualStrings("anthropic/model-a\thigh", pin);
+    try testing.expect(try route_pin_get(t.db, &buffer, "s_two") == null);
+    try route_pin_put(t.db, "s_one", "");
+    try testing.expect(try route_pin_get(t.db, &buffer, "s_one") == null);
+    const large: [ROUTE_PIN_BYTES_MAX + 1]u8 = @splat('m');
+    try testing.expectError(error.RoutePinTooLarge, route_pin_put(t.db, "s_one", &large));
+}
+
+test "subagents db: only a live subagent run of kind code is a raw code lane" {
+    const gpa = testing.allocator;
+    var t = try TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Row = struct {
+        id: []const u8,
+        role: run_module.Role,
+        kind: run_module.TaskKind,
+        state: run_module.State,
+        parent: []const u8 = "sup:s_main",
+    };
+    const rows = [_]Row{
+        .{ .id = "yw_queued", .role = .subagent, .kind = .code, .state = .queued },
+        .{ .id = "yw_done", .role = .subagent, .kind = .code, .state = .done },
+        .{ .id = "yw_review", .role = .reviewer, .kind = .review, .state = .running },
+        .{ .id = "yw_flow", .role = .workflow, .kind = .code, .state = .running },
+        .{ .id = "yw_orch", .role = .orchestrator, .kind = .code, .state = .running },
+        .{ .id = "yw_look", .role = .subagent, .kind = .investigate, .state = .running },
+        .{ .id = "yw_sleeps", .role = .subagent, .kind = .code, .state = .sleeping },
+        .{
+            .id = "yw_other",
+            .role = .subagent,
+            .kind = .code,
+            .state = .running,
+            .parent = "yw_flow",
+        },
+    };
+    for (rows, 1..) |row, index| {
+        try run_put(t.db, gpa, &.{
+            .id = row.id,
+            .parent = row.parent,
+            .task = "t",
+            .role = row.role,
+            .kind = row.kind,
+            .state = row.state,
+            .created_ms = @intCast(index),
+        }, "s_main", null);
+    }
+    const live = try run_live_raw_code_child_ids(t.db, arena, "sup:s_main");
+    try testing.expectEqual(2, live.len);
+    try testing.expectEqualStrings("yw_queued", live[0]);
+    try testing.expectEqualStrings("yw_sleeps", live[1]);
 }
