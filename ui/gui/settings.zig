@@ -20,14 +20,13 @@ pub const Display = struct {
     chat_rich_blocks: bool = true,
     font_scale_percent: u16 = 100,
 
-    /// The options of the ymui context: reduced motion.
+    /// The options of the ymui context: the element budget of a window and reduced motion.
     pub fn context_options(display: Display) ymui.context.Options {
-        var options: ymui.context.Options = .{
-            .reduce_motion = display.reduce_motion,
-            .log_drag = display.log_drag,
-            // The window never ends on a full element budget: it draws what fits.
-            .draw_on_overflow = true,
-        };
+        var options: ymui.context.Options = .window;
+        options.reduce_motion = display.reduce_motion;
+        options.log_drag = display.log_drag;
+        // The window never ends on a full element budget: it draws what fits.
+        options.draw_on_overflow = true;
         for (&options.theme.styles.values) |*style| style.hover_fade = display.hover_fades;
         return options;
     }
@@ -68,6 +67,15 @@ test "gui settings: the font scale takes a percent in its limits" {
     try std.testing.expectError(error.Usage, font_scale_of("301"));
     try std.testing.expectError(error.Usage, font_scale_of("1.5"));
     try std.testing.expectError(error.Usage, font_scale_of(""));
+}
+
+test "gui settings: the context has the element budget of a window and draws what fits" {
+    const options = (Display{ .reduce_motion = true }).context_options();
+    try std.testing.expectEqual(ymui.context.WINDOW_ELEMENTS_MAX, options.elements_max);
+    try std.testing.expect(options.commands_max >= options.elements_max);
+    try std.testing.expect(options.clay_elements_max >= options.elements_max);
+    try std.testing.expect(options.draw_on_overflow);
+    try std.testing.expect(options.reduce_motion);
 }
 
 test "gui settings: the font scale grows the UI scale, the line and the spacing, not the window" {

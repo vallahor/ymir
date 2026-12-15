@@ -47,6 +47,10 @@ const legacy_ids = @import("legacy_ids.zig");
 pub const CLAY_ELEMENTS_DEFAULT: u32 = 8192;
 /// Bounded maximum Clay element capacity when recovering from capacity errors (~40 MiB arena).
 pub const CLAY_ELEMENTS_MAX: u32 = 65536;
+/// The elements of one frame of a desktop window. A code line draws up to 64 parts, so the
+/// default budget ends at about 60 visible lines of dense code. A tall window shows more than
+/// 100 lines in each of two panes (the timeline and a diff or a file): 2 * 108 * 64 parts.
+pub const WINDOW_ELEMENTS_MAX: u32 = 16384;
 /// Clay's default persistent text-measurement word cache capacity.
 pub const CLAY_MEASURE_WORDS_DEFAULT: u32 = 16384;
 /// Bounded maximum Clay text-measurement word cache capacity (~2.6 MiB words buffer).
@@ -89,7 +93,19 @@ pub const Options = struct {
     /// A build that runs out of elements ends early: `renderer.run_frame` closes the open
     /// elements, draws what fits, logs the overflow once and returns the frame, not the error.
     draw_on_overflow: bool = false,
+
+    /// The budget of a desktop window: a frame of visible lines only, each line dense. Clay
+    /// starts at the same count and grows on demand (`Context.recover_layout_error`).
+    pub const window: Options = .{
+        .elements_max = WINDOW_ELEMENTS_MAX,
+        .commands_max = 2 * WINDOW_ELEMENTS_MAX,
+        .clay_elements_max = WINDOW_ELEMENTS_MAX,
+    };
 };
+
+comptime {
+    assert(WINDOW_ELEMENTS_MAX <= CLAY_ELEMENTS_MAX);
+}
 
 /// Cap band in logical pixels relative to the top of the supplied line slot.
 pub const InkBand = struct { top: f32, bottom: f32 };

@@ -882,7 +882,9 @@ fn span_ends_at_or_before(offset: u32, span: CodeSpan) bool {
     return span.start + span.len <= offset;
 }
 
-/// Draws a code line with syntax highlight spans and tab expansion to 4-column stops.
+/// Draws a code line with syntax highlight spans and tab expansion to 4-column stops. Spans of
+/// one role with only spaces between them are one label: a row of brackets or operators costs
+/// one element of the frame, not one for each token.
 pub fn draw_code_line(
     ctx: *Context,
     text: []const u8,
@@ -914,13 +916,22 @@ pub fn draw_code_line(
         }
         const span = spans[index];
         const span_start = @max(span.start, offset + position) - offset;
-        const span_end = @min(span.start + span.len, end) - offset;
+        var span_end = @min(span.start + span.len, end) - offset;
         const gap = text[position..span_start];
         if (std.mem.trimStart(u8, gap, " ").len > 0) {
             try draw_code_label(ctx, marks, gap, options);
             position = span_start;
             continue;
         }
+        while (index + 1 < spans.len) : (index += 1) {
+            const next = spans[index + 1];
+            if (next.role != span.role) break;
+            if (next.start < offset + span_end or next.start >= end) break;
+            const between = text[span_end .. next.start - offset];
+            if (std.mem.trimStart(u8, between, " ").len > 0) break;
+            span_end = @min(next.start + next.len, end) - offset;
+        }
+        assert(span_end <= text.len);
         options.code = span.role;
         try draw_code_label(ctx, marks, text[position..span_end], options);
         position = span_end;

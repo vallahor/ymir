@@ -9512,3 +9512,81 @@ test "output box: boundary scroll chaining propagates to outer timeline and bars
     _ = try t.settle(ctx, &screen);
     try testing.expect(view.last_first < outer_before);
 }
+
+/// The fields of a `read` call whose output has `lines` lines of `words` words of two letters.
+/// Each word is a code span and the roles of neighbor spans differ, so a word is one part.
+fn dense_code_fields(arena: std.mem.Allocator, lines: u32, words: u32) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var spans: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("\"args\":{\"path\":\"a.lua\"},\"output\":\"");
+    var at: u32 = 0;
+    for (0..lines) |line| {
+        if (line > 0) {
+            try out.writer.writeAll("\\n");
+            at += 1;
+        }
+        for (0..words) |word| {
+            try out.writer.writeAll("ab ");
+            if (at > 0) try spans.writer.writeByte(',');
+            const role: u32 = if (word % 2 == 0) 1 else 8;
+            try spans.writer.print("[{d},2,{d}]", .{ at, role });
+            at += 3;
+        }
+    }
+    try out.writer.print(
+        "\",\"x-ymir/highlight\":[{{\"field\":\"output\",\"spans\":[{s}]}}]",
+        .{spans.written()},
+    );
+    return out.written();
+}
+
+test "code line: a tall window of dense code lines fits the element budget of a window" {
+    const lines_total = 240;
+    const lines_shown = 110;
+    const parts = timeline_view.CODE_PARTS_MAX;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const fields = try dense_code_fields(arena.allocator(), lines_total, parts);
+    var f = try MarkdownFrame.init_tool("read", fields, "completed");
+    defer f.deinit();
+    const ctx = try Context.create(gpa, .window);
+    f.ctx.destroy(gpa);
+    f.ctx = ctx;
+    f.renderer.deinit();
+    f.renderer = .init(gpa, .pixels(.{ .width = 1600, .height = 20 * lines_shown }, 1));
+    f.lines = lines_shown;
+    f.column_width = 1500;
+    f.view.output_full.set(0);
+    try open_group(&f);
+    f.view.set_open(0, true);
+    _ = try f.frame();
+    // No `draw_on_overflow`: a frame out of elements is error.ElementsFull here.
+    _ = try f.frame();
+    const count = f.ctx.ids.count();
+    // The lines in view have `parts` parts each: more than the default budget of a context.
+    try testing.expect(count > lines_shown * (parts - 1));
+    try testing.expect(count > (ymui.context.Options{}).elements_max);
+    // The lines out of view draw nothing.
+    try testing.expect(count < (lines_shown + 16) * (parts + 2));
+    try testing.expect(count < ymui.context.WINDOW_ELEMENTS_MAX);
+}
+
+test "code line: neighbor spans of one role draw as one label" {
+    var f = try MarkdownFrame.init_tool(
+        "read",
+        "\"args\":{\"path\":\"a.lua\"},\"output\":\"f(( a ))\"," ++
+            "\"x-ymir/highlight\":[{\"field\":\"output\",\"spans\":" ++
+            "[[0,1,5],[1,1,14],[2,1,14],[4,1,8],[6,1,14],[7,1,14]]}]",
+        "completed",
+    );
+    defer f.deinit();
+    try open_group(&f);
+    try click(&f, try label_center(&try f.frame(), "Read"));
+    const result = try f.frame();
+    const open = try label_box(&result, "((");
+    const name = try label_box(&result, " a");
+    const close = try label_box(&result, " ))");
+    try testing.expectEqual(open.x + open.width, name.x);
+    try testing.expectEqual(name.x + name.width, close.x);
+    try testing.expectError(error.LabelNotShown, label_box(&result, "("));
+}
