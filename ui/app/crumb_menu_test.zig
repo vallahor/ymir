@@ -318,3 +318,65 @@ test "subagent breadcrumb: loading state shows spinner and hides empty text at n
         try s.expect_text("\"No subagents\"");
     }
 }
+
+test "title strip: compact muted separator and symmetric crumb_part insets at s1 and s2" {
+    const frame_layout = @import("frame_layout.zig");
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init(&.{});
+        defer s.deinit();
+        s.t.frame_metrics = ymui.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1)
+            .with_density(density);
+        s.ctx.refresh(@src());
+        try s.settle();
+
+        const sizes = frame_layout.Sizes.of(&s.t.frame_metrics);
+        try testing.expectApproxEqAbs(@as(f32, 12), sizes.crumb_separator, 0.01);
+        const sep = try s.box("crumb_sep_project");
+        try testing.expectApproxEqAbs(sizes.crumb_separator, sep.width, 0.01);
+
+        var sep_color: ?ymui.command.ColorToken = null;
+        var sep_icon: ?ymui.metrics.Rect = null;
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text or cmd.data == .none) continue;
+            const data = s.ctx.data.items[@backingInt(cmd.data)];
+            if (data.icon != .chevron_right) continue;
+            if (sep.contains(cmd.box.center())) {
+                sep_color = data.color;
+                sep_icon = cmd.box;
+                break;
+            }
+        }
+        try testing.expectEqual(
+            ymui.command.ColorToken.muted,
+            sep_color orelse return error.MissingSep,
+        );
+        const icon_box = sep_icon orelse return error.MissingSep;
+        const eps = 0.5 / density;
+        try testing.expect(icon_box.x >= sep.x - eps);
+        try testing.expect(icon_box.y >= sep.y - eps);
+        try testing.expect(icon_box.x + icon_box.width <= sep.x + sep.width + eps);
+        try testing.expect(icon_box.y + icon_box.height <= sep.y + sep.height + eps);
+        try testing.expectApproxEqAbs(sep.center().x, icon_box.center().x, eps);
+        try testing.expectApproxEqAbs(sep.center().y, icon_box.center().y, eps);
+
+        // P1 / M4: symmetric Space.sm insets on crumb_project with zero trailing slack.
+        const proj = try s.box("crumb_project");
+        var proj_text: ?ymui.metrics.Rect = null;
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            if (!std.mem.eql(u8, s.ctx.event_text(cmd.kind.text.text), "project")) continue;
+            if (proj.contains(cmd.box.center())) {
+                proj_text = cmd.box;
+                break;
+            }
+        }
+        const tbox = proj_text orelse return error.MissingProjectText;
+        const pad: f32 = @floatFromInt(s.t.frame_metrics.space(.sm));
+        const left = tbox.x - proj.x;
+        const right = (proj.x + proj.width) - (tbox.x + tbox.width);
+        try testing.expectApproxEqAbs(pad, left, 1.0 / density);
+        try testing.expectApproxEqAbs(pad, right, 1.0 / density);
+        try testing.expectApproxEqAbs(left, right, 1.0 / density);
+    }
+}

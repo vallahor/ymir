@@ -3082,3 +3082,116 @@ test "sidebar alt peek: holding Alt reveals inline branch and worktree badges on
     try T.expect(!s.shown("session_branch_1"));
     try T.expect(!s.shown("session_branch_2"));
 }
+
+test "sidebar subagent tree: nested child row draws ancestor continuation rail" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.wall_ms = NOW_MS;
+    try s.load_subagents(&.{
+        .{
+            .session = "sub_1",
+            .role = "worker",
+            .name = "Subagent 1",
+            .state = "running",
+        },
+        .{
+            .session = "child_rev_1",
+            .role = "reviewer",
+            .name = "Child Reviewer 1",
+            .state = "running",
+            .parent_id = "sub_1",
+        },
+        .{
+            .session = "sub_2",
+            .role = "worker",
+            .name = "Subagent 2",
+            .state = "running",
+        },
+    });
+
+    const pyramid = try row_icon_box(&s, "session_0", .pyramid);
+    const trunk = pyramid.x + pyramid.width / 2;
+    const child_row = s.ctx.box_of(s.ctx.find_tag("child_0_1").?).?;
+    const sub2_row = s.ctx.box_of(s.ctx.find_tag("child_0_2").?).?;
+    var sess_buf: [8]ymui.metrics.Rect = undefined;
+    const sess_lines = try tree_lines(&s, "session_0", &sess_buf);
+    const expected_width = sess_lines[0].width;
+    var buffer: [16]ymui.metrics.Rect = undefined;
+    const lines = try tree_lines(&s, "child_0_1", &buffer);
+
+    // Depth-0 continuation rail runs continuously across the depth-1 child row and its gap.
+    const rail = try line_at(lines, trunk, child_row.y + child_row.height / 2);
+    try T.expect(rail.width > 0);
+    try T.expectApproxEqAbs(expected_width, rail.width, 0.01);
+    try T.expectApproxEqAbs(trunk, rail.x + rail.width / 2, 0.01);
+    try T.expectApproxEqAbs(child_row.y, rail.y, 0.01);
+    try T.expectApproxEqAbs(sub2_row.y, rail.y + rail.height, 0.01);
+}
+
+test "sidebar pills: assoc and branch chips keep symmetric md insets at s1 and s2" {
+    const sidebar = @import("sidebar.zig");
+    for ([_]f32{ 1, 2 }) |density| {
+        var s = try Screen.init();
+        defer s.deinit();
+        s.t.frame_metrics = ymui.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1)
+            .with_density(density);
+        s.app.panels.sidebar_w = 340;
+        try s.app.set_sessions(&.{
+            .{
+                .id = "s_assoc",
+                .title = "fix{issue=\"#19\"} fix{pr=\"#45\"} #200 PR #99",
+                .status = .running,
+            },
+        });
+        try s.app.set_current("s_assoc");
+        try sidebar.load_fixture(&s.app, .{
+            .now = "2026-11-22T10:00:00.000Z",
+            .projects = &.{
+                .{ .name = "ymir", .branch = "feat/ui", .cwd = "/work/ymir" },
+            },
+            .rows = &.{
+                .{ .id = "s_assoc", .project = 0 },
+            },
+        });
+        try s.load_subagents(&.{
+            .{
+                .session = "child_a",
+                .role = "worker",
+                .name = "Child worker",
+                .task = "fix #19 #45",
+                .state = "running",
+            },
+        });
+        const expected_inset: f32 = @floatFromInt(s.t.frame_metrics.space(.md));
+        // At rest: session_assoc_0 and child_assoc_0_0 show with symmetric md insets.
+        for ([_]struct { tag: []const u8, text: []const u8 }{
+            .{ .tag = "session_assoc_0", .text = "#19 +3" },
+            .{ .tag = "child_assoc_0_0", .text = "#19 +1" },
+        }) |case| {
+            const pill_id = s.ctx.find_tag(case.tag) orelse return error.TagNotFound;
+            const pill = s.ctx.box_of(pill_id) orelse return error.BoxNotFound;
+            const label = try s.text_box(case.tag, case.text);
+            const left = label.x - pill.x;
+            const right = (pill.x + pill.width) - (label.x + label.width);
+            try T.expectApproxEqAbs(expected_inset, left, 1.0 / density);
+            try T.expectApproxEqAbs(expected_inset, right, 1.0 / density);
+            try T.expectApproxEqAbs(left, right, 1.0 / density);
+        }
+
+        // With Alt held: session_branch_0 also keeps symmetric md + border insets.
+        try s.t.push(.{ .motion = .{
+            .position = .{ .x = 40, .y = 120 },
+            .mods = .{ .alt = true },
+        } });
+        try s.frame();
+        const branch_id = s.ctx.find_tag("session_branch_0") orelse return error.TagNotFound;
+        const branch_pill = s.ctx.box_of(branch_id) orelse return error.BoxNotFound;
+        const branch_label = try s.text_box("session_branch_0", "feat/ui");
+        const b_left = branch_label.x - branch_pill.x;
+        const b_right = (branch_pill.x + branch_pill.width) - (branch_label.x + branch_label.width);
+        try T.expectApproxEqAbs(expected_inset, b_left, 1.0 / density);
+        try T.expectApproxEqAbs(expected_inset, b_right, 1.0 / density);
+        try T.expectApproxEqAbs(b_left, b_right, 1.0 / density);
+    }
+}

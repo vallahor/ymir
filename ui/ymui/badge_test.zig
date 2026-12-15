@@ -208,7 +208,7 @@ const Tag = struct {
 
 test "ymui badge: a tag lays out its close button and removes only on activation" {
     const sizes = [_]Metrics{ cells, pixels };
-    for (sizes, [_]f32{ 1, 18 }, [_]f32{ 7, 55 }) |frame_metrics, height, width| {
+    for (sizes, [_]f32{ 1, 18 }, [_]f32{ 7, 59 }) |frame_metrics, height, width| {
         var probe: Probe(Tag) = try .init(frame_metrics, .{});
         defer probe.deinit();
         var fired: u32 = 0;
@@ -247,4 +247,23 @@ test "ymui badge: a disabled or fixed tag does not take focus or request removal
     screen.removable = false;
     _ = try probe.settle(screen);
     try std.testing.expect(probe.ctx.find_tag("remove") == null);
+}
+
+test "ymui badge: tag keeps symmetric md horizontal insets at s1 and s2" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const frame_metrics = Metrics.pixels(.{ .width = 400, .height = 200 }, 1)
+            .with_density(density);
+        var probe: Probe(Tag) = try .init(frame_metrics, .{});
+        defer probe.deinit();
+        var fired: u32 = 0;
+        _ = try probe.settle(.{ .fired = &fired, .removable = false });
+        const chip = try probe.box_of("chip");
+        const label = probe.shown("Zig") orelse return error.MissingLabel;
+        const left = label.x - chip.x;
+        const right = (chip.x + chip.width) - (label.x + label.width);
+        const expected: f32 = @floatFromInt(frame_metrics.space(.md));
+        try std.testing.expectApproxEqAbs(expected, left, 1.0 / density);
+        try std.testing.expectApproxEqAbs(expected, right, 1.0 / density);
+        try std.testing.expectApproxEqAbs(left, right, 1.0 / density);
+    }
 }

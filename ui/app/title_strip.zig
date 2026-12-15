@@ -28,6 +28,12 @@ pub const Error = frame_layout.Error;
 pub const Crumbs = struct {
     /// The project folder's name; empty: no project part.
     project: []const u8,
+    /// Disambiguating path tail (e.g. "projects/ymir") when another project shares the basename.
+    project_place: []const u8 = "",
+    /// Full project root path shown in the project crumb tooltip and dropdown header.
+    project_root: []const u8 = "",
+    /// Active git branch or worktree label for the current project, when known.
+    project_branch: []const u8 = "",
     /// The open session's title, else "New session".
     session: []const u8,
     /// A session is open: its menu button shows.
@@ -46,6 +52,7 @@ pub const Drag = struct {
     pad: ymui.Id = .none,
     left: ymui.Id = .none,
     middle: ymui.Id = .none,
+    project: ymui.Id = .none,
 };
 
 pub const Action = union(enum) {
@@ -76,6 +83,9 @@ pub fn draw(
         "Main";
     const key = view_key.hash(.{ .title = .{
         .project = crumbs.project,
+        .project_place = crumbs.project_place,
+        .project_root = crumbs.project_root,
+        .project_branch = crumbs.project_branch,
         .session = crumbs.session,
         .open = crumbs.session_open,
         .can_pick = crumbs.can_pick,
@@ -103,11 +113,20 @@ pub fn draw(
         if (crumbs.project.len > 0) {
             const proj_open = menu.kind == .project and menu.anchor != .none and
                 menu.anchor == menu.project;
+            const proj_text = if (crumbs.project_place.len > 0)
+                crumbs.project_place
+            else
+                crumbs.project;
+            const proj_branch = if (ctx.metrics.size.width >= sizes.crumb_branch_min_width)
+                crumbs.project_branch
+            else
+                "";
             const proj = try crumb_part(
                 ctx,
                 @src(),
                 sizes,
-                crumbs.project,
+                proj_text,
+                proj_branch,
                 .project,
                 .muted,
                 crumbs.can_pick_project,
@@ -115,8 +134,9 @@ pub fn draw(
             );
             project_id = proj.id;
             if (proj.fired() and crumbs.can_pick_project) menu.toggle_project(ctx, project_id);
-            try separator(ctx, @src(), sizes);
+            try separator(ctx, @src(), sizes, "crumb_sep_project");
         }
+        drag.project = project_id;
         const root_color: ColorToken = if (active != null) .muted else .strong;
         const sess_open = menu.kind == .subagents and menu.anchor != .none and
             menu.anchor == menu.session;
@@ -125,6 +145,7 @@ pub fn draw(
             @src(),
             sizes,
             crumbs.session,
+            "",
             .session,
             root_color,
             crumbs.can_pick,
@@ -133,7 +154,7 @@ pub fn draw(
         if (session.fired() and crumbs.can_pick) menu.toggle(ctx, session.id, subagents);
         var subagent_id: ymui.Id = .none;
         if (subagents.count != 0) {
-            try separator(ctx, @src(), sizes);
+            try separator(ctx, @src(), sizes, "crumb_sep_session");
             const color: ColorToken = if (active != null) .strong else .muted;
             const pick = crumbs.can_pick;
             const work_open = menu.kind == .subagents and menu.anchor != .none and
@@ -143,6 +164,7 @@ pub fn draw(
                 @src(),
                 sizes,
                 subagent_label,
+                "",
                 .subagent,
                 color,
                 pick,
@@ -194,6 +216,11 @@ pub fn draw(
         ctx.window_drag(drag.left);
         ctx.window_drag(drag.middle);
     }
+    if (crumbs.project_root.len > 0 and drag.project != .none and
+        !(menu.kind == .project and menu.anchor == drag.project))
+    {
+        try ymui.Tooltip.new(drag.project).text(crumbs.project_root).side(.below).show(ctx);
+    }
     if (menu.anchor != .none) {
         const valid = menu.anchor == menu.session or menu.anchor == menu.subagent or
             menu.anchor == menu.project;
@@ -207,6 +234,7 @@ pub fn draw(
             crumbs.main_note,
             crumbs.parent,
             crumbs.project_entries,
+            .{ .root = crumbs.project_root, .branch = crumbs.project_branch },
         )) |choice| {
             action = .{ .select = choice };
         }
@@ -227,18 +255,39 @@ fn crumb_part(
     src: SourceLocation,
     sizes: Sizes,
     text: []const u8,
+    secondary: []const u8,
     part: enum { project, session, subagent },
     color: ColorToken,
     selectable: bool,
     open: bool,
 ) Error!ymui.element.Interaction {
+    const sidebar = @import("sidebar.zig");
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{
         .tab = if (selectable) .stop else null,
         // Shift+Tab from a pane without widget focus must not land on its inactive prompt.
         .tab_index = 1,
     });
-    const width = @min(ctx.text_size(.ui, text).width + sizes.crumb_extra, sizes.crumb_max);
+    const pad_x: f32 = @floatFromInt(ctx.metrics.space(.sm) * 2);
+    const max_inner = @max(@as(f32, 0), sizes.crumb_max - pad_x);
+    var fit_buf: [256]u8 = undefined;
+    const shown = sidebar.fit_text(ctx, .ui, text, max_inner, &fit_buf);
+    const primary_w = ctx.text_size(.ui, shown).width;
+    var sec_buf: [128]u8 = undefined;
+    var shown_sec: []const u8 = "";
+    var inner_w = primary_w;
+    if (secondary.len > 0) {
+        const gap = ctx.metrics.gap(.sm);
+        const avail = max_inner - primary_w - gap;
+        if (avail >= sizes.crumb_secondary_min) {
+            const fitted = sidebar.fit_text(ctx, .small, secondary, avail, &sec_buf);
+            if (fitted.len > 0) {
+                shown_sec = fitted;
+                inner_w = primary_w + gap + ctx.text_size(.small, shown_sec).width;
+            }
+        }
+    }
+    const width = inner_w + pad_x;
     const lit = hit.hovered or hit.ring or open;
     const tag = switch (part) {
         .project => "crumb_project",
@@ -247,35 +296,37 @@ fn crumb_part(
     };
     const box = try elements.open(ctx).begin_and_close(ctx, div().with_id(id).tag(tag)
         .semantic(.button).w(.{ .fixed = width }).h(.{ .fixed = sizes.chip }).px(.sm)
-        .items_center().bg(if (lit) .hover else .none).rounded(.round).overflow_x_hidden());
+        .gap(if (shown_sec.len > 0) .sm else .none).items_center()
+        .bg(if (lit) .hover else .none).rounded(.round).overflow_x_hidden());
     const text_color: ColorToken = if (hit.hovered or open) .strong else color;
-    var fit_buf: [256]u8 = undefined;
-    const shown = @import("sidebar.zig").fit_text(
-        ctx,
-        .ui,
-        text,
-        @max(0, width - sizes.crumb_extra),
-        &fit_buf,
-    );
     _ = try ymui.label(ctx, src, shown, .{
         .tag = if (part == .subagent) "crumb_owner" else "",
         .color = text_color,
         .wrap = .none,
     });
+    if (shown_sec.len > 0) {
+        _ = try ymui.label(ctx, @src(), shown_sec, .{
+            .tag = "crumb_project_branch",
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
     box.end(ctx);
     return hit;
 }
 
-/// The › between two parts, with clear space on its two sides.
-fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes) Error!void {
+/// The › between two parts, in a compact box with contrast-safe `.muted` ink.
+fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes, tag: []const u8) Error!void {
     const box = try elements.open(ctx).begin_and_close(ctx, div()
-        .with_id(try ctx.make_id(src, .none)).w(.{ .fixed = sizes.crumb_separator })
+        .with_id(try ctx.make_id(src, .none)).tag(tag).w(.{ .fixed = sizes.crumb_separator })
         .h(.{ .fixed = sizes.chip }).justify_center().items_center());
     const icon: Icon = .chevron_right;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .role = .small,
-        .color = .faint,
+        .color = .muted,
         .icon = icon,
+        .icon_size = .small,
         .wrap = .none,
     });
     box.end(ctx);

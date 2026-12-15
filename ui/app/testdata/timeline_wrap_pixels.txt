@@ -1,10 +1,10 @@
 frame pixel 760x800
 rectangle 0,0 760x800 color=tab_bar radius=none tag=app
 rectangle 2,2 756x30 color=title_bar radius=none tag=title
-scissor_start 322.5,5 98x24
-text 326.5,9 88x16 role=ui color=strong "New session"
+scissor_start 323.5,5 96x24
+text 327.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 424.5,9 16x16 role=ui color=muted "⋯" icon=more
+text 423.5,9 16x16 role=ui color=muted "⋯" icon=more
 rectangle 709,5 46x24 color=surface radius=group tag=panel_pair
 rectangle 711,7 20x20 color=selection radius=inner tag=toggle_side
 text 713,9 16x16 role=ui color=strong "◧" icon=panel_left
@@ -63,16 +63,16 @@ text 152,227.25 8x16 role=ui color=muted "•"
 text 172,224.5 536x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under"
 text 172,246 64x16 role=ui color=text "its text"
 text 148,277.5 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
-scissor_start 148,309 586x59.5
-rectangle 148,309 586x59.5 color=title_bar radius=card tag=markdown_fence
-text 162,337 552x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, n"
+scissor_start 148,309 586x65.5
+rectangle 148,309 586x65.5 color=title_bar radius=card tag=markdown_fence
+text 162,343 552x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, n"
 scissor_end 0,0 0x0
-text 148,378.5 568x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the"
-text 148,400 40x16 role=ui color=danger "reply"
-rectangle 148,421.75 64x18 color=input radius=round tag=retry_turn
-text 153,424.75 12x12 role=ui color=strong "↻" icon=refresh
-text 167,422.75 40x16 role=ui color=strong "Retry"
-border 148,421.75 64x18 color=border kind=thin radius=round width=1,1,1,1 tag=retry_turn
+text 148,384.5 568x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the"
+text 148,406 40x16 role=ui color=danger "reply"
+rectangle 148,427.75 66x18 color=input radius=round tag=retry_turn
+text 153,430.75 12x12 role=ui color=strong "↻" icon=refresh
+text 169,428.75 40x16 role=ui color=strong "Retry"
+border 148,427.75 66x18 color=border kind=thin radius=round width=1,1,1,1 tag=retry_turn
 scissor_end 0,0 0x0
 composer_hill 425,672 32x18
 text 434,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots

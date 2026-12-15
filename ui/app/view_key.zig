@@ -3,6 +3,9 @@ const std = @import("std");
 
 pub const Title = struct {
     project: []const u8,
+    project_place: []const u8 = "",
+    project_root: []const u8 = "",
+    project_branch: []const u8 = "",
     session: []const u8,
     open: bool,
     can_pick: bool,

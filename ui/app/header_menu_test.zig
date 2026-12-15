@@ -341,3 +341,125 @@ test "header menus: keyboard wraps model list and drives mode menu with draft ke
     try testing.expectEqualStrings("full", mw3.value.string);
     try testing.expectEqualStrings("draft", app.composer.text());
 }
+
+test "header: duplicate-named projects disambiguate with branch, tooltip, and menu header" {
+    const sidebar = @import("sidebar.zig");
+    var app: App = .init(gpa);
+    defer app.deinit();
+    app.set_project("ymir");
+    app.set_project_root("/Users/dev/projects/ymir");
+    try app.set_sessions(&.{
+        .{ .id = "s_0", .title = "Fix visual bugs", .status = .idle },
+    });
+    try app.set_current("s_0");
+    try sidebar.load_fixture(&app, .{
+        .now = "2026-11-22T10:00:00.000Z",
+        .projects = &.{
+            .{ .name = "ymir", .branch = "feat/polish", .cwd = "/Users/dev/projects/ymir" },
+            .{ .name = "ymir", .branch = "main", .cwd = "/Users/dev/work/ymir" },
+        },
+        .rows = &.{
+            .{ .id = "s_0", .project = 0 },
+        },
+    });
+
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    // Crumb shows disambiguating place ("projects/ymir") and active branch ("feat/polish").
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"projects/ymir\"") != null);
+    try testing.expect(ctx.find_tag("crumb_project_branch") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"feat/polish\"") != null);
+
+    // Hovering crumb_project reveals a Tooltip with the full project_root path.
+    try t.move_to(ctx, "crumb_project");
+    _ = try t.settle(ctx, &app);
+    t.clock_ms += 500;
+    _ = try t.settle(ctx, &app);
+    var tip_found = false;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "/Users/dev/projects/ymir")) {
+            tip_found = true;
+            break;
+        }
+    }
+    try testing.expect(tip_found);
+
+    // Clicking crumb_project opens crumb_project_choices with path & branch header at top.
+    try t.click_tag(ctx, "crumb_project");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("crumb_project_header") != null);
+    const path_id = ctx.find_tag("crumb_project_path") orelse return error.MissingPath;
+    const path_box = ctx.box_of(path_id).?;
+    const branch_box = ctx.box_of(
+        ctx.find_tag("crumb_project_branch_info") orelse return error.MissingBranch,
+    ).?;
+    const open_box = ctx.box_of(ctx.find_tag("crumb_head_open") orelse return error.MissingOpen).?;
+    try testing.expect(path_box.y < branch_box.y);
+    try testing.expect(branch_box.y < open_box.y);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"/Users/dev/projects/ymir\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"feat/polish\"") != null);
+}
+
+test "header: empty or unmatched project_root does not inherit projects[0] metadata" {
+    const sidebar = @import("sidebar.zig");
+    for ([_][]const u8{ "", "/Users/dev/unlisted/other" }) |root| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.set_project("other");
+        if (root.len > 0) app.set_project_root(root);
+        try app.set_sessions(&.{
+            .{ .id = "s_0", .title = "Scratch", .status = .idle },
+        });
+        try app.set_current("s_0");
+        try sidebar.load_fixture(&app, .{
+            .now = "2026-11-22T10:00:00.000Z",
+            .projects = &.{
+                .{ .name = "ymir", .branch = "feat/secret", .cwd = "/Users/dev/projects/ymir" },
+                .{ .name = "ymir", .branch = "main", .cwd = "/Users/dev/work/ymir" },
+            },
+            .rows = &.{
+                .{ .id = "s_0", .project = 0 },
+            },
+        });
+
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 700 }, 1));
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+
+        const proj_box = ctx.box_of(
+            ctx.find_tag("crumb_project") orelse return error.MissingCrumbProject,
+        ).?;
+        try testing.expect(ctx.find_tag("crumb_project_branch") == null);
+        var saw_other = false;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.kind != .text or !proj_box.contains(cmd.box.center())) continue;
+            const txt = ctx.event_text(cmd.kind.text.text);
+            if (std.mem.eql(u8, txt, "other")) saw_other = true;
+            try testing.expect(!std.mem.eql(u8, txt, "feat/secret"));
+            try testing.expect(!std.mem.eql(u8, txt, "projects/ymir"));
+        }
+        try testing.expect(saw_other);
+
+        try t.move_to(ctx, "crumb_project");
+        _ = try t.settle(ctx, &app);
+        t.clock_ms += 500;
+        _ = try t.settle(ctx, &app);
+        var saw_wrong_tip = false;
+        var saw_expected_tip = false;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+            const tip = ctx.event_text(cmd.kind.text.text);
+            if (std.mem.eql(u8, tip, "/Users/dev/projects/ymir")) saw_wrong_tip = true;
+            if (root.len > 0 and std.mem.eql(u8, tip, root)) saw_expected_tip = true;
+        }
+        try testing.expect(!saw_wrong_tip);
+        try testing.expectEqual(root.len > 0, saw_expected_tip);
+    }
+}
