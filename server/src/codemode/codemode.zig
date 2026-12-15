@@ -11035,8 +11035,20 @@ fn format_lua_quoted(arena: Allocator, text: []const u8) Allocator.Error![]const
         w.print("\"{s}\"", .{text}) catch return error.OutOfMemory;
         return out.written();
     }
-    const delim = if (std.mem.find(u8, text, "]=]") == null) "=" else "==";
-    w.print("[{s}[{s}]{s}]", .{ delim, text, delim }) catch return error.OutOfMemory;
+    // The lowest level that the text does not close, alone or with the `]` of the close after
+    // it. A close of a level is level + 2 bytes: none fits in the probe above its length.
+    const probe = try std.mem.concat(arena, u8, &.{ text, "]" });
+    var close: std.ArrayList(u8) = .empty;
+    try close.appendSlice(arena, "]=]");
+    while (std.mem.find(u8, probe, close.items) != null) {
+        assert(close.items.len <= probe.len);
+        try close.insert(arena, 1, '=');
+    }
+    const level = close.items[1 .. close.items.len - 1];
+    // A long bracket drops a newline that comes first: give it one to drop.
+    const lead: []const u8 = if (std.mem.startsWith(u8, text, "\n")) "\n" else "";
+    w.print("[{s}[{s}{s}{s}", .{ level, lead, text, close.items }) catch
+        return error.OutOfMemory;
     return out.written();
 }
 

@@ -9544,6 +9544,17 @@ test "codemode edit: changed refusal guidance, before/after Retry syntax, and wr
     try testing.expect(r_oob_after.is_error);
     try expect_has(r_oob_after.text, "Retry: edit{path=\"refusal.zig\", line=6, after=\"TAIL\"}");
 
+    // The Retry is valid Lua for a text that closes [=[ and [==[ and starts with a newline: a
+    // level that the text does not close, and the newline that a long bracket drops.
+    const r_levels = try tree.run(
+        "edit{path='refusal.zig', line=99, after='\\na ]=] b ]==] c'}",
+    );
+    try testing.expect(r_levels.is_error);
+    try expect_has(
+        r_levels.text,
+        "Retry: edit{path=\"refusal.zig\", line=6, after=[===[\n\na ]=] b ]==] c]===]}",
+    );
+
     // 3. Whole-file write{path, content=...} updates read_history (.edit_only) so follow-up
     //    positional edit{} succeeds without spurious changed/unread errors, while read{} still
     //    returns full lines and subsequent external edits are still caught.
