@@ -4196,7 +4196,8 @@ test "unified_grep: the fff prefilter drops only indexed text files with no hit"
     try testing.expect((try prefilter_literals(arena, regex_matcher("a|b+"), false)) == null);
     const folded = (try prefilter_literals(arena, .{ .literal = "NeEdle" }, true)).?;
     try testing.expectEqualStrings("needle", folded[0]);
-    try testing.expect((try prefilter_literals(arena, .{ .literal = "n\xc3\xa9edle" }, true)) == null);
+    const accented: Matcher = .{ .literal = "n\xc3\xa9edle" };
+    try testing.expect((try prefilter_literals(arena, accented, true)) == null);
     try testing.expect((try prefilter_literals(arena, regex_matcher("ne+dle"), true)) == null);
     try testing.expect((try prefilter_literals(arena, .{ .literal = "a\nb" }, false)) == null);
     try testing.expect((try prefilter_literals(arena, .{ .literal = "a" }, false)) == null);
@@ -4220,7 +4221,9 @@ fn expect_same_grep(full: GrepResult, fast: GrepResult) !void {
     try testing.expectEqual(full.total, fast.total);
     try testing.expectEqual(full.truncated, fast.truncated);
     try testing.expectEqual(full.unique_paths.len, fast.unique_paths.len);
-    for (full.unique_paths, fast.unique_paths) |want, got| try testing.expectEqualStrings(want, got);
+    for (full.unique_paths, fast.unique_paths) |want, got| {
+        try testing.expectEqualStrings(want, got);
+    }
     try testing.expectEqual(full.rows.len(), fast.rows.len());
     switch (full.rows) {
         .content => |want_rows| for (want_rows, fast.rows.content) |want, got| {
