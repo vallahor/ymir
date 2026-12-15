@@ -150,6 +150,7 @@ test "btw: forked side session inherits parent model, thinking and mode without 
     try values.put(arena, "model", .{ .string = "fake/m" });
     try values.put(arena, "thinking", .{ .string = "high" });
     try values.put(arena, "mode", .{ .string = "ask" });
+    try values.put(arena, "policy_enabled", .{ .string = "on" });
     _ = try client.call(arena, .@"settings/write", .{
         .session = parent,
         .scope = .session,
