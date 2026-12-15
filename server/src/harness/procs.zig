@@ -91,6 +91,10 @@ warm_failures: u32 = 0,
 pool_order: u64 = 0,
 /// Changes when a new environment is in force: a pooled shell with another one stops.
 env_generation: u32 = 0,
+/// The profiles of the next shells, set under `mutex`; null: no change waits.
+profiles_next: ?ProfileSet = null,
+/// Changes when new profiles are in force: a pooled shell of older ones stops.
+profile_generation: u32 = 0,
 warm_profile: u8 = 0,
 warm_plain: bool = false,
 job_counter: u32 = 0,
@@ -1039,6 +1043,8 @@ const Slot = struct {
     idle_order: u64 = 0,
     /// The environment generation the shell started with.
     env_generation: u32 = 0,
+    /// The profile generation the shell started with.
+    profile_generation: u32 = 0,
     /// The command went to the pooled shell: its output and markers are read.
     pool_sent: bool = false,
     pool_token: [POOL_TOKEN_LEN]u8 = @splat('0'),
@@ -1614,18 +1620,37 @@ pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!voi
     procs.wake();
 }
 
+/// What a live sandbox reload hands the shells: the profiles (as many as at the start), the
+/// proxy (once set, the same one) and the outer sandbox grant. The profiles live until
+/// `deinit`.
+pub const ProfileSet = struct {
+    profiles: []const ?Profile,
+    proxy: ?*Proxy,
+    allow_inherited_sandbox: bool,
+};
+
+/// Puts new profiles in force for the shells that start next: the idle pooled shells of the
+/// old ones stop, and a running command keeps its own.
+pub fn set_profiles(procs: *Procs, next: ProfileSet) void {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    assert(next.profiles.len == procs.profiles.len);
+    procs.profiles_next = next;
+    procs.wake();
+}
+
 /// Hands a command to the thread. A warm shell of the request's profile takes it when one
 /// waits.
 pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemory})!SlotId {
     if (request.command.len > COMMAND_MAX) return error.CommandTooLong;
     if (std.mem.findScalar(u8, request.command, 0) != null) return error.BadCommand;
-    assert(request.profile < procs.profiles.len);
     // The switch is read before the lock: it can read the settings files.
     const plain = request.plain or (if (procs.sandbox) |switch_| !switch_.on() else false);
     var retired_any = false;
     defer if (retired_any) procs.wake();
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
+    assert(request.profile < procs.profiles.len);
     if (request.job) {
         if (!procs.ensure_job_slot_locked(&retired_any)) return error.TooManyJobs;
     }
@@ -1634,7 +1659,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     var chosen: ?usize = null;
     // The pooled shell that came back last. One has the old environment while a new one waits.
     var order: u64 = 0;
-    if (pooled and procs.env_next == null) {
+    if (pooled and procs.env_next == null and procs.profiles_next == null) {
         for (procs.slots[0..MODEL_POOL_MAX], 0..) |slot, index| {
             if (slot.plain != plain or !slot.pooled or slot.phase != .warm) continue;
             if (slot.profile != request.profile) continue;
@@ -2542,6 +2567,19 @@ fn service(procs: *Procs) void {
             if (slot.phase == .warm) slot.phase = .releasing;
         }
     }
+    if (procs.profiles_next) |next| {
+        // A shell keeps its proxy token until release: the proxy does not change once set.
+        if (procs.proxy) |proxy| assert(next.proxy == proxy);
+        procs.profiles = next.profiles;
+        procs.proxy = next.proxy;
+        procs.allow_inherited_sandbox = next.allow_inherited_sandbox;
+        procs.profiles_next = null;
+        procs.profile_generation +%= 1;
+        // The warm shells have the old profile: they go, and refill starts new ones.
+        for (&procs.slots) |*slot| {
+            if (slot.phase == .warm) slot.phase = .releasing;
+        }
+    }
     for (&procs.slots, 0..) |*slot, index| {
         switch (slot.phase) {
             .start_pending => {
@@ -2693,6 +2731,7 @@ fn start_shell(procs: *Procs, index: usize) void {
     slot.started_ns = procs.clock.monotonic_ns();
     slot.pool_keep = false;
     slot.env_generation = procs.env_generation;
+    slot.profile_generation = procs.profile_generation;
     var arena_state: std.heap.ArenaAllocator = .init(procs.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3235,6 +3274,8 @@ fn pool_idle(procs: *Procs, index: usize) bool {
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     if (procs.env_next != null or slot.env_generation != procs.env_generation) return false;
+    if (procs.profiles_next != null or slot.profile_generation != procs.profile_generation)
+        return false;
     var idle: u32 = 0;
     for (procs.slots[0..MODEL_POOL_MAX]) |other| {
         if (other.phase == .warm and other.pooled and other.profile == slot.profile and

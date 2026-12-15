@@ -1233,6 +1233,9 @@ const SYNCED_ACCESS_KEYS = [_][]const u8{
     "sandbox_level",
     "sandbox_net",
     "mode",
+    "policy",
+    "net_allow",
+    "sandbox_bash",
 };
 
 /// Synchronizes the effective merged access-control settings into `session.db` whenever a value

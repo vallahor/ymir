@@ -12,7 +12,10 @@ setting: ?Setting = null,
 
 pub fn select(owner: *Admission) ?*const Profile {
     // A request admitted OFF stays OFF even if the switch changes before spawn.
-    if (owner.setting) |*live| if (!live.on()) return null;
+    if (owner.setting) |*live| {
+        if (!live.on()) return null;
+        if (live.reloaded()) |profile| return profile;
+    }
     return if (owner.base) |*base| base else null;
 }
 
@@ -29,6 +32,9 @@ pub const Setting = struct {
     level_now: Level,
     /// The shells of the tools and the runner ask from their own threads.
     mutex: std.Io.Mutex = .init,
+    /// The profile of the last live reload, under `mutex`; null: `Admission.base`. It does not
+    /// change after it is put and lives as long as the setting.
+    profile: ?*const Profile = null,
 
     pub fn procs_switch(setting: *Setting) Procs.SandboxSwitch {
         return .{ .context = setting, .on_fn = on_entry };
@@ -49,6 +55,19 @@ pub const Setting = struct {
         defer setting.mutex.unlock(setting.io);
         setting.level_now = level_in;
         setting.stamps = stamps;
+    }
+
+    /// Puts the profile of a live reload in force for the next child that starts.
+    pub fn put_profile(setting: *Setting, profile: *const Profile) void {
+        setting.mutex.lockUncancelable(setting.io);
+        defer setting.mutex.unlock(setting.io);
+        setting.profile = profile;
+    }
+
+    fn reloaded(setting: *Setting) ?*const Profile {
+        setting.mutex.lockUncancelable(setting.io);
+        defer setting.mutex.unlock(setting.io);
+        return setting.profile;
     }
 
     /// The sandbox level in force; a file that does not read or parse keeps the last one.

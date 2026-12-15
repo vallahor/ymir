@@ -21,7 +21,7 @@ const Stream = Io.net.Stream;
 const net = @import("net.zig");
 const NetMode = @import("profile.zig").NetMode;
 
-list: *const net.Allowlist,
+list: *net.Allowlist,
 options: Options,
 servers: [2]Io.net.Server,
 /// The Unix socket of the relay (Linux); null: none.
@@ -29,6 +29,8 @@ unix: ?Io.net.Server = null,
 http_port: u16,
 socks_port: u16,
 mutex: Io.Mutex = .init,
+/// Guards `list` and `options.mode`: a live reload replaces them while connections decide.
+list_mutex: Io.Mutex = .init,
 tokens: [TOKENS_MAX][TOKEN_LEN]u8 = undefined,
 live: [TOKENS_MAX]bool = @splat(false),
 connections: std.atomic.Value(u32) = .init(0),
@@ -85,7 +87,7 @@ const Listener = enum(u2) { http, socks, unix };
 const SOCKS_VERSION: u8 = 5;
 
 /// Listens on two free ports of 127.0.0.1. `list` must outlive the proxy.
-pub fn init(io: Io, list: *const net.Allowlist, options: Options) !Proxy {
+pub fn init(io: Io, list: *net.Allowlist, options: Options) !Proxy {
     const address = try IpAddress.parseIp4("127.0.0.1", 0);
     var http = try address.listen(io, .{});
     errdefer http.deinit(io);
@@ -164,6 +166,15 @@ pub fn remove_token(proxy: *Proxy, io: Io, shell: u32) void {
     proxy.live[shell] = false;
 }
 
+/// Puts `next` and `mode` in force from the next decision on: a live settings reload. `next`
+/// gets the old list, which the caller frees; a decision in progress ends with the old one.
+pub fn replace_list(proxy: *Proxy, io: Io, next: *net.Allowlist, mode: NetMode) void {
+    proxy.list_mutex.lockUncancelable(io);
+    defer proxy.list_mutex.unlock(io);
+    std.mem.swap(net.Allowlist, proxy.list, next);
+    proxy.options.mode = mode;
+}
+
 fn shell_of(proxy: *Proxy, io: Io, password: []const u8) ?u32 {
     if (password.len != TOKEN_LEN) return null;
     proxy.mutex.lockUncancelable(io);
@@ -179,14 +190,19 @@ fn shell_of(proxy: *Proxy, io: Io, password: []const u8) ?u32 {
 }
 
 /// The decision for one connection: the rules, the list, the mode, then the card.
-fn verdict(proxy: *Proxy, request: Request) net.Verdict {
+fn verdict(proxy: *Proxy, io: Io, request: Request) net.Verdict {
     const decider = proxy.options.decider;
     const rule: net.RuleDecision = if (decider) |d| d.rule_fn(d.context, request) else null;
-    var result = net.decide(proxy.list, .{
-        .mode = proxy.options.mode,
-        .rule = rule,
-        .ask_mode = proxy.options.ask_mode,
-    }, request.host, request.port);
+    // The card below may block on the user: the list lock is not held across it.
+    var result = blk: {
+        proxy.list_mutex.lockUncancelable(io);
+        defer proxy.list_mutex.unlock(io);
+        break :blk net.decide(proxy.list, .{
+            .mode = proxy.options.mode,
+            .rule = rule,
+            .ask_mode = proxy.options.ask_mode,
+        }, request.host, request.port);
+    };
     if (result.decision == .ask) {
         const yes = if (decider) |d| d.ask_fn(d.context, request) else false;
         result.decision = if (yes) .allow else .deny;
@@ -207,7 +223,7 @@ const Opened = union(enum) {
 
 /// Decides, resolves and connects.
 fn open_upstream(proxy: *Proxy, io: Io, request: Request) Opened {
-    const decided = proxy.verdict(request);
+    const decided = proxy.verdict(io, request);
     if (decided.decision != .allow) return .{ .refused = decided.reason };
     const address = resolve(io, request.host, request.port) catch |err| switch (err) {
         error.Internal => {
@@ -1053,4 +1069,36 @@ test "sandbox proxy: authorities and the basic password" {
     )).?);
     try testing.expect(basic_password(&buffer, "Basic Zm9vOmJhcg==") == null); // foo:bar
     try testing.expect(basic_password(&buffer, "Bearer x") == null);
+}
+
+test "sandbox proxy: a replaced list and mode hold from the next decision" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var list: net.Allowlist = .{};
+    defer list.deinit(gpa);
+    try list.add_texts(gpa, &.{"old.example"});
+    var proxy = try Proxy.init(io, &list, .{});
+    defer proxy.deinit(io);
+    const old: Request = .{ .shell = 0, .host = "old.example", .port = 443 };
+    const new: Request = .{ .shell = 0, .host = "new.example", .port = 443 };
+    try testing.expectEqual(net.Decision.allow, proxy.verdict(io, old).decision);
+    try testing.expectEqual(net.Decision.deny, proxy.verdict(io, new).decision);
+
+    var next: net.Allowlist = .{};
+    defer next.deinit(gpa);
+    try next.add_texts(gpa, &.{"new.example"});
+    proxy.replace_list(io, &next, .allowlist);
+    try testing.expectEqual(net.Decision.deny, proxy.verdict(io, old).decision);
+    try testing.expectEqual(net.Decision.allow, proxy.verdict(io, new).decision);
+    // The caller gets the old list back to free.
+    try testing.expect(next.allows("old.example", 443));
+
+    // A closed network refuses even a listed host.
+    var closed: net.Allowlist = .{};
+    defer closed.deinit(gpa);
+    try closed.add_texts(gpa, &.{"new.example"});
+    proxy.replace_list(io, &closed, .off);
+    const refused = proxy.verdict(io, new);
+    try testing.expectEqual(net.Decision.deny, refused.decision);
+    try testing.expectEqual(net.Reason.closed, refused.reason);
 }
