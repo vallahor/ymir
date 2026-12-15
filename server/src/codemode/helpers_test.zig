@@ -7217,6 +7217,8 @@ test "codemode git: a small diff carries its patch, show spec takes paths, name-
         \\assert(d.text:find("stat only", 1, true) == nil, d.text)
         \\local ds = git.diff{stat=true}
         \\assert(ds.text:find("@@ ", 1, true) == nil, "stat=true stays a stat: " .. ds.text)
+        \\local nh = git.diff{paths={"a.txt"}, hunks=false}
+        \\assert(nh.text:find("@@ ", 1, true) == nil, "hunks=false stays a stat: " .. nh.text)
         \\local ns = git.diff{flags={"--name-status"}}
         \\assert(ns.text == "M\ta.txt", ns.text)
         \\assert(ns.items[1].path == "a.txt", "the item path has no status: " .. ns.items[1].path)
@@ -7236,6 +7238,12 @@ test "codemode git: a small diff carries its patch, show spec takes paths, name-
         \\local st = git.stash{message="wip", expect="any"}
         \\local why = type(st) == "table" and st.text or st
         \\assert(why:find("git.stash: message needs action=\"push\"", 1, true) ~= nil, why)
+        \\local stu = git.stash{include_untracked=true, expect="any"}
+        \\local why_u = type(stu) == "table" and stu.text or stu
+        \\assert(why_u:find("git.stash: include_untracked needs action=\"push\"", 1, true), why_u)
+        \\local stp = git.stash{paths={"a.txt"}, expect="any"}
+        \\local why_p = type(stp) == "table" and stp.text or stp
+        \\assert(why_p:find("git.stash: paths needs action=\"push\"", 1, true), why_p)
         \\return "small-ok"
     ;
     const res1 = try codemode.run(testing.allocator, arena, fake.catalog(), small, opts);

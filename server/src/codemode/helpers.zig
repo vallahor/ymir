@@ -8634,6 +8634,7 @@ fn extract_git_op_input(
     in.worktree = try git_op_bool(ev, verb, tbl, "worktree");
     in.stat = try git_op_bool(ev, verb, tbl, "stat");
     in.hunks = try git_op_bool(ev, verb, tbl, "hunks");
+    if (get(ev, tbl, "hunks").kind == .bool and !in.hunks) in.no_hunks = true;
     in.files = try git_op_bool(ev, verb, tbl, "files");
     in.short = try git_op_bool(ev, verb, tbl, "short");
     in.verify = try git_op_bool(ev, verb, tbl, "verify");

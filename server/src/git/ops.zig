@@ -1654,6 +1654,7 @@ pub const Input = struct {
     stat: bool = false,
     names_only: bool = false,
     hunks: bool = false,
+    no_hunks: bool = false,
     files: bool = false,
     short: bool = false,
     verify: bool = false,
@@ -1968,7 +1969,7 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
             // A stat-only diff also plans its patch: execute shows a small one with no second
             // call.
             var patch_argv: []const []const u8 = &.{};
-            if (!in.hunks and !in.stat and !names_only and !name_status) {
+            if (!in.hunks and !in.no_hunks and !in.stat and !names_only and !name_status) {
                 const with_patch = try arena.alloc([]const u8, argv.items.len + 2);
                 @memcpy(with_patch[0..mode_end], argv.items[0..mode_end]);
                 with_patch[mode_end] = "-p";
@@ -2712,12 +2713,29 @@ pub fn validate(arena: Allocator, raw_in: Input) Allocator.Error!Validation {
         },
 
         .stash => {
-            // Without an action the verb lists: a message there would be dropped silently.
-            if (in.action.len == 0 and in.message.len > 0) return .{
-                .err = "Error: git.stash: message needs action=\"push\"; with no action the " ++
-                    "verb lists the stashes.\n" ++
-                    "Next step: git.stash{action=\"push\", message=\"...\"}",
-            };
+            // Without an action the verb lists: push-only fields there would be dropped silently.
+            if (in.action.len == 0) {
+                const push_field: ?[]const u8 = if (in.message.len > 0)
+                    "message"
+                else if (in.include_untracked)
+                    "include_untracked"
+                else if (in.keep_index)
+                    "keep_index"
+                else if (in.staged)
+                    "staged"
+                else if (in.paths.len > 0)
+                    "paths"
+                else
+                    null;
+                if (push_field) |field| return .{
+                    .err = try arena.print(
+                        "Error: git.stash: {s} needs action=\"push\"; with no action the " ++
+                            "verb lists the stashes.\n" ++
+                            "Next step: git.stash{{action=\"push\", {s}=...}}",
+                        .{ field, field },
+                    ),
+                };
+            }
             const act: StashAction = if (in.action.len == 0) .list else switch (try parse_enum(
                 StashAction,
                 arena,
