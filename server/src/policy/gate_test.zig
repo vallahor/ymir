@@ -2261,8 +2261,18 @@ test "policy gate shell: env lock with policy off decodes quotes, escapes, and a
     const cd_chain =
         \\{"command":"cd ~/.ymir && cat env"}
     ;
+    const outer_norm =
+        \\{"command":"bash --rcfile ~/.ymir/local/../env -ic 'env'"}
+    ;
+    const nested_dir =
+        \\{"command":"echo $(cat env); cd /tmp","cwd":"/home/u/.ymir"}
+    ;
+    const key_val =
+        \\{"command":"dd if=env","cwd":"/home/u/.ymir"}
+    ;
     const cases = [_][]const u8{
         quote_split, double_quote_split, backslash, json_escape, argv, cwd_relative, cd_chain,
+        outer_norm,  nested_dir,         key_val,
     };
     for (cases) |args| {
         const call: agent_module.ToolCall = .{ .id = "env-d", .name = "bash", .args = args };

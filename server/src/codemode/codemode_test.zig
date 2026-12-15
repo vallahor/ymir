@@ -12298,9 +12298,23 @@ test "codemode run_dispatch: env lock sees shell operands and run cwd; out-of-ro
     const locked = [_][]const u8{
         \\run{cmd=[[bash -c 'source "$1" && env' _ ~/.ymir/env]]}
         ,
+        \\run{cmd=[[bash -c 'source "$1" && env' _ ~/.ymir/local/../env]]}
+        ,
         \\run{cmd=[[bash --rcfile ~/.ymir/env -ic 'env']]}
         ,
         \\run{cwd="/home/u/.ymir", cmd="source env"}
+        ,
+        \\run{cwd="/home/u/.ymir", cmd=[[bash -c 'source "$1" && env' _ env]]}
+        ,
+        \\run{cwd="/home/u/.ymir", cmd="echo $(cat env); cd /tmp"}
+        ,
+        \\run{cwd="/home/u/.ymir", cmd="dd if=env"}
+        ,
+        \\run{cwd="/home/u/.ymir", env={BASH_ENV="env"}, cmd="bash -c true"}
+        ,
+        \\run{cwd="/home/u/.ymir", env={ENV="env"}, cmd="sh -c true"}
+        ,
+        \\run{cwd="/home/u/.ymir", env={ZDOTDIR="env"}, cmd="zsh -c true"}
         ,
         \\run{cmd="cd ~/.ymir && cat env"}
         ,

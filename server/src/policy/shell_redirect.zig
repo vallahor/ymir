@@ -277,6 +277,8 @@ pub const Segment = struct {
     words: []const []const u8,
     raw_words: []const []const u8 = &.{},
     redirect_targets: []const RedirectWord = &.{},
+    dir: []const u8 = "",
+    redir_dir: []const u8 = "",
     unwrapped: bool = false,
     has_output_redirect: bool = false,
     has_heredoc: bool = false,
@@ -289,13 +291,36 @@ pub const RedirectWord = struct {
     is_write: bool,
 };
 
+const OuterWord = struct {
+    word: []const u8,
+    dir: []const u8,
+    is_head: bool = false,
+    unwrapped: bool = false,
+};
+
+const OuterRedirect = struct {
+    redir: RedirectWord,
+    dir: []const u8,
+    unwrapped: bool = false,
+};
+
+const NestedScript = struct {
+    text: []const u8,
+    dir: []const u8,
+};
+
+const HeredocDir = struct {
+    redirect_start: u32,
+    dir: []const u8,
+};
+
 const UnwrapResult = struct {
     segments: []const Segment,
-    /// Words and redirect targets captured on stripped outer `sh -c`/`bash -c` wrappers.
-    outer_words: []const []const u8,
-    outer_redirects: []const RedirectWord,
-    /// Here-doc bodies and `$(...)`/backtick bodies: scripts the shell also runs.
-    nested: []const []const u8 = &.{},
+    /// Words and redirect targets captured on stripped outer wrappers and leading assignments.
+    outer_words: []const OuterWord,
+    outer_redirects: []const OuterRedirect,
+    /// Here-doc bodies and `$(...)`/backtick bodies with the `dir` active at their segment.
+    nested: []const NestedScript = &.{},
     /// True if any wrapper hit `DEPTH_MAX` or `SOURCES_MAX` or `COMMAND_BYTES_MAX`.
     truncated: bool = false,
 };
@@ -304,6 +329,7 @@ const Source = struct {
     text: []const u8,
     depth: u32,
     unwrapped: bool,
+    dir: []const u8 = "",
 };
 
 const ShellBin = enum { sh, bash, zsh, dash, ksh };
@@ -358,11 +384,12 @@ const ShellKeyword = enum {
     function,
 };
 
-const EnvOption = enum { @"-S", @"--split-string", @"-C", @"-u", @"--" };
+const EnvOption = enum { @"-S", @"--split-string", @"-C", @"--chdir", @"-u", @"--" };
 const ENV_OPTIONS = std.StaticStringMap(EnvOption).initComptime(.{
     .{ "-S", .@"-S" },
     .{ "--split-string", .@"--split-string" },
     .{ "-C", .@"-C" },
+    .{ "--chdir", .@"--chdir" },
     .{ "-u", .@"-u" },
     .{ "--", .@"--" },
 });
@@ -485,7 +512,7 @@ pub fn argv_command(arena: Allocator, argv: []const []const u8) Allocator.Error!
 /// Unwraps top-level and nested `sh -c` / `bash -lc` / `zsh -c` / `env ... bash -c` bodies into
 /// leaf `Segment`s using `policy/shell_tokens.zig` and `policy/bash.zig`.
 pub fn unwrap_segments(arena: Allocator, command: []const u8) Allocator.Error![]const Segment {
-    const res = try unwrap_detailed(arena, command);
+    const res = try unwrap_detailed(arena, command, "", "");
     return res.segments;
 }
 
@@ -514,33 +541,44 @@ fn check_env_lock_at(
         return null;
     }
 
-    const unwrapped = try unwrap_detailed(arena, command);
-    for (unwrapped.outer_redirects) |redir| {
-        if (references_ymir_env(redir.word)) {
+    const unwrapped = try unwrap_detailed(arena, command, ctx.cwd, ctx.home);
+    const home_low = if (ctx.home.len > 0) try bash.lock_path(arena, ctx.home) else "";
+
+    for (unwrapped.outer_redirects) |entry| {
+        if (references_ymir_env(entry.redir.word) or
+            try resolves_to_ymir_env(arena, entry.dir, entry.redir.word, ctx.home, home_low))
+        {
             return .{
-                .reason = if (redir.is_write) .write_ymir_env else .read_ymir_env,
-                .unwrapped = false,
+                .reason = if (entry.redir.is_write) .write_ymir_env else .read_ymir_env,
+                .unwrapped = entry.unwrapped,
             };
         }
     }
-    for (unwrapped.outer_words) |word| {
-        if (references_ymir_env(word)) {
-            return .{ .reason = .reference_ymir_env, .unwrapped = false };
+    for (unwrapped.outer_words) |entry| {
+        if (references_ymir_env(entry.word) or
+            try word_resolves_to_ymir_env(
+                arena,
+                entry.dir,
+                entry.word,
+                ctx.home,
+                home_low,
+                entry.is_head,
+            ))
+        {
+            return .{ .reason = .reference_ymir_env, .unwrapped = entry.unwrapped };
         }
     }
 
-    const home_low = if (ctx.home.len > 0) try bash.lock_path(arena, ctx.home) else "";
-    // `cd DIR` moves the folder that later relative words resolve against
-    // (`cd ~/.ymir && source env`, or the `cd DIR && ...` of a composed `run{cwd=...}`).
-    var dir: []const u8 = ctx.cwd;
     var saw_source = false;
     for (unwrapped.segments) |seg| {
         const cmd = if (seg.words.len > 0) ShellCommand.parse(seg.words[0]) else .other;
         if (cmd == .source or cmd == .dot) saw_source = true;
         for (seg.redirect_targets) |redir| {
-            if (references_ymir_env(redir.word) or
-                try resolves_to_ymir_env(arena, dir, redir.word, ctx.home, home_low))
-            {
+            const redir_hit = references_ymir_env(redir.word) or
+                try resolves_to_ymir_env(arena, seg.redir_dir, redir.word, ctx.home, home_low) or
+                (seg.dir.ptr != seg.redir_dir.ptr and
+                    try resolves_to_ymir_env(arena, seg.dir, redir.word, ctx.home, home_low));
+            if (redir_hit) {
                 return .{
                     .reason = if (redir.is_write) .write_ymir_env else .read_ymir_env,
                     .command = cmd,
@@ -558,9 +596,14 @@ fn check_env_lock_at(
             }
         }
         for (seg.words, 0..) |word, i| {
-            if (i == 0 and std.mem.findAny(u8, word, "/\\") == null) continue;
-            if (word.len > 0 and word[0] == '-') continue;
-            if (try resolves_to_ymir_env(arena, dir, word, ctx.home, home_low)) {
+            if (try word_resolves_to_ymir_env(
+                arena,
+                seg.dir,
+                word,
+                ctx.home,
+                home_low,
+                i == 0,
+            )) {
                 return .{
                     .reason = env_lock_reason_for(cmd, seg.words),
                     .command = cmd,
@@ -568,23 +611,23 @@ fn check_env_lock_at(
                 };
             }
         }
-        if (dir_change_target(seg.words)) |target| {
-            dir = (try resolve_path(arena, dir, target, ctx.home)) orelse "";
-        }
     }
 
-    // Here-doc bodies (`sh <<'EOF'`) and `$(...)`/backtick bodies run as scripts too.
+    // Here-doc bodies (`sh <<'EOF'`) and `$(...)`/backtick bodies run in their segment's `dir`.
     if (depth < DEPTH_MAX) {
-        const nested_ctx: GuardContext = .{ .cwd = dir, .home = ctx.home, .io = ctx.io };
         for (unwrapped.nested) |script| {
-            if (try check_env_lock_at(arena, script, nested_ctx, depth + 1)) |hit| {
+            const nested_ctx: GuardContext = .{
+                .cwd = script.dir,
+                .home = ctx.home,
+                .io = ctx.io,
+            };
+            if (try check_env_lock_at(arena, script.text, nested_ctx, depth + 1)) |hit| {
                 var nested_hit = hit;
                 nested_hit.unwrapped = true;
                 return nested_hit;
             }
         }
     }
-
     // Reuse `policy/bash.parse` to catch variable-expanded (`$HOME`, `${HOME}`, `$PWD`),
     // relative (`../.ymir/env`, `env -C ~ cat .ymir/env`), heredoc, and `eval` forms.
     if (ctx.cwd.len > 0 or ctx.home.len > 0) {
@@ -626,7 +669,7 @@ fn check_env_lock_at(
 /// or commands with file output redirections) always return `null`.
 pub fn check_redirect(arena: Allocator, command: []const u8) Allocator.Error!?RedirectHit {
     if (command.len == 0 or command.len > COMMAND_BYTES_MAX) return null;
-    const unwrapped = try unwrap_detailed(arena, command);
+    const unwrapped = try unwrap_detailed(arena, command, "", "");
     if (unwrapped.truncated or unwrapped.segments.len == 0) return null;
 
     var first: ?Redirect = null;
@@ -662,13 +705,24 @@ fn unwrapped_any(segments: []const Segment) bool {
     return false;
 }
 
-fn unwrap_detailed(arena: Allocator, command: []const u8) Allocator.Error!UnwrapResult {
-    var queue: std.ArrayList(Source) = .empty;
-    var segments: std.ArrayList(Segment) = .empty;
-    var outer_words: std.ArrayList([]const u8) = .empty;
-    var outer_redirects: std.ArrayList(RedirectWord) = .empty;
-    var nested: std.ArrayList([]const u8) = .empty;
-    var truncated = false;
+const UnwrapState = struct {
+    arena: Allocator,
+    home: []const u8,
+    queue: std.ArrayList(Source) = .empty,
+    segments: std.ArrayList(Segment) = .empty,
+    outer_words: std.ArrayList(OuterWord) = .empty,
+    outer_redirects: std.ArrayList(OuterRedirect) = .empty,
+    nested: std.ArrayList(NestedScript) = .empty,
+    truncated: bool = false,
+};
+
+fn unwrap_detailed(
+    arena: Allocator,
+    command: []const u8,
+    initial_dir: []const u8,
+    home: []const u8,
+) Allocator.Error!UnwrapResult {
+    var state: UnwrapState = .{ .arena = arena, .home = home };
 
     if (command.len > COMMAND_BYTES_MAX) {
         return .{
@@ -679,64 +733,63 @@ fn unwrap_detailed(arena: Allocator, command: []const u8) Allocator.Error!Unwrap
         };
     }
 
-    try queue.append(arena, .{ .text = command, .depth = 0, .unwrapped = false });
+    try state.queue.append(arena, .{
+        .text = command,
+        .depth = 0,
+        .unwrapped = false,
+        .dir = initial_dir,
+    });
     var popped: u32 = 0;
     var head: usize = 0;
-    while (head < queue.items.len) : (head += 1) {
+    while (head < state.queue.items.len) : (head += 1) {
         if (popped >= SOURCES_MAX) {
-            truncated = true;
+            state.truncated = true;
             break;
         }
         popped += 1;
-        const src = queue.items[head];
+        const src = state.queue.items[head];
         const tokens = shell_tokens.lex(arena, src.text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FlowLimit => {
-                truncated = true;
+                state.truncated = true;
                 break;
             },
         };
-        try collect_segments(
-            arena,
-            tokens,
-            src,
-            &queue,
-            &segments,
-            &outer_words,
-            &outer_redirects,
-            &nested,
-            &truncated,
-        );
+        try collect_segments(&state, tokens, src);
     }
 
     return .{
-        .segments = segments.items,
-        .outer_words = outer_words.items,
-        .outer_redirects = outer_redirects.items,
-        .nested = nested.items,
-        .truncated = truncated,
+        .segments = state.segments.items,
+        .outer_words = state.outer_words.items,
+        .outer_redirects = state.outer_redirects.items,
+        .nested = state.nested.items,
+        .truncated = state.truncated,
     };
 }
 
 const PendingRedirect = enum { read, write, heredoc, dup };
 
+const DirState = struct {
+    dir: []const u8,
+    prev_dir: []const u8 = "",
+    heredocs: std.ArrayList(HeredocDir) = .empty,
+};
+
 fn collect_segments(
-    arena: Allocator,
+    state: *UnwrapState,
     tokens: []const shell_tokens.Token,
     src: Source,
-    queue: *std.ArrayList(Source),
-    segments: *std.ArrayList(Segment),
-    outer_words: *std.ArrayList([]const u8),
-    outer_redirects: *std.ArrayList(RedirectWord),
-    nested: *std.ArrayList([]const u8),
-    truncated: *bool,
 ) Allocator.Error!void {
+    const arena = state.arena;
     var raw: std.ArrayList([]const u8) = .empty;
     var redirs: std.ArrayList(RedirectWord) = .empty;
     var has_output_redirect = false;
     var has_heredoc = false;
     var piped_from_prev = false;
     var pending: ?PendingRedirect = null;
+    var dirs: DirState = .{ .dir = src.dir };
+    var dir_stack: std.ArrayList([]const u8) = .empty;
+    var cmd_heredoc_start: usize = 0;
 
     for (tokens) |tok| {
         switch (tok.op) {
@@ -744,11 +797,19 @@ fn collect_segments(
             .body, .odd_body, .open_body => {
                 const start = @min(tok.start, src.text.len);
                 const end = @min(@max(tok.end, start), src.text.len);
-                try push_nested(arena, nested, src.text[start..end], truncated);
+                const body_dir = heredoc_dir(dirs.heredocs.items, tok.redirect_start) orelse
+                    dirs.dir;
+                try push_nested(arena, &state.nested, src.text[start..end], body_dir, &state.truncated);
                 continue;
             },
             .word => {
-                try collect_substitutions(arena, tok.word, nested, truncated);
+                try collect_substitutions(
+                    arena,
+                    tok.word,
+                    dirs.dir,
+                    &state.nested,
+                    &state.truncated,
+                );
                 if (pending) |kind| {
                     pending = null;
                     switch (kind) {
@@ -771,12 +832,17 @@ fn collect_segments(
                 if (raw.items.len < WORDS_MAX) {
                     try raw.append(arena, tok.word);
                 } else {
-                    truncated.* = true;
+                    state.truncated = true;
                 }
             },
             .read => pending = .read,
             .write, .append, .clobber, .write_all, .append_all, .read_write => pending = .write,
-            .heredoc, .heredoc_tabs, .herestring => {
+            .heredoc, .heredoc_tabs => {
+                has_heredoc = true;
+                pending = .heredoc;
+                try dirs.heredocs.append(arena, .{ .redirect_start = tok.start, .dir = dirs.dir });
+            },
+            .herestring => {
                 has_heredoc = true;
                 pending = .heredoc;
             },
@@ -784,24 +850,23 @@ fn collect_segments(
             .pipe, .pipe_all => {
                 pending = null;
                 try finalize_command(
-                    arena,
+                    state,
                     raw.items,
                     redirs.items,
                     has_output_redirect,
                     has_heredoc,
                     piped_from_prev,
+                    true,
                     src,
-                    queue,
-                    segments,
-                    outer_words,
-                    outer_redirects,
-                    truncated,
+                    &dirs,
+                    cmd_heredoc_start,
                 );
                 raw = .empty;
                 redirs = .empty;
                 has_output_redirect = false;
                 has_heredoc = false;
                 piped_from_prev = true;
+                cmd_heredoc_start = dirs.heredocs.items.len;
             },
             .newline,
             .semicolon,
@@ -818,65 +883,73 @@ fn collect_segments(
             => {
                 pending = null;
                 try finalize_command(
-                    arena,
+                    state,
                     raw.items,
                     redirs.items,
                     has_output_redirect,
                     has_heredoc,
                     piped_from_prev,
+                    false,
                     src,
-                    queue,
-                    segments,
-                    outer_words,
-                    outer_redirects,
-                    truncated,
+                    &dirs,
+                    cmd_heredoc_start,
                 );
                 raw = .empty;
                 redirs = .empty;
                 has_output_redirect = false;
                 has_heredoc = false;
                 piped_from_prev = false;
+                if (tok.op == .open or tok.op == .process_in or tok.op == .process_out) {
+                    try dir_stack.append(arena, dirs.dir);
+                } else if (tok.op == .close) {
+                    if (dir_stack.pop()) |saved| dirs.dir = saved;
+                }
+                cmd_heredoc_start = dirs.heredocs.items.len;
             },
         }
     }
 
     try finalize_command(
-        arena,
+        state,
         raw.items,
         redirs.items,
         has_output_redirect,
         has_heredoc,
         piped_from_prev,
+        false,
         src,
-        queue,
-        segments,
-        outer_words,
-        outer_redirects,
-        truncated,
+        &dirs,
+        cmd_heredoc_start,
     );
 }
 
 fn finalize_command(
-    arena: Allocator,
+    state: *UnwrapState,
     raw: []const []const u8,
     redirs: []const RedirectWord,
     has_output_redirect: bool,
     has_heredoc: bool,
     piped_from_prev: bool,
+    piped_to_next: bool,
     src: Source,
-    queue: *std.ArrayList(Source),
-    segments: *std.ArrayList(Segment),
-    outer_words: *std.ArrayList([]const u8),
-    outer_redirects: *std.ArrayList(RedirectWord),
-    truncated: *bool,
+    dirs: *DirState,
+    cmd_heredoc_start: usize,
 ) Allocator.Error!void {
+    const arena = state.arena;
+    const redir_dir = dirs.dir;
     if (raw.len == 0) {
-        if (redirs.len > 0) {
-            try outer_redirects.appendSlice(arena, redirs);
+        for (redirs) |redir| {
+            try state.outer_redirects.append(arena, .{
+                .redir = redir,
+                .dir = redir_dir,
+                .unwrapped = src.unwrapped,
+            });
         }
         return;
     }
 
+    var cmd_dir: []const u8 = dirs.dir;
+    var is_head: [WORDS_MAX]bool = @splat(false);
     var at: usize = 0;
     var steps: u32 = 0;
     while (at < raw.len and steps < WORDS_MAX) : (steps += 1) {
@@ -886,10 +959,12 @@ fn finalize_command(
             continue;
         }
         if (std.meta.stringToEnum(ShellKeyword, word)) |kw| {
+            if (at < WORDS_MAX) is_head[at] = true;
             at += if (kw == .function) 2 else 1;
             continue;
         }
         const wrapper = WRAPPER_BINS.get(command_basename(word)) orelse break;
+        if (at < WORDS_MAX) is_head[at] = true;
         at += 1;
         var split_pushed = false;
         while (at < raw.len and steps < WORDS_MAX) : (steps += 1) {
@@ -905,20 +980,42 @@ fn finalize_command(
                 }
                 break;
             }
-            if (wrapper == .env and !split_pushed) {
-                if (try env_split_string(arena, opt, raw[at + 1 ..])) |split_cmd| {
-                    split_pushed = true;
-                    if (src.depth < DEPTH_MAX) {
-                        try outer_words.appendSlice(arena, raw);
-                        try outer_redirects.appendSlice(arena, redirs);
-                        try queue.append(arena, .{
-                            .text = split_cmd,
-                            .depth = src.depth + 1,
-                            .unwrapped = true,
-                        });
-                        return;
+            if (wrapper == .env) {
+                if (env_chdir_value(opt, raw[at + 1 ..])) |chdir_val| {
+                    cmd_dir = (try resolve_path(arena, cmd_dir, chdir_val, state.home)) orelse "";
+                }
+                if (!split_pushed) {
+                    if (try env_split_string(arena, opt, raw[at + 1 ..])) |split| {
+                        split_pushed = true;
+                        if (src.depth < DEPTH_MAX) {
+                            const skip_idx: usize = if (split.consumed_next) at + 1 else at;
+                            for (raw, 0..) |w, idx| {
+                                if (idx == skip_idx) continue;
+                                try state.outer_words.append(arena, .{
+                                    .word = w,
+                                    .dir = cmd_dir,
+                                    .is_head = idx < WORDS_MAX and is_head[idx],
+                                    .unwrapped = src.unwrapped,
+                                });
+                            }
+                            for (redirs) |redir| {
+                                try state.outer_redirects.append(arena, .{
+                                    .redir = redir,
+                                    .dir = redir_dir,
+                                    .unwrapped = src.unwrapped,
+                                });
+                            }
+                            update_heredoc_dirs(dirs.heredocs.items[cmd_heredoc_start..], cmd_dir);
+                            try state.queue.append(arena, .{
+                                .text = split.cmd,
+                                .depth = src.depth + 1,
+                                .unwrapped = true,
+                                .dir = cmd_dir,
+                            });
+                            return;
+                        }
+                        state.truncated = true;
                     }
-                    truncated.* = true;
                 }
             }
             at += 1;
@@ -926,8 +1023,8 @@ fn finalize_command(
             const takes_val = switch (wrapper) {
                 .env => blk: {
                     const eo = ENV_OPTIONS.get(opt) orelse break :blk false;
-                    break :blk eo == .@"-C" or eo == .@"-u" or eo == .@"-S" or
-                        eo == .@"--split-string";
+                    break :blk eo == .@"-C" or eo == .@"--chdir" or eo == .@"-u" or
+                        eo == .@"-S" or eo == .@"--split-string";
                 },
                 .timeout => TIMEOUT_OPTIONS.has(opt),
                 .nice => NICE_VALUE_OPTIONS.has(opt),
@@ -938,13 +1035,29 @@ fn finalize_command(
         }
     }
 
+    update_heredoc_dirs(dirs.heredocs.items[cmd_heredoc_start..], cmd_dir);
+
     if (at >= raw.len) {
-        // Assignment-only statement: keep its words for `~/.ymir/env` inspection.
-        try outer_words.appendSlice(arena, raw);
-        try outer_redirects.appendSlice(arena, redirs);
+        // Assignment-only or bare-wrapper statement (`env`, `BASH_ENV=env`): inspect outer words.
+        for (raw, 0..) |w, idx| {
+            try state.outer_words.append(arena, .{
+                .word = w,
+                .dir = cmd_dir,
+                .is_head = idx < WORDS_MAX and is_head[idx],
+                .unwrapped = src.unwrapped,
+            });
+        }
+        for (redirs) |redir| {
+            try state.outer_redirects.append(arena, .{
+                .redir = redir,
+                .dir = redir_dir,
+                .unwrapped = src.unwrapped,
+            });
+        }
         return;
     }
 
+    if (at < WORDS_MAX) is_head[at] = true;
     const words = raw[at..];
     const head_name = command_basename(words[0]);
     if (SHELL_BINS.has(head_name)) {
@@ -952,39 +1065,76 @@ fn finalize_command(
             .command => |c| if (c.script) |script| {
                 if (src.depth < DEPTH_MAX) {
                     // Keep every outer word but the script: `--rcfile FILE`, `$0`, `$1`, ...
-                    // (`bash -c 'source "$1"' _ ~/.ymir/env`).
-                    for (raw) |word| {
+                    // (`bash -c 'source "$1"' _ ~/.ymir/env`, `BASH_ENV=env bash -c true`).
+                    for (raw, 0..) |word, idx| {
                         if (word.ptr == script.ptr and word.len == script.len) continue;
-                        try outer_words.append(arena, word);
+                        try state.outer_words.append(arena, .{
+                            .word = word,
+                            .dir = cmd_dir,
+                            .is_head = idx < WORDS_MAX and is_head[idx],
+                            .unwrapped = src.unwrapped,
+                        });
                     }
-                    try outer_redirects.appendSlice(arena, redirs);
-                    try queue.append(arena, .{
+                    for (redirs) |redir| {
+                        try state.outer_redirects.append(arena, .{
+                            .redir = redir,
+                            .dir = redir_dir,
+                            .unwrapped = src.unwrapped,
+                        });
+                    }
+                    try state.queue.append(arena, .{
                         .text = script,
                         .depth = src.depth + 1,
                         .unwrapped = true,
+                        .dir = cmd_dir,
                     });
                     return;
                 }
-                truncated.* = true;
+                state.truncated = true;
             },
             .stdin, .operand => {},
         }
     }
 
-    if (segments.items.len >= SEGMENTS_MAX) {
-        truncated.* = true;
+    // Preserve stripped leading assignments / wrapper args (e.g. `BASH_ENV=env cat foo`) for lock.
+    for (raw[0..at], 0..) |word, idx| {
+        try state.outer_words.append(arena, .{
+            .word = word,
+            .dir = cmd_dir,
+            .is_head = idx < WORDS_MAX and is_head[idx],
+            .unwrapped = src.unwrapped,
+        });
+    }
+
+    if (state.segments.items.len >= SEGMENTS_MAX) {
+        state.truncated = true;
         return;
     }
-    try segments.append(arena, .{
+    try state.segments.append(arena, .{
         .words = words,
         .raw_words = raw,
         .redirect_targets = redirs,
+        .dir = cmd_dir,
+        .redir_dir = redir_dir,
         .unwrapped = src.unwrapped,
         .has_output_redirect = has_output_redirect,
         .has_heredoc = has_heredoc,
         .piped_from_prev = piped_from_prev,
         .depth = src.depth,
     });
+
+    if (!piped_from_prev and !piped_to_next) {
+        if (dir_change_target(words)) |target| {
+            if (is_stdin_dash(target)) {
+                const next = dirs.prev_dir;
+                dirs.prev_dir = dirs.dir;
+                dirs.dir = next;
+            } else {
+                dirs.prev_dir = dirs.dir;
+                dirs.dir = (try resolve_path(arena, cmd_dir, target, state.home)) orelse "";
+            }
+        }
+    }
 }
 
 const NICE_VALUE_OPTIONS = std.StaticStringMap(void).initComptime(.{
@@ -1037,21 +1187,49 @@ fn is_stdin_dash(word: []const u8) bool {
     return std.meta.stringToEnum(SingleDash, word) == .@"-";
 }
 
+const EnvSplit = struct {
+    cmd: []const u8,
+    consumed_next: bool,
+};
+
 fn env_split_string(
     arena: Allocator,
     opt: []const u8,
     rest: []const []const u8,
-) Allocator.Error!?[]const u8 {
+) Allocator.Error!?EnvSplit {
     if (std.mem.startsWith(u8, opt, "--split-string=")) {
-        return try arena.dupe(u8, opt["--split-string=".len..]);
+        return .{
+            .cmd = try arena.dupe(u8, opt["--split-string=".len..]),
+            .consumed_next = false,
+        };
     }
     if (std.mem.startsWith(u8, opt, "-S") and opt.len > 2) {
-        return try arena.dupe(u8, opt[2..]);
+        return .{ .cmd = try arena.dupe(u8, opt[2..]), .consumed_next = false };
     }
     if (ENV_OPTIONS.get(opt)) |eo| {
         if ((eo == .@"-S" or eo == .@"--split-string") and rest.len > 0) {
-            return try arena.dupe(u8, rest[0]);
+            return .{ .cmd = try arena.dupe(u8, rest[0]), .consumed_next = true };
         }
+    }
+    return null;
+}
+
+fn env_chdir_value(opt: []const u8, rest: []const []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, opt, "--chdir=")) return opt["--chdir=".len..];
+    if (std.mem.startsWith(u8, opt, "-C") and opt.len > 2) return opt[2..];
+    if (ENV_OPTIONS.get(opt)) |eo| {
+        if ((eo == .@"-C" or eo == .@"--chdir") and rest.len > 0) return rest[0];
+    }
+    return null;
+}
+
+fn update_heredoc_dirs(entries: []HeredocDir, cmd_dir: []const u8) void {
+    for (entries) |*entry| entry.dir = cmd_dir;
+}
+
+fn heredoc_dir(entries: []const HeredocDir, redirect_start: u32) ?[]const u8 {
+    for (entries) |entry| {
+        if (entry.redirect_start == redirect_start) return entry.dir;
     }
     return null;
 }
@@ -1281,8 +1459,9 @@ const NESTED_MAX = 32;
 
 fn push_nested(
     arena: Allocator,
-    nested: *std.ArrayList([]const u8),
+    nested: *std.ArrayList(NestedScript),
     text: []const u8,
+    dir: []const u8,
     truncated: *bool,
 ) Allocator.Error!void {
     if (text.len == 0) return;
@@ -1290,14 +1469,15 @@ fn push_nested(
         truncated.* = true;
         return;
     }
-    try nested.append(arena, text);
+    try nested.append(arena, .{ .text = text, .dir = dir });
 }
 
 /// Appends the bodies of the `$(...)` and backtick substitutions that `word` keeps as written.
 fn collect_substitutions(
     arena: Allocator,
     word: []const u8,
-    nested: *std.ArrayList([]const u8),
+    dir: []const u8,
+    nested: *std.ArrayList(NestedScript),
     truncated: *bool,
 ) Allocator.Error!void {
     var at: usize = 0;
@@ -1314,7 +1494,7 @@ fn collect_substitutions(
         const closed = end > at + open and word[end - 1] == close;
         const body_end = if (closed) end - 1 else end;
         if (body_end > at + open) {
-            try push_nested(arena, nested, word[at + open .. body_end], truncated);
+            try push_nested(arena, nested, word[at + open .. body_end], dir, truncated);
         }
         at = @max(end, at + 1);
     }
@@ -1326,7 +1506,10 @@ const DirCommand = enum { cd, pushd };
 fn dir_change_target(words: []const []const u8) ?[]const u8 {
     if (words.len == 0) return null;
     _ = std.meta.stringToEnum(DirCommand, words[0]) orelse return null;
-    for (words[1..]) |word| {
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const word = words[i];
+        if (is_end_opts(word)) return if (i + 1 < words.len) words[i + 1] else "~";
         if (word.len > 1 and word[0] == '-') continue;
         return word;
     }
@@ -1388,6 +1571,30 @@ fn normalize_path(arena: Allocator, path: []const u8) Allocator.Error![]const u8
         try out.appendSlice(arena, part);
     }
     return out.items;
+}
+
+fn word_resolves_to_ymir_env(
+    arena: Allocator,
+    dir: []const u8,
+    word: []const u8,
+    home: []const u8,
+    home_low: []const u8,
+    is_head: bool,
+) Allocator.Error!bool {
+    if (word.len == 0) return false;
+    if (is_head) {
+        if (std.mem.findAny(u8, word, "/\\") == null) return false;
+        return resolves_to_ymir_env(arena, dir, word, home, home_low);
+    }
+    if (word[0] == '-') {
+        const eq = std.mem.findScalar(u8, word, '=') orelse return false;
+        return resolves_to_ymir_env(arena, dir, word[eq + 1 ..], home, home_low);
+    }
+    if (try resolves_to_ymir_env(arena, dir, word, home, home_low)) return true;
+    if (std.mem.findScalar(u8, word, '=')) |eq| {
+        if (try resolves_to_ymir_env(arena, dir, word[eq + 1 ..], home, home_low)) return true;
+    }
+    return false;
 }
 
 fn resolves_to_ymir_env(
@@ -1661,4 +1868,75 @@ test "shell_redirect: references_ymir_env normalizes repeated slashes and dot pa
     try testing.expect(!references_ymir_env("~/.ymir/.envrc"));
     try testing.expect(!references_ymir_env("~/.ymir/local/worktrees/x"));
     try testing.expect(!references_ymir_env("foo.ymir/env"));
+}
+
+test "shell_redirect: env lock resolves outer args, per-segment nested dir, and key=val" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home_ctx: GuardContext = .{ .cwd = "/home/u/repo", .home = "/home/u" };
+    const ymir_ctx: GuardContext = .{ .cwd = "/home/u/.ymir", .home = "/home/u" };
+
+    // Blocker 1: outer words/redirects resolve against active dir and normalize `..`.
+    // Blocker 2: nested scripts (heredoc, $(...), backticks) keep their owning segment's dir.
+    // Blocker 3: KEY=VAL, --opt=VAL, and leading env assignments resolve against active dir.
+    const locked = [_][]const u8{
+        "bash -c 'source \"$1\" && env' _ ~/.ymir/local/../env",
+        "bash --rcfile ~/.ymir/local/../env -ic 'env'",
+        "cd ~/.ymir && bash -c 'source \"$1\" && env' _ env",
+        "cd ~/.ymir && bash --rcfile env -ic 'env'",
+        "cd ~/.ymir && bash -c 'cat' < env",
+        "cd ~/.ymir && echo $(cat env) && cd /tmp",
+        "cd ~/.ymir && sh <<'EOF'\nsource env\nEOF\ncd /tmp",
+        "cd ~/.ymir && sh <<'EOF' && cd /tmp\nsource env\nEOF",
+        "cd ~/.ymir && bash -c 'source env' && cd /tmp",
+        "cd ~/.ymir && dd if=env",
+        "cd ~/.ymir && BASH_ENV=env bash -c true",
+        "cd ~/.ymir && bash --rcfile=env -ic 'env'",
+        "cd ~/.ymir && BASH_ENV=env cat foo",
+        "cd ~/.ymir && env BASH_ENV=env bash -c true",
+        "cd ~/.ymir && ./env",
+        "env -C ~/.ymir bash -c 'source \"$1\"' _ env",
+    };
+    for (locked) |cmd| {
+        if (try check_ymir_env_lock(arena, cmd, home_ctx) == null) {
+            std.debug.print("not locked (home ctx): {s}\n", .{cmd});
+            return error.TestExpectedLocked;
+        }
+        if (try check_ymir_env_lock(arena, cmd, .{}) == null) {
+            std.debug.print("not locked (empty ctx): {s}\n", .{cmd});
+            return error.TestExpectedLocked;
+        }
+    }
+
+    const cwd_locked = [_][]const u8{
+        "bash -c 'source \"$1\" && env' _ env",
+        "echo $(cat env); cd /tmp",
+        "dd if=env",
+        "BASH_ENV=env bash -c true",
+        "bash --rcfile=env -ic 'env'",
+    };
+    for (cwd_locked) |cmd| {
+        if (try check_ymir_env_lock(arena, cmd, ymir_ctx) == null) {
+            std.debug.print("not locked (ymir cwd): {s}\n", .{cmd});
+            return error.TestExpectedLocked;
+        }
+    }
+
+    // Bare command-head `env` and commands after `cd /tmp` must not false-positive.
+    const allowed = [_][]const u8{
+        "cd ~/.ymir && env | grep PATH",
+        "cd ~/.ymir && env bash -c 'echo hi'",
+        "cd ~/.ymir && env -S 'echo hi'",
+        "cd ~/.ymir && env FOO=1 cat foo",
+        "cd ~/.ymir && bash -c 'env'",
+        "cd ~/.ymir && cd /tmp && echo $(cat env)",
+        "cd ~/.ymir && env -C /tmp cat env",
+    };
+    for (allowed) |cmd| {
+        if (try check_ymir_env_lock(arena, cmd, home_ctx)) |hit| {
+            std.debug.print("false positive {t}: {s}\n", .{ hit.reason, cmd });
+            return error.TestUnexpectedLock;
+        }
+    }
 }
