@@ -558,7 +558,7 @@ pub fn check_ymir_env_lock(
 /// segments and returns a `RedirectHit` iff every leaf segment is a pure redirected shell-out.
 ///
 /// Legitimate build/test/project-script commands (`zig build`, `cargo`, `npm`, `make`,
-/// `./zig-out/bin/...`, `./scripts/...`, `odin test`, pipelines headed by a build/test binary,
+/// `./zig-out/bin/...`, `./scripts/...`, `go test`, pipelines headed by a build/test binary,
 /// or commands with file output redirections) always return `null`.
 pub fn check_redirect(arena: Allocator, command: []const u8) Allocator.Error!?RedirectHit {
     if (command.len == 0 or command.len > COMMAND_BYTES_MAX) return null;
@@ -847,7 +847,7 @@ fn finalize_command(
                 }
             }
             at += 1;
-            if (std.mem.eql(u8, opt, "--")) break;
+            if (is_end_opts(opt)) break;
             const takes_val = switch (wrapper) {
                 .env => blk: {
                     const eo = ENV_OPTIONS.get(opt) orelse break :blk false;
@@ -855,7 +855,7 @@ fn finalize_command(
                         eo == .@"--split-string";
                 },
                 .timeout => TIMEOUT_OPTIONS.has(opt),
-                .nice => std.mem.eql(u8, opt, "-n"),
+                .nice => NICE_VALUE_OPTIONS.has(opt),
                 .stdbuf => opt.len == 2 and std.mem.findScalar(u8, "ioe", opt[1]) != null,
                 else => false,
             };
@@ -907,6 +907,56 @@ fn finalize_command(
     });
 }
 
+const NICE_VALUE_OPTIONS = std.StaticStringMap(void).initComptime(.{
+    .{ "-n", {} },
+});
+
+const TAIL_FOLLOW_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "--follow", {} },
+});
+
+const LS_RECURSIVE_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "--recursive", {} },
+});
+
+const SED_QUIET_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{ "-n", {} },
+    .{ "--quiet", {} },
+    .{ "--silent", {} },
+});
+
+const PythonFlag = enum { end_opts, module, stdin };
+const PYTHON_FLAGS = std.StaticStringMap(PythonFlag).initComptime(.{
+    .{ "--", .end_opts },
+    .{ "-m", .module },
+    .{ "-", .stdin },
+});
+
+const NodeFlag = enum { end_opts, eval_inline };
+const NODE_FLAGS = std.StaticStringMap(NodeFlag).initComptime(.{
+    .{ "--", .end_opts },
+    .{ "-e", .eval_inline },
+    .{ "--eval", .eval_inline },
+    .{ "-p", .eval_inline },
+    .{ "--print", .eval_inline },
+    .{ "-", .eval_inline },
+});
+
+const DENO_INLINE_SUBCMDS = std.StaticStringMap(void).initComptime(.{
+    .{ "eval", {} },
+});
+
+const DoubleDash = enum { @"--" };
+const SingleDash = enum { @"-" };
+
+fn is_end_opts(word: []const u8) bool {
+    return std.meta.stringToEnum(DoubleDash, word) == .@"--";
+}
+
+fn is_stdin_dash(word: []const u8) bool {
+    return std.meta.stringToEnum(SingleDash, word) == .@"-";
+}
+
 fn env_split_string(
     arena: Allocator,
     opt: []const u8,
@@ -918,8 +968,10 @@ fn env_split_string(
     if (std.mem.startsWith(u8, opt, "-S") and opt.len > 2) {
         return try arena.dupe(u8, opt[2..]);
     }
-    if ((std.mem.eql(u8, opt, "-S") or std.mem.eql(u8, opt, "--split-string")) and rest.len > 0) {
-        return try arena.dupe(u8, rest[0]);
+    if (ENV_OPTIONS.get(opt)) |eo| {
+        if ((eo == .@"-S" or eo == .@"--split-string") and rest.len > 0) {
+            return try arena.dupe(u8, rest[0]);
+        }
     }
     return null;
 }
@@ -962,8 +1014,8 @@ fn classify_segment_redirect(seg: Segment, total_segments: usize) ?Redirect {
 
 fn has_tail_follow(args: []const []const u8) bool {
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--")) break;
-        if (std.mem.eql(u8, arg, "--follow") or std.mem.startsWith(u8, arg, "--follow=")) {
+        if (is_end_opts(arg)) break;
+        if (TAIL_FOLLOW_FLAGS.has(arg) or std.mem.startsWith(u8, arg, "--follow=")) {
             return true;
         }
         if (arg.len >= 2 and arg[0] == '-' and arg[1] != '-') {
@@ -975,8 +1027,8 @@ fn has_tail_follow(args: []const []const u8) bool {
 
 fn has_recursive_ls(args: []const []const u8) bool {
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--")) break;
-        if (std.mem.eql(u8, arg, "--recursive")) return true;
+        if (is_end_opts(arg)) break;
+        if (LS_RECURSIVE_FLAGS.has(arg)) return true;
         if (arg.len >= 2 and arg[0] == '-' and arg[1] != '-') {
             if (std.mem.findScalar(u8, arg[1..], 'R') != null) return true;
         }
@@ -993,7 +1045,7 @@ fn has_find_mutating_action(args: []const []const u8) bool {
 
 fn has_fd_exec(args: []const []const u8) bool {
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--")) break;
+        if (is_end_opts(arg)) break;
         if (FD_EXEC_FLAGS.has(arg)) return true;
     }
     return false;
@@ -1023,10 +1075,7 @@ fn is_redirected_git(args: []const []const u8) bool {
 
 fn is_sed_range_read(args: []const []const u8) bool {
     if (args.len < 3) return false;
-    const quiet = std.mem.eql(u8, args[0], "-n") or
-        std.mem.eql(u8, args[0], "--quiet") or
-        std.mem.eql(u8, args[0], "--silent");
-    if (!quiet) return false;
+    if (!SED_QUIET_FLAGS.has(args[0])) return false;
     return std.mem.endsWith(u8, args[1], "p");
 }
 
@@ -1035,9 +1084,11 @@ fn is_inline_code(cmd: ShellCommand, args: []const []const u8, has_heredoc: bool
     return switch (cmd) {
         .python => blk: {
             for (args) |arg| {
-                if (std.mem.eql(u8, arg, "--")) break;
-                if (std.mem.eql(u8, arg, "-m")) break :blk false;
-                if (std.mem.eql(u8, arg, "-")) break :blk true;
+                if (PYTHON_FLAGS.get(arg)) |flag| switch (flag) {
+                    .end_opts => break,
+                    .module => break :blk false,
+                    .stdin => break :blk true,
+                };
                 if (arg.len >= 2 and arg[0] == '-' and arg[1] != '-') {
                     if (std.mem.findScalar(u8, arg[1..], 'c') != null) break :blk true;
                     continue;
@@ -1048,20 +1099,15 @@ fn is_inline_code(cmd: ShellCommand, args: []const []const u8, has_heredoc: bool
         },
         .node, .bun => blk: {
             for (args) |arg| {
-                if (std.mem.eql(u8, arg, "--")) break;
-                if (std.mem.eql(u8, arg, "-e") or
-                    std.mem.eql(u8, arg, "--eval") or
-                    std.mem.eql(u8, arg, "-p") or
-                    std.mem.eql(u8, arg, "--print") or
-                    std.mem.eql(u8, arg, "-"))
-                {
-                    break :blk true;
-                }
+                if (NODE_FLAGS.get(arg)) |flag| switch (flag) {
+                    .end_opts => break,
+                    .eval_inline => break :blk true,
+                };
                 if (arg.len > 0 and arg[0] != '-') break :blk false;
             }
             break :blk has_heredoc;
         },
-        .deno => std.mem.eql(u8, args[0], "eval"),
+        .deno => DENO_INLINE_SUBCMDS.has(args[0]),
         .ruby, .lua, .rscript => has_short_flag_before_script(args, "e") or has_heredoc,
         .perl => has_short_flag_before_script(args, "eE") or has_heredoc,
         .php => has_short_flag_before_script(args, "r") or has_heredoc,
@@ -1071,8 +1117,8 @@ fn is_inline_code(cmd: ShellCommand, args: []const []const u8, has_heredoc: bool
 
 fn has_short_flag_before_script(args: []const []const u8, letters: []const u8) bool {
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--")) break;
-        if (std.mem.eql(u8, arg, "-")) return true;
+        if (is_end_opts(arg)) break;
+        if (is_stdin_dash(arg)) return true;
         if (arg.len >= 2 and arg[0] == '-' and arg[1] != '-') {
             if (std.mem.findAny(u8, arg[1..], letters) != null) return true;
             continue;
@@ -1149,7 +1195,7 @@ fn resolved_path_is_ymir_env(low: []const u8, home_low: []const u8) bool {
 
 fn command_basename(word: []const u8) []const u8 {
     if (word.len == 0) return "";
-    if (std.mem.eql(u8, word, ".")) return ".";
+    if (word.len == 1 and word[0] == '.') return word;
     const slash = std.mem.findLastAny(u8, word, "/\\");
     return if (slash) |idx| word[idx + 1 ..] else word;
 }
