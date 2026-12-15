@@ -11487,14 +11487,34 @@ fn prepare_single_file_edit(
                     try std.fmt.allocPrint(
                         ev.arena,
                         "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s}; " ++
-                            "line {d} matches #{s})",
-                        .{ eff_first, id.display_path, &want, &actual, n_ln, &want },
+                            "line {d} matches #{s}); re-read with read{{path=\"{s}\", " ++
+                            "lines={{{d}, {d}}}}} before editing",
+                        .{
+                            eff_first,
+                            id.display_path,
+                            &want,
+                            &actual,
+                            n_ln,
+                            &want,
+                            raw_path,
+                            eff_first,
+                            eff_last,
+                        },
                     )
                 else
                     try std.fmt.allocPrint(
                         ev.arena,
-                        "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s})",
-                        .{ eff_first, id.display_path, &want, &actual },
+                        "edit: line {d} tag mismatch in {s} (expected #{s}, disk has #{s}); " ++
+                            "re-read with read{{path=\"{s}\", lines={{{d}, {d}}}}} before editing",
+                        .{
+                            eff_first,
+                            id.display_path,
+                            &want,
+                            &actual,
+                            raw_path,
+                            eff_first,
+                            eff_last,
+                        },
                     );
                 return eval.throw_at_caller(
                     ev,
@@ -11521,14 +11541,35 @@ fn prepare_single_file_edit(
                         try std.fmt.allocPrint(
                             ev.arena,
                             "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has " ++
-                                "#{s}; line {d} matches #{s})",
-                            .{ eff_last, id.display_path, &want, &actual, n_ln, &want },
+                                "#{s}; line {d} matches #{s}); re-read with read{{path=\"{s}\", " ++
+                                "lines={{{d}, {d}}}}} before editing",
+                            .{
+                                eff_last,
+                                id.display_path,
+                                &want,
+                                &actual,
+                                n_ln,
+                                &want,
+                                raw_path,
+                                eff_first,
+                                eff_last,
+                            },
                         )
                     else
                         try std.fmt.allocPrint(
                             ev.arena,
-                            "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has #{s})",
-                            .{ eff_last, id.display_path, &want, &actual },
+                            "edit: end line {d} tag mismatch in {s} (expected #{s}, disk has " ++
+                                "#{s}); re-read with read{{path=\"{s}\", lines={{{d}, {d}}}}} " ++
+                                "before editing",
+                            .{
+                                eff_last,
+                                id.display_path,
+                                &want,
+                                &actual,
+                                raw_path,
+                                eff_first,
+                                eff_last,
+                            },
                         );
                     const win_first = if (nearby) |n_ln|
                         (if (n_ln < eff_last and eff_last - n_ln < 8) n_ln else eff_last)
