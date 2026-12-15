@@ -10373,53 +10373,57 @@ test "runner coordination: a db miss names the tables or columns, in db{} and db
         "link, mail, plan, plan_link, reply, request, run, run_summary, search_doc, " ++
         "search_unit, session, setting, share, step, summary, task_context_bundle, " ++
         "task_context_record, task_context_task";
-    const run_columns = "columns of run: id, parent, name, state, created, ended, data, " ++
+    const run_columns = "run strict fields: id, parent, name, state, created, ended, data, " ++
         "answer, metadata, session, orchestrator, plan, step, cost_reported, cost_estimate";
-    const mail_columns = "columns of mail: id, at, sender, recipient, text, urgent, call, " ++
+    const mail_columns = "mail strict fields: id, at, sender, recipient, text, urgent, call, " ++
         "reply_to, read, hops, chain, delivered, failed";
+    const next = "\nNext step: query{db=\"project\", schema=true}";
+    const next_x = "\nNext step: query{db=\"x.db\", schema=true}";
     const cases = [_]struct { args: []const u8, text: []const u8 }{
-        // An unknown table: the tables, and the nearest one.
+        // An unknown table: the tables, the nearest one and its strict fields.
         .{
             .args = "name='project', sql='SELECT * FROM rnu'",
-            .text = "db: no such table: rnu; " ++ tables ++ "; closest: run",
+            .text = "db: no such table: rnu; " ++ tables ++ "; closest: run; " ++ run_columns ++
+                next,
         },
         .{
             .args = "name='project', sql='SELECT * FROM nope_table'",
-            .text = "db: no such table: nope_table; " ++ tables,
+            .text = "db: no such table: nope_table; " ++ tables ++ next,
         },
-        // An unknown column: the columns of the tables the query names.
+        // An unknown column: the strict fields of the tables the query names.
         .{
             .args = "name='project', sql='SELECT nmae FROM run'",
-            .text = "db: no such column: nmae; " ++ run_columns ++ "; closest: name",
+            .text = "db: no such column: nmae; " ++ run_columns ++ "; closest: name" ++ next,
         },
         .{
             .args = "name='project', sql='SELECT zzz FROM run'",
-            .text = "db: no such column: zzz; " ++ run_columns,
+            .text = "db: no such column: zzz; " ++ run_columns ++ next,
         },
-        // No table named and more than 8 tables: no names.
+        // No table named and more than 8 tables: no names, only the schema call.
         .{
             .args = "name='project', sql='SELECT 1 WHERE zzz'",
-            .text = "db: no such column: zzz",
+            .text = "db: no such column: zzz" ++ next,
         },
         // A qualified column: the name after the dot; each named table in name order.
         .{
             .args = "name='project', sql='SELECT r.nmae FROM run r JOIN mail m ON 1'",
             .text = "db: no such column: r.nmae; " ++ mail_columns ++ "; " ++ run_columns ++
-                "; closest: name",
+                "; closest: name" ++ next,
         },
-        // At most 8 tables and none named: the columns of every table and view.
+        // At most 8 tables and none named: the strict fields of every table and view.
         .{
             .args = "name='x.db', sql='SELECT nam'",
-            .text = "db: no such column: nam; columns of a: id, name; columns of b: x; " ++
-                "columns of v: one; closest: name",
+            .text = "db: no such column: nam; a strict fields: id, name; b strict fields: x; " ++
+                "v strict fields: one; closest: name" ++ next_x,
         },
         .{
             .args = "name='x.db', sql='SELECT * FROM c'",
-            .text = "db: no such table: c; tables: a, b, v; closest: a",
+            .text = "db: no such table: c; tables: a, b, v; closest: a; " ++
+                "a strict fields: id, name" ++ next_x,
         },
         .{
             .args = "name='x.db', sql='SELECT idd FROM b'",
-            .text = "db: no such column: idd; columns of b: x",
+            .text = "db: no such column: idd; b strict fields: x" ++ next_x,
         },
     };
     for (cases) |case| {

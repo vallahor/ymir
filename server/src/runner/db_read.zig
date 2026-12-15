@@ -2275,11 +2275,26 @@ fn query_failure(
     if (!is_scoped) names.set_authorizer(null, null) catch return failure;
     const notes = failing.notes.of(io, arena, failing.name, failing.target) catch return failure;
     const hint = miss_hint(names, arena, failing, kind, name, notes) catch return failure;
+    // The schema call gives every table's strict fields, so the next query guesses no name.
+    const db_name = if (failing.name.len > 0)
+        quoted(arena, failing.name) catch return failure
+    else switch (failing.target) {
+        .project => "\"project\"",
+        .planner => "\"planner\"",
+        .cross_project, .ymir, .session, .external => "...",
+    };
     if (hint.len > 0) return .{
-        .text = arena.print("{s}; {s}", .{ failure.text, hint }) catch return failure,
+        .text = arena.print("{s}; {s}\nNext step: query{{db={s}, schema=true}}", .{
+            failure.text, hint, db_name,
+        }) catch return failure,
         .failed = true,
     };
-    if (kind == .column) return failure;
+    if (kind == .column) return .{
+        .text = arena.print("{s}\nNext step: query{{db={s}, schema=true}}", .{
+            failure.text, db_name,
+        }) catch return failure,
+        .failed = true,
+    };
     return .{ .text = arena.print(
         "{s}; the tables: SELECT name FROM sqlite_master WHERE type='table'",
         .{failure.text},
@@ -2370,9 +2385,28 @@ const Miss = enum {
     }
 };
 
+/// The columns of `table` that a miss hint lists as its strict fields.
+fn hint_columns(
+    names: sqlite.Db,
+    arena: Allocator,
+    target: Target,
+    table: []const u8,
+) Error![]const []const u8 {
+    const columns = try names_of(names, arena, table);
+    if (target == .project and std.mem.eql(u8, table, "mail")) {
+        // The model's miss hint lists the public mail columns only. Stored event
+        // metadata starts at kind; SQL can still name those columns explicitly.
+        for (columns, 0..) |column, index| {
+            if (std.mem.eql(u8, column, "kind")) return columns[0..index];
+        }
+    }
+    return columns;
+}
+
 /// The names a failed query needs, after its message: for an unknown table the tables, for
-/// an unknown column the columns of the tables the query names (of every table when there
-/// are at most ALL_TABLES_MAX), then the nearest real name. Then the project's db notes: the
+/// an unknown column the strict fields of the tables the query names (of every table when there
+/// are at most ALL_TABLES_MAX), then the nearest real name and, for a table, its strict fields.
+/// Then the project's db notes: the
 /// aliases the query uses, the notes of its tables, the joins and the note. "" when none apply.
 fn miss_hint(
     names: sqlite.Db,
@@ -2405,26 +2439,23 @@ fn miss_hint(
         const shown = if (few) tables else named.items;
         var all: std.ArrayList([]const u8) = .empty;
         for (shown) |table| {
-            var columns = try names_of(names, arena, table);
-            if (failing.target == .project and std.mem.eql(u8, table, "mail")) {
-                // The model's miss hint lists the public mail columns only. Stored event
-                // metadata starts at kind; SQL can still name those columns explicitly.
-                for (columns, 0..) |column, index| {
-                    if (std.mem.eql(u8, column, "kind")) {
-                        columns = columns[0..index];
-                        break;
-                    }
-                }
-            }
+            const columns = try hint_columns(names, arena, failing.target, table);
             if (columns.len == 0) continue;
             try all.appendSlice(arena, columns);
             if (text.buffered().len > 0) try text.writeAll("; ");
-            try text.print("columns of {s}: ", .{table});
+            try text.print("{s} strict fields: ", .{table});
             try write_joined(&text, columns, ", ");
         }
         near = try closest(arena, missing, all.items);
     }
     if (near.len > 0) try text.print("; closest: {s}", .{near});
+    if (kind == .table and near.len > 0) {
+        const columns = try hint_columns(names, arena, failing.target, near);
+        if (columns.len > 0) {
+            try text.print("; {s} strict fields: ", .{near});
+            try write_joined(&text, columns, ", ");
+        }
+    }
     const missing_lower = try std.ascii.allocLowerString(arena, missing);
     for (notes) |note| {
         for (note.aliases) |alias| {
@@ -2572,8 +2603,10 @@ fn project_schema(
     return read_schema(connection, arena, .project_layout, notes);
 }
 
-/// Every table with its columns, one line each; then the project's db notes for the file: the
-/// note of each table on its line, the joins, the aliases and the note.
+const SCHEMA_HEAD = "strict fields: use only these names (table: columns)\n";
+
+/// The strict fields head, then every table with its columns, one line each; then the project's
+/// db notes for the file: the note of each table on its line, the joins, the aliases and the note.
 fn read_schema(
     connection: sqlite.Db,
     arena: Allocator,
@@ -2614,6 +2647,11 @@ fn read_schema(
         if (text.written().len > VALUE_BYTES_MAX) return error.SchemaTooLarge;
     }
     if (rows.items.len == 0) try text.writer.writeAll("(no tables)\n");
+    // The head line comes after the size check of the table lines; it is one fixed line.
+    const body = text.written();
+    text = .init(arena);
+    if (rows.items.len > 0) try text.writer.writeAll(SCHEMA_HEAD);
+    try text.writer.writeAll(body);
     for (notes) |entry| {
         for (entry.joins) |join| try text.writer.print("join: {s}\n", .{join});
         for (entry.aliases) |alias| {
@@ -3082,7 +3120,8 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     const described = try db(place, testing.io, arena, "{\"schema\":true}", &stop, null, .{});
     try testing.expect(!described.failed);
     try testing.expectEqualStrings(
-        "approval: id, at, origin, holder, nonce, body, taken, answer, answered_by, " ++
+        "strict fields: use only these names (table: columns)\n" ++
+            "approval: id, at, origin, holder, nonce, body, taken, answer, answered_by, " ++
             "note, answered_at" ++
             "\nbell: port, who, pid" ++
             "\nclaim: owner, pattern, at, note" ++
@@ -3161,6 +3200,7 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     const schema_args = "{\"name\":\"example.db\",\"schema\":true}";
     const schema_text = try db(place, testing.io, arena, schema_args, &stop, null, trusted);
     try testing.expectEqualStrings(
+        \\strict fields: use only these names (table: columns)
         \\job: id, state, note, orchestrator -- one row per job
         \\pair: key, value
         \\join: job j JOIN pair p ON p.key = j.id
@@ -3176,11 +3216,12 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     , &stop, null, trusted);
     try testing.expect(column_miss.failed);
     try testing.expect(std.mem.endsWith(u8, column_miss.text,
-        \\no such column: created_at; columns of job: id, state, note, orchestrator
+        \\no such column: created_at; job strict fields: id, state, note, orchestrator
         \\alias (project notes): created_at -> created
         \\note on job: one row per job
         \\joins: job j JOIN pair p ON p.key = j.id
         \\note: ids are yw_...
+        \\Next step: query{db="example.db", schema=true}
     ));
     const alias_miss = try db(place, testing.io, arena,
         \\{"name":"example.db","sql":"SELECT j.model FROM job j"}
@@ -3193,7 +3234,8 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     // An untrusted tree (no notes root) gives no notes.
     const untrusted = try db(place, testing.io, arena, schema_args, &stop, null, .{});
     try testing.expectEqualStrings(
-        "job: id, state, note, orchestrator\npair: key, value",
+        "strict fields: use only these names (table: columns)\n" ++
+            "job: id, state, note, orchestrator\npair: key, value",
         untrusted.text,
     );
     const plain_miss = try db(place, testing.io, arena,
@@ -3202,7 +3244,8 @@ test "db read: the db notes of a trusted tree join the schema and the miss hint"
     try testing.expect(std.mem.endsWith(
         u8,
         plain_miss.text,
-        "no such column: created_at; columns of job: id, state, note, orchestrator",
+        "no such column: created_at; job strict fields: id, state, note, orchestrator\n" ++
+            "Next step: query{db=\"example.db\", schema=true}",
     ));
 }
 
@@ -3242,27 +3285,31 @@ test "db read: the project db notes give the reference miss hints" {
     // The project target reads a snapshot in the server's project layout, so the table and
     // column lists are the server's; the notes lines after them are the reference bytes.
     const Case = struct { sql: []const u8, head: []const u8, tail: []const u8 };
+    const next = "\nNext step: query{db=\"project\", schema=true}";
     const run_notes = "note on run: one row per run\n" ++
-        "joins: run r JOIN kv k ON k.key = r.id\nnote: ids are yw_...";
+        "joins: run r JOIN kv k ON k.key = r.id\nnote: ids are yw_..." ++ next;
     const cases = [_]Case{
         .{
             .sql = "SELECT stat FROM run",
-            .head = "no such column: stat; columns of run: id, ",
+            .head = "no such column: stat; run strict fields: id, ",
             .tail = "; closest: state\n" ++ run_notes,
         },
         .{
             .sql = "SELECT * FROM runs",
             .head = "no such table: runs; tables: ",
-            .tail = "; closest: run\njoins: run r JOIN kv k ON k.key = r.id\nnote: ids are yw_...",
+            .tail = "; closest: run; run strict fields: id, parent, name, state, created, " ++
+                "ended, data, answer, metadata, session, orchestrator, plan, step, " ++
+                "cost_reported, cost_estimate\n" ++
+                "joins: run r JOIN kv k ON k.key = r.id\nnote: ids are yw_..." ++ next,
         },
         .{
             .sql = "SELECT id, created_at FROM run",
-            .head = "no such column: created_at; columns of run: id, ",
+            .head = "no such column: created_at; run strict fields: id, ",
             .tail = "\nalias (project notes): created_at -> created\n" ++ run_notes,
         },
         .{
             .sql = "SELECT r.model FROM run r",
-            .head = "no such column: r.model; columns of run: id, ",
+            .head = "no such column: r.model; run strict fields: id, ",
             .tail = "\nalias (project notes): model -> json_extract(note,'$.model')\n" ++ run_notes,
         },
     };
@@ -3348,7 +3395,7 @@ test "db read: a syntax error needs no names or notes" {
             \\{"name":"items.db","sql":"SELECT * FROM absent"}
         , &stop, null, .{ .root = root });
         const expected = if (size == note.len) base else try arena.print(
-            base ++ "; " ++ head ++ "{s}",
+            base ++ "; " ++ head ++ "{s}\nNext step: query{{db=\"items.db\", schema=true}}",
             .{note[0..size]},
         );
         try testing.expectEqualStrings(expected, miss.text);
@@ -3762,7 +3809,8 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
     , "db: no such table: pragma_table_info; tables: approval, bell, claim, criterion, " ++
         "decision, entry, event, kv, link, mail, plan, plan_link, reply, request, run, " ++
         "run_summary, search_doc, search_unit, session, setting, share, step, summary, " ++
-        "task_context_bundle, task_context_record, task_context_task");
+        "task_context_bundle, task_context_record, task_context_task\n" ++
+        "Next step: query{db=\"project\", schema=true}");
     try expect_db(place, arena,
         \\{"sql":"SELECT 1; SELECT 2"}
     , "db: one statement per call (split the sql, or join with a subquery)");
