@@ -216,8 +216,9 @@ test "read defs: symbol= shows the definition's numbered lines" {
         "{\"path\":\"src/a.zig\",\"symbol\":\"S.go\"}",
         false,
     );
-    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n     8#ee\t    fn go() u32 " ++
-        "{\n     9#72\t        return run(1);\n    10#6b\t    }\n", result.text);
+    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n" ++
+        "     8#ee\t    fn go() u32 {\n     9#72\t        return run(1);\n" ++
+        "    10#6b\t    }\n", result.text);
 }
 
 // reference: src/agent_core/code_outline_test.odin:47
