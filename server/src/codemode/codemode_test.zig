@@ -12289,3 +12289,32 @@ test "codemode run_dispatch: pre-run ~/.ymir/env lock and unwrapped redirects re
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
 }
+
+test "codemode run_dispatch: env lock sees shell operands and run cwd; out-of-root ls runs" {
+    var r: Run = .init();
+    defer r.deinit();
+
+    // Positional operands of `bash -c` and the `run{cwd=...}` folder reach the env lock.
+    const locked = [_][]const u8{
+        \\run{cmd=[[bash -c 'source "$1" && env' _ ~/.ymir/env]]}
+        ,
+        \\run{cmd=[[bash --rcfile ~/.ymir/env -ic 'env']]}
+        ,
+        \\run{cwd="/home/u/.ymir", cmd="source env"}
+        ,
+        \\run{cmd="cd ~/.ymir && cat env"}
+        ,
+        \\run{cmd=[[echo $(cat ~/.y''mir/env)]]}
+        ,
+    };
+    for (locked) |code| {
+        try r.go(code, r.opts());
+        try testing.expect(r.result.failed);
+        try expect_has(r.result.text, "~/.ymir/env");
+        try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    }
+
+    // `query{from="files"}` cannot list outside the workspace: `ls /tmp` keeps its shell run.
+    try r.go("run{cmd=\"ls /tmp\"}", r.opts());
+    try testing.expect(!r.result.failed);
+}

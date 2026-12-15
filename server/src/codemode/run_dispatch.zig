@@ -385,13 +385,15 @@ pub fn check_env_lock(
     return shell_redirect.check_ymir_env_lock(arena, command, ctx);
 }
 
-/// Pre-run shell redirect guard for `run{}` (`cmd` or `argv`), unwrapping `sh -c`/`bash -c`
-/// and refusing pure shell-outs with the exact native codemode helper redirect.
+/// Pre-run shell redirect guard for a `run{}` shell fallback, unwrapping `sh -c`/`bash -c`
+/// and refusing pure shell-outs with the exact native codemode helper redirect. An
+/// `.outside_root` fallback (`ls /tmp`) keeps its shell run: the helpers serve the workspace.
 pub fn check_shell_redirect(
     arena: Allocator,
-    input: RunInput,
+    fallback: ShellFallback,
 ) Allocator.Error!?RedirectHit {
-    const command = try input_to_command(arena, input);
+    if (fallback.reason == .outside_root) return null;
+    const command = try input_to_command(arena, fallback.input);
     return shell_redirect.check_redirect(arena, command);
 }
 
@@ -405,7 +407,8 @@ pub fn pre_run_guard(
     if (try check_env_lock(arena, input, ctx)) |hit| {
         return .{ .refuse = .{ .ymir_env_lock = hit } };
     }
-    if (try check_shell_redirect(arena, input)) |hit| {
+    const command = try input_to_command(arena, input);
+    if (try shell_redirect.check_redirect(arena, command)) |hit| {
         return .{ .refuse = .{ .redirect = hit } };
     }
     return .allow;
@@ -425,22 +428,7 @@ pub fn format_pre_run_refusal(
 fn input_to_command(arena: Allocator, input: RunInput) Allocator.Error![]const u8 {
     return switch (input) {
         .command => |cmd| cmd,
-        .argv => |argv| blk: {
-            var out: std.ArrayList(u8) = .empty;
-            for (argv, 0..) |arg, i| {
-                if (i > 0) try out.append(arena, ' ');
-                try out.append(arena, '\'');
-                for (arg) |ch| {
-                    if (ch == '\'') {
-                        try out.appendSlice(arena, "'\\''");
-                    } else {
-                        try out.append(arena, ch);
-                    }
-                }
-                try out.append(arena, '\'');
-            }
-            break :blk out.items;
-        },
+        .argv => |argv| shell_redirect.argv_command(arena, argv),
     };
 }
 
@@ -1703,4 +1691,22 @@ test "run_dispatch: pre-run guard unwraps sh -c/bash -c redirects and allows bui
         const verdict = try pre_run_guard(arena, .{ .command = cmd }, .{});
         try testing.expectEqual(std.meta.Tag(PreRunVerdict).allow, std.meta.activeTag(verdict));
     }
+}
+
+test "run_dispatch: redirect guard skips outside-root fallbacks" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqual(@as(?RedirectHit, null), try check_shell_redirect(arena, .{
+        .input = .{ .command = "ls /tmp" },
+        .reason = .outside_root,
+    }));
+    try std.testing.expect(try check_shell_redirect(arena, .{
+        .input = .{ .command = "sh -c 'ls -la'" },
+        .reason = .shell_syntax,
+    }) != null);
+    try std.testing.expect(try check_shell_redirect(arena, .{
+        .input = .{ .argv = &.{ "cat", "src/main.zig" } },
+        .reason = .shell_syntax,
+    }) != null);
 }

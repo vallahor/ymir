@@ -1594,11 +1594,13 @@ test "codemode helpers: the bash call of a tests{} run gives no hint line" {
         options,
     );
     try testing.expect(std.mem.find(u8, plain.text, "hint: the runner's line") != null);
+    // A project script (never refused pre-run) whose fake answer is not "built": its own
+    // hint line stays, while the tests{} run's bash call gives none.
     const run = try codemode.run(
         testing.allocator,
         arena,
         catalog,
-        "run{cmd='awk 1'}; text(tests{})",
+        "run{cmd='./scripts/awk.sh'}; text(tests{})",
         options,
     );
     try testing.expect(std.mem.find(u8, run.text, "hint: another line") != null);

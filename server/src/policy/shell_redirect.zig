@@ -294,6 +294,8 @@ const UnwrapResult = struct {
     /// Words and redirect targets captured on stripped outer `sh -c`/`bash -c` wrappers.
     outer_words: []const []const u8,
     outer_redirects: []const RedirectWord,
+    /// Here-doc bodies and `$(...)`/backtick bodies: scripts the shell also runs.
+    nested: []const []const u8 = &.{},
     /// True if any wrapper hit `DEPTH_MAX` or `SOURCES_MAX` or `COMMAND_BYTES_MAX`.
     truncated: bool = false,
 };
@@ -462,6 +464,24 @@ const WRITER_BINS = std.StaticStringMap(void).initComptime(.{
     .{ "dd", {} },
 });
 
+/// Joins `argv` into one shell command, each word in single quotes.
+pub fn argv_command(arena: Allocator, argv: []const []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (argv, 0..) |arg, i| {
+        if (i > 0) try out.append(arena, ' ');
+        try out.append(arena, '\'');
+        for (arg) |ch| {
+            if (ch == '\'') {
+                try out.appendSlice(arena, "'\\''");
+            } else {
+                try out.append(arena, ch);
+            }
+        }
+        try out.append(arena, '\'');
+    }
+    return out.items;
+}
+
 /// Unwraps top-level and nested `sh -c` / `bash -lc` / `zsh -c` / `env ... bash -c` bodies into
 /// leaf `Segment`s using `policy/shell_tokens.zig` and `policy/bash.zig`.
 pub fn unwrap_segments(arena: Allocator, command: []const u8) Allocator.Error![]const Segment {
@@ -476,6 +496,15 @@ pub fn check_ymir_env_lock(
     arena: Allocator,
     command: []const u8,
     ctx: GuardContext,
+) Allocator.Error!?EnvLockHit {
+    return check_env_lock_at(arena, command, ctx, 0);
+}
+
+fn check_env_lock_at(
+    arena: Allocator,
+    command: []const u8,
+    ctx: GuardContext,
+    depth: u32,
 ) Allocator.Error!?EnvLockHit {
     if (command.len == 0) return null;
     if (command.len > COMMAND_BYTES_MAX) {
@@ -500,12 +529,18 @@ pub fn check_ymir_env_lock(
         }
     }
 
+    const home_low = if (ctx.home.len > 0) try bash.lock_path(arena, ctx.home) else "";
+    // `cd DIR` moves the folder that later relative words resolve against
+    // (`cd ~/.ymir && source env`, or the `cd DIR && ...` of a composed `run{cwd=...}`).
+    var dir: []const u8 = ctx.cwd;
     var saw_source = false;
     for (unwrapped.segments) |seg| {
         const cmd = if (seg.words.len > 0) ShellCommand.parse(seg.words[0]) else .other;
         if (cmd == .source or cmd == .dot) saw_source = true;
         for (seg.redirect_targets) |redir| {
-            if (references_ymir_env(redir.word)) {
+            if (references_ymir_env(redir.word) or
+                try resolves_to_ymir_env(arena, dir, redir.word, ctx.home, home_low))
+            {
                 return .{
                     .reason = if (redir.is_write) .write_ymir_env else .read_ymir_env,
                     .command = cmd,
@@ -522,6 +557,32 @@ pub fn check_ymir_env_lock(
                 };
             }
         }
+        for (seg.words, 0..) |word, i| {
+            if (i == 0 and std.mem.findAny(u8, word, "/\\") == null) continue;
+            if (word.len > 0 and word[0] == '-') continue;
+            if (try resolves_to_ymir_env(arena, dir, word, ctx.home, home_low)) {
+                return .{
+                    .reason = env_lock_reason_for(cmd, seg.words),
+                    .command = cmd,
+                    .unwrapped = seg.unwrapped,
+                };
+            }
+        }
+        if (dir_change_target(seg.words)) |target| {
+            dir = (try resolve_path(arena, dir, target, ctx.home)) orelse "";
+        }
+    }
+
+    // Here-doc bodies (`sh <<'EOF'`) and `$(...)`/backtick bodies run as scripts too.
+    if (depth < DEPTH_MAX) {
+        const nested_ctx: GuardContext = .{ .cwd = dir, .home = ctx.home, .io = ctx.io };
+        for (unwrapped.nested) |script| {
+            if (try check_env_lock_at(arena, script, nested_ctx, depth + 1)) |hit| {
+                var nested_hit = hit;
+                nested_hit.unwrapped = true;
+                return nested_hit;
+            }
+        }
     }
 
     // Reuse `policy/bash.parse` to catch variable-expanded (`$HOME`, `${HOME}`, `$PWD`),
@@ -532,10 +593,13 @@ pub fn check_ymir_env_lock(
             .home = ctx.home,
             .io = ctx.io,
         });
-        const home_low = if (ctx.home.len > 0) try bash.lock_path(arena, ctx.home) else "";
         for (parsed.actions) |item| {
             if (item.kind != .file_read and item.kind != .file_write) continue;
-            const low = try bash.lock_path(arena, item.target);
+            const locked = try bash.lock_path(arena, item.target);
+            const low = if (locked.len > 0 and locked[0] == '/')
+                try normalize_path(arena, locked)
+            else
+                locked;
             if (resolved_path_is_ymir_env(low, home_low)) {
                 const reason: EnvLockReason = if (item.kind == .file_write)
                     .write_ymir_env
@@ -603,6 +667,7 @@ fn unwrap_detailed(arena: Allocator, command: []const u8) Allocator.Error!Unwrap
     var segments: std.ArrayList(Segment) = .empty;
     var outer_words: std.ArrayList([]const u8) = .empty;
     var outer_redirects: std.ArrayList(RedirectWord) = .empty;
+    var nested: std.ArrayList([]const u8) = .empty;
     var truncated = false;
 
     if (command.len > COMMAND_BYTES_MAX) {
@@ -639,6 +704,7 @@ fn unwrap_detailed(arena: Allocator, command: []const u8) Allocator.Error!Unwrap
             &segments,
             &outer_words,
             &outer_redirects,
+            &nested,
             &truncated,
         );
     }
@@ -647,6 +713,7 @@ fn unwrap_detailed(arena: Allocator, command: []const u8) Allocator.Error!Unwrap
         .segments = segments.items,
         .outer_words = outer_words.items,
         .outer_redirects = outer_redirects.items,
+        .nested = nested.items,
         .truncated = truncated,
     };
 }
@@ -661,6 +728,7 @@ fn collect_segments(
     segments: *std.ArrayList(Segment),
     outer_words: *std.ArrayList([]const u8),
     outer_redirects: *std.ArrayList(RedirectWord),
+    nested: *std.ArrayList([]const u8),
     truncated: *bool,
 ) Allocator.Error!void {
     var raw: std.ArrayList([]const u8) = .empty;
@@ -672,8 +740,15 @@ fn collect_segments(
 
     for (tokens) |tok| {
         switch (tok.op) {
-            .comment, .body, .odd_body, .open_body => continue,
+            .comment => continue,
+            .body, .odd_body, .open_body => {
+                const start = @min(tok.start, src.text.len);
+                const end = @min(@max(tok.end, start), src.text.len);
+                try push_nested(arena, nested, src.text[start..end], truncated);
+                continue;
+            },
             .word => {
+                try collect_substitutions(arena, tok.word, nested, truncated);
                 if (pending) |kind| {
                     pending = null;
                     switch (kind) {
@@ -876,7 +951,12 @@ fn finalize_command(
         switch (bash.shell_input(words[1..])) {
             .command => |c| if (c.script) |script| {
                 if (src.depth < DEPTH_MAX) {
-                    try outer_words.appendSlice(arena, raw[0..at]);
+                    // Keep every outer word but the script: `--rcfile FILE`, `$0`, `$1`, ...
+                    // (`bash -c 'source "$1"' _ ~/.ymir/env`).
+                    for (raw) |word| {
+                        if (word.ptr == script.ptr and word.len == script.len) continue;
+                        try outer_words.append(arena, word);
+                    }
                     try outer_redirects.appendSlice(arena, redirs);
                     try queue.append(arena, .{
                         .text = script,
@@ -1162,23 +1242,164 @@ fn env_lock_reason_for(cmd: ShellCommand, words: []const []const u8) EnvLockReas
 }
 
 /// Lexical check for `~/.ymir/env*`, `$HOME/.ymir/env*`, `${HOME}/.ymir/env*`, `/.ymir/env*`,
-/// or `.ymir/env*` on a path/assignment boundary (case-insensitive, `/` and `\`).
+/// or `.ymir/env*` on a path/assignment boundary (case-insensitive, `/` and `\`, with any
+/// `//` or `/./` between `.ymir` and `env`).
 pub fn references_ymir_env(word: []const u8) bool {
-    const needle = ".ymir/env";
-    const win_needle = ".ymir\\env";
-    return has_ymir_env_needle(word, needle) or has_ymir_env_needle(word, win_needle);
-}
-
-fn has_ymir_env_needle(word: []const u8, needle: []const u8) bool {
+    const stem = ".ymir";
     var from: usize = 0;
     while (from < word.len) {
-        const at = std.ascii.findIgnoreCasePos(word, from, needle) orelse break;
+        const at = std.ascii.findIgnoreCasePos(word, from, stem) orelse break;
+        from = at + 1;
         const ok_before = at == 0 or
             std.mem.findScalar(u8, " \t\n\r\x0b\x0c=:~/'\"\\(", word[at - 1]) != null;
-        if (ok_before) return true;
-        from = at + 1;
+        if (ok_before and env_follows(word[at + stem.len ..])) return true;
     }
     return false;
+}
+
+/// Whether `rest` (the text after `.ymir`) is one or more separators, with any `.` parts
+/// between them, and then `env`.
+fn env_follows(rest: []const u8) bool {
+    var at: usize = 0;
+    var separators: usize = 0;
+    while (at < rest.len) {
+        const byte = rest[at];
+        if (byte == '/' or byte == '\\') {
+            separators += 1;
+            at += 1;
+            continue;
+        }
+        const dot_part = byte == '.' and separators > 0 and
+            (at + 1 == rest.len or rest[at + 1] == '/' or rest[at + 1] == '\\');
+        if (!dot_part) break;
+        at += 1;
+    }
+    return separators > 0 and std.ascii.startsWithIgnoreCase(rest[at..], "env");
+}
+
+const NESTED_MAX = 32;
+
+fn push_nested(
+    arena: Allocator,
+    nested: *std.ArrayList([]const u8),
+    text: []const u8,
+    truncated: *bool,
+) Allocator.Error!void {
+    if (text.len == 0) return;
+    if (nested.items.len >= NESTED_MAX) {
+        truncated.* = true;
+        return;
+    }
+    try nested.append(arena, text);
+}
+
+/// Appends the bodies of the `$(...)` and backtick substitutions that `word` keeps as written.
+fn collect_substitutions(
+    arena: Allocator,
+    word: []const u8,
+    nested: *std.ArrayList([]const u8),
+    truncated: *bool,
+) Allocator.Error!void {
+    var at: usize = 0;
+    while (at < word.len) {
+        const backtick = word[at] == '`';
+        const dollar_paren = word[at] == '$' and at + 1 < word.len and word[at + 1] == '(';
+        if (!backtick and !dollar_paren) {
+            at += 1;
+            continue;
+        }
+        const end = shell_tokens.substitution_end(word, at);
+        const open: usize = if (backtick) 1 else 2;
+        const close: u8 = if (backtick) '`' else ')';
+        const closed = end > at + open and word[end - 1] == close;
+        const body_end = if (closed) end - 1 else end;
+        if (body_end > at + open) {
+            try push_nested(arena, nested, word[at + open .. body_end], truncated);
+        }
+        at = @max(end, at + 1);
+    }
+}
+
+const DirCommand = enum { cd, pushd };
+
+/// The folder a `cd`/`pushd` segment moves to (`~` when it names none), else null.
+fn dir_change_target(words: []const []const u8) ?[]const u8 {
+    if (words.len == 0) return null;
+    _ = std.meta.stringToEnum(DirCommand, words[0]) orelse return null;
+    for (words[1..]) |word| {
+        if (word.len > 1 and word[0] == '-') continue;
+        return word;
+    }
+    return "~";
+}
+
+/// The length of a leading `~`, `$HOME`, or `${HOME}` that ends the word or a path part.
+fn home_prefix_len(word: []const u8) ?usize {
+    const prefixes = [_][]const u8{ "${HOME}", "$HOME", "~" };
+    for (prefixes) |prefix| {
+        if (!std.mem.startsWith(u8, word, prefix)) continue;
+        if (word.len == prefix.len or word[prefix.len] == '/') return prefix.len;
+    }
+    return null;
+}
+
+/// Lexically resolves `word` against `base` (an absolute folder) and `home` (`/~` if unknown).
+/// Null when the word holds another expansion or no absolute folder is known.
+fn resolve_path(
+    arena: Allocator,
+    base: []const u8,
+    word: []const u8,
+    home: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (word.len == 0) return null;
+    var root: []const u8 = base;
+    var rest: []const u8 = word;
+    if (home_prefix_len(word)) |n| {
+        root = if (home.len > 0) home else "/~";
+        rest = word[n..];
+    } else if (word[0] == '/') {
+        root = "/";
+    }
+    if (std.mem.findAny(u8, rest, "$`") != null) return null;
+    if (root.len == 0 or root[0] != '/') return null;
+    return try normalize_path(arena, try std.mem.concat(arena, u8, &.{ root, "/", rest }));
+}
+
+const PathPart = enum { @".", @".." };
+
+/// Collapses `//`, `/./`, and `..` parts of an absolute path.
+fn normalize_path(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |part| {
+        if (std.meta.stringToEnum(PathPart, part)) |dot| switch (dot) {
+            .@"." => continue,
+            .@".." => {
+                _ = parts.pop();
+                continue;
+            },
+        };
+        try parts.append(arena, part);
+    }
+    if (parts.items.len == 0) return "/";
+    var out: std.ArrayList(u8) = .empty;
+    for (parts.items) |part| {
+        try out.append(arena, '/');
+        try out.appendSlice(arena, part);
+    }
+    return out.items;
+}
+
+fn resolves_to_ymir_env(
+    arena: Allocator,
+    dir: []const u8,
+    word: []const u8,
+    home: []const u8,
+    home_low: []const u8,
+) Allocator.Error!bool {
+    const abs = (try resolve_path(arena, dir, word, home)) orelse return false;
+    const low = try std.ascii.allocLowerString(arena, abs);
+    return resolved_path_is_ymir_env(low, home_low);
 }
 
 fn resolved_path_is_ymir_env(low: []const u8, home_low: []const u8) bool {
@@ -1356,4 +1577,88 @@ test "shell_redirect: redirects pure shell-outs and allows legitimate builds/tes
     for (allowed) |cmd| {
         try testing.expectEqual(@as(?RedirectHit, null), try check_redirect(arena, cmd));
     }
+}
+
+test "shell_redirect: env lock keeps shell operands and outer flags, follows cd, and reads bodies" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home_ctx: GuardContext = .{ .cwd = "/home/u/repo", .home = "/home/u" };
+
+    const locked = [_][]const u8{
+        // Blocker 1: positional operands and outer shell flags.
+        "bash -c 'source \"$1\" && env' _ ~/.ymir/env",
+        "sh -c '. \"$1\"' _ ~/.ymir/env",
+        "bash --rcfile ~/.ymir/env -ic 'env'",
+        "bash --init-file ~/.ymir/env -c true",
+        // Blocker 2: quote splitting and escapes are removed before the check.
+        "source ~/.y''mir/env",
+        "cat ~/.y\"\"mir/env",
+        "source ~/.ym\\ir/env",
+        // Blocker 3: cd across segments, here-doc bodies, substitutions, `//` and `/./`.
+        "cd ~/.ymir && source env",
+        "cd ~/.ymir && cat env",
+        "cd ~ && cd .ymir; cat ./env.local",
+        "cd '/home/u/.ymir' && source env",
+        "sh <<'EOF'\nsource ~/.ymir/env\nEOF",
+        "bash <<EOF\ncat ~/.y''mir/env\nEOF",
+        "echo $(cat ~/.y''mir/env)",
+        "echo \"`cat ~/.y''mir/env`\"",
+        "cat ~/.ymir//env",
+        "cat ~/.ymir/./env",
+        "cat $HOME/.ymir//./env.local",
+    };
+    for (locked) |cmd| {
+        if (try check_ymir_env_lock(arena, cmd, home_ctx) == null) {
+            std.debug.print("not locked (home ctx): {s}\n", .{cmd});
+            return error.TestExpectedLocked;
+        }
+        // Without a known home or cwd the lock still holds.
+        if (try check_ymir_env_lock(arena, cmd, .{}) == null) {
+            std.debug.print("not locked (empty ctx): {s}\n", .{cmd});
+            return error.TestExpectedLocked;
+        }
+    }
+
+    const src = (try check_ymir_env_lock(arena, "cd ~/.ymir && source env", .{})).?;
+    try testing.expectEqual(EnvLockReason.source_ymir_env, src.reason);
+    const nested = (try check_ymir_env_lock(arena, "sh <<'EOF'\nsource ~/.ymir/env\nEOF", .{})).?;
+    try testing.expect(nested.unwrapped);
+
+    // A `run{cwd=...}` folder resolves later relative words.
+    try testing.expect(try check_ymir_env_lock(arena, "source env", .{
+        .cwd = "/home/u/.ymir",
+        .home = "/home/u",
+    }) != null);
+
+    // #1008: no false positives for builds, worktrees, and harmless bodies or substitutions.
+    const allowed = [_][]const u8{
+        "cd build && zig build test",
+        "cd ~/.ymir/local/worktrees/yw_1 && zig build check -Dui=none",
+        "cat > notes.md <<EOF\nhello\nEOF",
+        "echo $(git rev-parse HEAD)",
+        "env | grep PATH",
+        "bash -c 'zig build test' _ src",
+        "cat ~/.ymir.bak/environment",
+    };
+    for (allowed) |cmd| {
+        if (try check_ymir_env_lock(arena, cmd, home_ctx)) |hit| {
+            std.debug.print("false positive {t}: {s}\n", .{ hit.reason, cmd });
+            return error.TestUnexpectedLock;
+        }
+    }
+    try testing.expectEqual(
+        @as(?EnvLockHit, null),
+        try check_ymir_env_lock(arena, "env | grep PATH", .{ .cwd = "/home/u/.ymir" }),
+    );
+}
+
+test "shell_redirect: references_ymir_env normalizes repeated slashes and dot parts" {
+    try testing.expect(references_ymir_env("~/.ymir//env"));
+    try testing.expect(references_ymir_env("~/.ymir/./env"));
+    try testing.expect(references_ymir_env("/home/u/.ymir/.//env.local"));
+    try testing.expect(references_ymir_env("C:\\Users\\u\\.ymir\\\\env"));
+    try testing.expect(!references_ymir_env("~/.ymir/.envrc"));
+    try testing.expect(!references_ymir_env("~/.ymir/local/worktrees/x"));
+    try testing.expect(!references_ymir_env("foo.ymir/env"));
 }

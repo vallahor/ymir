@@ -12794,8 +12794,11 @@ fn lua_run(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
                     }
                 }
             },
-            .shell_fallback => {
-                if (try run_dispatch.check_shell_redirect(ev.arena, input)) |hit| {
+            // Order: env lock, native fast path (gate first), then the redirect guard on a
+            // shell fallback (not `.outside_root`), then the catalog shell tool (gate inside).
+            // A native plan that cannot run natively (cwd, env, background) keeps its shell run.
+            .shell_fallback => |fallback| {
+                if (try run_dispatch.check_shell_redirect(ev.arena, fallback)) |hit| {
                     return eval.throw(
                         ev,
                         try run_dispatch.format_pre_run_refusal(ev.arena, .{ .redirect = hit }),
