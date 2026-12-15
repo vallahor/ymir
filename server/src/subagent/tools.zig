@@ -2883,6 +2883,8 @@ const PlanArgs = struct {
     state: []const u8 = "",
     brief: []const u8 = "",
     plan: i64 = 0,
+    /// The same plan number as `plan`.
+    id: i64 = 0,
     kind: ?planner.EntryKind = null,
     verdict: planner.Verdict = .none,
     text: []const u8 = "",
@@ -2940,12 +2942,20 @@ fn step_skills(
 
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
     const now = coordinator.clock.wall_ms();
+    // query{from="plans"} names the plan number id, so id= is the same field as plan=.
+    if (args.plan != 0 and args.id != 0 and args.plan != args.id) return coordinator.refuse(
+        arena,
+        "plan: pass either plan= or id=, not two different numbers",
+        .{},
+    );
+    const target_id = if (args.plan != 0) args.plan else args.id;
+    const named = target_id != 0;
     if (args.action == .create or args.steps.len != 0 or
         (args.title.len != 0 and args.action == null and args.step == 0))
     {
         return coordinator.plan_create(arena, args, now);
     }
-    const id = if (args.plan > 0) args.plan else coordinator.caller.plan;
+    const id = if (target_id > 0) target_id else coordinator.caller.plan;
     switch (args.action orelse .show) {
         .entry => {
             const kind = args.kind orelse return coordinator.refuse(
@@ -2953,7 +2963,6 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
                 "plan: kind is task, report, review or fix.",
                 .{},
             );
-            const named = args.plan != 0;
             const step = args.step;
             return coordinator.plan_entry(arena, id, step, kind, args.verdict, args.text, named);
         },
@@ -2996,9 +3005,11 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             if (try planner.load(coordinator.planner_db, arena, id)) |loaded| {
                 if (args.step >= 1 and args.step <= loaded.steps.len) {
                     const target_step = loaded.steps[args.step - 1];
-                    // Delegated subagent steps are still closed by the child's typed done{}.
+                    // A delegated step is closed by the child's typed done{}. A child that
+                    // ended without it cannot close the step: then the owner closes it.
                     if (std.mem.startsWith(u8, target_step.who, "yw_")) {
-                        return coordinator.refuse(
+                        const child = try run_state(coordinator.db, target_step.who);
+                        if (!child.state.terminal()) return coordinator.refuse(
                             arena,
                             "plan: the host closes step {d} from the child's typed done{{}} " ++
                                 "result, not state=\"done\".",
@@ -3050,7 +3061,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
     var out: std.Io.Writer.Allocating = .init(arena);
     try planner.write_outline(&out.writer, loaded);
     try planner.write_decisions(coordinator.planner_db, &out.writer, id);
-    if (args.plan == 0) try coordinator.write_other_plans(&out.writer, id);
+    if (!named) try coordinator.write_other_plans(&out.writer, id);
     return .{ .text = out.written() };
 }
 fn plan_create(

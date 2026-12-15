@@ -1483,6 +1483,76 @@ test "subagents tools: plan keeps the acceptance gate" {
         "brief=\"x\", expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, no_step.text, "plan: P1 has steps 1-2") != null);
 }
+
+test "subagents tools: plan takes id as the plan number and refuses two different numbers" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const plan_id = try rig.seed_plan("Ship", &.{ .{ .title = "build" }, .{ .title = "docs" } });
+    try testing.expectEqual(1, plan_id);
+    // No current plan: only id= names the plan.
+    rig.coordinator.caller.plan = 0;
+    const closed = try rig.call_tool("plan", "{\"id\":1,\"step\":1,\"state\":\"done\"}");
+    try testing.expect(!closed.failed);
+    const loaded = (try planner.load(rig.planner_db, rig.arena.allocator(), plan_id)) orelse
+        return error.TestNoPlan;
+    try testing.expectEqual(planner.StepState.done, loaded.steps[0].state);
+    const clash = try rig.call_tool("plan", "{\"plan\":1,\"id\":2,\"step\":2,\"state\":\"done\"}");
+    try testing.expect(clash.failed);
+    try testing.expectEqualStrings(
+        "plan: pass either plan= or id=, not two different numbers",
+        clash.text,
+    );
+    const after = (try planner.load(rig.planner_db, rig.arena.allocator(), plan_id)) orelse
+        return error.TestNoPlan;
+    try testing.expect(after.steps[1].state != .done);
+    // The same number in both fields is no conflict.
+    const same = try rig.call_tool("plan", "{\"plan\":1,\"id\":1,\"step\":2,\"state\":\"done\"}");
+    try testing.expect(!same.failed);
+}
+
+test "subagents tools: plan owner closes a step whose child run ended; a live child refuses" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const plan_id = try rig.seed_plan("Ship", &.{
+        .{ .title = "failed child", .who = "yw_failed" },
+        .{ .title = "live child", .who = "yw_live" },
+        .{ .title = "died child", .who = "yw_died" },
+        .{ .title = "no run row", .who = "yw_absent" },
+    });
+    try rig.db.exec(
+        "INSERT INTO run (id, name, state, parent, session, created, ended, plan, step, data) " ++
+            "VALUES ('yw_failed', 'a', 'failed', 'sup:s1', 'sup:s1', 1, 2, '', 0, '{}'), " ++
+            "('yw_live', 'b', 'running', 'sup:s1', 'sup:s1', 1, 0, '', 0, '{}'), " ++
+            "('yw_died', 'c', 'died', 'sup:s1', 'sup:s1', 1, 2, '', 0, '{}')",
+    );
+    const Case = struct { step: u32, closes: bool };
+    for ([_]Case{
+        .{ .step = 1, .closes = true },
+        .{ .step = 2, .closes = false },
+        .{ .step = 3, .closes = true },
+        .{ .step = 4, .closes = false },
+    }) |case| {
+        const arena = rig.arena.allocator();
+        const result = try rig.call_tool("plan", try std.fmt.allocPrint(
+            arena,
+            "{{\"step\":{d},\"state\":\"done\",\"notes\":\"superseded\"}}",
+            .{case.step},
+        ));
+        errdefer std.debug.print("step {d}: {s}\n", .{ case.step, result.text });
+        try testing.expectEqual(!case.closes, result.failed);
+        if (!case.closes) try testing.expectEqualStrings(try std.fmt.allocPrint(
+            arena,
+            "plan: the host closes step {d} from the child's typed done{{}} result, " ++
+                "not state=\"done\".",
+            .{case.step},
+        ), result.text);
+        const loaded = (try planner.load(rig.planner_db, arena, plan_id)) orelse
+            return error.TestNoPlan;
+        try testing.expectEqual(case.closes, loaded.steps[case.step - 1].state == .done);
+    }
+}
 test "subagents tools: step packet gives a step subagent the done contract and the criteria" {
     var rig: Rig = undefined;
     try rig.init();
