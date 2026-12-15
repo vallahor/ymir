@@ -149,6 +149,7 @@ pub const RichText = struct {
     pub const TABLE_PAD_X = 12;
     pub const TABLE_PAD_Y = 6;
     pub const TABLE_BEARING = 2;
+    pub const TABLE_COL_MIN_CAP = 120;
     pub const LIST_INDENT = 24;
     pub const LIST_MARK_X = 4;
     pub const FILE_PAD = 6;

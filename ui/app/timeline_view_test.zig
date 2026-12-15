@@ -5340,6 +5340,178 @@ test "markdown table: hover shows Copy as CSV and Copy as Markdown, each copies 
     try testing.expectEqual(null, f.view.cursor);
 }
 
+test "markdown table: GFM alignments, raised header fill, inline header code, and symmetric pads" {
+    const source =
+        "| `LeftCol` | **CenterCol** | `RightCol` |\n" ++
+        "|:---|:---:|---:|\n" ++
+        "| L | C | R |\n" ++
+        "| LeftLongerText | CenterLongerText | RightLongerText |";
+    var f = try MarkdownFrame.init("Intro\n\n" ++ source ++ "\n\nafter");
+    defer f.deinit();
+    const result = try f.frame();
+    const rec = try f.record();
+    const table = try tag_box(&f, "markdown_table");
+
+    // Inline markdown in header cells renders without leaking raw syntax.
+    try testing.expect(std.mem.find(u8, rec, "\"LeftCol\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "`LeftCol`") == null);
+    try testing.expect(std.mem.find(u8, rec, "\"CenterCol\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "**CenterCol**") == null);
+    try testing.expect(std.mem.find(u8, rec, "\"RightCol\"") != null);
+    try testing.expect(std.mem.find(u8, rec, "`RightCol`") == null);
+
+    // Header band uses raised fill distinct from body surface fill.
+    const raised_rgba = f.ctx.options.theme.rgba(.raised);
+    const surface_rgba = f.ctx.options.theme.rgba(.surface);
+    const header_h = f.view.pixel_chat.body_line + 2 * ymui.metrics.RichText.TABLE_PAD_Y;
+    var saw_raised = false;
+    var saw_surface = false;
+    var rules: [2]f32 = undefined;
+    var rule_count: usize = 0;
+    for (result.commands) |cmd| {
+        if (cmd.kind != .rectangle) continue;
+        if (std.meta.eql(cmd.kind.rectangle.color, raised_rgba) and
+            @abs(cmd.box.x - table.x) <= 1 and
+            @abs(cmd.box.y - table.y) <= 1 and
+            @abs(cmd.box.width - table.width) <= 1 and
+            @abs(cmd.box.height - header_h) <= 1)
+        {
+            saw_raised = true;
+        }
+        if (std.meta.eql(cmd.kind.rectangle.color, surface_rgba) and
+            @abs(cmd.box.x - table.x) <= 1 and
+            @abs(cmd.box.y - table.y) <= 1 and
+            @abs(cmd.box.width - table.width) <= 1)
+        {
+            saw_surface = true;
+        }
+        if (cmd.box.width <= 2 and
+            @abs(cmd.box.height - table.height) <= 1 and
+            cmd.box.x > table.x and cmd.box.x < table.x + table.width)
+        {
+            if (rule_count < 2) rules[rule_count] = cmd.box.x;
+            rule_count += 1;
+        }
+    }
+    try testing.expect(saw_raised);
+    try testing.expect(saw_surface);
+    try testing.expectEqual(@as(usize, 2), rule_count);
+    if (rules[0] > rules[1]) std.mem.swap(f32, &rules[0], &rules[1]);
+
+    const pad_x = ymui.metrics.RichText.TABLE_PAD_X * (f.ctx.metrics.line / 20);
+    const left_short = try label_box(&result, "L");
+    const left_long = try label_box(&result, "LeftLongerText");
+    const center_short = try label_box(&result, "C");
+    const center_long = try label_box(&result, "CenterLongerText");
+    const right_short = try label_box(&result, "R");
+    const right_long = try label_box(&result, "RightLongerText");
+
+    try testing.expect(@abs(left_short.x - left_long.x) <= 0.5);
+    try testing.expect(@abs((left_short.x - table.x) - pad_x) <= 1.0);
+    const col1_mid = (rules[0] + rules[1]) * 0.5;
+    try testing.expect(@abs(center_short.center().x - col1_mid) <= 1.5);
+    try testing.expect(@abs(center_short.center().x - center_long.center().x) <= 1.5);
+    try testing.expect(center_short.x > rules[0] + pad_x + 2);
+    try testing.expect(
+        @abs((right_short.x + right_short.width) - (right_long.x + right_long.width)) <= 1.5,
+    );
+    try testing.expect(
+        @abs(((table.x + table.width) - (right_short.x + right_short.width)) - pad_x) <= 2.0,
+    );
+    try testing.expect(right_short.x > (rules[1] + table.x + table.width) * 0.5);
+}
+
+test "markdown table: narrow table centers cleanly in chat column with aligned copy bar" {
+    const source = "| Key | Val |\n|---|---|\n| alpha | beta |";
+    var f = try MarkdownFrame.init("Intro\n\n" ++ source ++ "\n\nafter");
+    defer f.deinit();
+    f.select = true;
+    const drawn = try f.frame();
+    const list = try tag_box(&f, "timeline");
+    const table = try tag_box(&f, "markdown_table");
+
+    // Centered horizontally within the chat column, not pinned to the left edge.
+    try testing.expect(table.width < list.width * 0.5);
+    try testing.expect(table.x > list.x + 10);
+    try testing.expect(@abs(table.center().x - list.center().x) <= 1.0);
+
+    // Hovering the centered table aligns Copy buttons to the centered card's top right.
+    try f.renderer.move_to(f.ctx, "markdown_table");
+    _ = try f.record();
+    const csv = try tag_box(&f, "copy_table_csv");
+    const md = try tag_box(&f, "copy_table_md");
+    try testing.expect(csv.x >= table.x);
+    try testing.expect(md.x + md.width <= table.x + table.width);
+
+    // Selection hit-testing matches the painted centered cell coordinates.
+    const alpha = try label_box(&drawn, "alpha");
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = alpha.x + 1, .y = alpha.center().y },
+    } });
+    try f.renderer.push(.{ .motion = .{
+        .button = .left,
+        .position = .{ .x = alpha.x + alpha.width, .y = alpha.center().y },
+    } });
+    try f.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = alpha.x + alpha.width, .y = alpha.center().y },
+    } });
+    _ = try f.frame();
+    const sel = f.view.selection.ordered(f.view.selection_sources(&f.timeline)) orelse
+        return error.NoSelection;
+    const body = f.timeline.row(@backingInt(sel[0].row)).body;
+    try testing.expectEqualStrings("alpha", body[sel[0].byte..sel[1].byte]);
+}
+
+test "markdown table: wide 8-column table scrolls horizontally inside chat bounds" {
+    const source =
+        "| `ColOne` | ColTwo | ColThree | ColFour | " ++
+        "ColFive | ColSix | ColSeven | ColEight |\n" ++
+        "|---|---|---|---|---|---|---|---|\n" ++
+        "| val1 | val2 | val3 | val4 | val5 | val6 | val7 | val8 |";
+    var f = try MarkdownFrame.init("Intro\n\n" ++ source ++ "\n\nafter");
+    defer f.deinit();
+    f.select = true;
+    f.renderer.frame_metrics.size.width = 420;
+    f.renderer.frame_metrics.size.height = 600;
+    f.lines = 30;
+    _ = try f.record();
+
+    const list = try tag_box(&f, "timeline");
+    const table = try tag_box(&f, "markdown_table");
+    // Columns keep readable minimums wider than the chat viewport instead of crushing.
+    try testing.expect(table.width > list.width + 20);
+
+    // Hovering inside the visible viewport reveals table_hbar and Copy buttons within chat bounds.
+    try f.renderer.push(.{ .motion = .{
+        .position = .{ .x = list.x + 40, .y = table.y + 12 },
+    } });
+    _ = try f.record();
+    const hbar = try tag_box(&f, "table_hbar");
+    try testing.expect(hbar.x >= list.x - 0.5 and hbar.x + hbar.width <= list.x + list.width + 0.5);
+    const md_btn = try tag_box(&f, "copy_table_md");
+    try testing.expect(md_btn.x + md_btn.width <= list.x + list.width + 0.5);
+
+    // Dragging table_hbar scrolls the wide table horizontally without starting text selection.
+    const start: ymui.metrics.Point = .{ .x = hbar.x + 8, .y = hbar.center().y };
+    const dest: ymui.metrics.Point = .{ .x = start.x + 60, .y = start.y };
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try f.renderer.push(.{ .motion = .{ .button = .left, .position = dest } });
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = dest } });
+    _ = try f.record();
+
+    var scrolled = false;
+    var it = f.view.code_scrolls.valueIterator();
+    while (it.next()) |entry| {
+        if (entry.scroll.offset > 0) scrolled = true;
+    }
+    try testing.expect(scrolled);
+    try testing.expect(f.view.selection.anchor == null);
+}
+
 fn load_turn_items(f: *MarkdownFrame, items_json: []const u8) !void {
     const arena = f.arena.allocator();
     const raw = try arena.print(

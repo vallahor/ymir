@@ -544,7 +544,7 @@ pub fn draw_inline(
     try draw_inline_role(ctx, bytes, from, to, .ui, color, marks, link_opts, events);
 }
 
-fn draw_inline_role(
+pub fn draw_inline_role(
     ctx: *Context,
     bytes: []const u8,
     from: u32,
@@ -1488,6 +1488,14 @@ fn draw_standalone_fence(
     return next_line;
 }
 
+fn align_row(el: elements.Element, table_align: markdown.TableAlign) elements.Element {
+    return switch (table_align) {
+        .left => el.justify_start(),
+        .center => el.justify_center(),
+        .right => el.justify_end(),
+    };
+}
+
 fn draw_standalone_table(
     ctx: *Context,
     lines: *markdown.Lines,
@@ -1498,6 +1506,7 @@ fn draw_standalone_table(
     link_opts: LinkOptions,
     result: *DrawResult,
 ) Error!?markdown.Line {
+    const aligns = lines.table_aligns;
     var rows: [TABLE_ROWS_MAX]markdown.Line = undefined;
     rows[0] = first_line;
     var row_count: u32 = 1;
@@ -1518,9 +1527,10 @@ fn draw_standalone_table(
     if (cols == 0) return next_line;
 
     const scale = rich_scale(ctx);
-    const pad_x = if (ctx.metrics.unit == .pixel) rich.TABLE_PAD_X * scale else 1;
-    const pad_y = if (ctx.metrics.unit == .pixel) rich.TABLE_PAD_Y * scale else 0;
-    const row_h = if (ctx.metrics.unit == .pixel)
+    const pixels = ctx.metrics.unit == .pixel;
+    const pad_x = if (pixels) rich.TABLE_PAD_X * scale else 1;
+    const pad_y = if (pixels) rich.TABLE_PAD_Y * scale else 0;
+    const row_h = if (pixels)
         ctx.metrics.chat.body_line + 2 * pad_y
     else
         ctx.metrics.line;
@@ -1552,48 +1562,54 @@ fn draw_standalone_table(
 
     var y: f32 = 0;
     for (rows[0..row_count], 0..) |ln, r| {
+        const is_head = r == 0 and ln.kind == .table_head;
         if (r > 0) try draw_grid_rule(ctx, cols + r, 0, y, total_w, scale);
         y += row_h;
+        if (is_head and row_count == 1) {
+            try draw_grid_rule(ctx, cols + row_count, 0, y - scale, total_w, scale);
+        }
         var tree = elements.open(ctx);
         defer tree.close();
-        var line_box = try tree.begin(ctx, div().key(r).h(.{ .fixed = row_h }));
+        var row_el = div().key(r).w(.{ .fixed = total_w }).h(.{ .fixed = row_h });
+        if (is_head) {
+            row_el = row_el.bg(.raised);
+            if (pixels) {
+                row_el = row_el.rounded(.round);
+                if (row_count > 1) row_el = row_el.square_bottom();
+            }
+        }
+        var line_box = try tree.begin(ctx, row_el);
         defer line_box.end(ctx);
-        const is_head = r == 0 and ln.kind == .table_head;
         const cells = markdown.table_cells_for(lines.bytes(ln), cols);
         for (cells.values[0..cells.count], 0..) |cell, c| {
             const col_id = try ctx.make_id(@src(), .{ .number = c });
+            const inner_w = @max(widths[c] - 2 * pad_x, 1);
             var cell_box = try line_box.begin(ctx, div().with_id(col_id)
                 .w(.{ .fixed = widths[c] }).h(.grow).overflow_x_hidden().items_center());
             try cell_box.lower(ctx, Gap.w(pad_x));
+            var content_box = try cell_box.begin(ctx, align_row(
+                div().w(.{ .fixed = inner_w }).h(.grow).items_center(),
+                aligns[c],
+            ));
             const shown = markdown.clip_utf8(cell, LINE_BYTES_MAX);
-            if (is_head) {
-                var pieces: markdown.UnescapedPipeSlices = .{ .text = shown };
-                var piece_index: usize = 0;
-                while (pieces.next()) |piece| : (piece_index += 1) {
-                    try marks.label(ctx, @src(), piece, .{
-                        .key = .{ .number = piece_index },
-                        .role = .bold,
-                        .wrap = .none,
-                        .text_width = .advance,
-                    });
-                }
-            } else {
-                var cell_opts = link_opts;
-                cell_opts.column_clip = col_id;
-                cell_opts.unescape_pipes = true;
-                var events: InlineEvents = .{};
-                try draw_inline(
-                    ctx,
-                    shown,
-                    0,
-                    @intCast(shown.len),
-                    options.color,
-                    marks,
-                    cell_opts,
-                    &events,
-                );
-                collect_result(result, &events);
-            }
+            var cell_opts = link_opts;
+            cell_opts.column_clip = col_id;
+            cell_opts.unescape_pipes = true;
+            var events: InlineEvents = .{};
+            try draw_inline_role(
+                ctx,
+                shown,
+                0,
+                @intCast(shown.len),
+                if (is_head) .bold else .ui,
+                options.color,
+                marks,
+                cell_opts,
+                &events,
+            );
+            collect_result(result, &events);
+            content_box.end(ctx);
+            try cell_box.lower(ctx, Gap.w(pad_x));
             cell_box.end(ctx);
         }
     }
@@ -1703,6 +1719,7 @@ const DocBand = struct {
 const DocGrid = struct {
     widths: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
     minimums: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
+    aligns: [markdown.TABLE_COLUMNS_MAX]markdown.TableAlign = @splat(.left),
     columns: u8 = 0,
     total: f32 = 0,
     fn measure(
@@ -1730,7 +1747,7 @@ const DocGrid = struct {
         }
     }
 
-    fn fit(grid: *DocGrid, count: u8, width: f32) void {
+    fn fit(grid: *DocGrid, count: u8, width: f32, col_cap: f32) void {
         grid.columns = count;
         const widths = grid.widths[0..count];
         const minimums = grid.minimums[0..count];
@@ -1743,7 +1760,17 @@ const DocGrid = struct {
         }
         if (natural > width) {
             if (least >= width) {
-                for (widths, minimums) |*column, minimum| column.* = minimum;
+                var capped_least: f32 = 0;
+                for (minimums) |minimum| capped_least += @min(minimum, col_cap);
+                if (capped_least <= width and natural > capped_least) {
+                    const share = (width - capped_least) / (natural - capped_least);
+                    for (widths, minimums) |*column, minimum| {
+                        const floor = @min(minimum, col_cap);
+                        column.* = floor + (column.* - floor) * share;
+                    }
+                } else {
+                    for (widths, minimums) |*column, minimum| column.* = minimum;
+                }
             } else {
                 const share = (width - least) / (natural - least);
                 for (widths, minimums) |*column, minimum| {
@@ -2451,7 +2478,7 @@ pub const Document = struct {
                         base.kind = .table_head;
                         const cells = markdown.table_cells(part);
                         block_start = line.start;
-                        var grid: DocGrid = .{};
+                        var grid: DocGrid = .{ .aligns = lines.table_aligns };
                         if (scale > 0) {
                             grid.measure(&cells, measure, scale, density, options.paths, true);
                         }
@@ -2472,7 +2499,7 @@ pub const Document = struct {
                             }
                         }
                         if (scale > 0) {
-                            grid.fit(cells.count, width);
+                            grid.fit(cells.count, width, rich.TABLE_COL_MIN_CAP * scale);
                             try doc.grids.put(gpa, block_start, grid);
                         }
                     } else {
@@ -3218,23 +3245,30 @@ pub const Document = struct {
             var tree = elements.open(ctx);
             defer tree.close();
             var row_el = div().key(i).w(.{ .fixed = grid.total }).h(.{ .fixed = pitch });
-            if (head) row_el = row_el.bg(.raised);
+            if (head) {
+                row_el = row_el.bg(.raised).rounded(.round);
+                if (stop > first + 1) row_el = row_el.square_bottom();
+            }
             var line_box = try tree.begin(ctx, row_el);
             defer line_box.end(ctx);
             const cells = markdown.table_cells_for(doc.line_bytes(doc.lines.items[i]), columns);
             for (cells.values[0..cells.count], 0..) |cell, j| {
                 const col_id = try ctx.make_id(@src(), .{ .number = j });
+                const inner_w = grid.inner(j, scale);
                 var cell_box = try line_box.begin(ctx, div().with_id(col_id)
                     .w(.{ .fixed = grid.widths[j] }).h(.grow).overflow_x_hidden());
                 try cell_box.lower(ctx, Gap.w(rich.TABLE_PAD_X * scale));
-                var text_box = try cell_box.begin(ctx, div().flex_col().w(.grow));
+                var text_box = try cell_box.begin(ctx, div().flex_col().w(.{ .fixed = inner_w }));
                 try text_box.lower(ctx, Gap.h(rich.TABLE_PAD_Y * scale));
                 const shown = markdown.clip_utf8(cell, LINE_BYTES_MAX);
                 try doc.wrap_cell(gpa, measure, scale, options.paths, &grid, j, shown, head);
                 const shown_lines = @min(doc.pieces.items.len, TABLE_CELL_LINES_MAX);
                 for (doc.pieces.items[0..shown_lines], 0..) |piece, k| {
-                    var piece_box = try text_box.begin(ctx, div().key(k)
-                        .h(.{ .fixed = ctx.metrics.chat.body_line }).items_center());
+                    var piece_box = try text_box.begin(ctx, align_row(
+                        div().key(k).w(.{ .fixed = inner_w })
+                            .h(.{ .fixed = ctx.metrics.chat.body_line }).items_center(),
+                        grid.aligns[j],
+                    ));
                     const mask = doc_path_mask(shown, piece.start, piece.end, options.paths);
                     const link_opts: LinkOptions = .{
                         .row_hash = body_hash,
@@ -3260,6 +3294,7 @@ pub const Document = struct {
                     doc.collect_inline_events(&events);
                     piece_box.end(ctx);
                 }
+                try text_box.lower(ctx, Gap.h(rich.TABLE_PAD_Y * scale));
                 text_box.end(ctx);
                 try cell_box.lower(ctx, Gap.w(rich.TABLE_PAD_X * scale));
                 cell_box.end(ctx);
