@@ -3753,7 +3753,11 @@ test "unified_grep: context=N emits full-line #tag on context and match lines" {
     const t2 = model_text.line_tag(long_match);
     const t3 = model_text.line_tag(after_line);
     const want1 = try std.fmt.allocPrint(arena, "  1#{s}-{s}\n", .{ &t1, before_line });
-    const want2 = try std.fmt.allocPrint(arena, "  2#{s}:{s}\n", .{ &t2, clip_preview(long_match) });
+    const want2 = try std.fmt.allocPrint(
+        arena,
+        "  2#{s}:{s}\n",
+        .{ &t2, clip_preview(long_match) },
+    );
     const want3 = try std.fmt.allocPrint(arena, "  3#{s}-{s}\n", .{ &t3, after_line });
     try testing.expect(std.mem.find(u8, out, want1) != null);
     try testing.expect(std.mem.find(u8, out, want2) != null);

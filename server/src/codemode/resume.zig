@@ -2419,7 +2419,11 @@ test "codemode resume: edit patch preserves line#tag and rejects malformed tags"
 
     try testing.expectEqual(
         Form.usage,
-        try form(testing.allocator, arena, "resume{run=\"r1\", edit=1, lines={\"2#zz\", \"4#cd\"}}"),
+        try form(
+            testing.allocator,
+            arena,
+            "resume{run=\"r1\", edit=1, lines={\"2#zz\", \"4#cd\"}}",
+        ),
     );
     try testing.expectEqual(
         Form.usage,

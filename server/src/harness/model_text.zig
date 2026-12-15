@@ -894,7 +894,8 @@ test "harness model text: read_tagged and read_as_tagged emit caller tags on cli
     try read_tagged(&out.writer, "a.txt", 1, 2, &.{ "short", clipped_line }, &tags);
     const expected = try std.fmt.allocPrint(
         testing.allocator,
-        "path: a.txt\nlines: 1-2 of 2\ntext[2\t]{{line\ttext:raw}}:\n  1#{s}\tshort\n  2#{s}\t{s}\n",
+        "path: a.txt\nlines: 1-2 of 2\ntext[2\t]{{line\ttext:raw}}:\n" ++
+            "  1#{s}\tshort\n  2#{s}\t{s}\n",
         .{ &tags[0], &tags[1], clipped_line },
     );
     defer testing.allocator.free(expected);
