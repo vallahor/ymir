@@ -29,4 +29,5 @@ test {
     _ = @import("pastes.zig");
     _ = @import("app_screen_test.zig");
     _ = @import("oneshot_test.zig");
+    _ = @import("qa_fuzz_test.zig");
 }
