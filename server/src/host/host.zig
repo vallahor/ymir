@@ -208,9 +208,19 @@ pub const ProjectRoot = struct {
     root: []const u8,
 };
 
+/// Closed set of host lifecycle scopes.
+pub const HostScope = enum {
+    /// Shared daemon at `<state_root>/run/host/server.sock`, guarded by `<state_root>/run/host/server.lock`.
+    shared,
+    /// Per-instance ephemeral host at `<listen_dir>/server.sock`, guarded by `<listen_dir>/server.lock`,
+    /// removing its own listen folder on exit and never contending on the global state lock.
+    ephemeral,
+};
+
 pub const Config = struct {
     /// The socket folder: `<listen_dir>/server.sock`; runner logs go here too.
     listen_dir: []const u8,
+    scope: HostScope = .shared,
     projects: []const ProjectRoot = &.{},
     starter: Starter,
     clock: Clock,
@@ -467,10 +477,15 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
             _ = c.chmod(&dir_z, 0o700);
         }
     }
-    // Before the listen: a stale socket goes only while this host holds the state.
+    // Before the listen: a stale socket goes only while this host holds its lock.
     var state_lock: ?WriterLock = null;
-    if (config.state_root.len > 0) state_lock = take_state_lock(gpa, io, config) orelse return 1;
-    defer if (state_lock) |*lock| lock.release();
+    if (config.scope == .ephemeral or config.state_root.len > 0) {
+        state_lock = take_state_lock(gpa, io, config) orelse return 1;
+    }
+    defer {
+        if (state_lock) |*lock| lock.release();
+        if (config.scope == .ephemeral) cleanup_ephemeral_dir(gpa, io, config);
+    }
     const listener = if (transport.is_windows)
         FD_NONE
     else
@@ -554,7 +569,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
 
     var pipe_path: [@import("../loop/named_pipe.zig").NAME_MAX]u8 = undefined;
     const address = if (transport.is_windows) address: {
-        const source = if (config.state_root.len > 0) config.state_root else config.listen_dir;
+        const source = if (config.scope == .shared and config.state_root.len > 0)
+            config.state_root
+        else
+            config.listen_dir;
         h.pipe_listener.name = @import("../loop/named_pipe.zig").name_for(source) catch
             return fail(config.error_out, "cannot name the pipe");
         const n = std.unicode.utf16LeToUtf8(&pipe_path, h.pipe_listener.name.slice()) catch
@@ -572,7 +590,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         break :address socket_path;
     };
     records.start(gpa, io, config.records_dir);
-    recover_subagent_roots(&h);
+    if (config.scope == .shared) recover_subagent_roots(&h);
     if (config.ready) |ready| ready(config.ready_context, address);
     runners.arm_idle_check(&h);
 
@@ -720,13 +738,19 @@ fn fail(error_out: ?*std.Io.Writer, message: []const u8) u8 {
     return 1;
 }
 
-/// Takes `<state_root>/run/host/server.lock`. Null: another host holds it, or it cannot be
-/// made (the failure is written).
+/// Takes `<state_root>/run/host/server.lock` (shared) or `<listen_dir>/server.lock` (ephemeral).
+/// Null: another host holds it, or it cannot be made (the failure is written).
 fn take_state_lock(gpa: std.mem.Allocator, io: std.Io, config: Config) ?WriterLock {
-    const folder = paths.join(gpa, .native, &.{ config.state_root, "run", "host" }) catch {
-        _ = fail(config.error_out, "out of memory");
-        return null;
-    };
+    const folder = if (config.scope == .ephemeral)
+        gpa.dupe(u8, config.listen_dir) catch {
+            _ = fail(config.error_out, "out of memory");
+            return null;
+        }
+    else
+        paths.join(gpa, .native, &.{ config.state_root, "run", "host" }) catch {
+            _ = fail(config.error_out, "out of memory");
+            return null;
+        };
     defer gpa.free(folder);
     std.Io.Dir.cwd().createDirPath(io, folder) catch {
         _ = fail(config.error_out, "cannot make the host's run folder");
@@ -745,14 +769,36 @@ fn take_state_lock(gpa: std.mem.Allocator, io: std.Io, config: Config) ?WriterLo
         error.Busy => {
             var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
             const pid = file_holder(gpa, lock_path);
+            const target = if (config.scope == .ephemeral) config.listen_dir else config.state_root;
             const message = std.mem.print(
                 &buffer,
                 "another host (pid {d}) serves the state folder {s}",
-                .{ pid, config.state_root },
+                .{ pid, target },
             ) catch "another host serves the state folder";
             _ = fail(config.error_out, message);
             return null;
         },
+    };
+}
+
+/// Removes an ephemeral host's private lock file, empty records folder, and listen folder on exit.
+fn cleanup_ephemeral_dir(gpa: std.mem.Allocator, io: std.Io, config: Config) void {
+    const cwd = std.Io.Dir.cwd();
+    if (paths.join(gpa, .native, &.{ config.listen_dir, STATE_LOCK_FILE })) |lock_path| {
+        defer gpa.free(lock_path);
+        cwd.deleteFile(io, lock_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.log.debug("host: ephemeral lock cleanup skipped: {t}", .{err}),
+        };
+    } else |_| {}
+    if (config.records_dir.len > 0) {
+        cwd.deleteTree(io, config.records_dir) catch |err| {
+            std.log.debug("host: ephemeral records cleanup skipped: {t}", .{err});
+        };
+    }
+    cwd.deleteDir(io, config.listen_dir) catch |err| switch (err) {
+        error.FileNotFound, error.DirNotEmpty => {},
+        else => std.log.debug("host: ephemeral dir cleanup skipped: {t}", .{err}),
     };
 }
 

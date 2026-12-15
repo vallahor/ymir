@@ -29,10 +29,19 @@ const BACKOFF_MAX_MS = 2000;
 
 /// Closed set of GUI session connection modes.
 pub const Mode = enum {
-    /// Attach to or start the local `--host` daemon (default; remote/hosted workflows).
-    host,
+    /// Private per-instance `--host --ephemeral --exit-with-parent` child owned by this window.
+    ephemeral_host,
+    /// Attach to or start the shared `--host` daemon at `STATE/run/host/server.sock`.
+    shared_host,
     /// Direct local SQLite WAL observation plus ephemeral `ymir-server --run` over stdio.
-    ephemeral,
+    ephemeral_stdio,
+
+    pub fn is_host(self: Mode) bool {
+        return switch (self) {
+            .ephemeral_host, .shared_host => true,
+            .ephemeral_stdio => false,
+        };
+    }
 };
 /// The reference waits up to 30 s for each reply of its first attach
 /// (src/host_conn/host_conn_unix.odin:23); a host on Windows answers settings/read in up to
@@ -57,9 +66,10 @@ const Attached = struct {
     groups: []const link.GroupFetch = &.{},
 };
 
-mode: Mode = .host,
+mode: Mode = .shared_host,
 backend: ?ephemeral_mod.Backend = null,
 client: Client,
+owned_host: ?discover.Host = null,
 ephemeral: ?ephemeral_mod.EphemeralSession = null,
 observer: ?local_store.SessionObserver = null,
 observed_id_buf: [local_store.SESSION_ID_BYTES_MAX]u8 = undefined,
@@ -100,8 +110,20 @@ pub fn init(
     folder: []const u8,
     startup: Startup,
 ) Allocator.Error!HostConnection {
+    return init_with_mode(gpa, io, .shared_host, root, folder, startup);
+}
+
+/// Initializes a host-backed connection in `.ephemeral_host` or `.shared_host` mode.
+pub fn init_with_mode(
+    gpa: Allocator,
+    io: Io,
+    mode: Mode,
+    root: ?[]const u8,
+    folder: []const u8,
+    startup: Startup,
+) Allocator.Error!HostConnection {
     var connection: HostConnection = .{
-        .mode = .host,
+        .mode = mode,
         .client = try .init(gpa, io, .{ .name = "ymir" }),
         .arena = .init(gpa),
         .root = root,
@@ -121,7 +143,7 @@ pub fn init_ephemeral(
     backend: ?ephemeral_mod.Backend,
 ) Allocator.Error!HostConnection {
     var connection: HostConnection = .{
-        .mode = .ephemeral,
+        .mode = .ephemeral_stdio,
         .backend = backend,
         .client = try .init(gpa, io, .{ .name = "ymir" }),
         .arena = .init(gpa),
@@ -131,7 +153,6 @@ pub fn init_ephemeral(
     connection.set_folder(folder);
     return connection;
 }
-
 fn current_folder(connection: *const HostConnection) []const u8 {
     return connection.folder_bytes[0..connection.folder_len];
 }
@@ -143,16 +164,27 @@ fn set_folder(connection: *HostConnection, path: []const u8) void {
 }
 
 pub fn deinit(connection: *HostConnection) void {
+    const io = connection.client.io;
     if (connection.future) |*future| {
-        if (future.cancel(connection.client.io)) |_| {} else |err| switch (err) {
+        if (future.cancel(io)) |_| {} else |err| switch (err) {
             error.Canceled => {},
             else => std.log.debug("Host attach ended: {t}", .{err}),
         }
     }
     connection.close_ephemeral_handles();
     connection.client.deinit();
+    connection.stop_owned_host(io);
     connection.arena.deinit();
     connection.* = undefined;
+}
+
+fn stop_owned_host(connection: *HostConnection, io: Io) void {
+    if (connection.owned_host) |*owned| {
+        _ = owned.stop(io) catch |err| {
+            std.log.debug("Owned ephemeral host stop ended: {t}", .{err});
+        };
+        connection.owned_host = null;
+    }
 }
 
 fn close_ephemeral_handles(connection: *HostConnection) void {
@@ -187,7 +219,7 @@ pub fn wal_poll_interval_ms(connection: *const HostConnection) u64 {
 /// Active runner PID for native CPU/RSS monitoring (ephemeral child PID or attached host PID).
 pub fn active_runner_pid(connection: *const HostConnection) ?u32 {
     switch (connection.mode) {
-        .ephemeral => {
+        .ephemeral_stdio => {
             if (connection.ephemeral) |*eph| {
                 if (eph.child.id) |pid| {
                     if (pid > 0) return @intCast(pid);
@@ -195,7 +227,7 @@ pub fn active_runner_pid(connection: *const HostConnection) ?u32 {
             }
             return null;
         },
-        .host => {
+        .ephemeral_host, .shared_host => {
             if (connection.server_pid > 0) return @intCast(connection.server_pid);
             return null;
         },
@@ -205,8 +237,11 @@ pub fn active_runner_pid(connection: *const HostConnection) ?u32 {
 /// Active wait handle for the window event loop.
 pub fn wait_handle(connection: *const HostConnection, app: *const App) ?u32 {
     return switch (connection.mode) {
-        .host => if (online(app)) link.wait_handle(app, &connection.client) else null,
-        .ephemeral => if (connection.ephemeral) |*eph| eph.client.wait_handle() else null,
+        .ephemeral_host, .shared_host => if (online(app))
+            link.wait_handle(app, &connection.client)
+        else
+            null,
+        .ephemeral_stdio => if (connection.ephemeral) |*eph| eph.client.wait_handle() else null,
     };
 }
 
@@ -221,7 +256,7 @@ fn set_observed_session_id(connection: *HostConnection, id: []const u8) void {
 }
 
 pub fn wait_ms(connection: *const HostConnection, app: *const App, now: u64) ?u32 {
-    if (connection.mode == .ephemeral) {
+    if (connection.mode == .ephemeral_stdio) {
         if (connection.observer != null) {
             return @intCast(connection.wal_poll_next_ms -| now);
         }
@@ -323,7 +358,7 @@ fn discard_intent(app: *App) void {
 
 /// Only the frame thread changes App. Discard offline intents, never replay them as commands.
 pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u64) void {
-    if (connection.mode == .ephemeral) {
+    if (connection.mode == .ephemeral_stdio) {
         connection.perform_ephemeral(app, arena, now);
         return;
     }
@@ -372,7 +407,7 @@ pub fn perform(connection: *HostConnection, app: *App, arena: Allocator, now: u6
 }
 
 pub fn pump(connection: *HostConnection, app: *App, arena: Allocator, now: u64) bool {
-    if (connection.mode == .ephemeral) {
+    if (connection.mode == .ephemeral_stdio) {
         return connection.pump_ephemeral(app, arena, now);
     }
     const client = &connection.client;
@@ -853,14 +888,20 @@ fn execute(connection: *HostConnection, attempt: Attempt) Failure!Attached {
     defer connection.ready.set(io);
     const arena = connection.arena.allocator();
     const root = connection.root orelse return error.NoStateFolder;
-    var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
-    const socket = try std.mem.print(&socket_buffer, "{s}/run/host/server.sock", .{root});
-    if (attempt == .restart) try connection.stop(socket);
-    if (client.connect(socket)) {} else |err| switch (err) {
-        // No host answers: start one, also on a reconnect after the host ended
-        // (src/host_conn/host_conn_unix.odin:49-61). A running host is attached.
-        error.FileNotFound, error.ConnectionRefused => try connection.spawn(socket),
-        else => |other| return other,
+    switch (connection.mode) {
+        .ephemeral_host => try connection.spawn_ephemeral_host(root),
+        .shared_host => {
+            var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
+            const socket = try std.mem.print(&socket_buffer, "{s}/run/host/server.sock", .{root});
+            if (attempt == .restart) try connection.stop(socket);
+            if (client.connect(socket)) {} else |err| switch (err) {
+                // No host answers: start one, also on a reconnect after the host ended
+                // (src/host_conn/host_conn_unix.odin:49-61). A running host is attached.
+                error.FileNotFound, error.ConnectionRefused => try connection.spawn(socket),
+                else => |other| return other,
+            }
+        },
+        .ephemeral_stdio => unreachable,
     }
     client.deadline = discover.timeout_of(io, ATTACH_TIMEOUT_MS);
     defer client.deadline = null;
@@ -899,6 +940,25 @@ fn execute(connection: *HostConnection, attempt: Attempt) Failure!Attached {
         .compatible = true,
         .groups = try link.fetch_project_groups(client, arena, connection.saved_roots),
     };
+}
+
+fn spawn_ephemeral_host(connection: *HostConnection, root: []const u8) Failure!void {
+    const client = &connection.client;
+    const io = client.io;
+    client.close();
+    connection.stop_owned_host(io);
+    var buffer: [4096]u8 = undefined;
+    const server = if (connection.server_path.len > 0)
+        connection.server_path
+    else
+        try discover.server_next_to_self(io, &buffer);
+    connection.owned_host = try discover.start_ephemeral_host(client, io, .{
+        .server_path = server,
+        .args = &.{ "--state", root },
+        .environ_map = connection.host_environ,
+        .cwd = root,
+        .diagnostics = &connection.diagnostics,
+    });
 }
 
 fn spawn(connection: *HostConnection, socket: []const u8) Failure!void {
@@ -1779,4 +1839,91 @@ test "host connection: offline perform clears start_phase and follow_folder owns
     try std.testing.expectEqualStrings("/tmp/project-alpha", connection.current_folder());
     connection.follow_folder(&app);
     try std.testing.expectEqualStrings("/tmp/p", connection.current_folder());
+}
+
+test "host connection: two ephemeral_host instances run concurrently without breaking each other" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: ymir_client.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const safe_root = ymir_client.fixture.safe_root;
+    var home_buf: [256]u8 = undefined;
+    const home = try std.mem.print(&home_buf, "{s}/h", .{fixture.root()});
+    var pid_buf: [24]u8 = undefined;
+    var host_env = try safe_root.build_isolated_env(gpa, io, .{
+        .root = fixture.root(),
+        .home = home,
+        .tmp = fixture.root(),
+        .state_dir = fixture.state_dir(),
+        .project = fixture.project(),
+        .harness = try std.mem.print(&pid_buf, "{d}", .{ymir_client.fixture.self_pid()}),
+    });
+    defer host_env.deinit();
+
+    // Window 1 and Window 2 both run in .ephemeral_host mode against the SAME state folder
+    // (where fixture's shared host is already running!). Neither may touch fixture's host or
+    // each other's host.
+    var app1: App = .init(gpa);
+    defer app1.deinit();
+    var conn1: HostConnection = try .init_with_mode(
+        gpa,
+        io,
+        .ephemeral_host,
+        fixture.state_dir(),
+        fixture.project(),
+        .normal,
+    );
+    defer conn1.deinit();
+    conn1.server_path = fixture.server_path();
+    conn1.host_environ = &host_env;
+
+    var app2: App = .init(gpa);
+    defer app2.deinit();
+    var conn2: HostConnection = try .init_with_mode(
+        gpa,
+        io,
+        .ephemeral_host,
+        fixture.state_dir(),
+        fixture.project(),
+        .normal,
+    );
+    defer conn2.deinit();
+    conn2.server_path = fixture.server_path();
+    conn2.host_environ = &host_env;
+
+    var now: u64 = 1000;
+    try conn1.settle_online(&app1, arena, &now);
+    try conn2.settle_online(&app2, arena, &now);
+    try std.testing.expect(conn1.server_pid > 0);
+    try std.testing.expect(conn2.server_pid > 0);
+    try std.testing.expect(conn1.server_pid != conn2.server_pid);
+    try std.testing.expect(conn1.owned_host != null);
+    try std.testing.expect(conn2.owned_host != null);
+    const sock2_copy = try arena.dupe(u8, conn2.owned_host.?.socket_path());
+
+    // Restarting Window 2 replaces only Window 2's private host; Window 1 stays online on its own PID.
+    const pid1_before = conn1.server_pid;
+    const pid2_before = conn2.server_pid;
+    app2.host_status.action = .restart;
+    conn2.perform(&app2, arena, now);
+    try conn2.settle_online(&app2, arena, &now);
+    try std.testing.expect(conn2.server_pid != pid2_before);
+    try std.testing.expectEqual(pid1_before, conn1.server_pid);
+    try std.testing.expect(HostConnection.online(&app1));
+
+    // Closing Window 2 cleans up its ephemeral socket while Window 1 stays live and responsive.
+    const sock2_after = try arena.dupe(u8, conn2.owned_host.?.socket_path());
+    conn2.stop_owned_host(io);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sock2_copy, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sock2_after, .{}));
+    const check_reply = try conn1.client.call(arena, .@"project/sessions", .{
+        .root = fixture.project(),
+    });
+    _ = check_reply;
 }

@@ -85,6 +85,7 @@ pub const SubcommandCall = struct {
 pub const ListModels = struct {
     query: ?[]const u8 = null,
     dir: ?[]const u8 = null,
+    shared_host: bool = false,
 };
 
 pub const TuiLaunch = struct {
@@ -94,6 +95,7 @@ pub const TuiLaunch = struct {
     thinking: ?Thinking = null,
     mode: ?SecurityMode = null,
     theme: ?Theme = null,
+    shared_host: bool = false,
 };
 
 pub const PrintOptions = struct {
@@ -110,7 +112,7 @@ pub const PrintOptions = struct {
     max_cost: ?f64 = null,
     dir: ?[]const u8 = null,
     session: SessionTarget = .new,
-
+    shared_host: bool = false,
     pub fn attachment_slice(self: *const PrintOptions) []const []const u8 {
         return self.attachments[0..self.attachment_count];
     }
@@ -170,6 +172,7 @@ const Flag = enum {
     @"--theme",
     @"--output-format",
     @"--max-cost",
+    @"--shared-host",
     @"--inspect-events",
     @"--",
 };
@@ -255,7 +258,7 @@ pub fn parse_all(args: []const []const u8, tty: Tty) ParseError!Command {
     var theme: ?Theme = null;
     var max_cost: ?f64 = null;
     var dir: ?[]const u8 = null;
-
+    var shared_host = false;
     var parse_flags = true;
     var idx: usize = 0;
     while (idx < args.len) : (idx += 1) {
@@ -389,13 +392,18 @@ pub fn parse_all(args: []const []const u8, tty: Tty) ParseError!Command {
                 max_cost = cost;
                 print_mode = true;
             },
+            .@"--shared-host" => shared_host = true,
         }
     }
 
     if (saw_help) return .help;
     if (saw_version) return .version;
     if (inspect_events) return .inspect_events;
-    if (list_models) return .{ .list_models = .{ .query = list_query, .dir = dir } };
+    if (list_models) return .{ .list_models = .{
+        .query = list_query,
+        .dir = dir,
+        .shared_host = shared_host,
+    } };
 
     const thinking = explicit_thinking orelse model_thinking;
     const has_prompt = prompt_part_count > 0;
@@ -420,6 +428,7 @@ pub fn parse_all(args: []const []const u8, tty: Tty) ParseError!Command {
             .max_cost = max_cost,
             .dir = dir,
             .session = session,
+            .shared_host = shared_host,
         } };
     }
 
@@ -430,6 +439,7 @@ pub fn parse_all(args: []const []const u8, tty: Tty) ParseError!Command {
         .thinking = thinking,
         .mode = mode,
         .theme = theme,
+        .shared_host = shared_host,
     } };
 }
 

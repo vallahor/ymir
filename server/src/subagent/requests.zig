@@ -203,6 +203,8 @@ pub const Housekeeper = struct {
     folders: ?lifetime.Folders = null,
     /// Host-level peer resolution and discovery (`peer_resolve`, `peer_projects`, `peer_sessions`).
     peer: ?*const fn (*anyopaque, Allocator, db_module.Mail, Request) Scheduler.Error!Reply = null,
+    /// Optional multi-host ownership filter: when set, only matching request rows are claimed.
+    owner_filter: ?db_module.RequestOwnerFilter = null,
 };
 
 /// The reply of a reply row's text. A stored row follows the rule of a stored file: an unknown
@@ -244,7 +246,13 @@ pub fn serve_with(scheduler: *Scheduler, housekeeper: ?Housekeeper) Scheduler.Er
     var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const rows = try db_module.request_rows_take(scheduler.db, arena, SERVE_MAX);
+    const owner_filter = if (housekeeper) |hk| hk.owner_filter else null;
+    const rows = try db_module.request_rows_take_owned(
+        scheduler.db,
+        arena,
+        SERVE_MAX,
+        owner_filter,
+    );
     for (rows) |row| {
         const op = std.meta.stringToEnum(RowOp, row.op);
         if (op == .control) {

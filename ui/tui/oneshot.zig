@@ -183,14 +183,24 @@ pub fn main_list_models(init: std.process.Init, lm: cli.ListModels) MainError!u8
     defer child_env.deinit();
     var client: Client = try .init(init.gpa, io, .{ .name = "ymir" });
     defer client.deinit();
-    var started = discover.connect_or_start(&client, io, socket_path, .{
-        .environ_map = &child_env,
-        .server_path = server_path,
-        .args = &.{ "--project", dir },
-        .exit_with_parent = true,
-    }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
+    const host_mode: discover.HostMode = if (lm.shared_host)
+        .shared
+    else
+        discover.host_mode_from_env(init.environ_map);
+    var started: ?discover.Host = switch (host_mode) {
+        .ephemeral => discover.start_ephemeral_host(&client, io, .{
+            .environ_map = &child_env,
+            .server_path = server_path,
+            .args = &.{ "--project", dir },
+        }) catch |err| return fail(err_out, "cannot start ephemeral host: {t}\n", .{err}),
+        .shared => discover.connect_or_start(&client, io, socket_path, .{
+            .environ_map = &child_env,
+            .server_path = server_path,
+            .args = &.{ "--project", dir },
+            .exit_with_parent = true,
+        }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err }),
+    };
     defer stop_started(io, &client, &started);
-
     var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -336,14 +346,24 @@ pub fn main_run_print(init: std.process.Init, parsed: cli.PrintOptions) MainErro
     defer child_env.deinit();
     var client: Client = try .init(init.gpa, io, .{ .name = "ymir" });
     defer client.deinit();
-    var started = discover.connect_or_start(&client, io, socket_path, .{
-        .environ_map = &child_env,
-        .server_path = server_path,
-        .args = &.{ "--project", dir },
-        .exit_with_parent = true,
-    }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
+    const host_mode: discover.HostMode = if (parsed.shared_host)
+        .shared
+    else
+        discover.host_mode_from_env(init.environ_map);
+    var started: ?discover.Host = switch (host_mode) {
+        .ephemeral => discover.start_ephemeral_host(&client, io, .{
+            .environ_map = &child_env,
+            .server_path = server_path,
+            .args = &.{ "--project", dir },
+        }) catch |err| return fail(err_out, "cannot start ephemeral host: {t}\n", .{err}),
+        .shared => discover.connect_or_start(&client, io, socket_path, .{
+            .environ_map = &child_env,
+            .server_path = server_path,
+            .args = &.{ "--project", dir },
+            .exit_with_parent = true,
+        }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err }),
+    };
     defer stop_started(io, &client, &started);
-
     var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena_state.deinit();
     _ = client.handshake(arena_state.allocator()) catch |err|

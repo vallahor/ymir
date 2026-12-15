@@ -182,6 +182,8 @@ const Arguments = struct {
     startup: Startup = .normal,
     /// Use direct local SQLite WAL observation and ephemeral `ymir-server --run` over stdio.
     ephemeral: bool = false,
+    /// Optional explicit host topology override (`--shared-host` or `--ephemeral-host`).
+    host_mode: ?discover.HostMode = null,
     fn set_startup(options: *Arguments, startup: Startup) error{Usage}!void {
         if (options.startup != .normal) {
             if (std.meta.activeTag(options.startup) != std.meta.activeTag(startup)) {
@@ -317,9 +319,11 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             options.paint_mode = .full;
         } else if (std.mem.eql(u8, arg, "--ephemeral")) {
             options.ephemeral = true;
-        } else if (std.mem.eql(u8, arg, "--hover-fades")) {
-            options.display.hover_fades = true;
-        } else if (std.mem.eql(u8, arg, "--no-rich-blocks")) {
+        } else if (std.mem.eql(u8, arg, "--shared-host")) {
+            options.host_mode = .shared;
+        } else if (std.mem.eql(u8, arg, "--ephemeral-host")) {
+            options.host_mode = .ephemeral;
+        } else if (std.mem.eql(u8, arg, "--hover-fades")) {} else if (std.mem.eql(u8, arg, "--no-rich-blocks")) {
             options.display.chat_rich_blocks = false;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
             options.display.reduce_motion = true;
@@ -717,10 +721,18 @@ fn app_screen(
     };
     const connection = try gpa.create(HostConnection);
     defer gpa.destroy(connection);
+    const host_mode = options.host_mode orelse discover.host_mode_from_env(init.environ_map);
     connection.* = if (options.ephemeral)
         try HostConnection.init_ephemeral(gpa, io, root, project_folder, options.startup, null)
     else
-        try HostConnection.init(gpa, io, root, project_folder, options.startup);
+        try HostConnection.init_with_mode(
+            gpa,
+            io,
+            if (host_mode == .shared) .shared_host else .ephemeral_host,
+            root,
+            project_folder,
+            options.startup,
+        );
     defer connection.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -1324,7 +1336,7 @@ fn app_loop(
         if (app.current() != null) if (app.status.usage.wait_ms(clock)) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         };
-        if (connection.mode == .host and HostConnection.online(app)) {
+        if (connection.mode.is_host() and HostConnection.online(app)) {
             if (connection.client.diff_wait_ms()) |delay| {
                 timeout_ms = @min(timeout_ms orelse delay, delay);
             }

@@ -6,6 +6,7 @@
 //! their `lifeline.OWNER_ENV`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("host.zig");
 const runners = @import("runners.zig");
 const paths = @import("../platform/paths.zig");
@@ -13,12 +14,15 @@ const runner_module = @import("../runner/runner.zig");
 const project = @import("../platform/project.zig");
 const lifeline = @import("../platform/lifeline.zig");
 const spill = @import("../harness/spill.zig");
+const unix_socket = @import("../loop/root.zig").unix_socket;
+const WriterLock = @import("../session/lock.zig").WriterLock;
 const SystemClock = @import("../clock.zig").SystemClock;
 
 pub const USAGE =
-    "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR] " ++
-    "[--runner-bin PATH] [--exit-with-parent] [--exit-when-empty]\n";
+    "usage: ymir-server --host [--listen unix:DIR] [--project ROOT]... [--state DIR] " ++
+    "[--runner-bin PATH] [--exit-with-parent] [--exit-when-empty] [--ephemeral]\n";
 pub const RUNNER_BIN_ENV = "YMIR_RUNNER_BIN";
+const EPHEMERAL_PRUNE_MAX: u32 = 64;
 const IDLE_ENV = "YMIR_HOST_RUNNER_IDLE_S";
 const OUT_LIMIT_ENV = "YMIR_HOST_OUT_LIMIT";
 const ENV_MAX = 4096;
@@ -86,7 +90,7 @@ fn on_console_signal(_: u32) callconv(host.transport.console_call) c_int {
     return 1;
 }
 
-/// The options of `--host`. `--exit-with-parent` and `--exit-when-empty` take no value.
+/// The options of `--host`. `--exit-with-parent`, `--exit-when-empty`, and `--ephemeral` take no value.
 const Flag = enum {
     @"--listen",
     @"--project",
@@ -94,6 +98,7 @@ const Flag = enum {
     @"--runner-bin",
     @"--exit-with-parent",
     @"--exit-when-empty",
+    @"--ephemeral",
 };
 
 const Options = struct {
@@ -103,6 +108,7 @@ const Options = struct {
     roots: std.ArrayList([]const u8),
     exit_with_parent: bool = false,
     exit_when_empty: bool = false,
+    ephemeral: bool = false,
 };
 
 pub const ParseError = std.Io.Writer.Error || std.mem.Allocator.Error;
@@ -118,6 +124,7 @@ pub fn parse(
     var roots: std.ArrayList([]const u8) = .empty;
     var exit_with_parent = false;
     var exit_when_empty = false;
+    var ephemeral = false;
     var index: usize = 0;
     while (index < args.len) {
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
@@ -134,6 +141,11 @@ pub fn parse(
             index += 1;
             continue;
         }
+        if (flag == .@"--ephemeral") {
+            ephemeral = true;
+            index += 1;
+            continue;
+        }
         if (index + 1 >= args.len) {
             try err_out.writeAll(USAGE);
             return null;
@@ -141,7 +153,7 @@ pub fn parse(
         const value = args[index + 1];
         index += 2;
         switch (flag) {
-            .@"--exit-with-parent", .@"--exit-when-empty" => unreachable,
+            .@"--exit-with-parent", .@"--exit-when-empty", .@"--ephemeral" => unreachable,
             .@"--listen" => {
                 if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
                     try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
@@ -176,7 +188,62 @@ pub fn parse(
         .roots = roots,
         .exit_with_parent = exit_with_parent,
         .exit_when_empty = exit_when_empty,
+        .ephemeral = ephemeral,
     };
+}
+
+/// Opportunistically deletes dead, unlocked ephemeral host directories under `ephemeral_root`.
+fn prune_stale_ephemeral_dirs(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    os: paths.Os,
+    ephemeral_root: []const u8,
+) void {
+    var dir = std.Io.Dir.cwd().openDir(io, ephemeral_root, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    var checked: u32 = 0;
+    while (checked < EPHEMERAL_PRUNE_MAX) : (checked += 1) {
+        const entry = it.next(io) catch break orelse break;
+        if (entry.kind != .directory) continue;
+        const child = paths.join(gpa, os, &.{ ephemeral_root, entry.name }) catch continue;
+        defer gpa.free(child);
+        const lock_path = paths.join(gpa, os, &.{ child, host.STATE_LOCK_FILE }) catch continue;
+        defer gpa.free(lock_path);
+        var lock = WriterLock.acquire_file(gpa, lock_path) catch continue;
+        lock.release();
+        std.Io.Dir.cwd().deleteTree(io, child) catch |err| {
+            std.log.debug("host serve: stale ephemeral dir prune skipped: {t}", .{err});
+        };
+    }
+}
+
+/// Builds a unique per-instance socket folder for `--ephemeral`, falling back to `temp_dir` if
+/// `<state>/run/h/<pid>-<hex>/server.sock` would exceed the Unix socket path limit.
+fn ephemeral_listen_dir(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    os: paths.Os,
+    state_root: []const u8,
+    temp_dir: ?[]const u8,
+) ![]const u8 {
+    const pid: i64 = if (builtin.os.tag == .windows) 0 else std.c.getpid();
+    var rand_bytes: [2]u8 = undefined;
+    io.random(&rand_bytes);
+    const tag = std.mem.readInt(u16, &rand_bytes, .big);
+    const leaf = try arena.print("{d}-{x:0>4}", .{ pid, tag });
+    const base = try paths.join(arena, os, &.{ state_root, "run", "h" });
+    prune_stale_ephemeral_dirs(gpa, io, os, base);
+    const primary = try paths.join(arena, os, &.{ base, leaf });
+    if (host.transport.is_windows) return primary;
+    const primary_sock = try paths.join(arena, os, &.{ primary, host.SOCKET_FILE });
+    if (unix_socket.check_path(primary_sock)) |_| {
+        return primary;
+    } else |_| {}
+    const fallback_base = temp_dir orelse "/tmp";
+    const fallback_leaf = try arena.print("ymir-h-{s}", .{leaf});
+    return try paths.join(arena, os, &.{ fallback_base, fallback_leaf });
 }
 
 /// Configured dynamic runner binary path: `--runner-bin` takes precedence over `YMIR_RUNNER_BIN`.
@@ -231,18 +298,19 @@ pub fn run(
         return 1;
     };
     defer layout.deinit(gpa);
-    const listen_dir = if (listen) |dir| try paths.absolute(
-        arena,
-        os,
-        current,
-        dir,
-    ) else try paths.join(arena, os, &.{ layout.root, "run", "host" });
+    const temp_opt: ?[]const u8 = paths.temp_folder(arena, os, init.environ_map, folders) catch null;
+    const listen_dir = if (listen) |dir|
+        try paths.absolute(arena, os, current, dir)
+    else if (options.ephemeral)
+        try ephemeral_listen_dir(gpa, arena, io, os, layout.root, temp_opt)
+    else
+        try paths.join(arena, os, &.{ layout.root, "run", "host" });
     const records_dir = try paths.join(arena, os, &.{ listen_dir, "procs" });
     // The spill folders of sessions not used for SPILL_DAYS go. No temp folder: nothing spills.
-    if (paths.temp_folder(arena, os, init.environ_map, folders)) |temp| {
+    if (temp_opt) |temp| {
         const root = try spill.root_of(arena, io, init.environ_map, temp);
         _ = spill.prune(io, root, std.Io.Timestamp.now(io, .real));
-    } else |_| {}
+    }
     const home_real = paths.real_path(arena, io, folders.home) catch folders.home;
     const state_real = paths.real_path(arena, io, layout.root) catch layout.root;
 
@@ -339,6 +407,7 @@ pub fn run(
     var ready: ReadyContext = .{ .out = out };
     return host.run(gpa, io, .{
         .listen_dir = listen_dir,
+        .scope = if (options.ephemeral) .ephemeral else .shared,
         .projects = projects.items,
         .starter = starter.starter(),
         .provider_usage = true,
@@ -384,7 +453,7 @@ test "host serve: a bench variable at the start gives one warning line; none giv
         kept ++ BENCH_TAIL;
     try testing.expectEqualStrings(line, out.written());
 }
-test "host serve: parse accepts --exit-when-empty" {
+test "host serve: parse accepts --exit-when-empty and --ephemeral" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -392,10 +461,11 @@ test "host serve: parse accepts --exit-when-empty" {
     defer err_buf.deinit();
     const parsed = (try parse(
         arena_state.allocator(),
-        &.{ "--exit-when-empty", "--state", "/tmp/st" },
+        &.{ "--exit-when-empty", "--ephemeral", "--state", "/tmp/st" },
         &err_buf.writer,
     )) orelse return error.TestUnexpectedResult;
     try testing.expect(parsed.exit_when_empty);
+    try testing.expect(parsed.ephemeral);
     try testing.expectEqualStrings("/tmp/st", parsed.state.?);
 }
 

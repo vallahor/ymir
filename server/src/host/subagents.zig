@@ -315,12 +315,15 @@ pub fn attach(h: *Host, index: u32, mode: Open, db: db_module.Db) bool {
     reap_standalone_claims(project);
     // Keep all recorded roots until startup has tried each one.
     if (mode != .recover) record_open_roots(h);
-    if (project.scheduler.recover()) |_| {
-        reconcile_recovered(project);
-    } else |err| std.log.warn(
-        "subagents: the live runs were not recovered: {t}",
-        .{err},
-    );
+    // Only recover persisted live runs when no other live host serves this project.db.
+    if (is_alone(h, project)) {
+        if (project.scheduler.recover()) |_| {
+            reconcile_recovered(project);
+        } else |err| std.log.warn(
+            "subagents: the live runs were not recovered: {t}",
+            .{err},
+        );
+    }
     serve(project);
     start_pending(h);
     return true;
@@ -485,14 +488,51 @@ fn own_pid() i64 {
     return c.getpid();
 }
 
+/// Whether this host is the only live scheduler registered on `project.db`.
+fn is_alone(h: *Host, project: *const Project) bool {
+    if (h.bell == null) return true;
+    const liveness: db_module.Liveness = .{ .context = &h.io, .alive_fn = process_alive };
+    return db_module.bell_alone(
+        project.db,
+        requests.SCHEDULER_BELL,
+        own_pid(),
+        liveness,
+    ) catch true;
+}
+
+/// Whether a `request` row's `sender` or `run` belongs to this host's sessions or subagents.
+fn owns_request_sender(context: *const anyopaque, sender: []const u8, run: []const u8) bool {
+    const project: *const Project = @ptrCast(@alignCast(context));
+    const h = project.h;
+    const session_id = std.mem.cutPrefix(u8, sender, "sup:") orelse
+        std.mem.cutPrefix(u8, sender, "session:") orelse
+        sender;
+    for (h.runners) |entry| {
+        if (entry.state == .free) continue;
+        if (entry.project != project.index) continue;
+        if (std.mem.eql(u8, entry.session, session_id)) return true;
+    }
+    for (project.scheduler.actor.entries.items) |entry| {
+        if (entry.gone) continue;
+        if (std.mem.eql(u8, entry.run.id, sender)) return true;
+        if (run.len > 0 and std.mem.eql(u8, entry.run.id, run)) return true;
+    }
+    return false;
+}
+
 /// Answers the open requests and wakes the runs whose mail came. A request may decide a
 /// cleanup: the trees are checked again at once.
 fn serve(project: *Project) void {
+    const owner_filter: ?db_module.RequestOwnerFilter = if (is_alone(project.h, project))
+        null
+    else
+        .{ .context = project, .owns_fn = owns_request_sender };
     const served = requests.serve_with(&project.scheduler, .{
         .context = project,
         .begin = begin_delete,
         .folders = folders_of(project),
         .peer = host_peer.handle_request,
+        .owner_filter = owner_filter,
     }) catch |err| none: {
         std.log.warn("subagents: the requests were not served: {t}", .{err});
         break :none 0;

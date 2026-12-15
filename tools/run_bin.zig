@@ -161,13 +161,24 @@ pub fn main(init: std.process.Init) !u8 {
             },
             else => {},
         };
-        if (try host_socket_path(arena, init.environ_map)) |sock| {
-            if (stop_host_at_socket(io, sock)) {
-                write_stderr(io, "run_bin: stopped running ymir-server host to launch new build\n");
+        var want_shared = false;
+        if (init.environ_map.get("YMIR_HOST_MODE")) |mode| {
+            if (std.mem.eql(u8, mode, "shared")) want_shared = true;
+        }
+        for (selection.forwarded) |arg| {
+            if (std.mem.eql(u8, arg, "--shared-host")) want_shared = true;
+        }
+        if (want_shared) {
+            if (try host_socket_path(arena, init.environ_map)) |sock| {
+                if (stop_host_at_socket(io, sock)) {
+                    write_stderr(
+                        io,
+                        "run_bin: stopped running shared ymir-server host to launch new build\n",
+                    );
+                }
             }
         }
     }
-
     const argv = try arena.alloc([]const u8, 1 + selection.forwarded.len);
     argv[0] = exe_path;
     @memcpy(argv[1..], selection.forwarded);

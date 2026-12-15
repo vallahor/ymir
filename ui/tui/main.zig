@@ -234,25 +234,47 @@ fn app_screen(init: std.process.Init, launch: tui.cli.TuiLaunch) !u8 {
     var child_env = try tui.renderer.child_env_without_resume_token(gpa, init.environ_map);
     defer child_env.deinit();
 
+    var owned_host: ?discover.Host = null;
+    defer if (owned_host) |*owned| {
+        _ = owned.stop(io) catch {};
+    };
     var client: Client = try .init(gpa, io, .{ .name = "ymir" });
     defer client.deinit();
     var diagnostics: discover.StartDiagnostics = .{};
-    _ = discover.connect_or_start(&client, io, socket_path, .{
-        .environ_map = &child_env,
-        .server_path = server_path,
-        .args = &.{ "--exit-when-empty", "--project", cwd },
-        .diagnostics = &diagnostics,
-    }) catch |err| {
-        const detail = diagnostics.tail();
-        if (detail.len > 0) {
-            return fail(err_out, "ymir: {s}\n", .{detail});
-        }
-        return fail(
-            err_out,
-            "ymir: cannot connect to host at {s}: {t}\n",
-            .{ socket_path, err },
-        );
-    };
+    const host_mode: discover.HostMode = if (launch.shared_host)
+        .shared
+    else
+        discover.host_mode_from_env(init.environ_map);
+    switch (host_mode) {
+        .ephemeral => {
+            owned_host = discover.start_ephemeral_host(&client, io, .{
+                .environ_map = &child_env,
+                .server_path = server_path,
+                .args = &.{ "--project", cwd },
+                .diagnostics = &diagnostics,
+            }) catch |err| {
+                const detail = diagnostics.tail();
+                if (detail.len > 0) return fail(err_out, "ymir: {s}\n", .{detail});
+                return fail(err_out, "ymir: cannot start ephemeral host: {t}\n", .{err});
+            };
+        },
+        .shared => {
+            _ = discover.connect_or_start(&client, io, socket_path, .{
+                .environ_map = &child_env,
+                .server_path = server_path,
+                .args = &.{ "--exit-when-empty", "--project", cwd },
+                .diagnostics = &diagnostics,
+            }) catch |err| {
+                const detail = diagnostics.tail();
+                if (detail.len > 0) return fail(err_out, "ymir: {s}\n", .{detail});
+                return fail(
+                    err_out,
+                    "ymir: cannot connect to host at {s}: {t}\n",
+                    .{ socket_path, err },
+                );
+            };
+        },
+    }
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const hello = try client.handshake(arena_state.allocator());

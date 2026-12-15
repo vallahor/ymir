@@ -3302,6 +3302,67 @@ test "host: a second host for the same state folder stops before it listens; the
     var lock = try session_module.lock.WriterLock.acquire_file(gpa, lock_path);
     lock.release();
 }
+
+test "host: ephemeral host runs while global state lock is held and cleans up its folder on stop" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base_suffix = std.mem.readInt(u32, &random, .little);
+    const base = try std.mem.print(&base_buffer, "/tmp/ye_{x:0>8}", .{base_suffix});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const state = try paths.real_path(gpa, io, base);
+    defer gpa.free(state);
+    const shared_dir = try paths.join(gpa, .native, &.{ state, "run", "host" });
+    defer gpa.free(shared_dir);
+    try std.Io.Dir.cwd().createDirPath(io, shared_dir);
+    const shared_lock_path = try paths.join(gpa, .native, &.{ shared_dir, host.STATE_LOCK_FILE });
+    defer gpa.free(shared_lock_path);
+    var shared_lock = try session_module.lock.WriterLock.acquire_file(gpa, shared_lock_path);
+    defer shared_lock.release();
+
+    const eph_listen = try paths.join(gpa, .native, &.{ state, "run", "h", "e1" });
+    defer gpa.free(eph_listen);
+    const eph_records = try paths.join(gpa, .native, &.{ eph_listen, "procs" });
+    defer gpa.free(eph_records);
+    const eph_socket = try paths.join(gpa, .native, &.{ eph_listen, host.SOCKET_FILE });
+    defer gpa.free(eph_socket);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = eph_listen,
+        .scope = .ephemeral,
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .state_root = state,
+        .records_dir = eph_records,
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    try ready.wait(io);
+    _ = try std.Io.Dir.cwd().statFile(io, eph_socket, .{});
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, eph_socket, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, eph_listen, .{}));
+}
 test "host subagents: recover before a connection when the crash record names the root" {
     try subagent_recovery(true);
 }

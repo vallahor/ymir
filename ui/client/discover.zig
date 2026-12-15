@@ -21,8 +21,24 @@ pub const LINES_MAX: u32 = 256;
 pub const HOST_ARGS_MAX: u32 = 16;
 pub const SERVER_NAME = if (builtin.os.tag == .windows) "ymir-server.exe" else "ymir-server";
 pub const STATE_ENV = "YMIR_STATE_DIR";
+pub const HOST_MODE_ENV = "YMIR_HOST_MODE";
 /// The longest real path of a project root that `project_of` resolves.
 const ROOT_BYTES_MAX = 4096;
+
+/// Closed set of client-to-host connection topologies.
+pub const HostMode = enum {
+    /// Private per-instance host (`--ephemeral --exit-with-parent`), isolated socket, zero collisions.
+    ephemeral,
+    /// Shared daemon at `STATE/run/host/server.sock`.
+    shared,
+};
+
+/// Resolves the host mode from `YMIR_HOST_MODE`: `"shared"` selects `.shared`, unset or
+/// `"ephemeral"` selects `.ephemeral` (the default).
+pub fn host_mode_from_env(environ_map: *const std.process.Environ.Map) HostMode {
+    const raw = environ_map.get(HOST_MODE_ENV) orelse return .ephemeral;
+    return std.meta.stringToEnum(HostMode, raw) orelse .ephemeral;
+}
 
 pub const WaitLineError = error{ Timeout, Closed, LineTooLong, TooManyLines, ConcurrencyUnavailable, Canceled };
 
@@ -548,6 +564,25 @@ pub fn connect_or_start(client: *Client, io: Io, socket_path: []const u8, option
     return host;
 }
 
+/// Starts a private per-instance ephemeral host (`--ephemeral --exit-with-parent`), connects
+/// `client` to its reported socket, and returns the owned `Host` handle.
+pub fn start_ephemeral_host(
+    client: *Client,
+    io: Io,
+    options: StartOptions,
+) (StartError || client_module.ConnectError)!Host {
+    if (options.args.len + 1 > HOST_ARGS_MAX) return error.TooManyArgs;
+    var args_buf: [HOST_ARGS_MAX][]const u8 = undefined;
+    args_buf[0] = "--ephemeral";
+    @memcpy(args_buf[1..][0..options.args.len], options.args);
+    var opts = options;
+    opts.args = args_buf[0 .. options.args.len + 1];
+    opts.exit_with_parent = true;
+    var host = try start_host(io, opts);
+    errdefer _ = host.stop(io) catch {};
+    try client.connect(host.socket_path());
+    return host;
+}
 /// Reads lines from `file` until one starts with `prefix`; returns the rest of that line,
 /// in `buffer`.
 pub fn wait_line(io: Io, file: Io.File, prefix: []const u8, buffer: []u8, deadline: Io.Timeout) WaitLineError![]const u8 {
@@ -632,6 +667,18 @@ test "discover: a missing server names its file in the diagnostics" {
     const format = "ymir-server not found next to ymir ({s})";
     const expected = try std.mem.print(&expected_buffer, format, .{path});
     try std.testing.expectEqualStrings(expected, diagnostics.tail());
+}
+
+test "discover: host_mode_from_env defaults to ephemeral and honors shared" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(HostMode.ephemeral, host_mode_from_env(&env));
+    try env.put(HOST_MODE_ENV, "shared");
+    try std.testing.expectEqual(HostMode.shared, host_mode_from_env(&env));
+    try env.put(HOST_MODE_ENV, "ephemeral");
+    try std.testing.expectEqual(HostMode.ephemeral, host_mode_from_env(&env));
+    try env.put(HOST_MODE_ENV, "unknown");
+    try std.testing.expectEqual(HostMode.ephemeral, host_mode_from_env(&env));
 }
 
 test "discover: a missing folder, a file and a folder" {

@@ -111,14 +111,15 @@ const Tui = struct {
             ymir_client.fixture.HARNESS_ENV,
             ymir_client.fixture.self_pid(),
         }, 0);
-        var envp: [15:null]?[*:0]const u8 = @splat(null);
+        var envp: [16:null]?[*:0]const u8 = @splat(null);
         envp[0] = home.ptr;
         envp[1] = state.ptr;
         envp[2] = tmp.ptr;
         envp[3] = harness.ptr;
         envp[4] = "PATH=/usr/bin:/bin";
         envp[5] = "TERM=xterm-256color";
-        for (extra_env, 0..) |entry, idx| envp[6 + idx] = entry.ptr;
+        envp[6] = "YMIR_HOST_MODE=shared";
+        for (extra_env, 0..) |entry, idx| envp[7 + idx] = entry.ptr;
         const terminal = pty.path();
         const pid = c.fork();
         if (pid < 0) return error.ForkFailed;

@@ -557,8 +557,10 @@ test "oneshot: ymir-tui -p - reads the prompt on stdin, finds the host of its st
     defer environ_map.deinit();
     var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const socket = try ymir_client.discover.default_socket_path(&socket_buffer, &environ_map);
+    const shared_env = [_]safe_root.EnvPair{.{ .name = "YMIR_HOST_MODE", .value = "shared" }};
     var checked_cfg = env_cfg;
     checked_cfg.extra_paths = &.{socket};
+    checked_cfg.extra_env = &shared_env;
     var child = try safe_root.spawn_isolated(gpa, io, checked_cfg, .{
         .argv = &.{ tui_buffer[0..tui_len], "-p", "-" },
         .cwd = .{ .path = fixture.project() },
@@ -674,12 +676,14 @@ fn expect_start_folder(case: FolderCase) !void {
     });
     const safe_root = ymir_client.fixture.safe_root;
     const args: []const []const u8 = &.{ fixture.server_path(), "-p", "hello", "." };
+    const shared_env = [_]safe_root.EnvPair{.{ .name = "YMIR_HOST_MODE", .value = "shared" }};
     const result = try safe_root.run_isolated(arena, io, .{
         .root = fixture.root(),
         .home = try std.fs.path.join(arena, &.{ fixture.root(), "h" }),
         .tmp = fixture.root(),
         .state_dir = fixture.state_dir(),
         .project = project,
+        .extra_env = &shared_env,
     }, .{
         .argv = if (case == .explicit) args else args[0..3],
         .cwd = .{ .path = sub },
@@ -875,11 +879,11 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
         ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     );
     const fast_extra = [_]safe_root.EnvPair{
+        .{ .name = "YMIR_HOST_MODE", .value = "shared" },
         .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
         .{ .name = "YMIR_MODEL", .value = "fake/m" },
         .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = fast_url },
     };
-
     // 1) Normal cold exit: host started by -p must not stay alive.
     const cold_ok = try arena.print("{s}/c_ok", .{fixture.root()});
     const cold_ok_sock = try arena.print("{s}/run/host/server.sock", .{cold_ok});
@@ -943,11 +947,11 @@ test "oneshot: cold host stops on exit, SIGINT, SIGTERM, SIGKILL; warm host stay
         ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     );
     const slow_extra = [_]safe_root.EnvPair{
+        .{ .name = "YMIR_HOST_MODE", .value = "shared" },
         .{ .name = "YMIR_PROVIDER_FAKE_MODELS", .value = "m" },
         .{ .name = "YMIR_MODEL", .value = "fake/m" },
         .{ .name = "YMIR_PROVIDER_FAKE_URL", .value = slow_url },
     };
-
     for ([_]std.posix.SIG{ .INT, .TERM, .KILL }, 0..) |sig, index| {
         const cold_sig = try arena.print("{s}/c_s{d}", .{ fixture.root(), index });
         const cold_sock = try arena.print("{s}/run/host/server.sock", .{cold_sig});
@@ -1200,9 +1204,10 @@ fn spawn_ymir_binary(
     defer environ_map.deinit();
     var sock_buf: [PATH_BYTES_MAX]u8 = undefined;
     const socket = try ymir_client.discover.default_socket_path(&sock_buf, &environ_map);
+    const shared_env = [_]safe_root.EnvPair{.{ .name = "YMIR_HOST_MODE", .value = "shared" }};
     var checked_cfg = env_cfg;
     checked_cfg.extra_paths = &.{socket};
-
+    checked_cfg.extra_env = &shared_env;
     const argv = try arena.alloc([]const u8, 1 + extra_args.len);
     argv[0] = bin_path;
     @memcpy(argv[1..], extra_args);

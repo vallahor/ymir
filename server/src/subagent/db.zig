@@ -1168,35 +1168,70 @@ pub fn request_row_post(db: Db, row: RequestRow, now_ms: i64) Error!void {
     _ = try statement.step();
 }
 
+/// Optional ownership filter used when multiple live hosts share one project.db.
+/// Only request rows whose sender or run belongs to the calling host are claimed and deleted.
+pub const RequestOwnerFilter = struct {
+    context: *const anyopaque,
+    owns_fn: *const fn (context: *const anyopaque, sender: []const u8, run: []const u8) bool,
+};
+
 /// Takes the `request` rows in order, at most `limit`, and deletes them in the same
 /// transaction: a row is served once.
 pub fn request_rows_take(db: Db, arena: std.mem.Allocator, limit: u32) Error![]RequestRow {
+    return request_rows_take_owned(db, arena, limit, null);
+}
+
+/// Takes up to `limit` `request` rows matching `owner_filter` (or all rows when null) and deletes
+/// only the claimed rows inside the same transaction so other live hosts keep their own rows.
+pub fn request_rows_take_owned(
+    db: Db,
+    arena: std.mem.Allocator,
+    limit: u32,
+    owner_filter: ?RequestOwnerFilter,
+) Error![]RequestRow {
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
     var rows: std.ArrayList(RequestRow) = .empty;
+    const max_rows = @min(limit, ROWS_MAX);
     {
         var statement = try db.prepare(
             "SELECT seq, op, sender, run, body, reply FROM request ORDER BY seq LIMIT ?1",
         );
         defer statement.finalize();
-        try statement.bind_int(1, @min(limit, ROWS_MAX));
+        try statement.bind_int(1, if (owner_filter != null) ROWS_MAX else max_rows);
         while (try statement.step()) {
+            const sender = statement.column_text(2);
+            const run = statement.column_text(3);
+            if (owner_filter) |filter| {
+                if (!filter.owns_fn(filter.context, sender, run)) continue;
+            }
             try rows.append(arena, .{
                 .seq = statement.column_int(0),
                 .op = try arena.dupe(u8, statement.column_text(1)),
-                .sender = try arena.dupe(u8, statement.column_text(2)),
-                .run = try arena.dupe(u8, statement.column_text(3)),
+                .sender = try arena.dupe(u8, sender),
+                .run = try arena.dupe(u8, run),
                 .body = try arena.dupe(u8, statement.column_text(4)),
                 .reply = try arena.dupe(u8, statement.column_text(5)),
             });
+            if (rows.items.len >= max_rows) break;
         }
     }
     if (rows.items.len > 0) {
-        var statement = try db.prepare("DELETE FROM request WHERE seq <= ?1");
-        defer statement.finalize();
-        try statement.bind_int(1, rows.items[rows.items.len - 1].seq);
-        _ = try statement.step();
+        if (owner_filter == null) {
+            var statement = try db.prepare("DELETE FROM request WHERE seq <= ?1");
+            defer statement.finalize();
+            try statement.bind_int(1, rows.items[rows.items.len - 1].seq);
+            _ = try statement.step();
+        } else {
+            var statement = try db.prepare("DELETE FROM request WHERE seq = ?1");
+            defer statement.finalize();
+            for (rows.items) |row| {
+                statement.reset();
+                try statement.bind_int(1, row.seq);
+                _ = try statement.step();
+            }
+        }
     }
     try db.commit();
     committed = true;
@@ -2889,4 +2924,56 @@ test "subagents db: run_load_children filters by parent and orders by created th
     try testing.expectEqual(@as(usize, 2), rows.len);
     try testing.expectEqualStrings("yw_00000000000000b1", rows[0].id);
     try testing.expectEqualStrings("yw_00000000000000b2", rows[1].id);
+}
+
+test "subagents db: request_rows_take_owned claims only matching host senders" {
+    var t: TestDb = try .init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try request_row_post(t.db, .{
+        .seq = 0,
+        .op = "control",
+        .sender = "sup:s_host_a",
+        .run = "",
+        .body = "{\"op\":\"start\"}",
+        .reply = "",
+    }, 1);
+    try request_row_post(t.db, .{
+        .seq = 0,
+        .op = "control",
+        .sender = "sup:s_host_b",
+        .run = "",
+        .body = "{\"op\":\"start\"}",
+        .reply = "",
+    }, 2);
+    try request_row_post(t.db, .{
+        .seq = 0,
+        .op = "control",
+        .sender = "sup:s_host_a",
+        .run = "",
+        .body = "{\"op\":\"cancel\"}",
+        .reply = "",
+    }, 3);
+    const Filter = struct {
+        target: []const u8,
+        fn owns(ctx: *const anyopaque, sender: []const u8, _: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return std.mem.eql(u8, sender, self.target);
+        }
+    };
+    const host_b: Filter = .{ .target = "sup:s_host_b" };
+    const b_rows = try request_rows_take_owned(t.db, arena, 16, .{
+        .context = &host_b,
+        .owns_fn = Filter.owns,
+    });
+    try testing.expectEqual(@as(usize, 1), b_rows.len);
+    try testing.expectEqualStrings("sup:s_host_b", b_rows[0].sender);
+
+    // Host A's two rows remain intact in order.
+    const remaining = try request_rows_take(t.db, arena, 16);
+    try testing.expectEqual(@as(usize, 2), remaining.len);
+    try testing.expectEqualStrings("sup:s_host_a", remaining[0].sender);
+    try testing.expectEqualStrings("sup:s_host_a", remaining[1].sender);
 }

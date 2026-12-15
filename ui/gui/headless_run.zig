@@ -4061,7 +4061,8 @@ const Runner = struct {
     }
 };
 
-/// Connects to the host of `folder` (started when none listens) and returns its project id.
+/// Connects to the host of `folder` (private ephemeral host by default, or shared daemon when
+/// `YMIR_HOST_MODE=shared`) and returns its project id (plus any owned ephemeral host handle).
 fn connect_real(
     client: *Client,
     io: std.Io,
@@ -4071,18 +4072,31 @@ fn connect_real(
     project_buffer: *[PROJECT_ID_BYTES_MAX]u8,
     build_buffer: *[BUILD_ID_BYTES_MAX]u8,
     build_len: *u8,
+    owned_host: *?discover.Host,
 ) !link.Project {
-    var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
-    const socket_path = try discover.default_socket_path(&socket_buffer, environ_map);
     var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const folder_len = try std.Io.Dir.cwd().realPathFile(io, folder, &folder_buffer);
     const project_folder = folder_buffer[0..folder_len];
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = try discover.server_next_to_self(io, &server_buffer);
-    _ = try discover.connect_or_start(client, io, socket_path, .{
-        .server_path = server_path,
-        .args = &.{ "--exit-when-empty", "--project", project_folder },
-    });
+    switch (discover.host_mode_from_env(environ_map)) {
+        .ephemeral => {
+            owned_host.* = try discover.start_ephemeral_host(client, io, .{
+                .server_path = server_path,
+                .args = &.{ "--project", project_folder },
+                .environ_map = environ_map,
+            });
+        },
+        .shared => {
+            var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
+            const socket_path = try discover.default_socket_path(&socket_buffer, environ_map);
+            _ = try discover.connect_or_start(client, io, socket_path, .{
+                .server_path = server_path,
+                .args = &.{ "--exit-when-empty", "--project", project_folder },
+                .environ_map = environ_map,
+            });
+        },
+    }
     const hello = try client.handshake(arena);
     const host = hello.host orelse return error.NotAHost;
     const build = hello.server_info.build;
@@ -4292,6 +4306,11 @@ pub fn run(
     var client_live = false;
     defer if (client_live) client.deinit();
     var project_buffer: [PROJECT_ID_BYTES_MAX]u8 = undefined;
+    var files_owned_host: ?discover.Host = null;
+    defer if (files_owned_host) |*owned| {
+        if (client_live) client.close();
+        _ = owned.stop(io) catch {};
+    };
     var files_session: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined;
     if (options.fixture) |path| {
         if (options.real) {
@@ -4320,7 +4339,15 @@ pub fn run(
             std.log.warn("No host state folder: {t}", .{err});
             break :root null;
         };
-        real_connection = try .init(gpa, io, root, project_root, options.startup);
+        const host_mode = discover.host_mode_from_env(options.environ_map);
+        real_connection = try .init_with_mode(
+            gpa,
+            io,
+            if (host_mode == .shared) .shared_host else .ephemeral_host,
+            root,
+            project_root,
+            options.startup,
+        );
         runner.real = &real_connection;
     } else {
         if (fixture_files) {
@@ -4338,6 +4365,7 @@ pub fn run(
                 &project_buffer,
                 &build,
                 &build_len,
+                &files_owned_host,
             );
             // The fixture's chat is scripted, but its project files use a private host.
             const created = try client.call(arena, .@"session/create", .{ .project = project.id });
