@@ -1854,7 +1854,8 @@ test "data helpers: count_by, take, sum, stats, first, index_by, values, and 1-a
         \\print(join(map(top, function(x) return x.key .. "=" .. x.count end), ","))
         \\local cb2 = count_by({"x", "y", "x"})
         \\print(join(map(cb2, function(x) return x.key .. ":" .. x.count end), ","))
-        \\print(count_by({"x", "y", "x"}, 1)[1].key .. ":" .. count_by({"x", "y", "x"}, "", 1)[1].count)
+        \\local c1, c2 = count_by({"x", "y", "x"}, 1)[1], count_by({"x", "y", "x"}, "", 1)[1]
+        \\print(c1.key .. ":" .. c2.count)
         \\print(join(map(take(rows, 2), "id"), ","))
         \\print(join(map(take(rows, 2, 3), "id"), ","))
         \\print(join(map(take(rows, -2), "id"), ","))
