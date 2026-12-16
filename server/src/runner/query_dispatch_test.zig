@@ -902,7 +902,7 @@ test "query dispatch: ContextBudget tier scaling (compact vs huge)" {
     try json_buf.writer.writeByte('}');
     try write_file(fx.tmp.dir, "config/many.json", json_buf.written());
 
-    // Compact tier (32K): default_rows=20, inline_bytes=8192, body_bytes_max=2048.
+    // Compact tier (32K): default_rows=30, inline_bytes=10240, body_bytes_max=3072.
     {
         const guard = context_budget.WindowGuard.enter(32_768);
         defer guard.exit();
@@ -913,17 +913,17 @@ test "query dispatch: ContextBudget tier scaling (compact vs huge)" {
         );
         try testing.expect(!sql_compact.failed);
         const sql_c_json = try parse_json(arena, sql_compact.details_json);
-        try testing.expectEqual(@as(usize, 20), sql_c_json.object.get("rows").?.array.items.len);
-        try testing.expect(sql_compact.text.len <= 8 * 1024);
+        try testing.expectEqual(@as(usize, 30), sql_c_json.object.get("rows").?.array.items.len);
+        try testing.expect(sql_compact.text.len <= 10 * 1024);
 
         const body_compact = try fx.coord.query(
             arena,
             "{\"db\":\"app.db\",\"from\":\"notes\",\"where\":{\"id\":999}}",
         );
         try testing.expect(!body_compact.failed);
-        try testing.expect(body_compact.text.len <= 8 * 1024);
-        // Rendered body is clipped to <= 2048 bytes while structured row retains full 3500 bytes.
-        try testing.expect(body_compact.text.len < 2400);
+        try testing.expect(body_compact.text.len <= 10 * 1024);
+        // Rendered body is clipped to <= 3072 bytes while structured row retains full 3500 bytes.
+        try testing.expect(body_compact.text.len < 3500);
         const body_c_json = try parse_json(arena, body_compact.details_json);
         try testing.expectEqual(
             @as(usize, 3500),
@@ -936,11 +936,11 @@ test "query dispatch: ContextBudget tier scaling (compact vs huge)" {
         );
         try testing.expect(!file_compact.failed);
         const file_c_json = try parse_json(arena, file_compact.details_json);
-        try testing.expectEqual(@as(usize, 20), file_c_json.object.get("rows").?.array.items.len);
-        try testing.expect(file_compact.text.len <= 8 * 1024);
+        try testing.expectEqual(@as(usize, 30), file_c_json.object.get("rows").?.array.items.len);
+        try testing.expect(file_compact.text.len <= 10 * 1024);
     }
 
-    // Huge tier (1M): query_default_rows=120, query_inline_bytes=32768, query_body_bytes_max=12288.
+    // Huge tier (1M): query_default_rows=150, query_inline_bytes=40960, query_body_bytes_max=16384.
     {
         const guard = context_budget.WindowGuard.enter(1_048_576);
         defer guard.exit();
@@ -1321,7 +1321,7 @@ test "query dispatch: virtual has_more right at query_inline_bytes preserves con
     defer fx.deinit();
     const arena = fx.arena_state.allocator();
 
-    // Create a JSON file large enough to hit `.compact` query_inline_bytes (8192 bytes)
+    // Create a JSON file large enough to hit `.compact` query_inline_bytes (10240 bytes)
     // with more rows available (`has_more = true`).
     var buf: std.Io.Writer.Allocating = .init(arena);
     try buf.writer.writeAll("{");
@@ -1344,7 +1344,7 @@ test "query dispatch: virtual has_more right at query_inline_bytes preserves con
     try testing.expect(!res.failed);
     const qid = try extract_qid(arena, res.details_json);
     const want_cont = try std.fmt.allocPrint(arena, "continue=\"{s}\"", .{qid});
-    try testing.expect(res.text.len <= 8 * 1024);
+    try testing.expect(res.text.len <= 10 * 1024);
     try testing.expect(std.mem.find(u8, res.text, want_cont) != null);
 }
 

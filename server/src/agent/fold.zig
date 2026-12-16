@@ -39,6 +39,63 @@ pub fn trigger(window: u64, at: u64) u64 {
     return if (limit == 0) at else @min(at, limit);
 }
 
+/// When a threshold fold runs. `.before_turn` (the default) folds as soon as the context passes
+/// the trigger; `.deliver_first` (Option C, an A/B candidate per Decision 415) first delivers a
+/// newest tool result to the model while the hard limit still has room, and folds after.
+pub const FoldPolicy = enum(u8) { before_turn, deliver_first };
+
+/// The environment variable that selects a `FoldPolicy` at the runner edge.
+pub const POLICY_ENV = "YMIR_FOLD_POLICY";
+
+/// Why a threshold check folds now.
+pub const FoldTriggerReason = enum(u8) { threshold_reached, deferred_due, hard_limit_imminent };
+
+/// The outcome of one threshold check.
+pub const ThresholdDecision = union(enum) {
+    below_threshold,
+    fold_now: FoldTriggerReason,
+    defer_deliver_first: struct { hard_headroom_tokens: u64 },
+};
+
+/// Decodes a policy name at the edge; null for an unknown name.
+pub fn parse_policy(raw: []const u8) ?FoldPolicy {
+    return std.meta.stringToEnum(FoldPolicy, std.mem.trim(u8, raw, " \t"));
+}
+
+/// Tokens left before the hard limit (`window` less the output reserve); 0 for an unknown
+/// window. A zero `output_reserve` takes `RESERVE_TOKENS_MIN`.
+pub fn hard_headroom(window: u64, ctx_tokens: u64, output_reserve: u64) u64 {
+    if (window == 0) return 0;
+    const reserve = if (output_reserve > 0) output_reserve else RESERVE_TOKENS_MIN;
+    const hard_limit = window -| reserve;
+    return hard_limit -| ctx_tokens;
+}
+
+/// Decides whether a threshold check folds now, waits, or defers one turn under `policy`.
+pub fn decide_threshold(
+    policy: FoldPolicy,
+    window: u64,
+    threshold: u64,
+    ctx_tokens: u64,
+    output_reserve: u64,
+    newest_is_tool_result: bool,
+    already_deferred: bool,
+) ThresholdDecision {
+    if (already_deferred) return .{ .fold_now = .deferred_due };
+    if (threshold == 0 or ctx_tokens <= threshold) return .below_threshold;
+    switch (policy) {
+        .before_turn => return .{ .fold_now = .threshold_reached },
+        .deliver_first => {
+            if (!newest_is_tool_result) return .{ .fold_now = .threshold_reached };
+            const headroom = hard_headroom(window, ctx_tokens, output_reserve);
+            if (headroom > 0) {
+                return .{ .defer_deliver_first = .{ .hard_headroom_tokens = headroom } };
+            }
+            return .{ .fold_now = .hard_limit_imminent };
+        },
+    }
+}
+
 /// Proactive background pre-fold starts at 65% of the active compaction threshold.
 pub const PREFOLD_RATIO_NUM: u64 = 65;
 pub const PREFOLD_RATIO_DEN: u64 = 100;
@@ -1907,4 +1964,51 @@ test {
     _ = @import("fold_outline.zig");
     _ = @import("fold_regions.zig");
     _ = @import("fold_scout.zig");
+}
+
+test "fold policy: before_turn folds now; deliver_first defers one tool result" {
+    try testing.expectEqual(FoldPolicy.before_turn, parse_policy("before_turn").?);
+    try testing.expectEqual(FoldPolicy.deliver_first, parse_policy("deliver_first").?);
+    try testing.expectEqual(@as(?FoldPolicy, null), parse_policy("option_c"));
+
+    try testing.expectEqual(@as(u64, 0), hard_headroom(0, 10, 0));
+    try testing.expectEqual(@as(u64, 184_000), hard_headroom(200_000, 0, 0));
+    try testing.expectEqual(@as(u64, 10_000), hard_headroom(200_000, 160_000, 30_000));
+    try testing.expectEqual(@as(u64, 0), hard_headroom(200_000, 190_000, 0));
+
+    const below = decide_threshold(.deliver_first, 200_000, 170_000, 100_000, 0, true, false);
+    try testing.expectEqual(ThresholdDecision.below_threshold, below);
+    const no_trigger = decide_threshold(.before_turn, 0, 0, 100_000, 0, false, false);
+    try testing.expectEqual(ThresholdDecision.below_threshold, no_trigger);
+
+    const before = decide_threshold(.before_turn, 200_000, 170_000, 175_000, 0, true, false);
+    try testing.expectEqual(ThresholdDecision{ .fold_now = .threshold_reached }, before);
+
+    const deferred = decide_threshold(.deliver_first, 200_000, 170_000, 175_000, 0, true, false);
+    try testing.expectEqual(
+        ThresholdDecision{ .defer_deliver_first = .{ .hard_headroom_tokens = 9_000 } },
+        deferred,
+    );
+    const due = decide_threshold(.deliver_first, 200_000, 170_000, 175_000, 0, true, true);
+    try testing.expectEqual(ThresholdDecision{ .fold_now = .deferred_due }, due);
+    const text_turn = decide_threshold(.deliver_first, 200_000, 170_000, 175_000, 0, false, false);
+    try testing.expectEqual(ThresholdDecision{ .fold_now = .threshold_reached }, text_turn);
+    const full = decide_threshold(.deliver_first, 200_000, 170_000, 190_000, 0, true, false);
+    try testing.expectEqual(ThresholdDecision{ .fold_now = .hard_limit_imminent }, full);
+}
+
+test "fold trigger: the context_budget mirror gives fold.trigger for every known window" {
+    const context_budget = @import("../codemode/context_budget.zig");
+    const windows = [_]u64{ 1, 1_000, 32_768, 128_000, 200_000, 272_000, 400_000, 1_048_576 };
+    const ats = [_]u64{ 0, 12, 50_000, 170_000, 900_000 };
+    for (windows) |window| {
+        for (ats) |at| {
+            const mirror = context_budget.fold_trigger_tokens(window, at);
+            try testing.expectEqual(trigger(window, at), mirror);
+        }
+    }
+    // An unknown window: the fold has no trigger; the budget assumes the configured or default one.
+    try testing.expectEqual(@as(u64, 0), trigger(0, 0));
+    try testing.expectEqual(AT_DEFAULT_MAX, context_budget.fold_trigger_tokens(0, 0));
+    try testing.expectEqual(@as(u64, 50_000), context_budget.fold_trigger_tokens(0, 50_000));
 }

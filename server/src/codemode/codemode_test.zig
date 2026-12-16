@@ -6329,10 +6329,29 @@ test "codemode trim: context_window scales inline budgets and separates raw bash
     try testing.expect(std.mem.find(u8, huge_raw.cut.json, "raw output truncated") != null);
     try testing.expect(std.mem.find(u8, huge_raw.cut.json, "remaining)") != null);
     try testing.expect(std.mem.find(u8, huge_raw.cut.json, "/spill/raw.txt") != null);
+    // Raw output keeps whole lines from the head and the tail around one omission marker.
+    const line = "build step output line 0123456789abcdef0123456789abcdef";
+    const marker_at = std.mem.find(u8, huge_raw.cut.json, "\n... [omitted ").?;
+    try testing.expect(std.mem.startsWith(u8, huge_raw.cut.json, line));
+    try testing.expect(std.mem.endsWith(u8, huge_raw.cut.json[0..marker_at], line));
+    const after_marker = huge_raw.cut.json[marker_at + 1 ..];
+    const tail_at = std.mem.findScalar(u8, after_marker, '\n').? + 1;
+    try testing.expect(std.mem.startsWith(u8, after_marker[tail_at..], line ++ "\n"));
+    try testing.expect(std.mem.find(u8, huge_raw.cut.json, "lines={1, 80}") != null);
+    try testing.expect(std.mem.find(u8, huge_raw.cut.json, "{match=\"...\"}") != null);
+    try testing.expect(std.mem.find(u8, huge_raw.cut.json, "limit=") == null);
 
     const compact_code = try trim.fit_for_window(arena, lines.items, 32_768, .code, "");
     try testing.expect(compact_code == .cut);
     try testing.expect(compact_code.cut.json.len <= compact_budget.inline_code_bytes);
+    // Code output keeps whole lines from the head only.
+    const notice_at = std.mem.find(u8, compact_code.cut.json, "\n... [output truncated").?;
+    try testing.expect(std.mem.endsWith(u8, compact_code.cut.json[0..notice_at], line));
+    try testing.expect(std.mem.find(u8, compact_code.cut.json, "[omitted ") == null);
+    // A line break anywhere in the room wins over a cut inside a line.
+    const xs: [100]u8 = @splat('x');
+    try testing.expectEqualStrings("ab", trim.line_prefix("ab\n" ++ xs, 50));
+    try testing.expectEqualStrings(xs[0..50], trim.line_prefix(&xs, 50));
 
     // JSON array over compact `.code` budget keeps whole items in valid JSON.
     var arr: std.ArrayList(u8) = .empty;

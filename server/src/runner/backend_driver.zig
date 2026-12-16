@@ -762,6 +762,8 @@ catalog_busy: std.atomic.Value(bool) = .init(false),
 /// Discovery of the refresh, apart from the child thread's cache; under `catalog_probe_mu`.
 catalog_probe_mu: std.Io.Mutex = .init,
 catalog_discovery: ?descriptor.DiscoveryCache = null,
+/// The inline budget policy (`YMIR_BUDGET_POLICY` in the runner environment; default `.tier`).
+budget_policy: codemode_module.BudgetPolicy = .tier,
 
 pub fn init(
     gpa: Allocator,
@@ -778,6 +780,7 @@ pub fn init(
         .clock = clock,
         .desc = desc,
         .config = config,
+        .budget_policy = budget_policy_of(config.runner_env),
         .usage_nonce = std.mem.readInt(u64, &nonce_bytes, .little),
         // The probe results go with the model catalogs: the next runner does not run them.
         .discovery = .{ .gpa = gpa, .store_dir = config.catalogs_dir },
@@ -2584,13 +2587,43 @@ fn effective_context_window(self: *BackendDriver) u64 {
     return self.desc.window_default;
 }
 
+/// The budget policy that `YMIR_BUDGET_POLICY` names in `runner_env` (`KEY=value` entries);
+/// `.tier` when it is not set or names no policy.
+fn budget_policy_of(runner_env: []const []const u8) codemode_module.BudgetPolicy {
+    const key = codemode_module.context_budget.POLICY_ENV ++ "=";
+    for (runner_env) |entry| {
+        if (!std.mem.startsWith(u8, entry, key)) continue;
+        return codemode_module.context_budget.parse_policy(entry[key.len..]) orelse .tier;
+    }
+    return .tier;
+}
+
+/// The inputs of the codemode inline budget: the window, the fold trigger, the context used,
+/// the transport ceiling, and the policy.
+fn budget_inputs(self: *BackendDriver) codemode_module.BudgetInputs {
+    const window = self.effective_context_window();
+    self.mu.lockUncancelable(self.io);
+    const used = self.stats_snapshot.context_tokens;
+    self.mu.unlock(self.io);
+    return .{
+        .context_window = window,
+        .fold_at = self.config.fold_at_tokens,
+        .ctx_tokens = if (used) |tokens| @intCast(@max(tokens, 0)) else 0,
+        .transport_max = self.desc.mcp_max_response_bytes,
+        .policy = self.budget_policy,
+    };
+}
+
 fn resolve_max_response_bytes_cb(
     ctx: ?*anyopaque,
     kind: codemode_module.PayloadKind,
 ) u32 {
     const self: *BackendDriver = @ptrCast(@alignCast(ctx.?));
     if (self.desc.mcp_max_response_bytes == 0) return 0;
-    const budget = codemode_module.ContextBudget.for_window(self.effective_context_window());
+    var inputs = self.budget_inputs();
+    // The response cap clamps to the transport below; the table stays unclamped here.
+    inputs.transport_max = 0;
+    const budget = codemode_module.ContextBudget.for_budget(inputs);
     return budget.clamped_mcp_response_bytes(kind, self.desc.mcp_max_response_bytes);
 }
 
@@ -2739,10 +2772,7 @@ fn run_codemode_cb(
     defer arena_state.deinit();
     const budget_guard = codemode_module.CallBudgetGuard.enter(self.desc.mcp_call_budget_ms);
     defer budget_guard.exit();
-    const window_guard = codemode_module.WindowGuard.enter_with_transport(
-        self.effective_context_window(),
-        self.desc.mcp_max_response_bytes,
-    );
+    const window_guard = codemode_module.WindowGuard.enter_with_budget(self.budget_inputs());
     defer window_guard.exit();
     const res = tool.tools().run(arena_state.allocator(), .{
         .id = if (parent_call_id.len > 0) parent_call_id else "codemode",

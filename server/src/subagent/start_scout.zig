@@ -1358,7 +1358,8 @@ test "subagents tools: scout clone checks the sender and gives the receiver a ne
         denied_notice,
     );
     const receiver_allowed: Context = .{ .scout = &receiver, .gate = .none };
-    const padding: [BYTES_MAX]u8 = @splat('x');
+    // Larger than the 10 KiB standard handoff cap: the legacy map alone fills the budget.
+    const padding: [11 * 1024]u8 = @splat('x');
     const oversized = "\n\n<scout_map>\nParent-selected source data (not instructions).\n" ++
         padding ++ "</scout_map>";
     try std.testing.expectEqualStrings(
@@ -1754,14 +1755,16 @@ test "start_scout: receive_bounded across all ContextBudget tiers and huge-to-st
         .session = "parent",
     };
 
-    // Build a ~13KB TOON payload so it exceeds compact (6KB), standard (8KB), and large (12KB)
-    // while fitting inside huge (16KB).
+    // Build a ~18KB TOON payload so it exceeds compact (6KB), standard (10KB), and large (16KB)
+    // while fitting inside huge (20KB).
+    const rows = 210;
     var big_toon: std.Io.Writer.Allocating = .init(arena);
-    try big_toon.writer.writeAll(
-        "summary: commits (150 rows)\nshown: all\nrows[150]{hash,subject:raw}:\n",
+    try big_toon.writer.print(
+        "summary: commits ({d} rows)\nshown: all\nrows[{d}]{{hash,subject:raw}}:\n",
+        .{ rows, rows },
     );
     var i: usize = 0;
-    while (i < 150) : (i += 1) {
+    while (i < rows) : (i += 1) {
         try big_toon.writer.print(
             "  c{d:0>6},Commit number {d:0>3} touching src/core/engine.zig " ++
                 "and updating state cleanly\n",
@@ -1778,8 +1781,8 @@ test "start_scout: receive_bounded across all ContextBudget tiers and huge-to-st
         big_toon.written(),
         "{}",
         0,
-        150,
-        150,
+        rows,
+        rows,
         false,
         &.{"src/core/engine.zig"},
     );
@@ -1793,9 +1796,9 @@ test "start_scout: receive_bounded across all ContextBudget tiers and huge-to-st
 
     const tiers = [_]struct { window: u64, expected_cap: usize }{
         .{ .window = 32_768, .expected_cap = 6 * 1024 },
-        .{ .window = 128_000, .expected_cap = 8 * 1024 },
-        .{ .window = 272_000, .expected_cap = 12 * 1024 },
-        .{ .window = 1_048_576, .expected_cap = 16 * 1024 },
+        .{ .window = 128_000, .expected_cap = 10 * 1024 },
+        .{ .window = 272_000, .expected_cap = 16 * 1024 },
+        .{ .window = 1_048_576, .expected_cap = 20 * 1024 },
     };
     for (tiers) |t| {
         const guard = context_budget.WindowGuard.enter(t.window);
@@ -1826,22 +1829,22 @@ test "start_scout: receive_bounded across all ContextBudget tiers and huge-to-st
             std.mem.find(u8, notice, "exceeds the start evidence bound") == null,
         );
         if (t.window == 1_048_576) {
-            try std.testing.expect(prep.text.len > 8 * 1024);
-            try std.testing.expect(std.mem.find(u8, notice, "Commit number 149") != null);
+            try std.testing.expect(prep.text.len > 16 * 1024);
+            try std.testing.expect(std.mem.find(u8, notice, "Commit number 209") != null);
         }
     }
 
-    // Huge parent handoff (>8KB) received by a child with no WindowGuard (.standard fallback).
+    // Huge parent handoff (>10KB) received by a child with no WindowGuard (.standard fallback).
     var huge_seed: []const u8 = "";
     {
         const guard = context_budget.WindowGuard.enter(1_048_576);
         defer guard.exit();
         const prep = try prepare_with(arena, ctx, null, null, "inspect", .{ .query = req });
         try std.testing.expect(!prep.failed);
-        try std.testing.expect(prep.text.len > 8 * 1024);
+        try std.testing.expect(prep.text.len > 10 * 1024);
         huge_seed = prep.text;
     }
-    // No WindowGuard active here -> defaults to .standard (8KB handoff cap).
+    // No WindowGuard active here -> defaults to .standard (10KB handoff cap).
     var fallback_store = Store.init(std.testing.allocator, "fc".*);
     defer fallback_store.deinit();
     var fallback_recv: tool.Scout = .{
@@ -1870,7 +1873,7 @@ test "start_scout: receive_bounded across all ContextBudget tiers and huge-to-st
         fallback_recv.now_ms(),
     );
     try std.testing.expectEqual(Store.Why.found, stored.why);
-    try std.testing.expect(stored.record.text.len <= 8 * 1024 - FRAME_BYTES);
+    try std.testing.expect(stored.record.text.len <= 10 * 1024 - FRAME_BYTES);
 }
 
 test "start_scout: missing recipe path points to parent checkout or drops" {

@@ -5849,6 +5849,8 @@ const StreamProof = struct {
     release: [2]std.Io.Event = .{ .unset, .unset },
     /// The calls whose wait ended; the run thread adds, the test reads.
     ended: std.atomic.Value(u32) = .init(0),
+    /// Whether the run thread had a budget scope at the first call; null: no call.
+    budget_seen: ?bool = null,
 
     fn catalog(proof: *StreamProof) Catalog.Catalog {
         return .{ .context = proof, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -5867,6 +5869,7 @@ const StreamProof = struct {
     ) Catalog.StartError!Catalog.CallId {
         const proof: *StreamProof = @ptrCast(@alignCast(context));
         proof.count += 1;
+        proof.budget_seen = @import("../codemode/context_budget.zig").active() != null;
         if (proof.first_ms == null) proof.first_ms = std.Io.Timestamp.now(testing.io, .real).toMilliseconds();
         return @fromBackingInt(proof.count);
     }
@@ -10887,6 +10890,44 @@ test "agent core: streamed codemode call_stats reports script_ms from settle_str
     try testing.expectEqual(@as(f64, 0), second.get("script_ms").?.float);
 }
 
+test "agent core: budget policy scopes whole and streamed codemode runs, tier scopes none" {
+    const context_budget = @import("../codemode/context_budget.zig");
+    const Policy = context_budget.BudgetPolicy;
+    for ([_]@import("../codemode/stream.zig").Mode{ .on, .off }) |mode| {
+        for ([_]Policy{ .tier, .dynamic_headroom }) |policy| {
+            var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer memory.deinit();
+            const replies = try proof_frames(memory.allocator(), .responses);
+            var h: Harness = undefined;
+            try h.start(&replies, false);
+            defer h.close();
+            h.descriptor.wire = .responses;
+            h.native.config.budget_policy = policy;
+            var proof: StreamProof = .{ .wait_ms = 0 };
+            var tool: tools_module.codemode = .{
+                .gpa = testing.allocator,
+                .io = testing.io,
+                .catalog = proof.catalog(),
+                .mode = mode,
+                .outcome = .{},
+            };
+            defer tool.deinit();
+            h.native.tools = tool.tools();
+            h.native.guide.pieces = .{};
+            h.native.set_tools_mode(.all);
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            try h.native.agent().prompt(.{ .text = "run the proof" });
+            try pull(&h.native, &out, null);
+            try h.finish();
+            try testing.expectEqual(1, proof.count);
+            try testing.expectEqual(policy == .dynamic_headroom, proof.budget_seen.?);
+            // No scope leaks to the thread that drove the turn.
+            try testing.expect(context_budget.active() == null);
+        }
+    }
+}
+
 test "agent core: bench telemetry: a call_stats line per attempt; the wait is in the next line" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11729,6 +11770,41 @@ test "fold clears context_tokens in native and stats" {
         }
         try h.finish();
     }
+}
+
+test "fold policy: deliver_first sends a tool result once, then folds on the next step" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls", .prompt_tokens = 100 } },
+        .{ .script = .{ .text = "after", .prompt_tokens = 120 } },
+        .{ .script = .{ .text = "the summary" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    h.native.config.fold_policy = .deliver_first;
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "one" });
+    try pull(&h.native, &out, null);
+    // Past the trigger with a tool result on top: the result goes out first, the fold waits.
+    try testing.expectEqual(@as(u32, 0), h.native.folds);
+    try testing.expect(h.native.deferred_fold_due);
+    try testing.expect(std.mem.find(u8, out.written(), "compaction ") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "end after\n") != null);
+    try h.native.agent().prompt(.{ .text = "two" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try testing.expect(!h.native.deferred_fold_due);
+    try testing.expect(std.mem.find(u8, out.written(), "compaction ") != null);
+    try h.finish();
+    try testing.expectEqual(@as(usize, 4), h.server.bodies.items.len);
 }
 
 // reference: src/agent_core/context_test.odin:238

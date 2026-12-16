@@ -49,6 +49,7 @@ const fixture_harness_tools = @import("../harness/agent_tools.zig");
 const FixtureSessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const History = @import("history.zig");
 const fold = @import("fold.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const keeper = @import("keeper.zig");
 const backlog = @import("../subagent/backlog.zig");
 const fold_file = @import("fold_file.zig");
@@ -220,6 +221,8 @@ fold_at: std.atomic.Value(u64),
 fold_keep: std.atomic.Value(u64),
 fold_notice: std.atomic.Value(u64),
 fold_noticed: bool = false,
+/// A `.deliver_first` threshold fold was put off for one request: the next check folds.
+deferred_fold_due: bool = false,
 compact_requested: std.atomic.Value(bool) = .init(false),
 /// Focus instructions for a deferred compact requested while a turn is running (under `mutex`).
 compact_instructions: []u8 = &.{},
@@ -570,6 +573,11 @@ pub const Config = struct {
     fold_keep: u64 = 0,
     /// Tokens before the fold trigger at which one pre-fold notice is appended; 0: off.
     fold_notice: u64 = 0,
+    /// When a threshold fold runs (`YMIR_FOLD_POLICY` at the runner edge; default
+    /// `.before_turn`).
+    fold_policy: fold.FoldPolicy = .before_turn,
+    /// How tool output caps scale (`YMIR_BUDGET_POLICY` at the runner edge; default `.tier`).
+    budget_policy: context_budget.BudgetPolicy = .tier,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     git_env: ?*const std.process.Environ.Map = null,
     /// Optional shared private-index cache for fast git status in guide and turn tree prints.
@@ -1444,6 +1452,7 @@ pub fn invalidate_history(native: *Native) void {
     native.fold_bare = 0;
     native.fold_cache_row = null;
     native.skill_fold_floor = null;
+    native.deferred_fold_due = false;
     native.history_loaded = false;
 }
 
@@ -1498,6 +1507,7 @@ fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void
         native.fold_cache_row = note.row.fold_cache_row;
     }
     native.skill_fold_floor = if (loader.note) |note| note.row.fold_keep else null;
+    native.deferred_fold_due = false;
     native.history_loaded = true;
 }
 
@@ -3472,6 +3482,17 @@ fn fold_if_due(native: *Native) TurnError!void {
 
 const FoldRequest = enum { threshold, forced };
 
+/// The newest history message carries a tool result the model has not answered yet.
+fn newest_is_tool_result(messages: []const types.Message) bool {
+    if (messages.len == 0) return false;
+    const newest = messages[messages.len - 1];
+    for (newest.blocks) |block| switch (block) {
+        .tool_result => return true,
+        else => {},
+    };
+    return false;
+}
+
 const FoldCut = struct {
     keep: usize,
     keep_row: i64,
@@ -3537,7 +3558,25 @@ fn fold_run(
     const ratio = native.context_ratio;
     const current = try native.context_view(arena, false);
     const tokens_before = fold.scale_tokens(fold.tokens(current), ratio);
-    if (reason == .threshold and tokens_before <= threshold) return null;
+    switch (reason) {
+        .forced => native.deferred_fold_due = false,
+        .threshold => switch (fold.decide_threshold(
+            native.config.fold_policy,
+            window,
+            threshold,
+            @intCast(@max(tokens_before, 0)),
+            0,
+            newest_is_tool_result(messages),
+            native.deferred_fold_due,
+        )) {
+            .below_threshold => return null,
+            .defer_deliver_first => {
+                native.deferred_fold_due = true;
+                return null;
+            },
+            .fold_now => native.deferred_fold_due = false,
+        },
+    }
     // Save before selecting the cut: the first kept row can be a separate skill event.
     try native.save(false);
     try native.flush_skills();
@@ -4476,6 +4515,7 @@ fn rewind_after(native: *Native) TurnError!void {
             if (dropped_count > 0) {
                 native.clear_context_tokens();
                 native.fold_noticed = false;
+                native.deferred_fold_due = false;
             }
             try native.append_reminder(
                 try rewind_module.note(arena, dropped_count, report, files, step),
@@ -4889,9 +4929,31 @@ fn nested_approval(
     return if (allowed) .allow else .deny;
 }
 
+/// The inline output budget inputs for the tools of a batch (`YMIR_BUDGET_POLICY` picks the
+/// policy). Null: `.tier` scopes nothing, so the tools keep their default caps. Read on job
+/// threads while the turn thread waits for the batch.
+fn budget_inputs(native: *Native) ?context_budget.BudgetInputs {
+    return switch (native.config.budget_policy) {
+        .tier => null,
+        .dynamic_headroom => .{
+            .context_window = native.config.window,
+            .fold_at = native.fold_at.load(.acquire),
+            .ctx_tokens = native.context_tokens,
+            .transport_max = 0,
+            .policy = .dynamic_headroom,
+        },
+    };
+}
 /// Runs one admitted call; its start and its end show with the batch.
 fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
     if (native.stopped() and !streamed) return;
+    // Tools read their inline caps from a thread-local scope: each job thread enters its own.
+    const inputs = native.budget_inputs();
+    const guard: ?context_budget.WindowGuard = if (inputs) |scoped|
+        .enter_with_budget(scoped)
+    else
+        null;
+    defer if (guard) |scope| scope.exit();
     if (slot.allowed) {
         var call = slot.call;
         call.name = slot.route_name orelse call.name;
@@ -4899,6 +4961,7 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
         call.approval = .{ .context = native, .wait = nested_approval };
+        call.budget_inputs = inputs;
         if (slot.first and !streamed and native.config.descriptor.wire != .custom and
             std.mem.eql(u8, call.name, CODEMODE_NAME))
         {
@@ -4908,6 +4971,7 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
                 .args_json = call.args_json,
                 .rewind = native.rewind_tools(),
                 .approval = call.approval,
+                .budget_inputs = inputs,
             });
         }
         const arena = slot.arena.allocator();
@@ -5692,6 +5756,7 @@ const Collect = struct {
             .rewind = collect.native.rewind_tools(),
             .steered = &collect.native.steered,
             .approval = .{ .context = collect.native, .wait = nested_approval },
+            .budget_inputs = collect.native.budget_inputs(),
         };
     }
 
