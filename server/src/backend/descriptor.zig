@@ -710,7 +710,7 @@ pub fn probe_version(
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
 
-    if (!result.term.success()) {
+    if (!result.term.eql(.success)) {
         const msg = try std.fmt.allocPrint(
             gpa,
             "{s}: version probe exited without success",

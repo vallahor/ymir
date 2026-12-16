@@ -6,7 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 /// The modifier keys held with a key or a pointer event.
-pub const Modifiers = packed struct(u8) {
+pub const Modifiers = bitpack struct(u8) {
     shift: bool = false,
     alt: bool = false,
     ctrl: bool = false,

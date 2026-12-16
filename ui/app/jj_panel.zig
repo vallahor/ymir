@@ -170,7 +170,7 @@ pub fn parse_changes(gpa: Allocator, text: []const u8) Allocator.Error!ParsedCha
     errdefer arena.deinit();
     const alloc = arena.allocator();
 
-    var list: std.ArrayListUnmanaged(Change) = .empty;
+    var list: std.ArrayList(Change) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
@@ -218,7 +218,7 @@ pub fn parse_changes(gpa: Allocator, text: []const u8) Allocator.Error!ParsedCha
 }
 
 fn unescape_summary(alloc: Allocator, input: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(alloc, input.len);
     var i: usize = 0;
     while (i < input.len) {
@@ -260,16 +260,16 @@ pub const State = struct {
     desc_bytes: [INPUT_BYTES_MAX]u8 = undefined,
     desc_len: u16 = 0,
     /// Conflicted files in `@`.
-    conflict_files: std.ArrayListUnmanaged([]u8) = .empty,
+    conflict_files: std.ArrayList([]u8) = .empty,
     /// Operation log entries (Operations tab).
-    ops: std.ArrayListUnmanaged(Operation) = .empty,
+    ops: std.ArrayList(Operation) = .empty,
     ops_loaded: bool = false,
     ops_arena: std.heap.ArenaAllocator,
     /// Expanded operation hash (Operations tab).
     open_op_bytes: [64]u8 = undefined,
     open_op_len: u8 = 0,
     /// Bookmarks (Bookmarks tab).
-    bookmarks: std.ArrayListUnmanaged(Bookmark) = .empty,
+    bookmarks: std.ArrayList(Bookmark) = .empty,
     bookmarks_arena: std.heap.ArenaAllocator,
     /// Expanded bookmark name (Bookmarks tab).
     open_bm_bytes: [128]u8 = undefined,

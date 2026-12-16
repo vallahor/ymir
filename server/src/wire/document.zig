@@ -72,7 +72,7 @@ pub fn tag(document: *const Document, index: Index) Tag {
 
 fn word(document: *const Document, index: Index) u64 {
     const at = @backingInt(index);
-    return @as(u64, document.nodes.items(.b)[at]) << 32 | document.nodes.items(.a)[at];
+    return (@as(u64, document.nodes.items(.b)[at]) << 32) | document.nodes.items(.a)[at];
 }
 
 pub fn integer(document: *const Document, index: Index) i64 {

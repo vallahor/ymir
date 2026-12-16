@@ -560,7 +560,7 @@ fn scan_tree(report: *Report, init: std.process.Init, root: []const u8) !void {
     var dir = try std.Io.Dir.cwd().openDir(init.io, root, .{ .iterate = true });
     defer dir.close(init.io);
     var walk = try dir.walk(init.gpa);
-    defer walk.deinit();
+    defer walk.deinit(init.io);
     for (0..ENTRY_COUNT_MAX) |_| {
         const entry = try walk.next(init.io) orelse break;
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;

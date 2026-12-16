@@ -129,7 +129,7 @@ pub fn record_write(undo: *Undo, full_path: []const u8, content: []const u8) voi
     defer undo.mutex.unlock(undo.io);
     if (undo.checkpoint_tree == null) return;
     const store = &undo.store.?;
-    const rel = relative_to_root(undo.gpa, store.root, full_path) catch return orelse return;
+    const rel = (relative_to_root(undo.gpa, store.root, full_path) catch return) orelse return;
     const digest = hash_bytes(content);
     const entry = undo.written.getOrPut(undo.gpa, rel) catch {
         undo.gpa.free(rel);

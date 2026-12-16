@@ -134,7 +134,8 @@ fn is_local_url(base_url: []const u8) bool {
     const host = host_of_url(base_url) orelse return false;
     var lower_buf: [16]u8 = undefined;
     if (host.len <= lower_buf.len) {
-        const lower = std.ascii.lowerString(lower_buf[0..host.len], host);
+        const lower = lower_buf[0..host.len];
+        std.ascii.lowerString(lower, host);
         if (std.meta.stringToEnum(LocalHost, lower) != null) return true;
     }
     if (is_loopback_ipv4(host)) return true;
@@ -145,7 +146,8 @@ fn is_local_url(base_url: []const u8) bool {
 fn has_llama_id(id: []const u8) bool {
     var lower_buf: [64]u8 = undefined;
     const take = @min(id.len, lower_buf.len);
-    const lower = std.ascii.lowerString(lower_buf[0..take], id[0..take]);
+    const lower = lower_buf[0..take];
+    std.ascii.lowerString(lower, id[0..take]);
     return std.mem.find(u8, lower, "llama") != null;
 }
 
@@ -163,7 +165,8 @@ pub fn endpoint_kind(descriptor: *const Descriptor) EndpointKind {
 fn parse_template_effort(raw: []const u8) ?TemplateEffort {
     var lower_buf: [16]u8 = undefined;
     if (raw.len == 0 or raw.len > lower_buf.len) return null;
-    const lower = std.ascii.lowerString(lower_buf[0..raw.len], raw);
+    const lower = lower_buf[0..raw.len];
+    std.ascii.lowerString(lower, raw);
     return std.meta.stringToEnum(TemplateEffort, lower);
 }
 

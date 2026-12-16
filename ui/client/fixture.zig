@@ -212,11 +212,11 @@ fn end_host(host: *discover.Host, io: std.Io) void {
     };
     const Term = std.process.Child.Term;
     const term = host.stop(io) catch |err| switch (err) {
-        error.AccessDenied, error.Canceled, error.Unexpected => Term{ .unknown = 0 },
+        error.Canceled, error.Unexpected => Term{ .unknown = 0 },
     };
     ended.store(true, .release);
     if (watchdog) |thread| thread.join();
-    if (!term.success()) std.log.warn("client test: the host ended: {f}", .{term});
+    if (!term.eql(.success)) std.log.warn("client test: the host ended: {f}", .{term});
     std.posix.kill(-pid, .KILL) catch {};
 }
 

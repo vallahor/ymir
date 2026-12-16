@@ -653,7 +653,7 @@ pub const Request = struct {
 pub const CACHE_MARKS_MAX: u32 = 2;
 
 /// Which usage fields the provider reported (a missing field differs from zero).
-pub const Reported = packed struct(u8) {
+pub const Reported = bitpack struct(u8) {
     input: bool = false,
     output: bool = false,
     cache_read: bool = false,

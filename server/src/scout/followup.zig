@@ -104,10 +104,10 @@ fn make_request(
     specs: []const Value,
     view: ?Value,
 ) Allocator.Error!Value {
-    var paths = std.json.Array.init(arena);
-    for (roots) |root| try paths.append(.{ .string = root });
-    var queries = std.json.Array.init(arena);
-    try queries.appendSlice(specs);
+    var paths: std.json.Array = .empty;
+    for (roots) |root| try paths.append(arena, .{ .string = root });
+    var queries: std.json.Array = .empty;
+    try queries.appendSlice(arena, specs);
     var request: std.json.ObjectMap = .empty;
     try request.put(arena, "paths", .{ .array = paths });
     try request.put(arena, "queries", .{ .array = queries });

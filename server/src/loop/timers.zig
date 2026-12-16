@@ -13,7 +13,7 @@ free: std.ArrayList(u32) = .empty,
 heap: std.ArrayList(u32) = .empty,
 count_max: u32,
 
-pub const TimerId = packed struct(u64) {
+pub const TimerId = bitpack struct(u64) {
     index: u32,
     generation: u32,
 };

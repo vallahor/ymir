@@ -474,7 +474,7 @@ pub const Semantic = enum(u8) {
 };
 
 /// Stored semantic accessibility state flags for an element in one frame.
-pub const SemanticState = packed struct(u8) {
+pub const SemanticState = bitpack struct(u8) {
     /// Checked or active toggle state (toggle, checkbox, toggle button).
     on: bool = false,
     /// Selected item state (tab, radio, choice, list item, menu item, tree item).

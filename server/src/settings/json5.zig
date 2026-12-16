@@ -131,7 +131,7 @@ pub fn parse(
                         stack[depth] = .{ .container = if (object)
                             .{ .object = .empty }
                         else
-                            .{ .array = .init(arena) } };
+                            .{ .array = .empty } };
                         depth += 1;
                         token = next_token(text, token.end);
                         state = if (object) .member else .element;
@@ -186,7 +186,7 @@ pub fn parse(
                 const frame = &stack[depth - 1];
                 const object = frame.container == .object;
                 switch (frame.container) {
-                    .array => |*array| try array.append(value),
+                    .array => |*array| try array.append(arena, value),
                     .object => |*members| {
                         const entry = try members.getOrPut(arena, frame.key);
                         if (entry.found_existing) {

@@ -97,7 +97,7 @@ pub const NodeKind = enum(u8) {
     empty_stmt,
 };
 
-pub const NodeFlags = packed struct(u8) {
+pub const NodeFlags = bitpack struct(u8) {
     /// A constant the parser computed (lcode.c folding, or `..` of two string constants).
     folded: bool = false,
     /// An integer token outside the decimal i64 literal language.
@@ -274,7 +274,7 @@ pub fn field(nodes: Nodes, ids: []const u32, id: NodeId, comptime f: Field) @Fie
     if (T == u64) return switch (at) {
         .none => 0,
         .lhs => d.lhs,
-        .wide => @as(u64, d.rhs) << 32 | d.lhs,
+        .wide => (@as(u64, d.rhs) << 32) | d.lhs,
         .rhs, .record, .one => unreachable,
     };
     return switch (at) {
@@ -304,7 +304,7 @@ pub const Attrib = enum(u8) {
     loop, // a numeric for-loop variable: read-only under Options.loop_const
 };
 
-pub const VarFlags = packed struct(u8) {
+pub const VarFlags = bitpack struct(u8) {
     captured: bool = false, // an upvalue of some inner function
     assigned: bool = false, // assigned after its declaration
     padding: u6 = 0,
@@ -578,7 +578,7 @@ test "ast nodes: each field of each kind keeps its value, and records do not ove
                     const value: T = if (T == Span)
                         .{ .start = seed, .len = if (at == .one) 1 else seed + 1 }
                     else if (T == u64)
-                        (if (at == .wide) @as(u64, seed) << 40 | seed else seed)
+                        (if (at == .wide) (@as(u64, seed) << 40) | seed else seed)
                     else
                         seed;
                     tree.set(id, f, value);
@@ -598,7 +598,7 @@ test "ast nodes: each field of each kind keeps its value, and records do not ove
                     try std.testing.expectEqual(if (at == .one) 1 else seed + 1, got.len);
                 } else if (T == u64) {
                     try std.testing.expectEqual(
-                        if (at == .wide) @as(u64, seed) << 40 | seed else seed,
+                        if (at == .wide) (@as(u64, seed) << 40) | seed else seed,
                         got,
                     );
                 } else {

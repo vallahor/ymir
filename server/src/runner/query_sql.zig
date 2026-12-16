@@ -2702,12 +2702,12 @@ fn normalize_field_list_value(
     return switch (val) {
         .string => |s| .{ .string = map_ymir_alias(from_name, s) },
         .array => |arr| blk: {
-            var next: std.json.Array = .init(arena);
+            var next: std.json.Array = .empty;
             for (arr.items) |it| {
                 if (it == .string) {
-                    try next.append(.{ .string = map_ymir_alias(from_name, it.string) });
+                    try next.append(arena, .{ .string = map_ymir_alias(from_name, it.string) });
                 } else {
-                    try next.append(it);
+                    try next.append(arena, it);
                 }
             }
             break :blk .{ .array = next };
@@ -2740,14 +2740,14 @@ fn normalize_order_value(
     return switch (val) {
         .string => |s| .{ .string = try normalize_order_one(arena, s, from_name, is_ymir) },
         .array => |arr| blk: {
-            var next: std.json.Array = .init(arena);
+            var next: std.json.Array = .empty;
             for (arr.items) |it| {
                 if (it == .string) {
-                    try next.append(.{
+                    try next.append(arena, .{
                         .string = try normalize_order_one(arena, it.string, from_name, is_ymir),
                     });
                 } else {
-                    try next.append(it);
+                    try next.append(arena, it);
                 }
             }
             break :blk .{ .array = next };
@@ -2774,7 +2774,7 @@ fn normalize_where_obj(
             switch (logical) {
                 .any => {
                     if (val == .array) {
-                        var arr: std.json.Array = .init(arena);
+                        var arr: std.json.Array = .empty;
                         for (val.array.items) |branch| {
                             if (branch == .object) {
                                 const sub = try normalize_where_obj(
@@ -2784,11 +2784,11 @@ fn normalize_where_obj(
                                     is_ymir,
                                 );
                                 switch (sub) {
-                                    .ok => |nb| try arr.append(.{ .object = nb }),
+                                    .ok => |nb| try arr.append(arena, .{ .object = nb }),
                                     .err => |msg| return .{ .err = msg },
                                 }
                             } else {
-                                try arr.append(branch);
+                                try arr.append(arena, branch);
                             }
                         }
                         try out.put(arena, k, .{ .array = arr });
@@ -2905,10 +2905,10 @@ fn normalize_field_cond(
         switch (sql_op) {
             .any => {
                 if (arg == .array) {
-                    var arr: std.json.Array = .init(arena);
+                    var arr: std.json.Array = .empty;
                     for (arg.array.items) |sub| {
                         switch (try normalize_field_cond(arena, field_name, sub, from_name)) {
-                            .ok => |ns| try arr.append(ns),
+                            .ok => |ns| try arr.append(arena, ns),
                             .err => |msg| return .{ .err = msg },
                         }
                     }
@@ -3335,7 +3335,8 @@ fn named_db_stem(db_name: []const u8) ?NamedDb {
     const stem = std.fs.path.stem(db_name);
     if (stem.len > 16) return null;
     var buf: [16]u8 = undefined;
-    const low = std.ascii.lowerString(&buf, stem);
+    const low = buf[0..stem.len];
+    std.ascii.lowerString(low, stem);
     return std.meta.stringToEnum(NamedDb, low);
 }
 

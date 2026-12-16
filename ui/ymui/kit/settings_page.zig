@@ -650,7 +650,7 @@ fn detail(
     // Keep space for a vertical track, so its appearance cannot reflow the descriptions.
     const track = if (ctx.metrics.unit == .cell) 1 else @round(6 * ctx.metrics.line / 20);
     _ = try ScrollArea.begin(ctx, @src(), .{
-        .key = .{ .number = @as(u64, selection.page) << 32 | (selection.item orelse 0xffff_ffff) },
+        .key = .{ .number = (@as(u64, selection.page) << 32) | (selection.item orelse 0xffff_ffff) },
         .disabled = options.disabled,
         .tab_index = options.tab_index,
         .content_size = .{

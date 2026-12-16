@@ -431,7 +431,7 @@ pub fn resume_check_text(
     end += line_end orelse rest.len;
     if (line_end != null and std.mem.startsWith(u8, text[end + 1 ..], "resume{run=")) {
         const example_end = std.mem.findScalar(u8, text[end + 1 ..], '\n');
-        end = end + 1 + (example_end orelse text.len - end - 1);
+        end = end + 1 + (example_end orelse ((text.len - end) - 1));
     }
     var level: usize = 0;
     var bracket_buffer: [LEVEL_MAX + 2]u8 = undefined;

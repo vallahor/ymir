@@ -351,7 +351,7 @@ const Lax = struct {
 
     fn array(lax: *Lax, depth: u32) Error!Value {
         lax.at += 1;
-        var list: std.json.Array = .init(lax.arena);
+        var list: std.json.Array = .empty;
         // Each item takes at least one byte of the text.
         for (0..lax.text.len) |_| {
             lax.skip_space();
@@ -360,7 +360,7 @@ const Lax = struct {
                 lax.at += 1;
                 return .{ .array = list };
             }
-            try list.append(try lax.value(depth + 1));
+            try list.append(lax.arena, try lax.value(depth + 1));
             lax.skip_space();
             if (lax.at >= lax.text.len) return lax.ends("an array");
             switch (lax.text[lax.at]) {

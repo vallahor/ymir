@@ -240,7 +240,7 @@ const Range = struct {
         const trimmed = std.mem.trim(u8, text, " ");
         if (trimmed.len == 0) return null;
         const custom = if (text_codec) |custom_codec| custom_codec.parse(trimmed) else null;
-        const quantity = custom orelse std.fmt.parseFloat(f64, trimmed) catch return null;
+        const quantity = (custom orelse std.fmt.parseFloat(f64, trimmed)) catch return null;
         if (!std.math.isFinite(quantity)) return null;
         return range.fit(quantity);
     }

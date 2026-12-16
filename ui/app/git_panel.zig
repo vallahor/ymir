@@ -108,7 +108,7 @@ pub const OpState = enum(u8) {
 };
 
 /// Stash creation checkboxes (`src/gui/app_git_tabs.odin:80`).
-pub const StashFlags = packed struct(u8) {
+pub const StashFlags = bitpack struct(u8) {
     untracked: bool = true,
     staged: bool = false,
     keep: bool = false,
@@ -340,7 +340,7 @@ pub fn merge_files(
     working: []const StatInput,
     is_jj: bool,
 ) Allocator.Error![]FileEntry {
-    var list: std.ArrayListUnmanaged(FileEntry) = .empty;
+    var list: std.ArrayList(FileEntry) = .empty;
     errdefer list.deinit(gpa);
 
     if (!is_jj) {
@@ -420,16 +420,16 @@ pub const Panel = struct {
     unmerged_count: u32 = 0,
 
     /// Merged file list (`Status` and `Files` tabs).
-    files: std.ArrayListUnmanaged(FileEntry) = .empty,
+    files: std.ArrayList(FileEntry) = .empty,
     /// Local & remote branches (`Branches` tab).
-    branches: std.ArrayListUnmanaged(BranchEntry) = .empty,
+    branches: std.ArrayList(BranchEntry) = .empty,
     /// Worktrees (`Worktrees` tab).
-    worktrees: std.ArrayListUnmanaged(WorktreeEntry) = .empty,
+    worktrees: std.ArrayList(WorktreeEntry) = .empty,
     worktrees_refresh_wanted: bool = false,
     /// Commit history (`Status` preview and `Commits`/`Log` tab).
-    commits: std.ArrayListUnmanaged(CommitEntry) = .empty,
+    commits: std.ArrayList(CommitEntry) = .empty,
     has_more_commits: bool = false,
-    stashes: std.ArrayListUnmanaged(StashEntry) = .empty,
+    stashes: std.ArrayList(StashEntry) = .empty,
 
     /// Expanded row keys (`"p|<path>"`, `"b|<name>"`, `"c|<hash>"`, `"z|<ref>"`).
     open_hashes: [OPEN_KEYS_MAX]u64 = undefined,

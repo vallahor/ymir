@@ -5207,7 +5207,7 @@ fn run_git_fixture(
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     });
-    if (!res.term.success()) {
+    if (!res.term.eql(.success)) {
         std.debug.print("git failed: {s}\n", .{res.stderr});
         return error.GitFailed;
     }

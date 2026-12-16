@@ -129,10 +129,10 @@ pub fn draw(
         .access_color = @backingInt(mode_chip.color),
     } });
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
-    const controls_key = (@as(u64, @backingInt(voice.state)) << 12) |
+    const controls_key = ((@as(u64, @backingInt(voice.state)) << 12) |
         (@as(u64, @intFromBool(model_known)) << 10) |
         (@as(u64, @intFromBool(project_draft)) << 9) |
-        (@as(u64, @intFromBool(attach_open != null)) << 8) ^
+        (@as(u64, @intFromBool(attach_open != null)) << 8)) ^
         (if (voice.state == .recording)
             (@as(u64, voice.elapsed_s) << 20) ^ (@as(u64, voice.level_gen) << 36)
         else

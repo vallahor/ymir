@@ -1305,7 +1305,7 @@ fn run_job(context: *anyopaque) void {
                     &job.why_buffer,
                     Why.PENDING ++ "git did not run: {t}",
                     .{err},
-                ) catch Why.PENDING ++ "git did not run";
+                ) catch (Why.PENDING ++ "git did not run");
                 return;
             },
         };
@@ -1322,7 +1322,7 @@ fn run_job(context: *anyopaque) void {
                 job.why = Why.DISCARDED;
             },
             .refused => |refused| job.why = std.mem.print(&job.why_buffer, Why.NEEDS_YOU ++
-                "{s}", .{refused.text(&job.error_buffer)}) catch Why.NEEDS_YOU ++ "git refused",
+                "{s}", .{refused.text(&job.error_buffer)}) catch (Why.NEEDS_YOU ++ "git refused"),
         }
         return;
     }
@@ -1347,7 +1347,7 @@ fn run_job(context: *anyopaque) void {
                 &job.why_buffer,
                 Why.PENDING ++ "git status failed in {s}: {t}",
                 .{ job.path, err },
-            ) catch Why.PENDING ++ "git status failed";
+            ) catch (Why.PENDING ++ "git status failed");
             return;
         },
     };
@@ -1605,7 +1605,7 @@ fn remove_retained(job: *Job) void {
             &job.why_buffer,
             Why.NEEDS_YOU ++ "evidence move failed: {t}",
             .{err},
-        ) catch Why.NEEDS_YOU ++ "evidence move failed";
+        ) catch (Why.NEEDS_YOU ++ "evidence move failed");
         return;
     };
     const outcome = git(job.io, job.memory, saved.wt_repo, &.{
@@ -1624,7 +1624,7 @@ fn remove_retained(job: *Job) void {
         const refusal: Refused = .{ .git = std.mem.sliceTo(outcome.failed, '\n') };
         job.why = std.mem.print(&job.why_buffer, Why.PENDING ++ "{s}", .{
             refusal.text(&job.error_buffer),
-        }) catch Why.PENDING ++ "git refused";
+        }) catch (Why.PENDING ++ "git refused");
         return;
     }
     const absent = retained.registry_absent(job.io, job.memory, saved.wt_repo, saved.wt_saved_path) catch {

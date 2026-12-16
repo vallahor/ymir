@@ -2812,7 +2812,7 @@ fn git_init_folder(folder: []const u8) !void {
     });
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    if (!result.term.success()) return error.GitFailed;
+    if (!result.term.eql(.success)) return error.GitFailed;
 }
 fn send(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
     fixture.out.clearRetainingCapacity();

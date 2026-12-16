@@ -15,7 +15,7 @@ fn git(arena: std.mem.Allocator, root: []const u8, args: []const []const u8) !vo
         .args = cmd,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
     });
-    try testing.expect(result.term.success());
+    try testing.expect(result.term.eql(.success));
 }
 
 fn paths(
@@ -118,7 +118,7 @@ fn plain_status_paths(arena: std.mem.Allocator, root: []const u8) ![]const []con
         },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
     });
-    try testing.expect(result.term.success());
+    try testing.expect(result.term.eql(.success));
     var out: std.ArrayList([]const u8) = .empty;
     var pos: usize = 0;
     const raw = result.stdout;

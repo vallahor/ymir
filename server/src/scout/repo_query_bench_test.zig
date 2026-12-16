@@ -97,7 +97,7 @@ fn measure_legacy_dir(
     defer target.close(std.testing.io);
 
     var walker = try target.walk(arena);
-    defer walker.deinit();
+    defer walker.deinit(std.testing.io);
 
     while (try walker.next(std.testing.io)) |entry| {
         if (entry.kind != .file) continue;

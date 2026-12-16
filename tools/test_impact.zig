@@ -431,7 +431,7 @@ fn run_binary_filtered(
         child.stdin.?.close(io);
         child.stdin = null;
         const term = try child.wait(io);
-        if (!crashed and !term.success()) return error.UnexpectedTestExit;
+        if (!crashed and !term.eql(.success)) return error.UnexpectedTestExit;
     }
     return totals;
 }

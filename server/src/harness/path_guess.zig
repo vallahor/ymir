@@ -161,7 +161,7 @@ const Matches = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
-        if (!result.term.success()) return false;
+        if (!result.term.eql(.success)) return false;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         var names = std.mem.splitScalar(u8, std.mem.trimEnd(u8, result.stdout, "\x00"), 0);
         while (names.next()) |file| {

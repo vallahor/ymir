@@ -58,7 +58,7 @@ pub const SYSTEMS = [_]System{
 };
 
 /// The binaries that link a package.
-pub const Binaries = packed struct(u2) {
+pub const Binaries = bitpack struct(u2) {
     server: bool = false,
     tui: bool = false,
 };
@@ -307,15 +307,9 @@ pub const LICENSES = [_]Licence{
 
 /// The dependencies that no binary links, each with the reason. Every dependency of
 /// build.zig.zon, and of each package that LICENSES names, is in LICENSES or here: the dry check
-/// fails on any other.
-pub const NOT_LINKED = [_]struct { []const u8, []const []const u8 }{
-    .{
-        "legacy Zig GUI dependencies, not shipped in server/TUI releases",
-        &.{ "clay", "sdl", "stb", "font_sans", "font_mono" },
-    },
-};
-pub const Dependency = enum { not_linked, linked, unknown };
+pub const NOT_LINKED = [_]struct { []const u8, []const []const u8 }{};
 
+pub const Dependency = enum { not_linked, linked, unknown };
 /// Whether a dependency ("ghostty/uucode") goes into a binary: a package of LICENSES (or one
 /// that a licence covers), one of NOT_LINKED, or neither.
 pub fn dependency_kind(dependency: []const u8) Dependency {
@@ -527,16 +521,12 @@ test "release plan: Windows ships the server and fff, and no TUI or terminal lic
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:
-// .ymir/local/runs/yw_c98b5339d2124914/dry-lua.txt and dry-zig.txt
 test "release plan: each dependency is linked, not linked or unknown" {
     try testing.expectEqual(Dependency.linked, dependency_kind("tree_sitter"));
     try testing.expectEqual(Dependency.linked, dependency_kind("grammar_zig"));
     try testing.expectEqual(Dependency.linked, dependency_kind("fff_win32_x64"));
-    try testing.expectEqual(Dependency.not_linked, dependency_kind("sdl"));
     try testing.expectEqual(Dependency.unknown, dependency_kind("unknown_pkg"));
 }
-
-// no reference test: build tool moved from tools/release.lua; proof:
 // .ymir/local/runs/yw_c98b5339d2124914/dry-lua.txt and dry-zig.txt
 test "release plan: the dependencies of a build.zig.zon, with a hash or a path" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

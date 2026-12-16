@@ -387,7 +387,7 @@ fn scan_raw_page(
         const eof = count < want;
         var pos: usize = 0;
         while (pos < count or (eof and seen_line_bytes)) {
-            const end = pos + (std.mem.findScalar(u8, bytes[pos..], '\n') orelse count - pos);
+            const end = pos + (std.mem.findScalar(u8, bytes[pos..], '\n') orelse (count - pos));
             const part = bytes[pos..end];
             const line = line_count + 1;
             var keep = !full and line >= start.first and line - start.first < limit;
@@ -1029,7 +1029,7 @@ pub fn read(
     }
     const ranged = args.int("offset") != null or args.int("limit") != null;
     const with_nav = ranged and !structured and !raw;
-    const bytes = hit orelse load_opened_with_size(
+    const bytes = (hit orelse load_opened_with_size(
         arena,
         context,
         full,
@@ -1038,7 +1038,7 @@ pub fn read(
         if (with_nav) &stamp else null,
         probe_stat,
         if (raw or structured) .known else .zero_is_unknown,
-    ) catch |err| switch (err) {
+    )) catch |err| switch (err) {
         error.StreamTooLong, error.FileTooBig => return if (raw)
             raw_too_big(arena, context, full, shown_path)
         else
@@ -5081,8 +5081,8 @@ pub fn grep(
         const scratch = scratch_state.allocator();
         var stamp: ?Stamp = null;
         const loaded: SearchOpenError![]u8 = blk: {
-            const opened = probed orelse
-                open_search(scratch, context, file_full) catch |e| break :blk e;
+            const opened = (probed orelse
+                open_search(scratch, context, file_full)) catch |e| break :blk e;
             defer if (probed == null) opened.close(context.io);
             break :blk load_opened(
                 scratch,

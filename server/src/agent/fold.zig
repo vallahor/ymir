@@ -33,7 +33,7 @@ const RESERVE_TOKENS_MIN = 16_000;
 /// The auto-fold threshold in tokens. An unknown window has no default threshold.
 pub fn trigger(window: u64, at: u64) u64 {
     const share = @divFloor(window, 100) * RESERVE_PERCENT +
-        @divFloor(window % 100 * RESERVE_PERCENT, 100);
+        @divFloor((window % 100) * RESERVE_PERCENT, 100);
     const limit = @max(window -| @max(share, RESERVE_TOKENS_MIN), @divFloor(window, 2));
     if (at == 0) return @min(limit, AT_DEFAULT_MAX);
     return if (limit == 0) at else @min(at, limit);

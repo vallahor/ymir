@@ -65,7 +65,8 @@ pub fn parse(arena: Allocator, text: []const u8, file_name: []const u8) Allocato
 fn scope_of(text: []const u8) Scope {
     var lower: [8]u8 = undefined;
     if (text.len > lower.len) return .any;
-    const name = std.ascii.lowerString(&lower, text);
+    const name = lower[0..text.len];
+    std.ascii.lowerString(name, text);
     return std.meta.stringToEnum(Scope, name) orelse .any;
 }
 

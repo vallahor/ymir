@@ -4934,7 +4934,7 @@ fn fixture_git(arena: Allocator, cwd: []const u8, args: []const []const u8) !voi
         .args = args,
         .cwd = .{ .path = cwd },
     });
-    if (!out.term.success()) return error.GitFailed;
+    if (!out.term.eql(.success)) return error.GitFailed;
 }
 
 test "codemode helpers: steps lane check runs check, fmt, filtered tests and stops on fail" {

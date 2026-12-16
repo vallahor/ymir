@@ -966,7 +966,7 @@ pub fn search_capabilities(
     var lower_buf: [MAX_QUERY_BYTES]u8 = undefined;
     const trimmed_lower = normalize_lower(&lower_buf, trimmed);
 
-    var scored: std.ArrayListUnmanaged(ScoredMatch) = .empty;
+    var scored: std.ArrayList(ScoredMatch) = .empty;
     defer scored.deinit(gpa);
 
     for (catalog, 0..) |entry, idx| {
@@ -993,7 +993,7 @@ pub fn search_capabilities(
     }
 
     // Zero direct matches: compute closest fallback suggestions.
-    var sug: std.ArrayListUnmanaged(ScoredMatch) = .empty;
+    var sug: std.ArrayList(ScoredMatch) = .empty;
     defer sug.deinit(gpa);
     for (catalog, 0..) |entry, idx| {
         if (options.kind) |want_kind| {
@@ -1031,7 +1031,7 @@ pub fn search_capabilities(
 
 /// Strips standalone `tools.` prefixes from Lua snippets so canonical output never emits them.
 pub fn canonicalize_snippet(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     const prefix = "tools.";
@@ -1052,7 +1052,7 @@ pub fn canonicalize_snippet(gpa: Allocator, raw: []const u8) Allocator.Error![]u
 
 fn append_clipped(
     gpa: Allocator,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     text: []const u8,
     max_len: usize,
 ) Allocator.Error!void {
@@ -1078,7 +1078,7 @@ pub fn format_entry(gpa: Allocator, entry: CapabilityEntry) Allocator.Error![]u8
     const clean_sig = try canonicalize_snippet(gpa, entry.signature);
     defer gpa.free(clean_sig);
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     const header = try std.fmt.allocPrint(gpa, "{s} [{s}] - ", .{
@@ -1131,7 +1131,7 @@ pub fn format_category_index(
     catalog: []const CapabilityEntry,
     kind_filter: ?CapabilityKind,
 ) Allocator.Error![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     try out.appendSlice(gpa, "Capabilities by category:\n");
@@ -1195,7 +1195,7 @@ pub fn format_help(
         return try format_category_index(gpa, catalog, options.kind);
     }
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     if (result.matches.len == 0) {

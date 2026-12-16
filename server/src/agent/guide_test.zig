@@ -973,7 +973,7 @@ fn test_git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
     );
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    if (!result.term.success()) return error.GitFailed;
+    if (!result.term.eql(.success)) return error.GitFailed;
 }
 
 test "guide: a file a shell command changed is a change; the same tree again is none" {

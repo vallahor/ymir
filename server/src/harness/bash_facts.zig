@@ -469,7 +469,7 @@ pub fn write_time(writer: *std.Io.Writer, ms: u64) std.Io.Writer.Error!void {
     if (ms < std.time.ms_per_s) return writer.print("{d} ms", .{ms});
     if (ms < std.time.ms_per_min)
         return writer.print("{d:.1} s", .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s});
-    return writer.print("{d}m {d}s", .{ ms / std.time.ms_per_min, ms / std.time.ms_per_s % 60 });
+    return writer.print("{d}m {d}s", .{ ms / std.time.ms_per_min, (ms / std.time.ms_per_s) % 60 });
 }
 
 /// The details of a foreground command: what a script's structured call and the app read.

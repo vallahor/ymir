@@ -312,7 +312,10 @@ fn stem_word_ci(stem: []const u8, sep: u8, words: []const []const u8) bool {
 fn matches_language_test_glob(name: []const u8) bool {
     var lower_buf: [512]u8 = undefined;
     const has_lower = name.len <= lower_buf.len;
-    const lower = if (has_lower) std.ascii.lowerString(lower_buf[0..name.len], name) else "";
+    const lower: []const u8 = if (has_lower) blk: {
+        std.ascii.lowerString(lower_buf[0..name.len], name);
+        break :blk lower_buf[0..name.len];
+    } else "";
     for (LANGUAGE_TEST_GLOBS) |pattern| {
         if (glob_match(pattern, name)) return true;
         if (has_lower and glob_match(pattern, lower)) return true;

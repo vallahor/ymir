@@ -411,7 +411,7 @@ fn run_session(
     }
     try client.serveBodylessMessage(.exit);
     const term = try child.wait(io);
-    if (!term.success()) return error.UnexpectedTestExit;
+    if (!term.eql(.success)) return error.UnexpectedTestExit;
     return true;
 }
 

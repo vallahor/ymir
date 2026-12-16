@@ -498,7 +498,8 @@ pub fn typo_of(
     }
     if (k.len > TYPO_LEN_MAX) return "";
     var lower_k: [TYPO_LEN_MAX]u8 = undefined;
-    const lk = std.ascii.lowerString(&lower_k, k);
+    const lk = lower_k[0..k.len];
+    std.ascii.lowerString(lk, k);
     for (valid) |v| {
         if (!(any or contains(required, v) or contains(&BEHAVIOR, v)) or std.mem.eql(
             u8,
@@ -507,7 +508,8 @@ pub fn typo_of(
         )) continue;
         if (v.len > TYPO_LEN_MAX) continue;
         var lower_v: [TYPO_LEN_MAX]u8 = undefined;
-        const lv = std.ascii.lowerString(&lower_v, v);
+        const lv = lower_v[0..v.len];
+        std.ascii.lowerString(lv, v);
         const d = distance(lk, lv);
         if (d == 0 or (d <= 1 and v.len >= 4) or (d <= 2 and v.len >= 6) or
             swapped(lk, lv)) return v;

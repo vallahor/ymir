@@ -141,7 +141,7 @@ const Driver = struct {
         var reader = child.stdout.?.reader(d.io, &buffer);
         var ready: ?[]const u8 = null;
         for (0..START_LINES_MAX) |_| {
-            const line = reader.interface.takeDelimiter('\n') catch null orelse break;
+            const line = (reader.interface.takeDelimiter('\n') catch null) orelse break;
             if (std.mem.startsWith(u8, line, "ready unix:")) {
                 ready = line;
                 break;

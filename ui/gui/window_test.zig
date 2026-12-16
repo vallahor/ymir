@@ -335,7 +335,7 @@ test "window: dense 40K-glyph frame hashes tiles without OPS_MAX fallback and sk
     defer gpa.free(commands);
     for (commands, 0..) |*cmd, i| {
         const col: f32 = @floatFromInt((i % 2) * 320);
-        const row: f32 = @floatFromInt((i / 2) % 300 * 2);
+        const row: f32 = @floatFromInt(((i / 2) % 300) * 2);
         cmd.* = .{
             .box = .{ .x = col + 4, .y = row + 4, .width = size_a.width, .height = size_a.height },
             .kind = .{ .text = .{

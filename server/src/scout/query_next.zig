@@ -169,10 +169,10 @@ pub fn fix_column(
                     break :blk if (item) |text| .{ .string = text } else null;
                 },
                 .array => |arr| {
-                    var items: std.json.Array = .init(arena);
+                    var items: std.json.Array = .empty;
                     for (arr.items) |entry| {
                         if (entry != .string) {
-                            try items.append(entry);
+                            try items.append(arena, entry);
                             continue;
                         }
                         const item = try fix_list_item(
@@ -182,7 +182,7 @@ pub fn fix_column(
                             name,
                             replacement,
                         );
-                        if (item) |text| try items.append(.{ .string = text });
+                        if (item) |text| try items.append(arena, .{ .string = text });
                     }
                     break :blk if (items.items.len == 0) null else .{ .array = items };
                 },

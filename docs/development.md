@@ -183,6 +183,6 @@ full gate does not hold the merge (user decision 2026-12-03,
   branch, copy any uncommitted work you want to keep, delete those directories in the background
   (`rm` can take minutes), and run cleanup again.
 - Never run `zig fetch <url>` against the shared global cache; populate `zig-pkg/` with
-  `zig build --fetch=needed`.
+  `zig build --configure` (or `zig build --fetch` to include lazy deps).
 - For clean builds, private caches, the "hash mismatch" repair, and clean-fetch builds, see
   section 3 of [build-test.md](../.agents/skills/zig-lang/references/build-test.md).

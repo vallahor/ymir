@@ -718,7 +718,7 @@ fn lane_git(arena: Allocator, cwd: []const u8, args: []const []const u8) ![]cons
     });
     try argv.appendSlice(arena, args);
     const out = try @import("safe_root").run_git(arena, testing.io, .{ .args = argv.items });
-    if (!out.term.success()) return error.GitFailed;
+    if (!out.term.eql(.success)) return error.GitFailed;
     return std.mem.trimEnd(u8, out.stdout, "\r\n");
 }
 

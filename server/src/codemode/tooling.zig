@@ -152,7 +152,8 @@ fn code_extensions(
             };
         for (names) |name| {
             if (name.len > EXTENSION_MAX) continue;
-            const lower = std.ascii.lowerString(try arena.alloc(u8, name.len), name);
+            const lower = try arena.alloc(u8, name.len);
+            std.ascii.lowerString(lower, name);
             try extensions.put(arena, lower, {});
         }
     }
@@ -183,7 +184,7 @@ pub fn list_files(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    return if (result.term.success()) result.stdout else null;
+    return if (result.term.eql(.success)) result.stdout else null;
 }
 
 pub const FileTypesError = Allocator.Error || error{ListingTooLarge};
@@ -214,7 +215,8 @@ pub fn file_types(
         assert(extension[0] == '.');
         if (extension.len > EXTENSION_MAX) continue;
         var buffer: [EXTENSION_MAX]u8 = undefined;
-        const lower = std.ascii.lowerString(&buffer, extension);
+        const lower = buffer[0..extension.len];
+        std.ascii.lowerString(lower, extension);
         if (!eligible.contains(lower)) continue;
         total += 1;
         for (counts.items) |*count| {

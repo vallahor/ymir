@@ -305,7 +305,8 @@ pub const Highlighter = struct {
     pub fn grammar_of_language(highlighter: *Highlighter, language: []const u8) ?Grammar {
         var buffer: [32]u8 = undefined;
         if (language.len == 0 or language.len > buffer.len) return null;
-        const lower = std.ascii.lowerString(&buffer, language);
+        const lower = buffer[0..language.len];
+        std.ascii.lowerString(lower, language);
         const ALIASES = std.StaticStringMap([]const u8).initComptime(.{
             .{ "c++", "cpp" },       .{ "c#", "cs" },     .{ "golang", "go" },
             .{ "python3", "py" },    .{ "node", "js" },   .{ "luau", "lua" },

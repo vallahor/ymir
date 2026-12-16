@@ -16,7 +16,7 @@ pub const State = enum(u8) { normal, hover, active, focus, on, invalid, disabled
 
 /// The states of an element in one frame. `focus` is the focus look: the focus ring of a tab
 /// stop (after Tab only), or the focus of a text field.
-pub const States = packed struct(u8) {
+pub const States = bitpack struct(u8) {
     hover: bool = false,
     active: bool = false,
     on: bool = false,

@@ -164,7 +164,7 @@ fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
     );
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    if (!result.term.success()) return error.GitFailed;
+    if (!result.term.eql(.success)) return error.GitFailed;
 }
 
 /// Runs one case's code as the one codemode call of a batch and returns the text of the tool
@@ -521,7 +521,7 @@ test "codemode check: eight units overlap and the report follows input order" {
         .run = .{ "sh", "-c", command, "job", "{dir}", "{file}" },
         .per = "file",
     }} }, .{});
-    var tree: std.json.ObjectMap = .{};
+    var tree: std.json.ObjectMap = .empty;
     try tree.put(arena, ".ymir/checks.json", .{ .string = checks });
     var code: std.ArrayList(u8) = .empty;
     try code.appendSlice(arena, "local ok, report, items = check{paths={");
@@ -1273,7 +1273,7 @@ test "codemode text golden: each case gives the recorded provider text and is_er
         .{},
     );
     try testing.expectEqual(.object, std.meta.activeTag(stored.tree));
-    var tree: std.json.ObjectMap = .{};
+    var tree: std.json.ObjectMap = .empty;
     for (GOLDEN_TREE) |file| {
         const recorded = stored.tree.object.get(file.path) orelse return error.MissingGoldenFile;
         try testing.expectEqual(.string, std.meta.activeTag(recorded));

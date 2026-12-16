@@ -364,7 +364,7 @@ fn run_command(
         .stderr_limit = .limited(OUTPUT_BYTES_MAX),
         .timeout = timeout.toDeadline(io),
     }) catch return false;
-    return result.term.success();
+    return result.term.eql(.success);
 }
 
 /// Reads the login from `source`. A nonempty Keychain secret decides, also when it is
@@ -431,7 +431,7 @@ fn keychain_read(scratch: Allocator, io: std.Io, service: []const u8) ReadError!
         .stderr_limit = .limited(OUTPUT_BYTES_MAX),
         .timeout = timeout.toDeadline(io),
     }) catch return "";
-    if (!result.term.success()) return "";
+    if (!result.term.eql(.success)) return "";
     return std.mem.trim(u8, result.stdout, " \t\r\n");
 }
 

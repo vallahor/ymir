@@ -917,7 +917,7 @@ fn git(
     const term = child.wait(io) catch |err| return store.failed_run(args[0], err);
     const stdout = try multi.toOwnedSlice(0);
     const stderr = try multi.toOwnedSlice(1);
-    return if (term.success()) .{ .succeeded = stdout } else .{ .failed = stderr };
+    return if (term.eql(.success)) .{ .succeeded = stdout } else .{ .failed = stderr };
 }
 
 /// The errors of reading a git call's output and of waiting for its end.
@@ -1011,7 +1011,7 @@ fn need_git() !void {
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     // skip: missing git binary on PATH.
-    if (!result.term.success()) return error.SkipZigTest;
+    if (!result.term.eql(.success)) return error.SkipZigTest;
 }
 
 /// A temporary work tree, the test's environment and an arena for the results.
@@ -1086,7 +1086,7 @@ const Fixture = struct {
             testing.io,
             .{ .argv = argv[0 .. head.len + args.len] },
         );
-        if (!result.term.success()) return error.GitFailed;
+        if (!result.term.eql(.success)) return error.GitFailed;
         return result.stdout;
     }
 };

@@ -1594,9 +1594,9 @@ fn try_recover_symbol(
     if (req.symbol) |sym| {
         if (sym.len > 0) try obj.put(arena, "symbol", .{ .string = sym });
     } else if (req.symbols.len > 0) {
-        var arr: std.json.Array = .init(arena);
+        var arr: std.json.Array = .empty;
         for (req.symbols) |sym| {
-            if (sym.len > 0) try arr.append(.{ .string = sym });
+            if (sym.len > 0) try arr.append(arena, .{ .string = sym });
         }
         if (arr.items.len == 0) return null;
         try obj.put(arena, "symbols", .{ .array = arr });

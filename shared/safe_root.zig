@@ -533,7 +533,7 @@ pub fn create_host_root(gpa: Allocator, io: Io) Error![]u8 {
     };
     defer gpa.free(result.stderr);
     errdefer gpa.free(result.stdout);
-    if (!result.term.success()) return error.CannotCreateRoot;
+    if (!result.term.eql(.success)) return error.CannotCreateRoot;
     const path = std.mem.trimEnd(u8, result.stdout, "\n");
     errdefer Io.Dir.cwd().deleteTree(io, path) catch |err|
         std.log.warn("host test root {s} stays: {t}", .{ path, err });
@@ -583,7 +583,7 @@ pub fn init_git(gpa: Allocator, io: Io, root: []const u8, project: []const u8) E
     }) catch return error.CannotInitGit;
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
-    if (!result.term.success()) {
+    if (!result.term.eql(.success)) {
         std.debug.print("safe-root: {s}: git init: {s}\n", .{ project, result.stderr });
         return error.CannotInitGit;
     }
@@ -1139,7 +1139,7 @@ test "safe-root: run_isolated spawns with fresh environment and strips parent st
     });
     defer test_gpa.free(res.stdout);
     defer test_gpa.free(res.stderr);
-    try testing.expect(res.term.success());
+    try testing.expect(res.term.eql(.success));
     const expected = try test_gpa.print("{s}|{s}||", .{ iso.home, iso.state_dir });
     defer test_gpa.free(expected);
     try testing.expectEqualStrings(expected, res.stdout);

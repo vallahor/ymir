@@ -152,7 +152,7 @@ pub const Store = struct {
                 .removed, .gap, .note => {},
             }
         }
-        return next orelse part.first + part.count - 1;
+        return next orelse ((part.first + part.count) - 1);
     }
 
     pub fn text(s: *const Store, i: u32) []const u8 {

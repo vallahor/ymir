@@ -40,7 +40,7 @@ pub const Sizing = union(enum) {
 };
 
 /// The sides of a box that have its border.
-pub const Sides = packed struct(u8) {
+pub const Sides = bitpack struct(u8) {
     left: bool = true,
     right: bool = true,
     top: bool = true,

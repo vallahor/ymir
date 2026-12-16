@@ -4361,7 +4361,7 @@ fn git_ok(io: std.Io, root: []const u8, args: []const []const u8) !bool {
         .stderr_limit = .limited(1 << 12),
         .timeout = @import("../subagent/prep.zig").git_deadline(io),
     });
-    return result.term.success();
+    return result.term.eql(.success);
 }
 
 /// Asks subagents/list until run `run` shows `state`.
@@ -7903,7 +7903,7 @@ test "host: vcs/status, vcs/diff, fs/exists, grammars/status serve idle without 
     };
     for (git_cmds) |args| {
         const res = try safe_root.run_git(arena, io, .{ .args = args, .home = base });
-        try testing.expect(res.term.success());
+        try testing.expect(res.term.eql(.success));
     }
     const gi_path = try paths.join(arena, .native, &.{ root_dir, ".gitignore" });
     try write_test_file(io, gi_path, ".ymir/\n");
@@ -7914,12 +7914,12 @@ test "host: vcs/status, vcs/diff, fs/exists, grammars/status serve idle without 
             .args = &.{ "-C", root_dir, "add", ".gitignore", "hello.zig" },
             .home = base,
         });
-        try testing.expect(res.term.success());
+        try testing.expect(res.term.eql(.success));
         const res2 = try safe_root.run_git(arena, io, .{
             .args = &.{ "-C", root_dir, "commit", "-m", "init" },
             .home = base,
         });
-        try testing.expect(res2.term.success());
+        try testing.expect(res2.term.eql(.success));
     }
     try write_test_file(io, hello_path, "const x = 2;\n");
 

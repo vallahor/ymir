@@ -779,7 +779,9 @@ pub fn known_of_extension(extension: []const u8) ?Known {
     if (extension.len == 0 or extension.len > EXTENSION_BYTES_MAX) return null;
     var buffer: [EXTENSION_BYTES_MAX]u8 = undefined;
     assert(extension.len <= buffer.len);
-    return BY_EXTENSION.get(std.ascii.lowerString(&buffer, extension));
+    const lower = buffer[0..extension.len];
+    std.ascii.lowerString(lower, extension);
+    return BY_EXTENSION.get(lower);
 }
 
 /// The table from a file name (exact case) to its built-in grammar, built from the names of

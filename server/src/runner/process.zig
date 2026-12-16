@@ -11149,7 +11149,7 @@ test "runner process: guide skips the bash of the git and stacks helpers" {
             .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
         });
         // skip: missing git binary on PATH.
-        if (!setup.term.success()) return error.SkipZigTest;
+        if (!setup.term.eql(.success)) return error.SkipZigTest;
         var results: [1]CoordinationRig.Output = undefined;
         var bodies: []const []const u8 = undefined;
         try rig.run_scripts_capture(&.{case.code}, &results, &bodies);
@@ -11700,7 +11700,7 @@ test "wait review: the handling request delivers the named call before re-parkin
     }, now);
     const bytes = try read_subagent_output(subagent.stdout.?, "\"type\":\"end\"");
     defer gpa.free(bytes);
-    try testing.expect((try subagent.wait(io)).success());
+    try testing.expect((try subagent.wait(io)).eql(.success));
     const end = subagent_wire.find_end(arena, bytes) orelse return error.NoSubagentEnd;
     try testing.expectEqual(.wait, end.status);
     try testing.expectEqualStrings("Handled the review mail.", end.text);
@@ -11755,7 +11755,7 @@ test "wait review: the handling request delivers the named call before re-parkin
     var resumed = try std.process.spawn(io, start);
     defer resumed.kill(io);
     gpa.free(try read_subagent_output(resumed.stdout.?, "\"type\":\"end\""));
-    try testing.expect((try resumed.wait(io)).success());
+    try testing.expect((try resumed.wait(io)).eql(.success));
     try serving.await(io);
     try testing.expectEqual(3, provider.bodies.items.len);
     const Message = struct { role: []const u8, content: ?[]const u8 = null };
@@ -12573,7 +12573,7 @@ fn test_client_turn(refuse_pin: bool) !void {
         @memmove(buffer[0 .. used - start], buffer[start..used]);
         used -= start;
     } else return error.OutputLimit;
-    try testing.expect((try child.wait(io)).success());
+    try testing.expect((try child.wait(io)).eql(.success));
     try testing.expect(answered);
     try testing.expect(completed);
     var client = try sqlite.Db.open(path, .read_only);
@@ -13399,7 +13399,7 @@ test "runner process: git{} returns the fixture status" {
         .environ_map = &env,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
     });
-    try testing.expect(commit.term.success());
+    try testing.expect(commit.term.eql(.success));
     const file = try std.fs.path.join(arena, &.{ root, "fixture-status.txt" });
     try dir.writeFile(io, .{ .sub_path = file, .data = "untracked" });
     const result = try run_policy_script(arena, base, "{}", "text(git{})");
@@ -14505,7 +14505,7 @@ test "runner process: project scripts with -c in their arguments run" {
     });
     // skip: missing python3 binary on /usr/bin:/bin.
     if (probe.term == .exited and probe.term.exited == 127) return error.SkipZigTest;
-    try testing.expect(probe.term.success());
+    try testing.expect(probe.term.eql(.success));
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "root");
@@ -14914,7 +14914,7 @@ fn request_subagent_checkout(
                 .clock = .awake,
             }) },
         });
-        if (!result.term.success()) {
+        if (!result.term.eql(.success)) {
             std.debug.print("fixture git: {s}{s}\n", .{ result.stdout, result.stderr });
             return error.TestUnexpectedResult;
         }
@@ -14947,7 +14947,7 @@ fn test_git(arena: std.mem.Allocator, folder: []const u8, args: []const []const 
         .environ_map = &env,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
-    if (!result.term.success()) return error.GitFailed;
+    if (!result.term.eql(.success)) return error.GitFailed;
 }
 
 // reference: src/plugin_host/host_test.odin:362
@@ -15180,7 +15180,7 @@ fn test_git_bare(arena: std.mem.Allocator, root: []const u8, env: *std.process.E
         .stderr_limit = .limited(4096),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
-    try std.testing.expect(result.term.success());
+    try std.testing.expect(result.term.eql(.success));
 }
 
 fn test_install_consent_plugin(
@@ -15248,7 +15248,7 @@ fn test_consent_command(
         .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } },
     });
     errdefer std.debug.print("plugin runner:\n{s}\n{s}\n", .{ call.stdout, call.stderr });
-    try std.testing.expect(call.term.success());
+    try std.testing.expect(call.term.eql(.success));
     const Reply = struct {
         id: ?u32 = null,
         result: ?struct { value: struct { text: []const u8 } } = null,

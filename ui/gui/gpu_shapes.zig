@@ -64,7 +64,7 @@ pub const Combine = enum(u2) {
     intersect = 3,
 };
 
-pub const Flags = packed struct(u8) {
+pub const Flags = bitpack struct(u8) {
     inset: bool = false,
     stroke_place: StrokePlace = .inside,
     dashed: bool = false,

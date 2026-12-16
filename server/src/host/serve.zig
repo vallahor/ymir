@@ -205,7 +205,7 @@ fn prune_stale_ephemeral_dirs(
     var it = dir.iterate();
     var checked: u32 = 0;
     while (checked < EPHEMERAL_PRUNE_MAX) : (checked += 1) {
-        const entry = it.next(io) catch break orelse break;
+        const entry = (it.next(io) catch break) orelse break;
         if (entry.kind != .directory) continue;
         const child = paths.join(gpa, os, &.{ ephemeral_root, entry.name }) catch continue;
         defer gpa.free(child);

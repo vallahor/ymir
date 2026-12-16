@@ -168,14 +168,14 @@ pub fn search(
             found.state = .partial;
             continue;
         };
-        const defs = trees.grammar_defs_until(arena, grammar, data, stop) catch |err| switch (err) {
+        const defs = (trees.grammar_defs_until(arena, grammar, data, stop) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             error.Timeout => {
                 found.state = .partial;
                 break;
             },
-        } orelse {
+        }) orelse {
             found.state = no_grammar;
             continue;
         };
@@ -579,7 +579,7 @@ const Walk = struct {
                             else => continue,
                         };
                     walk.folders += 1;
-                    const child_level = walk.enter_ignore(
+                    const child_level = (walk.enter_ignore(
                         child,
                         Ignore.FILE_NAME,
                         child_path,
@@ -587,7 +587,7 @@ const Walk = struct {
                     ) catch |err| {
                         child.close(io);
                         return err;
-                    } orelse {
+                    }) orelse {
                         child.close(io);
                         continue;
                     };

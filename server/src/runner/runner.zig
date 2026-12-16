@@ -4924,7 +4924,7 @@ fn session_items(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     if (asked < 1 or asked > session.SNAPSHOT_ITEMS) {
         return runner.reply_path(message.id, "limit", "limit: 1 to 200");
     }
-    const page = session.read_items(
+    const page = (session.read_items(
         arena,
         runner.writer.db,
         before,
@@ -4934,7 +4934,7 @@ fn session_items(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return runner.reply_kind(message.id, .internal, "the session items did not read"),
-    } orelse return runner.reply_kind(message.id, .internal, "an item does not fit in one message");
+    }) orelse return runner.reply_kind(message.id, .internal, "an item does not fit in one message");
     const items = try arena.alloc(codec.Raw, page.items.len);
     for (page.items, items) |data, *out| out.* = .{ .json = data };
     const next: ?[]const u8 = if (page.next > 0) try arena.print("{d}", .{page.next}) else null;
@@ -7156,7 +7156,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
             numstat_args[0..numstat_len],
             DIFF_BYTES_MAX,
         );
-        const use_list = if (tracked) |tracked_out| tracked_out.term.success() else |_| false;
+        const use_list = if (tracked) |tracked_out| tracked_out.term.eql(.success) else |_| false;
         const list_result = if (use_list) listing.await(runner.io) else listing.cancel(runner.io);
         const out = tracked catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -7167,7 +7167,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
             ),
             else => return runner.reply_kind(message.id, .internal, "Git diff failed."),
         };
-        if (!out.term.success()) {
+        if (!out.term.eql(.success)) {
             if (try diff_has_no_git(runner.io, arena, target_dir)) return runner.reply_unsupported(
                 message.id,
                 "git-worktree",
@@ -7204,7 +7204,7 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
-        if (listed) |names| if (names.term.success()) {
+        if (listed) |names| if (names.term.eql(.success)) {
             if (try append_untracked_stats(
                 runner.io,
                 arena,
@@ -7321,7 +7321,7 @@ fn compute_full_vcs_diff(
     defer list_memory.deinit();
     var listing = io.async(run_diff_git, .{ list_memory.allocator(), io, &ls_args });
     const tracked = run_diff_patch(arena, io, args[0..len], DIFF_BYTES_MAX);
-    const use_list = if (tracked) |patch| patch.term.success() else |_| false;
+    const use_list = if (tracked) |patch| patch.term.eql(.success) else |_| false;
     const list_result = if (use_list) listing.await(io) else listing.cancel(io);
     if (cancel) |flag| if (flag.load(.acquire)) return .canceled;
     const out = tracked catch |err| switch (err) {
@@ -7329,7 +7329,7 @@ fn compute_full_vcs_diff(
         error.Timeout => return .timed_out,
         else => return .failed,
     };
-    if (!out.term.success()) {
+    if (!out.term.eql(.success)) {
         const no_git = diff_has_no_git(io, arena, job.target_dir) catch return .out_of_memory;
         if (no_git) return .no_git;
         return .not_found;
@@ -7341,7 +7341,7 @@ fn compute_full_vcs_diff(
         error.OutOfMemory => return .out_of_memory,
         else => null,
     };
-    if (listed) |names| if (names.term.success()) {
+    if (listed) |names| if (names.term.eql(.success)) {
         const appended = untracked.append_patches(
             io,
             arena,
@@ -7386,7 +7386,7 @@ fn compute_full_vcs_diff(
             error.Timeout => return .timed_out,
             else => return .failed,
         };
-        if (!numstat.term.success()) return .failed;
+        if (!numstat.term.eql(.success)) return .failed;
         diff_meta.parse_numstat_z(
             arena,
             numstat.stdout,
@@ -8009,7 +8009,7 @@ test "runner: vcs/diff overlaps Git reads and preserves patch and spans" {
     });
     defer t.allocator.free(init.stdout);
     defer t.allocator.free(init.stderr);
-    try t.expect(init.term.success());
+    try t.expect(init.term.eql(.success));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "a.lua", .data = "local n = 9\n" });
 
     var fake: agent_module.FakeAgent = .init(t.allocator);
@@ -8078,7 +8078,7 @@ test "runner: vcs/diff timeout names the time limit" {
     });
     defer t.allocator.free(init.stdout);
     defer t.allocator.free(init.stderr);
-    try t.expect(init.term.success());
+    try t.expect(init.term.eql(.success));
 
     var fake: agent_module.FakeAgent = .init(t.allocator);
     defer fake.deinit();

@@ -326,7 +326,7 @@ fn hover_begin(
         if (state.opening != desired) state.deadline_ms = null;
         state.opening = desired;
         const delay = if (desired) delays.open_ms else delays.close_ms;
-        const deadline = state.deadline_ms orelse ctx.now_ms +| delay;
+        const deadline = state.deadline_ms orelse (ctx.now_ms +| delay);
         state.deadline_ms = deadline;
         if (ctx.now_ms >= deadline) {
             open.* = desired;
@@ -365,7 +365,7 @@ fn place(
     const frame = ctx.metrics.size;
     const card_w = options.width orelse
         if (ctx.metrics.unit == .pixel) 12 * ctx.metrics.line else 28;
-    const card_h = options.height orelse 5 * ctx.metrics.line;
+    const card_h = options.height orelse (5 * ctx.metrics.line);
     assert(std.math.isFinite(card_w) and card_w > 0);
     assert(std.math.isFinite(card_h) and card_h > 0);
     if (frame.width <= 0 or frame.height <= 0) return .{};

@@ -421,7 +421,7 @@ const GuideProject = struct {
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
         errdefer std.debug.print("git setup: {s}\n", .{result.stderr});
-        try testing.expect(result.term.success());
+        try testing.expect(result.term.eql(.success));
     }
 
     fn deinit(project: *GuideProject) void {
@@ -3820,7 +3820,7 @@ test "agent core: interrupt after a shell write compares and refreshes the guide
         .args = &.{ "-C", root, "init", "-q" },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
-    try testing.expect(init.term.success());
+    try testing.expect(init.term.eql(.success));
     var h: Harness = undefined;
     try h.start(&.{.{ .recorded = one_call("c1", "bash", "{}") }}, false);
     defer h.close();
@@ -3842,7 +3842,7 @@ test "agent core: interrupt after a shell write compares and refreshes the guide
         .cwd = .{ .dir = tmp.dir },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
-    try testing.expect(shell.term.success());
+    try testing.expect(shell.term.eql(.success));
     try testing.expect(agent.abort());
     const result = h.native.history.items()[2].blocks[0].tool_result.parts[0].text;
     try testing.expect(std.mem.find(u8, result, "files a command changed") != null);
@@ -5528,7 +5528,7 @@ test "agent core: finishing a streamed result keeps the tree observed at batch s
         }) catch return error.SkipZigTest; // skip: missing git binary on PATH.
         defer testing.allocator.free(git.stdout);
         defer testing.allocator.free(git.stderr);
-        try testing.expect(git.term.success());
+        try testing.expect(git.term.eql(.success));
         var h: Harness = undefined;
         try h.start(&.{
             .{ .recorded = one_call("c1", "codemode", "{\\\"code\\\":\\\"shell\\\"}") },

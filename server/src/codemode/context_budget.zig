@@ -69,7 +69,7 @@ const BYTES_PER_TOKEN: u64 = 4;
 /// `FOLD_AT_DEFAULT_MAX` (`fold.trigger` has no trigger there).
 pub fn fold_trigger_tokens(window: u64, fold_at: u64) u64 {
     if (window == 0) return if (fold_at > 0) fold_at else FOLD_AT_DEFAULT_MAX;
-    const share = window / 100 * FOLD_RESERVE_PERCENT + window % 100 * FOLD_RESERVE_PERCENT / 100;
+    const share = window / 100 * FOLD_RESERVE_PERCENT + (window % 100) * FOLD_RESERVE_PERCENT / 100;
     const limit = @max(window -| @max(share, FOLD_RESERVE_TOKENS_MIN), window / 2);
     if (fold_at == 0) return @min(limit, FOLD_AT_DEFAULT_MAX);
     if (limit == 0) return fold_at;

@@ -1,8 +1,8 @@
 # Gate and local builds
 
 The `zig build` steps below run the integration gate and build/run the local binaries in
-`zig-out/bin/`. They need Zig 0.17.1 and git, and no shell script: they work the same on macOS,
-Linux and Windows. Run them from any checkout or worktree.
+`zig-out/bin/`. They need Zig 0.18 (`minimum_zig_version` in `build.zig.zon`) and git, and no
+shell script: they work the same on macOS, Linux and Windows. Run them from any checkout or worktree.
 ## The gate
 
 `zig build gate -- REV` runs the gate of the revision REV. The program is `tools/gate/gate.zig`.
@@ -14,7 +14,7 @@ Linux and Windows. Run them from any checkout or worktree.
    `ZIG_GLOBAL_CACHE_DIR` keeps the zig cache of the old home. Each step uses the zig that runs `zig build gate`.
 3. It runs the steps in this order, each with its log file: `disk` (free space floor of 13 GiB
    and local `.zig-cache` cap below 976562 KiB, checked before cloning or compiling; `zig build disk`
-   runs it by hand), `fetch` (`zig build --fetch=needed`), `fmt` (`zig fmt --check --exclude zig-pkg .`),
+   runs it by hand), `fetch` (`zig build --configure`), `fmt` (`zig fmt --check --exclude zig-pkg .`),
    `test` (`zig build test --summary all`), `conformance`, and `doc_check`. Each build gets `-j2`.
    When `conformance` runs too, the `test` step also builds `conformance_server`: its ReleaseSafe
    compile uses the build slot that the long server test run leaves free.

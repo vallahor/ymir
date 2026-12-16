@@ -169,7 +169,9 @@ fn modules_of(arena: Allocator, v: std.json.Value) Allocator.Error!?[]const []co
 pub fn is_reserved_windows_name(stem: []const u8) bool {
     if (stem.len == 0 or stem.len > DEVICE_BYTES_MAX) return false;
     var lower: [DEVICE_BYTES_MAX]u8 = undefined;
-    return RESERVED_WINDOWS_NAMES.has(std.ascii.lowerString(&lower, stem));
+    const folded = lower[0..stem.len];
+    std.ascii.lowerString(folded, stem);
+    return RESERVED_WINDOWS_NAMES.has(folded);
 }
 
 /// The one shared plugin id validator: refuses reserved Windows device names (case-insensitively

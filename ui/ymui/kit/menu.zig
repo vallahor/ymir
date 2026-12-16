@@ -553,7 +553,7 @@ fn step(
         .home => count - 1,
         .end => 0,
         .up => from orelse 0,
-        .down => from orelse count - 1,
+        .down => from orelse (count - 1),
         else => unreachable,
     };
     for (1..count + 1) |offset| {
@@ -586,7 +586,7 @@ fn type_ahead(state: *State, items: []const Item, letter: u8, now_ms: u64) void 
 fn prefix(items: []const Item, pane: Pane, query: []const u8) ?u8 {
     assert(items.len <= ITEMS_MAX and query.len <= QUERY_BYTES_MAX);
     const count: u32 = @intCast(items.len);
-    const start: u32 = pane.active orelse count -| 1;
+    const start: u32 = pane.active orelse (count -| 1);
     for (1..count + 1) |offset| {
         const distance: u32 = @intCast(offset);
         const index = (start + distance) % count;

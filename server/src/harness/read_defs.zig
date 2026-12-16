@@ -714,7 +714,8 @@ const KIND_NAMES = "class, constant, enum, function, interface, macro, method, m
 fn outline_kind(word: []const u8) ?DefKind {
     var buffer: [32]u8 = undefined;
     if (word.len > buffer.len) return null;
-    const lower = std.ascii.lowerString(&buffer, word);
+    const lower = buffer[0..word.len];
+    std.ascii.lowerString(lower, word);
     if (KIND_ALIASES.get(lower)) |kind| return kind;
     if (OUTLINE_KINDS.get(lower)) |kind| return kind;
     if (std.mem.endsWith(u8, lower, "s")) {

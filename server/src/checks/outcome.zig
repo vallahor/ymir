@@ -27,5 +27,7 @@ pub fn tag_from_wire(name: []const u8) ?Tag {
     const longest = "Diagnostics".len;
     if (name.len > longest) return null;
     var buffer: [longest]u8 = undefined;
-    return std.meta.stringToEnum(Tag, std.ascii.lowerString(&buffer, name));
+    const lower = buffer[0..name.len];
+    std.ascii.lowerString(lower, name);
+    return std.meta.stringToEnum(Tag, lower);
 }

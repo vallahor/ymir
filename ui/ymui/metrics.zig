@@ -96,7 +96,7 @@ pub const TypeStyle = enum(u3) {
 
 pub const LabelType = struct { role: TextRole = .ui, style: TypeStyle = .normal };
 
-pub const Modifiers = packed struct(u8) {
+pub const Modifiers = bitpack struct(u8) {
     bold: bool = false,
     italic: bool = false,
     underline: bool = false,
@@ -127,7 +127,7 @@ pub const Rect = struct {
 };
 
 /// What a renderer can do beyond the required calls (its `support_*` declarations).
-pub const Support = packed struct(u8) {
+pub const Support = bitpack struct(u8) {
     mouse: bool = false,
     hover: bool = false,
     overlay_color: bool = false,

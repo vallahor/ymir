@@ -139,7 +139,7 @@ fn git(
         },
         else => return null,
     };
-    return if (result.term.success()) result.stdout else null;
+    return if (result.term.eql(.success)) result.stdout else null;
 }
 
 // reference: src/agent_core/subagent_scout_bounds_test.odin:12
@@ -162,7 +162,7 @@ test "ledger harness reference: subagent git state bounds and escapes dirty name
     for (commands) |command| {
         const argv = try std.mem.concat(arena, []const u8, &.{ &.{ "git", "-C", cwd }, command });
         const result = try std.process.run(arena, io, .{ .argv = argv });
-        try testing.expect(result.term.success());
+        try testing.expect(result.term.eql(.success));
     }
     for (0..NAMES_MAX + 1) |index| {
         const path = try arena.print("repo/d{d:0>2}.txt", .{index});

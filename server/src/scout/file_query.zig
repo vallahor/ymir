@@ -796,7 +796,7 @@ fn walk_directory(
             truncated.* = true;
             return;
         }
-        const entry = it.next(io) catch break orelse break;
+        const entry = (it.next(io) catch break) orelse break;
         const name = entry.name;
         if (name.len == 0) continue;
 
@@ -3278,10 +3278,10 @@ test "file_query: ge, gte, le, lte, one_of, any_of operator parity" {
     try std.testing.expect(eval_op(cell, .lte, .{ .integer = 10 }));
     try std.testing.expect(!eval_op(cell, .le, .{ .integer = 9 }));
 
-    var arr: std.json.Array = .init(std.testing.allocator);
-    defer arr.deinit();
-    try arr.append(.{ .integer = 5 });
-    try arr.append(.{ .integer = 10 });
+    var arr: std.json.Array = .empty;
+    defer arr.deinit(std.testing.allocator);
+    try arr.append(std.testing.allocator, .{ .integer = 5 });
+    try arr.append(std.testing.allocator, .{ .integer = 10 });
     try std.testing.expect(eval_op(cell, .one_of, .{ .array = arr }));
     try std.testing.expect(eval_op(cell, .any_of, .{ .array = arr }));
 }

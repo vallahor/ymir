@@ -3467,7 +3467,7 @@ test "reference path_guess_test" {
             .clock = .awake,
         } }).toDeadline(testing.io),
     });
-    try testing.expect(initialized.term.success());
+    try testing.expect(initialized.term.eql(.success));
     const git_context: Files.Context = .{ .io = testing.io, .root = git };
     try testing.expect((try guess(arena, &git_context, "only.odin")) == .none);
     try expect_guess((try guess(arena, &git_context, "k.odin")), "/kept/k.odin");

@@ -18,7 +18,7 @@ pub const Side = enum(u8) {
     server,
 };
 
-pub const Flags = packed struct(u8) {
+pub const Flags = bitpack struct(u8) {
     /// No id and no reply.
     notification: bool = false,
     /// The reply carries the seq of its event; `client_request_id` applies.

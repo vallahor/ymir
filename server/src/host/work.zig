@@ -289,7 +289,7 @@ pub fn serve_items(
         return host.reply_error(h, ref, id, .internal, "the session items did not read");
     };
     defer db.close();
-    const page = session_module.read_items(
+    const page = (session_module.read_items(
         arena,
         db,
         before,
@@ -298,7 +298,7 @@ pub fn serve_items(
         h.highlighter,
     ) catch {
         return host.reply_error(h, ref, id, .internal, "the session items did not read");
-    } orelse {
+    }) orelse {
         return host.reply_error(h, ref, id, .internal, "an item does not fit in one message");
     };
     const items = arena.alloc(codec.Raw, page.items.len) catch {

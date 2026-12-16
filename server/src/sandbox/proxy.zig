@@ -256,7 +256,7 @@ fn accept_loop(proxy: *Proxy, io: Io, listener: Listener) void {
     var accepted: u64 = 0;
     while (accepted < ACCEPTS_MAX) : (accepted += 1) {
         const stream = server.accept(io) catch |err| switch (err) {
-            error.ConnectionAborted, error.WouldBlock => continue,
+            error.ConnectionAborted => continue,
             error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
                 // Out of descriptors: wait for connections to end instead of spinning.
                 io.sleep(.fromMilliseconds(10), .awake) catch return;

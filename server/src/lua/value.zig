@@ -163,9 +163,9 @@ const OtherAdapter = struct {
 /// An array part for the keys 1..len(arr) and a hash part in insertion order (a nil value is a
 /// removed key). Kept as `std.MultiArrayList(Table)` in `Objects`.
 pub const Table = struct {
-    arr: std.ArrayListUnmanaged(Value) = .empty,
-    keys: std.ArrayListUnmanaged(Value) = .empty,
-    vals: std.ArrayListUnmanaged(Value) = .empty,
+    arr: std.ArrayList(Value) = .empty,
+    keys: std.ArrayList(Value) = .empty,
+    vals: std.ArrayList(Value) = .empty,
     index: KeyIndex = .empty,
     meta: Meta = .none,
     /// A table in a helper's text-like result: tostring and .. give it as text() shows it.
@@ -219,7 +219,7 @@ pub const Native = struct {
 comptime {
     // The 3 lists are 24 bytes each and the index 16; safe builds add a lock to each (32, 24).
     // The other fields take 24 bytes.
-    assert(@sizeOf(Table) == 3 * @sizeOf(std.ArrayListUnmanaged(Value)) + @sizeOf(KeyIndex) + 24);
+    assert(@sizeOf(Table) == 3 * @sizeOf(std.ArrayList(Value)) + @sizeOf(KeyIndex) + 24);
     assert(@sizeOf(Func) == 32);
     assert(@sizeOf(Native) == 48);
 }
@@ -229,11 +229,11 @@ comptime {
 /// pointer into a store lives until the next append to it: resolve the handle at the use.
 pub const Objects = struct {
     /// Grown through `ensure_bytes` only.
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
     tables: std.MultiArrayList(Table) = .empty,
     funcs: std.MultiArrayList(Func) = .empty,
     natives: std.MultiArrayList(Native) = .empty,
-    cells: std.ArrayListUnmanaged(Value) = .empty,
+    cells: std.ArrayList(Value) = .empty,
 
     /// The object arrays with their reserved index 0.
     pub fn init(arena: Allocator) Allocator.Error!Objects {

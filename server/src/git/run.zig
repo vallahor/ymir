@@ -213,7 +213,7 @@ pub fn wait(
     };
     return .{
         .output = try multi.toOwnedSlice(0),
-        .success = term.success(),
+        .success = term.eql(.success),
         .code = code,
         .end = end,
     };
@@ -304,7 +304,7 @@ pub fn run_captured(
     return .{
         .stdout = try multi.toOwnedSlice(0),
         .stderr = try multi.toOwnedSlice(1),
-        .success = term.success(),
+        .success = term.eql(.success),
         .code = code,
     };
 }

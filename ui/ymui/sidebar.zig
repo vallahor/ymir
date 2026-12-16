@@ -42,7 +42,7 @@ pub const Frame = struct {
 /// edge facing the content. End the column with `sidebar_end`.
 pub fn sidebar_begin(ctx: *Context, src: SourceLocation, options: SidebarOptions) Error!Frame {
     const pixels = ctx.metrics.unit == .pixel;
-    const expanded = options.width orelse ctx.metrics.line * (if (pixels) @as(f32, 10) else 20);
+    const expanded = options.width orelse (ctx.metrics.line * (if (pixels) @as(f32, 10) else 20));
     const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
     const rail = if (pixels) ctx.metrics.control_height(.medium) else 2;

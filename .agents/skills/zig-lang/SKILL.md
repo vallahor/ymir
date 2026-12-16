@@ -2,13 +2,12 @@
 name: zig-lang
 license: MIT
 description: >-
-  Zig 0.17.1 core for any task that reads or writes .zig, build.zig or build.zig.zon: the APIs
-  that changed since older Zig, main and std.Io, core rules for data layout, safety, limits,
-  memory and tests, and a map of references (performance, style, SIMD, C ABI, async, build).
+  Zig 0.18 core for any task that reads or writes .zig, build.zig or build.zig.zon: the APIs that
+  changed since older Zig, main and std.Io, core rules for data layout, safety, limits, memory
+  and tests, and a map of references (performance, style, SIMD, C ABI, async, build).
 ---
 
-# Zig 0.17.1
-
+# Zig 0.18
 Your training data is mostly Zig 0.11 to 0.14; much of it no longer compiles. This file is the
 core: read it whole, then read only the references that the task needs. When an API is unsure,
 read the std source, not memory (`std_dir` in `zig env`). The examples are compiled:
@@ -60,7 +59,7 @@ Each line has its std citations, its use and its pitfall in std-patterns.md, by 
 ## Workflow
 
 - Run `zig version` first. Pin `.minimum_zig_version` in build.zig.zon. Use the LLVM backend:
-  the self-hosted backend (`-fno-llvm`) hangs on aarch64-macos with 0.17.1.
+  the self-hosted backend (`-fno-llvm`) hangs on aarch64-macos with 0.17/0.18-dev.
 - Iterate with a type check, not a full build: `zig build check` (watch: build-test.md section 1).
 - When the change is done: the tests of the changed area (`zig build test -Dfilter=NAME`), then
   `zig fmt` on the changed files. Read the first `error:` and its `note:` lines. The project says
@@ -84,16 +83,22 @@ Each line has its std citations, its use and its pitfall in std-patterns.md, by 
 - Release modes: `zig build -Doptimize=ReleaseFast` (or `--release=fast`), `zig test
   -OReleaseFast`. A performance claim needs a measurement in a release mode, never in Debug.
 
-## Wrong (old Zig) → right (0.17.1)
+## Wrong (old Zig) → right (0.18)
 
 † marks a deprecated form that still compiles; the other old forms are compile errors. ‡:
 managed `std.AutoHashMap` is supported and is not deprecated; prefer `std.AutoHashMapUnmanaged`
-for new code. The 0.17.1 forms are compiled in probe and stdx 1 to 3.
+for new code.
 
-| Old | 0.17.1 |
+| Old | 0.18 |
 |---|---|
-| `std.ArrayList(T).init(gpa)` | `var l: std.ArrayList(T) = .empty;` (no stored allocator) |
+| `std.ArrayList(T).init(gpa)`, `ArrayListUnmanaged` | `var l: std.ArrayList(T) = .empty;` (no stored allocator) |
 | `l.append(x)`, `l.deinit()` | `try l.append(gpa, x)`, `l.deinit(gpa)`: allocator per call |
+| `std.json.Array.init(gpa)` | `var a: std.json.Array = .empty; try a.append(gpa, v);` |
+| `packed struct(u8)` / `packed union` | `bitpack struct(u8)` / `bitpack union` |
+| `a catch null != null` (mixed precedence) | `(a catch null) != null` (`zig fmt --upgrade` upgrades files) |
+| `const s = std.ascii.lowerString(&buf, in);` | `const s = buf[0..in.len]; std.ascii.lowerString(s, in);` (`void`, exact len) |
+| `term.success()` (`std.process.Child.Term`) | `term.eql(.success)` (`Term.success` is `const .{ .exited = 0 }`) |
+| `walker.deinit()` (`std.Io.Dir.Walker`) | `walker.deinit(io)` |
 | `AutoHashMap(K, V).init(gpa)` ‡ | `std.AutoHashMapUnmanaged(K, V) = .empty`, `put(gpa, k, v)` |
 | `AutoArrayHashMapUnmanaged`, `StaticBitSet`† | `std.array_hash_map.Auto`, `std.bit_set.Static` |
 | `PriorityQueue.init(gpa, ctx)`, `add` | `= .empty`, `push(gpa, x)`, `pop()`: least item first |
@@ -109,14 +114,14 @@ for new code. The 0.17.1 forms are compiled in probe and stdx 1 to 3.
 | `std.Thread.sleep(ns)` | `try io.sleep(.fromMilliseconds(1), .awake)` |
 | `std.net`, `crypto.random` | `std.Io.net` (needs `io`); `io.random(&b)`, `io.randomSecure(&b)` |
 | `@setCold(true)` | `@branchHint(.cold)` as the first statement of the block |
-| `@cImport(@cInclude("x.h"))` | `b.addTranslateC` in build.zig, `@import("x")` (build-test.md) |
+| `@cImport(...)`, `b.addTranslateC(...)` | explicit Zig `extern` C-ABI module (or external `translate-c` pkg) |
 | `DebugAllocator` †, `GeneralPurposeAllocator` | `init.gpa` (main); `std.heap.SafeAllocator` |
 | `argsAlloc`, `getenv` | `init.minimal.args.toSlice(arena)`, `init.environ_map.get(k)` |
 | `builtin.mode == .Debug` | `.debug`, `.safe`, `.fast`, `.small` |
 | `@Type(.{ .int = ... })` | `@Int(.unsigned, 12)`, `@Struct`, `@Union`, `@Enum`, `@Tuple` |
 | `.@"struct".fields`, `meta.fields` | `.@"struct".field_names`, `.field_types`, `.field_attrs` |
 | `std.builtin.Type` † | `std.lang.Type`: parallel slices per field (comptime.md section 3) |
-| `@intFromEnum`, `@enumFromInt` † | `@backingInt(e)`, `@fromBackingInt(n)` (packed structs too) |
+| `@intFromEnum`, `@enumFromInt` † | `@backingInt(e)`, `@fromBackingInt(n)` (`bitpack` structs too) |
 | `[_]u8{0} ** n`, `"ab" ** 3` | `@splat(0)` with a result type: `**` is removed, `++` stays |
 | `std.mem.indexOf*` † | `std.mem.find`, `findScalar`, `findLast`, `findPos`, `findAny` |
 | `std.mem.copyForwards`, `copyBackwards` † | `@memmove(dest, source)`: the regions may overlap |

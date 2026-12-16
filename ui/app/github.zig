@@ -161,8 +161,8 @@ pub fn api_error(arena: Allocator, res: Response, authenticated: bool) AError![]
             return arena.print(
                 "GitHub's rate limit is used up (resets at {d:0>2}:{d:0>2} UTC){s}",
                 .{
-                    res.reset / 3600 % 24,
-                    res.reset / 60 % 60,
+                    (res.reset / 3600) % 24,
+                    (res.reset / 60) % 60,
                     if (authenticated) "" else "; a token raises it",
                 },
             );

@@ -1047,10 +1047,10 @@ test "subagents scheduler: row is visible in project.db before any consumer sees
             defer ro.close();
             var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
-            const got = db_module.run_get(ro, arena_state.allocator(), run.id) catch {
+            const got = (db_module.run_get(ro, arena_state.allocator(), run.id) catch {
                 self.missing += 1;
                 return;
-            } orelse {
+            }) orelse {
                 self.missing += 1;
                 return;
             };

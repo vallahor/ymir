@@ -308,7 +308,9 @@ fn word_lower(text: []const u8, buffer: *[MODE_BYTES_MAX]u8) []const u8 {
         if (!word) break;
     }
     if (end > buffer.len) return "";
-    return std.ascii.lowerString(buffer, trimmed[0..end]);
+    const out = buffer[0..end];
+    std.ascii.lowerString(out, trimmed[0..end]);
+    return out;
 }
 
 /// The tracked files of `root` from `git -C root ls-files -z`; null: git failed.
@@ -326,7 +328,7 @@ fn git_files(arena: std.mem.Allocator, io: Io, stop: Stop, root: []const u8) Err
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    if (!result.term.success()) return null;
+    if (!result.term.eql(.success)) return null;
     var paths: std.ArrayList([]const u8) = .empty;
     var names = std.mem.splitScalar(u8, result.stdout, 0);
     while (names.next()) |name| {
@@ -471,7 +473,9 @@ fn count_files(arena: std.mem.Allocator, files: []const File) error{OutOfMemory}
         else if (file.head) |id| id else name: {
             const extension = grammars.extension_of(file.path);
             if (extension.len == 0 or extension.len > grammars.EXTENSION_BYTES_MAX) continue;
-            break :name std.ascii.lowerString(&buffer, extension);
+            const ext_lower = buffer[0..extension.len];
+            std.ascii.lowerString(ext_lower, extension);
+            break :name ext_lower;
         };
         const entry = try names.getOrPut(arena, name);
         if (!entry.found_existing) {
@@ -608,7 +612,7 @@ fn git_in(arena: std.mem.Allocator, root: []const u8, args: []const []const u8) 
     try argv.appendSlice(arena, &.{ "git", "-C", root });
     try argv.appendSlice(arena, args);
     const result = try std.process.run(arena, testing.io, .{ .argv = argv.items });
-    if (!result.term.success()) return error.TestGitFailed;
+    if (!result.term.eql(.success)) return error.TestGitFailed;
 }
 
 test "census: tracked files are counted; vendor, generated and untracked files are not" {

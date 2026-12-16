@@ -84,7 +84,7 @@ pub fn git(io: Io, memory: []u8, root: []const u8, args: []const []const u8) std
         .stderr_limit = .limited(OUTPUT_BYTES_MAX),
         .timeout = prep.git_deadline(io),
     });
-    return if (result.term.success())
+    return if (result.term.eql(.success))
         .{ .succeeded = result.stdout }
     else
         .{ .failed = result.stderr };

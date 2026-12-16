@@ -131,10 +131,10 @@ pub const Persistence = struct {
         var old: std.ArrayList([]const u8) = .empty;
         var iterator = pastes.iterate();
         for (0..PASTES_MAX) |_| {
-            const entry = iterator.next(io) catch |err| {
+            const entry = (iterator.next(io) catch |err| {
                 std.log.warn("Cannot list the pasted texts: {t}", .{err});
                 break;
-            } orelse break;
+            }) orelse break;
             const stat = pastes.statFile(io, entry.name, .{ .follow_symlinks = false }) catch
                 continue;
             if (stat.mtime.nanoseconds >= day_ago) continue;

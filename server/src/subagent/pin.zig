@@ -369,7 +369,7 @@ test "subagents pin: on another volume the pin is a copy (RAM disk)" {
     defer gpa.free(attach.stdout);
     defer gpa.free(attach.stderr);
     // skip: hdiutil RAM disk attach unavailable.
-    if (!attach.term.success()) return error.SkipZigTest;
+    if (!attach.term.eql(.success)) return error.SkipZigTest;
     const device = std.mem.trim(u8, attach.stdout, " \t\r\n");
     defer {
         const detach = std.process.run(
@@ -395,7 +395,7 @@ test "subagents pin: on another volume the pin is a copy (RAM disk)" {
     );
     defer gpa.free(erase.stdout);
     defer gpa.free(erase.stderr);
-    try testing.expect(erase.term.success());
+    try testing.expect(erase.term.eql(.success));
     var root_buffer: [PATH_MAX]u8 = undefined;
     const root = try std.mem.print(&root_buffer, "/Volumes/{s}/subagents", .{name});
 
@@ -410,5 +410,5 @@ test "subagents pin: on another volume the pin is a copy (RAM disk)" {
     const ran = try std.process.run(gpa, io, .{ .argv = &.{pinned} });
     defer gpa.free(ran.stdout);
     defer gpa.free(ran.stderr);
-    try testing.expect(ran.term.success());
+    try testing.expect(ran.term.eql(.success));
 }

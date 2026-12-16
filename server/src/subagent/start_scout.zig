@@ -462,18 +462,18 @@ fn scope_field(arena: Allocator, named: []const []const u8) Allocator.Error![]co
 
 /// The scout of a start that gave none: the definitions of the paths its task names.
 fn named_recipe(arena: Allocator, named: []const []const u8) Allocator.Error!Value {
-    var paths: std.json.Array = .init(arena);
-    for (named) |path| try paths.append(.{ .string = path });
+    var paths: std.json.Array = .empty;
+    for (named) |path| try paths.append(arena, .{ .string = path });
     var spec: std.json.ObjectMap = .empty;
     try spec.put(arena, "id", .{ .string = "named" });
     try spec.put(arena, "op", .{ .string = "symbols" });
-    var queries: std.json.Array = .init(arena);
-    try queries.append(.{ .object = spec });
+    var queries: std.json.Array = .empty;
+    try queries.append(arena, .{ .object = spec });
     var item: std.json.ObjectMap = .empty;
     try item.put(arena, "paths", .{ .array = paths });
     try item.put(arena, "queries", .{ .array = queries });
-    var items: std.json.Array = .init(arena);
-    try items.append(.{ .object = item });
+    var items: std.json.Array = .empty;
+    try items.append(arena, .{ .object = item });
     return .{ .array = items };
 }
 
@@ -762,8 +762,8 @@ fn recipe(arena: Allocator, item: Value) Allocator.Error!Recipe {
         var one: std.json.ObjectMap = .empty;
         try one.put(arena, "id", .{ .string = "orient" });
         try one.put(arena, "op", .{ .string = "orient" });
-        var orient: std.json.Array = .init(arena);
-        try orient.append(.{ .object = one });
+        var orient: std.json.Array = .empty;
+        try orient.append(arena, .{ .object = one });
         normalized.object = try item.object.clone(arena);
         try normalized.object.put(arena, "queries", .{ .array = orient });
     }
@@ -1241,8 +1241,8 @@ fn resolve_missing_recipe(
         var filtered = request;
         filtered.object = try request.object.clone(arena);
         if (used_array) {
-            var arr: std.json.Array = .init(arena);
-            for (kept_raw[0..kept_count]) |p| try arr.append(.{ .string = p });
+            var arr: std.json.Array = .empty;
+            for (kept_raw[0..kept_count]) |p| try arr.append(arena, .{ .string = p });
             try filtered.object.put(arena, "paths", .{ .array = arr });
         } else {
             try filtered.object.put(arena, "path", .{ .string = kept_raw[0] });
@@ -1250,7 +1250,7 @@ fn resolve_missing_recipe(
         var run_filtered = true;
         if (filtered.object.get("queries")) |qval| {
             if (qval == .array and qval.array.items.len <= query.QUERIES_MAX) {
-                var kept_queries: std.json.Array = .init(arena);
+                var kept_queries: std.json.Array = .empty;
                 for (qval.array.items) |qitem| {
                     if (qitem == .object) {
                         if (qitem.object.get("path")) |qp| {
@@ -1260,7 +1260,7 @@ fn resolve_missing_recipe(
                             }
                         }
                     }
-                    try kept_queries.append(qitem);
+                    try kept_queries.append(arena, qitem);
                 }
                 if (kept_queries.items.len == 0) {
                     run_filtered = false;

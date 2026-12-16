@@ -173,7 +173,7 @@ const Probe = struct {
         }
         if (!try drain(p.io, stderr, EXIT_MS_MAX)) return "native probe did not complete";
         const term = try child.wait(p.io);
-        if (!term.success()) return "native probe did not complete";
+        if (!term.eql(.success)) return "native probe did not complete";
         const before = markers[0] orelse return "window capture unavailable; see phase logs";
         const after = markers[1] orelse return "window capture unavailable; see phase logs";
         if (!std.mem.eql(u8, before.window, after.window) or

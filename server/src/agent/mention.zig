@@ -338,7 +338,8 @@ const KIND_ALIASES = std.StaticStringMap(Kind).initComptime(.{
 pub fn kind_of(raw: []const u8) ?Kind {
     var buffer: [KIND_BYTES_MAX]u8 = undefined;
     if (raw.len > buffer.len) return null;
-    const word = std.ascii.lowerString(&buffer, raw);
+    const word = buffer[0..raw.len];
+    std.ascii.lowerString(word, raw);
     if (KIND_ALIASES.get(word)) |kind| return kind;
     if (std.meta.stringToEnum(Kind, word)) |kind| return kind;
     if (std.mem.endsWith(u8, word, "s")) {

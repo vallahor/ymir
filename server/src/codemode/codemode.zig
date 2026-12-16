@@ -6948,7 +6948,7 @@ fn wait_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.
 fn duration_text(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
     const total: u64 = @intCast(@divFloor(@max(ms, 0) + 500, 1000));
     const hours = total / 3600;
-    const minutes = total % 3600 / 60;
+    const minutes = (total % 3600) / 60;
     const seconds = total % 60;
     if (hours > 0) return arena.print("{d}h{d}m{d}s", .{ hours, minutes, seconds });
     if (minutes > 0) return arena.print("{d}m{d}s", .{ minutes, seconds });

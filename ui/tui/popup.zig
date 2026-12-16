@@ -2599,10 +2599,10 @@ pub const AccessPopup = struct {
                 }
             }
             if (self.deny_caps.count() > 0) {
-                var arr = std.json.Array.init(arena);
+                var arr: std.json.Array = .empty;
                 for (std.enums.values(Capability)) |cap| {
                     if (self.deny_caps.contains(cap)) {
-                        try arr.append(.{ .string = cap.wire_name() });
+                        try arr.append(arena, .{ .string = cap.wire_name() });
                     }
                 }
                 try obj.put(arena, "deny_caps", .{ .array = arr });
@@ -2610,9 +2610,9 @@ pub const AccessPopup = struct {
             for (std.enums.values(SimpleRuleList)) |kind| {
                 const items = self.lists.getPtrConst(kind).items;
                 if (items.len == 0) continue;
-                var arr = std.json.Array.init(arena);
+                var arr: std.json.Array = .empty;
                 for (items) |item| {
-                    try arr.append(.{ .string = try arena.dupe(u8, item) });
+                    try arr.append(arena, .{ .string = try arena.dupe(u8, item) });
                 }
                 try obj.put(arena, kind.wire_key(), .{ .array = arr });
             }
@@ -2683,9 +2683,9 @@ pub const AccessPopup = struct {
             arena: Allocator,
         ) Allocator.Error!wire.Value {
             if (self.items.items.len == 0) return .null;
-            var arr = std.json.Array.init(arena);
+            var arr: std.json.Array = .empty;
             for (self.items.items) |host| {
-                try arr.append(.{ .string = try arena.dupe(u8, host) });
+                try arr.append(arena, .{ .string = try arena.dupe(u8, host) });
             }
             return .{ .array = arr };
         }

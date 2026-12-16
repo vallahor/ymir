@@ -702,7 +702,7 @@ fn scan_area_in(
     };
     defer dir.close(io);
     var walk = try dir.walk(gpa);
-    defer walk.deinit();
+    defer walk.deinit(io);
     for (0..ENTRY_COUNT_MAX) |_| {
         const entry = try walk.next(io) orelse break;
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;

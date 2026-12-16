@@ -887,7 +887,7 @@ pub fn binary_op(ev: *Eval, op: Op, a: Value, b: Value, id: NodeId) Error!Value 
         .concat => return concat(ev, a, b, id),
         inline .band, .bor, .bxor, .shl, .shr => |o| return bitwise(ev, o, a, b, id),
         inline .add, .sub, .mul, .div, .idiv, .mod, .pow => |o| {
-            if (a.kind == .int and b.kind == .int or a.kind == .float and b.kind == .float) {
+            if ((a.kind == .int and b.kind == .int) or (a.kind == .float and b.kind == .float)) {
                 return arith(ev, o, a, b, id);
             }
             const x = value.to_number(&ev.o, a);
@@ -1478,7 +1478,7 @@ fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
     var next = start;
     for (start..f.top_pcs.len) |_| {
         if (next >= f.top_pcs.len) break;
-        const out = run_ir(ev, f, f.top_pcs[next], true) catch |err| {
+        const out = (run_ir(ev, f, f.top_pcs[next], true) catch |err| {
             if (err != error.LuaError) return err;
             if (ev.unsupported or ev.exit_code != null) return err;
             if (ev.stmt_index < next) return err;
@@ -1492,7 +1492,7 @@ fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
             ev.note = .{};
             next = @as(usize, ev.stmt_index) + 1;
             continue;
-        } orelse return null;
+        }) orelse return null;
         // The values may be above the stack top: the run's end calls Lua again.
         return try ev.arena.dupe(Value, out);
     }

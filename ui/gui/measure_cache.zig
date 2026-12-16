@@ -64,7 +64,7 @@ pub const Cache = struct {
             .outcome = .bypass,
         };
 
-        const seed = @as(u64, @backingInt(label.role)) << 8 | @backingInt(label.style);
+        const seed = (@as(u64, @backingInt(label.role)) << 8) | @backingInt(label.style);
         const hash = std.hash.Wyhash.hash(seed, text);
         const tag: u32 = @truncate(hash >> 32);
         const home: usize = @intCast(hash & TABLE_MASK);
@@ -235,7 +235,7 @@ pub const ParaCache = struct {
             };
         }
 
-        const seed = @as(u64, @backingInt(label.role)) << 8 | @backingInt(label.style);
+        const seed = (@as(u64, @backingInt(label.role)) << 8) | @backingInt(label.style);
         const hash = std.hash.Wyhash.hash(seed, text);
         const tag: u32 = @truncate(hash >> 32);
         const home: usize = @intCast(hash & PARA_TABLE_MASK);

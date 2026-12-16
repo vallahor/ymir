@@ -974,8 +974,8 @@ fn request_route(
         try spec.put(arena, "id", .{ .string = "orientation" });
         try spec.put(arena, "op", .{ .string = "orient" });
     }
-    var queries = std.json.Array.init(arena);
-    try queries.append(.{ .object = spec });
+    var queries: std.json.Array = .empty;
+    try queries.append(arena, .{ .object = spec });
     try composed.put(arena, "queries", .{ .array = queries });
     return .{ .composed = .{ .object = composed } };
 }

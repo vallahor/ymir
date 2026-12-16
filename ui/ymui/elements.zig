@@ -932,7 +932,7 @@ const Name = union(enum) {
     id: Id,
 };
 
-const Flags = packed struct(u32) {
+const Flags = bitpack struct(u32) {
     attached: bool = false,
     grow_main: bool = false,
     clip_x: bool = false,

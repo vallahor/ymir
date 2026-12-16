@@ -1116,7 +1116,7 @@ fn read_git_child(
         .exited => |exit| exit,
         else => -1,
     };
-    return .{ .output = output.items, .success = term.success(), .code = code };
+    return .{ .output = output.items, .success = term.eql(.success), .code = code };
 }
 
 /// The print outside git: each file's path, size and change time, breadth first.
@@ -1436,7 +1436,7 @@ fn run_shell(io: Io, script: []const u8, argument: []const u8) !void {
         .stderr = .ignore,
     });
     defer child.kill(io);
-    if (!(try child.wait(io)).success()) return error.ShellFailed;
+    if (!(try child.wait(io)).eql(.success)) return error.ShellFailed;
 }
 
 test "tree print: after 32 MiB a small file still uses bytes, not modification time" {

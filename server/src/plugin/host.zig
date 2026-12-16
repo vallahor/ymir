@@ -559,7 +559,7 @@ fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found
             continue;
         }
         const open = db orelse continue;
-        const read = policy orelse consent.effective(arena, open, host.root, id) catch {
+        const read = (policy orelse consent.effective(arena, open, host.root, id)) catch {
             slot.@"error" = "the plugin consent store cannot be read";
             continue;
         };
@@ -586,10 +586,10 @@ fn gather_ids(
     var it = folder.iterate();
     entries: for (0..DIR_ENTRIES_MAX) |_| {
         if (ids.items.len >= PLUGINS_MAX) break;
-        const entry = it.next(io) catch |err| {
+        const entry = (it.next(io) catch |err| {
             std.log.debug("plugins: the plugin folder list stops: {t}", .{err});
             break;
-        } orelse break;
+        }) orelse break;
         if (entry.kind != .directory or !manifest_module.valid_id(entry.name)) continue;
         if (skip_container and std.mem.eql(u8, entry.name, NATIVE_FOLDER)) continue;
         for (ids.items) |id| {

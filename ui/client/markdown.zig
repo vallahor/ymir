@@ -330,7 +330,7 @@ fn scan_table_pipes(row: []const u8) PipeScan {
         if (row[i] == '`' and !is_escaped(row, i)) {
             var ticks: usize = 0;
             while (i + ticks < row.len and row[i + ticks] == '`') ticks += 1;
-            i = find_closing_backticks(row, i + ticks, ticks) orelse i + ticks;
+            i = find_closing_backticks(row, i + ticks, ticks) orelse (i + ticks);
             continue;
         }
         if (row[i] == '|' and !is_escaped(row, i)) {
@@ -360,7 +360,7 @@ fn parse_table_cells(bytes: []const u8, limit: u8, reject_overflow: bool) TableC
         if (inner[i] == '`' and !is_escaped(inner, i)) {
             var ticks: usize = 0;
             while (i + ticks < inner.len and inner[i + ticks] == '`') ticks += 1;
-            i = find_closing_backticks(inner, i + ticks, ticks) orelse i + ticks;
+            i = find_closing_backticks(inner, i + ticks, ticks) orelse (i + ticks);
             continue;
         }
         if (inner[i] == '|' and !is_escaped(inner, i)) {
@@ -1455,7 +1455,8 @@ pub fn fence_language(fence_line: []const u8) []const u8 {
 pub fn is_shell_lang(lang: []const u8) bool {
     if (lang.len == 0 or lang.len > SHELL_LANG_BYTES_MAX) return false;
     var lower: [SHELL_LANG_BYTES_MAX]u8 = undefined;
-    const folded = std.ascii.lowerString(lower[0..lang.len], lang);
+    const folded = lower[0..lang.len];
+    std.ascii.lowerString(folded, lang);
     return std.meta.stringToEnum(ShellLang, folded) != null;
 }
 

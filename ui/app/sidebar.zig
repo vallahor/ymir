@@ -365,7 +365,7 @@ pub const SideChild = struct {
 /// The tree lines of a subagent or `/btw` row under its session (user decision 2026-12-04,
 /// lesson 205): a line from the parent's icon down to each child, with an elbow into the
 /// child's icon. `link_tree` fills them from the rows below.
-pub const TreeLines = packed struct(u8) {
+pub const TreeLines = bitpack struct(u8) {
     /// A later sibling follows: the parent's line goes on below this row's elbow.
     more: bool = false,
     /// A child row follows: a line leaves this row's icon at its bottom.

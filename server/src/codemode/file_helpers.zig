@@ -160,7 +160,9 @@ pub fn entry_of(
     const ext = path[slash + dot ..];
     if (ext.len > 16) return null;
     var lower: [16]u8 = undefined;
-    const quoted = try arena.print("\"{s}\"", .{std.ascii.lowerString(&lower, ext)});
+    const ext_lower = lower[0..ext.len];
+    std.ascii.lowerString(ext_lower, ext);
+    const quoted = try arena.print("\"{s}\"", .{ext_lower});
     for (table.entries) |*entry| {
         const exts = entry.get("extensions") orelse continue;
         if (std.mem.find(u8, exts, quoted) != null) return entry;

@@ -240,7 +240,7 @@ pub fn write_long_check(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!
             const day_s: u32 = @intCast(@mod(seconds, std.time.s_per_day));
             try w.print("no progress since {d:0>2}:{d:0>2} UTC", .{
                 day_s / std.time.s_per_hour,
-                day_s % std.time.s_per_hour / std.time.s_per_min,
+                (day_s % std.time.s_per_hour) / std.time.s_per_min,
             });
         },
     }

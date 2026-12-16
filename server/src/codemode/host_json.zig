@@ -40,6 +40,12 @@ const NumberSource = struct {
         }
         return token;
     }
+    pub fn enableDiagnostics(source: *NumberSource, diagnostics: *std.json.Diagnostics) void {
+        source.scanner.enableDiagnostics(diagnostics);
+    }
+    pub fn saveDiagnostics(source: *const NumberSource) void {
+        source.scanner.saveDiagnostics();
+    }
 };
 
 fn check_range(number: []const u8) error{NumberOutOfRange}!void {

@@ -217,14 +217,14 @@ pub fn compute_stats_vcs_diff(
     defer list_memory.deinit();
     var listing = io.async(run_diff_git, .{ list_memory.allocator(), io, &ls_args });
     const tracked = run_diff_bounded(arena, io, numstat_args[0..numstat_len], DIFF_BYTES_MAX);
-    const use_list = if (tracked) |tracked_out| tracked_out.term.success() else |_| false;
+    const use_list = if (tracked) |tracked_out| tracked_out.term.eql(.success) else |_| false;
     const list_result = if (use_list) listing.await(io) else listing.cancel(io);
     const out = tracked catch |err| switch (err) {
         error.OutOfMemory => return .out_of_memory,
         error.Timeout => return .timed_out,
         else => return .failed,
     };
-    if (!out.term.success()) {
+    if (!out.term.eql(.success)) {
         const no_git = diff_has_no_git(io, arena, job.target_dir) catch return .out_of_memory;
         if (no_git) return .no_git;
         return .not_found;
@@ -254,7 +254,7 @@ pub fn compute_stats_vcs_diff(
         error.OutOfMemory => return .out_of_memory,
         else => null,
     };
-    if (listed) |names| if (names.term.success()) {
+    if (listed) |names| if (names.term.eql(.success)) {
         const appended = append_untracked_stats(
             io,
             arena,
@@ -321,7 +321,7 @@ pub fn compute_full_vcs_diff(
     defer list_memory.deinit();
     var listing = io.async(run_diff_git, .{ list_memory.allocator(), io, &ls_args });
     const tracked = run_diff_patch(arena, io, args[0..len], DIFF_BYTES_MAX);
-    const use_list = if (tracked) |patch| patch.term.success() else |_| false;
+    const use_list = if (tracked) |patch| patch.term.eql(.success) else |_| false;
     const list_result = if (use_list) listing.await(io) else listing.cancel(io);
     if (cancel) |flag| if (flag.load(.acquire)) return .canceled;
     const out = tracked catch |err| switch (err) {
@@ -329,7 +329,7 @@ pub fn compute_full_vcs_diff(
         error.Timeout => return .timed_out,
         else => return .failed,
     };
-    if (!out.term.success()) {
+    if (!out.term.eql(.success)) {
         const no_git = diff_has_no_git(io, arena, job.target_dir) catch return .out_of_memory;
         if (no_git) return .no_git;
         return .not_found;
@@ -341,7 +341,7 @@ pub fn compute_full_vcs_diff(
         error.OutOfMemory => return .out_of_memory,
         else => null,
     };
-    if (listed) |names| if (names.term.success()) {
+    if (listed) |names| if (names.term.eql(.success)) {
         const appended = untracked.append_patches(
             io,
             arena,
@@ -386,7 +386,7 @@ pub fn compute_full_vcs_diff(
             error.Timeout => return .timed_out,
             else => return .failed,
         };
-        if (!numstat.term.success()) return .failed;
+        if (!numstat.term.eql(.success)) return .failed;
         diff_meta.parse_numstat_z(
             arena,
             numstat.stdout,

@@ -545,7 +545,7 @@ pub const ScrollAnchor = struct {
 };
 
 /// Per-row expanded/fold/script-show flags keyed by stable item id (`row_open_key`).
-const RowFlags = packed struct(u16) {
+const RowFlags = bitpack struct(u16) {
     open: bool = false,
     groups_open: bool = false,
     groups_touched: bool = false,
@@ -5662,8 +5662,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const width = list_width;
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
     const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
-    const outer_height = options.height orelse @as(f32, @floatFromInt(options.lines)) *
-        ctx.metrics.line;
+    const outer_height = options.height orelse (@as(f32, @floatFromInt(options.lines)) *
+        ctx.metrics.line);
     const full_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     var row_budget = full_budget;
     const scroll_key = scroll_state_key(
@@ -10702,7 +10702,7 @@ fn thought_label(buffer: *[THOUGHT_BYTES_MAX]u8, seconds: ?i64, live: bool) []co
 }
 
 pub fn clock(buffer: *[CLOCK_BYTES_MAX]u8, seconds: u64) []const u8 {
-    const minute = seconds / 60 % 60;
+    const minute = (seconds / 60) % 60;
     const second = seconds % 60;
     if (seconds >= 3600) {
         const hour = seconds / 3600;

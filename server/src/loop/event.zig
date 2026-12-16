@@ -7,7 +7,7 @@ const std = @import("std");
 pub const Token = u64;
 pub const TOKEN_MAX: Token = (1 << 62) - 1;
 
-pub const Interest = packed struct(u8) {
+pub const Interest = bitpack struct(u8) {
     read: bool = false,
     write: bool = false,
     _: u6 = 0,

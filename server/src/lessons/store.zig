@@ -203,7 +203,7 @@ fn git(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    return if (result.term.success()) result.stdout else null;
+    return if (result.term.eql(.success)) result.stdout else null;
 }
 
 const Dates = struct {

@@ -309,7 +309,7 @@ test "subagent_scout: first request uses the receiver checkout" {
         errdefer std.debug.print("subagent {s}:\n{s}\n{s}\n", .{
             row.id, child.stdout, child.stderr,
         });
-        try testing.expect(child.term.success());
+        try testing.expect(child.term.eql(.success));
         const end = wire.find_end(arena, child.stdout) orelse return error.MissingSubagentEnd;
         try testing.expectEqual(.completed, end.status);
         provider.mutex.lockUncancelable(io);
@@ -343,7 +343,7 @@ fn checkout_git(
         .timeout = process_timeout(io),
     });
     errdefer std.debug.print("git: {s}\n", .{result.stderr});
-    try testing.expect(result.term.success());
+    try testing.expect(result.term.eql(.success));
 }
 
 fn expect_checkout_request(

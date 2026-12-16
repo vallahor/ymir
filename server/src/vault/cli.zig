@@ -423,13 +423,13 @@ const VaultView = union(enum) {
 
 /// Reads the vault metadata without a write; null after a message on `err`.
 fn read_vault(ctx: Context, vault_path: []const u8, err: *Writer) ExecError!?VaultView {
-    const metas = store.list_meta_existing(ctx.arena, ctx.io, vault_path) catch |e| switch (e) {
+    const metas = (store.list_meta_existing(ctx.arena, ctx.io, vault_path) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             try err.print("vault: cannot read {s}: {t}\n", .{ vault_path, e });
             return null;
         },
-    } orelse return .uninitialized;
+    }) orelse return .uninitialized;
     return .{ .ready = metas };
 }
 

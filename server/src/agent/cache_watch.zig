@@ -103,7 +103,7 @@ pub const State = enum { unknown, stable, changed, reset };
 pub const Change = enum { system, tools, history };
 
 /// What differs from the agent's previous request.
-pub const Delta = packed struct(u8) {
+pub const Delta = bitpack struct(u8) {
     base: bool = false,
     ttl: bool = false,
     system: bool = false,

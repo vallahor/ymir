@@ -118,7 +118,7 @@ const StandaloneRunner = struct {
             f.close(io);
             self.child.stdin = null;
         }
-        try testing.expect((try self.child.wait(io)).success());
+        try testing.expect((try self.child.wait(io)).eql(.success));
     }
 
     fn deinit(self: *StandaloneRunner) void {
@@ -780,5 +780,5 @@ test "standalone mail: acp_server e2e drains idle unsolicited mail turn without 
 
     stdin_f.close(io);
     child.stdin = null;
-    try testing.expect((try child.wait(io)).success());
+    try testing.expect((try child.wait(io)).eql(.success));
 }

@@ -676,7 +676,7 @@ fn git_run(
         .stderr_limit = .limited(OUTPUT_MAX),
         .timeout = git_deadline(io),
     });
-    if (result.term.success()) return .{ .succeeded = result.stdout };
+    if (result.term.eql(.success)) return .{ .succeeded = result.stdout };
     return .{ .failed = result.stderr };
 }
 
@@ -1117,7 +1117,7 @@ fn copy_path(
     var to = try cwd.openDir(io, target, .{});
     defer to.close(io);
     var walker = try from.walk(scratch);
-    defer walker.deinit();
+    defer walker.deinit(io);
     var count: u32 = 0;
     while (try walker.next(io)) |entry| {
         count += 1;
@@ -1207,7 +1207,7 @@ fn git(io: Io, cwd: []const u8, args: []const []const u8) !void {
     const result = try std.process.run(testing.allocator, io, .{ .argv = argv[0 .. 3 + args.len] });
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    if (!result.term.success()) return error.GitFailed;
+    if (!result.term.eql(.success)) return error.GitFailed;
 }
 
 /// A run that needs a tree, its strings owned by the testing allocator (admit takes them).

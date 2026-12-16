@@ -51,11 +51,16 @@ pub fn build(b: *std.Build) void {
   when C archives or build-time generator/lint executables are in the graph: MachO2 fails to link
   them (`TODO(MachO2)` in 0.17.1 / `unknown segment name '__DWARF'` in 0.18-dev) even for
   `-fno-emit-bin` check steps.
-  cached serialized configurer output valid when passthrough args change).
-- Package debugging (0.17.1+): `zig build --fork=<path>` ephemerally overrides a dependency across
-  the whole tree with a local checkout without touching `build.zig.zon`; `zig build
-  --print-configuration` prints the serialized build graph as ZON. `--zig-lib-dir` is now the
-  `ZIG_LIB_DIR` environment variable.
+- Package management (0.18): `zig build --fork=<path>` ephemerally overrides a dependency across
+  the whole tree with a local checkout without touching `build.zig.zon`; `zig build --print-tree`
+  visualizes all resolved package versions and hashes; `zig build --configure` fetches needed
+  packages and exits after configuration; `zig build --fetch` fetches all including lazy deps;
+  `zig build --print-configuration` renders the build graph as ZON. `--zig-lib-dir` is now
+  `ZIG_LIB_DIR`. Package-scoped maps live on `b.package` (`b.package.top_level_steps`,
+  `b.package.named_lazy_paths`).
+- Naked packages (0.18): for non-Zig tarballs/crates without `build.zig.zon`, specify `.version`
+  and `.paths = .{ ... }` next to `.url` in `build.zig.zon` so Zig hashes only the needed files
+  and produces named hashes (`<name>-<version>-__8AA...`) instead of `N-V-__8AA...`.
 - Options: `const trace = b.option(bool, "trace", "Enable tracing") orelse false;`, then
   `const options = b.addOptions(); options.addOption(bool, "trace", trace);` and
   `mod.addOptions("build_options", options);`. Code reads `@import("build_options").trace`.
@@ -66,10 +71,9 @@ pub fn build(b: *std.Build) void {
 - C code and libraries are module calls: `mod.addCSourceFiles(.{ .files = &.{"src/x.c"},
   .flags = &.{"-std=c11"} })`, `mod.addIncludePath(b.path("include"))`,
   `mod.linkSystemLibrary("z", .{})`, and `.link_libc = true` in the module options.
-- A C header becomes a module in the build, because `@cImport` and `@cInclude` are removed:
-  `const header = b.addTranslateC(.{ .root_source_file = b.path("include/x.h"), .target =
-  target, .optimize = optimize });`, `header.addIncludePath(b.path("include"));`, then
-  `mod.addImport("x_h", header.createModule());`. Code reads `@import("x_h")`.
+- C headers: `@cImport`, `@cInclude`, and `b.addTranslateC` are removed in 0.18. Write a small
+  Zig module with explicit `extern struct` / `extern "c" fn` declarations matching the C ABI
+  (or use an external `translate-c` package) and expose it via `b.createModule`.
 - Library: `const lib = b.addLibrary(.{ .name = "x", .linkage = .static, .root_module = mod
   });`, `lib.installHeader(b.path("include/x.h"), "x.h");`, `b.installArtifact(lib);`. The
   rules for the exported API are in [c-abi.md](c-abi.md).
@@ -139,8 +143,8 @@ test "every allocation failure is handled" {
   recompiles. `zig build --summary new` shows only the steps that did not come from the cache.
 - Never run `zig fetch <url>` with the shared global cache: it can store the archive with its
   top folder, and a later worktree then fails with "hash mismatch". Fill `zig-pkg/` with
-  `zig build --fetch=needed` (or `--fetch=all` to include lazy deps). Compute a new package hash
-  with an empty private cache: `ZIG_GLOBAL_CACHE_DIR=<empty folder> zig fetch <url>`.
+  `zig build --configure` (needed deps only) or `zig build --fetch` (includes lazy deps). Compute
+  naked package hashes with `.version` + `.paths` by omitting `.hash` and running `zig build --fetch`.
 - Each git worktree has its own `.zig-cache/` and `zig-out/` (often hundreds of MB). Delete them
   before you remove a finished worktree; on macOS run the `rm -rf` in the background, because
   it can take minutes.

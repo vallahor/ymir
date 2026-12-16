@@ -29,7 +29,7 @@ const Grid = struct {
 const RECORDS_MAX = 32 * 1024;
 const END: u16 = RECORDS_MAX;
 const OVERFLOW: u16 = END + 1;
-const Crop = packed struct(u64) {
+const Crop = bitpack struct(u64) {
     x: u6,
     y: u6,
     width_minus_one: u6,

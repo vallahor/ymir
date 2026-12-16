@@ -259,7 +259,7 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
                 };
             defer gpa.free(probe.stdout);
             defer gpa.free(probe.stderr);
-            if (probe.term.success()) return .{ .kind = kind, .available = true };
+            if (probe.term.eql(.success)) return .{ .kind = kind, .available = true };
             // Do not treat unrelated probe failures as proof of an outer sandbox.
             const nested = inherited_seatbelt() and probe.term == .exited and std.mem.eql(
                 u8,
@@ -288,7 +288,7 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
                 };
             defer gpa.free(probe.stdout);
             defer gpa.free(probe.stderr);
-            if (!probe.term.success()) {
+            if (!probe.term.eql(.success)) {
                 std.log.warn("sandbox: the bwrap probe failed: {s}", .{probe.stderr});
                 return .{
                     .kind = kind,
@@ -407,7 +407,7 @@ pub const PsCopy = struct {
             };
             defer gpa.free(result.stdout);
             defer gpa.free(result.stderr);
-            if (!result.term.success()) {
+            if (!result.term.eql(.success)) {
                 remove_temp(io, temp);
                 return "";
             }

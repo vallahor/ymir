@@ -152,7 +152,7 @@ fn system_segments(
             u8,
             block,
             INSTRUCTIONS_CLOSE,
-        ) orelse block.len - INSTRUCTIONS_CLOSE.len;
+        ) orelse (block.len - INSTRUCTIONS_CLOSE.len);
         const length = @min(close + INSTRUCTIONS_CLOSE.len, block.len);
         const path_start = INSTRUCTIONS_OPEN.len;
         const path_end = std.mem.findScalarPos(u8, block, path_start, '"') orelse path_start;

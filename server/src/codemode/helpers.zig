@@ -6619,7 +6619,7 @@ fn job_log(c: Call, path: []const u8, max_secs: f64, elapsed: f64) LuaFailure![]
     }
     if (log.len > WAIT_WINDOW_BYTES) {
         log = log[log.len -| WAIT_WINDOW_BYTES..];
-        const nl = std.mem.findScalar(u8, log, '\n') orelse log.len -| 1;
+        const nl = std.mem.findScalar(u8, log, '\n') orelse (log.len -| 1);
         log = log[@min(nl + 1, log.len)..];
     }
     return log;
@@ -7114,7 +7114,7 @@ fn is_listed_worktree(
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    if (!res.term.success()) return false;
+    if (!res.term.eql(.success)) return false;
     var lines = std.mem.splitScalar(u8, res.stdout, '\n');
     var count: u32 = 0;
     while (lines.next()) |raw| : (count += 1) {

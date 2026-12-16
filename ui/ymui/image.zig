@@ -106,8 +106,8 @@ pub fn image(
     options: ImageOptions,
 ) context.Error!?Placement {
     const size: metrics.Size = .{
-        .width = options.width orelse ctx.metrics.line * 8,
-        .height = options.height orelse ctx.metrics.line * 3,
+        .width = options.width orelse (ctx.metrics.line * 8),
+        .height = options.height orelse (ctx.metrics.line * 3),
     };
     std.debug.assert(valid_size(size));
     const icon: command.Icon = if (options.loading) .loader_circle else .layout_grid;

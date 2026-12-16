@@ -667,7 +667,7 @@ fn step_argv(arena: Allocator, step: Step, in: StepInputs) error{OutOfMemory}![]
     const j = in.jobs;
     return switch (step) {
         .disk => arena.dupe([]const u8, &.{ z, "build", "disk" }),
-        .fetch => arena.dupe([]const u8, &.{ z, "build", "--fetch=needed" }),
+        .fetch => arena.dupe([]const u8, &.{ z, "build", "--configure" }),
         .fmt => arena.dupe([]const u8, &.{ z, "fmt", "--check", "--exclude", "zig-pkg", "." }),
         .@"test" => if (in.conformance) arena.dupe([]const u8, &.{
             z, "build", "test", "conformance_server", "--summary", "all", j,

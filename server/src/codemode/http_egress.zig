@@ -741,7 +741,7 @@ fn format_denial(gpa: Allocator, decision: vault.EgressDecision) Allocator.Error
 
 fn append_percent_encoded(
     gpa: Allocator,
-    out: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayList(u8),
     value: []const u8,
 ) Allocator.Error!void {
     const hex = "0123456789ABCDEF";
@@ -763,7 +763,7 @@ fn build_base_url_with_query(
 ) Allocator.Error!vault.SecretBuf {
     if (query.len == 0) return try vault.SecretBuf.copy(gpa, base_url);
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
 
     try out.appendSlice(gpa, base_url);
@@ -827,13 +827,13 @@ pub fn prepare_egress(
     var outbound_body = try vault.SecretBuf.copy(gpa, req.body.content);
     errdefer outbound_body.deinit(gpa);
 
-    var injected_headers: std.ArrayListUnmanaged(InjectedHeader) = .empty;
+    var injected_headers: std.ArrayList(InjectedHeader) = .empty;
     errdefer {
         for (injected_headers.items) |*h| h.deinit(gpa);
         injected_headers.deinit(gpa);
     }
 
-    var prepared_bindings: std.ArrayListUnmanaged(vault.PreparedEgress) = .empty;
+    var prepared_bindings: std.ArrayList(vault.PreparedEgress) = .empty;
     errdefer {
         for (prepared_bindings.items) |*pb| pb.deinit(gpa);
         prepared_bindings.deinit(gpa);

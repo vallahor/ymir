@@ -858,7 +858,7 @@ fn append_runtime_git(
         },
         else => return,
     };
-    if (!res.term.success()) return;
+    if (!res.term.eql(.success)) return;
 
     var branch: []const u8 = "";
     var short_sha: []const u8 = "";

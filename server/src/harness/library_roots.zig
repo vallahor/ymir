@@ -975,7 +975,7 @@ fn entry_dir(arena: Allocator, options: Options, entry: Entry) Allocator.Error!?
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
-        if (result) |output| if (output.term.success()) {
+        if (result) |output| if (output.term.eql(.success)) {
             var lines = std.mem.splitScalar(u8, output.stdout, '\n');
             dir = try directory(arena, options, std.mem.trim(u8, lines.first(), " \t\r\n"));
         };

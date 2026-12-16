@@ -38,5 +38,5 @@ pub fn git(
         },
         else => return null,
     };
-    return if (result.term.success()) result.stdout else null;
+    return if (result.term.eql(.success)) result.stdout else null;
 }

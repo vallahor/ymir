@@ -191,10 +191,10 @@ fn start_loads(jobs: *ImageJobs, app: *App, renderer: *Renderer) bool {
     const timelines = [_]*const Timeline{ &app.timeline, &app.subagent_timeline };
     for (0..READS_PER_PUMP_MAX) |_| {
         const slot = jobs.free_slot() orelse break;
-        const read = app.images.read_next(app.gpa, &timelines, renderer.now_ms()) catch |err| {
+        const read = (app.images.read_next(app.gpa, &timelines, renderer.now_ms()) catch |err| {
             log.warn("Image load state error: {t}", .{err});
             return true;
-        } orelse break;
+        }) orelse break;
         const src, const input: Input = switch (read) {
             .completed => {
                 changed = true;

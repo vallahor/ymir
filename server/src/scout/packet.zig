@@ -90,7 +90,7 @@ pub const Note = enum {
 pub const DEADLINE_SECONDS_MAX = 15;
 
 /// The bounds that stopped a scan.
-pub const Stop = packed struct {
+pub const Stop = bitpack struct {
     deadline: bool = false,
     entries: bool = false,
     source_size: bool = false,

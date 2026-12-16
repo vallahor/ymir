@@ -159,7 +159,7 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
             .home = fixture.root(),
             .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
         });
-        try testing.expect(run.term.success());
+        try testing.expect(run.term.eql(.success));
     }
     var client = try Client.init(gpa, io, .{ .name = "diff-test", .timeout_ms = TIMEOUT_MS });
     defer client.deinit();
@@ -187,7 +187,7 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
         .home = fixture.root(),
         .timeout = @import("discover.zig").timeout_of(io, TIMEOUT_MS),
     });
-    try testing.expect(move.term.success());
+    try testing.expect(move.term.eql(.success));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = moved, .data = "zero\n" ++ lines });
     const renamed = try client.call(arena, .@"vcs/diff", .{
         .session = session,
@@ -575,6 +575,6 @@ test "client: spawned ymir-server --host with harness refuses real user state" {
     });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
-    try testing.expect(!res.term.success());
+    try testing.expect(!res.term.eql(.success));
     try testing.expect(std.mem.find(u8, res.stderr, "refusing real user state") != null);
 }

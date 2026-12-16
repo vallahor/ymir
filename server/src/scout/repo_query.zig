@@ -2817,8 +2817,8 @@ fn normalize_ext_pred(arena: Allocator, pred: JsonValue) Allocator.Error!JsonVal
     return switch (pred) {
         .string => |s| .{ .string = strip_leading_dot(s) },
         .array => |arr| blk: {
-            var out: std.json.Array = .init(arena);
-            try out.ensureTotalCapacity(arr.items.len);
+            var out: std.json.Array = .empty;
+            try out.ensureTotalCapacity(arena, arr.items.len);
             for (arr.items) |item| {
                 out.appendAssumeCapacity(switch (item) {
                     .string => |s| .{ .string = strip_leading_dot(s) },
@@ -5872,7 +5872,7 @@ fn try_fff_files_scan(
     const start_abs = try resolve_fff_start_abs(scout, arena, roots[0]) orelse return null;
     const stop = make_fff_stop(scout, opts);
     const fff_query = extract_path_query_hint(obj);
-    const found = searcher.search_files(
+    const found = (searcher.search_files(
         arena,
         start_abs,
         fff_query,
@@ -5882,7 +5882,7 @@ fn try_fff_files_scan(
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return .{ .fatal_error = "query: interrupted" },
         error.Timeout => return .{ .fatal_error = "query: deadline exceeded" },
-    } orelse return null;
+    }) orelse return null;
 
     if (found.total_matched > found.files.len) return null;
     if (found.files.len >= FFF_FILES_FETCH_MAX) return null;
@@ -5988,7 +5988,7 @@ fn try_fff_prefilter_sources(
         const safe_word: []const u8 = for (clean_lits.items) |lit| {
             if (Searcher.fff_word(lit, true)) break lit;
         } else return .fallback;
-        break :blk searcher.grep_ex(
+        break :blk (searcher.grep_ex(
             arena,
             start_abs,
             safe_word,
@@ -5998,7 +5998,7 @@ fn try_fff_prefilter_sources(
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return .{ .aborted = "query: interrupted" },
             error.Timeout => return .{ .aborted = "query: deadline exceeded" },
-        } orelse return .fallback;
+        }) orelse return .fallback;
     };
 
     if (!grep_res.complete or grep_res.regex_error != null) return .fallback;
@@ -6203,7 +6203,7 @@ fn try_fff_zero_hit_fallback(
         const path_term: []const u8 = for (terms) |t| {
             if (is_fff_path_hint(t)) break t;
         } else return .none;
-        const found = searcher.search_files(
+        const found = (searcher.search_files(
             arena,
             start_abs,
             path_term,
@@ -6213,7 +6213,7 @@ fn try_fff_zero_hit_fallback(
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return .{ .aborted = "query: interrupted" },
             error.Timeout => return .{ .aborted = "query: deadline exceeded" },
-        } orelse return .none;
+        }) orelse return .none;
 
         var rows: std.ArrayList(Row) = .empty;
         for (found.files) |hit| {
@@ -6256,7 +6256,7 @@ fn try_fff_zero_hit_fallback(
         .symbols, .refs => .classify,
         else => .none,
     };
-    const fuzzy = searcher.fuzzy_grep(
+    const fuzzy = (searcher.fuzzy_grep(
         arena,
         start_abs,
         term,
@@ -6267,7 +6267,7 @@ fn try_fff_zero_hit_fallback(
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return .{ .aborted = "query: interrupted" },
         error.Timeout => return .{ .aborted = "query: deadline exceeded" },
-    } orelse return .none;
+    }) orelse return .none;
 
     if (fuzzy.hits.len == 0) return .none;
 

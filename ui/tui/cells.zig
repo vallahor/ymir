@@ -20,7 +20,7 @@ pub const LINKS_MAX: u16 = 1024;
 pub const URL_BYTES_MAX = 2048;
 pub const LINK_STORE_BYTES_MAX: u32 = 256 << 10;
 
-pub const Color = packed struct(u32) {
+pub const Color = bitpack struct(u32) {
     kind: Kind = .default,
     r: u8 = 0,
     g: u8 = 0,
@@ -41,7 +41,7 @@ pub const Color = packed struct(u32) {
 
 pub const Underline = enum(u3) { none, single, double, curly, dotted, dashed };
 
-pub const Mods = packed struct(u16) {
+pub const Mods = bitpack struct(u16) {
     bold: bool = false,
     dim: bool = false,
     italic: bool = false,
@@ -61,7 +61,7 @@ pub const Mods = packed struct(u16) {
 pub const LinkId = enum(u16) { none = 0, _ };
 
 /// Unused bits are zero, so two styles compare as integers.
-pub const Style = packed struct(u128) {
+pub const Style = bitpack struct(u128) {
     fg: Color = .default,
     bg: Color = .default,
     underline_color: Color = .default,

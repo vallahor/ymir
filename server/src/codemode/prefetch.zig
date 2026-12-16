@@ -176,7 +176,7 @@ const Scan = struct {
         const keys = ast.span_ids(node.list2);
         const values = ast.span_ids(node.list);
         if (keys.len > 0 and keys[0] == 0) {
-            result = .{ .array = std.array_list.Managed(Value).init(arena) };
+            result = .{ .array = .empty };
         }
         for (keys, values) |key, expr| {
             const literal_key = key == 0 or ast.get(key, .kind) == .string;
@@ -195,7 +195,7 @@ const Scan = struct {
                 continue;
             };
             if (key == 0 and result == .array and field != .null) {
-                try result.array.append(field);
+                try result.array.append(arena, field);
             } else if (key != 0 and result == .object) {
                 const name = ast.str_text(@intCast(ast.get(key, .v)));
                 if (field == .null) {

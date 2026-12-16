@@ -316,7 +316,7 @@ fn run_cli_checked(
         error.Timeout => error.TimedOut,
         else => error.CliFailed,
     };
-    if (!result.term.success()) {
+    if (!result.term.eql(.success)) {
         if (is_sign_in_message(result.stderr) or is_sign_in_message(result.stdout)) {
             return error.NotSignedIn;
         }

@@ -59,7 +59,7 @@ pub fn parse(args: []const []const u8, err: *Writer) Writer.Error!?Options {
             .@"--call" => options.operation = text,
             .@"--input" => options.input = text,
             .@"--repeat" => {
-                const repeat = std.fmt.parseInt(u32, text, 10) catch REPEAT_MAX + 1;
+                const repeat = std.fmt.parseInt(u32, text, 10) catch (REPEAT_MAX + 1);
                 if (repeat > REPEAT_MAX) {
                     try err.print("plugin-check: --repeat is 0 to {d}\n" ++ USAGE, .{REPEAT_MAX});
                     return null;

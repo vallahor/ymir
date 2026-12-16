@@ -1294,7 +1294,7 @@ fn try_fff_discover(
     else
         try std.fs.path.join(arena, &.{ ctx.root_path, norm_base });
     const stop = make_stop(ctx);
-    const found = searcher.search_files(
+    const found = (searcher.search_files(
         arena,
         start_abs,
         "",
@@ -1304,7 +1304,7 @@ fn try_fff_discover(
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         error.Timeout => return error.Timeout,
-    } orelse return null;
+    }) orelse return null;
 
     if (found.total_matched > found.files.len) return null;
     if (found.files.len == 0 or found.files.len >= FFF_FILES_FETCH_MAX) return null;
@@ -1351,7 +1351,7 @@ fn fff_prefilter(
     if (!searcher.fff_ready()) return candidates;
     const stop = make_stop(ctx);
     // An empty query at the root lists every indexed file with the size and mtime fff read.
-    const indexed = searcher.search_files(
+    const indexed = (searcher.search_files(
         arena,
         ctx.root_path,
         "",
@@ -1362,7 +1362,7 @@ fn fff_prefilter(
         error.Canceled => return error.Canceled,
         // fff's own deadline: the full scan answers; check_limits keeps the call's deadline.
         error.Timeout => return candidates,
-    } orelse return candidates;
+    }) orelse return candidates;
     if (indexed.total_matched > indexed.files.len) return candidates;
     const options: fff.GrepOptions = .{
         .mode = .plain,
@@ -1375,11 +1375,11 @@ fn fff_prefilter(
         searcher.grep_ex(arena, ctx.root_path, literals[0], options, stop)
     else
         searcher.multi_grep(arena, ctx.root_path, literals, null, options, stop);
-    const found = found_or_error catch |err| switch (err) {
+    const found = (found_or_error catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         error.Timeout => return candidates,
-    } orelse return candidates;
+    }) orelse return candidates;
     if (!found.complete or found.regex_error != null) return candidates;
     const now_s = Io.Timestamp.now(ctx.io, .real).toSeconds();
     return narrow_candidates(
@@ -1613,7 +1613,7 @@ fn load_folder_ignores(
             ignore.release();
             continue;
         };
-        const level = ignore.enter_text(
+        const level = (ignore.enter_text(
             arena,
             bytes,
             rel_dir,
@@ -1622,7 +1622,7 @@ fn load_folder_ignores(
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => unreachable,
-        } orelse continue;
+        }) orelse continue;
         folder.levels.set(kind, level);
     }
 }
@@ -1767,12 +1767,12 @@ fn scan_content_shard_inner(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => continue,
-            } orelse continue;
+            }) orelse continue;
 
         var file_hits_count: u32 = 0;
         var file_raw: std.ArrayList(RawContentHit) = .empty;
@@ -2070,12 +2070,12 @@ fn run_content_mode(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => continue,
-            } orelse continue;
+            }) orelse continue;
         var entries_opt: ?[]const read_defs.Entry = null;
         var defs_computed = false;
 
@@ -2312,12 +2312,12 @@ fn scan_count_shard_inner(
         defer _ = file_arena_state.reset(.retain_capacity);
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => continue,
-            } orelse continue;
+            }) orelse continue;
         var file_hits: u32 = 0;
         if (matcher.can_scan_file()) {
             var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);
@@ -2485,12 +2485,12 @@ fn run_count_mode(
     for (candidates) |cand| {
         const file_arena = file_arena_state.allocator();
         try check_limits(ctx);
-        const bytes = read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
+        const bytes = (read_text(file_arena, ctx.io, root_dir, cand.rel_path) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 else => continue,
-            } orelse continue;
+            }) orelse continue;
         var file_hits: u32 = 0;
         if (matcher.can_scan_file()) {
             var scanner = FileLiteralScanner.init(bytes, matcher, ignore_case);

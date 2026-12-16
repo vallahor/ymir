@@ -140,7 +140,7 @@ fn run(init: std.process.Init) !void {
         .argv = &.{ "git", "-c", "init.templateDir=", "init", "-q", root },
         .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } },
     });
-    if (!git.term.success()) return error.GitInit;
+    if (!git.term.eql(.success)) return error.GitInit;
     var project = try Io.Dir.cwd().openDir(io, root, .{});
     defer project.close(io);
     try project.createDirPath(io, ".git/info");

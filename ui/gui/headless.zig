@@ -71,7 +71,7 @@ pub const Rect = struct { x: f32, y: f32, width: f32, height: f32 };
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
 
 /// The modifiers of a key or a pointer command.
-pub const Mods = packed struct(u8) {
+pub const Mods = bitpack struct(u8) {
     shift: bool = false,
     ctrl: bool = false,
     alt: bool = false,

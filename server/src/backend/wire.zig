@@ -158,7 +158,7 @@ pub const PermissionEvent = struct {
 };
 
 /// Which usage fields a backend actually reported (absent/null differs from 0).
-pub const UsageReported = packed struct(u8) {
+pub const UsageReported = bitpack struct(u8) {
     input: bool = false,
     output: bool = false,
     cache_read: bool = false,

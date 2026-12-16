@@ -318,7 +318,7 @@ pub const SubagentLoad = struct {
 /// Tracks a monotonic generation and session identity so duplicate requests dedupe cleanly
 /// and stale or out-of-order replies after a session or project switch are discarded.
 pub const PaletteLoad = struct {
-    pub const CorePending = packed struct(u8) {
+    pub const CorePending = bitpack struct(u8) {
         commands: bool = false,
         models: bool = false,
         schema: bool = false,
@@ -329,7 +329,7 @@ pub const PaletteLoad = struct {
         }
     };
 
-    pub const ExtraPending = packed struct(u8) {
+    pub const ExtraPending = bitpack struct(u8) {
         providers: bool = false,
         settings: bool = false,
         model_tools: bool = false,

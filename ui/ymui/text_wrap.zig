@@ -306,7 +306,7 @@ const Wrapper = struct {
             const from = @max(run.start, start);
             const to = @min(run.end(), end);
             total += run.box_width orelse
-                wrapper.width_of(run.role, wrapper.text[from..to]) + run.pad;
+                (wrapper.width_of(run.role, wrapper.text[from..to]) + run.pad);
         }
         return total;
     }

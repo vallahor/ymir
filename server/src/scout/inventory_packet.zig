@@ -77,11 +77,11 @@ pub fn make(
     const w = &body.writer;
     const start = std.mem.findLast(u8, page.text, "[more: scout ");
     if (start) |i| {
-        const end = std.mem.findScalarPos(u8, page.text, i, '\n') orelse page.text.len - 1;
+        const end = std.mem.findScalarPos(u8, page.text, i, '\n') orelse (page.text.len - 1);
         w.writeAll(page.text[0..i]) catch return error.OutOfMemory;
         w.writeAll(page.text[end + 1 ..]) catch return error.OutOfMemory;
     } else w.writeAll(page.text) catch return error.OutOfMemory;
-    var inventories: std.json.Array = .init(arena);
+    var inventories: std.json.Array = .empty;
     for (roots, names, 0..) |root, name, i| {
         if (i == selected or !std.fs.path.isAbsolute(root)) continue;
         const extra = try external.page(
@@ -97,7 +97,7 @@ pub fn make(
             .page => |p| p,
             .failure => |reason| return .{ .failure = reason },
         };
-        try inventories.append(try decode(
+        try inventories.append(arena, try decode(
             arena,
             try std.json.Stringify.valueAlloc(
                 arena,

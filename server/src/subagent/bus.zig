@@ -111,9 +111,9 @@ pub fn claim(
 ) ClaimError!ClaimResult {
     if (pattern.len > PATTERN_BYTES_MAX) return error.PatternTooLong;
     for (bus.holds.items) |h| {
-        if (eql(h.who, who) and (eql(h.pattern, pattern) or !wild(
+        if (eql(h.who, who) and (eql(h.pattern, pattern) or (!wild(
             pattern,
-        ) and covers(h.pattern, pattern))) return .{ .granted = true };
+        ) and covers(h.pattern, pattern)))) return .{ .granted = true };
     }
     const queued = bus.want_of(who, pattern) != null;
     if (!queued) {
@@ -174,7 +174,7 @@ pub fn release(bus: *Bus, who: []const u8, pattern: []const u8, now_ms: i64) All
         if (pattern.len == 0 or eql(
             h.pattern,
             pattern,
-        ) or overlap(pattern, h.pattern) and wild(pattern)) {
+        ) or (overlap(pattern, h.pattern) and wild(pattern))) {
             _ = bus.holds.orderedRemove(i);
             n += 1;
         }
@@ -209,7 +209,7 @@ fn grant(bus: *Bus, now_ms: i64, skip: []const u8) Allocator.Error!void {
             assert(b < r.wants.len);
             const ra = rank(r.wants[a], r.now_ms);
             const rb = rank(r.wants[b], r.now_ms);
-            return ra > rb or ra == rb and r.wants[a].since < r.wants[b].since;
+            return ra > rb or (ra == rb and r.wants[a].since < r.wants[b].since);
         }
     };
     std.sort.insertion(usize, order, Rank{

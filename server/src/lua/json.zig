@@ -585,7 +585,7 @@ pub fn decode(ev: *Eval, v: Value) Error!Value {
     };
     const s = value.as_str(&ev.o, v);
     if (std.mem.find(u8, s, "[ymir: output cut here;")) |at| {
-        const end = std.mem.findScalar(u8, s[at..], '\n') orelse s.len - at;
+        const end = std.mem.findScalar(u8, s[at..], '\n') orelse (s.len - at);
         const msg = try ev.arena.print("json.decode: {s}", .{s[at..][0..end]});
         return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
     }

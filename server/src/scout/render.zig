@@ -213,7 +213,7 @@ fn chain(
     offset: u32,
     drop_scope: bool,
 ) Allocator.Error!JsonValue {
-    var out = std.json.Array.init(arena);
+    var out: std.json.Array = .empty;
     const all = get(request, "queries") orelse return .{ .array = out };
     if (all != .array) return .{ .array = out };
     const items = all.array.items;
@@ -243,7 +243,7 @@ fn chain(
         if (paged.len > 0 and std.mem.eql(u8, string_of(get(item, "id")), paged)) {
             try own.put(arena, "offset", .{ .integer = offset });
         }
-        try out.append(.{ .object = own });
+        try out.append(arena, .{ .object = own });
     }
     return .{ .array = out };
 }
@@ -279,10 +279,10 @@ fn continuation(
         if (meta.mode == .run and !has_spec(request, id)) {
             for (meta.mode.run.next_specs) |spec| {
                 if (!std.mem.eql(u8, string_of(get(spec, "id")), id)) continue;
-                var queries = std.json.Array.init(arena);
-                try queries.append(try with_offset(arena, spec, offset));
-                var run = std.json.Array.init(arena);
-                try run.append(.{ .string = id });
+                var queries: std.json.Array = .empty;
+                try queries.append(arena, try with_offset(arena, spec, offset));
+                var run: std.json.Array = .empty;
+                try run.append(arena, .{ .string = id });
                 try call.put(arena, "run", .{ .array = run });
                 try call.put(arena, "queries", .{ .array = queries });
                 if (meta.id.len > 0) try call.put(arena, "investigation_id", .{ .string = meta.id });

@@ -104,7 +104,8 @@ pub fn clamp_effort_input(model: []const u8, input: EffortInput) ?types.Effort {
 pub fn parse_effort_input(model: []const u8, raw: []const u8) error{InvalidEffort}!?types.Effort {
     var lower_buf: [16]u8 = undefined;
     if (raw.len == 0 or raw.len > lower_buf.len) return error.InvalidEffort;
-    const lower = std.ascii.lowerString(lower_buf[0..raw.len], raw);
+    const lower = lower_buf[0..raw.len];
+    std.ascii.lowerString(lower, raw);
     const input = std.meta.stringToEnum(EffortInput, lower) orelse return error.InvalidEffort;
     return clamp_effort_input(model, input);
 }

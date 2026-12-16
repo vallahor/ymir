@@ -1296,7 +1296,7 @@ fn run_git(
         .timeout = timeout.toDeadline(io),
     });
     return .{
-        .ok = out.term.success(),
+        .ok = out.term.eql(.success),
         .stdout = out.stdout,
         .stderr = out.stderr,
     };

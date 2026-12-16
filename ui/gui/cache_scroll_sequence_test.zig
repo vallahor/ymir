@@ -62,8 +62,8 @@ fn draw(renderer: *Renderer, frame: usize, mode: Mode) !void {
     scene.appendAssumeCapacity(clip(VIEW));
     for (0..40) |i| {
         const y = VIEW.y - offset + @as(f32, @floatFromInt(i)) * 37.5;
-        const box = rect(VIEW.x + 10 + @as(f32, @floatFromInt(i % 4 * 3)), y, 180, 30);
-        const radius: f32 = @floatFromInt(i % 3 * 5);
+        const box = rect(VIEW.x + 10 + @as(f32, @floatFromInt((i % 4) * 3)), y, 180, 30);
+        const radius: f32 = @floatFromInt((i % 3) * 5);
         const color: Color = if (i == 9 and frame % 2 == 1) .{
             .r = 255,
             .g = 255,

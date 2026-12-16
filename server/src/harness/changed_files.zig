@@ -567,7 +567,7 @@ fn run_git(arena: std.mem.Allocator, io: Io, argv: []const []const u8) error{Out
         },
         else => return .failed,
     };
-    return if (result.term.success()) .{ .output = result.stdout } else .failed;
+    return if (result.term.eql(.success)) .{ .output = result.stdout } else .failed;
 }
 
 test {
@@ -615,7 +615,7 @@ test "harness changed files: written and deleted files since the start, sorted" 
             try argv.appendSlice(a, &.{ "-c", "user.email=t@t" });
             try argv.appendSlice(a, args);
             const result = try std.process.run(a, testing.io, .{ .argv = argv.items });
-            try testing.expect(result.term.success());
+            try testing.expect(result.term.eql(.success));
         }
     };
     // skip: missing git binary on PATH.
@@ -680,7 +680,7 @@ test "harness changed files: new, nested, same-size, deleted, staged and moved f
             try argv.appendSlice(a, &.{ "-c", "user.email=t@t" });
             try argv.appendSlice(a, args);
             const result = try std.process.run(a, testing.io, .{ .argv = argv.items });
-            try testing.expect(result.term.success());
+            try testing.expect(result.term.eql(.success));
         }
         fn put(dir: Io.Dir, path: []const u8, data: []const u8) PutError!void {
             if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(testing.io, parent);
@@ -757,7 +757,7 @@ fn test_git(arena: std.mem.Allocator, dir: []const u8, args: []const []const u8)
         args,
     });
     const result = try std.process.run(arena, std.testing.io, .{ .argv = argv });
-    try std.testing.expect(result.term.success());
+    try std.testing.expect(result.term.eql(.success));
 }
 
 fn test_put(dir: Io.Dir, path: []const u8, data: []const u8) !void {

@@ -788,7 +788,7 @@ test "discover: spawned binary with YMIR_PROC_HARNESS refuses real user state" {
     });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
-    try std.testing.expect(!res.term.success());
+    try std.testing.expect(!res.term.eql(.success));
     try std.testing.expect(std.mem.find(u8, res.stderr, "real user state") != null);
 }
 

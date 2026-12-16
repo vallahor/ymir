@@ -979,11 +979,11 @@ fn look_result(
     };
     if (found.state == null) return refused(arena, "subagent: no subagent {s}", .{id});
     if (try coordination.admit_peer_run(arena, found.id)) |denied| return denied;
-    const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
+    const data = (db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .text = "subagent: project.db cannot be opened", .failed = true },
-        } orelse return .{ .text = "{}" };
+        }) orelse return .{ .text = "{}" };
     return .{ .text = try arena.print("{{\"result\":{s}}}", .{data}) };
 }
 
@@ -1788,10 +1788,10 @@ fn route_pin(coordination: *Coordination, arena: Allocator) Allocator.Error!?Rou
     var buffer: [db_module.ROUTE_PIN_BYTES_MAX]u8 = undefined;
     const session = coordination.coordinator.caller.session;
     if (session.len == 0) return null;
-    const stored = db_module.route_pin_get(coordination.db, &buffer, session) catch |err| {
+    const stored = (db_module.route_pin_get(coordination.db, &buffer, session) catch |err| {
         std.log.warn("subagents: the route pin of {s} did not read: {t}", .{ session, err });
         return null;
-    } orelse return null;
+    }) orelse return null;
     const model_text, const effort_text = std.mem.cutScalar(u8, stored, '\t') orelse
         .{ stored, "" };
     const model = std.mem.trim(u8, model_text, " \t\r\n");
@@ -2302,7 +2302,8 @@ fn plan_state_of(raw: []const u8) PlanStateGiven {
     if (word.len == 0) return .none;
     var buffer: [16]u8 = undefined;
     if (word.len > buffer.len) return .unknown;
-    const lower = std.ascii.lowerString(&buffer, word);
+    const lower = buffer[0..word.len];
+    std.ascii.lowerString(lower, word);
     const parsed = std.meta.stringToEnum(PlanStateWord, lower) orelse return .unknown;
     return .{ .state = switch (parsed) {
         .todo => .todo,
@@ -2631,8 +2632,8 @@ fn wait_helper(
             coordination.wait_run(arena, .{
                 .name = id,
                 .targets_json = targets_json,
-                .deadline_ms = deadline orelse admitted_ms +| wait_ms,
-                .active_until_ms = active_until orelse admitted_ms +| active_wait_ms,
+                .deadline_ms = deadline orelse (admitted_ms +| wait_ms),
+                .active_until_ms = active_until orelse (admitted_ms +| active_wait_ms),
                 .any_mail = args.mail,
             }, &fingerprint, &outcome, stop) catch |err| return failed(arena, "wait", err);
         if (view == .wait) notice = outcome.notice;
@@ -2656,11 +2657,11 @@ fn wait_helper(
         } else null;
         // report{}'s table of an ended run; a result that does not read is left out.
         const result: ?std.json.Value = if (shown.ended) result: {
-            const data = db_module.result_get(coordination.db, arena, &ended.run.?) catch |err|
+            const data = (db_module.result_get(coordination.db, arena, &ended.run.?) catch |err|
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => break :result null,
-                } orelse break :result null;
+                }) orelse break :result null;
             break :result std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch
                 null;
         } else null;
@@ -3601,8 +3602,8 @@ fn make_string_array_value(
     arena: Allocator,
     items: []const []const u8,
 ) Allocator.Error!std.json.Value {
-    var arr = std.json.Array.init(arena);
-    try arr.ensureTotalCapacity(items.len);
+    var arr: std.json.Array = .empty;
+    try arr.ensureTotalCapacity(arena, items.len);
     for (items) |s| {
         arr.appendAssumeCapacity(.{ .string = try arena.dupe(u8, s) });
     }
@@ -3748,11 +3749,11 @@ fn unknown_keep_error(
     const keep = raw_obj.get("keep").?;
     const fixed = switch (keep) {
         .array => |array| blk: {
-            var items: std.json.Array = .init(arena);
+            var items: std.json.Array = .empty;
             for (array.items) |item| {
                 if (item == .string and std.mem.eql(u8, item.string, bad)) {
-                    if (close) |name| try items.append(.{ .string = name });
-                } else try items.append(item);
+                    if (close) |name| try items.append(arena, .{ .string = name });
+                } else try items.append(arena, item);
             }
             break :blk try query_next.with_arg(arena, raw_obj, "keep", .{ .array = items });
         },
@@ -4447,7 +4448,7 @@ pub fn query_with(
                 try normalized_root.put(arena, "queries", .{ .object = norm_map });
             },
             .array => |arr| {
-                var norm_arr: std.json.Array = .init(arena);
+                var norm_arr: std.json.Array = .empty;
                 for (arr.items) |item| {
                     if (item == .object) {
                         if (try with_without_db_error(
@@ -4462,9 +4463,9 @@ pub fn query_with(
                             .ok => |obj| obj,
                             .err => |alias_err| return .{ .failed = true, .text = alias_err },
                         };
-                        try norm_arr.append(.{ .object = sub_norm });
+                        try norm_arr.append(arena, .{ .object = sub_norm });
                     } else {
-                        try norm_arr.append(item);
+                        try norm_arr.append(arena, item);
                     }
                 }
                 normalized_root = try clone_json_object(arena, normalized_root);
@@ -5423,11 +5424,11 @@ fn subagent_status(
     const shown = coordination.subagent_text(arena, &found, .status, 0, "", false) catch |err|
         return failed(arena, "subagent.status", err);
     const result: ?std.json.Value = if (shown.ended) result: {
-        const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
+        const data = (db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => break :result null,
-            } orelse break :result null;
+            }) orelse break :result null;
         break :result std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch null;
     } else null;
     const pause_cause: ?run_module.PauseCause = if (found.run) |run|
@@ -6195,11 +6196,11 @@ fn subagent_control(
     const shown = coordination.subagent_text(arena, &found, .status, 0, "", false) catch |err|
         return failed(arena, "subagent", err);
     const result: ?std.json.Value = if (shown.ended) result: {
-        const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
+        const data = (db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => break :result null,
-            } orelse break :result null;
+            }) orelse break :result null;
         break :result std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch null;
     } else null;
     const pause_cause: ?run_module.PauseCause = if (found.run) |run|
@@ -6584,10 +6585,9 @@ fn validate_and_build_report(
     var summary = std.mem.trim(u8, args.summary, " \t\r\n");
     if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
     const word = std.mem.trim(u8, args.status, " \t\r\n");
-    const status = STATUS_WORDS.get(std.ascii.lowerString(
-        try arena.alloc(u8, word.len),
-        word,
-    )) orelse return .{ .refused = try refused(
+    const lower_word = try arena.alloc(u8, word.len);
+    std.ascii.lowerString(lower_word, word);
+    const status = STATUS_WORDS.get(lower_word) orelse return .{ .refused = try refused(
         arena,
         "{s}: status {s} is not one of \"pass\", \"issues\" or \"blocked\". Form: {s}",
         .{
@@ -7833,7 +7833,8 @@ fn check_text(
     var text = std.mem.trim(u8, raw, " \t\r\n");
     if (std.mem.endsWith(u8, text, ".")) text = text[0 .. text.len - 1];
     if (text.len == 0) return;
-    const low = std.ascii.lowerString(try arena.alloc(u8, text.len), text);
+    const low = try arena.alloc(u8, text.len);
+    std.ascii.lowerString(low, text);
     const exit: ?i64 = exit: {
         for ([_][]const u8{ "exited", "exit" }) |key| {
             const at = std.mem.find(u8, low, key) orelse continue;
@@ -13208,7 +13209,7 @@ fn wait_mail(
         .call = call,
         .explicit = explicit,
         .duration_ms = wait_ms,
-        .deadline_ms = active_until orelse coordination.clock.wall_ms() +| wait_ms,
+        .deadline_ms = active_until orelse (coordination.clock.wall_ms() +| wait_ms),
     };
     const ready = coordination.await_script_wait(.{ .mail = args }, arena, stop) catch |err|
         switch (err) {
@@ -17267,7 +17268,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
         .environ_map = &env,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
     });
-    try testing.expect(init.term.success());
+    try testing.expect(init.term.eql(.success));
     const child = child: {
         const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
         defer {
@@ -17294,7 +17295,7 @@ fn expect_handoff(status: run_module.Report, case: enum { clean, question, later
         });
     };
     errdefer std.debug.print("subagent: {s}\n{s}\n", .{ child.stderr, child.stdout });
-    try testing.expect(child.term.success());
+    try testing.expect(child.term.eql(.success));
     const end = subagent_wire.find_end(arena, child.stdout) orelse return error.MissingSubagentEnd;
     try testing.expectEqual(.completed, end.status);
     host.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .done = end.text } } });

@@ -623,12 +623,14 @@ fn expect_state_message(case: StateCase) !void {
         .data = "not a journal",
     });
     const safe_root = ymir_client.fixture.safe_root;
+    const shared_env = [_]safe_root.EnvPair{.{ .name = "YMIR_HOST_MODE", .value = "shared" }};
     const result = try safe_root.run_isolated(arena, io, .{
         .root = fixture.root(),
         .home = try std.fs.path.join(arena, &.{ fixture.root(), "h" }),
         .tmp = fixture.root(),
         .state_dir = fixture.state_dir(),
         .project = project,
+        .extra_env = &shared_env,
     }, .{
         .argv = &.{ fixture.server_path(), "-p", "hello" },
         .cwd = .{ .path = project },
@@ -690,8 +692,8 @@ fn expect_start_folder(case: FolderCase) !void {
         .cwd = .{ .path = sub },
         .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
     });
-    if (!result.term.success()) std.log.err("print: {s}", .{result.stderr});
-    try testing.expect(result.term.success());
+    if (!result.term.eql(.success)) std.log.err("print: {s}", .{result.stderr});
+    try testing.expect(result.term.eql(.success));
     try cwd.access(io, state_file, .{});
     try testing.expectError(
         error.FileNotFound,
@@ -1385,7 +1387,7 @@ test "oneshot: cli real host prompt, stdin, @file, @image, --model, --list-model
             &.{ "--no-session", "--model", "m:high", "@note.txt", "@pic.png", "ask this" },
             "piped context\n",
         );
-        if (!res.term.success()) std.log.err("cli run stderr: {s}", .{res.stderr});
+        if (!res.term.eql(.success)) std.log.err("cli run stderr: {s}", .{res.stderr});
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
         try testing.expectEqualStrings("answered\n", res.stdout);
 
@@ -1412,7 +1414,7 @@ test "oneshot: cli real host prompt, stdin, @file, @image, --model, --list-model
         defer fixture.stop(io);
         try fixture.start(arena, io, &.{ "--text", "ok" });
         const lm = try spawn_ymir_binary(arena, io, &fixture, real_bin, &.{"--list-models"}, null);
-        if (!lm.term.success()) std.log.err("list-models stderr: {s}", .{lm.stderr});
+        if (!lm.term.eql(.success)) std.log.err("list-models stderr: {s}", .{lm.stderr});
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, lm.term);
         try testing.expect(std.mem.find(u8, lm.stdout, "fake/m") != null);
     }

@@ -278,7 +278,7 @@ fn git_test(io: Io, cwd: []const u8, args: []const []const u8) !void {
     const result = try std.process.run(testing.allocator, io, .{ .argv = argv[0 .. 7 + args.len] });
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
-    if (!result.term.success()) return error.GitFailed;
+    if (!result.term.eql(.success)) return error.GitFailed;
 }
 
 /// A repository on `main` with one commit and a worktree on branch `ymir/w` with 2 commits
