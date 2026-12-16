@@ -414,6 +414,7 @@ pub fn build(b: *std.Build) void {
     bench_arm.has_side_effects = true;
     b.step("bench_arm", "Make a bench arm dir (DIR, or --clean DIR, after --)")
         .dependOn(&bench_arm.step);
+    add_gui_rs(b);
     // `zig build bench_orchestration -- plan|score|compare ...`: orchestration fine-tuning
     // benchmark harness (A0-A4, T1-T4).
     const bench_orchestration = b.addRunArtifact(tool_exe(b, "orchestration_bench"));
@@ -987,6 +988,40 @@ fn add_client_check(opt: UiOptions, step: *std.Build.Step) void {
     opt.check.dependOn(step);
     opt.check_clients.dependOn(step);
 }
+/// The Rust GUI on Rune in `gui/` (a Cargo workspace with its own pinned toolchain): cargo runs
+/// with `gui/` as its working directory so `gui/rust-toolchain.toml` applies.
+/// `gui_rs` builds it, `run_gui_rs -- ARGS` runs it from the repo root (Rune's `--list-scenes`,
+/// `--scene NAME`, `--snap FILE.png`), `gui_rs_check` runs rustfmt and clippy, and
+/// `gui_rs_test` runs its tests.
+fn add_gui_rs(b: *std.Build) void {
+    const cargo_build = gui_rs_cargo(b, &.{ "cargo", "build", "--locked", "--workspace" });
+    b.step("gui_rs", "Build the Rust GUI in gui/").dependOn(&cargo_build.step);
+
+    const run = b.addSystemCommand(&.{"gui/target/debug/ymir-gui-rs"});
+    run.setCwd(b.path("."));
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    run.step.dependOn(&cargo_build.step);
+    b.step("run_gui_rs", "Run the Rust GUI (pass args after --)").dependOn(&run.step);
+
+    const format = gui_rs_cargo(b, &.{ "cargo", "fmt", "--all", "--check" });
+    const clippy = gui_rs_cargo(b, &.{
+        "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings",
+    });
+    clippy.step.dependOn(&format.step);
+    b.step("gui_rs_check", "Check the Rust GUI with rustfmt and clippy").dependOn(&clippy.step);
+
+    const tests = gui_rs_cargo(b, &.{ "cargo", "test", "--locked", "--workspace" });
+    b.step("gui_rs_test", "Run the tests of the Rust GUI").dependOn(&tests.step);
+}
+
+fn gui_rs_cargo(b: *std.Build, argv: []const []const u8) *std.Build.Step.Run {
+    const run = b.addSystemCommand(argv);
+    run.setCwd(b.path("gui"));
+    run.has_side_effects = true;
+    return run;
+}
+
 fn add_ui(b: *std.Build, opt: UiOptions) void {
     const ui_test = b.step("ui_test", "Run the tests of the wire client and the TUI");
     const clients_step = b.step(

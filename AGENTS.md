@@ -6,6 +6,9 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
   GPU dependency); they talk to the server only through the wire.
 - `ui/tui/`, `ui/app/`, and `ui/gui/`: terminal UI (`ymir`) and desktop GUI (`ymir-gui`)
   frontends. Selectable with `-Dui=none|tui|gui|both` (default `both`).
+- `gui/`: the new desktop GUI in Rust on Rune (`anomalyco/rune` at a pinned rev), its own Cargo
+  workspace and toolchain; `zig build gui_rs|run_gui_rs|gui_rs_check|gui_rs_test`. `ui/gui/` stays
+  the live reference until it is replaced.
 - `tools/`: native Zig programs built and run via `build.zig` (move touched `tools/*.lua` to Zig).
 - `docs/architecture/primitives.zon`: primitives, ownership roots, invariants, and review/skill
   traits (`zig build doc_check`; `zig build primitives_classify -- <path>...`).

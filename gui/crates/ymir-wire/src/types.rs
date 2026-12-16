@@ -1,0 +1,333 @@
+//! The wire vocabularies and the records the GUI reads. Each enum variant maps to its wire name;
+//! an unknown name is a decode error. A member a record does not name is skipped at decode.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A closed wire vocabulary: the enum, its wire names, and serde through those names.
+macro_rules! wire_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident = $wire:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            /// Every variant, in declaration order.
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            /// The wire name.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $($name::$variant => $wire),+
+                }
+            }
+
+            /// The variant of a wire name, or `None` for a name this client does not know.
+            pub fn parse(text: &str) -> Option<$name> {
+                match text {
+                    $($wire => Some($name::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<$name, D::Error> {
+                let text = String::deserialize(deserializer)?;
+                $name::parse(&text).ok_or_else(|| serde::de::Error::unknown_variant(&text, &[$($wire),+]))
+            }
+        }
+    };
+}
+
+wire_enum!(SessionStatus { Idle = "idle", Running = "running", Interrupted = "interrupted" });
+
+wire_enum!(TurnStatus { Running = "running", Completed = "completed", Interrupted = "interrupted", Failed = "failed" });
+
+wire_enum!(ItemStatus { Running = "running", Completed = "completed", Failed = "failed" });
+
+wire_enum!(ItemKind {
+    UserMessage = "user_message",
+    AgentMessage = "agent_message",
+    Reasoning = "reasoning",
+    ToolCall = "tool_call",
+    Command = "command",
+    FileChange = "file_change",
+    Request = "request",
+    Notice = "notice",
+    Mail = "mail",
+    Compaction = "compaction",
+    Reference = "reference",
+    Subagent = "subagent",
+    Custom = "x-ymir/custom",
+});
+
+wire_enum!(EventType {
+    SessionUpdated = "session.updated",
+    TurnStarted = "turn.started",
+    TurnCompleted = "turn.completed",
+    ItemStarted = "item.started",
+    ItemDelta = "item.delta",
+    ItemUpdated = "item.updated",
+    ItemCompleted = "item.completed",
+    QueueUpdated = "queue.updated",
+    RequestOpened = "request.opened",
+    RequestResolved = "request.resolved",
+    SettingsUpdated = "settings.updated",
+    InboxUpdated = "inbox.updated",
+    SubagentUpdated = "subagent.updated",
+    PresenceUpdated = "presence.updated",
+    StatusUpdated = "status.updated",
+    StatsUpdated = "stats.updated",
+    Resync = "resync",
+    PtyOutput = "x-ymir/pty.output",
+    Oracle = "x-ymir/oracle",
+    GrammarNotice = "x-ymir/grammar.notice",
+    BacklogChanged = "x-ymir/backlog.changed",
+    GrammarProgress = "x-ymir/grammar.progress",
+    GrammarsInstalled = "x-ymir/grammars.installed",
+});
+
+wire_enum!(
+    /// The `data.kind` of an error reply.
+    ErrorKind {
+        Parse = "parse",
+        InvalidRequest = "invalid_request",
+        MethodNotFound = "method_not_found",
+        InvalidParams = "invalid_params",
+        Internal = "internal",
+        Overloaded = "overloaded",
+        NotInitialized = "not_initialized",
+        Forbidden = "forbidden",
+        Unsupported = "unsupported",
+        CursorGone = "cursor_gone",
+        Conflict = "conflict",
+        SettingScope = "setting_scope",
+        NotFound = "not_found",
+        Unauthorized = "unauthorized",
+    }
+);
+
+wire_enum!(
+    /// The methods a client calls.
+    Method {
+        Initialize = "initialize",
+        ProjectSessions = "project/sessions",
+        SessionCreate = "session/create",
+        SessionClose = "session/close",
+        SessionFork = "session/fork",
+        SessionUpdate = "session/update",
+        SessionSubscribe = "session/subscribe",
+        SessionPolicyLog = "session/policy_log",
+        SessionUnsubscribe = "session/unsubscribe",
+        SessionStats = "session/stats",
+        SessionRead = "session/read",
+        SessionExport = "session/export",
+        SessionItems = "session/items",
+        FilesHistory = "files/history",
+        FilesUndo = "files/undo",
+        TurnStart = "turn/start",
+        TurnInterrupt = "turn/interrupt",
+        QueueList = "queue/list",
+        QueueCancel = "queue/cancel",
+        QueueClear = "queue/clear",
+        ContextCompact = "context/compact",
+        CommandExec = "command/exec",
+        CommandInterrupt = "command/interrupt",
+        RequestRespond = "request/respond",
+        CommandsList = "commands/list",
+        SkillsSet = "skills/set",
+        ModelList = "model/list",
+        SettingsRead = "settings/read",
+        SettingsWrite = "settings/write",
+        SettingsSchema = "settings/schema",
+        VcsStatus = "vcs/status",
+        VcsDiff = "vcs/diff",
+        FsRead = "fs/read",
+        FilesFind = "x-ymir/files/find",
+        SymbolsFind = "x-ymir/symbols/find",
+        FsExists = "x-ymir/fs/exists",
+        PluginCommand = "x-ymir/plugin/command",
+        PluginInspect = "x-ymir/plugin/inspect",
+        PluginSet = "x-ymir/plugin/set",
+        GrammarsStatus = "x-ymir/grammars/status",
+        GrammarsInstall = "x-ymir/grammars/install",
+        Usage = "x-ymir/usage",
+        ProvidersList = "x-ymir/providers/list",
+        ProvidersKey = "x-ymir/providers/key",
+        ProvidersSignin = "x-ymir/providers/signin",
+        ProvidersCustom = "x-ymir/providers/custom",
+        ProvidersModels = "x-ymir/providers/models",
+        ProvidersPool = "x-ymir/providers/pool",
+        SubagentsList = "subagents/list",
+        SubagentsStart = "subagents/start",
+        SubagentsPause = "subagents/pause",
+        SubagentsResume = "subagents/resume",
+        SubagentsCancel = "subagents/cancel",
+        SubagentsDiscard = "subagents/discard",
+        SubagentsSetModel = "subagents/set_model",
+        PlanRead = "plan/read",
+        Continuation = "x-ymir/continuation",
+        Payload = "x-ymir/payload",
+        SessionTrash = "x-ymir/session/trash",
+        SessionUntrash = "x-ymir/session/untrash",
+        SessionReload = "x-ymir/session/reload",
+        SessionsOpen = "x-ymir/sessions/open",
+        HostSummary = "x-ymir/host/summary",
+        HostShutdown = "x-ymir/host/shutdown",
+        SubagentsCleanup = "x-ymir/subagents/cleanup",
+        SubagentsLimits = "x-ymir/subagents/limits",
+        WorktreeCreate = "x-ymir/worktree/create",
+        WorktreeList = "x-ymir/worktree/list",
+        WorktreeBranches = "x-ymir/worktree/branches",
+        WorktreeRemove = "x-ymir/worktree/remove",
+        WorktreeMerge = "x-ymir/worktree/merge",
+        BacklogList = "x-ymir/backlog/list",
+        UsageSummary = "x-ymir/usage.summary",
+        UsagePriceOverride = "x-ymir/usage.price_override",
+        UsagePriceRefresh = "x-ymir/usage.price_refresh",
+    }
+);
+
+wire_enum!(
+    /// The methods the server sends to a client.
+    ServerMethod {
+        Event = "event",
+        RequestApproval = "request/approval",
+        RequestDialog = "request/dialog",
+        HostClosing = "x-ymir/host/closing",
+    }
+);
+
+/// Who wrote an item or started a turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Author {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub via: String,
+}
+
+/// A session as `project/sessions` and `session.updated` give it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub created_at: String,
+    pub status: SessionStatus,
+    #[serde(default)]
+    pub settings_rev: i64,
+    pub last_seq: i64,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub held_outside: bool,
+}
+
+/// The params of an `event` notification. `data` is the JSON of the event type.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: EventType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<Author>,
+    #[serde(default)]
+    pub at: String,
+    #[serde(default)]
+    pub data: Value,
+}
+
+/// The `data` of an `item.delta` event: `text` goes at byte `offset` of the item's `field`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ItemDeltaData {
+    pub item: String,
+    pub field: String,
+    pub offset: i64,
+    pub text: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug + Copy>(
+        all: &[T],
+        name: fn(T) -> &'static str,
+    ) {
+        for &value in all {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(json, format!("\"{}\"", name(value)));
+            assert_eq!(serde_json::from_str::<T>(&json).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn every_vocabulary_round_trips_through_its_wire_names() {
+        round_trip(SessionStatus::ALL, SessionStatus::as_str);
+        round_trip(TurnStatus::ALL, TurnStatus::as_str);
+        round_trip(ItemStatus::ALL, ItemStatus::as_str);
+        round_trip(ItemKind::ALL, ItemKind::as_str);
+        round_trip(EventType::ALL, EventType::as_str);
+        round_trip(ErrorKind::ALL, ErrorKind::as_str);
+        round_trip(Method::ALL, Method::as_str);
+        round_trip(ServerMethod::ALL, ServerMethod::as_str);
+        assert_eq!(ItemKind::Custom.as_str(), "x-ymir/custom");
+        assert_eq!(Method::ProjectSessions.as_str(), "project/sessions");
+    }
+
+    #[test]
+    fn an_unknown_name_is_a_decode_error() {
+        assert!(serde_json::from_str::<SessionStatus>("\"sleeping\"").is_err());
+        assert!(serde_json::from_str::<EventType>("\"turn.paused\"").is_err());
+        assert_eq!(EventType::parse("turn.paused"), None);
+    }
+
+    #[test]
+    fn a_session_skips_members_it_does_not_name() {
+        let json = r#"{"id":"s1","title":"Fix","status":"running","last_seq":7,"lock":"free","parent":null}"#;
+        let session: Session = serde_json::from_str(json).unwrap();
+        assert_eq!(session.id, "s1");
+        assert_eq!(session.status, SessionStatus::Running);
+        assert_eq!(session.last_seq, 7);
+        assert_eq!(session.project, "");
+    }
+
+    #[test]
+    fn an_item_delta_event_decodes_its_data() {
+        let json = r#"{"seq":3,"session":"s1","item":"i1","type":"item.delta","at":"t",
+            "data":{"item":"i1","field":"text","offset":5,"text":"lo"}}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        assert_eq!(event.kind, EventType::ItemDelta);
+        assert_eq!(event.seq, Some(3));
+        let delta: ItemDeltaData = serde_json::from_value(event.data).unwrap();
+        assert_eq!(
+            delta,
+            ItemDeltaData {
+                item: "i1".into(),
+                field: "text".into(),
+                offset: 5,
+                text: "lo".into()
+            }
+        );
+    }
+}
