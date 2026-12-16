@@ -2530,7 +2530,7 @@ test "policy gate shell: env lock with policy off decodes quotes, escapes, and a
     for (rows) |row| try testing.expectEqualStrings("floor", row.layer);
 }
 
-test "policy gate: read-only mode disables .write and blocks writes and mutating git{args} when policy_enabled=off" {
+test "policy gate: read-only mode enforces denials and disables .write with policy off" {
     const gpa = testing.allocator;
     const io = testing.io;
     const toon_context = @import("toon_context.zig");
@@ -2571,7 +2571,7 @@ test "policy gate: read-only mode disables .write and blocks writes and mutating
     const edit_call: agent_module.ToolCall = .{
         .id = "ro-e",
         .name = "edit",
-        .args = "{\"path\":\"/repo/a.txt\",\"old\":\"a\",\"new\":\"b\"}",
+        .args = "{\"path\":\"/repo/a.txt\",\"lines\":[1,1],\"replace\":\"b\"}",
     };
     const git_commit: agent_module.ToolCall = .{
         .id = "ro-gc",
@@ -2621,6 +2621,7 @@ test "policy gate: read-only mode disables .write and blocks writes and mutating
     try gate.swap_settings(&auto_stack, true);
     try testing.expectEqual(PolicyGate.ActiveMode.off, gate.active_mode());
     try testing.expectEqual(@as(usize, 0), gate.disabled_capabilities(false).count());
-    try testing.expectEqual(@as(usize, 0), toon_context.disabled_caps_of(&gate.policy, .off).count());
+    const auto_caps = toon_context.disabled_caps_of(&gate.policy, .off);
+    try testing.expectEqual(@as(usize, 0), auto_caps.count());
     try testing.expect(try gate.decide(write_call, .model) == .allow);
 }

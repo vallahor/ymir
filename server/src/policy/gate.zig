@@ -1169,7 +1169,9 @@ fn decide_locked(
     };
     const list: check_module.GrantList = .{ .items = gate.granted.items };
     const read_only_only = gate.policy.enabled == .off and gate.policy.mode == .read_only;
-    const keep_handle = !read_only_only and target_arena != null and is_native_write(tool_call.name);
+    const keep_handle = !read_only_only and
+        target_arena != null and
+        is_native_write(tool_call.name);
     var outcome = if (read_only_only)
         try check_module.check_read_only(
             arena,
