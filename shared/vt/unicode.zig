@@ -351,9 +351,10 @@ pub fn graphemeWidth(comptime T: type, cps: []const T) Measure {
         width = 2;
     } else if (has_vs16 and !has_vs15 and width == 1 and in_ranges(first, &VS16_EMOJI_RANGES)) {
         width = 2;
-    } else if (has_vs15 and width == 2 and !in_ranges(first, &[_]Range{.{ .lo = 0x2E80, .hi = 0xD7A3 }})) {
+    } else if (has_vs15 and width == 2 and
+        !in_ranges(first, &[_]Range{.{ .lo = 0x2E80, .hi = 0xD7A3 }}))
+    {
         width = 1;
-    } else if (has_zwj_emoji) {
         width = 2;
     }
     return .{ .len = len, .width = width };
@@ -372,12 +373,14 @@ test "unicode: ASCII, wide, combining, emoji ZWJ, VS16, flags, keycap, tags" {
     const flags = [_]u21{ 0x1F1EF, 0x1F1F5, 0x1F1FA, 0x1F1F8 };
     try std.testing.expectEqual(Measure{ .len = 2, .width = 2 }, graphemeWidth(u21, &flags));
 
-    const kiss = [_]u21{ 0x1F468, 0x1F3FB, 0x200D, 0x2764, 0xFE0F, 0x200D, 0x1F48B, 0x200D, 0x1F468, 0x1F3FC };
+    const kiss = [_]u21{
+        0x1F468, 0x1F3FB, 0x200D, 0x2764,  0xFE0F,
+        0x200D,  0x1F48B, 0x200D, 0x1F468, 0x1F3FC,
+    };
     try std.testing.expectEqual(Measure{ .len = kiss.len, .width = 2 }, graphemeWidth(u21, &kiss));
 
     const england = [_]u21{ 0x1F3F4, 0xE0067, 0xE0062, 0xE0065, 0xE006E, 0xE0067, 0xE007F };
-    try std.testing.expectEqual(Measure{ .len = england.len, .width = 2 }, graphemeWidth(u21, &england));
-
-    const keycap = [_]u21{ '1', 0xFE0F, 0x20E3 };
+    const eng_got = graphemeWidth(u21, &england);
+    try std.testing.expectEqual(Measure{ .len = england.len, .width = 2 }, eng_got);
     try std.testing.expectEqual(Measure{ .len = 3, .width = 2 }, graphemeWidth(u21, &keycap));
 }

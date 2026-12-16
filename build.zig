@@ -1338,14 +1338,18 @@ fn add_tui(
 }
 
 fn add_gui(b: *std.Build, _: UiOptions, _: ?SharedUi) *std.Build.Step {
-    const gui_test = b.step("gui_test", "Run the tests of the legacy Zig GUI (replaced by gui_rs_test)");
+    const gui_test = b.step(
+        "gui_test",
+        "Run the tests of the legacy Zig GUI (replaced by gui_rs_test)",
+    );
     const gui_step = b.step("gui", "Legacy Zig GUI (replaced by `zig build gui_rs`)");
     const run_step = b.step("run_gui", "Legacy Zig GUI (replaced by `zig build run_gui_rs`)");
-    const fail = b.addFail("ymir-gui (legacy Zig GUI) was replaced by gui/ (Rust Rune); run `zig build gui_rs`");
+    const fail = b.addFail(
+        "ymir-gui (legacy Zig GUI) was replaced by gui/ (Rust Rune); run `zig build gui_rs`",
+    );
     for ([_]*std.Build.Step{ gui_test, gui_step, run_step }) |step| step.dependOn(&fail.step);
     return gui_step;
 }
-
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.
 const FIXTURE_NAMES = [_][]const u8{
     "fake_lsp",

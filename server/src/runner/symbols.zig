@@ -168,7 +168,12 @@ pub fn search(
             found.state = .partial;
             continue;
         };
-        const defs = (trees.grammar_defs_until(arena, grammar, data, stop) catch |err| switch (err) {
+        const defs = (trees.grammar_defs_until(
+            arena,
+            grammar,
+            data,
+            stop,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             error.Timeout => {

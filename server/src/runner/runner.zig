@@ -4934,7 +4934,11 @@ fn session_items(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return runner.reply_kind(message.id, .internal, "the session items did not read"),
-    }) orelse return runner.reply_kind(message.id, .internal, "an item does not fit in one message");
+    }) orelse return runner.reply_kind(
+        message.id,
+        .internal,
+        "an item does not fit in one message",
+    );
     const items = try arena.alloc(codec.Raw, page.items.len);
     for (page.items, items) |data, *out| out.* = .{ .json = data };
     const next: ?[]const u8 = if (page.next > 0) try arena.print("{d}", .{page.next}) else null;

@@ -403,7 +403,10 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
         if (execution.failure) |why| {
             try report.not_ran(arena, writer, job.label, job.argv, why, execution.text);
             state.bad = true;
-            if (outcome.* == .unknown or execution.outcome == .cancelled or (execution.outcome == .timeout and outcome.* != .cancelled)) {
+            if (outcome.* == .unknown or
+                execution.outcome == .cancelled or
+                (execution.outcome == .timeout and outcome.* != .cancelled))
+            {
                 outcome.* = execution.outcome;
             }
             continue;

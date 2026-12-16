@@ -108,7 +108,7 @@ pub const Parser = struct {
         };
     }
 
-    /// Advances the state machine by one byte, returning up to two actions (for state exit + entry).
+    /// Advances the state machine by one byte, returning up to two actions.
     pub fn next(p: *Parser, byte: u8) [2]?Action {
         var out: [2]?Action = .{ null, null };
         var n: usize = 0;

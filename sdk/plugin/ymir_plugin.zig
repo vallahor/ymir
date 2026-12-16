@@ -20,7 +20,10 @@ pub const ymir_plugin_api = extern struct {
     abi_major: u32 = 0,
     abi_minor: u32 = 0,
     contract_major: u32 = 0,
-    create: ?*const fn (config: ymir_plugin_string, plugin_ctx: ?*?*anyopaque) callconv(.c) i32 = null,
+    create: ?*const fn (
+        config: ymir_plugin_string,
+        plugin_ctx: ?*?*anyopaque,
+    ) callconv(.c) i32 = null,
     invoke: ?*const fn (
         plugin_ctx: ?*anyopaque,
         operation: ymir_plugin_string,

@@ -3,7 +3,11 @@
 
 pub const STBIR_RGBA: c_uint = 4;
 
-pub const stbi_write_func = fn (context: ?*anyopaque, data: ?*anyopaque, size: c_int) callconv(.c) void;
+pub const stbi_write_func = fn (
+    context: ?*anyopaque,
+    data: ?*anyopaque,
+    size: c_int,
+) callconv(.c) void;
 
 pub extern "c" fn stbi_info_from_memory(
     buffer: [*c]const u8,

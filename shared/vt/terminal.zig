@@ -206,9 +206,9 @@ pub const Page = struct {
     }
 
     pub fn lookupGrapheme(self: *const Page, cell: *const Cell) ?[]const u21 {
-        if (cell.grapheme_slot == 0 or cell.grapheme_slot > self.grapheme_spans.items.len) return null;
-        const span = self.grapheme_spans.items[cell.grapheme_slot - 1];
-        return self.grapheme_cps.items[span.offset..][0..span.len];
+        const slot = cell.grapheme_slot;
+        if (slot == 0 or slot > self.grapheme_spans.items.len) return null;
+        const span = self.grapheme_spans.items[slot - 1];
     }
 
     pub fn lookupHyperlink(self: *const Page, cell: *const Cell) ?HyperlinkId {
@@ -233,7 +233,12 @@ pub const Page = struct {
         return @intCast(self.hyperlink_set.entries.items.len);
     }
 
-    fn set_grapheme_extra(self: *Page, gpa: Allocator, cell: *Cell, extras: []const u21) Allocator.Error!void {
+    fn set_grapheme_extra(
+        self: *Page,
+        gpa: Allocator,
+        cell: *Cell,
+        extras: []const u21,
+    ) Allocator.Error!void {
         if (extras.len == 0) {
             cell.content_tag = .codepoint;
             cell.grapheme_slot = 0;
@@ -357,7 +362,15 @@ pub const Screen = struct {
         };
     }
 
-    pub fn dumpStringAlloc(self: *const Screen, gpa: Allocator, _: anytype) Allocator.Error![]u8 {
+    pub const DumpOptions = struct {
+        screen: struct {} = .{},
+    };
+
+    pub fn dumpStringAlloc(
+        self: *const Screen,
+        gpa: Allocator,
+        _: DumpOptions,
+    ) Allocator.Error![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         var first = true;
@@ -591,7 +604,7 @@ pub const Terminal = struct {
     pen_style: Style = .{},
     active_hyperlink: std.ArrayList(u8) = .empty,
 
-    pub fn init(_: anytype, gpa: Allocator, options: Options) Allocator.Error!Terminal {
+    pub fn init(_: std.Io, gpa: Allocator, options: Options) Allocator.Error!Terminal {
         const cols: u16 = @max(@as(u16, 1), @min(options.cols, COLS_MAX));
         const rows: u16 = @max(@as(u16, 1), @min(options.rows, ROWS_MAX));
         const primary = try Screen.create(gpa, cols, rows);
@@ -921,7 +934,9 @@ pub const Terminal = struct {
             .hyperlink_id = link_id,
         };
         if (cps.len > 1) {
-            page.set_grapheme_extra(self.gpa, head, cps[1..]) catch {};
+            page.set_grapheme_extra(self.gpa, head, cps[1..]) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
         }
         if (effective_width == 2) {
             const tail = page.cell_ptr(x + 1, y).?;
@@ -1360,56 +1375,66 @@ pub const Terminal = struct {
                 53 => self.pen_style.flags.overline = true,
                 55 => self.pen_style.flags.overline = false,
                 58 => {
-                    if (parse_extended_color(csi, &i)) |color| self.pen_style.underline_color = color;
+                    if (parse_extended_color(csi, &i)) |color| {
+                        self.pen_style.underline_color = color;
+                    }
                 },
                 59 => self.pen_style.underline_color = .{},
-                90...97 => self.pen_style.fg_color = .{ .val = .{ .palette = @intCast(p - 90 + 8) } },
-                100...107 => self.pen_style.bg_color = .{ .val = .{ .palette = @intCast(p - 100 + 8) } },
+                90...97 => {
+                    self.pen_style.fg_color = .{ .val = .{ .palette = @intCast(p - 90 + 8) } };
+                },
+                100...107 => {
+                    self.pen_style.bg_color = .{ .val = .{ .palette = @intCast(p - 100 + 8) } };
+                },
                 else => {},
             }
         }
     }
 
+    const OscCommand = enum { @"8", @"66" };
+
     fn dispatch_osc(self: *Terminal, payload: []const u8) void {
         const sep = std.mem.findScalar(u8, payload, ';') orelse return;
-        const cmd = payload[0..sep];
+        const cmd = std.meta.stringToEnum(OscCommand, payload[0..sep]) orelse return;
         const rest = payload[sep + 1 ..];
 
-        if (std.mem.eql(u8, cmd, "8")) {
-            // OSC 8 ; params ; uri
-            const sep2 = std.mem.findScalar(u8, rest, ';') orelse return;
-            const uri = rest[sep2 + 1 ..];
-            self.active_hyperlink.clearRetainingCapacity();
-            if (uri.len > 0) {
-                self.active_hyperlink.appendSlice(self.gpa, uri) catch {};
-            }
-            return;
-        }
-
-        if (std.mem.eql(u8, cmd, "66")) {
-            // Kitty text sizing / explicit width: OSC 66 ; w=N ; text
-            const sep2 = std.mem.findScalar(u8, rest, ';') orelse return;
-            const meta = rest[0..sep2];
-            const text = rest[sep2 + 1 ..];
-            var width: u2 = 1;
-            var it = std.mem.splitScalar(u8, meta, ':');
-            while (it.next()) |kv| {
-                if (std.mem.startsWith(u8, kv, "w=")) {
-                    const parsed = std.fmt.parseInt(u8, kv[2..], 10) catch 1;
-                    width = if (parsed >= 2) 2 else 1;
+        switch (cmd) {
+            .@"8" => {
+                // OSC 8 ; params ; uri
+                const sep2 = std.mem.findScalar(u8, rest, ';') orelse return;
+                const uri = rest[sep2 + 1 ..];
+                self.active_hyperlink.clearRetainingCapacity();
+                if (uri.len > 0) {
+                    self.active_hyperlink.appendSlice(self.gpa, uri) catch |err| switch (err) {
+                        error.OutOfMemory => {},
+                    };
                 }
-            }
-            var cps: [GRAPHEME_EXTRA_MAX + 1]u21 = undefined;
-            var count: usize = 0;
-            var view = std.unicode.Utf8View.init(text) catch return;
-            var iter = view.iterator();
-            while (iter.nextCodepoint()) |cp| {
-                if (count < cps.len) {
-                    cps[count] = cp;
-                    count += 1;
+            },
+            .@"66" => {
+                // Kitty text sizing / explicit width: OSC 66 ; w=N ; text
+                const sep2 = std.mem.findScalar(u8, rest, ';') orelse return;
+                const meta = rest[0..sep2];
+                const text = rest[sep2 + 1 ..];
+                var width: u2 = 1;
+                var it = std.mem.splitScalar(u8, meta, ':');
+                while (it.next()) |kv| {
+                    if (std.mem.startsWith(u8, kv, "w=")) {
+                        const parsed = std.fmt.parseInt(u8, kv[2..], 10) catch 1;
+                        width = if (parsed >= 2) 2 else 1;
+                    }
                 }
-            }
-            if (count > 0) self.write_cell_cluster(cps[0..count], width);
+                var cps: [GRAPHEME_EXTRA_MAX + 1]u21 = undefined;
+                var count: usize = 0;
+                var view = std.unicode.Utf8View.init(text) catch return;
+                var iter = view.iterator();
+                while (iter.nextCodepoint()) |cp| {
+                    if (count < cps.len) {
+                        cps[count] = cp;
+                        count += 1;
+                    }
+                }
+                if (count > 0) self.write_cell_cluster(cps[0..count], width);
+            },
         }
     }
 };
@@ -1422,19 +1447,22 @@ test "terminal: basic text, SGR truecolor/underline, OSC 8 link, alt screen, mod
     defer stream.deinit();
 
     stream.nextSlice("\x1b[?2027h\x1b[1;4:3;38;2;10;20;30;58:2::40:50:60m");
-    stream.nextSlice("\x1b]8;id=1;https://ziglang.org\x1b\\Hi\u{2764}\u{fe0f}\x1b]8;;\x1b\\\x1b[0m");
+    stream.nextSlice("\x1b]8;id=1;https://ziglang.org\x1b\\Hi\u{2764}\u{fe0f}");
+    stream.nextSlice("\x1b]8;;\x1b\\\x1b[0m");
 
     const c0 = term.screens.active.pages.getCell(.{ .active = .{ .x = 0, .y = 0 } }).?;
     try std.testing.expectEqual(@as(u21, 'H'), c0.cell.content.codepoint.data);
     try std.testing.expect(c0.style().flags.bold);
     try std.testing.expectEqual(sgr.Attribute.Underline.curly, c0.style().flags.underline);
-    try std.testing.expectEqual(Style.ColorValue{ .rgb = .{ .r = 10, .g = 20, .b = 30 } }, c0.style().fg_color.value());
-    try std.testing.expectEqual(Style.ColorValue{ .rgb = .{ .r = 40, .g = 50, .b = 60 } }, c0.style().underline_color.value());
+    const want_fg: Style.ColorValue = .{ .rgb = .{ .r = 10, .g = 20, .b = 30 } };
+    const want_ul: Style.ColorValue = .{ .rgb = .{ .r = 40, .g = 50, .b = 60 } };
+    try std.testing.expectEqual(want_fg, c0.style().fg_color.value());
+    try std.testing.expectEqual(want_ul, c0.style().underline_color.value());
     try std.testing.expect(c0.cell.hyperlink);
     const link_id = c0.node.page().lookupHyperlink(c0.cell).?;
-    const entry = c0.node.page().hyperlink_set.get(c0.node.page().memory, link_id);
-    try std.testing.expectEqualStrings("https://ziglang.org", entry.uri.slice(c0.node.page().memory));
-
+    const page = c0.node.page();
+    const entry = page.hyperlink_set.get(page.memory, link_id);
+    try std.testing.expectEqualStrings("https://ziglang.org", entry.uri.slice(page.memory));
     const heart = term.screens.active.pages.getCell(.{ .active = .{ .x = 2, .y = 0 } }).?;
     try std.testing.expectEqual(Cell.Wide.wide, heart.cell.wide);
     try std.testing.expect(heart.cell.hasGrapheme());
