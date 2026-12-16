@@ -1685,9 +1685,14 @@ test "codemode helpers: pick keeps the fields of each item" {
         // A grep-like row: its own keys first, then the fields every AST or grep row keeps.
         .{
             .source = "return select(2, pcall(pick, {rows={{path='a',zeta=1}}}, {'zz'}))",
-            .text = "pick: unknown field zz; fields: path, zeta, after, before, col, def, " ++
-                "depth, kind, label, last, line, parent, signature, source, symbol, " ++
-                "symbol_kind, text",
+            .text = "pick: unknown field zz; fields: path, zeta, after, before, bytes, col, " ++
+                "def, depth, kind, label, last, line, lines, parent, signature, source, " ++
+                "symbol, symbol_kind, text",
+        },
+        .{
+            .source = "local r = pick({rows={{path='dir',kind='dir'}}}, " ++
+                "{'path','lines','bytes'}) return json.encode(r.items)",
+            .text = "[{\"path\":\"dir\"}]",
         },
         .{
             .source = "local r = pick({rows={{path='a'},{path='b'},{path='c'}}}, {'path'}) " ++

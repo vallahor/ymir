@@ -549,8 +549,11 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "never split a <=800L file") != null);
         try testing.expect(
             std.mem.find(u8, desc, "regex?=true") != null and
-                std.mem.find(u8, desc, "regex=false for code") != null,
+                std.mem.find(u8, desc, "regex=false for literal text, no |") != null,
         );
+        try testing.expect(std.mem.find(u8, desc, "expect?=\"ok\"|\"any\"") != null);
+        try testing.expect(std.mem.find(u8, desc, "strict: throws on unknown keys") != null);
+        try testing.expect(std.mem.find(u8, desc, "emit .text, not only .ok/counts") != null);
         try testing.expect(
             std.mem.find(u8, desc, "paths:{items={{path,content,text}}}") != null,
         );

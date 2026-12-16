@@ -2180,6 +2180,7 @@ fn pick_path_found(ev: *Eval, all: TableId, single: bool, count: i64, field: []c
 const PICK_KNOWN = [_][]const u8{
     "after",
     "before",
+    "bytes",
     "col",
     "def",
     "depth",
@@ -2187,6 +2188,7 @@ const PICK_KNOWN = [_][]const u8{
     "label",
     "last",
     "line",
+    "lines",
     "parent",
     "path",
     "signature",

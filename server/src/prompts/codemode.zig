@@ -431,10 +431,12 @@ const NOTES_LINE =
     "\nDiscover, never guess: guessing a path, table, DB, column, or signature wastes a turn " ++
     "on an error -- batch query{from=\"files\", ...}, query{db=..., schema=true}, help(...), " ++
     "or grep{} upfront instead of assuming names.\n" ++
-    "Forms: expect=\"any\" returns {ok=false, text=...} without stopping; re.match(s, pat) -> " ++
-    "match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, new); json.array{} " ++
-    "is an empty JSON array; stat{path} -> {exists,kind,size,is_file,is_dir,mtime_ns,text}; " ++
-    "io/os/setmetatable work, but never shell out (os.execute/io.popen): use the built-ins.";
+    "Forms: run/check/tests default to expect=\"ok\" (stops before the next effect if " ++
+    "ok=false was not checked via r.ok/r.exit/r.tail; pass expect=\"any\" to run independent " ++
+    "checks in one script); re.match(s, pat) -> match|nil, re.find(s, pat) -> start, end; " ++
+    "s:trim(), s:replace(old, new); json.array{} is an empty JSON array; stat{path} -> " ++
+    "{exists,kind,size,is_file,is_dir,mtime_ns,text}; io/os/setmetatable work, never shell " ++
+    "out (os.execute/io.popen).";
 /// The query line of both cores, then the SQLite form with the names of the Ymir databases.
 const CORE_QUERY =
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|" ++
@@ -464,29 +466,15 @@ pub const DIRECT_INTRO =
 
 /// The data helper recipes of both recipe lists: whole pipelines that a model copies and adapts.
 const DIRECT_SHAPE =
-    "- Data helpers (REQUIRED -- NEVER write manual for/ipairs/pairs/gmatch loops or " ++
-    "`out[#out+1]=...` accumulators to filter, map, collect/flatten, count, rank, slice, sum, " ++
-    "deduplicate, index, or format rows/lines; return tables directly for TOON output; tool " ++
-    "results unwrap to rows/items/lines; \"a.b\" is a nested path):\n" ++
-    "  Filter+pick+first: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"}) | " ++
-    "first(r, {name=\"main\"})\n" ++
-    "  Fan-out/collect (no ipairs or out[#out+1] loops): flat_map(xs, function(x) " ++
-    "local ok, r = pcall(fn, x); return ok and filter(r, ...) or nil end) -- tool results " ++
-    "unwrap; nil/{} skips\n" ++
-    "  Top-N/rank/slice: return count_by(r, \"key\"|fn, 15) | count_by(xs, 15) | " ++
-    "take(sort_by(r, \"lines\", \"desc\"), 15) | take(r, -10)\n" ++
-    "  Sum/stats/lookup: sum(r, \"bytes\") | stats(r, \"cost\") | index_by(r, \"id\") | " ++
-    "keys(tbl) | values(tbl)\n" ++
-    "  Text/strings (no gmatch/ipairs): filter(r.text, {match=\"fail|warn\"}) | " ++
-    "filter(r, {path={contains=\"test\"}}) | re.find_all(s, pat) | split(s, sep?) | " ++
-    "join(xs, \", \")\n" ++
-    "  Sections: return {a = read{path=\"x\"}, b = query{from=\"files\", limit=10}}\n" ++
-    "  Nested JSONL+count: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), " ++
-    "\"content\"), {type=\"toolCall\"}); return map(xs, function(x, i) return {n=i, " ++
-    "lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n" ++
-    "  More: count(rows, {isError=true}) | count(str|result, pat, plain?) | " ++
-    "uniq(rows, \"path\") | group_by(rows, \"kind\") | map(xs, \"a.b\") | " ++
-    "flat_map(xs, key_or_fn?)\n";
+    "- Data helpers (REQUIRED over manual for/ipairs/pairs/gmatch or `out[#out+1]` loops; " ++
+    "return tables for TOON; tool results unwrap; \"a.b\" is nested):\n" ++
+    "  filter(r, {k=v|{contains|match=\"...\"}}) | first(r, pred) | pick(r, {\"k1\",\"k2\"}) " ++
+    "(strict: throws on unknown keys -- check keys(xs[1])/schema=true first, or use map)\n" ++
+    "  map(xs, \"a.b\"|fn) | flat_map(xs, fn) | count(r, pred|pat) | " ++
+    "count_by(r, \"k\"|fn, 15) | take(sort_by(r, \"lines\", \"desc\"), 15) | take(r, -10)\n" ++
+    "  sum(r, \"bytes\") | stats(r, \"cost\") | index_by(r, \"id\") | group_by(r, \"k\") | " ++
+    "uniq(r, \"k\") | keys(t) | values(t) | re.find_all(s, pat) | split(s, sep?) | " ++
+    "join(xs, \", \")\n";
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
     "- Batch reads: read{path=\"a\"} (whole <=800L, omit lines) or " ++
@@ -523,7 +511,7 @@ pub const DIRECT_CORE_EDIT =
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
     READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
-    "{rows,paths,qid,total,text} (regex=false for code)\n" ++
+    "{rows,paths,qid,total,text} (regex=false for literal text, no |)\n" ++
     CORE_QUERY ++
     "- edit (no mix): positional on read files: edit{path, " ++
     "lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
@@ -536,8 +524,8 @@ pub const DIRECT_CORE_EDIT =
     "expect=\"any\" returns it, pcall(git, {...}) takes a refusal; report: git{} | " ++
     "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
-    "{ok,passed,failed,text}\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
+    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
     "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE;
@@ -546,15 +534,15 @@ pub const DIRECT_CORE_RO =
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
     READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
-    "{rows,paths,qid,total,text} (regex=false for code)\n" ++
+    "{rows,paths,qid,total,text} (regex=false for literal text, no |)\n" ++
     CORE_QUERY ++
     "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git " ++
     "command line as a list, no shell (git{\"log\",\"--oneline\",\"-n\",\"5\"}; " ++
     "git{\"diff\",\"A..B\",\"--stat\"}; git{\"show\",\"REV:PATH\"}); report: git{} | " ++
     "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
-    "{ok,passed,failed,text}\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
+    "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
+    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
     "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE ++
