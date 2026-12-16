@@ -192,6 +192,10 @@ impl<T: Transport> Client<T> {
     pub fn selected(&self) -> Option<&str> {
         self.timeline.as_ref().map(Timeline::session)
     }
+    /// The project folder of the session list.
+    pub fn root(&self) -> Option<&str> {
+        self.root.as_deref()
+    }
 
     /// Takes everything the transport has; returns whether anything the view shows changed. A
     /// local queue entry goes once its turn has ended.

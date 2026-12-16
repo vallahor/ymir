@@ -7,6 +7,7 @@
 pub mod cards;
 pub mod composer;
 pub mod fixture;
+pub mod git;
 pub mod theme;
 
 use std::marker::PhantomData;
@@ -53,10 +54,13 @@ pub struct State<T: Transport> {
     /// A scene: no host, the client holds fixtures, and a sent message shows at once.
     pub offline: bool,
     pub cards: cards::CardState,
+    /// The Git and jj panel; open, it takes the place of the timeline.
+    pub git: git::GitPanel,
 }
 
 impl<T: Transport> State<T> {
     pub fn new(client: Client<T>) -> State<T> {
+        let root = client.root().unwrap_or(".").to_owned();
         State {
             appearance: Appearance::default(),
             client,
@@ -64,6 +68,7 @@ impl<T: Transport> State<T> {
             dock: composer::Dock::default(),
             offline: false,
             cards: cards::CardState::default(),
+            git: git::GitPanel::process(root),
         }
     }
 
@@ -132,9 +137,17 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
                 .truncate(),
         );
     }
-    let toolbar = toolbar.trailing(connection).build(k).key("toolbar");
+    let toolbar = toolbar
+        .trailing(git::toggle(s, k))
+        .trailing(connection)
+        .build(k)
+        .key("toolbar");
     let mut overlays = Vec::new();
-    let main = main_pane(s, k, cx.window_size(), &mut overlays);
+    let main = if s.git.open {
+        git::panel(s, k)
+    } else {
+        main_pane(s, k, cx.window_size(), &mut overlays)
+    };
     let body = row()
         .key("body")
         .w_full()
@@ -307,6 +320,7 @@ fn timeline_row<T: Transport + 'static>(s: &State<T>, item: &Row, k: &Kit) -> El
 
 fn setup<T: Transport>(s: &mut State<T>, waker: Waker) {
     s.dock.attachments.set_waker(waker.clone());
+    s.git.set_waker(waker.clone());
     if !s.offline {
         s.client.start(waker);
     }
@@ -317,7 +331,8 @@ fn poll<T: Transport>(s: &mut State<T>, now: f64, _: &mut Tx) -> bool {
     // Whole milliseconds; a negative or huge clock saturates.
     s.dock.clock_ms = (now * 1000.0) as u64;
     let attached = s.poll_attachments();
-    (!s.offline && s.pump()) || attached
+    let git = s.git.poll();
+    (!s.offline && s.pump()) || attached || git
 }
 
 /// The scenes: the client holds fixtures and no host is started.
@@ -402,6 +417,9 @@ impl<T: Transport + 'static> Scenes<T> {
         ("approval", cards::scenes::approval::<T>),
         ("ask", cards::scenes::ask::<T>),
         ("plan", cards::scenes::plan::<T>),
+        ("git", git::scenes::git::<T>),
+        ("git_hunks", git::scenes::git_hunks::<T>),
+        ("jj", git::scenes::jj::<T>),
     ];
 }
 

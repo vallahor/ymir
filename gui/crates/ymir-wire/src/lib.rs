@@ -16,6 +16,7 @@ pub mod socket;
 pub mod timeline;
 pub mod transport;
 pub mod types;
+pub mod vcs;
 
 pub use client::Client;
 pub use fake::FakeHost;

@@ -18,8 +18,9 @@ GUI in `ui/gui/` stays the live reference.
   `fixture.rs` (the sessions, turns, queue and catalog of the scenes and tests), `composer/` (the
   text area, the queue bubbles, the mention popup, image attachments, the pickers and Send/Stop),
   `lib.rs` (`State<T: Transport>`, `view`, `spec()` with the scenes `empty`, `sessions`, `light`,
-  `timeline`, `streaming`, `composer`, `queue` and `mentions`, `app()`), and `main.rs` (the
-  `ymir-gui-rs` binary).
+  `timeline`, `streaming`, `composer`, `queue`, `mentions`, `git`, `git_hunks` and `jj`, `app()`),
+  `git/` (the Git and jj panel: it runs `git` and `jj` on a worker thread, see `ymir-wire`'s
+  `vcs.rs`), and `main.rs` (the `ymir-gui-rs` binary).
 
 While a turn runs, Enter queues the text (sent when the turn ends) or steers it into the turn,
 as the "While a turn runs" picker says; the Steer button always steers.
