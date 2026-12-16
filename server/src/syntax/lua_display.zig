@@ -124,27 +124,7 @@ pub fn parse(parser: *ts.Parser, src: []const u8) ?*ts.Tree {
 /// The boundary map of `repaired`, which is `code` with backslashes put in
 /// (`codemode/repair.zig` `escapes`): repaired boundary i is code boundary `positions[i]`. Null:
 /// `repaired` is not `code` with bytes put in.
-pub fn escape_positions(
-    gpa: Allocator,
-    code: []const u8,
-    repaired: []const u8,
-) Allocator.Error!?[]u32 {
-    if (repaired.len < code.len or repaired.len >= std.math.maxInt(u32)) return null;
-    const positions = try gpa.alloc(u32, repaired.len + 1);
-    errdefer gpa.free(positions);
-    positions[0] = 0;
-    var at: u32 = 0;
-    for (repaired, 1..) |c, i| {
-        // A byte of `code` matched in order; any other byte was put in.
-        if (at < code.len and code[at] == c) at += 1;
-        positions[i] = at;
-    }
-    if (at != code.len) {
-        gpa.free(positions);
-        return null;
-    }
-    return positions;
-}
+pub const escape_positions = @import("lua_prepare.zig").escape_positions;
 
 const Printer = struct {
     gpa: Allocator,

@@ -129,6 +129,62 @@ test "highlight lua: a long string or comment over lines is one token at its lev
         }
     }
 }
+test "highlight lua: tagged long brackets and codemode escapes color cleanly without leaking" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    const edit_lit = "[=edit[const x = true and local in table\nlocal y = [=[inner]=]]=edit]";
+    const msg_lit = "[=msg[Decode and surface error in model_text.CleanScanner]=msg]";
+    const note_lit = "--[=note[if return and end]=note]";
+    const conflict_lit = "[=a[has ]==] and trailing ]==]=a]";
+    const open_lit = "[=tail[streaming if local and end";
+    const source = "edit{ replace = " ++ edit_lit ++ " }\n" ++
+        note_lit ++ "\n" ++
+        "local p = \"a\\.b\"\n" ++
+        "local msg = " ++ msg_lit ++ "\n" ++
+        "local c = " ++ conflict_lit ++ "\n" ++
+        "local tail = " ++ open_lit;
+
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .code = source }, .{});
+    const entries = try highlight.tool_highlights(&highlighter, arena, .{
+        .tool = "codemode",
+        .args = args,
+    });
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    const wire = entries[0].spans;
+    try testing.expectEqual(Role.keyword, wire_role_at(wire, source, "local p"));
+    try testing.expectEqual(Role.keyword, wire_role_at(wire, source, "local msg"));
+    try testing.expectEqual(Role.keyword, wire_role_at(wire, source, "local c"));
+    try testing.expectEqual(Role.keyword, wire_role_at(wire, source, "local tail"));
+
+    for ([_][]const u8{ edit_lit, msg_lit, conflict_lit, open_lit }) |lit| {
+        const at = std.mem.find(u8, source, lit) orelse return error.NoNeedle;
+        for (at..at + lit.len) |byte| {
+            var got: Role = .plain;
+            for (wire) |span| {
+                if (span[0] <= byte and byte < span[0] + span[1]) {
+                    got = @fromBackingInt(@as(u8, @intCast(span[2])));
+                    break;
+                }
+            }
+            try testing.expectEqual(Role.string, got);
+        }
+    }
+    const note_at = std.mem.find(u8, source, note_lit) orelse return error.NoNeedle;
+    for (note_at..note_at + note_lit.len) |byte| {
+        var got: Role = .plain;
+        for (wire) |span| {
+            if (span[0] <= byte and byte < span[0] + span[1]) {
+                got = @fromBackingInt(@as(u8, @intCast(span[2])));
+                break;
+            }
+        }
+        try testing.expectEqual(Role.comment, got);
+    }
+}
 
 test "highlight odin: a procedure, a string and a comment" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const lua_display = @import("lua_display.zig");
-const repair = @import("../codemode/repair.zig");
+const lua_prepare = @import("lua_prepare.zig");
 const protocol = @import("../wire/protocol.zig");
 const highlight = @import("highlight.zig");
 
@@ -66,17 +66,14 @@ pub fn encode(
     const parser = ts.ts_parser_new() orelse return null;
     defer ts.ts_parser_delete(parser);
     if (!ts.ts_parser_set_language(parser, grammars.builtin_grammar(.lua).language)) return null;
-    // The runtime runs the script with its stray backslashes repaired: parse that form, and map
-    // its boundaries back to the script's.
-    const prepared = try repair.escapes(arena, code);
-    const input_positions: []const u32 = if (std.mem.eql(u8, prepared, code))
-        &.{}
-    else
-        (try lua_display.escape_positions(arena, code, prepared)) orelse return null;
-    const tree = lua_display.parse(parser, prepared) orelse return null;
+    // The runtime accepts stray backslashes in quoted strings and tagged long brackets
+    // (`[=tag[...]=tag]`): normalize to standard Lua for tree-sitter and map boundaries back.
+    const prepared = try lua_prepare.prepare(arena, code, .codemode);
+    if (prepared.unclosed != null) return null;
+    const tree = lua_display.parse(parser, prepared.text) orelse return null;
     defer ts.ts_tree_delete(tree);
     const root = ts.ts_tree_root_node(tree);
-    const display = (try lua_display.format(arena, root, code, input_positions)) orelse
+    const display = (try lua_display.format(arena, root, code, prepared.positions)) orelse
         return null;
     assert(display.positions.len == display.text.len + 1);
     const map = (try runs_of(arena, display.positions)) orelse return null;
@@ -116,31 +113,22 @@ fn runs_of(arena: Allocator, positions: []const u32) Allocator.Error!?[]const [3
 }
 
 /// The color runs of the display text, from a highlight of the text itself (the layout puts in
-/// bytes the script has not). The text is highlighted with its stray backslashes repaired, as
-/// the runtime reads it: a pattern such as `"a\.b"` stays one string. Null: more than
+/// bytes the script has not). `highlight.script_spans` runs `lua_prepare` so repaired escapes and
+/// tagged long brackets highlight as one string or comment in `text` coordinates. Null: more than
 /// COLORS_MAX runs.
 fn colors_of(
     arena: Allocator,
     highlighter: *highlight.Highlighter,
     text: []const u8,
 ) Allocator.Error!?[]const [3]u32 {
-    const repaired = try repair.escapes(arena, text);
-    const back: ?[]const u32 = if (std.mem.eql(u8, repaired, text))
-        null
-    else
-        (try lua_display.escape_positions(arena, text, repaired)) orelse return &.{};
-    const spans = try highlight.script_spans(highlighter, arena, repaired);
+    const spans = try highlight.script_spans(highlighter, arena, text);
     var colors: std.ArrayList([3]u32) = .empty;
     var last: u32 = 0;
     for (spans) |span| {
         if (span[2] == @backingInt(protocol.HighlightRole.plain)) continue;
         var start = span[0];
-        var end = span[0] +| span[1];
-        if (end > repaired.len) continue;
-        if (back) |positions| {
-            start = positions[start];
-            end = positions[end];
-        }
+        const end = span[0] +| span[1];
+        if (end > text.len) continue;
         start = @max(start, last);
         if (start >= end) continue;
         if (colors.items.len >= COLORS_MAX) return null;
@@ -214,4 +202,44 @@ test "lua display: the wire display of a script keeps its source and colors its 
     const oversize = try arena.alloc(u8, lua_display.BYTES_MAX + 1);
     @memset(oversize, ' ');
     try testing.expect(try encode(arena, &highlighter, oversize) == null);
+}
+test "lua display: tagged long brackets format cleanly and color as strings" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    const edit_lit = "[=edit[const x = true and local in y]=edit]";
+    const msg_lit = "[=msg[Decode and surface error in CleanScanner]=msg]";
+    const conflict_lit = "[=a[body ]==] end ]==]=a]";
+    const src = "edit{replace=" ++ edit_lit ++ "};local msg=" ++ msg_lit ++
+        ";local c=" ++ conflict_lit ++ ";git{\"commit\",\"-m\",msg}";
+    const encoded = (try encode(arena, &highlighter, src)) orelse return error.NoDisplay;
+    const wire = try std.json.parseFromSliceLeaky(Wire, arena, encoded, .{});
+    try testing.expectEqualStrings(src, wire.source);
+    try testing.expect(std.mem.find(u8, wire.text, edit_lit) != null);
+    try testing.expect(std.mem.find(u8, wire.text, msg_lit) != null);
+    try testing.expect(std.mem.find(u8, wire.text, conflict_lit) != null);
+    // Boundary map covers every byte of display text up to source end.
+    var total: u32 = 0;
+    var last: u32 = 0;
+    for (wire.map) |run| {
+        total += run[0];
+        last = run[1] + (run[0] - 1) * run[2];
+    }
+    try testing.expectEqual(wire.text.len + 1, total);
+    try testing.expectEqual(src.len, last);
+    // Every byte of every tagged long literal carries the String role.
+    const string_role = @backingInt(protocol.HighlightRole.string);
+    for ([_][]const u8{ edit_lit, msg_lit, conflict_lit }) |lit| {
+        const at = std.mem.find(u8, wire.text, lit) orelse return error.NoLiteral;
+        for (at..at + lit.len) |byte| {
+            var role: ?u32 = null;
+            for (wire.colors) |color| {
+                if (color[0] <= byte and byte < color[1]) role = color[2];
+            }
+            try testing.expectEqual(@as(?u32, string_role), role);
+        }
+    }
 }

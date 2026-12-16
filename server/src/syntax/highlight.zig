@@ -7,19 +7,19 @@
 //! table is looked up again without its last `.part`, and a name with no entry is `plain`.
 //! Where two captures cover the same byte, the smaller node wins; for the same node, the pattern
 //! the grammar's precedence names (grammars.Precedence). A `plain` capture paints nothing.
-//! One exception to tree-sitter only: Lua long bracket strings and comments are found by the
-//! Lua lexer's rule and paint over the captures (`lua_long_tokens`).
+//! Lua scripts and files normalize Ymir tagged long brackets and unclosed streaming tails through
+//! `lua_prepare.zig` before tree-sitter parses them, and paint those long tokens last.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
+const lua_prepare = @import("lua_prepare.zig");
 const Store = @import("installer.zig");
 const protocol = @import("../wire/protocol.zig");
 const NestedStatus = @import("../codemode/catalog.zig").Nested.Status;
 const pike = @import("../regex/pike.zig");
-
 pub const Role = protocol.HighlightRole;
 const Grammar = grammars.Grammar;
 
@@ -197,6 +197,7 @@ const SpanCache = struct {
         span_start: u32,
         span_len: u32,
         span_limit: u32,
+        lua_mode: lua_prepare.Mode = .standard,
     };
 
     entries: [ENTRIES_MAX]Entry = undefined,
@@ -405,6 +406,17 @@ pub const Highlighter = struct {
         source: []const u8,
         budget: *Budget,
     ) Allocator.Error![]const Span {
+        return highlighter.spans_with_mode(arena, grammar, source, budget, .standard);
+    }
+
+    fn spans_with_mode(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        grammar: Grammar,
+        source: []const u8,
+        budget: *Budget,
+        lua_mode: lua_prepare.Mode,
+    ) Allocator.Error![]const Span {
         const id = (try highlighter.query_of(grammar)) orelse return &.{};
         const compiled = &highlighter.compiled[@backingInt(id)];
         const read = prefix_of(source, budget.bytes);
@@ -412,13 +424,12 @@ pub const Highlighter = struct {
         budget.bytes -= @intCast(read.len);
         const length: u32 = @intCast(read.len);
         const lua = grammar.language == grammars.builtin_grammar(.lua).language;
-        const long: []const LongToken = if (lua) try lua_long_tokens(arena, read) else &.{};
-        // An unclosed long bracket runs to the end (a script that streams): tree-sitter reads
-        // only the code before it, so its error recovery colors no string text as code.
-        const code = if (long.len > 0 and !long[long.len - 1].closed)
-            read[0..long[long.len - 1].start]
+        const prepared: ?lua_prepare.Prepared = if (lua)
+            try lua_prepare.prepare(arena, read, lua_mode)
         else
-            read;
+            null;
+        const long: []const lua_prepare.LongToken = if (prepared) |p| p.long_tokens else &.{};
+        const code = if (prepared) |p| p.parse_slice() else read;
         var captures: std.ArrayList(Capture) = .empty;
         if (code.len > 0) {
             const parser = ts.ts_parser_new() orelse return &.{};
@@ -442,8 +453,14 @@ pub const Highlighter = struct {
                     if (capture.index >= compiled.roles.len) continue;
                     const role = compiled.roles[capture.index];
                     if (role == .plain) continue;
-                    const start = ts.ts_node_start_byte(capture.node);
-                    const end = @min(ts.ts_node_end_byte(capture.node), code_len);
+                    const raw_start = ts.ts_node_start_byte(capture.node);
+                    const raw_end = @min(ts.ts_node_end_byte(capture.node), code_len);
+                    if (raw_start >= raw_end) continue;
+                    const start = if (prepared) |p| p.source_offset(raw_start) else raw_start;
+                    const end = @min(
+                        if (prepared) |p| p.source_offset(raw_end) else raw_end,
+                        length,
+                    );
                     if (start >= end) continue;
                     const pattern: u32 = match.pattern_index;
                     const order = switch (compiled.precedence) {
@@ -471,6 +488,17 @@ pub const Highlighter = struct {
         source: []const u8,
         budget: *Budget,
     ) Allocator.Error![]const Span {
+        return highlighter.cached_spans_with_mode(arena, grammar, source, budget, .standard);
+    }
+
+    fn cached_spans_with_mode(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        grammar: Grammar,
+        source: []const u8,
+        budget: *Budget,
+        lua_mode: lua_prepare.Mode,
+    ) Allocator.Error![]const Span {
         const id = (try highlighter.query_of(grammar)) orelse return &.{};
         const read = prefix_of(source, budget.bytes);
         if (read.len < source.len) budget.cut = true;
@@ -483,6 +511,7 @@ pub const Highlighter = struct {
             .span_start = 0,
             .span_len = 0,
             .span_limit = budget.spans,
+            .lua_mode = lua_mode,
         };
         const cache = &highlighter.cache;
         {
@@ -490,7 +519,8 @@ pub const Highlighter = struct {
             defer highlighter.mutex.unlock(highlighter.io);
             for (cache.entries[0..cache.count]) |entry| {
                 if (entry.query != key.query or entry.hash != key.hash or
-                    entry.span_limit != budget.spans or entry.source_len != read.len) continue;
+                    entry.span_limit != budget.spans or entry.source_len != read.len or
+                    entry.lua_mode != key.lua_mode) continue;
                 const stored = cache.source.items[entry.source_start..][0..entry.source_len];
                 if (!std.mem.eql(u8, read, stored)) continue;
                 const cached = cache.spans.items[entry.span_start..][0..entry.span_len];
@@ -500,7 +530,7 @@ pub const Highlighter = struct {
                 return found;
             }
         }
-        const found = try highlighter.spans(arena, grammar, source, budget);
+        const found = try highlighter.spans_with_mode(arena, grammar, source, budget, lua_mode);
         // Only cache complete results: a hit must not hide a cut at the span limit.
         if (budget.cut) return found;
         highlighter.mutex.lockUncancelable(highlighter.io);
@@ -730,7 +760,7 @@ const Capture = struct {
 fn paint(
     arena: Allocator,
     captures: []Capture,
-    long: []const LongToken,
+    long: []const lua_prepare.LongToken,
     length: u32,
     budget: *Budget,
 ) Allocator.Error![]const Span {
@@ -741,7 +771,7 @@ fn paint(
     for (long) |token| {
         assert(token.start < token.end);
         assert(token.end <= length);
-        @memset(roles[token.start..token.end], token.role);
+        @memset(roles[token.start..token.end], token.kind.highlight_role());
     }
     var out: std.ArrayList(Span) = .empty;
     var at: u32 = 0;
@@ -755,106 +785,6 @@ fn paint(
     if (at < length and std.mem.findNone(Role, roles[at..], &.{.plain}) != null) budget.cut = true;
     budget.spans -= @intCast(out.items.len);
     return out.items;
-}
-
-/// A Lua long bracket token: a string `[=*[ ... ]=*]` or a comment `--[=*[ ... ]=*]`.
-const LongToken = struct {
-    start: u32,
-    end: u32,
-    role: Role,
-    /// False: no closer of its level follows, and the token runs to the end of the text.
-    closed: bool,
-};
-
-/// The long bracket tokens of Lua source `source`, in order, as the Lua lexer reads them: a
-/// token ends at the first closing bracket of exactly its own level, and a bracket inside a
-/// short string or a line comment opens nothing. Tree-sitter colors a long string that is
-/// still open (a script that streams) as code; these tokens paint over it.
-fn lua_long_tokens(arena: Allocator, source: []const u8) Allocator.Error![]const LongToken {
-    assert(source.len <= std.math.maxInt(u32));
-    var out: std.ArrayList(LongToken) = .empty;
-    var at: usize = 0;
-    // Each pass moves `at` forward by at least one byte.
-    while (at < source.len) {
-        switch (source[at]) {
-            '-' => {
-                const dashes = at + 1 < source.len and source[at + 1] == '-';
-                if (!dashes) {
-                    at += 1;
-                    continue;
-                }
-                const bracket = at + 2;
-                if (bracket < source.len and source[bracket] == '[') {
-                    if (long_level(source, bracket)) |level| {
-                        const end = long_end(source, bracket, level);
-                        try out.append(arena, long_token(source, at, end, .comment));
-                        at = end.at;
-                        continue;
-                    }
-                }
-                at = std.mem.findScalarPos(u8, source, at, '\n') orelse source.len;
-            },
-            '[' => {
-                const level = long_level(source, at) orelse {
-                    at += 1;
-                    continue;
-                };
-                const end = long_end(source, at, level);
-                try out.append(arena, long_token(source, at, end, .string));
-                at = end.at;
-            },
-            '\'', '"' => at = short_string_end(source, at),
-            else => at += 1,
-        }
-    }
-    return out.items;
-}
-
-const LongEnd = struct { at: usize, closed: bool };
-
-fn long_token(source: []const u8, start: usize, end: LongEnd, role: Role) LongToken {
-    assert(start < end.at);
-    assert(end.at <= source.len);
-    return .{ .start = @intCast(start), .end = @intCast(end.at), .role = role, .closed = end.closed };
-}
-
-/// The level of the opening long bracket `[=*[` at `at` (its count of `=`), or null.
-fn long_level(source: []const u8, at: usize) ?usize {
-    assert(source[at] == '[');
-    var next = at + 1;
-    while (next < source.len and source[next] == '=') next += 1;
-    if (next < source.len and source[next] == '[') return next - at - 1;
-    return null;
-}
-
-/// The index after the closing bracket of `level` that ends the long bracket opened at
-/// `open`; the end of `source`, not closed, when none follows.
-fn long_end(source: []const u8, open: usize, level: usize) LongEnd {
-    var at = open + level + 2;
-    while (std.mem.findScalarPos(u8, source, at, ']')) |close| {
-        var next = close + 1;
-        while (next < source.len and source[next] == '=') next += 1;
-        if (next - close - 1 == level and next < source.len and source[next] == ']') {
-            return .{ .at = next + 1, .closed = true };
-        }
-        at = close + 1;
-    }
-    return .{ .at = source.len, .closed = false };
-}
-
-/// The index after the short string that opens at `open`: after its closing quote, or at
-/// the line break or the end that leaves it unfinished. A backslash takes the next byte.
-fn short_string_end(source: []const u8, open: usize) usize {
-    const quote = source[open];
-    assert(quote == '\'' or quote == '"');
-    var at = open + 1;
-    while (at < source.len) {
-        const c = source[at];
-        if (c == quote) return at + 1;
-        if (c == '\n') return at;
-        at += if (c == '\\') 2 else 1;
-    }
-    return source.len;
 }
 
 /// The longest prefix of whole lines within `bytes_max`; all of `source` when it fits.
@@ -1144,7 +1074,13 @@ fn present_fields(
     if (tool == .codemode) {
         if (string_of(args, "code")) |code| {
             if (highlighter) |h| if (h.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
-                const found = try h.cached_spans(arena, grammar, code, &budget);
+                const found = try h.cached_spans_with_mode(
+                    arena,
+                    grammar,
+                    code,
+                    &budget,
+                    .codemode,
+                );
                 try add_highlight(arena, &out, .@"args.code", 0, found);
             };
         }
@@ -1253,7 +1189,10 @@ pub fn script_spans(
 ) Allocator.Error![]const protocol.HighlightSpan {
     var budget: Budget = .{};
     const grammar = highlighter.grammar_of_language(SCRIPT_LANGUAGE) orelse return &.{};
-    return wire_spans(arena, try highlighter.cached_spans(arena, grammar, text, &budget));
+    return wire_spans(
+        arena,
+        try highlighter.cached_spans_with_mode(arena, grammar, text, &budget, .codemode),
+    );
 }
 
 /// The highlights of an agent message: its fenced code blocks.

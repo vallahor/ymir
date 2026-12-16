@@ -301,6 +301,7 @@ test {
     _ = @import("syntax/syntax_test.zig");
     _ = @import("syntax/highlight.zig");
     _ = @import("syntax/highlight_test.zig");
+    _ = @import("syntax/lua_prepare.zig");
     _ = @import("syntax/lua_display.zig");
     _ = @import("syntax/lua_display_test.zig");
     _ = @import("syntax/lua_display_wire.zig");
