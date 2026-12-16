@@ -5,6 +5,7 @@
 pub mod grammars;
 pub mod providers;
 pub mod scenes;
+pub mod search;
 
 use rune::{SecretInput, TextEdit};
 use ymir_wire::Transport;

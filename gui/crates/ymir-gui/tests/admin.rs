@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use rune::memo::MemoVerifyMode;
-use rune::{Env, Key, KeyEvent, Runtime};
+use rune::{Env, Key, KeyEvent, Runtime, TextEdit};
 use serde_json::{Value, json};
 use ymir_gui::{SIZE, State, app_with, fixture};
 use ymir_wire::fixtures::event;
@@ -243,5 +243,55 @@ fn grammars_install_and_follow_the_progress_events() {
     let tree = rt.accessibility_json();
     assert!(by_key(&tree, "grammar-python").is_some_and(|n| n.to_string().contains("installed")));
     assert!(by_key(&tree, "grammars-installed").is_some());
+    assert_clean(&rt);
+}
+
+fn schema() -> Value {
+    json!({"settings": [
+        {"key": "sandbox_level", "type": "string", "scopes": ["global", "project", "session"]},
+        {"key": "sandbox_net", "type": "string", "scopes": ["global", "project"]},
+        {"key": "theme", "type": "string", "scopes": ["global"]},
+        {"key": "policy_enabled", "type": "boolean", "scopes": ["global", "project", "session"]},
+    ]})
+}
+
+fn schema_host() -> State<FakeHost> {
+    let mut host = host();
+    host.set_reply(Method::SettingsSchema, schema());
+    State::new(Client::new(host, Some("/project".into())))
+}
+
+#[test]
+fn settings_search_filters_rows_and_writes_one_layer() {
+    let mut rt = runtime(schema_host);
+    open_section(&mut rt, "providers");
+    assert_eq!(requests(&rt, Method::SettingsSchema).len(), 1);
+    click(&mut rt, "settings-search");
+    type_text(&mut rt, "sandbox");
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "setting-sandbox_level").is_some());
+    assert!(by_key(&tree, "setting-sandbox_net").is_some());
+    assert!(
+        by_key(&tree, "setting-theme").is_none(),
+        "theme does not match"
+    );
+    assert!(
+        by_key(&tree, "providers").is_none(),
+        "the section is hidden"
+    );
+    type_text(&mut rt, " net");
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "setting-sandbox_level").is_none());
+    assert!(by_key(&tree, "setting-sandbox_net").is_some());
+    rt.update(|s, _| s.pages.forms.search = TextEdit::new("policy"));
+    rt.frame(DT);
+    rt.click_by_role_in("setting-policy_enabled", "switch", "Project Policy enabled");
+    rt.frame(DT);
+    pump(&mut rt);
+    let sent = requests(&rt, Method::SettingsWrite);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["scope"], json!("project"));
+    assert_eq!(sent[0]["key"], json!("policy_enabled"));
+    assert_eq!(sent[0]["value"], json!(true));
     assert_clean(&rt);
 }

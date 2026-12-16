@@ -170,6 +170,7 @@ impl<T: Transport> State<T> {
                 self.client.load_providers();
                 self.client.load_plugins();
                 self.client.load_grammars();
+                self.client.load_schema();
             }
             Page::Usage => {
                 let offset = LocalTime::at(self.pages.unix_ms).offset;
@@ -645,7 +646,7 @@ fn settings_page<T: Transport + 'static>(
                 .key(format!("section-{}", section.id())),
         );
     }
-    let body = match s.pages.section {
+    let body = crate::admin::search::results(s, k).unwrap_or_else(|| match s.pages.section {
         Section::Providers => crate::admin::providers::section(s, k),
         Section::Models => models_section(s, k),
         Section::Appearance => appearance_section(s, k, overlays, dark),
@@ -653,7 +654,7 @@ fn settings_page<T: Transport + 'static>(
         Section::Plugins => plugins_section(s, k),
         Section::Grammars => crate::admin::grammars::section(s, k),
         Section::Sandbox => sandbox_section(s, k, overlays),
-    };
+    });
     let section = s.pages.section;
     row()
         .key("settings")
@@ -669,6 +670,7 @@ fn settings_page<T: Transport + 'static>(
                 .label(section.label())
                 .grow(1.0)
                 .gap(8.0)
+                .child(crate::admin::search::field(s, k))
                 .child(heading(k, "section-title", section.label()))
                 .child(body),
         )
