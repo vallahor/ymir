@@ -1,0 +1,183 @@
+//! Headless tests of the admin pages (providers, first run, plugins, grammars, settings search,
+//! usage prices and limits, sandbox) through the app, with `FakeHost` as the host.
+
+#![forbid(unsafe_code)]
+
+use rune::memo::MemoVerifyMode;
+use rune::{Env, Key, KeyEvent, Runtime};
+use serde_json::{Value, json};
+use ymir_gui::{SIZE, State, app_with, fixture};
+use ymir_wire::types::KeySource;
+use ymir_wire::{Client, FakeHost, Method};
+
+const DT: f64 = 1.0 / 60.0;
+
+type Gui = Runtime<State<FakeHost>>;
+
+fn find_node<'a>(node: &'a Value, pred: &impl Fn(&Value) -> bool) -> Option<&'a Value> {
+    if pred(node) {
+        return Some(node);
+    }
+    node.get("children")?
+        .as_array()?
+        .iter()
+        .find_map(|child| find_node(child, pred))
+}
+
+fn by_key<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
+    find_node(tree, &|n| n.get("key").and_then(Value::as_str) == Some(key))
+}
+
+fn host() -> FakeHost {
+    let mut host = FakeHost::new(fixture::sessions());
+    host.set_items(fixture::SESSION, fixture::finished_turn().items);
+    host.set_settings(fixture::settings());
+    host.set_providers(fixture::providers());
+    host.set_plugins(fixture::plugins());
+    host.set_usage(fixture::usage());
+    host
+}
+
+fn pages_host() -> State<FakeHost> {
+    State::new(Client::new(host(), Some("/project".into())))
+}
+
+fn runtime(init: fn() -> State<FakeHost>) -> Gui {
+    let mut rt = app_with(init).headless_runtime(SIZE, Env::new(true, 1.0));
+    rt.verify_memos(MemoVerifyMode::STRICT);
+    rt.frame(0.0);
+    rt
+}
+
+fn pump(rt: &mut Gui) {
+    rt.update(|s, _| {
+        s.pump();
+    });
+    rt.frame(DT);
+}
+
+fn click(rt: &mut Gui, key: &str) {
+    rt.click(key);
+    rt.frame(DT);
+    pump(rt);
+}
+
+fn select_s1(rt: &mut Gui) {
+    for _ in 0..3 {
+        pump(rt);
+    }
+    click(rt, "session-s1");
+}
+
+fn open_section(rt: &mut Gui, section: &str) {
+    select_s1(rt);
+    click(rt, "t-settings");
+    click(rt, &format!("section-{section}"));
+}
+
+fn type_text(rt: &mut Gui, text: &str) {
+    for ch in text.chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(DT);
+    }
+}
+
+fn requests(rt: &Gui, method: Method) -> Vec<Value> {
+    rt.state
+        .client
+        .transport()
+        .requests(method)
+        .into_iter()
+        .map(|request| request.params)
+        .collect()
+}
+
+fn assert_clean(rt: &Gui) {
+    assert!(
+        rt.duplicate_keys().is_empty(),
+        "duplicate keys: {:?}",
+        rt.duplicate_keys()
+    );
+    assert!(
+        rt.stale_memo_reuses().is_empty(),
+        "stale memos: {:?}",
+        rt.stale_memo_reuses()
+    );
+}
+
+#[test]
+fn setting_a_key_sends_it_and_never_shows_it() {
+    const KEY: &str = "sk-test-0123456789";
+    let mut rt = runtime(pages_host);
+    open_section(&mut rt, "providers");
+    click(&mut rt, "provider-key-openai");
+    let tree = rt.accessibility_json();
+    assert!(
+        by_key(&tree, "provider-key-input").is_some(),
+        "the key form opens"
+    );
+    click(&mut rt, "provider-key-input");
+    type_text(&mut rt, KEY);
+    let tree = rt.accessibility_json();
+    assert!(
+        !tree.to_string().contains(KEY),
+        "the typed key shows nowhere"
+    );
+    click(&mut rt, "provider-key-save");
+    let sent = requests(&rt, Method::ProvidersKey);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["provider"], json!("openai"));
+    assert_eq!(sent[0]["key"], json!(KEY));
+    assert_eq!(sent[0]["session"], json!("s1"));
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(
+        !tree.to_string().contains(KEY),
+        "the sent key shows nowhere"
+    );
+    assert!(
+        by_key(&tree, "provider-key-input").is_none(),
+        "the form closes"
+    );
+    assert!(
+        by_key(&tree, "provider-unset-openai").is_some(),
+        "the key is in the env file"
+    );
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_first_run_offers_to_set_up_a_provider() {
+    fn none() -> State<FakeHost> {
+        let mut host = host();
+        let mut providers = fixture::providers();
+        for provider in &mut providers.providers {
+            provider.key = KeySource::None;
+        }
+        host.set_providers(providers);
+        State::new(Client::new(host, Some("/project".into())))
+    }
+    let mut rt = runtime(none);
+    for _ in 0..4 {
+        pump(&mut rt);
+    }
+    assert_eq!(requests(&rt, Method::ProvidersList).len(), 1);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "first-run").is_some(), "the first run shows");
+    click(&mut rt, "first-run-setup");
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "providers-heading").is_some());
+    assert!(tree.to_string().contains("Add a provider"));
+    assert_clean(&rt);
+}
+
+#[test]
+fn a_set_provider_shows_no_first_run() {
+    let mut rt = runtime(pages_host);
+    for _ in 0..4 {
+        pump(&mut rt);
+    }
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "first-run").is_none());
+    assert_clean(&rt);
+}

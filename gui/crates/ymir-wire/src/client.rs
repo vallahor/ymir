@@ -858,6 +858,9 @@ impl<T: Transport> Client<T> {
                         }
                     }
                 }
+                if let Pending::Admin(call) = &pending {
+                    self.admin.failed(call, &error);
+                }
                 self.error = Some(format!("{}: {}", pending_name(&pending), error.message));
                 return true;
             }

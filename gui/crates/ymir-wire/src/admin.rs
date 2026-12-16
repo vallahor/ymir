@@ -864,9 +864,29 @@ pub struct Admin {
     pub pool: Option<PoolResult>,
     /// The sign-in page the host opened, to show its address.
     pub signin_url: Option<String>,
+    /// The methods the host answered as not found.
+    pub unsupported: Vec<Method>,
 }
 
 impl Admin {
+    /// The host serves `method`, as far as its replies tell.
+    pub fn serves(&self, method: Method) -> bool {
+        !self.unsupported.contains(&method)
+    }
+
+    /// Takes an error reply of `call`: a method the host does not know is kept.
+    pub fn failed(&mut self, call: &Call, error: &crate::jsonrpc::RpcError) {
+        let not_found = error.code == crate::jsonrpc::CODE_METHOD_NOT_FOUND
+            || error
+                .data
+                .as_ref()
+                .is_some_and(|d| d.kind == crate::types::ErrorKind::MethodNotFound);
+        let method = call.method();
+        if not_found && self.serves(method) {
+            self.unsupported.push(method);
+        }
+    }
+
     /// Takes the reply of `call`; a key, sign-in or custom provider reply gives the providers.
     pub fn reply(
         &mut self,

@@ -124,6 +124,7 @@ pub struct Pages {
     /// The wall clock of the last poll, in Unix milliseconds: the local offset a usage summary
     /// asks for is the one in force at this time.
     pub unix_ms: i64,
+    pub forms: crate::admin::Forms,
 }
 
 impl Default for Pages {
@@ -148,6 +149,7 @@ impl Default for Pages {
             usage_order: Vec::new(),
             usage_seen: None,
             unix_ms: 0,
+            forms: crate::admin::Forms::default(),
         }
     }
 }
@@ -178,6 +180,7 @@ impl<T: Transport> State<T> {
 
     /// Rebuilds what the pages derive from the client's data when that data changed.
     pub fn sync_pages(&mut self) {
+        crate::admin::sync(self);
         let files = &self.client.catalog().files;
         if *files != self.pages.tree_paths {
             self.pages.files =
@@ -496,14 +499,14 @@ pub fn page<T: Transport + 'static>(
         .child(body)
 }
 
-fn muted(k: &Kit, key: &str, words: &str) -> El {
+pub(crate) fn muted(k: &Kit, key: &str, words: &str) -> El {
     text(words)
         .key(key.to_owned())
         .font(k.ty.ui)
         .color(k.c.text_muted)
 }
 
-fn heading(k: &Kit, key: &str, words: &str) -> El {
+pub(crate) fn heading(k: &Kit, key: &str, words: &str) -> El {
     text(words)
         .key(key.to_owned())
         .role("heading")
@@ -642,11 +645,12 @@ fn settings_page<T: Transport + 'static>(
         );
     }
     let body = match s.pages.section {
-        Section::Providers => providers_section(s, k),
+        Section::Providers => crate::admin::providers::section(s, k),
         Section::Models => models_section(s, k),
         Section::Appearance => appearance_section(s, k, overlays, dark),
         Section::Keyboard => keyboard_section(s, k),
         Section::Plugins => plugins_section(s, k),
+        Section::Grammars => muted(k, "grammars-loading", "Loading grammars…"),
         Section::Sandbox => sandbox_section(s, k, overlays),
     };
     let section = s.pages.section;
@@ -667,37 +671,6 @@ fn settings_page<T: Transport + 'static>(
                 .child(heading(k, "section-title", section.label()))
                 .child(body),
         )
-}
-
-fn providers_section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
-    let Some(result) = &s.client.panels().providers else {
-        return muted(k, "providers-loading", "Loading providers…");
-    };
-    let mut list = col()
-        .key("providers")
-        .role("list")
-        .label("Providers")
-        .gap(4.0);
-    for provider in &result.providers {
-        let words = format!(
-            "{} · key: {} ({})",
-            provider.name,
-            provider.key.as_str(),
-            provider.key_env
-        );
-        list = list.child(
-            text(words)
-                .key(format!("provider-{}", provider.id))
-                .role("listitem")
-                .label(provider.name.as_str())
-                .font(k.ty.ui)
-                .color(k.c.text_base),
-        );
-    }
-    if !result.message.is_empty() {
-        list = list.child(muted(k, "providers-message", &result.message));
-    }
-    list
 }
 
 fn models_section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {

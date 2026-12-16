@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod cards;
 pub mod composer;
 pub mod fixture;
@@ -152,7 +153,8 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         git::panel(s, k)
     } else {
         match s.pages.page {
-            pages::Page::Timeline => main_pane(s, k, cx.window_size(), &mut overlays),
+            pages::Page::Timeline => admin::providers::first_run(s, k)
+                .unwrap_or_else(|| main_pane(s, k, cx.window_size(), &mut overlays)),
             page => pages::page(s, k, page, dark, &mut overlays),
         }
     };
@@ -483,6 +485,8 @@ impl<T: Transport + 'static> Scenes<T> {
         ("diff", scene_diff::<T>),
         ("settings", scene_settings::<T>),
         ("usage", scene_usage::<T>),
+        ("providers", admin::scenes::providers::<T>),
+        ("first_run", admin::scenes::first_run::<T>),
         ("git", git::scenes::git::<T>),
         ("git_hunks", git::scenes::git_hunks::<T>),
         ("jj", git::scenes::jj::<T>),
