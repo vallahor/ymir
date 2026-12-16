@@ -4202,6 +4202,15 @@ fn subcommand_block(
     args: []const []const u8,
     flags: []const []const u8,
 ) Allocator.Error!?[]const u8 {
+    // cat-file and blame have `--textconv` and no `--text`: git reads `--text` as its prefix.
+    switch (sub) {
+        .@"cat-file", .blame => for (flags) |arg| {
+            if (std.mem.eql(u8, long_name(arg) orelse "", "--text")) {
+                return try blocked_flag_text(arena, "git", arg, .program);
+            }
+        },
+        else => {},
+    }
     switch (sub) {
         // `-O` is `--open-files-in-pager`; `-f` and `--file` read patterns from any file.
         .grep => for (flags) |arg| {
@@ -4215,10 +4224,19 @@ fn subcommand_block(
                 return try blocked_flag_text(arena, "git", arg, .outside_file);
             }
         },
+        // `-S` and `--ignore-revs-file` read a file by any path, as `--contents` does.
         .blame => for (flags) |arg| {
-            if (long_matches(long_name(arg) orelse "", "--contents")) {
+            const name = long_name(arg) orelse "";
+            if (short_has(arg, 'S') or long_matches(name, "--contents") or
+                long_matches(name, "--ignore-revs-file"))
+            {
                 return try blocked_flag_text(arena, "git", arg, .outside_file);
             }
+        },
+        // `-u` is `--upload-pack`; `-c` sets a config value (`core.sshCommand`).
+        .clone => for (flags) |arg| {
+            if (short_has(arg, 'u')) return try blocked_flag_text(arena, "git", arg, .program);
+            if (short_has(arg, 'c')) return try blocked_flag_text(arena, "git", arg, .config);
         },
         // With a path outside the repository, diff compares two files (as `--no-index`).
         .diff => for (args[1..]) |arg| {
@@ -4347,7 +4365,8 @@ fn risk_flags(flags: []const []const u8, value_letters: []const u8) RiskFlags {
             continue;
         }
         for (arg[1..]) |letter| {
-            if (!std.ascii.isAlphabetic(letter)) break;
+            // A letter after a digit is a flag too (`-4f` is `-4 -f`).
+            if (!std.ascii.isAlphabetic(letter)) continue;
             if (RISK_FLAGS.get(&.{ '-', letter })) |flag| seen.insert(flag);
             if (std.mem.findScalar(u8, value_letters, letter) != null) break;
         }
@@ -4712,7 +4731,11 @@ pub fn classify_args(arena: Allocator, args: []const []const u8) Allocator.Error
             };
         },
         .reflog => {
-            risk = .read_only;
+            // Only no action and the actions that are known to read are read-only.
+            risk = if (word == null) .read_only else if (action) |known| switch (known) {
+                .show, .list, .exists => .read_only,
+                else => .mutating,
+            } else .mutating;
             // Any word can be the action: a flag before it does not hide it.
             for (flags) |arg| {
                 const known = std.meta.stringToEnum(Action, arg) orelse continue;
@@ -5513,6 +5536,21 @@ test "git ops: classify_args takes no lower risk from a flag value, a group or a
         .{ .args = &.{ "diff", "--text", "HEAD~2..HEAD", "--", "src/a.zig" }, .risk = .read_only },
         .{ .args = &.{ "grep", "-n", "-e", "open", "--", "src" }, .risk = .read_only },
         .{ .args = &.{ "blame", "-L", "1,5", "a.zig" }, .risk = .read_only },
+        .{ .args = &.{ "log", "--text", "-p" }, .risk = .read_only },
+        // A digit in a group of short flags does not hide the letters after it.
+        .{ .args = &.{ "push", "-4f", "origin", "main" }, .risk = .destructive, .lock = true },
+        .{ .args = &.{ "push", "-6d", "origin", "x" }, .risk = .destructive, .lock = true },
+        .{ .args = &.{ "fetch", "-4p" }, .risk = .destructive },
+        .{ .args = &.{ "pull", "-4f" }, .risk = .destructive },
+        // reflog reads only with no action, or with an action that is known to read.
+        .{ .args = &.{"reflog"}, .risk = .read_only },
+        .{ .args = &.{ "reflog", "show", "HEAD" }, .risk = .read_only },
+        .{ .args = &.{ "reflog", "list" }, .risk = .read_only },
+        .{ .args = &.{ "reflog", "exists", "HEAD" }, .risk = .read_only },
+        .{ .args = &.{ "reflog", "write", "HEAD", "a", "b", "x" }, .risk = .mutating },
+        .{ .args = &.{ "reflog", "-q", "unknown" }, .risk = .mutating },
+        .{ .args = &.{ "reflog", "expire", "--all" }, .risk = .destructive },
+        .{ .args = &.{ "reflog", "show", "delete" }, .risk = .destructive },
     }) |case| {
         const last = case.args[case.args.len - 1];
         errdefer std.debug.print("args: {s} ... {s}\n", .{ case.args[0], last });
@@ -5547,6 +5585,17 @@ test "git ops: classify_args refuses a prefix of a blocked flag and a path outsi
         &.{ "config", "-f", "/etc/passwd", "--list" },
         &.{ "blame", "--contents", "/etc/passwd", "a.zig" },
         &.{ "blame", "--conten=/etc/passwd", "a.zig" },
+        &.{ "blame", "-S", "/etc/passwd", "a.zig" },
+        &.{ "blame", "-wS/etc/passwd", "a.zig" },
+        &.{ "blame", "--ignore-revs-file", "/etc/passwd", "a.zig" },
+        &.{ "blame", "--ignore-revs-fil=/etc/passwd", "a.zig" },
+        // `-u` is the short form of `--upload-pack`; `-c` sets a config value.
+        &.{ "clone", "-u", "sh", "url" },
+        &.{ "clone", "-ccore.sshCommand=sh", "url" },
+        &.{ "clone", "-qc", "core.sshCommand=sh", "url" },
+        // Where `--textconv` is a flag, `--text` is a prefix of it.
+        &.{ "cat-file", "--text", "HEAD:a.zig" },
+        &.{ "blame", "--text", "a.zig" },
         // Two paths outside the repository make diff compare files, not revisions.
         &.{ "diff", "/etc/passwd", "/dev/null" },
         &.{ "diff", "--", "../secret", "a.txt" },
