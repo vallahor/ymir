@@ -59,6 +59,8 @@ pub struct FakeHost {
     closed: bool,
     /// The methods the host answers with an error, its message and kind.
     refusals: HashMap<Method, (String, ErrorKind)>,
+    /// The results the host gives for methods it does not serve itself.
+    answers: HashMap<Method, Value>,
 }
 
 impl FakeHost {
@@ -144,6 +146,11 @@ impl FakeHost {
     /// Answers every later request of `method` with an error of `kind` and `message`.
     pub fn refuse_as(&mut self, method: Method, message: &str, kind: ErrorKind) {
         self.refusals.insert(method, (message.to_owned(), kind));
+    }
+
+    /// Answers every later request of `method` that the host does not serve with `result`.
+    pub fn answer(&mut self, method: Method, result: Value) {
+        self.answers.insert(method, result);
     }
 
     /// The lines received so far, without their LF.
@@ -352,6 +359,9 @@ impl FakeHost {
                     open.retain(|kept| Some(kept.request.as_str()) != answered);
                 }
                 encode_result(&id, &json!({ "seq": 0 }))?
+            }
+            other if self.answers.contains_key(&other) => {
+                encode_result(&id, &self.answers[&other])?
             }
             other => {
                 let message = format!("the fake host does not serve {}", other.as_str());

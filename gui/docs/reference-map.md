@@ -85,6 +85,8 @@ Make them again:
   - `ui/app/frame_layout.zig`, `dock.zig`
 - Odin source: `src/gui/app_sidebar*.odin`, `app_sessions.odin`, `app_project_list.odin`, `app_layout.odin`.
 - Rust source: `gui/crates/ymir-gui/src/lib.rs` (scenes `empty`, `sessions`, `light`), `src/fixture.rs`, `crates/ymir-wire/src/sessions.rs`.
+  - Done: `src/sidebar.rs` (New session `session/create`; Open folder from a typed path, `x-ymir/sessions/open` op `get` and `project/sessions` for that root; row menu Rename `session/update`, Fork `session/fork` through the last turn of the shown session, Close `session/close` force, Move to Trash `session/close` force then `x-ymir/session/trash` force with an Undo toast `x-ymir/session/untrash`; Close and Trash of the selected session unsubscribe it and clear the selection; Sessions and Trash filters with Restore `x-ymir/session/untrash`; subagent rows under their session from `subagents/list` and `subagent.updated`, detail card with Pause, Resume, Cancel, Discard; worktrees list, create, remove, merge `x-ymir/worktree/*`, no Merge for a detached worktree; one confirm dialog (`roster::Confirm`) before Close, Trash, worktree Remove and Merge, subagent Cancel and Discard), `src/keys.rs` (`Cmd/Ctrl+B`), `src/scenes.rs` (scenes `session_menu`, `subagents`, `worktrees`), `crates/ymir-wire/src/roster.rs`, tests `tests/sessions_timeline.rs`.
+  - Not done: plan rows (the wire has no plan list for the sidebar), the first-run provider flow, `x-ymir/session/reload`, a native folder dialog, `Enter`/`Esc` keyboard navigation of the row menu beyond what `Menu` gives, `Shift+Esc` layout restore, the Zig look. The Trash list holds only the sessions trashed while the GUI runs: `project/sessions` takes only `project`, `root`, `limit` and `before`, and the wire lists no trashed sessions.
 
 ### 2. Timeline and streaming
 
@@ -127,6 +129,8 @@ Make them again:
   - `ui/app/rich_block.zig`, `rich_block_view.zig`, `status.zig`
 - Odin source: `src/gui/app_center.odin`, `app_turn_card.odin`, `app_turn_md.odin`, `app_tools.odin`, `app_tool_groups.odin`, `app_working.odin`, `app_find.odin`, `app_rail.odin`.
 - Rust source: `src/lib.rs` (scenes `timeline`, `streaming`), `src/cards/tool_call.rs`, `src/cards/reasoning.rs`, `crates/ymir-wire/src/timeline.rs`.
+  - Done: `src/timeline_find.rs` (`Cmd/Ctrl+F` find bar, match count, Next and Previous, `Enter`/`Shift+Enter`, `Esc`, rows with a match filled, the current one stronger; Jump to bottom while scrolled up), `crates/ymir-wire/src/find.rs`, scene `timeline_find`.
+  - Not done: highlight of the match ranges inside the text (rows are marked whole), find in tool output, the Zig look.
 
 ### 3. Ask, approval, dialog and plan cards
 

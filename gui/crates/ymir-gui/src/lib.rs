@@ -8,14 +8,18 @@ pub mod cards;
 pub mod composer;
 pub mod fixture;
 pub mod git;
+pub mod keys;
 pub mod pages;
+pub mod sidebar;
 pub mod theme;
+pub mod timeline_find;
+
+pub mod scenes;
 
 use std::marker::PhantomData;
 
 use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, hairline, row, text};
-use rune_kit::shell::RowStatus;
-use rune_kit::{Kit, Markdown, Sidebar, SidebarRow, Toolbar};
+use rune_kit::{Kit, Markdown, Toolbar};
 use ymir_wire::socket::STATE_ENV;
 use ymir_wire::{
     Client, ConnectionState, ItemKind, ItemStatus, Row, Session, SocketTransport, Transport,
@@ -24,7 +28,6 @@ use ymir_wire::{
 
 pub const TITLE: &str = "Ymir";
 pub const SIZE: (f32, f32) = (1100.0, 720.0);
-const SIDEBAR_WIDTH: f32 = 260.0;
 
 /// Which kit the window draws with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +61,8 @@ pub struct State<T: Transport> {
     pub pages: pages::Pages,
     /// The Git and jj panel; open, it takes the place of the timeline.
     pub git: git::GitPanel,
+    pub sidebar: sidebar::SidebarPane,
+    pub find: timeline_find::TimelineFind,
 }
 
 impl<T: Transport> State<T> {
@@ -72,6 +77,8 @@ impl<T: Transport> State<T> {
             cards: cards::CardState::default(),
             pages: pages::Pages::default(),
             git: git::GitPanel::process(root),
+            sidebar: sidebar::SidebarPane::default(),
+            find: timeline_find::TimelineFind::default(),
         }
     }
 
@@ -95,15 +102,20 @@ impl<T: Transport> State<T> {
         if self.offline {
             return None;
         }
-        self.dock.notice.as_deref().or(self.client.error())
+        self.dock
+            .notice
+            .as_deref()
+            .or(self.client.error())
+            .or(self.sidebar.roster.notice())
     }
 
     /// Takes what the transport has; never blocks. The composer follows the host's replies: it
     /// empties once a sent text is accepted, and takes back a text to edit or restore.
     pub fn pump(&mut self) -> bool {
         let changed = self.client.pump();
+        let side = self.pump_sidebar();
         self.sync_pages();
-        self.take_note() || changed
+        self.take_note() || changed || side
     }
 
     fn status(&self) -> String {
@@ -157,23 +169,14 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         }
     };
     pages::finder(s, k, &mut overlays);
-    let body = row()
-        .key("body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(
-            col()
-                .key("sidebar-pane")
-                .role("navigation")
-                .label("Sessions")
-                .w(SIDEBAR_WIDTH)
-                .h_full()
-                .fill(c.bg_deep)
-                .child(session_list(s, k)),
-        )
-        .child(el().key("sidebar-rule").w(1.0).h_full().fill(c.border_base))
-        .child(main);
+    sidebar::overlays(s, k, &mut overlays);
+    let mut body = row().key("body").w_full().grow(1.0).min_h(0.0);
+    if !s.sidebar.hidden {
+        body = body
+            .child(sidebar::pane(s, k, &mut overlays))
+            .child(el().key("sidebar-rule").w(1.0).h_full().fill(c.border_base));
+    }
+    let body = body.child(main);
     let frame = col()
         .key("root")
         .w_full()
@@ -191,43 +194,6 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         )
         .child(body);
     rune_kit::root(frame, overlays)
-}
-
-fn session_list<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
-    let selected = s.client.selected();
-    let mut list = Sidebar::new().label("Sessions");
-    for session in s.client.sessions().list() {
-        let busy = s.client.sessions().busy(&session.id);
-        list = list.child(session_row::<T>(
-            session,
-            selected == Some(session.id.as_str()),
-            busy,
-            k,
-        ));
-    }
-    list.build(k)
-}
-
-fn session_row<T: Transport + 'static>(
-    session: &Session,
-    selected: bool,
-    busy: bool,
-    k: &Kit,
-) -> El {
-    let title = if session.title.is_empty() {
-        session.id.as_str()
-    } else {
-        session.title.as_str()
-    };
-    let id = session.id.clone();
-    let mut r = SidebarRow::new(title)
-        .detail(session.status.as_str())
-        .selected(selected)
-        .on_select(move |s: &mut State<T>, _: &mut Tx| s.select_session(&id));
-    if busy {
-        r = r.status(RowStatus::Busy);
-    }
-    r.build(k).key(format!("session-{}", session.id))
 }
 
 fn main_pane<T: Transport + 'static>(
@@ -264,7 +230,7 @@ fn main_pane<T: Transport + 'static>(
                 .truncate(),
         );
     let mut rows = col()
-        .key("timeline")
+        .key(timeline_find::TIMELINE)
         .role("log")
         .label("Timeline")
         .w_full()
@@ -273,14 +239,24 @@ fn main_pane<T: Transport + 'static>(
         .px(24.0)
         .py(12.0)
         .gap(12.0)
-        .scroll(ScrollSpec { stick_bottom: true });
+        .scroll(ScrollSpec { stick_bottom: true })
+        .on_at_bottom(|s: &mut State<T>, at| s.find.scrolled_up = !at);
+    let hits = s.find_hits();
     for item in timeline.rows() {
-        rows = rows.child(timeline_row(s, item, k));
+        let shown = timeline_row(s, item, k);
+        rows = rows.child(timeline_find::mark(s, &hits, &item.id, shown, k));
     }
-    pane.child(header)
-        .child(hairline(c.border_base).key("header-rule").w_full())
-        .child(rows)
-        .child(composer::dock(s, k, window, overlays))
+    let mut pane = pane
+        .child(header)
+        .child(hairline(c.border_base).key("header-rule").w_full());
+    if let Some(bar) = timeline_find::bar(s, &hits, k) {
+        pane = pane.child(bar);
+    }
+    pane = pane.child(rows);
+    if let Some(jump) = timeline_find::jump(s, k) {
+        pane = pane.child(jump);
+    }
+    pane.child(composer::dock(s, k, window, overlays))
 }
 
 fn timeline_row<T: Transport + 'static>(s: &State<T>, item: &Row, k: &Kit) -> El {
@@ -288,7 +264,7 @@ fn timeline_row<T: Transport + 'static>(s: &State<T>, item: &Row, k: &Kit) -> El
         return card;
     }
     let c = &k.c;
-    let key = format!("item-{}", item.id);
+    let key = timeline_find::row_key(&item.id);
     match item.kind {
         ItemKind::UserMessage => row().key(key).role("article").label("You").w_full().child(
             col()
@@ -486,6 +462,10 @@ impl<T: Transport + 'static> Scenes<T> {
         ("git", git::scenes::git::<T>),
         ("git_hunks", git::scenes::git_hunks::<T>),
         ("jj", git::scenes::jj::<T>),
+        ("session_menu", scenes::session_menu::<T>),
+        ("subagents", scenes::subagents::<T>),
+        ("worktrees", scenes::worktrees::<T>),
+        ("timeline_find", scenes::timeline_find::<T>),
     ];
 }
 
@@ -501,7 +481,7 @@ pub fn spec<T: Transport + 'static>(init: fn() -> State<T>) -> AppSpec<State<T>>
 pub fn app_with<T: Transport + 'static>(init: fn() -> State<T>) -> App<State<T>> {
     App::new(spec(init))
         .strict_keys(true)
-        .on_key_capture(pages::key_capture::<T>)
+        .on_key_capture(keys::key_capture::<T>)
 }
 
 /// The state of the binary: a client of the host socket of the state folder, for the project of
