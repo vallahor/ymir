@@ -1508,6 +1508,9 @@ pub fn run(
     // The bench's context size folds a main session early; a subagent keeps its settings.
     if (!models.subagent) models.fold_at_env = env_fold_at(init.environ_map);
     if (env_fold_policy(init.environ_map)) |fold_policy| models.base.fold_policy = fold_policy;
+    if (env_budget_policy(init.environ_map)) |budget_policy| {
+        models.base.budget_policy = budget_policy;
+    }
     const context = try models.context_settings(arena, &loaded.stack);
     models.set_fold_at(context.at);
     models.set_fold_keep(context.keep);
@@ -2439,6 +2442,11 @@ const ModelConfig = struct {
 const CTX_AT_ENV = "CTX_AT";
 
 /// The fold policy that `YMIR_FOLD_POLICY` names; null: not set or no policy.
+/// The budget policy that `YMIR_BUDGET_POLICY` names; null: not set or no policy.
+fn env_budget_policy(env: *const std.process.Environ.Map) ?codemode_run.BudgetPolicy {
+    const text = env.get(codemode_run.context_budget.POLICY_ENV) orelse return null;
+    return codemode_run.context_budget.parse_policy(text);
+}
 fn env_fold_policy(env: *const std.process.Environ.Map) ?fold_module.FoldPolicy {
     const text = env.get(fold_module.POLICY_ENV) orelse return null;
     return fold_module.parse_policy(text);

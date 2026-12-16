@@ -11731,6 +11731,41 @@ test "fold clears context_tokens in native and stats" {
     }
 }
 
+test "fold policy: deliver_first sends a tool result once, then folds on the next step" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls", .prompt_tokens = 100 } },
+        .{ .script = .{ .text = "after", .prompt_tokens = 120 } },
+        .{ .script = .{ .text = "the summary" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    h.native.config.fold_policy = .deliver_first;
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "one" });
+    try pull(&h.native, &out, null);
+    // Past the trigger with a tool result on top: the result goes out first, the fold waits.
+    try testing.expectEqual(@as(u32, 0), h.native.folds);
+    try testing.expect(h.native.deferred_fold_due);
+    try testing.expect(std.mem.find(u8, out.written(), "compaction ") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "end after\n") != null);
+    try h.native.agent().prompt(.{ .text = "two" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try testing.expect(!h.native.deferred_fold_due);
+    try testing.expect(std.mem.find(u8, out.written(), "compaction ") != null);
+    try h.finish();
+    try testing.expectEqual(@as(usize, 4), h.server.bodies.items.len);
+}
+
 // reference: src/agent_core/context_test.odin:238
 // Mirrors src/agent_core/context.odin:172-175: a rewind that drops messages clears both fields.
 test "rewind clears context_tokens in native and stats when messages drop" {

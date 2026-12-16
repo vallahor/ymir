@@ -56,20 +56,23 @@ pub const FitStatus = union(enum) {
 };
 
 /// Fold trigger mirror of `agent/fold.zig` `trigger` (kept here so codemode does not depend
-/// on the agent): the default trigger cap and the output reserve.
+/// on the agent): the default trigger cap and the output reserve. A test in `fold.zig` checks
+/// that both give the same trigger for every known window.
 const FOLD_AT_DEFAULT_MAX: u64 = 180_000;
 const FOLD_RESERVE_PERCENT: u64 = 15;
 const FOLD_RESERVE_TOKENS_MIN: u64 = 16_000;
 /// Estimated bytes per token for the dynamic headroom policy.
 const BYTES_PER_TOKEN: u64 = 4;
 
-/// The fold trigger in tokens for `window` and the configured `fold_at` (`0`: the default).
-/// An unknown window uses `fold_at`, else `FOLD_AT_DEFAULT_MAX`.
-fn fold_trigger_tokens(window: u64, fold_at: u64) u64 {
+/// The fold trigger in tokens for `window` and the configured `fold_at` (`0`: the default);
+/// equal to `fold.trigger` for a known window. An unknown window uses `fold_at`, else
+/// `FOLD_AT_DEFAULT_MAX` (`fold.trigger` has no trigger there).
+pub fn fold_trigger_tokens(window: u64, fold_at: u64) u64 {
     if (window == 0) return if (fold_at > 0) fold_at else FOLD_AT_DEFAULT_MAX;
     const share = window / 100 * FOLD_RESERVE_PERCENT + window % 100 * FOLD_RESERVE_PERCENT / 100;
     const limit = @max(window -| @max(share, FOLD_RESERVE_TOKENS_MIN), window / 2);
     if (fold_at == 0) return @min(limit, FOLD_AT_DEFAULT_MAX);
+    if (limit == 0) return fold_at;
     return @min(fold_at, limit);
 }
 

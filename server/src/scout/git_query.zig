@@ -1842,7 +1842,7 @@ test "git_query: TOON/fx2 rawtail, fuzzy unknown table Error/Next step, and Cont
             .{ .table = .commits },
             .{},
         );
-        try testing.expectEqual(@as(usize, 20), compact.rows.len);
+        try testing.expectEqual(@as(usize, 30), compact.rows.len);
         try testing.expect(std.mem.find(u8, compact.text, "summary: 50 commits rows") != null);
         try testing.expect(std.mem.find(u8, compact.text, "subject:raw}:") != null);
     }

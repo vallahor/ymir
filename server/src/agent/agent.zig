@@ -49,6 +49,7 @@ const fixture_harness_tools = @import("../harness/agent_tools.zig");
 const FixtureSessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
 const History = @import("history.zig");
 const fold = @import("fold.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 const keeper = @import("keeper.zig");
 const backlog = @import("../subagent/backlog.zig");
 const fold_file = @import("fold_file.zig");
@@ -575,6 +576,8 @@ pub const Config = struct {
     /// When a threshold fold runs (`YMIR_FOLD_POLICY` at the runner edge; default
     /// `.before_turn`).
     fold_policy: fold.FoldPolicy = .before_turn,
+    /// How tool output caps scale (`YMIR_BUDGET_POLICY` at the runner edge; default `.tier`).
+    budget_policy: context_budget.BudgetPolicy = .tier,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     git_env: ?*const std.process.Environ.Map = null,
     /// Optional shared private-index cache for fast git status in guide and turn tree prints.
@@ -1449,6 +1452,7 @@ pub fn invalidate_history(native: *Native) void {
     native.fold_bare = 0;
     native.fold_cache_row = null;
     native.skill_fold_floor = null;
+    native.deferred_fold_due = false;
     native.history_loaded = false;
 }
 
@@ -1503,6 +1507,7 @@ fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void
         native.fold_cache_row = note.row.fold_cache_row;
     }
     native.skill_fold_floor = if (loader.note) |note| note.row.fold_keep else null;
+    native.deferred_fold_due = false;
     native.history_loaded = true;
 }
 
@@ -4510,6 +4515,7 @@ fn rewind_after(native: *Native) TurnError!void {
             if (dropped_count > 0) {
                 native.clear_context_tokens();
                 native.fold_noticed = false;
+                native.deferred_fold_due = false;
             }
             try native.append_reminder(
                 try rewind_module.note(arena, dropped_count, report, files, step),
@@ -4923,9 +4929,22 @@ fn nested_approval(
     return if (allowed) .allow else .deny;
 }
 
+/// The inline output budget inputs for the tools of a batch (`YMIR_BUDGET_POLICY` picks the
+/// policy). Read on job threads while the turn thread waits for the batch.
+fn budget_inputs(native: *Native) context_budget.BudgetInputs {
+    return .{
+        .context_window = native.config.window,
+        .fold_at = native.fold_at.load(.acquire),
+        .ctx_tokens = native.context_tokens,
+        .policy = native.config.budget_policy,
+    };
+}
 /// Runs one admitted call; its start and its end show with the batch.
 fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
     if (native.stopped() and !streamed) return;
+    // Tools read their inline caps from a thread-local scope: each job thread enters its own.
+    const guard = context_budget.WindowGuard.enter_with_budget(native.budget_inputs());
+    defer guard.exit();
     if (slot.allowed) {
         var call = slot.call;
         call.name = slot.route_name orelse call.name;

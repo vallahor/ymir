@@ -1677,13 +1677,14 @@ test "obs_query: TOON/fx2 omits noisy col while preserving rows and scales with 
             DEFAULT_BOUNDS,
         );
         try testing.expect(!compact.failed);
-        try testing.expectEqual(@as(usize, 20), compact.rows.len);
+        try testing.expectEqual(@as(usize, 30), compact.rows.len);
         // Structured row preserves `col`.
         try testing.expectEqual(@as(i64, 7), compact.rows[0].get("col").?.int);
         // Compact TOON text omits `col` and groups with rawtail `message:raw`.
         try testing.expect(std.mem.find(u8, compact.text, ",col,") == null);
-        const hdr = "\"src/a.zig\"[20]{source,line,severity,code,message:raw}:";
+        const hdr = "\"src/a.zig\"[25]{source,line,severity,code,message:raw}:";
         try testing.expect(std.mem.find(u8, compact.text, hdr) != null);
+        try testing.expect(std.mem.find(u8, compact.text, "\"src/b.zig\"[5]:\n") != null);
     }
 
     {

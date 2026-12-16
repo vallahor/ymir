@@ -1996,3 +1996,19 @@ test "fold policy: before_turn folds now; deliver_first defers one tool result" 
     const full = decide_threshold(.deliver_first, 200_000, 170_000, 190_000, 0, true, false);
     try testing.expectEqual(ThresholdDecision{ .fold_now = .hard_limit_imminent }, full);
 }
+
+test "fold trigger: the context_budget mirror gives fold.trigger for every known window" {
+    const context_budget = @import("../codemode/context_budget.zig");
+    const windows = [_]u64{ 1, 1_000, 32_768, 128_000, 200_000, 272_000, 400_000, 1_048_576 };
+    const ats = [_]u64{ 0, 12, 50_000, 170_000, 900_000 };
+    for (windows) |window| {
+        for (ats) |at| {
+            const mirror = context_budget.fold_trigger_tokens(window, at);
+            try testing.expectEqual(trigger(window, at), mirror);
+        }
+    }
+    // An unknown window: the fold has no trigger; the budget assumes the configured or default one.
+    try testing.expectEqual(@as(u64, 0), trigger(0, 0));
+    try testing.expectEqual(AT_DEFAULT_MAX, context_budget.fold_trigger_tokens(0, 0));
+    try testing.expectEqual(@as(u64, 50_000), context_budget.fold_trigger_tokens(0, 50_000));
+}

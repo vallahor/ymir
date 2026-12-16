@@ -1234,11 +1234,11 @@ test "repo_query: ContextBudget tier scaling (compact vs huge) and explicit limi
         );
     }
     try sw.writeAll("pub const LONG_BANNER = \"");
-    for (0..3000) |_| try sw.writeByte('x');
+    for (0..4000) |_| try sw.writeByte('x');
     try sw.writeAll("\";\n");
     try TestFixture.write_file(fx.tmp.dir, "src/many.zig", src_buf.written());
 
-    // Compact tier (<= 64K): default rows = 20, inline cap = 8KB, body cap = 2KB.
+    // Compact tier (<= 64K): default rows = 30, inline cap = 10KB, body cap = 3KB.
     {
         const guard = context_budget.WindowGuard.enter(32_768);
         defer guard.exit();
@@ -1256,10 +1256,10 @@ test "repo_query: ContextBudget tier scaling (compact vs huge) and explicit limi
             r_default.details_json,
             .{},
         );
-        try std.testing.expectEqual(@as(i64, 20), parsed.object.get("count").?.integer);
+        try std.testing.expectEqual(@as(i64, 30), parsed.object.get("count").?.integer);
         try std.testing.expect(parsed.object.get("total").?.integer >= 60);
-        try std.testing.expect(r_default.text.len <= 8 * 1024);
-        try std.testing.expect(std.mem.find(u8, r_default.text, "limit=20") != null);
+        try std.testing.expect(r_default.text.len <= 10 * 1024);
+        try std.testing.expect(std.mem.find(u8, r_default.text, "limit=30") != null);
 
         // Explicit limit is respected even under compact tier.
         const r_explicit = try run_repo_query(
@@ -1277,7 +1277,7 @@ test "repo_query: ContextBudget tier scaling (compact vs huge) and explicit limi
         );
         try std.testing.expectEqual(@as(i64, 5), parsed_exp.object.get("count").?.integer);
 
-        // full=true body cap under compact tier is 2KB.
+        // full=true body cap under compact tier is 3KB.
         const r_long = try run_repo_query(
             &fx.scout,
             arena,
@@ -1287,7 +1287,7 @@ test "repo_query: ContextBudget tier scaling (compact vs huge) and explicit limi
         try std.testing.expect(!r_long.failed);
         const p_long = try std.json.parseFromSliceLeaky(JsonValue, arena, r_long.details_json, .{});
         const val_len = p_long.object.get("rows").?.array.items[0].object.get("value").?.string.len;
-        try std.testing.expectEqual(@as(usize, 2 * 1024), val_len);
+        try std.testing.expectEqual(@as(usize, 3 * 1024), val_len);
     }
 
     // Huge tier (> 500K): default rows = 200, inline cap = 48KB, body cap = 16KB.
@@ -1306,7 +1306,7 @@ test "repo_query: ContextBudget tier scaling (compact vs huge) and explicit limi
         try std.testing.expect(parsed.object.get("count").?.integer >= 60);
         try std.testing.expect(std.mem.find(u8, r_huge.text, "shown: all") != null);
 
-        // full=true preserves the full 3000-byte string under huge tier (16KB body cap).
+        // full=true preserves the full 4000-byte string under huge tier (16KB body cap).
         const r_long = try run_repo_query(
             &fx.scout,
             arena,
@@ -1316,7 +1316,7 @@ test "repo_query: ContextBudget tier scaling (compact vs huge) and explicit limi
         try std.testing.expect(!r_long.failed);
         const p_long = try std.json.parseFromSliceLeaky(JsonValue, arena, r_long.details_json, .{});
         const val_len = p_long.object.get("rows").?.array.items[0].object.get("value").?.string.len;
-        try std.testing.expectEqual(@as(usize, 3000), val_len);
+        try std.testing.expectEqual(@as(usize, 4000), val_len);
     }
 }
 
@@ -1686,9 +1686,9 @@ test "repo_query: UTF-8 safe truncation in maybe_slice and trim_to_inline_cap" {
     const p_full = try std.json.parseFromSliceLeaky(JsonValue, arena, r_full.details_json, .{});
     const f_val = p_full.object.get("rows").?.array.items[0].object.get("value").?.string;
     try std.testing.expect(std.unicode.utf8ValidateSlice(f_val));
-    try std.testing.expect(f_val.len <= 2 * 1024);
+    try std.testing.expect(f_val.len <= 3 * 1024);
 
-    // Trigger trim_to_inline_cap directly on a single >8KB multi-byte UTF-8 row (`format="rows"`).
+    // Trigger trim_to_inline_cap directly on a single >10KB multi-byte UTF-8 row (`format="rows"`).
     const r_trim = try run_repo_query(
         &fx.scout,
         arena,
@@ -1700,7 +1700,7 @@ test "repo_query: UTF-8 safe truncation in maybe_slice and trim_to_inline_cap" {
     try std.testing.expect(!r_trim.failed);
     const p_trim = try std.json.parseFromSliceLeaky(JsonValue, arena, r_trim.details_json, .{});
     try std.testing.expectEqual(@as(i64, 1), p_trim.object.get("count").?.integer);
-    try std.testing.expect(r_trim.text.len <= 8 * 1024);
+    try std.testing.expect(r_trim.text.len <= 10 * 1024);
     try std.testing.expect(std.unicode.utf8ValidateSlice(r_trim.text));
     try std.testing.expect(std.mem.find(u8, r_trim.text, "inline budget cap reached") != null);
 }
@@ -1713,7 +1713,7 @@ test "repo_query: inline-cap shrink keeps continue=qid cursor in sync and preser
     const fx = try TestFixture.init(arena);
     defer fx.deinit();
 
-    // Generate 30 long strings (~600B each) so a 20-row page (~12KB) triggers 8KB inline shrink.
+    // Generate 30 long strings (~600B each) so a 30-row page (~18KB) triggers 10KB inline shrink.
     var src: std.Io.Writer.Allocating = .init(arena);
     const w = &src.writer;
     for (0..30) |i| {
@@ -1735,8 +1735,8 @@ test "repo_query: inline-cap shrink keeps continue=qid cursor in sync and preser
         true,
     );
     try std.testing.expect(!r1.failed);
-    try std.testing.expect(r1.text.len <= 8 * 1024);
-    try std.testing.expect(std.mem.find(u8, r1.text, "inline_cap=8192B") != null);
+    try std.testing.expect(r1.text.len <= 10 * 1024);
+    try std.testing.expect(std.mem.find(u8, r1.text, "inline_cap=10240B") != null);
     const note_sub = "note: ignored unknown query field \"bogus_opt\"";
     try std.testing.expect(std.mem.find(u8, r1.text, note_sub) != null);
 
