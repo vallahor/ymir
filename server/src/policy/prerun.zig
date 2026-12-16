@@ -451,12 +451,15 @@ pub fn prerun(
             .runs = runs,
             .helper = !literal.native,
         };
+        const read_only_only = policy.enabled == .off and policy.mode == .read_only;
         // The same entry as the per-call gate: the inline-code refusal comes first.
-        var outcome =
+        var outcome = if (read_only_only)
+            try check_module.check_read_only(arena, policy, call, session, resolver, grants)
+        else
             try check_module.check_call(arena, io, policy, call, session, resolver, grants);
         // An ask, a subagent's too, waits for its answer when the call runs.
         if (outcome.verdict.decision != .deny) continue;
-        if (locked_at_run(literal, outcome.verdict)) {
+        if (!read_only_only and locked_at_run(literal, outcome.verdict)) {
             // The hard lock refuses the call when it runs. A policy layer's deny refuses the
             // script now, with that rule's text and audit row.
             outcome = try check_module.check_layers(arena, policy, call, session, resolver, grants);

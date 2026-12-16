@@ -1228,6 +1228,8 @@ pub const Rules = enum {
     all,
     /// No floor rule: the policy layers, the mode and the role.
     layers,
+    /// Read-only mode denials only (used when `policy_enabled=off` and `mode == .read_only`).
+    read_only,
 };
 
 /// The decision on one call without the hard locks and the floor rules. A hard lock refuses
@@ -1242,6 +1244,38 @@ pub fn check_layers(
 ) Error!Outcome {
     const found = try actions_of(arena, policy, call, resolver);
     return decide_actions(arena, policy, call, session, grants, found.actions, .layers);
+}
+
+/// Read-only mode decision when `policy_enabled=off` and `mode == .read_only`: denies writes,
+/// mutating git argv calls, mutating shell commands, and invalid/hard-locked calls without
+/// evaluating disabled custom policy layers.
+pub fn check_read_only(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    session: Session,
+    resolver: Resolver,
+    grants: Grants,
+) Error!Outcome {
+    const found = try actions_of(arena, policy, call, resolver);
+    const refused = if (found.refusal) |refusal| refusal_at(refusal, policy.floor_locks) else null;
+    if (refused) |refusal| {
+        const verdict: Verdict = .{
+            .decision = .deny,
+            .rule = refusal.rule,
+            .layer = .floor,
+            .why = refusal.why,
+            .lock = if (refusal.lock) refusal.why else "",
+            .shadow_reason = refusal.shadow_reason,
+        };
+        return .{
+            .decision = .deny,
+            .verdict = verdict,
+            .text = try deny_text(arena, verdict),
+            .actions = found.actions,
+        };
+    }
+    return decide_actions(arena, policy, call, session, grants, found.actions, .read_only);
 }
 
 /// The decision on the actions of one call: the strongest verdict, then the longest rule.
@@ -1261,6 +1295,7 @@ fn decide_actions(
         var verdict = switch (deciding) {
             .all => policy.decide(item),
             .layers => policy.decide_rules(item),
+            .read_only => Policy.decide_read_only(item),
         };
         if (verdict.decision == .ask and grants.granted(item)) verdict.decision = .allow;
         verdicts[i] = verdict;

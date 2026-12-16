@@ -2529,3 +2529,98 @@ test "policy gate shell: env lock with policy off decodes quotes, escapes, and a
     try testing.expectEqual(@as(usize, cases.len * 4), rows.len);
     for (rows) |row| try testing.expectEqualStrings("floor", row.layer);
 }
+
+test "policy gate: read-only mode disables .write and blocks writes and mutating git{args} when policy_enabled=off" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const toon_context = @import("toon_context.zig");
+    var clock: FakeClock = .{ .wall = 100 };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Custom deny rule on reads must NOT fire when policy_enabled=off; only read-only mode does.
+    var ro_stack = settings_layers.empty_stack();
+    ro_stack.set(.session, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"off\"" },
+        .{ .key = "mode", .value = "\"read-only\"" },
+        .{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"file.read **\"}]}" },
+    } });
+    const roots: action.Roots = .{ .workspace = "/repo", .home = "/home/user" };
+    const policy = try PolicyGate.load_settings(gpa, &ro_stack, roots, null, .main, null);
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+
+    try testing.expect(!gate.is_enabled());
+    try testing.expectEqual(PolicyGate.ActiveMode.read_only, gate.active_mode());
+    try testing.expect(gate.disabled_capabilities(false).contains(.write));
+    try testing.expect(!gate.disabled_capabilities(false).contains(.http));
+    try testing.expect(toon_context.disabled_caps_of(&gate.policy, .off).contains(.write));
+    try testing.expectEqual(
+        agent_module.BoundMode.required,
+        gate.agent_gate().bound_mode(),
+    );
+
+    // Native writes and mutating git{args} are denied by mode read-only.
+    const write_call: agent_module.ToolCall = .{
+        .id = "ro-w",
+        .name = "write",
+        .args = "{\"path\":\"/repo/a.txt\",\"content\":\"x\"}",
+    };
+    const edit_call: agent_module.ToolCall = .{
+        .id = "ro-e",
+        .name = "edit",
+        .args = "{\"path\":\"/repo/a.txt\",\"old\":\"a\",\"new\":\"b\"}",
+    };
+    const git_commit: agent_module.ToolCall = .{
+        .id = "ro-gc",
+        .name = "git_op",
+        .args = "{\"args\":[\"commit\",\"-m\",\"x\"]}",
+    };
+    const git_push: agent_module.ToolCall = .{
+        .id = "ro-gp",
+        .name = "git_op",
+        .args = "{\"args\":[\"push\",\"origin\",\"main\"]}",
+    };
+    for ([_]agent_module.ToolCall{ write_call, edit_call, git_commit, git_push }) |call| {
+        const res = try gate.decide(call, .model);
+        try testing.expect(res == .deny);
+        try testing.expect(std.mem.find(u8, res.deny, "read-only") != null);
+        const bound = try gate.decide_bound(arena, call, .model);
+        try testing.expect(bound.result == .deny);
+        const posted = try gate.post_bound(arena, call);
+        try testing.expect(posted == .result and posted.result.result == .deny);
+        try testing.expect(!gate.agent_gate().allows_early(call));
+    }
+
+    // Read-only git{args} and file reads remain allowed (disabled custom rule does not fire).
+    const git_status: agent_module.ToolCall = .{
+        .id = "ro-gs",
+        .name = "git_op",
+        .args = "{\"args\":[\"status\"]}",
+    };
+    const read_call: agent_module.ToolCall = .{
+        .id = "ro-r",
+        .name = "read",
+        .args = "{\"path\":\"/repo/a.txt\"}",
+    };
+    for ([_]agent_module.ToolCall{ git_status, read_call }) |call| {
+        try testing.expect(try gate.decide(call, .model) == .allow);
+        const bound = try gate.decide_bound(arena, call, .model);
+        try testing.expect(bound.result == .allow);
+        try testing.expect(gate.agent_gate().allows_early(call));
+    }
+
+    // Switching back to mode=auto with policy_enabled=off restores the O(1) .off posture.
+    var auto_stack = settings_layers.empty_stack();
+    auto_stack.set(.session, .{ .members = &.{
+        .{ .key = "policy_enabled", .value = "\"off\"" },
+        .{ .key = "mode", .value = "\"auto\"" },
+    } });
+    try gate.swap_settings(&auto_stack, true);
+    try testing.expectEqual(PolicyGate.ActiveMode.off, gate.active_mode());
+    try testing.expectEqual(@as(usize, 0), gate.disabled_capabilities(false).count());
+    try testing.expectEqual(@as(usize, 0), toon_context.disabled_caps_of(&gate.policy, .off).count());
+    try testing.expect(try gate.decide(write_call, .model) == .allow);
+}

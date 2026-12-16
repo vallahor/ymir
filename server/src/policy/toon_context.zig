@@ -90,12 +90,12 @@ pub fn from_stack(
 }
 
 /// The capabilities codemode projects out: the `disabled_caps` the block lists for `policy`
-/// and `os_level`. Empty in O(1) when both the policy and the sandbox are off.
+/// and `os_level`. Empty in O(1) when policy, sandbox, and read-only mode are all off.
 pub fn disabled_caps_of(
     policy: *const layers.Policy,
     os_level: sandbox_level.Level,
 ) layers.CapabilitySet {
-    if (policy.enabled == .off and os_level == .off) return .empty;
+    if (policy.enabled == .off and os_level == .off and policy.mode != .read_only) return .empty;
     const net_off = os_level != .off and
         effective_sandbox_net(os_level, policy.sandbox_net) == .off;
     return policy.disabled_capabilities(net_off);
@@ -139,6 +139,7 @@ pub fn render(gpa: std.mem.Allocator, input: Input) std.mem.Allocator.Error![]u8
         if (input.policy_enabled == .off) {
             caps = .empty;
             if (sandbox_net_off) caps.insert(.http);
+            if (policy.mode == .read_only) caps.insert(.write);
         }
         break :blk caps;
     } else blk: {

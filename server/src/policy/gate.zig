@@ -31,14 +31,18 @@ const WriteTarget = @import("../platform/write_target.zig").WriteTarget;
 const Policy = layers.Policy;
 pub const Roots = action.Roots;
 
+/// Lockless O(1) evaluation posture mirrored from `policy.enabled` and `policy.mode`:
+/// - `off`: policy is off and mode is not read-only (immediate allow, except always-on env lock).
+/// - `read_only`: policy is off, but `mode == .read_only` still blocks writes and mutating calls.
+/// - `on`: full policy gate evaluation (`policy_enabled == .on`).
+pub const ActiveMode = enum(u8) { off, read_only, on };
+
 gpa: std.mem.Allocator,
 io: std.Io,
 /// Held by a check (the agent's thread), a grant and a swap of the policy (the runner's
 /// thread).
 mutex: std.Io.Mutex = .init,
-/// Atomic fast-path switch mirroring `policy.enabled`: when `.off`, all evaluation entry points
-/// return immediate allow in O(1) without locking, allocating, or scanning.
-enabled: std.atomic.Value(layers.PolicySwitch) = .init(.off),
+active: std.atomic.Value(ActiveMode) = .init(.off),
 policy: Policy,
 /// The roots and the mode override that `swap_settings` builds a new policy with.
 roots: Roots = .{},
@@ -109,7 +113,7 @@ pub fn init(
     var gate: PolicyGate = .{
         .gpa = gpa,
         .io = io,
-        .enabled = .init(policy.enabled),
+        .active = .init(active_mode_of(&policy)),
         .policy = policy,
         .session = session,
         .clock = clock,
@@ -121,30 +125,51 @@ pub fn init(
     return gate;
 }
 
-/// Lockless O(1) check whether the policy gate is enabled (`policy_enabled == .on`).
+fn active_mode_of(policy: *const Policy) ActiveMode {
+    if (policy.enabled == .on) return .on;
+    if (policy.mode == .read_only) return .read_only;
+    return .off;
+}
+
+/// Lockless O(1) active evaluation posture (`off`, `read_only`, or `on`).
+pub fn active_mode(gate: *const PolicyGate) ActiveMode {
+    return gate.active.load(.acquire);
+}
+
+/// Lockless O(1) check whether the full policy gate is enabled (`policy_enabled == .on`).
 pub fn is_enabled(gate: *const PolicyGate) bool {
-    return gate.enabled.load(.acquire) == .on;
+    return gate.active.load(.acquire) == .on;
 }
 
 /// Updates `policy_enabled` on the active gate immediately (thread-safe).
 pub fn set_enabled(gate: *PolicyGate, switch_value: layers.PolicySwitch) void {
     gate.mutex.lockUncancelable(gate.io);
     gate.policy.enabled = switch_value;
-    gate.enabled.store(switch_value, .release);
+    gate.active.store(active_mode_of(&gate.policy), .release);
     gate.mutex.unlock(gate.io);
 }
 
 /// Returns capabilities disabled by the active policy and sandbox network posture.
-/// Lockless O(1) empty fast-path when policy is off and `sandbox_net_off` is false.
+/// Lockless O(1) fast-path when policy is off.
 pub fn disabled_capabilities(gate: *PolicyGate, sandbox_net_off: bool) layers.CapabilitySet {
-    if (!gate.is_enabled()) {
-        var caps: layers.CapabilitySet = .empty;
-        if (sandbox_net_off) caps.insert(.http);
-        return caps;
-    }
-    gate.mutex.lockUncancelable(gate.io);
-    defer gate.mutex.unlock(gate.io);
-    return gate.policy.disabled_capabilities(sandbox_net_off);
+    return switch (gate.active_mode()) {
+        .off => blk: {
+            var caps: layers.CapabilitySet = .empty;
+            if (sandbox_net_off) caps.insert(.http);
+            break :blk caps;
+        },
+        .read_only => blk: {
+            var caps: layers.CapabilitySet = .empty;
+            caps.insert(.write);
+            if (sandbox_net_off) caps.insert(.http);
+            break :blk caps;
+        },
+        .on => blk: {
+            gate.mutex.lockUncancelable(gate.io);
+            defer gate.mutex.unlock(gate.io);
+            break :blk gate.policy.disabled_capabilities(sandbox_net_off);
+        },
+    };
 }
 pub fn deinit(gate: *PolicyGate) void {
     for (&gate.results) |*results| results.arena.deinit();
@@ -171,10 +196,13 @@ pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
     };
 }
 
-/// `.required` while the policy is on: a native write then needs the target the check bound.
+/// `.required` while policy or read-only mode is active: native writes need a bound target.
 fn bound_mode_of(context: ?*anyopaque) agent_module.BoundMode {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    return if (gate.is_enabled()) .required else .optional;
+    return switch (gate.active_mode()) {
+        .off => .optional,
+        .read_only, .on => .required,
+    };
 }
 
 /// The gate of the user's own shell lines: a refusal has no guide line, which is for the
@@ -390,7 +418,7 @@ pub fn put(gate: *PolicyGate, policy: Policy, mode_written: bool) void {
     var next = policy;
     gate.mutex.lockUncancelable(gate.io);
     std.mem.swap(Policy, &gate.policy, &next);
-    gate.enabled.store(gate.policy.enabled, .release);
+    gate.active.store(active_mode_of(&gate.policy), .release);
     gate.mutex.unlock(gate.io);
     next.deinit();
 }
@@ -445,7 +473,7 @@ pub fn prerun(
     calls: []const prerun_module.LiteralCall,
     call_id: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
-    if (!gate.is_enabled()) return "";
+    if (gate.active_mode() == .off) return "";
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const list: check_module.GrantList = .{ .items = gate.granted.items };
@@ -619,22 +647,38 @@ pub fn scout_read_refusal(
 
 fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return true;
+    if (gate.active_mode() == .off) return true;
     var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch.deinit();
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const list: check_module.GrantList = .{ .items = gate.granted.items };
     const resolver = gate.resolver_now(scratch.allocator()) catch return false;
-    const result = check_module.check_call(
-        scratch.allocator(),
-        gate.io,
-        &gate.policy,
-        .{ .tool = call.name, .args = call.args, .id = call.id, .runs = gate.runs },
-        gate.session,
-        resolver,
-        list.grants(),
-    ) catch |err| switch (err) {
+    const call_in: check_module.Call = .{
+        .tool = call.name,
+        .args = call.args,
+        .id = call.id,
+        .runs = gate.runs,
+    };
+    const result = (if (gate.policy.enabled == .off and gate.policy.mode == .read_only)
+        check_module.check_read_only(
+            scratch.allocator(),
+            &gate.policy,
+            call_in,
+            gate.session,
+            resolver,
+            list.grants(),
+        )
+    else
+        check_module.check_call(
+            scratch.allocator(),
+            gate.io,
+            &gate.policy,
+            call_in,
+            gate.session,
+            resolver,
+            list.grants(),
+        )) catch |err| switch (err) {
         error.OutOfMemory => return false,
     };
     return result.decision == .allow;
@@ -864,7 +908,7 @@ fn write_sandbox_deny(
 
 fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-    if (!gate.is_enabled()) return .allow;
+    if (gate.active_mode() == .off) return .allow;
     return gate.decide(call, .user) catch .{ .deny = OUT_OF_MEMORY_TEXT };
 }
 
@@ -914,9 +958,15 @@ pub fn decide(
     tool_call: agent_module.ToolCall,
     caller: Caller,
 ) std.mem.Allocator.Error!agent_module.GateResult {
-    if (!gate.is_enabled()) {
-        if (gate.check_always_on_env_lock(tool_call)) |why| return .{ .deny = why };
-        return .allow;
+    switch (gate.active_mode()) {
+        .off => {
+            if (gate.check_always_on_env_lock(tool_call)) |why| return .{ .deny = why };
+            return .allow;
+        },
+        .read_only => {
+            if (gate.check_always_on_env_lock(tool_call)) |why| return .{ .deny = why };
+        },
+        .on => {},
     }
     var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch_state.deinit();
@@ -931,9 +981,19 @@ pub fn decide_bound(
     tool_call: agent_module.ToolCall,
     caller: Caller,
 ) std.mem.Allocator.Error!agent_module.BoundResult {
-    if (!gate.is_enabled()) {
-        if (gate.check_always_on_env_lock(tool_call)) |why| return .{ .result = .{ .deny = why } };
-        return .{ .result = .allow };
+    switch (gate.active_mode()) {
+        .off => {
+            if (gate.check_always_on_env_lock(tool_call)) |why| {
+                return .{ .result = .{ .deny = why } };
+            }
+            return .{ .result = .allow };
+        },
+        .read_only => {
+            if (gate.check_always_on_env_lock(tool_call)) |why| {
+                return .{ .result = .{ .deny = why } };
+            }
+        },
+        .on => {},
     }
     var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch_state.deinit();
@@ -993,9 +1053,19 @@ pub fn post(
     arena: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.Posted {
-    if (!gate.is_enabled()) {
-        if (gate.check_always_on_env_lock(tool_call)) |why| return .{ .result = .{ .deny = why } };
-        return .{ .result = .allow };
+    switch (gate.active_mode()) {
+        .off => {
+            if (gate.check_always_on_env_lock(tool_call)) |why| {
+                return .{ .result = .{ .deny = why } };
+            }
+            return .{ .result = .allow };
+        },
+        .read_only => {
+            if (gate.check_always_on_env_lock(tool_call)) |why| {
+                return .{ .result = .{ .deny = why } };
+            }
+        },
+        .on => {},
     }
     return switch (try gate.post_inner(arena, null, tool_call)) {
         .result => |bound| .{ .result = bound.result },
@@ -1008,11 +1078,19 @@ pub fn post_bound(
     arena: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.BoundPosted {
-    if (!gate.is_enabled()) {
-        if (gate.check_always_on_env_lock(tool_call)) |why| {
-            return .{ .result = .{ .result = .{ .deny = why } } };
-        }
-        return .{ .result = .{ .result = .allow } };
+    switch (gate.active_mode()) {
+        .off => {
+            if (gate.check_always_on_env_lock(tool_call)) |why| {
+                return .{ .result = .{ .result = .{ .deny = why } } };
+            }
+            return .{ .result = .{ .result = .allow } };
+        },
+        .read_only => {
+            if (gate.check_always_on_env_lock(tool_call)) |why| {
+                return .{ .result = .{ .result = .{ .deny = why } } };
+            }
+        },
+        .on => {},
     }
     return gate.post_inner(arena, arena, tool_call);
 }
@@ -1090,17 +1168,28 @@ fn decide_locked(
         .runs = gate.runs,
     };
     const list: check_module.GrantList = .{ .items = gate.granted.items };
-    const keep_handle = target_arena != null and is_native_write(tool_call.name);
-    var outcome = try check_module.check_call_bound(
-        arena,
-        gate.io,
-        &gate.policy,
-        call,
-        gate.session,
-        try gate.resolver_now(arena),
-        list.grants(),
-        keep_handle,
-    );
+    const read_only_only = gate.policy.enabled == .off and gate.policy.mode == .read_only;
+    const keep_handle = !read_only_only and target_arena != null and is_native_write(tool_call.name);
+    var outcome = if (read_only_only)
+        try check_module.check_read_only(
+            arena,
+            &gate.policy,
+            call,
+            gate.session,
+            try gate.resolver_now(arena),
+            list.grants(),
+        )
+    else
+        try check_module.check_call_bound(
+            arena,
+            gate.io,
+            &gate.policy,
+            call,
+            gate.session,
+            try gate.resolver_now(arena),
+            list.grants(),
+            keep_handle,
+        );
     var target_handed_off = false;
     defer if (!target_handed_off) {
         if (outcome.write_target) |*t| t.deinit(gate.io);

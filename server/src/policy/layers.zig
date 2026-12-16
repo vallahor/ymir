@@ -352,11 +352,12 @@ pub const Policy = struct {
     }
 
     /// Capabilities disabled by this policy and optional OS sandbox network lockdown.
-    /// When `policy.enabled == .off` and `sandbox_net_off == false`, always returns an empty set
-    /// so default OFF-OFF incurs zero prompt or cache impact.
+    /// When `policy.enabled == .off`, `mode != .read_only`, and `sandbox_net_off == false`,
+    /// always returns an empty set so default OFF-OFF incurs zero prompt or cache impact.
     pub fn disabled_capabilities(policy: *const Policy, sandbox_net_off: bool) CapabilitySet {
         var disabled: CapabilitySet = .empty;
         if (sandbox_net_off) disabled.insert(.http);
+        if (policy.mode == .read_only) disabled.insert(.write);
         if (policy.enabled == .off) return disabled;
 
         disabled.setUnion(policy.deny_caps_all);
@@ -431,6 +432,20 @@ pub const Policy = struct {
         var buffer: [rules.TARGET_WORDS_MAX][]const u8 = undefined;
         const prepared: rules.Subject = .init(action_in, &buffer);
         return policy.decide_layers(action_in, &prepared);
+    }
+
+    /// Read-only mode verdict only, without custom policy layers, floor rules, or `policy_default`.
+    pub fn decide_read_only(action_in: Action) Verdict {
+        const denial = read_only_denial(action_in) orelse return .{
+            .decision = .allow,
+            .layer = .mode,
+        };
+        return .{
+            .decision = .deny,
+            .layer = .mode,
+            .rule = "mode read-only",
+            .why = denial.why(),
+        };
     }
 
     fn decide_layers(
@@ -570,18 +585,7 @@ pub const Policy = struct {
                     .why = "the ask mode asks before this action",
                 };
             },
-            .read_only => {
-                const denial = read_only_denial(subject) orelse return .{
-                    .decision = .allow,
-                    .layer = .mode,
-                };
-                return .{
-                    .decision = .deny,
-                    .layer = .mode,
-                    .rule = "mode read-only",
-                    .why = denial.why(),
-                };
-            },
+            .read_only => decide_read_only(subject),
         };
     }
 
