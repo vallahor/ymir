@@ -18,6 +18,7 @@ const ast_module = @import("../lua/ast.zig");
 const Parser = @import("../lua/parser.zig");
 const engine = @import("../lua/engine.zig");
 const Lexer = @import("../lua/lexer.zig");
+const lua_meta = @import("../lua/meta.zig");
 const lua_host = @import("../lua/host.zig");
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
@@ -845,7 +846,7 @@ const Runner = struct {
     /// A call with an effect ended without failure or refusal: the loop brake's state change.
     /// effect_ran is set before the call runs, for the reads after it.
     state_changed: bool = false,
-    /// A mutating native helper ran without a nested catalog record (e.g. git.<verb>).
+    /// A mutating native helper ran without a nested catalog record (e.g. git{args}).
     unrecorded_effect: bool = false,
     /// Shared tree print state across nested calls for trace, outcome_pass, and guide.
     tree_current: ?tree_print.Print = null,
@@ -1456,7 +1457,6 @@ pub fn may_have_prefetch_reads(source: []const u8) bool {
         std.mem.find(u8, source, "grep(") != null or
         std.mem.find(u8, source, "query{") != null or
         std.mem.find(u8, source, "git{") != null or
-        std.mem.find(u8, source, "git.") != null or
         std.mem.find(u8, source, "pr{") != null or
         std.mem.find(u8, source, "issue{") != null;
 }
@@ -2741,13 +2741,13 @@ pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     return gate_check(ev, "git_state", args_json);
 }
 
-/// git.<verb>{}: one gate check of tool git_op with the call's fields; the refusal text, or
+/// git{args}: one gate check of tool git_op with the call's fields; the refusal text, or
 /// null when the call may go on.
 pub fn git_op_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
     return gate_check(ev, "git_op", args_json);
 }
 
-/// Enforces effect ordering before a mutating git.<verb> executes: drains pending parallel read
+/// Enforces effect ordering before a mutating git{args} executes: drains pending parallel read
 /// handles, refuses after an earlier read error, checks stop/calls_max, and marks state_changed.
 /// Returns the index into `runner.calls` for `finish_git_effect`.
 pub fn before_git_effect(ev: *Eval, action_name: []const u8) LuaFailure!u32 {
@@ -2791,7 +2791,7 @@ pub fn before_git_effect(ev: *Eval, action_name: []const u8) LuaFailure!u32 {
     return idx;
 }
 
-/// Records the final success/failure status of a mutating git.<verb> call.
+/// Records the final success/failure status of a mutating git{args} call.
 pub fn finish_git_effect(ev: *Eval, call_idx: u32, failed: bool) void {
     const runner = runner_of(ev);
     if (call_idx < runner.calls.items.len) {
@@ -3053,6 +3053,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     try attach_global_dispatch(ev, stdlib_keys_len);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
+    ev.on_text_table_miss = text_table_miss;
     ev.on_soft_concat = record_soft_concat;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
     try io_lib.setup(ev);
@@ -3111,6 +3112,79 @@ fn effects_store(
     return if (result.failed) result.text else "";
 }
 
+/// A foreground command that the time budget of the MCP call ended before its own timeout.
+const MCP_CLAMP_HINT = "\n[call budget] the time left in this tool call was less than the " ++
+    "command's timeout, and ended it.\nNext step: run{cmd=..., background=true}, then " ++
+    "wait_for{job=...} in a later call.";
+/// wait{runs=...} in codemode: the field of the workflow wait.
+const WAIT_RUNS_HERE = "wait: runs= is a field of wait{} in workflow code only.\n" ++
+    "Next step: subagent.wait{ids={...}, seconds?} waits for child runs here; " ++
+    "wait{mail=true, seconds?} waits for mail.";
+/// plan{id=1, plan=2}: the 2 names of the plan do not agree.
+const PLAN_ID_TWICE = "plan: id and plan both name the plan and they are not the same.\n" ++
+    "Next step: give one of them, plan{id=N, step=1, state=\"active\"}.";
+
+/// The fields that a text result can leave out: `r.KEY` of one of them is nil.
+const OptionalField = enum {
+    json,
+    more,
+    qid,
+    job,
+    pid,
+    truncated,
+    content,
+    data,
+    @"error",
+    spill,
+    id,
+    items,
+    rows,
+    ok,
+    exit,
+    tail,
+    stdout,
+    stderr,
+    next,
+    partial,
+    redacted,
+    headers,
+    status,
+    branch,
+    sha,
+    changed,
+    conflicts,
+    lines,
+    total,
+    shown,
+    count,
+    paths,
+    enclosing,
+    role,
+    symbol,
+    kind,
+    failed,
+    filters,
+    filters_source,
+    seconds,
+    state,
+};
+/// The most keys of a result that the error of a field it does not have names.
+const RESULT_KEYS_MAX = 64;
+
+/// r.KEY of a text result table that has no KEY (Eval.on_text_table_miss): nil for a field a
+/// result can leave out, for a private name and for a key that is no string; an error that
+/// names the fields of the result for any other name (r.output, r.files).
+fn text_table_miss(ev: *Eval, t: TableId, k: Value) LuaFailure!Value {
+    if (k.kind != .string) return NIL;
+    const key = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
+    if (key.len == 0 or key[0] == '_') return NIL;
+    if (std.meta.stringToEnum(OptionalField, key) != null) return NIL;
+    return eval.throw(ev, try ev.arena.print(
+        "this result has no field {s}; its fields: {s}.\n" ++
+            "Next step: read one of these fields, or print the result with text(r).",
+        .{ key, try lua_meta.table_keys_list(ev, t, RESULT_KEYS_MAX) },
+    ));
+}
 /// The capability check of op on arg: "" allowed, else the refusal line.
 fn effects_cap(
     context: *anyopaque,
@@ -3118,10 +3192,19 @@ fn effects_cap(
     op: support_io.CapOp,
     arg: []const u8,
 ) support_io.Effects.Error![]const u8 {
+    const runner = runner_of(@ptrCast(@alignCast(context)));
+    const off = runner.options.disabled_caps;
     return switch (op) {
         .env => capability.check_env(arena, arg),
-        .process => "",
-        .read, .write => access_line(runner_of(@ptrCast(@alignCast(context))), arena, op, arg),
+        .process => if (off.contains(.shell))
+            try help.refusal_message(arena, "os.execute and io.popen", .shell)
+        else
+            "",
+        .write => if (off.contains(.write))
+            try help.refusal_message(arena, "a file write through io or os", .write)
+        else
+            access_line(runner, arena, op, arg),
+        .read => access_line(runner, arena, op, arg),
     };
 }
 
@@ -3506,7 +3589,12 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         ),
     }
     const fields = if (given.kind == .table) given.u.t else null;
-    if (fields) |f_id| _ = try helpers.coordination_fields(ev, .wait, value.table_value(f_id));
+    if (fields) |f_id| {
+        if (value.raw_get_str(&ev.o, f_id, "runs").kind != .nil) {
+            return eval.throw(ev, WAIT_RUNS_HERE);
+        }
+        _ = try helpers.coordination_fields(ev, .wait, value.table_value(f_id));
+    }
     const Field = struct {
         fn get(e: *Eval, t: ?TableId, key: []const u8) Value {
             return if (t) |id| value.raw_get_str(&e.o, id, key) else NIL;
@@ -4520,9 +4608,11 @@ fn nested_with_wait(
 ) LuaFailure!Result {
     if (effect != .read) try drain_handles(runner, runner.handles.len);
     var effective_args = args_json;
+    var clamped = false;
     if (target == .builtin and (target.builtin == .bash or target.builtin == .powershell)) {
         if (mcp_budget_left_ms(runner)) |budget_left| {
             effective_args = try bash_within(ev.arena, args_json, budget_left);
+            clamped = effective_args.ptr != args_json.ptr;
         }
     }
     const call = try begin_nested(
@@ -4545,6 +4635,11 @@ fn nested_with_wait(
     try drained;
     const recorded = try record_nested(runner, ev.arena, call, result);
     try eval.check_stop(ev, 0);
+    if (clamped and std.mem.find(u8, recorded.details_json, "\"killed\":\"timeout\"") != null) {
+        var hinted = recorded;
+        hinted.text = try std.mem.concat(ev.arena, u8, &.{ recorded.text, MCP_CLAMP_HINT });
+        return hinted;
+    }
     return recorded;
 }
 
@@ -5938,6 +6033,16 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         try helpers.subagent_wait_fields(ev, lib.arg(args, 0), lib.arg(args, 1))
     else
         try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
+    if (helper == .plan and fields.kind == .table) {
+        const id = value.raw_get_str(&ev.o, fields.u.t, "id");
+        const plan = value.raw_get_str(&ev.o, fields.u.t, "plan");
+        if (id.kind != .nil) {
+            const same = plan.kind == .int and id.kind == .int and plan.u.i == id.u.i;
+            if (plan.kind != .nil and !same) return eval.throw(ev, PLAN_ID_TWICE);
+            try value.raw_set_str(&ev.o, ev.arena, fields.u.t, "plan", id);
+            try value.raw_set_str(&ev.o, ev.arena, fields.u.t, "id", NIL);
+        }
+    }
     if (helper == .wait and fields.kind != .table and fields.kind != .nil) {
         if (fields.kind == .bool) {
             return eval.throw_at_caller(ev, "attempt to index a boolean value (local 'a')");
@@ -6259,6 +6364,13 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try helpers.rows_without_null(ev, details.u.t);
         }
         if (details.kind == .table and textual(helper)) {
+            if (helper == .plan) {
+                // plan{id=pl.id, step=1, ...} names the plan that this call made or changed.
+                const plan_id = value.raw_get_str(&ev.o, details.u.t, "plan");
+                if (plan_id.kind == .int) {
+                    try value.raw_set_str(&ev.o, ev.arena, details.u.t, "id", plan_id);
+                }
+            }
             // The catalog tool's details may hold only data ({run}): the text comes with it.
             const text_field = value.raw_get_str(&ev.o, details.u.t, "text");
             if (text_field.kind == .nil) try value.raw_set_str(
@@ -8309,6 +8421,13 @@ fn record_last_call_text(runner: *Runner, raw: []const u8) Allocator.Error!void 
     );
 }
 
+/// One result value of a call, kept for the echo of a script that prints nothing.
+fn ret_recorded(ev: *Eval, runner: *Runner, v: Value) LuaFailure![]const Value {
+    const out = lib.ret1(ev, v);
+    try record_last_call_value(ev, runner, out);
+    return out;
+}
+
 fn record_last_call_value(
     ev: *Eval,
     runner: *Runner,
@@ -10130,11 +10249,11 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                     value.truthy(value.raw_get_str(&ev.o, fields_val.u.t, "full"));
                 if (track_dedup and !is_full) {
                     if (try try_dedup_delegated_read(ev, runner, fields_val.u.t)) |dedup_val| {
-                        return lib.ret1(ev, dedup_val);
+                        return ret_recorded(ev, runner, dedup_val);
                     }
                     if (is_bare_default_read(ev, fields_val.u.t)) {
                         if (try try_default_capped_read(ev, runner, fields_val.u.t)) |capped_val| {
-                            return lib.ret1(ev, capped_val);
+                            return ret_recorded(ev, runner, capped_val);
                         }
                     }
                 }
@@ -10201,10 +10320,12 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
                         try set_definition_read_total(ev, runner, wrapped.u.t, raw_p);
                         const shape: surface.Shape =
                             if (is_outline) .read_outline else .read_symbol;
-                        return lib.ret1(ev, try helpers.checked_result(ev, wrapped.u.t, shape));
+                        const checked = try helpers.checked_result(ev, wrapped.u.t, shape);
+                        return ret_recorded(ev, runner, checked);
                     }
-                    return lib.ret1(ev, wrapped);
+                    return ret_recorded(ev, runner, wrapped);
                 }
+                try record_last_call_value(ev, runner, out_vals);
                 return out_vals;
             }
         }
@@ -13768,34 +13889,51 @@ fn execute_native_fast_path(
             if (runner_of(ev).options.disabled_caps.contains(.git)) {
                 return eval.throw_at_caller(ev, try help.refusal_message(ev.arena, "git", .git));
             }
+            // The same git command line, with no shell: `git{args={...}}`.
             const git_tbl = value.raw_get_str(&ev.o, ev.globals, "git");
             if (git_tbl.kind != .table) return null;
-            const verb_fn = value.raw_get_str(&ev.o, git_tbl.u.t, @tagName(gr.op));
-            if (verb_fn.kind != .function) return null;
+            const mt = ev.o.tables.items(.mt)[@backingInt(git_tbl.u.t)];
+            if (mt == .none) return null;
+            const call_fn = value.raw_get_str(&ev.o, mt, "__call");
+            if (call_fn.kind != .function) return null;
+            const argv = try value.new_table(&ev.o, ev.arena, 0, .array);
+            var count: usize = 1;
+            try set_idx_str(ev, argv, count, @tagName(gr.op));
+            const flag: ?[]const u8 = switch (gr.op) {
+                .status => if (gr.compact) "--short" else null,
+                .diff => if (gr.staged) "--cached" else null,
+                .log => if (gr.compact) "--oneline" else null,
+                .show => null,
+            };
+            if (flag) |text| {
+                count += 1;
+                try set_idx_str(ev, argv, count, text);
+            }
+            switch (gr.op) {
+                .status => {},
+                .diff => if (gr.path) |gp| {
+                    try set_idx_str(ev, argv, count + 1, "--");
+                    try set_idx_str(ev, argv, count + 2, gp);
+                },
+                .log => if (gr.limit) |lim| {
+                    try set_idx_str(ev, argv, count + 1, "-n");
+                    try set_idx_str(ev, argv, count + 2, try ev.arena.print("{d}", .{lim}));
+                },
+                .show => if (gr.rev) |rev| {
+                    const spec = if (gr.path) |gp|
+                        try ev.arena.print("{s}:{s}", .{ rev, gp })
+                    else
+                        rev;
+                    try set_idx_str(ev, argv, count + 1, spec);
+                },
+            }
             const args_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-            if (gr.op == .diff and gr.staged) {
-                try set_val(ev, args_tbl, "staged", value.bool_value(true));
-            }
-            if (gr.op == .log) {
-                if (gr.limit) |lim| {
-                    try set_val(ev, args_tbl, "limit", value.int_value(@intCast(lim)));
-                }
-            }
-            if (gr.op == .show) {
-                if (gr.rev) |rev| {
-                    if (std.mem.indexOfScalar(u8, rev, ':') != null) {
-                        try set_str(ev, args_tbl, "spec", rev);
-                    } else {
-                        try set_str(ev, args_tbl, "rev", rev);
-                    }
-                }
-                if (gr.path) |gp| try set_str(ev, args_tbl, "path", gp);
-            } else if (gr.path) |gp| {
-                const plist = try value.new_table(&ev.o, ev.arena, 0, .array);
-                try set_idx_str(ev, plist, 1, gp);
-                try set_val(ev, args_tbl, "paths", value.table_value(plist));
-            }
-            const vals = try eval.call_value(ev, verb_fn, &.{value.table_value(args_tbl)});
+            try set_val(ev, args_tbl, "args", value.table_value(argv));
+            const vals = try eval.call_value(
+                ev,
+                call_fn,
+                &.{ git_tbl, value.table_value(args_tbl) },
+            );
             if (vals.len > 0 and vals[0].kind == .table) {
                 const tv = value.raw_get_str(&ev.o, vals[0].u.t, "text");
                 if (tv.kind == .string) return value.as_str(&ev.o, tv);

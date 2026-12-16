@@ -1384,11 +1384,12 @@ test "codemode hint: an unknown git field" {
         "text(git{stat=true})",
         "git: unknown field stat",
         &.{},
-        "git{} includes a diff stat (for typed diff/show flags use git.diff{stat=true} " ++
-            "or git.show{stat=true}); git{staged=true, hunks=true} shows index-only changes; " ++
+        "git{} includes a diff stat (for a git flag use the command line: " ++
+            "git{\"diff\", \"--stat\"} or git{\"show\", \"--stat\", \"HEAD\"}); " ++
+            "git{staged=true, hunks=true} shows index-only changes; " ++
             "git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use rev=\"HEAD\" for " ++
             "one commit or range=\"A..B\" for a range; help(\"git\") or signature(\"git\") " ++
-            "lists all fields and typed verbs.",
+            "lists all fields and git{args={...}, dir?}.",
     );
 }
 

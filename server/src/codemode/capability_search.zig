@@ -162,10 +162,10 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
     .{
         .name = "git",
         .kind = .builtin,
-        .summary = "Inspect git status, staged diff, hunks, log, show, blame, or run typed " ++
-            "git.<verb>{} actions.",
-        .signature = "git{base?, rev?, range?, staged?, paths?, hunks?, log?, show?, blame?} | " ++
-            "git.<verb>{...}",
+        .summary = "Run any git command with no shell (git{args={...}, dir?}), or report git " ++
+            "status, staged diff, hunks, log, show and blame.",
+        .signature = "git{args, dir?} | git{\"status\", \"--short\"} | " ++
+            "git{base?, rev?, range?, staged?, paths?, hunks?, log?, show?, blame?}",
         .example = "text(git{staged=true, hunks=true})",
         .tags = &.{ "diff", "staged", "status", "commit", "blame", "hunks", "branch", "repo" },
         .args = &.{
@@ -356,7 +356,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "transcript",
         .kind = .builtin,
         .summary = "Read conversation messages from a session or subagent run transcript.",
-        .signature = "transcript{id?, last?, grep?, role?, tool?, from?, limit?, project?}",
+        .signature = "transcript{id?, last?, grep?, role?, tool?, from?, limit?, project?:string}",
         .example = "text(transcript{id=\"session\", last=20})",
         .tags = &.{ "transcript", "history", "messages", "conversation", "session" },
         .args = &.{ "id", "role", "tool", "grep", "from", "last", "limit", "project" },
@@ -438,7 +438,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "search",
         .kind = .builtin,
         .summary = "Search project memory, plans, decisions, and lessons.",
-        .signature = "search{query, in?, limit?}",
+        .signature = "search{query, [\"in\"]?|scope?, limit?}",
         .example = "text(search{query=\"codemode\"})",
         .tags = &.{ "search", "memory", "lessons", "decisions", "plans" },
         .args = &.{ "query", "q", "text", "in", "limit", "k", "n" },
@@ -550,8 +550,8 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Data helpers that shape rows for a TOON table without a manual loop: " ++
             "filter, map, flat_map, count, uniq, group_by, sort_by, keys, split.",
         .signature = "filter(list, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn) | " ++
-            "count(list, pred?) | count(text|result, pattern) | uniq(list, key?) | " ++
-            "group_by(list, key) | sort_by(list, key?, \"asc\"|\"desc\"?) | keys(t) | " ++
+            "count(list, pred?) | count(text|result, pattern, plain?) | uniq(list, key?) | " ++
+            "group_by(list, key?) | sort_by(list, key?, \"asc\"|\"desc\"?) | keys(t) | " ++
             "split(text, sep?)",
         .example = "local r = query{from=\"symbols\", path=\"src\"}; " ++
             "return sort_by(filter(r, {kind=\"function\"}), \"line\")",

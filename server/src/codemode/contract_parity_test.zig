@@ -208,8 +208,8 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\    end
         \\  end
         \\end
-        \\-- Explicit regression checks for L-02 (git.* returns array) and L-05 (read strict=true)
-        \\local gd = contract("git.diff")
+        \\-- Explicit regression checks for L-02 (git returns a table) and L-05 (read strict=true)
+        \\local gd = contract("git")
         \\assert(#gd.returns >= 1 and gd.returns[1].shape == "table", tostring(gd))
         \\assert(tostring(gd):find("ok", 1, true) ~= nil, tostring(gd))
         \\local rd = contract("read")
@@ -912,17 +912,12 @@ const PromptScan = struct {
 fn foreign_takes(arena: Allocator, call: surface.Call, name: []const u8) !?bool {
     switch (call.helper) {
         .read, .grep, .edit, .http => return null,
-        .git => {
-            inline for (@typeInfo(git_ops.Input).@"struct".field_names) |field| {
-                if (std.mem.eql(u8, field, name)) return true;
-            }
-            return false;
-        },
-        .subagent, .query => {
-            const key = if (call.helper == .query)
-                "query"
-            else
-                try arena.print("subagent.{s}", .{call.verb});
+        .git, .subagent, .query => {
+            const key = switch (call.helper) {
+                .query => "query",
+                .git => "git",
+                else => try arena.print("subagent.{s}", .{call.verb}),
+            };
             const arguments = help.ARGUMENTS.get(key) orelse return null;
             if (arguments.lenient) return null;
             for (arguments.variants) |variant| {

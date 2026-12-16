@@ -50,11 +50,12 @@ pub const codemode = struct {
     };
 
     pub const STATIC = std.enums.EnumArray(Static, []const u8).init(.{
-        .git_unknown_field = "git{} includes a diff stat (for typed diff/show flags use " ++
-            "git.diff{stat=true} or git.show{stat=true}); git{staged=true, hunks=true} shows " ++
-            "index-only changes; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. " ++
+        .git_unknown_field = "git{} includes a diff stat (for a git flag use the command " ++
+            "line: git{\"diff\", \"--stat\"} or git{\"show\", \"--stat\", \"HEAD\"}); " ++
+            "git{staged=true, hunks=true} shows index-only changes; " ++
+            "git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. " ++
             "Use rev=\"HEAD\" for one commit or range=\"A..B\" for a range; help(\"git\") or " ++
-            "signature(\"git\") lists all fields and typed verbs.",
+            "signature(\"git\") lists all fields and git{args={...}, dir?}.",
         .git_range_or_show_log = "git{paths={\"src/a.c\"}, hunks=true} is the uncommitted " ++
             "change against HEAD; rev=\"HEAD\" is one commit; range=\"A..B\" takes two refs; " ++
             "log=N is its own call (git{log=3}); show=\"REV:PATH\" reads a file at a commit.",
@@ -506,8 +507,8 @@ pub const shell = struct {
     });
 
     pub const GIT_WRITE_HINT =
-        "hint: use git.<verb>{dir?, ...} (git.add, git.commit, git.push, ...) instead of " ++
-        "git in run{}; signature(\"git\")";
+        "hint: use git{args={...}, dir?} (git{\"add\", \"-A\"}, git{\"commit\", \"-m\", MSG}, " ++
+        "git{\"push\"}) instead of git in run{}; signature(\"git\")";
     pub const NativeRead = enum { find, ls, grep, json, stat, disk, procs, sleep, read };
 
     pub const NATIVE_READ_TEXT = std.enums.EnumArray(NativeRead, []const u8).init(.{

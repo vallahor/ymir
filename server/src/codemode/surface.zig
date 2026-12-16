@@ -46,11 +46,12 @@ pub const Helper = enum {
     git,
     subagent,
 
-    /// The call names a verb after a dot: `git.diff{}`.
+    /// The call names a verb after a dot: `subagent.review{}`. A text shows git as
+    /// `git{args={...}}`, with no verb.
     pub fn has_verb(helper: Helper) bool {
         return switch (helper) {
-            .git, .subagent => true,
-            .read, .grep, .edit, .http, .query => false,
+            .subagent => true,
+            .read, .grep, .edit, .http, .query, .git => false,
         };
     }
 
@@ -390,7 +391,7 @@ pub fn result_keys(shape: Shape) []const ResultKey {
 /// One `helper{...}` call in a text.
 pub const Call = struct {
     helper: Helper,
-    /// The verb of `git.<verb>{}` and `subagent.<verb>{}`, else empty. A placeholder keeps its
+    /// The verb of `subagent.<verb>{}`, else empty. A placeholder keeps its
     /// angle brackets: `<verb>`.
     verb: []const u8,
     /// The call as the text shows it, from the helper name to the last brace.
@@ -400,7 +401,7 @@ pub const Call = struct {
     /// The outer braces close.
     closed: bool,
 
-    /// The verb stands for each verb: `git.<verb>{}`.
+    /// The verb stands for each verb: `subagent.<verb>{}`.
     pub fn any_verb(call: Call) bool {
         return call.verb.len > 0 and call.verb[0] == '<';
     }
@@ -575,7 +576,7 @@ pub const Calls = struct {
             if (from > 0 and (is_name_byte(text[from - 1]) or text[from - 1] == '.')) continue;
             const head = head_at(text, from) orelse continue;
             const helper = std.meta.stringToEnum(Helper, head.name) orelse continue;
-            // `git{...}` is the older report helper and `http.get(...)` takes no table.
+            // `read.all{...}` is no call a text shows and `http.get(...)` takes no table.
             if (helper.has_verb() != (head.verb.len > 0)) continue;
             const call = call_of(text, from, head, helper);
             calls.index = from + call.text.len;
@@ -800,9 +801,10 @@ test "codemode surface: check_snippet takes each form of a call and names the fi
         "edit{path=p, edits={{lines={a,b}, replace=[=[...]=]}}, seen=true}",
         "edit{glob=\"src/**/*.zig\", steps={{find=\"old\", with=\"new\"}}, expect=N}",
         "http{url=\"u\", method=\"GET\"}",
-        "git.diff{staged=true}",
-        "git.<verb>{dir?, flags?}",
+        "git{args={\"status\", \"-s\"}, dir?}",
+        "git{\"status\", \"-s\"}",
         "subagent.review{of=1}",
+        "subagent.<verb>{task}",
         "query{from=\"files\"|\"symbols\", where?, limit?}",
     };
     for (good) |text| {
@@ -819,9 +821,10 @@ test "codemode surface: check_snippet takes each form of a call and names the fi
     const unknown_helper = check_snippet("reed{path=\"a\"}") orelse
         return error.TestUnexpectedResult;
     try testing.expectEqualStrings("reed", unknown_helper.unknown_helper);
-    // git{} is the older report helper, and read takes no verb.
-    const no_verb = check_snippet("git{dir=\".\"}") orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("git", no_verb.unknown_helper);
+    // A text shows git with no verb, and read takes no verb.
+    const git_verb = check_snippet("git.diff{staged=true}") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("git.diff", git_verb.unknown_helper);
     const verb = check_snippet("read.all{path=\"a\"}") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("read.all", verb.unknown_helper);
     try testing.expectEqual(Problem.unclosed, check_snippet("read{path=\"a\""));
@@ -833,17 +836,20 @@ test "codemode surface: check_snippet takes each form of a call and names the fi
 }
 
 test "codemode surface: Calls gives each helper call of a text and Keys each key of its table" {
-    const text = "Use read{path=\"a\"} then git.diff{staged=true}; workflow.run{x=1}, " ++
-        "xread{a=1}, git{dir=\".\"} and edit{path=\"b\", edits={{lines={1,2}, " ++
-        "replace=\"z{\"}}, [\"seen\"]=true}.";
+    const text = "Use read{path=\"a\"} then subagent.review{of=1}; workflow.run{x=1}, " ++
+        "xread{a=1}, git.diff{staged=true}, git{dir=\".\"} and edit{path=\"b\", " ++
+        "edits={{lines={1,2}, replace=\"z{\"}}, [\"seen\"]=true}.";
     var calls: Calls = .{ .text = text };
     const first = calls.next() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(Helper.read, first.helper);
     try testing.expectEqualStrings("read{path=\"a\"}", first.text);
     const second = calls.next() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(Helper.git, second.helper);
-    try testing.expectEqualStrings("diff", second.verb);
+    try testing.expectEqual(Helper.subagent, second.helper);
+    try testing.expectEqualStrings("review", second.verb);
     try testing.expect(!second.any_verb());
+    const git_call = calls.next() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(Helper.git, git_call.helper);
+    try testing.expectEqualStrings("git{dir=\".\"}", git_call.text);
     const third = calls.next() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(Helper.edit, third.helper);
     try testing.expect(third.closed);

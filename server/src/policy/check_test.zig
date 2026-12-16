@@ -2494,6 +2494,11 @@ test "policy: git_op enforces exact git actions, role boundaries, and hard locks
             .lock = "git restore . (discards every change)",
         },
         .{ .args = "{\"verb\":\"add\",\"paths\":[\".git/config\"]}", .lock = "writes to .git/" },
+        .{
+            .args = "{\"args\":[\"push\",\"--force-with-lease\",\"origin\"]}",
+            .lock = "git push --force / --delete / +refspec",
+        },
+        .{ .args = "{\"args\":[\"reset\",\"--hard\",\"HEAD\"]}", .lock = "git reset --hard" },
     }) |case| {
         const res = try actions_of(arena, &main_policy, .{
             .tool = "git_op",
@@ -2523,6 +2528,7 @@ test "policy: git_op enforces exact git actions, role boundaries, and hard locks
     for ([_][]const u8{
         "{\"verb\":\"push\",\"remote\":\"origin\"}",
         "{\"verb\":\"branch\",\"action\":\"delete\",\"name\":\"feat\"}",
+        "{\"args\":[\"push\",\"origin\"]}",
     }) |args| {
         const out = try check(arena, &sub_policy, .{
             .tool = "git_op",
@@ -2545,6 +2551,10 @@ test "policy: git_op enforces exact git actions, role boundaries, and hard locks
         "{\"verb\":\"add\",\"paths\":[\"a.zig\"]}",
         "{\"verb\":\"rebase\",\"onto\":\"main\"}",
         "{\"verb\":\"stash\",\"action\":\"drop\"}",
+        "{\"args\":[\"commit\",\"-m\",\"x\"]}",
+        "{\"args\":[\"add\",\"-A\"]}",
+        "{\"args\":\"commit -m x\"}",
+        "{\"args\":[\"commit\",7]}",
     }) |args| {
         const out = try check(arena, &rev_policy, .{
             .tool = "git_op",
@@ -2561,6 +2571,8 @@ test "policy: git_op enforces exact git actions, role boundaries, and hard locks
         "{\"verb\":\"stashes\"}",
         "{\"verb\":\"branch\",\"action\":\"list\"}",
         "{\"verb\":\"stash\",\"action\":\"list\"}",
+        "{\"args\":[\"status\",\"--short\"]}",
+        "{\"args\":[\"log\",\"--oneline\",\"-n\",\"5\"],\"dir\":\"sub\"}",
     }) |args| {
         const out = try check(arena, &rev_policy, .{
             .tool = "git_op",

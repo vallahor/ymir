@@ -93,7 +93,8 @@ const QUERY_LINE =
     "pairs, ast), Files (json, jsonl, sections, zon, toml, csv, env), Graph (imports, callers), " ++
     "Git (commits, diff, hunks, blame, status, branches, git_coupled, git_churn, " ++
     "symbol_history), Obs (logs, procs, diagnostics), Ymir (runs, events, mail, messages, " ++
-    "plans, steps, criteria, entries, lessons, settings), SQLite (db=). Pipe/page: " ++
+    "plans, steps, criteria, entries, lessons, settings, backlog, requests, reports, " ++
+    "sessions), SQLite (db=). Pipe/page: " ++
     "continue=r.qid, from=r.qid, to=\"...\", paths=r.qid, recall=r.qid; contract(\"query\")";
 pub const HEAD_FAILURES =
     HEAD_FAILURES_TOP ++ WHEN_RW ++ FILES_READ ++ FILES_WRITE ++ QUERY_LINE;
@@ -117,10 +118,8 @@ const SEARCH_POST =
     "text (no qid).\n" ++
     "  Repo & Forge: git{rev?,base?,range?,staged?,hunks?,paths?,names?,log?,show=\"REV:PATH\"," ++
     "blame={path,from?,to?},history={path,symbol,n?}} -> text (e.g. " ++
-    "git{staged=true,hunks=true}); 25 typed verbs " ++
-    "git.status|diff|log|show|blame|branches|tags|stashes|add|commit|switch|branch|tag|stash|" ++
-    "merge|rebase|cherry_pick|restore|reset|fetch|pull|push|rev_parse|rm|mv -> " ++
-    "{ok,exit,action,sha?,branch?,changed?,conflicts?,text} (signature(\"git\")). " ++
+    "git{staged=true,hunks=true}); git{\"status\", \"--short\"} | git{args={...}, dir?} runs " ++
+    "any git command with no shell -> {ok,exit,text,stdout,stderr} (signature(\"git\")). " ++
     "lessons{about?, file?, symbol?, topic?, limit?} returns text; " ++
     "lesson{topic, title?, symptom, cause, fix, cites?}; " ++
     "skill{load|select|drop|deselect=\"name\"}.\n" ++
@@ -204,8 +203,9 @@ const LUA_BLOCK =
     "string.lines(s) iterates a string, 1 value per line.\n" ++
     "  Data: json.encode/decode, pick(r, fields, max?), store(key, v)/load(key) keep " ++
     "values across scripts, outcome() describes the last finished call.\n" ++
-    "  Syntax: ipairs/pairs, #t, local a,b=f(); field inside call: text(f(x).text). No " ++
-    "io/os/require/setmetatable.\n";
+    "  Syntax: ipairs/pairs, #t, local a,b=f(); field inside call: text(f(x).text). io, os " ++
+    "and setmetatable work; no require; never shell out with os.execute/io.popen (use the " ++
+    "built-ins).\n";
 const HELPERS_RW =
     "Helpers (\"-> a, b\": multi-return): query, grep, read, edit, write, run, git, " ++
     "http, help, continue, resume, pick, lines(path), stat, disk, " ++
@@ -424,11 +424,38 @@ const LUA_LINE =
     "`.. r.text`. wait->str|nil,why; skill->str " ++
     "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
     "([==[...]==] if text has ]=]/[=[, [===[...]===] if it has ]==]; no [[...]] on ]]).";
+/// The rules that both cores end with: discovery first, the result of a handled failure, and
+/// the forms that models got wrong most.
+const NOTES_LINE =
+    "\nDiscover, never guess: guessing a path, table, DB, column, or signature wastes a turn " ++
+    "on an error -- batch query{from=\"files\", ...}, query{db=..., schema=true}, help(...), " ++
+    "or grep{} upfront instead of assuming names.\n" ++
+    "Forms: expect=\"any\" returns {ok=false, text=...} without stopping; re.match(s, pat) -> " ++
+    "match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, new); json.array{} " ++
+    "is an empty JSON array; stat{path} -> {exists,kind,size,is_file,is_dir,mtime_ns,text}; " ++
+    "io/os/setmetatable work, but never shell out (os.execute/io.popen): use the built-ins.";
+/// The query line of both cores, then the SQLite form with the names of the Ymir databases.
+const CORE_QUERY =
+    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|" ++
+    "\"reports\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\", db?, sql?, schema?, path?, " ++
+    "glob?, where?, limit?} -> {rows,count,qid,text} (where: {col=v} exact, " ++
+    "{col={contains|like|prefix|suffix=\"...\"}}; files: depth=1 lists dir; refs: " ++
+    "where={name=\"...\"} (symbol= is for symbol_history); handoffs: where={run=ID}, " ++
+    "full=true)\n" ++
+    "  query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
+    "schema=true|sql=...}: schema=true first on an unknown DB\n";
+/// The 3 waits and the run management calls, for the roles that delegate.
+const WAIT_FORMS =
+    "Waits: wait{mail=true, seconds?} (mail; wait{seconds=N} alone is the same) | " ++
+    "wait_for{job=J} or wait_for{path, match} (a job, a log) | subagent.wait{ids={...}} " ++
+    "(children; wait{runs=...} is workflow code only). Manage: subagent.status{id?} | " ++
+    "subagent.cancel{id}; workflow.patch{run, code} keeps the finished steps identical; " ++
+    "workflow code has the pure data helpers (filter, map, count, sort_by, ...).";
 /// The codemode description: compact intro, fill-in-the-blank turn-saving recipes, Core 7
 /// signatures, 1-line JIT discovery pointer, and compact role tails.
 pub const DIRECT_INTRO =
-    "Bounded Lua 5.4 over bare Ymir globals (no io/os/require; " ++
-    "emit via text()/print()/return).\n" ++
+    "Bounded Lua 5.4 over bare Ymir globals (no require, no shell-outs via " ++
+    "os.execute/io.popen; emit via text()/print()/return).\n" ++
     "Reads parallelize; effects run in order, stop on error, and do not roll back. " ++
     "Minimize turns: 1 call per known edit, <=2 for multi-file.";
 
@@ -444,7 +471,9 @@ const DIRECT_SHAPE =
     "lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n" ++
     "  Count/dedup/sort/group: count(rows, {isError=true}) | count(rows, \"error\") | " ++
     "count(str|result, pat) | sort_by(uniq(rows, \"path\"), \"lines\", \"desc\") | " ++
-    "group_by(rows, \"kind\") | map(calls, \"arguments.code\") | keys(tbl) | split(str, sep?)\n";
+    "group_by(rows, \"kind\") | map(calls, \"arguments.code\") | keys(tbl) | split(str, sep?)\n" ++
+    "  Forms: sort_by(xs, \"a.b\"|fn?, \"asc\"|\"desc\"?), count(x, pred_or_pat?, plain?), " ++
+    "group_by(xs, key?), pick(r, \"k1\", \"k2\", max?)\n";
 
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
@@ -483,43 +512,42 @@ pub const DIRECT_CORE_EDIT =
     READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
-    "\"lessons\", db?, sql?, schema?, path?, glob?, where?, limit?} -> " ++
-    "{rows,count,qid,text} (where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
-    "files: depth=1 lists dir)\n" ++
+    CORE_QUERY ++
     "- edit (no mix): positional on read files: edit{path, " ++
     "lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag\", " ++
     "replace|before|after, edits?, seen?, force?} (no old text); multi-file/literal only: " ++
     "edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n" ++
     "- write{path, content}\n" ++
-    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,rev?,base?,paths?}, " ++
-    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, " ++
-    "add{paths?|all?|update?}, commit{message}, push, branch, switch, merge, cherry_pick, " ++
-    "stash, restore, reset\n" ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git " ++
+    "command line as a list, no shell (git{\"add\",\"-A\"}; git{\"commit\",\"-m\",MSG}; " ++
+    "git{\"mv\",a,b}; git{\"rm\",p}; git{\"push\"}); a failed git stops the script: " ++
+    "expect=\"any\" returns it, pcall(git, {...}) takes a refusal; report: git{} | " ++
+    "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
     "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
-    LUA_LINE;
+    LUA_LINE ++ NOTES_LINE;
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
     "- read{path|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> " ++
     READ_SHAPES ++
     "- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> " ++
     "{rows,paths,qid,total,text} (regex=false for code)\n" ++
-    "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"backlog\"|" ++
-    "\"lessons\", db?, sql?, schema?, path?, glob?, where?, limit?} -> " ++
-    "{rows,count,qid,text} (where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; " ++
-    "files: depth=1 lists dir)\n" ++
-    "- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,rev?,base?,paths?}, " ++
-    "log{limit?,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, branch\n" ++
+    CORE_QUERY ++
+    "- git{\"status\",\"-s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git " ++
+    "command line as a list, no shell (git{\"log\",\"--oneline\",\"-n\",\"5\"}; " ++
+    "git{\"diff\",\"A..B\",\"--stat\"}; git{\"show\",\"REV:PATH\"}); report: git{} | " ++
+    "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text}\n" ++
     "- run{cmd, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} " ++
     "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
     "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
-    LUA_LINE;
+    LUA_LINE ++ NOTES_LINE ++
+    "\nRead-only role: edits, writes and git writes are refused, also through a shell, io or " ++
+    "os; report the change that is needed.";
 pub const DIRECT_JIT =
     "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
     "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
@@ -540,7 +568,8 @@ pub const DIRECT_DELEGATE_MAIN =
     "Deterministic continuation/rework: subagent.handoff{id=\"<run>\"}.\n" ++
     "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
     "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}.\n" ++
-    "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.";
+    "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.\n" ++
+    WAIT_FORMS;
 pub const DIRECT_MAIN_RESTRICTED =
     "\nCoordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}; " ++
     "wait{mail=true}.";
@@ -550,7 +579,7 @@ pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "subagent.<verb>{task,accept={...},query|query_skip} " ++
     "(query={{clone=r.qid}} or query_skip; reviews go to subagent.review{of?=}).\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
-    "wait{mail=true}.\n" ++
+    "wait{mail=true}.\n" ++ WAIT_FORMS ++ "\n" ++
     "End work with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
     "checks, red_green, git, not_checked).";
 

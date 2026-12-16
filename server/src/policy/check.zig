@@ -183,7 +183,7 @@ const ToolClass = enum {
     bash,
     powershell,
     git,
-    /// `git_op`: typed native `git.<verb>{...}` call (verb in `verb` field).
+    /// `git_op`: native `git{args}` call (argv in `args`; a typed verb in `verb`).
     git_op,
     /// `msg`: the verb is the `action` argument; without one, the codemode helper
     /// `msg{to?, text, call?, reply?}`.
@@ -385,7 +385,7 @@ fn given(text: ?[]const u8) ?[]const u8 {
     return if (value.len == 0) null else value;
 }
 
-/// Policy actions and hard locks for a typed `git_op` (`git.<verb>{...}`) call.
+/// Policy actions and hard locks for a `git_op` call (a typed verb, or the argv of `git{args}`).
 /// Matches `policy/bash.zig`'s `git_action` and `git_lock` semantics 1-to-1.
 fn git_op_actions(
     arena: std.mem.Allocator,
@@ -393,10 +393,15 @@ fn git_op_actions(
     document: *const Document,
     out: *std.ArrayList(Action),
 ) Error!Actions {
-    const raw_verb = given(string_member(document, "verb")) orelse return .{ .refusal = .{
-        .rule = "arguments",
-        .why = "git_op requires a known verb",
-    } };
+    const raw_verb = given(string_member(document, "verb")) orelse {
+        if (document.find(ROOT, "args")) |args_node| {
+            return git_args_actions(arena, policy, document, args_node, out);
+        }
+        return .{ .refusal = .{
+            .rule = "arguments",
+            .why = "git_op requires a known verb",
+        } };
+    };
     const verb = std.meta.stringToEnum(git_ops.Verb, raw_verb) orelse return .{ .refusal = .{
         .rule = "arguments",
         .why = try arena.print("git_op: unknown verb \"{s}\"", .{raw_verb}),
@@ -443,6 +448,45 @@ fn git_op_actions(
         .no_verify = true_in(document, ROOT, "no_verify"),
         .flags = flag_list.items,
     });
+    try out.append(arena, .{ .kind = .exec, .target = spec.exec_target });
+    if (spec.git_target) |target| {
+        try out.append(arena, .{ .kind = .git, .target = target });
+    }
+    const refusal: ?Refusal = if (spec.hard_lock) |why|
+        refusal_at(.{ .rule = "hard lock", .why = why, .lock = true }, policy.floor_locks)
+    else
+        null;
+    return .{ .actions = out.items, .refusal = refusal };
+}
+
+/// Policy actions and hard locks for a `git_op` call with an argv (`git{args={...}}`): the
+/// class that `git_ops.classify_args` gives the whole argv. An argv that it refuses, or that
+/// is not a list of strings within its limit, is refused here.
+fn git_args_actions(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    document: *const Document,
+    args_node: Document.Index,
+    out: *std.ArrayList(Action),
+) Error!Actions {
+    const not_a_list: Actions = .{ .refusal = .{
+        .rule = "arguments",
+        .why = "git_op: args is a list of strings, the git subcommand first",
+    } };
+    if (document.tag(args_node) != .array) return not_a_list;
+    const count = document.len(args_node);
+    // Every item counts for the class: a cut list is refused, not classified.
+    if (count > git_ops.ARGS_MAX) return not_a_list;
+    const argv = try arena.alloc([]const u8, count);
+    for (argv, 0..) |*slot, i| {
+        const elem = document.element(args_node, @intCast(i));
+        if (document.tag(elem) != .string) return not_a_list;
+        slot.* = document.string(elem);
+    }
+    const spec = switch (try git_ops.classify_args(arena, argv)) {
+        .ok => |class| class.policy,
+        .err => |why| return .{ .refusal = .{ .rule = "arguments", .why = why } },
+    };
     try out.append(arena, .{ .kind = .exec, .target = spec.exec_target });
     if (spec.git_target) |target| {
         try out.append(arena, .{ .kind = .git, .target = target });

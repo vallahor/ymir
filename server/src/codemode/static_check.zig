@@ -14,7 +14,6 @@ const ast_module = @import("../lua/ast.zig");
 const Ast = ast_module.Ast;
 const NodeId = ast_module.NodeId;
 const helpers = @import("helpers.zig");
-const git_ops = @import("../git/ops.zig");
 const unified_read = @import("unified_read.zig");
 const tool_fields = @import("tool_fields.zig");
 const name_check = @import("name_check.zig");
@@ -33,10 +32,14 @@ const Meant = struct { helper: helpers.Helper, field: []const u8, fix: []const u
 const HELPER_MEANT = [_]Meant{
     .{ .helper = .git, .field = "diff", .fix = "hunks=true" },
     .{ .helper = .git, .field = "patch", .fix = "hunks=true" },
-    .{ .helper = .git, .field = "stat", .fix = "git{} already includes diff stat (or git.diff{stat=true})" },
+    .{
+        .helper = .git,
+        .field = "stat",
+        .fix = "git{} already includes diff stat (or git{args={\"diff\", \"--stat\"}})",
+    },
     .{ .helper = .git, .field = "cached", .fix = "staged=true" },
-    .{ .helper = .git, .field = "command", .fix = "git.<verb>{...}" },
-    .{ .helper = .git, .field = "cmd", .fix = "git.<verb>{...}" },
+    .{ .helper = .git, .field = "command", .fix = "git{args={...}}" },
+    .{ .helper = .git, .field = "cmd", .fix = "git{args={...}}" },
     .{ .helper = .tests, .field = "test", .fix = "names" },
     .{ .helper = .tests, .field = "tests", .fix = "names" },
     .{
@@ -1001,7 +1004,21 @@ const SubagentManageVerb = enum {
     }
 };
 
-const NamespaceGlobal = enum { subagent, git };
+const NamespaceGlobal = enum { subagent, git, workflow };
+
+/// A `workflow.<name>` that is no verb: a workflow run is a subagent run, and the subagent
+/// verb manages it.
+const WorkflowMovedVerb = enum {
+    status,
+    cancel,
+
+    fn fix(self: WorkflowMovedVerb) []const u8 {
+        return switch (self) {
+            .status => "subagent.status{id=w.run}",
+            .cancel => "subagent.cancel{id=w.run}",
+        };
+    }
+};
 
 fn check_namespace_verb_call(
     arena: Allocator,
@@ -1047,83 +1064,28 @@ fn check_namespace_verb_call(
             return;
         },
         .git => {
-            const verb = std.meta.stringToEnum(git_ops.Verb, verb_name) orelse return;
-            const fields = try literal_fields(arena, tree, call) orelse return;
-            try check_git_verb_fields(
-                arena,
-                tree,
-                display,
-                verb,
-                fields,
-                line,
-                positions,
-                problems,
-            );
+            const name = try arena.dupe(u8, verb_name);
+            std.mem.replaceScalar(u8, name, '_', '-');
+            const prefix = try positions.prefix(arena, line, display);
+            try problems.append(arena, try arena.print(
+                "{s}{s} does not exist: git takes the git command line as a list.\n" ++
+                    "Next step: git{{\"{s}\", ...}} or git{{args={{\"{s}\", ...}}, " ++
+                    "dir=\"path/to/repo\"}}",
+                .{ prefix, display, name, name },
+            ));
+            return;
+        },
+        .workflow => {
+            const moved = std.meta.stringToEnum(WorkflowMovedVerb, verb_name) orelse return;
+            const prefix = try positions.prefix(arena, line, display);
+            try problems.append(arena, try arena.print(
+                "{s}{s}: workflow has start, run, resume and patch only; use {s} " ++
+                    "(w is the result of workflow.start{{}})",
+                .{ prefix, display, moved.fix() },
+            ));
             return;
         },
     }
-}
-fn check_git_verb_fields(
-    arena: Allocator,
-    tree: *const Ast,
-    display: []const u8,
-    verb: git_ops.Verb,
-    fields: []const Field,
-    line: u32,
-    positions: *Positions,
-    problems: *std.ArrayList([]const u8),
-) Allocator.Error!void {
-    const allowed = verb.allowed_fields();
-    var have: std.StringHashMapUnmanaged(void) = .empty;
-    for (fields) |field| try have.put(arena, field.key, {});
-    var unknown: std.ArrayList([]const u8) = .empty;
-    var parts: std.ArrayList([]const u8) = .empty;
-    for (fields) |field| {
-        if (tool_fields.is_option(field.key) or contains(allowed, field.key)) continue;
-        if (std.meta.stringToEnum(git_ops.Alias, field.key)) |alias| {
-            if (alias.target(verb)) |target| {
-                const target_name = @tagName(target.field());
-                if (have.contains(target_name)) {
-                    try parts.append(arena, try arena.print(
-                        "unknown field {s} (did you mean {s}? it is given too)",
-                        .{ field.key, target_name },
-                    ));
-                    continue;
-                }
-                const mode_ok = switch (target) {
-                    .value => true,
-                    .mode => tree.nodes.items(.kind)[field.value] != .false,
-                };
-                if (mode_ok) continue;
-            }
-        }
-        try unknown.append(arena, field.key);
-    }
-    std.mem.sort([]const u8, unknown.items, {}, text_less);
-    for (unknown.items) |k| {
-        const near = tool_fields.typo_of(k, allowed, &.{}, true);
-        if (near.len > 0 and !have.contains(near)) continue;
-        if (near.len > 0) {
-            try parts.append(arena, try arena.print(
-                "unknown field {s} (did you mean {s}? it is given too)",
-                .{ k, near },
-            ));
-        } else {
-            try parts.append(arena, try std.mem.concat(arena, u8, &.{ "unknown field ", k }));
-        }
-    }
-    if (parts.items.len == 0) return;
-    const prefix = try positions.prefix(arena, line, display);
-    try problems.append(arena, try arena.print(
-        "{s}{s}: {s}; fields: {s}\nNext step: {s}",
-        .{
-            prefix,
-            display,
-            try std.mem.join(arena, "; ", parts.items),
-            try std.mem.join(arena, ", ", allowed),
-            verb.example_call(),
-        },
-    ));
 }
 fn contains(list: []const []const u8, k: []const u8) bool {
     for (list) |item| {
@@ -1596,7 +1558,7 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
                 "procs{match='zig|sleep', regex=true} " ++
                 "subagent.list{limit=10, offset=20} " ++
                 "subagent.status{run='yw_123'} " ++
-                "git.merge{branch='feat', mode='ff_only'}",
+                "git{'merge', '--ff-only', 'feat'}",
         ),
     );
     try testing.expectEqual(
@@ -1626,7 +1588,7 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
         std.mem.find(u8, files_name, "put column filters inside where={name=...}") != null,
     );
 
-    // Unknown fields on subagent.list, subagent.status, and git.merge are still caught.
+    // Unknown fields on subagent.list and subagent.status are still caught.
     try testing.expect(std.mem.find(
         u8,
         (try check_source(arena, &parser, "subagent.list{bogus=1}")).?,
@@ -1636,16 +1598,6 @@ test "codemode static check: query files kind/depth, column hints, and forgiving
         u8,
         (try check_source(arena, &parser, "subagent.status{bogus=1}")).?,
         "subagent.status: unknown field bogus",
-    ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        (try check_source(arena, &parser, "git.merge{bogus=1}")).?,
-        "git.merge: unknown field bogus",
-    ) != null);
-    try testing.expect(std.mem.find(
-        u8,
-        (try check_source(arena, &parser, "git.merge{ref='main', branch='feat'}")).?,
-        "did you mean ref? it is given too",
     ) != null);
     // Cross-tool path/paths symmetry and positional string shorthand on check{} and claim{}.
     try testing.expectEqual(
@@ -1682,8 +1634,24 @@ test "codemode static check: git cmd and query sql guide to the right calls" {
     try testing.expect(std.mem.find(
         u8,
         (try check_bare_source(arena, &parser, "git{cmd='log -n 5'}")).?,
-        "unknown field cmd (did you mean git.<verb>{...}?)",
+        "unknown field cmd (did you mean git{args={...}}?)",
     ) != null);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(arena, &parser, "git{args={'log', '-n', '5'}, dir='.'}"),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(arena, &parser, "git{'status', '-s', dir='.', expect='any'}"),
+    );
+    const status = (try check_bare_source(arena, &parser, "workflow.status{id='w1'}")).?;
+    try testing.expect(std.mem.find(u8, status, "use subagent.status{id=w.run}") != null);
+    const cancel = (try check_bare_source(arena, &parser, "workflow.cancel{id='w1'}")).?;
+    try testing.expect(std.mem.find(u8, cancel, "use subagent.cancel{id=w.run}") != null);
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_bare_source(arena, &parser, "workflow.start{name='lane', task='t'}"),
+    );
     try testing.expectEqual(
         @as(?[]const u8, null),
         try check_bare_source(
@@ -1775,7 +1743,7 @@ test "codemode static check: an unknown subagent verb names the verbs and the ca
     );
 }
 
-test "codemode static check: an unknown git verb field names the fields and the next step" {
+test "codemode static check: a git.<name> call names the git{...} form" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1783,12 +1751,21 @@ test "codemode static check: an unknown git verb field names the fields and the 
     parser.init(testing.allocator);
     defer parser.deinit();
     try testing.expectEqualStrings(
-        try arena.print(
-            "[string \"codemode\"]:1:1: git.log: unknown field zzqqxx; fields: {s}\n" ++
-                "Next step: text(git.log{{limit=10}})",
-            .{try std.mem.join(arena, ", ", git_ops.Verb.log.allowed_fields())},
-        ),
-        try problem_of(try check_source(arena, &parser, "git.log{zzqqxx=1}")),
+        "[string \"codemode\"]:1:1: git.log does not exist: git takes the git command line " ++
+            "as a list.\nNext step: git{\"log\", ...} or git{args={\"log\", ...}, " ++
+            "dir=\"path/to/repo\"}",
+        try problem_of(try check_source(arena, &parser, "git.log{limit=3}")),
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:1: git.rev_parse does not exist: git takes the git command " ++
+            "line as a list.\nNext step: git{\"rev-parse\", ...} or " ++
+            "git{args={\"rev-parse\", ...}, dir=\"path/to/repo\"}",
+        try problem_of(try check_source(arena, &parser, "git.rev_parse{ref='HEAD'}")),
+    );
+    // A script that defines its own git table calls its own function.
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "git = {log = print} git.log{limit=3}"),
     );
 }
 

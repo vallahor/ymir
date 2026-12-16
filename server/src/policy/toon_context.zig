@@ -101,6 +101,14 @@ pub fn disabled_caps_of(
     return policy.disabled_capabilities(net_off);
 }
 
+/// The capabilities a role does not have, whatever the policy says: a role that cannot edit
+/// (reviewer, eval, summarize, oracle) has no `write`.
+pub fn role_caps(can_edit: bool) layers.CapabilitySet {
+    var caps: layers.CapabilitySet = .empty;
+    if (!can_edit) caps.insert(.write);
+    return caps;
+}
+
 /// Renders the segmented TOON block for `input`. Returns 0 bytes when both policy and sandbox
 /// are off (or when `input.on == false`).
 pub fn render(gpa: std.mem.Allocator, input: Input) std.mem.Allocator.Error![]u8 {
@@ -450,6 +458,11 @@ test "toon_context: both on and dynamic update transitions cleanly including bac
     try testing.expectEqual(@as(usize, 0), cleared.len);
 }
 
+test "toon_context: a role that cannot edit has no write capability" {
+    try testing.expectEqual(@as(usize, 0), role_caps(true).count());
+    try testing.expect(role_caps(false).contains(.write));
+    try testing.expectEqual(@as(usize, 1), role_caps(false).count());
+}
 test "toon_context: disabled_caps emitted only when non-empty and 0 bytes when OFF" {
     const gpa = testing.allocator;
 

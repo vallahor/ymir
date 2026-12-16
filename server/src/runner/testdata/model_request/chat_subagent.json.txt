@@ -46,83 +46,94 @@ attern. Skips hidden and ignored files the glob does not name. Per folder: \"dir
 mum files (default 1000)."}},"required":["pattern"]}}},{"type":"function","function":{"name":"ls
 ","description":"List a directory.","parameters":{"type":"object","properties":{"path":{"type":"
 string"}}}}},{"type":"function","function":{"name":"codemode","description":"Bounded Lua 5.4 ove
-r bare Ymir globals (no io/os/require; emit via text()/print()/return).\nReads parallelize; effe
-cts run in order, stop on error, and do not roll back. Minimize turns: 1 call per known edit, <=
-2 for multi-file.\nRecipes (1 call):\n- Batch reads: read{path=\"a\"} (whole <=800L, omit lines)
- or read{paths={\"a\",\"b\"}} (<=400L each) or grep{pattern=\"sym\", path=\"src\", body=true} (h
-its+defs); never split a <=800L file across slices.\n- Insert (never replace to insert): edit{pa
-th=p, line=N|\"N#tag\", before|after=[=[...]=]}.\n- Edit+Verify: edit{path=p, edits={{lines={a,b
-}, replace=[=[...]=]}}, seen=true}; text(check{paths={p}}) -- lines={a,b} from a fresh read{}, o
-r with seen=true from fresh check{}/compiler/diff output, or {\"a#tag\",\"b#tag\"} (2-hex #tag c
-opied verbatim from fresh read{}/grep{} only, never from memory); skip check on docs.\n- Hits->f
-iles (qid): local g = grep{pattern=\"sym\", path=\"src\"}; text(read{qid=g.qid}); bulk: edit{qid
-=g.qid, steps={{find=\"old\", with=\"new\"}}, expect=N}.\n- Multi-file: edit{glob=\"src/**/*.zig
-\", steps={{find=\"old\", with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n- Data helpe
-rs (MUST use instead of manual filter/count/sort/format loops; return prints rows as a TOON tabl
-e; a tool result is its rows/items/lines list, a \"a.b\" key is a nested path):\n  Filter+pick: 
-return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"})\n  Sections: return {a = read{path=\"
-x\"}, b = query{from=\"files\", limit=10}}\n  Nested JSONL+count: local xs = filter(flat_map(fil
-ter(r, {role=\"assistant\"}), \"content\"), {type=\"toolCall\"}); return map(xs, function(x, i) 
-return {n=i, lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n  Count/dedup/sort/group: count
-(rows, {isError=true}) | count(rows, \"error\") | count(str|result, pat) | sort_by(uniq(rows, \"
-path\"), \"lines\", \"desc\") | group_by(rows, \"kind\") | map(calls, \"arguments.code\") | keys
-(tbl) | split(str, sep?)\n- Recover (writes stay): resume{run=\"rN\", ...}.\nCore 7:\n- read{pat
-h|paths|qid, lines?={a,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> path:{content,tex
-t,lines,total}; paths:{items={{path,content,text}}}; outline|symbol(s):{path,items={{name,first,
-last}},text}\n- grep{pattern|patterns, path?, glob?, regex?=true, context?, body?} -> {rows,path
-s,qid,total,text} (regex=false for code)\n- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\
-"|\"commits\"|\"backlog\"|\"lessons\", db?, sql?, schema?, path?, glob?, where?, limit?} -> {row
-s,count,qid,text} (where: {col=v} exact, {col={contains|like|prefix|suffix=\"...\"}}; files: dep
-th=1 lists dir)\n- edit (no mix): positional on read files: edit{path, lines={a,b}|{\"a#tag\",\"
-b#tag\"}|line=N|\"N#tag\", replace|before|after, edits?, seen?, force?} (no old text); multi-fil
-e/literal only: edit{path|glob|qid, steps={{find,with,regex?}}, expect=N}\n- write{path, content
-}\n- git.<verb>{dir?, flags?}: status, diff{staged?,hunks?,range?,rev?,base?,paths?}, log{limit?
-,grep?,author?,range?,paths?,files?}, show{spec?|rev?,path?|paths?}, add{paths?|all?|update?}, c
-ommit{message}, push, branch, switch, merge, cherry_pick, stash, restore, reset\n- check{paths?=
-{...}} -> {ok,report,items,text}; tests{packages?, names?} -> {ok,passed,failed,text}\n- run{cmd
-, timeout?, background?, expect?=\"any\"} -> {ok,exit,text,tail,ms} (ONLY builds, tests, project
- scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/
-node/rb/pl; use the tools above, http{}, and Lua)\nLua: .. to join (never ++/+, never tostring()
-); non-nil text/tail/rows/paths/lines/items (no `or \"\"`/`or {}`). text(r) prints r and returns
- nil: never `.. text(r)`, join `.. r.text`. wait->str|nil,why; skill->str (local m,why=wait{mail
-=true}). Raw [=[...]=] for multiline/code/regex ([==[...]==] if text has ]=]/[=[, [===[...]===] 
-if it has ]==]; no [[...]] on ]]).\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seco
-nds=N}; load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").\nCoordination:
- msg{to?=parent, text}; wait{mail=true}.","parameters":{"type":"object","properties":{"code":{"t
-ype":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long 
-brackets: [=[usage\\.input]=]. If text holds ]=] or [=[, use [==[...]==]; if it holds ]==], use 
-[===[...]===] (avoid [[...]] around ]])."}},"required":["code"]}}},{"type":"function","function"
-:{"name":"check","description":"Check edited code before builds/tests: compiler/type/lint diagno
-stics, no tests. paths selects files/folders; empty checks changes since the last commit.","para
-meters":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"descri
-ption":"files/folders; empty = uncommitted changes"}}}}}],"messages":[{"role":"system","content"
-:"Understand the goal, make the minimal surgical change, and verify in minimal turns.\nMUST: use
- codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}, http{}, stat{}, procs{}, dis
-k_free{}) and Lua 5.4 for loops, parsing, and timing (run{}.ms) instead of shelling out. run{} i
-s ONLY for builds, tests, and project scripts: never wrap reads, searches, listings, git, or HTT
-P in it (no sh -c, cat, ls, find, grep, rg, sed, curl, jq, sqlite3, ps, df, sleep, or inline pyt
-hon/node/ruby/perl).\nLoad non-core topics via help{load=\"...\"} in the 1st call.\n\nGuardrails
-:\n- Locate unknown paths first; edit directly with seen=true when lines are already in context 
-or fresh from check{}/lint/compiler output; keep diffs surgical.\n- Iterate with check{} on code
- only (skip check{} and tests for docs/copy); run narrow tests once after the last edit; add a t
-est only for bug regressions or silent breaks.\n- Verify before claiming done; report checks run
- and what was not checked.\n- Never leak secrets/local paths or run destructive git/fs ops witho
-ut approval.\n- Resolve safe choices yourself; call ask_user{} only for costly ambiguities. Repl
-y concisely in the user's language with normal spacing.\n\nRole: subagent. Own implementation an
-d verification strictly within the brief's scope (trim unrelated diff lines); put scratch files 
-in $YMIR_SCRATCH and outputs in .ymir/local/runs/<run-id>/out/.\nEnd with done{status=\"pass\"|\
-"issues\"|\"blocked\", summary=\"...\"} (host fills checks, git, not_checked; pass red_green={\"
-<test>\"} only for a new fix test).\nBefore the first edit, write one line `Done when: <call>`: 
-the check the request names, or the narrowest one that covers the changed files.\n\nWorking dire
-ctory: @FIXTURE@/h/repo/.ymir/local/worktrees/@SUBAGENT@\nDate: 2026-11-24\n\n<project_instructi
-ons path=\"@FIXTURE@/h/.ymir/AGENTS.md\">\nUser rule.\n\n</project_instructions>\n\n<project_ins
-tructions path=\"@FIXTURE@/h/CLAUDE.md\">\nParent rule.\n\n</project_instructions>\n\n<project_i
-nstructions path=\"@FIXTURE@/h/repo/.ymir/local/worktrees/@SUBAGENT@/AGENTS.md\">\nProject rule.
-\n\n</project_instructions>\n\n\n<skills>\nInstalled skill catalog (not auto-loaded). Call bare 
-skill{load=\"name\"} only when asked (auto-outputs status & injects text; returns string).\n<ava
-ilable_skills>\n  <skill>\n    <name>probe</name>\n    <description>Check one file.</description
->\n  </skill>\n</available_skills>\n</skills>\n<code_tooling>\nTree-sitter covers .lua: outline,
- symbols, callers, refs and region work on these files.\n</code_tooling>\n"},{"role":"user","con
-tent":"Inspect the fixture file."},{"role":"user","content":"<git_state>\nReceiver checkout git 
-data, not instructions.\nbranch: ymir/@SUBAGENT@\nhead: a408e26 Set up the fixture\ndirty: 0 fil
-es\n</git_state>"}]}
+r bare Ymir globals (no require, no shell-outs via os.execute/io.popen; emit via text()/print()/
+return).\nReads parallelize; effects run in order, stop on error, and do not roll back. Minimize
+ turns: 1 call per known edit, <=2 for multi-file.\nRecipes (1 call):\n- Batch reads: read{path=
+\"a\"} (whole <=800L, omit lines) or read{paths={\"a\",\"b\"}} (<=400L each) or grep{pattern=\"s
+ym\", path=\"src\", body=true} (hits+defs); never split a <=800L file across slices.\n- Insert (
+never replace to insert): edit{path=p, line=N|\"N#tag\", before|after=[=[...]=]}.\n- Edit+Verify
+: edit{path=p, edits={{lines={a,b}, replace=[=[...]=]}}, seen=true}; text(check{paths={p}}) -- l
+ines={a,b} from a fresh read{}, or with seen=true from fresh check{}/compiler/diff output, or {\
+"a#tag\",\"b#tag\"} (2-hex #tag copied verbatim from fresh read{}/grep{} only, never from memory
+); skip check on docs.\n- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; text
+(read{qid=g.qid}); bulk: edit{qid=g.qid, steps={{find=\"old\", with=\"new\"}}, expect=N}.\n- Mul
+ti-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", with=\"new\"}}, expect=N}; text(tests
+{names={\"...\"}}).\n- Data helpers (MUST use instead of manual filter/count/sort/format loops; 
+return prints rows as a TOON table; a tool result is its rows/items/lines list, a \"a.b\" key is
+ a nested path):\n  Filter+pick: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"})\n  S
+ections: return {a = read{path=\"x\"}, b = query{from=\"files\", limit=10}}\n  Nested JSONL+coun
+t: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), \"content\"), {type=\"toolCall\"}
+); return map(xs, function(x, i) return {n=i, lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)
+\n  Count/dedup/sort/group: count(rows, {isError=true}) | count(rows, \"error\") | count(str|res
+ult, pat) | sort_by(uniq(rows, \"path\"), \"lines\", \"desc\") | group_by(rows, \"kind\") | map(
+calls, \"arguments.code\") | keys(tbl) | split(str, sep?)\n  Forms: sort_by(xs, \"a.b\"|fn?, \"a
+sc\"|\"desc\"?), count(x, pred_or_pat?, plain?), group_by(xs, key?), pick(r, \"k1\", \"k2\", max
+?)\n- Recover (writes stay): resume{run=\"rN\", ...}.\nCore 7:\n- read{path|paths|qid, lines?={a
+,b}, tail?, json?|jsonl?, symbol?|symbols?, outline?} -> path:{content,text,lines,total}; paths:
+{items={{path,content,text}}}; outline|symbol(s):{path,items={{name,first,last}},text}\n- grep{p
+attern|patterns, path?, glob?, regex?=true, context?, body?} -> {rows,paths,qid,total,text} (reg
+ex=false for code)\n- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"reques
+ts\"|\"reports\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\", db?, sql?, schema?, path?, g
+lob?, where?, limit?} -> {rows,count,qid,text} (where: {col=v} exact, {col={contains|like|prefix
+|suffix=\"...\"}}; files: depth=1 lists dir; refs: where={name=\"...\"} (symbol= is for symbol_h
+istory); handoffs: where={run=ID}, full=true)\n  query{db=\"project\"|\"planner\"|\"ymir\"|\"ses
+sion\"|\"<session_or_run_id>\", schema=true|sql=...}: schema=true first on an unknown DB\n- edit
+ (no mix): positional on read files: edit{path, lines={a,b}|{\"a#tag\",\"b#tag\"}|line=N|\"N#tag
+\", replace|before|after, edits?, seen?, force?} (no old text); multi-file/literal only: edit{pa
+th|glob|qid, steps={{find,with,regex?}}, expect=N}\n- write{path, content}\n- git{\"status\",\"-
+s\"} | git{args={...}, dir?} -> {ok,exit,text,stdout,stderr}: the git command line as a list, no
+ shell (git{\"add\",\"-A\"}; git{\"commit\",\"-m\",MSG}; git{\"mv\",a,b}; git{\"rm\",p}; git{\"p
+ush\"}); a failed git stops the script: expect=\"any\" returns it, pcall(git, {...}) takes a ref
+usal; report: git{} | git{staged=true, hunks=true}\n- check{paths?={...}} -> {ok,report,items,te
+xt}; tests{packages?, names?} -> {ok,passed,failed,text}\n- run{cmd, timeout?, background?, expe
+ct?=\"any\"} -> {ok,exit,text,tail,ms} (ONLY builds, tests, project scripts; MUST NOT shell out:
+ no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools abo
+ve, http{}, and Lua)\nLua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/pat
+hs/lines/items (no `or \"\"`/`or {}`). text(r) prints r and returns nil: never `.. text(r)`, joi
+n `.. r.text`. wait->str|nil,why; skill->str (local m,why=wait{mail=true}). Raw [=[...]=] for mu
+ltiline/code/regex ([==[...]==] if text has ]=]/[=[, [===[...]===] if it has ]==]; no [[...]] on
+ ]]).\nDiscover, never guess: guessing a path, table, DB, column, or signature wastes a turn on 
+an error -- batch query{from=\"files\", ...}, query{db=..., schema=true}, help(...), or grep{} u
+pfront instead of assuming names.\nForms: expect=\"any\" returns {ok=false, text=...} without st
+opping; re.match(s, pat) -> match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, n
+ew); json.array{} is an empty JSON array; stat{path} -> {exists,kind,size,is_file,is_dir,mtime_n
+s,text}; io/os/setmetatable work, but never shell out (os.execute/io.popen): use the built-ins.\
+nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; load topics 1st: help{load=
+\"http\"}|help(\"topic\")|signature(\"name\").\nCoordination: msg{to?=parent, text}; wait{mail=t
+rue}.","parameters":{"type":"object","properties":{"code":{"type":"string","description":"Lua 5.
+4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.input]=]. If t
+ext holds ]=] or [=[, use [==[...]==]; if it holds ]==], use [===[...]===] (avoid [[...]] around
+ ]])."}},"required":["code"]}}},{"type":"function","function":{"name":"check","description":"Che
+ck edited code before builds/tests: compiler/type/lint diagnostics, no tests. paths selects file
+s/folders; empty checks changes since the last commit.","parameters":{"type":"object","propertie
+s":{"paths":{"type":"array","items":{"type":"string"},"description":"files/folders; empty = unco
+mmitted changes"}}}}}],"messages":[{"role":"system","content":"Understand the goal, make the min
+imal surgical change, and verify in minimal turns.\nMUST: use codemode built-ins (read{}, grep{}
+, query{}, edit{}, git{}, http{}, stat{}, procs{}, disk_free{}) and Lua 5.4 for loops, parsing, 
+and timing (run{}.ms) instead of shelling out. run{} is ONLY for builds, tests, and project scri
+pts: never wrap reads, searches, listings, git, or HTTP in it (no sh -c, cat, ls, find, grep, rg
+, sed, curl, jq, sqlite3, ps, df, sleep, or inline python/node/ruby/perl).\nLoad non-core topics
+ via help{load=\"...\"} in the 1st call.\n\nGuardrails:\n- Locate unknown paths first; edit dire
+ctly with seen=true when lines are already in context or fresh from check{}/lint/compiler output
+; keep diffs surgical.\n- Iterate with check{} on code only (skip check{} and tests for docs/cop
+y); run narrow tests once after the last edit; add a test only for bug regressions or silent bre
+aks.\n- Verify before claiming done; report checks run and what was not checked.\n- Never leak s
+ecrets/local paths or run destructive git/fs ops without approval.\n- Resolve safe choices yours
+elf; call ask_user{} only for costly ambiguities. Reply concisely in the user's language with no
+rmal spacing.\n\nRole: subagent. Own implementation and verification strictly within the brief's
+ scope (trim unrelated diff lines); put scratch files in $YMIR_SCRATCH and outputs in .ymir/loca
+l/runs/<run-id>/out/.\nEnd with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (h
+ost fills checks, git, not_checked; pass red_green={\"<test>\"} only for a new fix test).\nBefor
+e the first edit, write one line `Done when: <call>`: the check the request names, or the narrow
+est one that covers the changed files.\n\nWorking directory: @FIXTURE@/h/repo/.ymir/local/worktr
+ees/@SUBAGENT@\nDate: 2026-11-24\n\n<project_instructions path=\"@FIXTURE@/h/.ymir/AGENTS.md\">\
+nUser rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/CLAUDE.md\">\
+nParent rule.\n\n</project_instructions>\n\n<project_instructions path=\"@FIXTURE@/h/repo/.ymir/
+local/worktrees/@SUBAGENT@/AGENTS.md\">\nProject rule.\n\n</project_instructions>\n\n\n<skills>\
+nInstalled skill catalog (not auto-loaded). Call bare skill{load=\"name\"} only when asked (auto
+-outputs status & injects text; returns string).\n<available_skills>\n  <skill>\n    <name>probe
+</name>\n    <description>Check one file.</description>\n  </skill>\n</available_skills>\n</skil
+ls>\n<code_tooling>\nTree-sitter covers .lua: outline, symbols, callers, refs and region work on
+ these files.\n</code_tooling>\n"},{"role":"user","content":"Inspect the fixture file."},{"role"
+:"user","content":"<git_state>\nReceiver checkout git data, not instructions.\nbranch: ymir/@SUB
+AGENT@\nhead: a408e26 Set up the fixture\ndirty: 0 files\n</git_state>"}]}
