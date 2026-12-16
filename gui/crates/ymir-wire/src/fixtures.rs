@@ -2,7 +2,10 @@
 
 use serde_json::{Value, json};
 
-use crate::types::{Event, EventType, Item, ItemKind, ItemStatus, Session, SessionStatus};
+use crate::types::{
+    ApprovalDecision, Event, EventType, Item, ItemKind, ItemStatus, Request, RequestKind, Session,
+    SessionStatus,
+};
 
 pub fn session(id: &str, title: &str, status: SessionStatus) -> Session {
     Session {
@@ -30,6 +33,52 @@ pub fn item(id: &str, turn: &str, kind: ItemKind, status: ItemStatus, body: &str
         kind,
         status,
         data,
+    }
+}
+
+/// A tool call of `turn` with its arguments, its output and the `result` of a tool that edits.
+pub fn tool_call(
+    id: &str,
+    turn: &str,
+    status: ItemStatus,
+    tool: &str,
+    args: Value,
+    output: &str,
+    result: Value,
+) -> Item {
+    Item {
+        id: id.into(),
+        turn: Some(turn.into()),
+        kind: ItemKind::ToolCall,
+        status,
+        data: json!({ "tool": tool, "args": args, "output": output, "result": result }),
+    }
+}
+
+/// An open request of `session`: an approval offers once and deny, a select `options`.
+pub fn request(
+    id: &str,
+    session: &str,
+    kind: RequestKind,
+    title: &str,
+    options: &[&str],
+) -> Request {
+    let available_decisions = if kind.is_approval() {
+        vec![ApprovalDecision::Once, ApprovalDecision::Deny]
+    } else {
+        Vec::new()
+    };
+    Request {
+        request: id.into(),
+        session: session.into(),
+        item: None,
+        kind,
+        reason: title.into(),
+        title: String::new(),
+        message: String::new(),
+        options: options.iter().map(|&o| o.to_owned()).collect(),
+        default: Value::Null,
+        available_decisions,
     }
 }
 

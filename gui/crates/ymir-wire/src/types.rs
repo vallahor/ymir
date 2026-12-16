@@ -350,11 +350,16 @@ pub struct ClientInfo {
     pub version: String,
 }
 
+wire_enum!(
+    /// The server requests a client says it answers in `initialize`.
+    RequestCapability { Approval = "approval", Dialog = "dialog" }
+);
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClientCapabilities {
-    /// The server requests this client answers; this client answers none yet.
+    /// The server requests this client answers (`request/approval`, `request/dialog`).
     #[serde(default)]
-    pub requests: Vec<String>,
+    pub requests: Vec<RequestCapability>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -401,6 +406,115 @@ pub struct StatusUpdatedData {
     pub busy: bool,
 }
 
+wire_enum!(
+    /// What a request asks: an approval of a tool, a command or a file change, or a dialog.
+    RequestKind {
+        Tool = "tool",
+        Command = "command",
+        FileChange = "file_change",
+        Select = "select",
+        Confirm = "confirm",
+        Input = "input",
+        Editor = "editor",
+    }
+);
+
+impl RequestKind {
+    /// An approval (answered with a decision name), not a dialog (answered with a value).
+    pub const fn is_approval(self) -> bool {
+        matches!(
+            self,
+            RequestKind::Tool | RequestKind::Command | RequestKind::FileChange
+        )
+    }
+}
+
+wire_enum!(
+    /// The answer of an approval.
+    ApprovalDecision {
+        Once = "once",
+        Session = "session",
+        Project = "project",
+        Deny = "deny",
+        Cancel = "cancel",
+    }
+);
+
+wire_enum!(
+    /// The state of a plan step.
+    PlanStepState {
+        Todo = "todo",
+        Active = "active",
+        Done = "done",
+        Skipped = "skipped",
+        Blocked = "blocked",
+    }
+);
+
+/// An approval or a dialog: the params of `request/approval` and `request/dialog`, and the data
+/// of `request.opened`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub request: String,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    pub kind: RequestKind,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub default: Value,
+    #[serde(default)]
+    pub available_decisions: Vec<ApprovalDecision>,
+}
+
+/// The data of `request.resolved`: `decision` is an approval decision name or a dialog's
+/// `{value}` or `{cancelled: true}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestResolvedData {
+    pub request: String,
+    #[serde(default)]
+    pub decision: Value,
+}
+
+/// The `data` of a `request` item: the request and its answer once resolved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RequestData {
+    pub request: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<RequestResolvedData>,
+}
+
+/// The params of `request/respond`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RespondParams {
+    pub session: String,
+    pub request: String,
+    pub decision: Value,
+}
+
+/// The `data` of a `tool_call` item, as far as the timeline shows it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallData {
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Tool details: a write or an edit has its unified `patch`.
+    #[serde(default)]
+    pub result: Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +542,10 @@ mod tests {
         round_trip(ServerMethod::ALL, ServerMethod::as_str);
         round_trip(DeltaField::ALL, DeltaField::as_str);
         round_trip(SnapshotMode::ALL, SnapshotMode::as_str);
+        round_trip(RequestCapability::ALL, RequestCapability::as_str);
+        round_trip(RequestKind::ALL, RequestKind::as_str);
+        round_trip(ApprovalDecision::ALL, ApprovalDecision::as_str);
+        round_trip(PlanStepState::ALL, PlanStepState::as_str);
         assert_eq!(ItemKind::Custom.as_str(), "x-ymir/custom");
         assert_eq!(Method::ProjectSessions.as_str(), "project/sessions");
     }

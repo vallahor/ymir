@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod btw;
 pub mod client;
 pub mod fake;
 pub mod fixtures;
@@ -24,11 +25,15 @@ pub use jsonrpc::{
 };
 pub use sessions::Sessions;
 pub use socket::{SocketTransport, default_socket_path};
-pub use timeline::{Change, Row, Timeline};
+pub use timeline::{
+    Answer, Change, Checklist, Detail, PlanStep, Reply, RequestDetail, Row, Timeline, ToolDetail,
+    ToolStatus,
+};
 pub use transport::{
     ConnectionState, FrameError, Inbound, LineReader, Transport, TransportError, Wake,
 };
 pub use types::{
-    Author, DeltaField, ErrorKind, Event, EventType, Item, ItemDeltaData, ItemKind, ItemStatus,
-    Method, ServerMethod, Session, SessionStatus, Snapshot, Turn, TurnStatus,
+    ApprovalDecision, Author, DeltaField, ErrorKind, Event, EventType, Item, ItemDeltaData,
+    ItemKind, ItemStatus, Method, PlanStepState, RequestKind, ServerMethod, Session, SessionStatus,
+    Snapshot, Turn, TurnStatus,
 };
