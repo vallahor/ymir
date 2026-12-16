@@ -121,7 +121,12 @@ impl Snapshot {
 pub enum Action {
     Refresh,
     StageFile(String),
-    UnstageFile(String),
+    /// The paths of one file: a rename gives the new and the old path. `unborn`: the branch has
+    /// no commit yet.
+    UnstageFile {
+        paths: Vec<String>,
+        unborn: bool,
+    },
     /// `git apply --cached` of the patch of one hunk.
     StageHunk(String),
     /// `git apply --cached --reverse` of the patch of one staged hunk.
@@ -137,7 +142,10 @@ impl Action {
         Some(match self {
             Action::Refresh => return None,
             Action::StageFile(path) => Command::git_stage(path),
-            Action::UnstageFile(path) => Command::git_unstage(path),
+            Action::UnstageFile { paths, unborn } => {
+                let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                Command::git_unstage(&paths, *unborn)
+            }
             Action::StageHunk(patch) => Command::git_apply(patch, false),
             Action::UnstageHunk(patch) => Command::git_apply(patch, true),
             Action::Commit(message) => Command::git_commit(message),
@@ -165,14 +173,24 @@ fn run(runner: &dyn Runner, root: &std::path::Path, command: &Command) -> Result
     runner.run(root, command).into_result(command)
 }
 
+/// Runs a diff command; its files, or the error text.
+fn run_patch(
+    runner: &dyn Runner,
+    root: &std::path::Path,
+    command: &Command,
+) -> Result<Vec<FilePatch>, String> {
+    let output = runner.run(root, command).check(command)?;
+    Ok(vcs::parse_patch_output(&output))
+}
+
 /// Reads the folder: the status and diffs (Git), or the status, log and diff (jj). Blocks: call
 /// it on the worker, or in a scene with a `FakeRunner`.
 pub fn load(runner: &dyn Runner, root: &std::path::Path) -> Result<Snapshot, String> {
     match runner.vcs(root) {
         Vcs::Git => {
             let status = vcs::parse_git_status(&run(runner, root, &Command::git_status())?);
-            let unstaged = vcs::parse_patch(&run(runner, root, &Command::git_diff(false))?);
-            let staged = vcs::parse_patch(&run(runner, root, &Command::git_diff(true))?);
+            let unstaged = run_patch(runner, root, &Command::git_diff(false))?;
+            let staged = run_patch(runner, root, &Command::git_diff(true))?;
             Ok(Snapshot::Git {
                 status,
                 staged,
@@ -182,7 +200,7 @@ pub fn load(runner: &dyn Runner, root: &std::path::Path) -> Result<Snapshot, Str
         Vcs::Jj => {
             let status = vcs::parse_jj_status(&run(runner, root, &Command::jj_status())?);
             let log = vcs::parse_jj_log(&run(runner, root, &Command::jj_log())?);
-            let diff = vcs::parse_patch(&run(runner, root, &Command::jj_diff())?);
+            let diff = run_patch(runner, root, &Command::jj_diff())?;
             Ok(Snapshot::Jj { status, log, diff })
         }
     }
@@ -368,17 +386,50 @@ impl GitPanel {
         }
     }
 
+    /// Whether the message can go: a message, no command running, and for Git a staged change.
+    pub fn can_submit(&self) -> bool {
+        if self.message.text.trim().is_empty() || self.busy() {
+            return false;
+        }
+        match &self.snapshot {
+            Some(Snapshot::Git { status, .. }) => status.staged().next().is_some(),
+            Some(Snapshot::Jj { .. }) => true,
+            None => false,
+        }
+    }
+
     /// Commits (Git) or describes the working copy change (jj) with the message.
     pub fn submit_message(&mut self) {
-        let message = self.message.text.trim().to_owned();
-        if message.is_empty() {
+        if !self.can_submit() {
             return;
         }
+        let message = self.message.text.trim().to_owned();
         match self.snapshot.as_ref().map(Snapshot::vcs) {
             Some(Vcs::Git) => self.perform(Action::Commit(message)),
             Some(Vcs::Jj) => self.perform(Action::Describe(message)),
             None => {}
         }
+    }
+
+    /// Takes the staged file `path` out of the index; a renamed file gets its old path back.
+    pub fn unstage_file(&mut self, path: &str) {
+        let Some(action) = self.unstage_action(path) else {
+            return;
+        };
+        self.perform(action);
+    }
+
+    fn unstage_action(&self, path: &str) -> Option<Action> {
+        let Some(Snapshot::Git { status, .. }) = &self.snapshot else {
+            return None;
+        };
+        let entry = status.entries.iter().find(|e| e.path == path)?;
+        let unborn = status.oid.is_none();
+        let mut paths = vec![entry.path.clone()];
+        if !unborn && let Some(orig) = &entry.orig_path {
+            paths.push(orig.clone());
+        }
+        Some(Action::UnstageFile { paths, unborn })
     }
 }
 
@@ -386,6 +437,34 @@ impl GitPanel {
 mod tests {
     use super::*;
     use ymir_wire::vcs::fixtures;
+
+    #[test]
+    fn unstaging_a_rename_restores_the_old_path() {
+        let mut p = GitPanel::new(Arc::new(fixtures::git_runner()), "/project");
+        p.load_now();
+        assert_eq!(
+            p.unstage_action("src/new name.rs"),
+            Some(Action::UnstageFile {
+                paths: vec!["src/new name.rs".into(), "src/old.rs".into()],
+                unborn: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_message_does_not_go_with_nothing_staged() {
+        let runner = vcs::FakeRunner::new(Vcs::Git).answer(
+            Vcs::Git,
+            &["status"],
+            vcs::Output::ok("# branch.oid abc\n# branch.head main\n? a.txt\n"),
+        );
+        let mut p = GitPanel::new(Arc::new(runner), "/project");
+        p.load_now();
+        p.message = TextEdit::new("Commit");
+        assert!(!p.can_submit());
+        p.submit_message();
+        assert!(!p.busy());
+    }
 
     #[test]
     fn a_load_selects_the_first_change_and_shows_its_diff() {

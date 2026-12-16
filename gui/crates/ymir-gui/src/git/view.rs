@@ -296,18 +296,22 @@ fn file_list<T: Transport + 'static>(
             .center_y()
             .child(open);
         let action = match area {
-            Area::Staged => Some(("Unstage", "unstage", Action::UnstageFile((*path).into()))),
+            Area::Staged => Some(("Unstage", "unstage", None)),
             Area::Unstaged | Area::Untracked => {
-                Some(("Stage", "stage", Action::StageFile((*path).into())))
+                Some(("Stage", "stage", Some(Action::StageFile((*path).into()))))
             }
             Area::WorkingCopy => None,
         };
         if let Some((name, verb, action)) = action {
+            let target = (*path).to_owned();
             line = line.child(
                 Button::new(name)
                     .variant(ButtonVariant::Outline)
                     .disabled(s.git.busy())
-                    .on_press(move |s: &mut State<T>| s.git.perform(action.clone()))
+                    .on_press(move |s: &mut State<T>| match &action {
+                        Some(action) => s.git.perform(action.clone()),
+                        None => s.git.unstage_file(&target),
+                    })
                     .build(k)
                     .key(format!("git-{verb}-{}-{path}", area.key())),
             );
@@ -383,7 +387,8 @@ fn detail<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
                     .child(
                         Button::new(name)
                             .variant(ButtonVariant::Outline)
-                            .disabled(s.git.busy())
+                            .disabled(s.git.busy() || !patch.exact)
+                            .help("A hunk of a file whose diff is not UTF-8 cannot be staged")
                             .on_press(move |s: &mut State<T>| s.git.toggle_hunk(index))
                             .build(k)
                             .key(format!("git-{verb}-hunk-{index}")),
@@ -411,7 +416,6 @@ fn detail<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
 
 /// The commit message (Git), or the description and a new change (jj).
 fn message_form<T: Transport + 'static>(s: &State<T>, vcs: Vcs, k: &Kit) -> El {
-    let empty = s.git.message.text.trim().is_empty() || s.git.busy();
     let (placeholder, submit, key) = match vcs {
         Vcs::Git => ("Commit message", "Commit", "git-commit"),
         Vcs::Jj => (
@@ -419,10 +423,6 @@ fn message_form<T: Transport + 'static>(s: &State<T>, vcs: Vcs, k: &Kit) -> El {
             "Describe",
             "jj-describe",
         ),
-    };
-    let nothing_staged = match s.git.snapshot() {
-        Some(Snapshot::Git { status, .. }) => status.staged().next().is_none(),
-        _ => false,
     };
     let area = TextArea::new(&s.git.message)
         .label("Message")
@@ -447,7 +447,7 @@ fn message_form<T: Transport + 'static>(s: &State<T>, vcs: Vcs, k: &Kit) -> El {
         .child(
             Button::new(submit)
                 .variant(ButtonVariant::Contrast)
-                .disabled(empty || nothing_staged)
+                .disabled(!s.git.can_submit())
                 .on_press(|s: &mut State<T>| s.git.submit_message())
                 .build(k)
                 .key(key),

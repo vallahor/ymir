@@ -786,6 +786,7 @@ fn every_card_scene_draws_with_unique_keys() {
 }
 
 type Runner = std::sync::Arc<ymir_wire::vcs::FakeRunner>;
+type Scene = fn(&mut State<FakeHost>);
 
 /// Takes what the git worker sent until it is idle.
 fn settle(rt: &mut Gui) {
@@ -878,6 +879,21 @@ fn the_git_panel_commits_the_typed_message() {
     assert_clean(&rt);
 }
 
+#[test]
+fn the_git_scenes_draw_with_strict_memos() {
+    let scenes: [(Scene, &str); 3] = [
+        (git::scenes::git, "git-file-unstaged-src/lib.rs"),
+        (git::scenes::git_hunks, "git-unstage-hunk-0"),
+        (git::scenes::jj, "jj-change-kxqyzpwn"),
+    ];
+    for (scene, key) in scenes {
+        let mut rt = runtime(offline, scene);
+        rt.frame(DT);
+        assert!(by_key(&rt.accessibility_json(), key).is_some(), "{key}");
+        assert!(rt.state.git.error().is_none());
+        assert_clean(&rt);
+    }
+}
 #[test]
 fn the_jj_panel_renders_the_status_and_describes_the_change() {
     let runner: Runner = std::sync::Arc::new(vcs::fixtures::jj_runner());

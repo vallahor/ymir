@@ -3,10 +3,12 @@
 //! (`gui/docs/reference-map.md`, section 9), so the GUI runs `git` and `jj` as child processes
 //! on a worker thread, never in the frame loop.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command as Process, Stdio};
 use std::sync::Mutex;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// The version control tool of a folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,21 +76,42 @@ impl Command {
         )
     }
 
-    /// The diff of the index (`staged`) or of the work tree.
+    /// The diff of the index (`staged`) or of the work tree, in the form `parse_patch` reads and
+    /// `git apply` takes, whatever the user's diff settings (prefixes, textconv, external diff).
     pub fn git_diff(staged: bool) -> Command {
-        let mut c = Command::new(Vcs::Git, &["diff", "--no-color", "--no-ext-diff"]);
+        let mut c = Command::new(
+            Vcs::Git,
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
+        );
         if staged {
             c.args.push("--cached".into());
         }
         c
     }
 
+    /// `--literal-pathspecs`: a path is a file name, never a glob or a pathspec magic.
     pub fn git_stage(path: &str) -> Command {
-        Command::new(Vcs::Git, &["add", "--", path])
+        Command::new(Vcs::Git, &["--literal-pathspecs", "add", "--", path])
     }
 
-    pub fn git_unstage(path: &str) -> Command {
-        Command::new(Vcs::Git, &["restore", "--staged", "--", path])
+    /// Takes `paths` out of the index: back to `HEAD` (a rename gives both of its paths, so the
+    /// old path comes back), or out of the index when the branch has no commit yet (`unborn`).
+    pub fn git_unstage(paths: &[&str], unborn: bool) -> Command {
+        let args: &[&str] = if unborn {
+            &["--literal-pathspecs", "rm", "--cached", "--quiet", "--"]
+        } else {
+            &["--literal-pathspecs", "restore", "--staged", "--"]
+        };
+        let mut c = Command::new(Vcs::Git, args);
+        c.args.extend(paths.iter().map(|p| (*p).to_owned()));
+        c
     }
 
     /// Applies `patch` to the index: stages a hunk, or unstages it when `reverse`.
@@ -129,8 +152,9 @@ impl Command {
         Command::new(Vcs::Jj, &["diff", "--git", "--color=never"])
     }
 
+    /// `--message=` keeps a message that starts with `-` from reading as a flag.
     pub fn jj_describe(message: &str) -> Command {
-        Command::new(Vcs::Jj, &["describe", "-m", message])
+        Command::new(Vcs::Jj, &["describe", &format!("--message={message}")])
     }
 
     pub fn jj_new() -> Command {
@@ -144,6 +168,8 @@ pub struct Output {
     pub success: bool,
     pub stdout: String,
     pub stderr: String,
+    /// The standard output was not UTF-8: `stdout` has U+FFFD in place of the bad bytes.
+    pub lossy: bool,
 }
 
 impl Output {
@@ -151,22 +177,21 @@ impl Output {
         Output {
             success: true,
             stdout: stdout.to_owned(),
-            stderr: String::new(),
+            ..Output::default()
         }
     }
 
     pub fn failed(stderr: &str) -> Output {
         Output {
-            success: false,
-            stdout: String::new(),
             stderr: stderr.to_owned(),
+            ..Output::default()
         }
     }
 
-    /// The standard output, or the error text of a failure.
-    pub fn into_result(self, command: &Command) -> Result<String, String> {
+    /// The output of a success, or the error text of a failure.
+    pub fn check(self, command: &Command) -> Result<Output, String> {
         if self.success {
-            return Ok(self.stdout);
+            return Ok(self);
         }
         let error = self.stderr.trim();
         Err(if error.is_empty() {
@@ -174,6 +199,11 @@ impl Output {
         } else {
             error.to_owned()
         })
+    }
+
+    /// The standard output, or the error text of a failure.
+    pub fn into_result(self, command: &Command) -> Result<String, String> {
+        self.check(command).map(|out| out.stdout)
     }
 }
 
@@ -191,8 +221,26 @@ pub trait Runner: Send + Sync {
     }
 }
 
-/// Runs `git` and `jj` as child processes. Call it on a worker thread: it blocks.
+/// How long a command may run before the runner stops it (a hook or a signing prompt that
+/// waits), in steps of `WAIT_STEP`.
+const WAIT_STEPS: u32 = 6000;
+const WAIT_STEP: Duration = Duration::from_millis(20);
+
+/// Runs `git` and `jj` as child processes. Call it on a worker thread: it blocks, for at most
+/// two minutes.
 pub struct ProcessRunner;
+
+/// Reads all of `from` on its own thread, so a full pipe never stops the child.
+fn drain(from: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut from) = from {
+            // A read error keeps what was read.
+            let _read = from.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
 
 impl Runner for ProcessRunner {
     fn run(&self, root: &Path, command: &Command) -> Output {
@@ -201,6 +249,7 @@ impl Runner for ProcessRunner {
             .args(&command.args)
             .current_dir(root)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .stdin(if command.stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -208,19 +257,64 @@ impl Runner for ProcessRunner {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let run = process.spawn().and_then(|mut child| {
-            if let (Some(text), Some(mut stdin)) = (&command.stdin, child.stdin.take()) {
-                stdin.write_all(text.as_bytes())?;
+        let mut child = match process.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return Output::failed(&format!("cannot run {}: {error}", command.line()));
             }
-            child.wait_with_output()
+        };
+        let stdin = child.stdin.take();
+        let text = command.stdin.clone();
+        let writer = std::thread::spawn(move || {
+            if let (Some(text), Some(mut stdin)) = (text, stdin) {
+                // A child that exits early closes the pipe; its status tells the error.
+                let _written = stdin.write_all(text.as_bytes());
+            }
         });
-        match run {
-            Ok(out) => Output {
-                success: out.status.success(),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            },
-            Err(error) => Output::failed(&format!("cannot run {}: {error}", command.line())),
+        let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+        let mut status = None;
+        for _ in 0..WAIT_STEPS {
+            match child.try_wait() {
+                Ok(Some(done)) => {
+                    status = Some(Ok(done));
+                    break;
+                }
+                Ok(None) => std::thread::sleep(WAIT_STEP),
+                Err(error) => {
+                    status = Some(Err(error));
+                    break;
+                }
+            }
+        }
+        if status.is_none() {
+            // Kill and reap; the pipes then close and the readers end.
+            let _killed = child.kill();
+            let _reaped = child.wait();
+        }
+        let _wrote = writer.join();
+        let (stdout, stderr) = (
+            stdout.join().unwrap_or_default(),
+            stderr.join().unwrap_or_default(),
+        );
+        match status {
+            Some(Ok(done)) => {
+                let (stdout, lossy) = match String::from_utf8(stdout) {
+                    Ok(text) => (text, false),
+                    Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
+                };
+                Output {
+                    success: done.success(),
+                    stdout,
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                    lossy,
+                }
+            }
+            Some(Err(error)) => Output::failed(&format!("cannot run {}: {error}", command.line())),
+            None => Output::failed(&format!(
+                "{} took longer than {} s and was stopped",
+                command.line(),
+                (WAIT_STEP * WAIT_STEPS).as_secs()
+            )),
         }
     }
 }
@@ -244,8 +338,8 @@ impl FakeRunner {
 
     /// Answers the commands of `vcs` that start with `prefix`; the first match wins. Other
     /// commands succeed with no output.
-    pub fn answer(mut self, vcs: Vcs, prefix: &[&str], output: Output) -> FakeRunner {
-        let prefix = prefix.iter().map(|a| (*a).to_owned()).collect();
+    pub fn answer(mut self, vcs: Vcs, prefix: &[impl AsRef<str>], output: Output) -> FakeRunner {
+        let prefix = prefix.iter().map(|a| a.as_ref().to_owned()).collect();
         self.answers.push((vcs, prefix, output));
         self
     }
@@ -424,6 +518,11 @@ pub fn unquote(text: &str) -> String {
         match it.next() {
             Some(b'n') => bytes.push(b'\n'),
             Some(b't') => bytes.push(b'\t'),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0C),
+            Some(b'v') => bytes.push(0x0B),
             Some(d @ b'0'..=b'7') => {
                 let mut value = u32::from(d - b'0');
                 for _ in 0..2 {
@@ -445,11 +544,42 @@ pub fn unquote(text: &str) -> String {
 }
 
 /// The patch of one file of a `git diff`: its header lines and its hunks, each with its `@@` line.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilePatch {
     pub path: String,
     pub header: String,
     pub hunks: Vec<String>,
+    /// The `--- ` and `+++ ` names as printed (`a/x`, `"b/x y"`, `/dev/null`).
+    pub old_name: Option<String>,
+    pub new_name: Option<String>,
+    /// The `new file mode` or `deleted file mode` line.
+    pub create_line: Option<String>,
+    /// False when the output was not UTF-8 and this file's text lost bytes: its hunks cannot be
+    /// applied.
+    pub exact: bool,
+}
+
+const DEV_NULL: &str = "/dev/null";
+
+/// A `--- `/`+++ ` name without its `a/` or `b/` prefix; a quoted name keeps its quote.
+fn strip_side(name: &str) -> Option<String> {
+    if let Some(rest) = name.strip_prefix('"') {
+        let rest = rest
+            .strip_prefix("a/")
+            .or_else(|| rest.strip_prefix("b/"))?;
+        return Some(format!("\"{rest}"));
+    }
+    name.strip_prefix("a/")
+        .or_else(|| name.strip_prefix("b/"))
+        .map(str::to_owned)
+}
+
+/// `path` (from `strip_side`) with the side prefix `side`.
+fn with_side(side: &str, path: &str) -> String {
+    match path.strip_prefix('"') {
+        Some(rest) => format!("\"{side}{rest}"),
+        None => format!("{side}{path}"),
+    }
 }
 
 impl FilePatch {
@@ -462,10 +592,33 @@ impl FilePatch {
         text
     }
 
-    /// A patch of the header and hunk `index` alone, for `git apply --cached`.
+    /// A patch of hunk `index` alone, for `git apply --cached`. The header is a plain change of
+    /// the new path: no rename, copy or mode lines go with a hunk, so applying it (or its reverse)
+    /// changes only the lines of the hunk. A new or deleted file keeps its create line. `None`
+    /// for a file whose text lost bytes.
     pub fn hunk_patch(&self, index: usize) -> Option<String> {
+        if !self.exact {
+            return None;
+        }
         let hunk = self.hunks.get(index)?;
-        Some(format!("{}{hunk}", self.header))
+        let (old, new) = (self.old_name.as_deref()?, self.new_name.as_deref()?);
+        let target = if new == DEV_NULL { old } else { new };
+        let path = strip_side(target)?;
+        let (a, b) = (with_side("a/", &path), with_side("b/", &path));
+        let old_out = if old == DEV_NULL {
+            DEV_NULL
+        } else {
+            a.as_str()
+        };
+        let new_out = if new == DEV_NULL {
+            DEV_NULL
+        } else {
+            b.as_str()
+        };
+        let create = self.create_line.as_deref().unwrap_or("");
+        Some(format!(
+            "diff --git {a} {b}\n{create}--- {old_out}\n+++ {new_out}\n{hunk}"
+        ))
     }
 
     /// The `@@` line of hunk `index`.
@@ -475,15 +628,28 @@ impl FilePatch {
 }
 
 /// Splits a `git diff` (or `jj diff --git`) into files and hunks; the text stays byte for byte.
+/// A combined diff (`diff --cc`, an unmerged file) is skipped up to the next `diff --git`.
 pub fn parse_patch(text: &str) -> Vec<FilePatch> {
     let mut files: Vec<FilePatch> = Vec::new();
+    let mut skip = false;
     for line in text.split_inclusive('\n') {
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            skip = false;
             files.push(FilePatch {
                 path: git_header_path(rest.trim_end_matches(['\n', '\r'])),
                 header: line.to_owned(),
                 hunks: Vec::new(),
+                old_name: None,
+                new_name: None,
+                create_line: None,
+                exact: true,
             });
+            continue;
+        }
+        if line.starts_with("diff ") {
+            skip = true;
+        }
+        if skip {
             continue;
         }
         let Some(file) = files.last_mut() else {
@@ -496,11 +662,28 @@ pub fn parse_patch(text: &str) -> Vec<FilePatch> {
         } else {
             file.header.push_str(line);
             let name = line.trim_end_matches(['\n', '\r']);
-            if let Some(path) = name.strip_prefix("+++ b/") {
-                file.path = unquote(path);
-            } else if let Some(path) = name.strip_prefix("+++ \"b/") {
-                file.path = unquote(&format!("\"{path}"));
+            if let Some(old) = name.strip_prefix("--- ") {
+                file.old_name = Some(old.to_owned());
+            } else if let Some(new) = name.strip_prefix("+++ ") {
+                file.new_name = Some(new.to_owned());
+                if let Some(path) = strip_side(new) {
+                    file.path = unquote(&path);
+                }
+            } else if name.starts_with("new file mode ") || name.starts_with("deleted file mode ") {
+                file.create_line = Some(format!("{name}\n"));
             }
+        }
+    }
+    files
+}
+
+/// `parse_patch` of a command's output; when the output was not UTF-8, the files whose text lost
+/// bytes are not `exact`.
+pub fn parse_patch_output(output: &Output) -> Vec<FilePatch> {
+    let mut files = parse_patch(&output.stdout);
+    if output.lossy {
+        for file in &mut files {
+            file.exact = !file.text().contains(char::REPLACEMENT_CHARACTER);
         }
     }
     files
@@ -636,7 +819,7 @@ pub fn parse_jj_log(text: &str) -> Vec<JjLogEntry> {
 /// The outputs of the scenes and tests: a Git repo with staged, unstaged and untracked files, and
 /// a jj repo with a working copy change.
 pub mod fixtures {
-    use super::{FakeRunner, Output, Vcs};
+    use super::{Command, FakeRunner, Output, Vcs};
 
     pub const GIT_STATUS: &str = "# branch.oid 1a2b3c4d5e6f\n\
 # branch.head main\n\
@@ -707,7 +890,7 @@ index 0000000..5555555
             .answer(Vcs::Git, &["status"], Output::ok(GIT_STATUS))
             .answer(
                 Vcs::Git,
-                &["diff", "--no-color", "--no-ext-diff", "--cached"],
+                &Command::git_diff(true).args,
                 Output::ok(GIT_STAGED),
             )
             .answer(Vcs::Git, &["diff"], Output::ok(GIT_UNSTAGED))
@@ -842,6 +1025,24 @@ mod tests {
     }
 
     #[test]
+    fn the_process_runner_reads_the_output_and_feeds_stdin() {
+        let command = Command {
+            vcs: Vcs::Git,
+            args: vec!["hash-object".into(), "--stdin".into()],
+            stdin: Some("hello\n".into()),
+        };
+        let out = ProcessRunner.run(&std::env::temp_dir(), &command);
+        if out.stderr.starts_with("cannot run") {
+            return; // No git on this machine.
+        }
+        assert!(out.success, "{}", out.stderr);
+        assert_eq!(
+            out.stdout.trim(),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+        assert!(!out.lossy);
+    }
+    #[test]
     fn a_failure_gives_the_error_text() {
         let c = Command::jj_new();
         assert_eq!(
@@ -851,6 +1052,133 @@ mod tests {
         assert_eq!(
             Output::failed("").into_result(&c),
             Err("jj new failed".into())
+        );
+    }
+
+    #[test]
+    fn a_path_is_never_read_as_a_pathspec() {
+        let stage = Command::git_stage("*.log");
+        assert_eq!(stage.args, ["--literal-pathspecs", "add", "--", "*.log"]);
+        let unstage = Command::git_unstage(&[":(glob)**"], false);
+        assert_eq!(unstage.args[0], "--literal-pathspecs");
+        assert_eq!(unstage.args.last().map(String::as_str), Some(":(glob)**"));
+    }
+
+    #[test]
+    fn a_diff_that_lost_bytes_gives_no_hunk_to_apply() {
+        let bad = GIT_UNSTAGED.replace("fn c()", "fn c\u{FFFD}()");
+        let lossy = Output {
+            lossy: true,
+            ..Output::ok(&format!("{bad}{GIT_STAGED}"))
+        };
+        let files = parse_patch_output(&lossy);
+        assert!(!files[0].exact);
+        assert_eq!(files[0].hunk_patch(0), None);
+        // The other file of the same output kept its bytes.
+        assert!(files[1].hunk_patch(0).is_some());
+        // A real U+FFFD in UTF-8 output is text like any other.
+        let exact = parse_patch_output(&Output::ok(&bad));
+        assert!(exact[0].hunk_patch(1).is_some());
+    }
+
+    #[test]
+    fn a_hunk_patch_of_a_renamed_file_has_no_rename_or_mode_lines() {
+        let patch = r#"diff --git a/old.rs b/new.rs
+old mode 100644
+new mode 100755
+similarity index 90%
+rename from old.rs
+rename to new.rs
+index 1111111..2222222
+--- a/old.rs
++++ b/new.rs
+@@ -1,2 +1,2 @@
+ a
+-b
++c
+"#;
+        let files = parse_patch(patch);
+        assert_eq!(files[0].path, "new.rs");
+        assert_eq!(
+            files[0].hunk_patch(0).unwrap(),
+            "diff --git a/new.rs b/new.rs\n--- a/new.rs\n+++ b/new.rs\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
+        );
+        let added = parse_patch(JJ_DIFF);
+        assert_eq!(
+            added[1].hunk_patch(0).unwrap(),
+            "diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+pub fn new() {}\n"
+        );
+        let quoted = parse_patch(
+            "diff --git \"a/caf\\303\\251\" \"b/caf\\303\\251\"\n--- \"a/caf\\303\\251\"\n+++ \"b/caf\\303\\251\"\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        assert_eq!(quoted[0].path, "café");
+        assert!(
+            quoted[0]
+                .hunk_patch(0)
+                .unwrap()
+                .starts_with("diff --git \"a/caf\\303\\251\" \"b/caf\\303\\251\"\n--- \"a/caf")
+        );
+    }
+
+    #[test]
+    fn a_combined_diff_does_not_join_the_file_before_it() {
+        let text = format!(
+            "{GIT_STAGED}diff --cc both.txt\nindex 1,2..3\n--- a/both.txt\n+++ b/both.txt\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< ours\n{GIT_UNSTAGED}"
+        );
+        let files = parse_patch(&text);
+        let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["README.md", "src/lib.rs"]);
+        assert_eq!(files[0].text(), GIT_STAGED);
+        assert_eq!(files[1].text(), GIT_UNSTAGED);
+    }
+
+    #[test]
+    fn the_diff_command_does_not_follow_the_user_diff_settings() {
+        for staged in [false, true] {
+            let args = Command::git_diff(staged).args;
+            for flag in [
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ] {
+                assert!(args.iter().any(|a| a == flag), "{flag} in {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_never_reads_as_a_flag_and_escapes_unquote() {
+        assert_eq!(
+            Command::jj_describe("-x fix").args,
+            ["describe", "--message=-x fix"]
+        );
+        assert_eq!(unquote(r#""a\rb\ac\bd\fe\vf""#), "a\rb\x07c\x08d\x0Ce\x0Bf");
+    }
+
+    #[test]
+    fn unstage_restores_both_paths_or_removes_on_an_unborn_branch() {
+        assert_eq!(
+            Command::git_unstage(&["new.rs", "old.rs"], false).args,
+            [
+                "--literal-pathspecs",
+                "restore",
+                "--staged",
+                "--",
+                "new.rs",
+                "old.rs"
+            ]
+        );
+        assert_eq!(
+            Command::git_unstage(&["a.rs"], true).args,
+            [
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "--quiet",
+                "--",
+                "a.rs"
+            ]
         );
     }
 }
