@@ -369,8 +369,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
     .{ "filter", "filter(list, pred:table|string|function) -> list: the items that a match " ++
         "pattern {k=v, ...} matches (each item[k] raw-equal to v), that have a truthy field " ++
-        "\"key\" (\"a.b\" is a nested path), or that fn(item, i) accepts. Pure; a nil list gives " ++
-        "{}; a tool result is its rows, items or lines list." },
+        "\"key\" (\"a.b\" is a nested path), or that fn(item, i) accepts. Pure; a nil list " ++
+        "gives {}; a tool result is its rows, items or lines list." },
     .{ "map", "map(list, key_or_fn:string|function) -> list: item[key] (\"a.b\" is a nested " ++
         "path) or fn(item, i) of each item; a nil result is left out. Pure; a nil list gives " ++
         "{}; a tool result is its rows, items or lines list." },
