@@ -435,16 +435,15 @@ pub const DIRECT_INTRO =
 /// The data helper recipes of both recipe lists: whole pipelines that a model copies and adapts.
 const DIRECT_SHAPE =
     "- Data helpers (MUST use instead of manual filter/count/sort/format loops; return prints " ++
-    "rows as a TOON table and {a=..., b=...} as sections):\n" ++
-    "  Filter+TOON: return pick(filter(r.rows, {kind=\"fn\"}), {\"name\",\"line\"}).items\n" ++
-    "  Nested JSONL+count: local xs = filter(flat_map(filter(r.rows, {role=\"assistant\"}), " ++
+    "rows as a TOON table; a tool result is its rows/items/lines list, a \"a.b\" key is a " ++
+    "nested path):\n" ++
+    "  Filter+TOON: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"}).items\n" ++
+    "  Nested JSONL+count: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), " ++
     "\"content\"), {type=\"toolCall\"}); return map(xs, function(x, i) return {n=i, " ++
     "lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n" ++
-    "  Count/dedup/sort/group: count(rows, {isError=true}) | count(str, pat) | " ++
-    "sort_by(uniq(rows, \"path\"), \"lines\", true) | group_by(rows, \"kind\") | keys(tbl) | " ++
-    "split(str, sep?)\n" ++
-    "  Sections (no text(\"=== ...\") loops): return {a = read{path=\"x\"}, " ++
-    "b = query{from=\"files\", limit=10}}\n";
+    "  Count/dedup/sort/group: count(rows, {isError=true}) | count(rows, \"error\") | " ++
+    "count(str, pat) | sort_by(uniq(rows, \"path\"), \"lines\", \"desc\") | " ++
+    "group_by(rows, \"kind\") | map(calls, \"arguments.code\") | keys(tbl) | split(str, sep?)\n";
 
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++

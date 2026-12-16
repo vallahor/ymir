@@ -11653,7 +11653,7 @@ test "codemode data helpers: a script shapes rows to a TOON table, with help and
         \\assert(#pick(xs, {"name"}).items == 3)
         \\return sort_by(map(xs, function(x, i)
         \\  return {n = i, tool = x.name, lines = count(x.code, "\n") + 1}
-        \\end), "lines", true)
+        \\end), "lines", "desc")
     , r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
@@ -11674,7 +11674,7 @@ test "codemode data helpers: a script shapes rows to a TOON table, with help and
     , r.result.text);
 
     try r.go(
-        \\assert(signature("filter"):find("filter(list, pred:table|function) -> list", 1, true))
+        \\assert(signature("filter"):find("filter(list, pred:table|string|function)", 1, true))
         \\assert(signature("pick"):find("pick(r, fields:string[], max?:integer (200))", 1, true))
         \\for _, name in ipairs({"map", "flat_map", "count", "uniq", "group_by", "sort_by",
         \\  "keys", "split"}) do

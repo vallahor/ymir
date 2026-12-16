@@ -551,9 +551,9 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
             "filter, map, flat_map, count, uniq, group_by, sort_by, keys, split.",
         .signature = "filter(list, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn) | " ++
             "count(text, pattern) | uniq(list, key?) | group_by(list, key) | " ++
-            "sort_by(list, key?, desc?) | keys(t) | split(text, sep?)",
+            "sort_by(list, key?, \"asc\"|\"desc\"?) | keys(t) | split(text, sep?)",
         .example = "local r = query{from=\"symbols\", path=\"src\"}; " ++
-            "return sort_by(filter(r.rows, {kind=\"function\"}), \"line\")",
+            "return sort_by(filter(r, {kind=\"function\"}), \"line\")",
         .tags = &.{
             "filter", "map",      "flat_map", "count", "uniq",  "group_by", "sort_by",
             "keys",   "split",    "data",     "rows",  "shape", "dedup",    "sort",
