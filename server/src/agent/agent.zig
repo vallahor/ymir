@@ -4930,21 +4930,30 @@ fn nested_approval(
 }
 
 /// The inline output budget inputs for the tools of a batch (`YMIR_BUDGET_POLICY` picks the
-/// policy). Read on job threads while the turn thread waits for the batch.
-fn budget_inputs(native: *Native) context_budget.BudgetInputs {
-    return .{
-        .context_window = native.config.window,
-        .fold_at = native.fold_at.load(.acquire),
-        .ctx_tokens = native.context_tokens,
-        .policy = native.config.budget_policy,
+/// policy). Null: `.tier` scopes nothing, so the tools keep their default caps. Read on job
+/// threads while the turn thread waits for the batch.
+fn budget_inputs(native: *Native) ?context_budget.BudgetInputs {
+    return switch (native.config.budget_policy) {
+        .tier => null,
+        .dynamic_headroom => .{
+            .context_window = native.config.window,
+            .fold_at = native.fold_at.load(.acquire),
+            .ctx_tokens = native.context_tokens,
+            .transport_max = 0,
+            .policy = .dynamic_headroom,
+        },
     };
 }
 /// Runs one admitted call; its start and its end show with the batch.
 fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
     if (native.stopped() and !streamed) return;
     // Tools read their inline caps from a thread-local scope: each job thread enters its own.
-    const guard = context_budget.WindowGuard.enter_with_budget(native.budget_inputs());
-    defer guard.exit();
+    const inputs = native.budget_inputs();
+    const guard: ?context_budget.WindowGuard = if (inputs) |scoped|
+        .enter_with_budget(scoped)
+    else
+        null;
+    defer if (guard) |scope| scope.exit();
     if (slot.allowed) {
         var call = slot.call;
         call.name = slot.route_name orelse call.name;
@@ -4952,6 +4961,7 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
         call.approval = .{ .context = native, .wait = nested_approval };
+        call.budget_inputs = inputs;
         if (slot.first and !streamed and native.config.descriptor.wire != .custom and
             std.mem.eql(u8, call.name, CODEMODE_NAME))
         {
@@ -4961,6 +4971,7 @@ fn run_one(native: *Native, slot: *Slot, streamed: bool) TurnError!void {
                 .args_json = call.args_json,
                 .rewind = native.rewind_tools(),
                 .approval = call.approval,
+                .budget_inputs = inputs,
             });
         }
         const arena = slot.arena.allocator();
@@ -5745,6 +5756,7 @@ const Collect = struct {
             .rewind = collect.native.rewind_tools(),
             .steered = &collect.native.steered,
             .approval = .{ .context = collect.native, .wait = nested_approval },
+            .budget_inputs = collect.native.budget_inputs(),
         };
     }
 

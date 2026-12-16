@@ -178,6 +178,8 @@ pub const Config = struct {
     /// The session's kept run (codemode Options.kept): the run thread only tests it for null;
     /// `finish` keeps the run there on the agent's thread.
     kept: ?*resume_module.Slot = null,
+    /// The inline output budget the run thread scopes (codemode Options.budget_inputs).
+    budget_inputs: ?codemode.BudgetInputs = null,
 };
 
 /// The JSON `{"code":"..."}` of a codemode call, decoded as its bytes arrive.
@@ -641,7 +643,14 @@ fn run_main(stream: *Stream) void {
         .outcome = stream.config.outcome,
         .bash_preferred = stream.config.bash_preferred,
         .kept = stream.config.kept,
+        .budget_inputs = stream.config.budget_inputs,
     };
+    // The run thread does not inherit the caller's thread-local budget scope.
+    const guard: ?codemode.WindowGuard = if (stream.config.budget_inputs) |inputs|
+        .enter_with_budget(inputs)
+    else
+        null;
+    defer if (guard) |scope| scope.exit();
     codemode.stream_run(
         stream.gpa,
         stream.run_memory.allocator(),

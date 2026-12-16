@@ -15,6 +15,7 @@ const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const catalog = @import("../harness/catalog.zig");
 const seam = @import("../runner/agent.zig");
+const context_budget = @import("../codemode/context_budget.zig");
 
 /// A call a script made (codemode), for the guide.
 pub const Nested = @import("../codemode/catalog.zig").Nested;
@@ -67,6 +68,9 @@ pub const Call = struct {
     /// The values known to be secret: a standalone JSON result is masked with them before
     /// its cut (`shaped`). Null: only the key shapes.
     secrets: ?*secret_mask.Known = null,
+    /// The inline output budget the call's run scopes on its own thread (a streamed run too).
+    /// Null: the caller's scope, or none.
+    budget_inputs: ?context_budget.BudgetInputs = null,
 };
 
 /// Sends a call's start to the client. False: it did not show.

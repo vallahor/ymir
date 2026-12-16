@@ -395,6 +395,9 @@ pub const Options = struct {
     mcp_call_budget_ms: u32 = 0,
     /// Active model context window in tokens (`0` inherits `WindowGuard` or default behavior).
     context_window: u64 = 0,
+    /// The inline output budget `run` scopes on its thread (`stream.zig` scopes it on the
+    /// run thread). Null: the caller's `WindowGuard`, or none.
+    budget_inputs: ?BudgetInputs = null,
     /// JSON text of the call's `params`: the script's global `params`, decoded before the
     /// script runs. "": no global.
     params: []const u8 = "",
@@ -1215,6 +1218,11 @@ pub fn run(
     script: []const u8,
     options: Options,
 ) Allocator.Error!Result {
+    const budget_guard: ?WindowGuard = if (options.budget_inputs) |inputs|
+        .enter_with_budget(inputs)
+    else
+        null;
+    defer if (budget_guard) |scope| scope.exit();
     if (script.len > SOURCE_MAX) {
         return refusal(
             arena,

@@ -2441,12 +2441,12 @@ const ModelConfig = struct {
 /// setting's `at`.
 const CTX_AT_ENV = "CTX_AT";
 
-/// The fold policy that `YMIR_FOLD_POLICY` names; null: not set or no policy.
 /// The budget policy that `YMIR_BUDGET_POLICY` names; null: not set or no policy.
 fn env_budget_policy(env: *const std.process.Environ.Map) ?codemode_run.BudgetPolicy {
     const text = env.get(codemode_run.context_budget.POLICY_ENV) orelse return null;
     return codemode_run.context_budget.parse_policy(text);
 }
+/// The fold policy that `YMIR_FOLD_POLICY` names; null: not set or no policy.
 fn env_fold_policy(env: *const std.process.Environ.Map) ?fold_module.FoldPolicy {
     const text = env.get(fold_module.POLICY_ENV) orelse return null;
     return fold_module.parse_policy(text);
