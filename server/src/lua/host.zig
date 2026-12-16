@@ -183,10 +183,10 @@ pub fn parts_hint(ev: *Eval, n: usize) Error![]const u8 {
 }
 
 /// A string as it is, nil as "nil", a text-like table by its text, a table with __tostring or
-/// __name as tostring gives it, a list of text-like tables or a named map with one or more of
-/// them as sections (show_sections), an array of like objects as a TOON table, else its JSON
-/// (show_cut when json.encode refuses a table). The text is in `buf`, a literal, the byte store,
-/// the run arena or `ev.json_buf`: use it before the next show.
+/// __name as tostring gives it, a list of text-like tables or a named map with one or more text
+/// or multiline string values as sections (show_sections), else TOON (`toon.show_value`) with
+/// JSON fallback (empty objects, or `show_cut` when json.encode refuses a table). The text is in
+/// `buf`, a literal, the byte store, the run arena or `ev.json_buf`: use it before the next show.
 pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const u8 {
     switch (v.kind) {
         .string => return value.as_str(&ev.o, v),
@@ -211,22 +211,15 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
     return show_encoded(ev, v);
 }
 
-/// A table with no text of its own: an array of like objects as a TOON table, else its JSON
-/// (show_cut when json.encode refuses it). The text is in the run arena or `ev.json_buf`.
+/// A table with no text of its own: TOON (`toon.show_value`), else its JSON (`show_cut` when
+/// json.encode refuses it, or empty `{}`). The text is in the run arena or `ev.json_buf`.
 fn show_encoded(ev: *Eval, v: Value) Error![]const u8 {
     assert(v.kind == .table);
     const s = json.encode(ev, &.{v}) catch |e| {
         if (e != error.LuaError or ev.unsupported) return e;
         return show_cut(ev, v);
     };
-    if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] != .object) {
-        const first = value.raw_get(&ev.o, v.u.t, value.int_value(1));
-        if (first.kind == .table and first.u.t != ev.json_null and
-            ev.o.tables.items(.meta)[@backingInt(first.u.t)] != .text)
-        {
-            if (try @import("toon.zig").show_table(ev, v.u.t)) |t| return t;
-        }
-    }
+    if (try @import("toon.zig").show_value(ev, v)) |t| return t;
     return s;
 }
 
@@ -242,18 +235,19 @@ const Section = struct {
     }
 };
 
-/// The display of a plain table that holds text-like tables (tool results), or null when `t`
-/// is not such a table. A list (keys 1..n) of text-like tables and strings gives the texts with
-/// an empty line between them. A map with string keys gives a `=== key ===` section per key, the
-/// keys in byte order: a text-like table by its text, a scalar as print shows it, and a plain
-/// table (a list of rows, a nested object) as show gives it with no sections of its own (a TOON
-/// table or its JSON), so `{hits = grep{...}, rows = {...}, total = 2}` needs no JSON escapes.
-/// Each needs one text-like table (docs/architecture/model-text.md: text, not JSON, for a model).
+/// The display of a plain table that holds text-like tables (tool results) or multiline strings,
+/// or null when `t` is not such a table. A list (keys 1..n) of text-like tables and strings gives
+/// the texts with an empty line between them. A map with string keys and at least one text-like
+/// table or multiline string gives a `=== key ===` section per key, the keys in byte order: a
+/// text-like table by its text, a scalar as print shows it, and a plain table as TOON (with no
+/// nested sections), so `{a = read{...}.text, rows = {...}, total = 2}` needs no JSON escapes
+/// (docs/architecture/model-text.md: text and TOON, not escaped JSON, for a model).
 fn show_sections(ev: *Eval, t: TableId) Error!?[]const u8 {
     if (ev.o.tables.items(.meta)[@backingInt(t)] != .none) return null;
     var sections: [SECTIONS_MAX]Section = undefined;
     var count: usize = 0;
     var texts: usize = 0;
+    var multiline: usize = 0;
     var named: usize = 0;
     // The values a list does not take: scalars that are not strings, and plain tables.
     var map_only: usize = 0;
@@ -268,7 +262,11 @@ fn show_sections(ev: *Eval, t: TableId) Error!?[]const u8 {
                     map_only += 1;
                 }
             },
-            .string => {},
+            .string => {
+                if (std.mem.findScalar(u8, value.as_str(&ev.o, entry.v), '\n') != null) {
+                    multiline += 1;
+                }
+            },
             .bool, .int, .float => map_only += 1,
             .nil, .function, .thread, .pending => return null,
         }
@@ -286,17 +284,17 @@ fn show_sections(ev: *Eval, t: TableId) Error!?[]const u8 {
         }
         count += 1;
     }
-    if (texts == 0) return null;
     const list = named == 0;
     if (!list and named != count) return null;
     if (list) {
-        if (map_only > 0) return null;
+        if (texts == 0 or map_only > 0) return null;
         for (0..count) |index| {
             const item = value.raw_get(&ev.o, t, value.int_value(@intCast(index + 1)));
             if (item.kind == .nil) return null;
             sections[index].v = item;
         }
     } else {
+        if (texts == 0 and multiline == 0) return null;
         std.mem.sort(Section, sections[0..count], {}, Section.before);
     }
     assert(count > 0);
@@ -356,6 +354,7 @@ fn show_cut(ev: *Eval, v: Value) Error![]const u8 {
         c.nodes = budget;
         const copy = try show_copy(ev, &c, v, 0);
         if (json.encode(ev, &.{copy})) |s| {
+            if (try @import("toon.zig").show_value(ev, copy)) |t| return t;
             return s;
         } else |e| {
             if (e != error.LuaError or ev.unsupported) return e;
@@ -518,7 +517,7 @@ test "show: a map of a tool result, a list of rows, an object and scalars shows 
     });
     try std.testing.expectEqualStrings(
         "=== hits ===\na.zig\n1\tconst a = \"x\";\n\n" ++
-            "=== info ===\n{\"name\":\"a\",\"tags\":[\"x\",\"y\"]}\n\n" ++
+            "=== info ===\nname: a\ntags[2]: x,y\n\n" ++
             "=== note ===\ntwo \"hits\"\n\n" ++
             "=== ok ===\ntrue\n\n" ++
             "=== ratio ===\n0.5\n\n" ++
@@ -527,17 +526,27 @@ test "show: a map of a tool result, a list of rows, an object and scalars shows 
         try show(&ev, map, &buf),
     );
 
-    // With no tool result the same values keep the JSON of a plain table.
+    // With no tool result or multiline string, the same values render as TOON.
     const plain = try test_object(&ev, &.{ .{ "info", info }, .{ "total", value.int_value(2) } });
     try std.testing.expectEqualStrings(
-        "{\"info\":{\"name\":\"a\",\"tags\":[\"x\",\"y\"]},\"total\":2}",
+        "info:\n  name: a\n  tags[2]: x,y\ntotal: 2",
         try show(&ev, plain, &buf),
     );
 
-    // A list takes text-like tables and strings only: with a list of rows it stays JSON.
+    // A map holding a multiline string renders raw sections with no JSON escapes.
+    const raw_map = try test_object(&ev, &.{
+        .{ "log", try value.str_copy(&ev.o, ev.arena, "line 1\n\"line 2\"") },
+        .{ "total", value.int_value(2) },
+    });
+    try std.testing.expectEqualStrings(
+        "=== log ===\nline 1\n\"line 2\"\n\n=== total ===\n2",
+        try show(&ev, raw_map, &buf),
+    );
+
+    // A list takes text-like tables and strings only: with a list of rows it falls through to TOON.
     const list = try test_list(&ev, &.{ hits, rows });
     const listed = try show(&ev, list, &buf);
-    try std.testing.expect(std.mem.startsWith(u8, listed, "[{"));
+    try std.testing.expect(std.mem.startsWith(u8, listed, "[2]:\n  - "));
 }
 
 test "show: a section does not make sections of a map inside it" {
@@ -559,7 +568,7 @@ test "show: a section does not make sections of a map inside it" {
         .{ "outer", try test_text_result(&ev, "outer text") },
     });
     const shown = try show(&ev, map, &buf);
-    try std.testing.expect(std.mem.startsWith(u8, shown, "=== inner ===\n{\"n\":1,\"r\":"));
+    try std.testing.expect(std.mem.startsWith(u8, shown, "=== inner ===\nn: 1\nr:"));
     try std.testing.expect(std.mem.endsWith(u8, shown, "\n\n=== outer ===\nouter text"));
     try std.testing.expect(std.mem.find(u8, shown, "=== r ===") == null);
 }

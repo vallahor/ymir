@@ -31,9 +31,10 @@ A tool result that a model reads is **fx2**: TOON 4.4 plus named conventions
 Two exceptions and two related rules:
 
 - **git log is plain TOON:** `commits[N]{hash,subject}:` (`codemode/git_report.zig:render`).
-- **Printed Lua values** (`text(v)`, `print`, the returned value) go through `lua/host.zig:show`. A uniform array of
-  flat objects becomes a TOON table (`lua/toon.zig:uniform_template`). Other tables become compact JSON with sorted
-  keys. A scalar prints as itself.
+- **Printed Lua values** (`text(v)`, `print`, the returned value) go through `lua/host.zig:show`. A named map holding
+  a tool result or multiline string renders as `=== key ===` raw sections (`lua/host.zig:show_sections`). Other plain
+  tables render as TOON 4.4 (`lua/toon.zig:show_value`, wrapping long primitive arrays and using optional-field tables
+  for row lists), falling back to compact JSON only for empty objects (`{}`). A scalar prints as itself.
 - **`{structured=true}` returns data, not text.** "The structured result of a call keeps every field; scripts read
   that, not this text" (`harness/model_text.zig`, file header). A script must read fields, not parse the text.
 

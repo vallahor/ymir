@@ -32,6 +32,20 @@ pub const Options = struct {
     indent: u8 = 2,
     delimiter: Delimiter = .comma,
     order: enum { encounter, sorted } = .sorted,
+    /// When non-zero, a primitive array whose inline length exceeds this limit (or whose string
+    /// items contain a line break) writes one `- item` line per item instead of one inline line.
+    wrap_array_bytes: u32 = 0,
+    /// When true, an array of flat-primitive objects with optional (missing) keys writes as a
+    /// TOON tabular array over the union of keys (`null` for missing cells) when the union is
+    /// small and at least one key is present on every row.
+    allow_optional_fields: bool = false,
+};
+
+/// Display options for `host.show`: TOON 4.4 with line wrapping on long primitive arrays and
+/// optional-field tabular layout for Lua row lists where `nil` omits keys.
+pub const SHOW_OPTIONS: Options = .{
+    .wrap_array_bytes = 120,
+    .allow_optional_fields = true,
 };
 
 const Place = enum { field, root, item };
@@ -62,13 +76,12 @@ pub fn encode(ev: *Eval, input: Value, options: Options) Error!?[]const u8 {
     return output.items;
 }
 
-/// The display uses TOON only for an array with a tabular header.
-pub fn show_table(ev: *Eval, table: TableId) Error!?[]const u8 {
-    if (kind(ev, value.table_value(table)) != .array) return null;
-    const template = uniform_template(ev, table) orelse return null;
-    var output: Out = .empty;
-    if (!try write_tabular(ev, &output, table, template, .{}, false, 1)) return null;
-    return output.items;
+/// Encodes a JSON-valid Lua table as TOON for model display (`host.show`), returning null when
+/// the result would be empty (e.g. an empty object `{}`) or exceeds the TOON depth limit.
+pub fn show_value(ev: *Eval, input: Value) Error!?[]const u8 {
+    const out = try encode(ev, input, SHOW_OPTIONS) orelse return null;
+    if (out.len == 0) return null;
+    return out;
 }
 
 const Fields = struct {
@@ -187,20 +200,27 @@ fn write_array(
         if (kind(ev, entry.v) != .primitive) break false;
     } else true;
     if (primitive) {
-        try bracket(ev, out, length, options, false);
-        try out.appendSlice(ev.arena, ": ");
-        var rows: json.Entries = .{};
-        var first = true;
-        while (rows.next(&ev.o, table)) |entry| {
-            if (!first) try out.append(ev.arena, options.delimiter.byte());
-            first = false;
-            if (!try write_value(ev, out, entry.v, options, false)) return false;
+        const inline_ok = options.wrap_array_bytes == 0 or
+            primitive_array_fits(ev, table, options.wrap_array_bytes);
+        if (inline_ok) {
+            try bracket(ev, out, length, options, false);
+            try out.appendSlice(ev.arena, ": ");
+            var rows: json.Entries = .{};
+            var first = true;
+            while (rows.next(&ev.o, table)) |entry| {
+                if (!first) try out.append(ev.arena, options.delimiter.byte());
+                first = false;
+                if (!try write_value(ev, out, entry.v, options, false)) return false;
+            }
+            return true;
         }
-        return true;
     }
     if (place != .item) {
         if (uniform_template(ev, table)) |template| {
             return write_tabular(ev, out, table, template, options, false, level);
+        }
+        if (options.allow_optional_fields) {
+            if (try write_optional_tabular(ev, out, table, length, options, level)) |ok| return ok;
         }
     }
     try bracket(ev, out, length, options, false);
@@ -243,6 +263,95 @@ fn write_item(ev: *Eval, out: *Out, item: Value, options: Options, level: u32) E
     }
 }
 
+/// True when a primitive array fits within `limit` bytes on one line with no embedded newlines.
+fn primitive_array_fits(ev: *const Eval, table: TableId, limit: u32) bool {
+    var total: usize = 0;
+    var entries: json.Entries = .{};
+    while (entries.next(&ev.o, table)) |entry| {
+        const added: usize = switch (entry.v.kind) {
+            .string => blk: {
+                const s = value.as_str(&ev.o, entry.v);
+                if (std.mem.findScalar(u8, s, '\n') != null) return false;
+                break :blk s.len + 2;
+            },
+            else => 8,
+        };
+        total += added;
+        if (total > limit) return false;
+    }
+    return true;
+}
+
+const OPTIONAL_COLUMNS_MAX: usize = 16;
+
+/// Writes a tabular TOON array for flat-primitive objects with optional (missing) keys when the
+/// union of keys fits `OPTIONAL_COLUMNS_MAX` and at least one key appears in every row. Returns
+/// null when the array does not match this shape so the caller falls back to `- item` lines.
+fn write_optional_tabular(
+    ev: *Eval,
+    out: *Out,
+    table: TableId,
+    length: u32,
+    options: Options,
+    level: u32,
+) Error!?bool {
+    if (length < 2) return null;
+    var cols: [OPTIONAL_COLUMNS_MAX]Value = undefined;
+    var hits: [OPTIONAL_COLUMNS_MAX]u32 = @splat(0);
+    var col_count: usize = 0;
+    var rows: json.Entries = .{};
+    while (rows.next(&ev.o, table)) |entry| {
+        if (kind(ev, entry.v) != .object) return null;
+        var row_fields: usize = 0;
+        var fields: json.Entries = .{};
+        while (fields.next(&ev.o, entry.v.u.t)) |field| {
+            if (kind(ev, field.v) != .primitive) return null;
+            row_fields += 1;
+            const name = value.as_str(&ev.o, field.k);
+            const found: ?usize = for (cols[0..col_count], 0..) |existing, i| {
+                if (std.mem.eql(u8, value.as_str(&ev.o, existing), name)) break i;
+            } else null;
+            if (found) |idx| {
+                hits[idx] += 1;
+            } else {
+                if (col_count == OPTIONAL_COLUMNS_MAX) return null;
+                cols[col_count] = field.k;
+                hits[col_count] = 1;
+                col_count += 1;
+            }
+        }
+        if (row_fields == 0) return null;
+    }
+    if (col_count == 0) return null;
+    var has_common = false;
+    for (hits[0..col_count]) |h| {
+        if (h == length) {
+            has_common = true;
+            break;
+        }
+    }
+    if (!has_common) return null;
+    if (options.order == .sorted) {
+        std.mem.sort(Value, cols[0..col_count], &ev.o, Fields.less);
+    }
+    try bracket(ev, out, length, options, false);
+    try out.append(ev.arena, '{');
+    for (cols[0..col_count], 0..) |col, idx| {
+        if (idx > 0) try out.append(ev.arena, options.delimiter.byte());
+        if (!try write_key(ev, out, value.as_str(&ev.o, col))) return false;
+    }
+    try out.appendSlice(ev.arena, "}:");
+    var emit_rows: json.Entries = .{};
+    while (emit_rows.next(&ev.o, table)) |entry| {
+        try start_line(ev, out, options, level);
+        for (cols[0..col_count], 0..) |col, idx| {
+            if (idx > 0) try out.append(ev.arena, options.delimiter.byte());
+            const cell = value.raw_get(&ev.o, entry.v.u.t, col);
+            if (!try write_value(ev, out, cell, options, false)) return false;
+        }
+    }
+    return true;
+}
 fn uniform_template(ev: *const Eval, table: TableId) ?TableId {
     var entries: json.Entries = .{};
     const first = entries.next(&ev.o, table) orelse return null;
@@ -526,7 +635,9 @@ test "an array of like objects shows as a TOON table" {
         \\[2]{n,p{x,y}}:
         \\  "-a",1,2
         \\  "",3,1e+30
-        \\[{"a":1},{"b":2}]
+        \\[2]:
+        \\  - a: 1
+        \\  - b: 2
         \\
     , out.written());
 }
@@ -595,16 +706,16 @@ test "a list of tool results shows their texts with no JSON escapes" {
         try host.show(&ev, value.table_value(list), &buf),
     );
 
-    // A list with a value that is not a text stays JSON.
+    // A list with a value that is not a text falls through to TOON list display.
     try value.raw_set(&ev.o, ev.arena, list, value.int_value(4), value.int_value(7));
     const mixed = try host.show(&ev, value.table_value(list), &buf);
-    try std.testing.expect(std.mem.startsWith(u8, mixed, "[{"));
+    try std.testing.expect(std.mem.startsWith(u8, mixed, "[4]:\n  - "));
 
-    // A list of strings only stays JSON.
+    // A short list of strings shows as a compact TOON array.
     const strings = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set(&ev.o, ev.arena, strings, value.int_value(1), items[1]);
     try std.testing.expectEqualStrings(
-        "[\"note\"]",
+        "[1]: note",
         try host.show(&ev, value.table_value(strings), &buf),
     );
 }
@@ -635,12 +746,12 @@ test "a named map of tool results shows sorted sections with no JSON escapes" {
     try value.raw_set_str(&ev.o, ev.arena, map, "plain", value.table_value(plain));
     try std.testing.expectEqualStrings(
         "=== count ===\n2\n\n=== files ===\na.zig\nb.zig\n\n=== ok ===\ntrue\n\n" ++
-            "=== plain ===\n{\"n\":1}\n\n=== status ===\n M \"a b\".zig\n?? c.zig",
+            "=== plain ===\nn: 1\n\n=== status ===\n M \"a b\".zig\n?? c.zig",
         try host.show(&ev, value.table_value(map), &buf),
     );
 }
 
-test "plain tables keep the TOON table and the compact JSON" {
+test "plain tables show as TOON, wrapping long arrays and aligning optional-field rows" {
     const engine = @import("engine.zig");
     const gpa = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -652,15 +763,34 @@ test "plain tables keep the TOON table and the compact JSON" {
         \\print({a = 1, b = {2, 3}, c = "x"})
         \\print({name = "a", ok = true})
         \\print({"a", "b"})
+        \\print({})
+        \\print({
+        \\  {path = "a.zig", line = 10, kind = "fn", symbol = "foo"},
+        \\  {path = "b.zig", line = 20},
+        \\})
+        \\print({
+        \\  string.rep("x", 70),
+        \\  string.rep("y", 70),
+        \\})
     ;
     _ = try engine.run_to(gpa, script, &out.writer, &console.writer);
     try std.testing.expectEqualStrings(
         \\[2]{n,name}:
         \\  1,a
         \\  2,b
-        \\{"a":1,"b":[2,3],"c":"x"}
-        \\{"name":"a","ok":true}
-        \\["a","b"]
+        \\a: 1
+        \\b[2]: 2,3
+        \\c: x
+        \\name: a
+        \\ok: true
+        \\[2]: a,b
+        \\{}
+        \\[2]{kind,line,path,symbol}:
+        \\  fn,10,a.zig,foo
+        \\  null,20,b.zig,null
+        \\[2]:
+        \\  - xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+        \\  - yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
         \\
     , out.written());
 }

@@ -935,7 +935,8 @@ test "data helpers: group_by with no key groups each item by its own value" {
     ,
         "7,7.5,false,md,true,zig\n" ++
             "3 1 7 7.5 true false\n" ++
-            "{\"md\":[\"md\"],\"zig\":[\"zig\",\"zig\"]}\n" ++
+            "md[1]: md\n" ++
+            "zig[2]: zig,zig\n" ++
             "0 0\n" ++
             "false [string \"codemode\"]:8: group_by: the group key of item 1 is a table; " ++
             "use a string or a number\n",
@@ -962,7 +963,11 @@ test "data helpers: uniq and group_by" {
         \\7,a,b
         \\1,3 1 5 nil
         \\3 2 5
-        \\{"1.5":[{"code":1.5}],"200":[{"code":200},{"code":200}]}
+        \\"1.5"[1]{code}:
+        \\  1.5
+        \\"200"[2]{code}:
+        \\  200
+        \\  200
         \\
     );
 }
