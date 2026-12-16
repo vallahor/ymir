@@ -2248,6 +2248,8 @@ const PlanArgs = struct {
     summary: []const u8 = "",
     steps: ?std.json.Value = null,
     plan: i64 = 0,
+    /// The same plan number as `plan`.
+    id: i64 = 0,
     step: ?u32 = null,
     state: []const u8 = "",
     brief: []const u8 = "",
@@ -2364,6 +2366,12 @@ fn plan(
             "plan{title=..., steps={...}}, plan{step=N, state?, brief?}, or plan{}",
             err,
         );
+    // query{from="plans"} names the plan number id, so id= is the same field as plan=.
+    if (args.plan != 0 and args.id != 0 and args.plan != args.id) return .{
+        .text = "plan: pass either plan= or id=, not two different numbers",
+        .failed = true,
+    };
+    const target_plan = if (args.plan != 0) args.plan else args.id;
     const PlanAction = enum { create, step, entry, decide, show, list, drop, continuation };
     const parsed_action = std.meta.stringToEnum(PlanAction, args.action);
     const has_create = args.title != null or args.steps != null or parsed_action == .create;
@@ -2385,8 +2393,8 @@ fn plan(
             .create, .entry, .decide, .list, .drop, .continuation => true,
         } else true;
         if (passthrough) {
-            if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
-            coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
+            if (try coordination.missing_plan(arena, target_plan)) |refusal| return refusal;
+            coordination.use_plan(target_plan) catch |err| return failed(arena, "plan", err);
             const result = try coordination.coordinator.call(arena, .plan, args_json);
             if (result.failed) return result;
             return with_text(arena, result, .{ .text = .{ .text = result.text } });
@@ -2406,8 +2414,8 @@ fn plan(
             .unknown => return .{ .text = tool_prompts.PLAN_STATE_ERROR, .failed = true },
         };
     }
-    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
-    coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
+    if (try coordination.missing_plan(arena, target_plan)) |refusal| return refusal;
+    coordination.use_plan(target_plan) catch |err| return failed(arena, "plan", err);
     const id = coordination.coordinator.caller.plan;
     if (has_step) {
         if (id == 0) return NO_OPEN_PLAN;
@@ -2439,7 +2447,7 @@ fn plan(
     const result = if (id == 0)
         catalog_module.Result{ .text = "This project has no open plan." }
     else
-        try coordination.forward(arena, .{ .plan_show = .{ .plan = args.plan } });
+        try coordination.forward(arena, .{ .plan_show = .{ .plan = target_plan } });
     if (result.failed) return result;
     return with_text(arena, result, .{ .text = .{ .text = result.text } });
 }
@@ -29451,6 +29459,70 @@ test "runner coordination: plan takes the in_progress alias and names the step f
         "return select(2, pcall(plan, {step=1, state='doing'}))",
         tool_prompts.PLAN_STATE_ERROR,
     );
+}
+
+test "runner coordination: plan takes id as the plan number and refuses two different numbers" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = "/p",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    const db = coordination.planner_db;
+    const steps = [_]planner.StepIn{ .{ .title = "a" }, .{ .title = "b" }, .{ .title = "c" } };
+    const caller = &coordination.coordinator.caller;
+    const first = (try planner.create(db, "/p", "s_1", "First", "", &steps, clock.wall)).ok;
+    try testing.expectEqual(1, first);
+    // Work on the first plan keeps it open when the session makes the second.
+    caller.plan = first;
+    const started = try coordination.plan(arena, "{\"step\":1,\"state\":\"done\"}");
+    try testing.expect(!started.failed);
+    const second = (try planner.create(db, "/p", "s_1", "Second", "", &steps, clock.wall)).ok;
+    try testing.expectEqual(2, second);
+    // The current plan is the second: only id= names the first.
+    caller.plan = second;
+    const closed = try coordination.plan(arena, "{\"id\":1,\"step\":2,\"state\":\"done\"}");
+    try testing.expect(!closed.failed);
+    try testing.expectEqual(first, caller.plan);
+    const one = (try planner.load(db, arena, first)) orelse return error.TestNoPlan;
+    try testing.expectEqual(planner.StepState.done, one.steps[1].state);
+    const two = (try planner.load(db, arena, second)) orelse return error.TestNoPlan;
+    try testing.expectEqual(planner.StepState.todo, two.steps[1].state);
+    caller.plan = second;
+    const shown = try coordination.plan(arena, "{\"action\":\"show\",\"id\":1}");
+    try testing.expect(!shown.failed);
+    try testing.expect(std.mem.find(u8, shown.text, "First") != null);
+    // A missing plan by id= and two different numbers keep the current plan.
+    caller.plan = second;
+    const missing = try coordination.plan(arena, "{\"action\":\"drop\",\"id\":9}");
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("plan: no plan P9.", missing.text);
+    try testing.expectEqual(second, caller.plan);
+    const clash = try coordination.plan(
+        arena,
+        "{\"plan\":1,\"id\":2,\"step\":3,\"state\":\"done\"}",
+    );
+    try testing.expect(clash.failed);
+    try testing.expectEqualStrings(
+        "plan: pass either plan= or id=, not two different numbers",
+        clash.text,
+    );
+    try testing.expectEqual(second, caller.plan);
+    const kept = (try planner.load(db, arena, first)) orelse return error.TestNoPlan;
+    try testing.expect(kept.steps[2].state != .done);
+    // The same number in both fields is no conflict.
+    const same = try coordination.plan(
+        arena,
+        "{\"plan\":1,\"id\":1,\"step\":3,\"state\":\"done\"}",
+    );
+    try testing.expect(!same.failed);
 }
 
 test "runner coordination: a filed handoff keeps the whole summary and body in the db" {

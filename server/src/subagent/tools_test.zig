@@ -1344,7 +1344,7 @@ test "subagents tools: claim, decisions and plan carry the reference schema byte
     }
 }
 
-const REFERENCE_PLAN_LEN: usize = 2179;
+const REFERENCE_PLAN_LEN: usize = 2234;
 const REFERENCE_PLAN_END = "scription\":\"show step=N: entries after this id (next: N)\"}}}";
 
 test "subagents tools: plan entry says what it saved and refuses with the reason" {
@@ -1808,6 +1808,29 @@ test "subagents tools: plan payload refusal texts" {
             "{\"action\":\"step\",\"plan\":-1,\"step\":1}",
             "plan: plan must be a positive integer",
         },
+        .{ "{\"action\":\"show\",\"id\":-1}", "plan: id must be a positive integer" },
+        .{ "{\"action\":\"show\",\"id\":0}", "plan: id must be a positive integer" },
+        .{
+            "{\"action\":\"step\",\"id\":0,\"step\":1,\"state\":\"done\"}",
+            "plan: id must be a positive integer",
+        },
+        .{ "{\"action\":\"drop\",\"id\":-2}", "plan: id must be a positive integer" },
+        .{
+            "{\"action\":\"show\",\"plan\":1,\"id\":2}",
+            "plan: pass either plan= or id=, not two different numbers",
+        },
+        .{
+            "{\"action\":\"step\",\"plan\":1,\"id\":2,\"step\":1,\"state\":\"done\"}",
+            "plan: pass either plan= or id=, not two different numbers",
+        },
+        .{
+            "{\"action\":\"create\",\"title\":\"I\",\"id\":3}",
+            "plan: create does not accept id; fields: action title summary steps",
+        },
+        .{
+            "{\"action\":\"list\",\"id\":1}",
+            "plan: list accepts only action; one plan: plan action=show plan=N",
+        },
         .{ "[]", "plan: arguments must be an object." },
     };
     for (cases) |case| {
@@ -1815,6 +1838,38 @@ test "subagents tools: plan payload refusal texts" {
         try testing.expect(result.failed);
         try testing.expectEqualStrings(case[1], result.text);
     }
+}
+
+test "subagents tools: plan payload takes id where an action takes plan" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const plan_id = try rig.seed_plan("Ship", &.{ .{ .title = "build" }, .{ .title = "docs" } });
+    try testing.expectEqual(1, plan_id);
+    // No current plan: only id= names the plan.
+    rig.coordinator.caller.plan = 0;
+    const shown = try rig.coordinator.call(arena, .plan, "{\"action\":\"show\",\"id\":1}");
+    try testing.expect(!shown.failed);
+    try testing.expect(std.mem.find(u8, shown.text, "Ship") != null);
+    const closed = try rig.coordinator.call(
+        arena,
+        .plan,
+        "{\"action\":\"step\",\"id\":1,\"step\":1,\"state\":\"done\"}",
+    );
+    try testing.expect(!closed.failed);
+    const loaded = (try planner.load(rig.planner_db, arena, plan_id)) orelse
+        return error.TestNoPlan;
+    try testing.expectEqual(planner.StepState.done, loaded.steps[0].state);
+    // The same number in both fields is no conflict.
+    const same = try rig.coordinator.call(
+        arena,
+        .plan,
+        "{\"action\":\"show\",\"plan\":1,\"id\":1}",
+    );
+    try testing.expect(!same.failed);
+    const dropped = try rig.coordinator.call(arena, .plan, "{\"action\":\"drop\",\"id\":1}");
+    try testing.expect(!dropped.failed);
 }
 
 test "subagents tools: msg to an ended child resumes it; to a running one it is mail" {
