@@ -26,6 +26,13 @@ use crate::types::{
     RespondParams, SessionParams, SettingKey, SettingsWriteParams, SkillInfo, SnapshotMode,
     SubscribeParams, SubscribeResult, TurnMode, TurnStartParams, WriteScope,
 };
+use crate::types::{
+    FsReadParams, FsReadResult, HostParams, LineRange, PluginAction, PluginInfo, PluginScope,
+    PluginSetParams, PluginsResult, ProvidersResult, SettingValue, SettingsReadParams,
+    SettingsReadResult, UsageScope, UsageSummaryParams, UsageSummaryResult, UsageWindow,
+    VcsDiffParams, VcsDiffResult,
+};
+use crate::usage::Query as UsageQuery;
 
 pub const CLIENT_NAME: &str = "ymir-gui-rs";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -55,8 +62,47 @@ enum Pending {
     Files {
         query: String,
     },
+    FileText {
+        path: String,
+    },
+    Diff,
+    Settings,
+    Providers,
+    Plugins,
+    Usage,
     /// A reply with no state to read (`turn/interrupt`, `session/unsubscribe`, `settings/write`).
     Ack(Method),
+}
+
+/// The lines one `fs/read` asks for.
+pub const FILE_LINES_MAX: i64 = 4000;
+/// The bytes of a line one `fs/read` keeps.
+pub const LINE_BYTES_MAX: i64 = 2000;
+/// The local time's offset the host clamps to, in minutes.
+const TZ_OFFSET_MAX: i32 = 840;
+
+/// What the pages read from the host: the open file, the diff, the settings, the providers,
+/// the plugins and the usage summary. `None`: not loaded yet.
+#[derive(Clone, Debug, Default)]
+pub struct Panels {
+    /// The open file and its `fs/read`.
+    pub file: Option<(String, FsReadResult)>,
+    pub diff: Option<VcsDiffResult>,
+    pub settings: Option<Vec<SettingValue>>,
+    pub providers: Option<ProvidersResult>,
+    pub plugins: Option<Vec<PluginInfo>>,
+    pub usage: Option<UsageSummaryResult>,
+}
+
+impl Panels {
+    /// The value in force of the setting `key`.
+    pub fn setting(&self, key: &str) -> Option<&Value> {
+        self.settings
+            .as_ref()?
+            .iter()
+            .find(|s| s.key == key)
+            .map(|s| &s.value)
+    }
 }
 
 /// What the composer does after a reply.
@@ -118,6 +164,7 @@ pub struct Client<T: Transport> {
     /// The notes of replies for sessions not shown, kept until the composer shows each one.
     parked_notes: HashMap<String, Vec<ComposerNote>>,
     catalog: Catalog,
+    panels: Panels,
     stop: StopGuard,
 }
 
@@ -140,6 +187,7 @@ impl<T: Transport> Client<T> {
             parked: HashMap::new(),
             parked_notes: HashMap::new(),
             catalog: Catalog::default(),
+            panels: Panels::default(),
             stop: StopGuard::default(),
         }
     }
@@ -231,6 +279,15 @@ impl<T: Transport> Client<T> {
     /// The catalog, for a scene or a test that fills it without a host.
     pub fn catalog_mut(&mut self) -> &mut Catalog {
         &mut self.catalog
+    }
+
+    pub fn panels(&self) -> &Panels {
+        &self.panels
+    }
+
+    /// The panels, for a scene or a test that fills them without a host.
+    pub fn panels_mut(&mut self) -> &mut Panels {
+        &mut self.panels
     }
 
     /// The notes that came for `session` while another one was shown, in order; the composer
@@ -331,6 +388,135 @@ impl<T: Transport> Client<T> {
             value: Value::String(value.to_owned()),
         };
         self.request_or_note(Method::SettingsWrite, &params);
+    }
+
+    /// `settings/write` of `key` in `scope`; the value in force changes at once, and a
+    /// `settings/read` follows to load the host's chain.
+    pub fn write_setting_in(&mut self, scope: WriteScope, key: &str, value: Value) {
+        let params = SettingsWriteParams {
+            session: self.selected().unwrap_or_default().to_owned(),
+            scope,
+            key: key.to_owned(),
+            value: value.clone(),
+        };
+        self.request_or_note(Method::SettingsWrite, &params);
+        let settings = self.panels.settings.get_or_insert_with(Vec::new);
+        match settings.iter_mut().find(|s| s.key == key) {
+            Some(setting) => setting.value = value,
+            None => settings.push(SettingValue {
+                scope: None,
+                key: key.to_owned(),
+                value,
+                chain: Vec::new(),
+            }),
+        }
+        self.load_settings();
+    }
+
+    /// `fs/read` of a project path of the selected session, with its code spans.
+    pub fn read_file(&mut self, path: &str) {
+        let Some(session) = self.selected().map(str::to_owned) else {
+            return;
+        };
+        let params = FsReadParams {
+            session,
+            path: path.to_owned(),
+            line_range: Some(LineRange {
+                start: 1,
+                end: FILE_LINES_MAX,
+                max_line_bytes: LINE_BYTES_MAX,
+            }),
+        };
+        self.load(
+            Method::FsRead,
+            &params,
+            Pending::FileText {
+                path: path.to_owned(),
+            },
+        );
+    }
+
+    /// `vcs/diff` of the selected session's uncommitted changes.
+    pub fn load_diff(&mut self) {
+        let Some(session) = self.selected().map(str::to_owned) else {
+            return;
+        };
+        let params = VcsDiffParams {
+            session,
+            path: None,
+            against: Some("HEAD".into()),
+        };
+        self.load(Method::VcsDiff, &params, Pending::Diff);
+    }
+
+    /// `settings/read` of every key.
+    pub fn load_settings(&mut self) {
+        let params = SettingsReadParams {
+            session: self.selected().unwrap_or_default().to_owned(),
+            keys: Vec::new(),
+        };
+        self.load(Method::SettingsRead, &params, Pending::Settings);
+    }
+
+    fn host_params(&self) -> HostParams {
+        HostParams {
+            session: self.selected().unwrap_or_default().to_owned(),
+            root: self.root.clone(),
+        }
+    }
+
+    pub fn load_providers(&mut self) {
+        let params = self.host_params();
+        self.load(Method::ProvidersList, &params, Pending::Providers);
+    }
+
+    pub fn load_plugins(&mut self) {
+        let params = self.host_params();
+        self.load(Method::PluginInspect, &params, Pending::Plugins);
+    }
+
+    /// `x-ymir/plugin/set`; the reply gives the plugins again.
+    pub fn set_plugin(&mut self, action: PluginAction, plugin: &str, scope: PluginScope) {
+        let HostParams { session, root } = self.host_params();
+        let params = PluginSetParams {
+            session,
+            action,
+            plugin: plugin.to_owned(),
+            root,
+            scope,
+        };
+        self.load(Method::PluginSet, &params, Pending::Plugins);
+    }
+
+    /// `x-ymir/usage.summary` of `query`, at the local offset `tz_offset_min`; a session's
+    /// summary covers all its time.
+    pub fn load_usage(&mut self, query: UsageQuery, tz_offset_min: i32) {
+        let session = self.selected().unwrap_or_default().to_owned();
+        let session_scope = query.scope == UsageScope::Session;
+        let params = UsageSummaryParams {
+            session_id: session_scope.then(|| session.clone()),
+            session,
+            scope: query.scope,
+            include_subagents: true,
+            window: if session_scope {
+                UsageWindow::All
+            } else {
+                query.window
+            },
+            group_by: query.group_by,
+            tz_offset_min: tz_offset_min.clamp(-TZ_OFFSET_MAX, TZ_OFFSET_MAX),
+        };
+        self.load(Method::UsageSummary, &params, Pending::Usage);
+    }
+
+    /// Sends a request whose reply loads a panel; a failed send is kept in `error`.
+    fn load(&mut self, method: Method, params: &impl Serialize, pending: Pending) {
+        let result = if self.ready {
+            self.send(method, params, pending)
+        } else {
+            Err(TransportError::NotConnected)
+        };
+        self.note(&result);
     }
 
     /// Sends the queue's call; one that may have reached the host becomes its hold.
@@ -724,6 +910,43 @@ impl<T: Transport> Client<T> {
                 }
                 true
             }
+            Pending::FileText { ref path } => {
+                let path = path.clone();
+                if let Some(result) = self.decode::<FsReadResult>(&pending, value) {
+                    self.panels.file = Some((path, result));
+                }
+                true
+            }
+            Pending::Diff => {
+                if let Some(result) = self.decode::<VcsDiffResult>(&pending, value) {
+                    self.panels.diff = Some(result);
+                }
+                true
+            }
+            Pending::Settings => {
+                if let Some(result) = self.decode::<SettingsReadResult>(&pending, value) {
+                    self.panels.settings = Some(result.settings);
+                }
+                true
+            }
+            Pending::Providers => {
+                if let Some(result) = self.decode::<ProvidersResult>(&pending, value) {
+                    self.panels.providers = Some(result);
+                }
+                true
+            }
+            Pending::Plugins => {
+                if let Some(result) = self.decode::<PluginsResult>(&pending, value) {
+                    self.panels.plugins = Some(result.value.plugins);
+                }
+                true
+            }
+            Pending::Usage => {
+                if let Some(result) = self.decode::<UsageSummaryResult>(&pending, value) {
+                    self.panels.usage = Some(result);
+                }
+                true
+            }
             Pending::Ack(_) => false,
         }
     }
@@ -912,6 +1135,12 @@ fn pending_name(pending: &Pending) -> &'static str {
         Pending::Commands => Method::CommandsList.as_str(),
         Pending::Models => Method::ModelList.as_str(),
         Pending::Files { .. } => Method::FilesFind.as_str(),
+        Pending::FileText { .. } => Method::FsRead.as_str(),
+        Pending::Diff => Method::VcsDiff.as_str(),
+        Pending::Settings => Method::SettingsRead.as_str(),
+        Pending::Providers => Method::ProvidersList.as_str(),
+        Pending::Plugins => Method::PluginInspect.as_str(),
+        Pending::Usage => Method::UsageSummary.as_str(),
         Pending::Queue { method, .. } | Pending::Ack(method) => method.as_str(),
     }
 }

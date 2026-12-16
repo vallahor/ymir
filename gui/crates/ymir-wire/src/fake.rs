@@ -19,6 +19,10 @@ use crate::types::{
     QueueCancelParams, QueueEntry, Request as WireRequest, SearchBackend, ServerMethod, Session,
     SessionParams, Snapshot, SubscribeParams, SubscribeResult, TurnMode, TurnStartParams,
 };
+use crate::types::{
+    PluginAction, PluginInfo, PluginSetParams, ProvidersResult, SettingValue, SettingsWriteParams,
+    UsageSummaryResult,
+};
 
 #[derive(Debug, Default)]
 pub struct FakeHost {
@@ -31,6 +35,16 @@ pub struct FakeHost {
     models: Vec<ModelInfo>,
     /// The project's paths `x-ymir/files/find` searches.
     files: Vec<String>,
+    /// The texts `fs/read` gives, by path.
+    texts: HashMap<String, String>,
+    /// The patch `vcs/diff` gives.
+    diff: String,
+    /// The settings in force `settings/read` gives; `settings/write` changes them.
+    settings: Vec<SettingValue>,
+    providers: ProvidersResult,
+    /// The plugins `x-ymir/plugin/inspect` gives; `x-ymir/plugin/set` changes them.
+    plugins: Vec<PluginInfo>,
+    usage: UsageSummaryResult,
     /// The seq of the last queue change.
     seq: i64,
     /// The sessions whose turn runs, as the events pushed so far tell.
@@ -83,6 +97,38 @@ impl FakeHost {
     pub fn set_files(&mut self, files: Vec<String>) {
         self.files = files;
     }
+    /// The text `fs/read` gives for `path`.
+    pub fn set_text(&mut self, path: &str, text: &str) {
+        self.texts.insert(path.to_owned(), text.to_owned());
+    }
+
+    /// The patch `vcs/diff` gives.
+    pub fn set_diff(&mut self, diff: &str) {
+        self.diff = diff.to_owned();
+    }
+
+    /// The settings `settings/read` gives.
+    pub fn set_settings(&mut self, settings: Vec<SettingValue>) {
+        self.settings = settings;
+    }
+
+    /// The settings in force, as the writes so far left them.
+    pub fn settings(&self) -> &[SettingValue] {
+        &self.settings
+    }
+
+    pub fn set_providers(&mut self, providers: ProvidersResult) {
+        self.providers = providers;
+    }
+
+    pub fn set_plugins(&mut self, plugins: Vec<PluginInfo>) {
+        self.plugins = plugins;
+    }
+
+    pub fn set_usage(&mut self, usage: UsageSummaryResult) {
+        self.usage = usage;
+    }
+
     /// Opens `request` in the snapshot of its session, without sending it.
     pub fn open_request(&mut self, request: &WireRequest) {
         let open = self.requests.entry(request.session.clone()).or_default();
@@ -246,9 +292,59 @@ impl FakeHost {
                 let backend = SearchBackend::Builtin;
                 encode_result(&id, &json!({ "paths": paths, "backend": backend }))?
             }
-            Method::TurnInterrupt | Method::SessionUnsubscribe | Method::SettingsWrite => {
+            Method::SettingsWrite => {
+                if let Ok(params) =
+                    serde_json::from_value::<SettingsWriteParams>(request.params.clone())
+                {
+                    match self.settings.iter_mut().find(|s| s.key == params.key) {
+                        Some(setting) => setting.value = params.value,
+                        None => self.settings.push(SettingValue {
+                            scope: None,
+                            key: params.key,
+                            value: params.value,
+                            chain: Vec::new(),
+                        }),
+                    }
+                }
                 encode_result(&id, &json!({}))?
             }
+            Method::TurnInterrupt | Method::SessionUnsubscribe => encode_result(&id, &json!({}))?,
+            Method::FsRead => {
+                let path = request
+                    .params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match self.texts.get(path) {
+                    Some(text) => encode_result(&id, &json!({ "text": text, "size": text.len() }))?,
+                    None => encode_error(
+                        &id,
+                        &rpc_error(-32602, "no such file".into(), ErrorKind::NotFound),
+                    )?,
+                }
+            }
+            Method::VcsDiff => encode_result(&id, &json!({ "diff": self.diff }))?,
+            Method::SettingsRead => encode_result(&id, &json!({ "settings": self.settings }))?,
+            Method::ProvidersList => encode_result(&id, &json!(self.providers))?,
+            Method::PluginInspect => {
+                encode_result(&id, &json!({ "value": { "plugins": self.plugins } }))?
+            }
+            Method::PluginSet => {
+                if let Ok(params) =
+                    serde_json::from_value::<PluginSetParams>(request.params.clone())
+                    && let Some(plugin) = self.plugins.iter_mut().find(|p| p.id == params.plugin)
+                {
+                    match params.action {
+                        PluginAction::Enable => plugin.enabled = true,
+                        PluginAction::Disable => plugin.enabled = false,
+                        PluginAction::Trust => plugin.trusted = true,
+                        PluginAction::Install => {}
+                    }
+                    plugin.active = plugin.trusted && plugin.enabled;
+                }
+                encode_result(&id, &json!({ "value": { "plugins": self.plugins } }))?
+            }
+            Method::UsageSummary => encode_result(&id, &json!(self.usage))?,
             Method::RequestRespond => {
                 let answered = request.params.get("request").and_then(Value::as_str);
                 for open in self.requests.values_mut() {

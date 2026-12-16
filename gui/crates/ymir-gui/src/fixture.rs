@@ -3,10 +3,14 @@
 
 use rune::Pixels;
 use serde_json::{Value, json};
-use ymir_wire::client::Catalog;
+use ymir_wire::client::{Catalog, Panels};
 use ymir_wire::fixtures::{item, request, session, tool_call};
 use ymir_wire::queue::Queue;
-use ymir_wire::types::{CommandInfo, ModelInfo, QueueEntry, Request, SkillInfo, TurnMode};
+use ymir_wire::types::{
+    CommandInfo, FsReadResult, KeySource, ModelInfo, PluginInfo, ProviderInfo, ProvidersResult,
+    QueueEntry, Request, SettingValue, SkillInfo, TurnMode, UsageBreakdownRow, UsageCostTotals,
+    UsageDailyPoint, UsageSummaryResult, UsageTokenTotals, VcsDiffResult,
+};
 use ymir_wire::{
     Item, ItemKind, ItemStatus, RequestKind, Session, SessionStatus, Snapshot, Turn, TurnStatus,
 };
@@ -111,6 +115,116 @@ pub fn catalog(catalog: &mut Catalog) {
 /// The project paths `x-ymir/files/find` gives for `sr`.
 pub fn files() -> Vec<String> {
     vec!["src/lib.rs".into(), "src/composer/mod.rs".into()]
+}
+
+/// The text `fs/read` gives for `src/lib.rs`.
+pub const LIB_RS: &str = "//! The timeline.\n\npub struct Timeline {\n    rows: Vec<Row>,\n}\n";
+
+/// The settings in force the settings scene and tests start from.
+pub fn settings() -> Vec<SettingValue> {
+    [
+        ("model", json!("anthropic/claude-sonnet")),
+        ("theme", json!("catppuccin_mocha")),
+        ("sandbox", json!("on")),
+        ("sandbox_level", json!("guarded")),
+        ("sandbox_net", json!("off")),
+    ]
+    .into_iter()
+    .map(|(key, value)| SettingValue {
+        scope: None,
+        key: key.into(),
+        value,
+        chain: Vec::new(),
+    })
+    .collect()
+}
+
+pub fn providers() -> ProvidersResult {
+    let provider = |id: &str, name: &str, key: KeySource| ProviderInfo {
+        id: id.into(),
+        name: name.into(),
+        key_env: format!("{}_API_KEY", id.to_uppercase()),
+        key,
+        sign_in: false,
+    };
+    ProvidersResult {
+        providers: vec![
+            provider("anthropic", "Anthropic", KeySource::Shell),
+            provider("openai", "OpenAI", KeySource::None),
+        ],
+        env_file: String::new(),
+        message: String::new(),
+    }
+}
+
+pub fn plugins() -> Vec<PluginInfo> {
+    vec![PluginInfo {
+        id: "lint".into(),
+        version: "1.0.0".into(),
+        trusted: true,
+        enabled: false,
+        active: false,
+        error: String::new(),
+    }]
+}
+
+/// A month of usage over two providers.
+pub fn usage() -> UsageSummaryResult {
+    let row = |label: &str, provider: &str, cost: f64, tokens: u64| UsageBreakdownRow {
+        key: label.into(),
+        label: label.into(),
+        provider: provider.into(),
+        totals: UsageTokenTotals {
+            total_tokens: tokens,
+            ..UsageTokenTotals::default()
+        },
+        cost: UsageCostTotals { total: cost },
+        sessions_count: 2,
+    };
+    let point = |day: &str, provider: &str, cost: f64| UsageDailyPoint {
+        day_ymd: day.into(),
+        provider: provider.into(),
+        total_tokens: 1000,
+        cost_usd: cost,
+    };
+    UsageSummaryResult {
+        totals: UsageTokenTotals {
+            total_tokens: 15_000,
+            sessions_count: 3,
+            ..UsageTokenTotals::default()
+        },
+        cost: UsageCostTotals { total: 4.5 },
+        daily: vec![
+            point("2026-12-14", "anthropic", 1.5),
+            point("2026-12-15", "anthropic", 2.0),
+            point("2026-12-15", "openai", 1.0),
+        ],
+        rows: vec![
+            row("claude-sonnet", "anthropic", 3.5, 12_000),
+            row("gpt-5", "openai", 1.0, 3_000),
+        ],
+        providers: vec!["anthropic".into(), "openai".into()],
+    }
+}
+
+/// Every page's data, as the host gives it.
+pub fn panels(panels: &mut Panels) {
+    panels.file = Some((
+        "src/lib.rs".into(),
+        FsReadResult {
+            text: Some(LIB_RS.into()),
+            size: 72,
+            ..FsReadResult::default()
+        },
+    ));
+    panels.diff = Some(VcsDiffResult {
+        diff: PATCH.into(),
+        ..VcsDiffResult::default()
+    });
+    panels.settings = Some(settings());
+    panels.providers = Some(providers());
+    panels.plugins = Some(plugins());
+    panels.usage = Some(usage());
 }
 
 /// A small gradient for an attached image.

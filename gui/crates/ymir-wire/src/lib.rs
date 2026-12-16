@@ -10,12 +10,16 @@ pub mod fake;
 pub mod fixtures;
 pub mod jsonrpc;
 pub mod mention;
+pub mod palette;
 pub mod queue;
+pub mod rank;
 pub mod sessions;
+pub mod settings;
 pub mod socket;
 pub mod timeline;
 pub mod transport;
 pub mod types;
+pub mod usage;
 
 pub use client::Client;
 pub use fake::FakeHost;

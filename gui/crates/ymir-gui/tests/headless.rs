@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use rune::memo::MemoVerifyMode;
-use rune::{Env, Key, KeyEvent, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 use ymir_gui::{
     Appearance, SIZE, State, app_with, cards, fixture, scene_light, scene_sessions, theme,
@@ -782,4 +782,178 @@ fn every_card_scene_draws_with_unique_keys() {
         assert!(by_key(&rt.accessibility_json(), "timeline").is_some());
         assert_clean(&rt);
     }
+}
+
+/// A host with every page's data, `s1` selected and its snapshot loaded.
+fn pages_host() -> State<FakeHost> {
+    let mut host = FakeHost::new(fixture::sessions());
+    host.set_items(fixture::SESSION, fixture::finished_turn().items);
+    host.set_files(vec!["README.md".into(), "src/lib.rs".into()]);
+    host.set_text("README.md", "# Ymir\n");
+    host.set_diff(fixture::PATCH);
+    host.set_settings(fixture::settings());
+    host.set_providers(fixture::providers());
+    host.set_plugins(fixture::plugins());
+    host.set_usage(fixture::usage());
+    State::new(Client::new(host, Some("/project".into())))
+}
+
+fn select_s1(rt: &mut Gui) {
+    for _ in 0..3 {
+        pump(rt);
+    }
+    rt.click("session-s1");
+    rt.frame(DT);
+    pump(rt);
+}
+
+fn chord(text: &str, shift: bool) -> KeyEvent {
+    KeyEvent {
+        key: Key::Text(text.into()),
+        mods: Mods {
+            cmd: true,
+            shift,
+            ..Mods::default()
+        },
+    }
+}
+
+fn by_role_name<'a>(tree: &'a Value, role: &str, label: &str) -> Option<&'a Value> {
+    find_node(tree, &|n| {
+        n.get("role").and_then(Value::as_str) == Some(role)
+            && n.get("name").and_then(Value::as_str) == Some(label)
+    })
+}
+
+fn named<'a>(tree: &'a Value, label: &str) -> Option<&'a Value> {
+    find_node(tree, &|n| {
+        n.get("name").and_then(Value::as_str) == Some(label)
+    })
+}
+
+#[test]
+fn the_palette_opens_and_runs_a_command() {
+    let mut rt = runtime(pages_host, |_| {});
+    select_s1(&mut rt);
+    rt.key(chord("p", true));
+    rt.frame(DT);
+    let tree = rt.accessibility_json();
+    assert!(by_role_name(&tree, "dialog", "Command palette").is_some());
+    assert!(by_key(&tree, "palette-usage").is_some());
+    type_text(&mut rt, "usage");
+    let tree = rt.accessibility_json();
+    assert!(
+        by_key(&tree, "palette-settings").is_none(),
+        "the filter keeps Usage alone"
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(DT);
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "palette").is_none());
+    assert!(by_key(&tree, "page-usage").is_some());
+    let asked = requests(&rt, Method::UsageSummary);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["window"], json!("30d"));
+    assert_eq!(asked[0]["group_by"], json!("model"));
+    assert_eq!(asked[0]["include_subagents"], json!(true));
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_switcher_selects_a_session() {
+    let mut rt = runtime(pages_host, |_| {});
+    select_s1(&mut rt);
+    rt.key(chord("p", false));
+    rt.frame(DT);
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(by_role_name(&tree, "dialog", "Quick switcher").is_some());
+    type_text(&mut rt, "wire");
+    assert!(by_key(&rt.accessibility_json(), "switcher-session:s2").is_some());
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(DT);
+    pump(&mut rt);
+    assert_eq!(rt.state.client.selected(), Some("s2"));
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "switcher").is_none());
+    assert_eq!(
+        name(&tree, "session-title").as_deref(),
+        Some("Fix the wire framing")
+    );
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_file_tree_opens_a_file() {
+    let mut rt = runtime(pages_host, |_| {});
+    select_s1(&mut rt);
+    rt.click("t-files");
+    rt.frame(DT);
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    let item = by_role_name(&tree, "tree-item", "README.md").expect("README.md in the tree");
+    let key = item["key"].as_str().expect("a keyed tree item").to_owned();
+    rt.click(&key);
+    rt.frame(DT);
+    pump(&mut rt);
+    let asked = requests(&rt, Method::FsRead);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["path"], json!("README.md"));
+    let tree = rt.accessibility_json();
+    assert_eq!(name(&tree, "file-view").as_deref(), Some("README.md"));
+    assert_clean(&rt);
+}
+
+#[test]
+fn a_settings_change_is_written_through_the_wire() {
+    let mut rt = runtime(pages_host, |_| {});
+    select_s1(&mut rt);
+    rt.click("t-settings");
+    rt.frame(DT);
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "provider-anthropic").is_some());
+    rt.click("section-sandbox");
+    rt.frame(DT);
+    let tree = rt.accessibility_json();
+    assert!(has_state(
+        by_key(&tree, "setting-sandbox").expect("the sandbox switch"),
+        "checked"
+    ));
+    rt.click("setting-sandbox");
+    rt.frame(DT);
+    pump(&mut rt);
+    let written = requests(&rt, Method::SettingsWrite);
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0]["key"], json!("sandbox"));
+    assert_eq!(written[0]["value"], json!("off"));
+    assert_eq!(written[0]["scope"], json!("project"));
+    let host = rt.state.client.transport();
+    let sandbox = host
+        .settings()
+        .iter()
+        .find(|s| s.key == "sandbox")
+        .map(|s| s.value.clone());
+    assert_eq!(sandbox, Some(json!("off")));
+    let tree = rt.accessibility_json();
+    assert!(!has_state(
+        by_key(&tree, "setting-sandbox").expect("the sandbox switch"),
+        "checked"
+    ));
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_usage_page_renders_its_rows() {
+    let mut rt = runtime(pages_host, |_| {});
+    select_s1(&mut rt);
+    rt.click("t-usage");
+    rt.frame(DT);
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert_eq!(name(&tree, "usage-total").as_deref(), Some("$4.50"));
+    assert!(named(&tree, "claude-sonnet").is_some());
+    assert!(named(&tree, "gpt-5").is_some());
+    assert_clean(&rt);
 }
