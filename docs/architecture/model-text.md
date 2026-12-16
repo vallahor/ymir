@@ -259,9 +259,9 @@ diff (uncommitted): 0 files, +0 -0
 check: clean
 ```
 
-Structured: `{text}` and can have `branch, head, upstream, base, fork, ahead, behind, rev, message, status, log,
-diff, check, hunks, blame, show, symbols, audit, history` (`codemode/help.zig:RETURNS`, "git").
-
+Structured report (`git{}`): `{text}` and can have `branch, head, upstream, base, fork, ahead, behind, rev, message,
+status, log, diff, check, hunks, blame, show, symbols, audit, history` (`codemode/help.zig:RETURNS`, "git").
+Unified command (`git{"status", "-s"}` / `git{args={...}, dir?}`): `{ok, exit, text, stdout, stderr, truncated?}`.
 ### tests and headless
 
 Renderer: `codemode/test_report.zig:report_text`, through `write_report` and `failures_text`. The first line is the

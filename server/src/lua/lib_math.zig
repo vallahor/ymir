@@ -54,7 +54,7 @@ pub fn setup(ev: *Eval) Error!void {
     try value.raw_set_str(&ev.o, ev.arena, m, "maxinteger", value.int_value(std.math.maxInt(i64)));
     try value.raw_set_str(&ev.o, ev.arena, m, "mininteger", value.int_value(std.math.minInt(i64)));
     const rng = try ev.arena.create(Rng);
-    seed_state(rng, fresh_seed(rng));
+    seed_fresh(rng);
     const states = ev.o.natives.items(.state);
     for ([_][]const u8{ "random", "randomseed" }) |name| {
         const fv = value.raw_get_str(&ev.o, m, name);
@@ -332,6 +332,11 @@ fn fresh_seed(rng: *const Rng) u64 {
     z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
     z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
     return z ^ (z >> 31);
+}
+
+/// Seeds `rng` from a fresh per-evaluator seed (for new or cloned evaluators).
+pub fn seed_fresh(rng: *Rng) void {
+    seed_state(rng, fresh_seed(rng));
 }
 
 /// {n, 0xff, 0, 0} and 16 discarded draws (lmathlib.c setseed). Without the discarded draws

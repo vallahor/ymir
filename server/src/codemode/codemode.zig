@@ -2875,6 +2875,9 @@ pub fn git_direct(ev: *Eval, dir: []const u8) LuaFailure!GitPlace {
 /// Direct git launches for read-only or mutating typed git verbs.
 pub fn git_direct_op(ev: *Eval, dir: []const u8, read_only: bool) LuaFailure!GitPlace {
     const runner = runner_of(ev);
+    if (!read_only and runner.options.disabled_caps.contains(.write)) {
+        return .{ .refused = try help.refusal_message(ev.arena, "a git write", .write) };
+    }
     const io = runner.options.io orelse return .{ .refused = "git: not available in this run" };
     const parent = if (runner.options.env) |*env| env else {
         return .{ .refused = "git: not available in this run" };
@@ -3124,52 +3127,134 @@ const WAIT_RUNS_HERE = "wait: runs= is a field of wait{} in workflow code only.\
 const PLAN_ID_TWICE = "plan: id and plan both name the plan and they are not the same.\n" ++
     "Next step: give one of them, plan{id=N, step=1, state=\"active\"}.";
 
-/// The fields that a text result can leave out: `r.KEY` of one of them is nil.
+/// The fields that a text result can leave out: `r.KEY` of one of them is nil. Covers every
+/// optional key in `help.RETURNS` (enforced by parity test) plus runtime optional fields.
 const OptionalField = enum {
-    json,
-    more,
-    qid,
-    job,
-    pid,
-    truncated,
-    content,
-    data,
-    @"error",
-    spill,
-    id,
-    items,
-    rows,
-    ok,
-    exit,
-    tail,
-    stdout,
-    stderr,
-    next,
-    partial,
-    redacted,
-    headers,
-    status,
+    after,
+    ahead,
+    ambiguous,
+    audit,
+    base,
+    before,
+    behind,
+    blame,
     branch,
-    sha,
+    cached_tests,
     changed,
+    changed_paths,
+    check,
+    col,
     conflicts,
-    lines,
-    total,
-    shown,
+    content,
     count,
-    paths,
+    data,
+    decision,
+    def,
+    depth,
+    diff,
+    disposition,
+    edits_applied,
     enclosing,
-    role,
-    symbol,
-    kind,
+    entries,
+    @"error",
+    exit,
     failed,
+    files_changed,
     filters,
     filters_source,
+    fork,
+    groups,
+    head,
+    headers,
+    hint,
+    history,
+    hunks,
+    id,
+    is_error,
+    issues,
+    items,
+    job,
+    json,
+    killed,
+    kind,
+    label,
+    last,
+    line,
+    lines,
+    log,
+    map,
+    message,
+    metadata,
+    missing,
+    mode,
+    more,
+    ms,
+    mtime_ns,
+    native,
+    navigation,
+    next,
+    note,
+    ok,
+    outside,
+    parent,
+    partial,
+    parts,
+    path,
+    paths,
+    phase,
+    pid,
+    plan,
+    pruned,
+    qid,
+    ran,
+    rank,
+    reason,
+    redacted,
+    report,
+    result,
+    results,
+    resumed,
+    rev,
+    role,
+    rows,
+    run,
+    runs,
     seconds,
+    sha,
+    show,
+    shown,
+    signature,
+    since,
+    size,
+    source,
+    spill,
+    stack,
+    starts,
     state,
+    status,
+    stderr,
+    stdout,
+    summary,
+    summary_cut,
+    symbol,
+    symbols,
+    tail,
+    text,
+    total,
+    truncated,
+    uncounted,
+    upstream,
+    values,
+    verdict,
+    verdict_by,
 };
 /// The most keys of a result that the error of a field it does not have names.
 const RESULT_KEYS_MAX = 64;
+
+/// True when `name` is an allowed optional field on a text result table.
+pub fn is_optional_result_field(name: []const u8) bool {
+    return std.meta.stringToEnum(OptionalField, name) != null;
+}
 
 /// r.KEY of a text result table that has no KEY (Eval.on_text_table_miss): nil for a field a
 /// result can leave out, for a private name and for a key that is no string; an error that
@@ -3178,7 +3263,7 @@ fn text_table_miss(ev: *Eval, t: TableId, k: Value) LuaFailure!Value {
     if (k.kind != .string) return NIL;
     const key = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
     if (key.len == 0 or key[0] == '_') return NIL;
-    if (std.meta.stringToEnum(OptionalField, key) != null) return NIL;
+    if (is_optional_result_field(key)) return NIL;
     return eval.throw(ev, try ev.arena.print(
         "this result has no field {s}; its fields: {s}.\n" ++
             "Next step: read one of these fields, or print the result with text(r).",
@@ -3197,7 +3282,7 @@ fn effects_cap(
     return switch (op) {
         .env => capability.check_env(arena, arg),
         .process => if (off.contains(.shell))
-            try help.refusal_message(arena, "os.execute and io.popen", .shell)
+            try help.refusal_message(arena, "os.execute or io.popen", .shell)
         else
             "",
         .write => if (off.contains(.write))
@@ -13205,6 +13290,8 @@ fn grep_rows_to_lua(ev: *Eval, rows: unified_grep.Rows) LuaFailure!TableId {
             try set_str(ev, rt, "text", row.text);
             if (row.symbol) |sym| try set_str(ev, rt, "symbol", sym);
             if (row.kind) |knd| try set_str(ev, rt, "kind", knd);
+            try set_str(ev, rt, "role", @tagName(row.role));
+            try set_str(ev, rt, "enclosing", row.symbol orelse "");
             if (row.before.len > 0) {
                 const before = try grep_context_to_lua(ev, row.before);
                 try set_val(ev, rt, "before", value.table_value(before));

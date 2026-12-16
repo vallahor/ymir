@@ -12944,9 +12944,47 @@ test "codemode: a disabled write or shell capability refuses the io and os effec
     try testing.expect(!r.result.failed);
     const write_off = "a file write through io or os is disabled by active access policy " ++
         "(capability: write)";
-    const shell_off = "os.execute and io.popen is disabled by active access policy " ++
+    const shell_off = "os.execute or io.popen is disabled by active access policy " ++
         "(capability: shell)";
     try expect_has(r.result.text, "nil|a.txt: " ++ write_off ++ "|nil|a.txt: " ++ write_off);
     try expect_has(r.result.text, "|nil|" ++ shell_off ++ "|nil|" ++ shell_off);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode: OptionalField covers every optional key in help.RETURNS" {
+    const help = @import("help.zig");
+    const gpa = testing.allocator;
+    for (help.RETURNS.values()) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+        defer parsed.deinit();
+        for (parsed.value.array.items) |mode| {
+            const opt = mode.object.get("optional") orelse continue;
+            for (opt.array.items) |field| {
+                if (!codemode.is_optional_result_field(field.string)) {
+                    std.debug.print("missing OptionalField: {s}\n", .{field.string});
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+}
+
+test "codemode: disabled write capability refuses mutating git args even without policy gate" {
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.disabled_caps.insert(.write);
+    try r.go(
+        \\local ok, err = pcall(git, {"commit", "-m", "x"})
+        \\return tostring(ok) .. "|" .. tostring(err)
+    , o);
+    try testing.expect(!r.result.failed);
+    try expect_has(
+        r.result.text,
+        "false|",
+    );
+    try expect_has(
+        r.result.text,
+        "a git write is disabled by active access policy (capability: write)",
+    );
 }

@@ -9209,7 +9209,7 @@ fn list_of(ev: *Eval, v: Value) LuaFailure!Value {
 }
 
 const SEARCH_NEEDS_QUERY = "search: query is required (q= and text= work too); fields: " ++
-    "query, q, text, in, limit, k, n";
+    "query, q, text, in, scope, limit, k, n";
 
 fn search_query(ev: *Eval, t: TableId) Value {
     return either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));

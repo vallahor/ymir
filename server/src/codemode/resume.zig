@@ -464,15 +464,37 @@ pub const ContinueForm = union(enum) {
     spec: ContinueSpec,
 };
 
+fn unwrap_call_prefix(code: []const u8) []const u8 {
+    var s = std.mem.trimStart(u8, code, " \t\r\n");
+    if (std.mem.startsWith(u8, s, "return")) {
+        const rest = s["return".len..];
+        if (rest.len > 0 and switch (rest[0]) {
+            ' ', '\t', '\n', '\r', '(' => true,
+            else => false,
+        }) {
+            s = std.mem.trimStart(u8, rest, " \t\r\n");
+        }
+    }
+    for ([_][]const u8{ "text", "print" }) |wrapper| {
+        if (std.mem.startsWith(u8, s, wrapper)) {
+            const after = std.mem.trimStart(u8, s[wrapper.len..], " \t\r\n");
+            if (after.len > 0 and after[0] == '(') {
+                s = std.mem.trimStart(u8, after[1..], " \t\r\n");
+                break;
+            }
+        }
+    }
+    return s;
+}
+
 fn starts_with_call(code: []const u8, name: []const u8) bool {
-    const text = std.mem.trimStart(u8, code, " \t\r\n");
+    const text = unwrap_call_prefix(code);
     if (!std.mem.startsWith(u8, text, name) or text.len == name.len) return false;
     return switch (text[name.len]) {
         '{', '(', ' ', '\t', '\n', '\r' => true,
         else => false,
     };
 }
-
 /// A script that starts with `continue{...}`: its arguments stream to the end before running.
 pub fn is_continue(code: []const u8) bool {
     return starts_with_call(code, "continue");

@@ -25,7 +25,8 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 - **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in
   `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).
 - **Single Zig Lua evaluator:** codemode, user scripts, and user plugins share one native Zig Lua
-  5.4 VM; no C Lua VM, no `@embedFile` Lua preludes, and no `io`, `os`, `require`, or FFI.
+  5.4 VM; no C Lua VM, no `@embedFile` Lua preludes, and no `require` or FFI (`io`/`os` run only
+  under capability gating and path policy).
 - **Closed sets are enums:** store and pass Zig enums inside the server and compare with `switch`,
   not `std.mem.eql`; convert strings only at edges (`std.meta.stringToEnum` / `StaticStringMap`),
   rejecting unknown values as errors.

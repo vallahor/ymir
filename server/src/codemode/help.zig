@@ -1637,7 +1637,7 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{
         "plan",
-        "[{\"mode\":\"data\",\"optional\":[\"plan\",\"starts\"]," ++
+        "[{\"mode\":\"data\",\"optional\":[\"plan\",\"id\",\"starts\"]," ++
             "\"required\":[\"text\"],\"shape\":\"table\",\"when\":\"always\"}]",
     },
     .{

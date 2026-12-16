@@ -125,9 +125,9 @@ fn copy(template: *const Eval, arena: Allocator) Allocator.Error!Eval {
         const shared = state.* orelse continue;
         // The template's only built-in state is the random state of the math library.
         if (rng == null) {
-            const from: *const lib_math.Rng = @ptrCast(@alignCast(shared));
+            _ = shared;
             rng = try arena.create(lib_math.Rng);
-            rng.?.* = from.*;
+            lib_math.seed_fresh(rng.?);
         }
         state.* = rng.?;
     }

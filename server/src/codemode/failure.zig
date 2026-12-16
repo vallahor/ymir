@@ -438,7 +438,10 @@ const Walk = struct {
             }
             const key_node = ast.full(key);
             if (key_node.kind != .string) continue;
-            if (std.mem.eql(u8, ast.str_text(@intCast(key_node.v)), "args")) named = item;
+            const GitField = enum { args };
+            if (std.meta.stringToEnum(GitField, ast.str_text(@intCast(key_node.v))) == .args) {
+                named = item;
+            }
         }
         if (items.items.len == 0) {
             const list = ast.full(named orelse return null);
