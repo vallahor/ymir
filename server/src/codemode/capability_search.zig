@@ -533,7 +533,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .signature = "query{db, sql?, args?, limit?, schema?, of?, project?}",
         .example = "text(query{db=\"app.db\", schema=true})",
         .tags = &.{ "db", "sqlite", "sql", "select", "schema" },
-        .args = &.{ "db", "sql", "args", "limit", "schema", "project" },
+        .args = &.{ "db", "sql", "args", "limit", "schema", "of", "project" },
     },
     .{
         .name = "pick",

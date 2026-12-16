@@ -4,6 +4,7 @@ const std = @import("std");
 const db_read = @import("db_read.zig");
 const Query = @import("../subagent/query.zig");
 const sqlite = @import("../store/sqlite.zig");
+const schema = @import("../store/schema.zig");
 const assert = std.debug.assert;
 const testing = std.testing;
 
@@ -547,4 +548,193 @@ test "db read: transcript items expose is_error from agent_message isError" {
     try testing.expect(!parsed.items[0].is_error);
     try testing.expect(parsed.items[1].is_error);
     try testing.expect(!parsed.items[2].is_error);
+}
+
+test "db read: project schema=true omits unreadable tables and of= scopes cross-session SQL" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const io = testing.io;
+
+    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_one");
+    try tmp.dir.createDirPath(io, "repo/.ymir/local/sessions/s_two");
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const local = try std.fs.path.join(arena, &.{ root, ".ymir", "local" });
+
+    var project = try sqlite.Db.open(
+        try std.fs.path.joinZ(arena, &.{ local, "project.db" }),
+        .read_write_create,
+    );
+    defer project.close();
+    for (schema.of(.project).objects) |object| try project.exec(object.sql);
+    try project.exec(
+        \\INSERT INTO run(id,parent,name,state,created,data,session,plan,step,answer) VALUES
+        \\  ('yw_a','sup:s_one','sub-a','done',10,'{}','s_one','',0,'a answer'),
+        \\  ('yw_x','sup:s_two','sub-x','done',20,'{}','s_two','',0,'x answer');
+        \\INSERT INTO setting(key, value, author, at) VALUES
+        \\  ('env', '{"API":"top-secret"}', 'u', 1),
+        \\  ('model', '"m/1"', 'u', 1);
+    );
+
+    var planner = try sqlite.Db.open(
+        try std.fs.path.joinZ(arena, &.{ local, "planner.db" }),
+        .read_write_create,
+    );
+    defer planner.close();
+    for (schema.of(.planner).objects) |object| try planner.exec(object.sql);
+    try planner.exec(
+        \\INSERT INTO plan(id, cwd, session, title, state, created, updated) VALUES
+        \\  (1, '/repo', 's_one', 'plan one', 1, 1, 1),
+        \\  (2, '/repo', 's_two', 'plan two', 1, 2, 2);
+    );
+
+    const s_one_path = try std.fs.path.joinZ(arena, &.{ local, "sessions/s_one/session.db" });
+    {
+        var s1 = try sqlite.Db.open(s_one_path, .read_write_create);
+        defer s1.close();
+        try s1.exec(
+            \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+            \\INSERT INTO meta VALUES (0, 's_one');
+            \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+        );
+    }
+    const s_two_path = try std.fs.path.joinZ(arena, &.{ local, "sessions/s_two/session.db" });
+    {
+        var s2 = try sqlite.Db.open(s_two_path, .read_write_create);
+        defer s2.close();
+        try s2.exec(
+            \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+            \\INSERT INTO meta VALUES (0, 's_two');
+            \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+            \\INSERT INTO agent_message VALUES (1, 100, '{"role":"user","content":"hi s_two"}');
+        );
+    }
+
+    const place: Query.Place = .{
+        .project = project,
+        .planner = planner,
+        .session = s_one_path,
+        .caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = root },
+        .io = io,
+        .root = root,
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. project schema=true lists only readable PROJECT_RULES tables, never session/share/etc.
+    const proj_schema = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"project\",\"schema\":true}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!proj_schema.failed);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "run: ") != null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "run_summary: ") != null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "mail: ") != null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "session: ") == null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "share: ") == null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "approval: ") == null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "token_hash") == null);
+
+    // 2. db="project", of="s_two" scopes to s_two's runs and hides env/secrets.
+    const cross_proj = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"project\",\"of\":\"s_two\",\"sql\":\"SELECT id FROM run ORDER BY id\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_proj.failed);
+    try testing.expect(std.mem.find(u8, cross_proj.text, "Data of session s_two") != null);
+    try testing.expect(std.mem.find(u8, cross_proj.text, "yw_x") != null);
+    try testing.expect(std.mem.find(u8, cross_proj.text, "yw_a") == null);
+
+    const cross_set = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"project\",\"of\":\"s_two\",\"sql\":\"SELECT key FROM setting ORDER BY key\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_set.failed);
+    try testing.expect(std.mem.find(u8, cross_set.text, "model") != null);
+    try testing.expect(std.mem.find(u8, cross_set.text, "env") == null);
+
+    // 3. db="planner" and db="session" with of="s_two" scope to s_two.
+    const cross_plan = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"planner\",\"of\":\"s_two\",\"sql\":\"SELECT title FROM plan ORDER BY id\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_plan.failed);
+    try testing.expect(std.mem.find(u8, cross_plan.text, "Data of session s_two") != null);
+    try testing.expect(std.mem.find(u8, cross_plan.text, "plan two") != null);
+    try testing.expect(std.mem.find(u8, cross_plan.text, "plan one") == null);
+
+    const cross_sess = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"session\",\"of\":\"s_two\",\"sql\":\"SELECT n FROM agent_message\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_sess.failed);
+    try testing.expect(std.mem.find(u8, cross_sess.text, "Data of session s_two") != null);
+
+    // 4. Locking s_two refuses of="s_two" on project, planner, and session.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/local/sessions/s_two/settings.json",
+        .data = "{\"cross_read\":\"locked\"}",
+    });
+    for ([_][]const u8{
+        "{\"name\":\"project\",\"of\":\"s_two\",\"sql\":\"SELECT id FROM run\"}",
+        "{\"name\":\"planner\",\"of\":\"s_two\",\"sql\":\"SELECT title FROM plan\"}",
+        "{\"name\":\"session\",\"of\":\"s_two\",\"sql\":\"SELECT n FROM agent_message\"}",
+    }) |req| {
+        const locked = try db_read.db(place, io, arena, req, &stop, null, .{});
+        try testing.expect(locked.failed);
+        try testing.expect(
+            std.mem.find(u8, locked.text, "locked by its session settings (cross_read)") != null,
+        );
+    }
+
+    // 5. Invalid of= id and of= with non-Ymir db name are refused clearly.
+    const bad_id = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"project\",\"of\":\"bad\",\"sql\":\"SELECT 1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_id.failed);
+    try testing.expect(std.mem.find(u8, bad_id.text, "of is a session or run id") != null);
+
+    const bad_db = try db_read.db(
+        place,
+        io,
+        arena,
+        "{\"name\":\"other.db\",\"of\":\"s_two\",\"sql\":\"SELECT 1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_db.failed);
+    try testing.expect(std.mem.find(u8, bad_db.text, "of= applies to db=") != null);
 }
