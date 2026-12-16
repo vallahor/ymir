@@ -997,7 +997,8 @@ fn add_gui_rs(b: *std.Build) void {
     const cargo_build = gui_rs_cargo(b, &.{ "cargo", "build", "--locked", "--workspace" });
     b.step("gui_rs", "Build the Rust GUI in gui/").dependOn(&cargo_build.step);
 
-    const run = b.addSystemCommand(&.{"gui/target/debug/ymir-gui-rs"});
+    const exe_name = if (b.graph.host.result.os.tag == .windows) "ymir-gui-rs.exe" else "ymir-gui-rs";
+    const run = b.addSystemCommand(&.{b.fmt("gui/target/debug/{s}", .{exe_name})});
     run.setCwd(b.path("."));
     run.addPassthruArgs();
     run.has_side_effects = true;

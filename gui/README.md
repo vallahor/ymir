@@ -8,10 +8,19 @@ GUI in `ui/gui/` stays the live reference.
 
 - `crates/ymir-wire`: the wire (JSON-RPC 2.0, one JSON object per line) with no Rune dependency:
   the vocabularies as enums (`types.rs`), framing and decode (`jsonrpc.rs`), the line reader and
-  the `Transport` trait (`transport.rs`), and `FakeHost`, an in-memory host for tests (`fake.rs`).
-- `crates/ymir-gui`: the app. `theme.rs` (Targino when dark, GitHub Light when light), `lib.rs`
-  (`State`, `view`, `spec()` with the scenes `empty`, `sessions` and `light`, `app()`), and
-  `main.rs` (the `ymir-gui-rs` binary).
+  the `Transport` trait (`transport.rs`), the pure reducers `sessions.rs` and `timeline.rs`, the
+  `Client` (`client.rs`: handshake, request ids, replies), the socket transport with its I/O
+  thread and reconnect backoff (`socket.rs`), `FakeHost`, an in-memory host for tests
+  (`fake.rs`), and the records tests and scenes share (`fixtures.rs`).
+- `crates/ymir-gui`: the app. `theme.rs` (Targino when dark, GitHub Light when light),
+  `fixture.rs` (the sessions and turns of the scenes and tests), `lib.rs` (`State<T: Transport>`,
+  `view`, `spec()` with the scenes `empty`, `sessions`, `light`, `timeline` and `streaming`,
+  `app()`), and `main.rs` (the `ymir-gui-rs` binary).
+
+The binary connects to the shared host socket, `STATE/run/host/server.sock` (STATE is
+`YMIR_STATE_DIR`, else `~/.ymir`), and lists the sessions of the working folder. It does not
+start a host yet: start one with `ymir-server --host` first. The
+toolbar shows the connection state; the client connects again with backoff (100 ms to 2 s).
 
 ## Build, run, check
 
@@ -24,6 +33,15 @@ zig build run_gui_rs -- --list-scenes
 zig build run_gui_rs -- --scene sessions --snap gui/captures/new/sessions.png
 zig build gui_rs_check                # cargo fmt --check, cargo clippy -D warnings
 zig build gui_rs_test                 # cargo test --workspace
+```
+
+## Demo script
+
+`scripts/demo.json` is a Rune `--script` file: it clicks the session `s1`, types a prompt into
+the composer and presses Enter. A scene has no host, so the prompt shows in the timeline at once:
+
+```sh
+zig build run_gui_rs -- --scene timeline --script gui/scripts/demo.json --snap gui/captures/new/demo.png
 ```
 
 `gui/target/` and `gui/captures/` are not committed.

@@ -230,6 +230,7 @@ pub struct Session {
     pub status: SessionStatus,
     #[serde(default)]
     pub settings_rev: i64,
+    #[serde(default)]
     pub last_seq: i64,
     #[serde(default)]
     pub held: bool,
@@ -261,11 +262,146 @@ pub struct Event {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemDeltaData {
     pub item: String,
-    pub field: String,
+    pub field: DeltaField,
     pub offset: i64,
     pub text: String,
 }
 
+wire_enum!(
+    /// The field of an item an `item.delta` writes to.
+    DeltaField { Text = "text", Output = "output" }
+);
+
+wire_enum!(
+    /// The snapshot a `session/subscribe` asks for.
+    SnapshotMode { Auto = "auto", Full = "full", Skip = "none" }
+);
+
+/// A turn as `turn.started` and a snapshot give it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: String,
+    #[serde(default)]
+    pub started_seq: i64,
+    pub status: TurnStatus,
+    #[serde(default)]
+    pub input_item: String,
+}
+
+/// An item with its data as JSON; the timeline reads the fields of its kind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    pub kind: ItemKind,
+    pub status: ItemStatus,
+    #[serde(default)]
+    pub data: Value,
+}
+
+/// The state of a session when a client subscribes; the events after `snapshot_seq` follow.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub snapshot_seq: i64,
+    pub session: Session,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Turn>,
+    #[serde(default)]
+    pub items: Vec<Item>,
+}
+
+/// The result of `session/subscribe`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubscribeResult {
+    pub last_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Snapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubscribeParams {
+    pub session: String,
+    pub snapshot: SnapshotMode,
+}
+
+/// The params of `session/unsubscribe` and `turn/interrupt`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionParams {
+    pub session: String,
+}
+
+/// `root` (an absolute folder) names the project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSessionsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSessionsResult {
+    #[serde(default)]
+    pub sessions: Vec<Session>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    /// The server requests this client answers; this client answers none yet.
+    #[serde(default)]
+    pub requests: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InitializeParams {
+    pub protocol_version: i64,
+    pub client_info: ClientInfo,
+    #[serde(default)]
+    pub capabilities: ClientCapabilities,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Input {
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnStartParams {
+    pub session: String,
+    pub input: Input,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnCompletedData {
+    pub status: TurnStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ItemUpdatedData {
+    pub item: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionUpdatedData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<SessionStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatusUpdatedData {
+    pub busy: bool,
+}
+
+#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +427,8 @@ mod tests {
         round_trip(ErrorKind::ALL, ErrorKind::as_str);
         round_trip(Method::ALL, Method::as_str);
         round_trip(ServerMethod::ALL, ServerMethod::as_str);
+        round_trip(DeltaField::ALL, DeltaField::as_str);
+        round_trip(SnapshotMode::ALL, SnapshotMode::as_str);
         assert_eq!(ItemKind::Custom.as_str(), "x-ymir/custom");
         assert_eq!(Method::ProjectSessions.as_str(), "project/sessions");
     }
@@ -324,7 +462,7 @@ mod tests {
             delta,
             ItemDeltaData {
                 item: "i1".into(),
-                field: "text".into(),
+                field: DeltaField::Text,
                 offset: 5,
                 text: "lo".into()
             }
