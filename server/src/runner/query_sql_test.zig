@@ -1962,3 +1962,32 @@ test "query_sql: an unknown field of a neighbour entity names that entity" {
     try testing.expect(nowhere.failed);
     try testing.expect(std.mem.find(u8, nowhere.text, "is a field of from=") == null);
 }
+
+test "query_sql: schema=true on Ymir entities and handoffs returns strict fields" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    const reports = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"reports\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!reports.failed);
+    try testing.expect(std.mem.find(u8, reports.text, "reports: run, at, status, summary") != null);
+    try testing.expect(std.mem.find(u8, reports.text, "relations: run -> runs") != null);
+
+    const handoffs = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"handoffs\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!handoffs.failed);
+    const want_h = "handoffs: run, status, summary, body, issues, not_checked, created";
+    try testing.expect(std.mem.find(u8, handoffs.text, want_h) != null);
+}

@@ -891,7 +891,8 @@ fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         try eval.tick(ev, 0);
         const item = try table_meta.tget(ev, l.t, i);
         if (item.kind == .nil) continue;
-        const key = (try stringify_group_key(ev, try select(ev, selector, item, i), "group_by", i)) orelse continue;
+        const raw = try select(ev, selector, item, i);
+        const key = (try stringify_group_key(ev, raw, "group_by", i)) orelse continue;
         var group = value.raw_get(&ev.o, groups, key);
         if (group.kind == .nil) {
             group = value.table_value(try value.new_table(&ev.o, ev.arena, 0, .array));
