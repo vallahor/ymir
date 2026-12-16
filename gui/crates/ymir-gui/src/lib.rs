@@ -481,6 +481,9 @@ pub fn spec<T: Transport + 'static>(init: fn() -> State<T>) -> AppSpec<State<T>>
         scenes: Scenes::<T>::LIST,
         setup: Some(setup::<T>),
         poll: Some(poll::<T>),
+        // SF Pro from the system when Rune finds it by name, else the bundled Inter; never
+        // bundled (licence). The mono slot is the system's SF Mono.
+        families: ("SF Pro Text, Inter", "ui-monospace"),
         ..AppSpec::new(TITLE, SIZE, init, view::<T>)
     }
 }
