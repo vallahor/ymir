@@ -13170,3 +13170,72 @@ test "codemode: helper error without line number reports failing statement, not 
         "not_run[1]{line,code:raw}:\n  4,write{path=\"c.txt\", content=\"x\"}",
     );
 }
+test "codemode: run failure tail surfaces error lines buried above trailing OK boilerplate" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(
+        arena,
+        "14/53 foo.test.bad...FAIL (TestExpectedEqual)\nexpected 1, found 0\n",
+    );
+    for (15..55) |i| {
+        try body.print(arena, "{d}/53 ok_suite.test.case_{d}...OK\n", .{ i, i });
+    }
+    try body.appendSlice(
+        arena,
+        "52 passed; 0 skipped; 1 failed.\nBuild Summary: 1/2 steps succeeded (1 failed)\n",
+    );
+    const Stub = struct {
+        text: []const u8,
+        const TOOLS = [_]Tool{
+            .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+            .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+        };
+        fn list(_: *anyopaque) []const Tool {
+            return &TOOLS;
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!CallId {
+            return @fromBackingInt(@intCast(1));
+        }
+        fn wait(
+            context: *anyopaque,
+            _: CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!Result {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{
+                .text = self.text,
+                .details_json = "{\"exit\":1,\"tail\":\"Build Summary: 1/2 steps (1 failed)\"}",
+                .failed = true,
+            };
+        }
+        fn catalog(self: *@This()) catalog_module.Catalog {
+            return .{
+                .context = self,
+                .vtable = &.{ .list = list, .start = start, .wait = wait },
+            };
+        }
+    };
+    var stub: Stub = .{ .text = body.items };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const out = try codemode.run(
+        testing.allocator,
+        arena,
+        stub.catalog(),
+        \\local t = run{cmd="zig build test_server"}
+        \\write{path="c.txt", content="x"}
+    ,
+        .{ .stop = &stop },
+    );
+    try testing.expect(out.failed);
+    try expect_has(out.text, "14/53 foo.test.bad...FAIL (TestExpectedEqual)");
+    try expect_has(out.text, "expected 1, found 0");
+    try expect_has(out.text, "52 passed; 0 skipped; 1 failed.");
+}

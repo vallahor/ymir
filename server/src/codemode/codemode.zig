@@ -1396,7 +1396,7 @@ pub fn run(
 
 const RUN_PREFETCH_MAX: usize = 16;
 pub const ASYNC_PENDING_BYTES: usize = prefetch_module.ASYNC_PENDING_BYTES;
-const RUN_MISS_TAIL_MAX: usize = 800;
+const RUN_MISS_TAIL_MAX: usize = 1200;
 /// jq, sed, or awk shell command.
 fn attach_inline_shell_hint(
     arena: Allocator,
@@ -4058,7 +4058,7 @@ fn format_run_failure_tail(
 ) Allocator.Error![]const u8 {
     var raw: []const u8 = "";
     if (val.kind == .table) {
-        inline for (.{ "tail", "text", "stderr" }) |field| {
+        inline for (.{ "text", "stderr", "tail" }) |field| {
             if (raw.len == 0) {
                 const fv = value.raw_get_str(&ev.o, val.u.t, field);
                 if (fv.kind == .string and value.as_str(&ev.o, fv).len > 0) {
@@ -4071,9 +4071,76 @@ fn format_run_failure_tail(
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return "";
     if (trimmed.len <= RUN_MISS_TAIL_MAX) return arena.dupe(u8, trimmed);
+    if (try extract_run_failure_lines(arena, trimmed, RUN_MISS_TAIL_MAX)) |excerpt| {
+        return excerpt;
+    }
     var start = trimmed.len - RUN_MISS_TAIL_MAX;
     while (start < trimmed.len and (trimmed[start] & 0xC0) == 0x80) start += 1;
     return arena.print("...{s}", .{trimmed[start..]});
+}
+
+fn is_run_diagnostic_noise(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "failed command:") or
+        std.mem.startsWith(u8, line, "error: process exited with code") or
+        std.mem.startsWith(u8, line, "error: the following command") or
+        std.mem.endsWith(u8, line, "...OK") or
+        std.mem.endsWith(u8, line, "...SKIP");
+}
+
+fn is_run_diagnostic_line(line: []const u8) bool {
+    if (line.len == 0 or is_run_diagnostic_noise(line)) return false;
+    return std.mem.find(u8, line, ": error:") != null or
+        std.mem.find(u8, line, "FAIL (") != null or
+        std.mem.startsWith(u8, line, "error: ") or
+        std.mem.find(u8, line, "panic:") != null or
+        std.mem.find(u8, line, "CRASH") != null or
+        std.mem.find(u8, line, "leaked") != null;
+}
+
+/// Extracts high-signal compiler/test failure lines from long failed command output so the real
+/// error is not buried behind trailing `...OK` lines or `Build Summary` boilerplate.
+fn extract_run_failure_lines(
+    arena: Allocator,
+    text: []const u8,
+    max_bytes: usize,
+) Allocator.Error!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var summary: []const u8 = "";
+    var context_left: u8 = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.find(u8, line, " passed;") != null and
+            std.mem.find(u8, line, " failed.") != null)
+        {
+            summary = line;
+        }
+        const diag = is_run_diagnostic_line(line);
+        const follow = !diag and context_left > 0 and !is_run_diagnostic_noise(line) and
+            (std.mem.find(u8, line, ": note:") != null or
+                std.mem.startsWith(u8, line, "expected ") or
+                std.mem.startsWith(u8, line, "missing:") or
+                std.mem.startsWith(u8, line, "FAIL"));
+        if (!diag and !follow) {
+            context_left = 0;
+            continue;
+        }
+        if (diag) context_left = 2 else context_left -= 1;
+        const cap_line = if (line.len > 240) line[0..240] else line;
+        const need = cap_line.len + @as(usize, if (out.items.len > 0) 1 else 0);
+        if (out.items.len + need > max_bytes) continue;
+        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.appendSlice(arena, cap_line);
+    }
+    if (out.items.len == 0) return null;
+    if (summary.len > 0 and std.mem.find(u8, out.items, summary) == null and
+        out.items.len + 1 + summary.len <= max_bytes)
+    {
+        try out.append(arena, '\n');
+        try out.appendSlice(arena, summary);
+    }
+    return out.items;
 }
 
 /// A read of the watched helper result (Eval.on_watch): an outcome field marks the miss read.

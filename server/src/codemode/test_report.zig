@@ -161,19 +161,34 @@ pub fn without_result(
     output: []const u8,
 ) Allocator.Error!Report {
     assert(exit_code != 0);
+    const sliced = output.len > TAIL_BYTES_MAX and
+        output[output.len - TAIL_BYTES_MAX - 1] != '\n';
     const tail = output[output.len -| TAIL_BYTES_MAX..];
     var message: std.ArrayList(u8) = .empty;
     if (exit_code < 0) try message.appendSlice(
         arena,
         "no exit (timeout or cancel)",
     ) else try message.print(arena, "exit {d}", .{exit_code});
-    var lines = std.mem.splitScalar(u8, tail, '\n');
-    while (lines.next()) |line| {
-        const t = std.mem.trim(u8, line, " \t\r");
-        if (t.len == 0) continue;
-        if (std.mem.eql(u8, t, STDERR_LABEL)) continue;
-        try message.print(arena, ", no test result: {s}", .{t[0..@min(t.len, QUOTE_BYTES_MAX)]});
-        break;
+    if (first_diagnostic_line(output)) |diag| {
+        try message.print(
+            arena,
+            ", no test result: {s}",
+            .{diag[0..@min(diag.len, QUOTE_BYTES_MAX)]},
+        );
+    } else {
+        var lines = std.mem.splitScalar(u8, tail, '\n');
+        if (sliced) _ = lines.next();
+        while (lines.next()) |line| {
+            const t = std.mem.trim(u8, line, " \t\r");
+            if (t.len == 0) continue;
+            if (std.mem.eql(u8, t, STDERR_LABEL)) continue;
+            try message.print(
+                arena,
+                ", no test result: {s}",
+                .{t[0..@min(t.len, QUOTE_BYTES_MAX)]},
+            );
+            break;
+        }
     }
     var cause = cause_given;
     if (cause.len == 0 and exit_code > 0) {
@@ -211,6 +226,20 @@ pub fn without_result(
     return result;
 }
 
+/// First high-signal compiler/build error line in `output`, skipping generic runner exit noise.
+fn first_diagnostic_line(output: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, output, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len == 0) continue;
+        if (std.mem.startsWith(u8, t, "error: process exited with code")) continue;
+        if (std.mem.startsWith(u8, t, "error: the following command")) continue;
+        if (std.mem.find(u8, t, ": error:") != null or std.mem.startsWith(u8, t, "error: ")) {
+            return t;
+        }
+    }
+    return null;
+}
 /// The parser of a format name; an unknown name reads as lines.
 pub fn format_of(name: []const u8) Format {
     return std.meta.stringToEnum(Format, name) orelse .lines;
@@ -1416,6 +1445,24 @@ test "test_report: a run with no result quotes its first output line, not bash's
         const report = try without_result(arena, .{}, .tests, 2, "", "./t.sh", case.output);
         try testing.expectEqualStrings(case.message, report.failures[0].message);
     }
+}
+
+test "test_report: without_result prefers compiler error over sliced command tail" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(
+        arena,
+        "server/src/a.zig:12:5: error: no field named 'files'\nfailed command: zig",
+    );
+    for (0..60) |_| try out.appendSlice(arena, " -I zig-pkg/ghostty-1.4.1/pkg/wuffs/include");
+    try out.append(arena, '\n');
+    const report = try without_result(arena, .{}, .tests, 1, "", "zig build test", out.items);
+    try testing.expectEqualStrings(
+        "exit 1, no test result: server/src/a.zig:12:5: error: no field named 'files'",
+        report.failures[0].message,
+    );
 }
 
 test "test_report tap: passes, skips and todos, a failure's YAML message and place" {

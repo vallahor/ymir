@@ -515,7 +515,8 @@ fn is_clean(bytes: []const u8) bool {
 
 /// Incremental cleaner. Even an unbounded OSC needs only its terminator state.
 pub const CleanScanner = struct {
-    state: enum { text, escape, intermediate, csi, osc, osc_escape } = .text,
+    state: enum { text, escape, designate_g0, intermediate, csi, osc, osc_escape } = .text,
+    dec_graphics: bool = false,
     rune: [4]u8 = undefined,
     used: u8 = 0,
     need: u8 = 0,
@@ -552,18 +553,31 @@ pub const CleanScanner = struct {
             }
             switch (scan.state) {
                 .text => {
-                    var n: usize = 0;
-                    for (input.*) |byte| {
-                        if (byte != '\n' and byte != '\t' and (byte < 0x20 or byte >= 0x7f)) break;
-                        n += 1;
-                    }
-                    if (n > 0) {
-                        const part = input.*[0..n];
-                        input.* = input.*[n..];
-                        return part;
+                    if (scan.dec_graphics) {
+                        if (dec_graphics_box(b)) |glyph| {
+                            input.* = input.*[1..];
+                            return glyph;
+                        }
+                    } else {
+                        var n: usize = 0;
+                        for (input.*) |byte| {
+                            if (byte != '\n' and byte != '\t' and (byte < 0x20 or byte >= 0x7f)) {
+                                break;
+                            }
+                            n += 1;
+                        }
+                        if (n > 0) {
+                            const part = input.*[0..n];
+                            input.* = input.*[n..];
+                            return part;
+                        }
                     }
                     if (b == 0x1b) {
                         scan.state = .escape;
+                    } else if (b == '\n' or b == '\t' or (b >= 0x20 and b < 0x7f)) {
+                        const part = input.*[0..1];
+                        input.* = input.*[1..];
+                        return part;
                     } else if (b >= 0x80) {
                         input.* = input.*[1..];
                         scan.used = 1;
@@ -579,10 +593,18 @@ pub const CleanScanner = struct {
                 .escape => switch (b) {
                     '[' => scan.state = .csi,
                     ']' => scan.state = .osc,
+                    '(' => scan.state = .designate_g0,
                     else => {
                         scan.state = .intermediate;
                         continue;
                     },
+                },
+                .designate_g0 => if (b >= 0x30 and b < 0x7f) {
+                    scan.dec_graphics = (b == '0');
+                    scan.state = .text;
+                } else {
+                    scan.state = .text;
+                    continue;
                 },
                 .intermediate => if (b < 0x20 or b > 0x2f) {
                     scan.state = .text;
@@ -604,6 +626,24 @@ pub const CleanScanner = struct {
         return null;
     }
 };
+
+/// VT100 DEC Special Graphics (`\x1b(0` ... `\x1b(B`) box-drawing bytes as UTF-8.
+fn dec_graphics_box(byte: u8) ?[]const u8 {
+    return switch (byte) {
+        'j' => "┘",
+        'k' => "┐",
+        'l' => "┌",
+        'm' => "└",
+        'n' => "┼",
+        'q' => "─",
+        't' => "├",
+        'u' => "┤",
+        'v' => "┴",
+        'w' => "┬",
+        'x' => "│",
+        else => null,
+    };
+}
 
 /// C1 controls and the interlinear annotation characters (they break string width).
 fn dropped(point: u21) bool {
@@ -854,6 +894,24 @@ test "harness model text: split reads keep escape and UTF-8 state" {
         }
         try testing.expectEqualStrings(expected, writer.buffered());
         try testing.expect(!scan.binary(input_bytes.len));
+        try testing.expect(!scan.binary(input_bytes.len));
+    }
+}
+
+test "harness model text: DEC special graphics sequences decode to UTF-8 box drawing" {
+    const seq = "test_server\n\x1b(0mq\x1b(B run exe\n\x1b(0tq\x1b(B step\n\x1b(0x\x1b(B ok\n";
+    const want = "test_server\n└─ run exe\n├─ step\n│ ok\n";
+    for (0..seq.len + 1) |split| {
+        var scan: CleanScanner = .{};
+        var buffer: [want.len]u8 = undefined;
+        var writer: Writer = .fixed(&buffer);
+        const halves = [_][]const u8{ seq[0..split], seq[split..] };
+        for (halves, [_]bool{ false, true }) |part, final| {
+            var input = part;
+            while (scan.next(&input, final)) |cleaned| try writer.writeAll(cleaned);
+        }
+        try testing.expectEqualStrings(want, writer.buffered());
+        try testing.expect(!scan.binary(seq.len));
     }
 }
 
