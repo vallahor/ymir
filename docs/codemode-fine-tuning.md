@@ -145,12 +145,13 @@ return w
 
 Wait for the pushed `[ymir_subagent completed]` mail — never poll children.
 
-### 5. Extract full untruncated scripts from `session.db`
+### 5. Extract full untruncated scripts (`handoffs full=true` or `session.db`)
 
 `query{from="reports"}` truncates `summary` at 2000 bytes, and raw `SELECT data FROM agent_message`
-truncates cells at 4000 bytes (breaking `json.decode`). Always extract the final `done{}` call's
-Lua argument directly in SQL via `json_each`:
-
+truncates cells at 4000 bytes (breaking `json.decode`). Prefer `query{from="handoffs",
+where={run=item.id}, full=true}` (keeps up to 32 KiB per handoff; note `full=true` cannot be
+combined with `sql=` or `schema=true`). When a run wrote its scripts outside the handoff body,
+extract the final `done{}` call's Lua argument directly in SQL via `json_each`:
 ```lua
 local runs = {
   {id = "yw_...", label = "SONNET 5.5 LOW"},
@@ -201,11 +202,11 @@ and verify end-to-end with the narrow test suite + a real execution benchmark.
 
 ---
 
-## Real case study: Plan P989 (7 rounds, 35 tasks, ~$2.50)
+## Real case study: Plan P989 (11 rounds, 55 tasks)
 
-During Plan P989 (data helpers + unified `git{args}` + low-boilerplate TOON output), 7 rounds
-tested 35 tasks (`A`–`AE`) across 34 model runs (`sonnet-5-5` `low`/`med`, `sonnet-4-6` `med`,
-`opus-5-5` `med`/`high`, `gemini-4-neon` `med`/`high`).
+During Plan P989 (data helpers + unified `git{args}` + strict result fields + low-boilerplate TOON
+output), 11 rounds tested 55 tasks (`A`–`AY`) across 54+ model runs (`sonnet-5-5` `low`/`med`,
+`sonnet-4-6` `med`, `opus-5-5` `med`/`high`, `gemini-4-neon` `med`/`high`).
 
 | Round | Candidate | Models | Tasks | Cost | Score | Key changes triggered |
 |---|---|---|---|---|---|---|
@@ -216,11 +217,15 @@ tested 35 tasks (`A`–`AE`) across 34 model runs (`sonnet-5-5` `low`/`med`, `so
 | 5 | v3.2 | 5 (incl. `low`) | U–Y | ~$0.29 | 25/25 | Smart `count(r, "field")` disambiguation in Zig + optional identity `group_by(xs)` |
 | 6 | v3.3 | 5 (incl. `low`) | Z1–Z5 | ~$0.38 | 25/25 | Verified `read{json=true}` + `store`/`load`, Zig `\n`/`\"`/`]=]` raw brackets, dotted helpers, `subagent.review` `query_skip`, multi-range `read` + `pcall(git, ...)` |
 | 7 | v3.4 | 5 (incl. `low`) | AA–AE | ~$0.33 | 25/25 | Verified `zon`/`logs` queries, `help{load}` + `ask_user` destructive guard, multi-arg `text()`, 3000L symbol+#tag edit, git maintenance + `pcall` cherry-pick abort |
+| 8 | v3.5 | 5 (incl. `low`) | AF–AJ | ~$0.40 | 24/25 | Caught `search{in=}` Lua keyword trap on `low`/`med` -> add `scope=` alias + document `["in"]` |
+| 9 | v3.6 | 5 (incl. `low`) | AK–AO | ~$0.88 | 25/25 | Large-codebase stress (15.8kL multi-hunk `#tag` edits, spills, 3-lane parallel code+review); caught critical runtime gap: `workflow/runtime.zig:setup_env` did not register `data_helpers` |
+| 10 | v3.7 | 5 (incl. `low`) | AP–AT | ~$0.42 | 25/25 | Heavy HTTP truncation retry (4 MiB), MCP hyphenated tools, orchestrator role, git impact analytics; caught compression regressions (`sort_by` boolean dir, omitted `"a.b"`) and MCP optional-field fallback vs strict `__index` |
+| 11 | v3.8 | 5 (incl. `low`) | AU–AY | ~$0.40 | running | System/logs/JSONL diagnostics, rich coordination (`plan`/`backlog`/`claim`/`msg`/`ask_user`), AST call-graph `having`/`agg`, `resume{}` + `pcall(git)` rollback, Lua 5.4 sharp edges (`json.array{}`, `plain=true`, `:replace()`, `store`/`load`) |
 
-**Result:** Rounds 3–7 achieved **115/115 clean scripts (100%)**, including `sonnet-5-5` `low`,
-with zero `git.<verb>`, zero `tostring()`, zero `ipairs(r)` bugs, zero shell-outs, and zero manual
-filter/sort/format `for` loops.
-
+**Result:** Rounds 3–10 achieved **189/190 clean scripts** across 5 models (including `sonnet-5-5`
+`low`), with zero `git.<verb>`, zero `tostring()`, zero `ipairs(r)` bugs, zero shell-outs, and
+zero manual filter/sort/format `for` loops — while surfacing high-impact runtime bugs before code
+merged.
 ### Real defects caught and how they were fixed
 
 1. **`ipairs(r)` on a tool result (`sonnet-5-5` `low`, Round 1 Task A)**
@@ -272,33 +277,157 @@ filter/sort/format `for` loops.
      `query_skip`, or failed when accessing `.id` instead of `.run`.
    - *Prompt fix:* Documented both explicitly under Delegation and verified 5/5 in Round 6 Task Z4.
 
+9. **Data helpers absent in workflow VM (`workflow/runtime.zig:setup_env`, Round 9 Task AM)**
+   - *Failure:* 3/5 models naturally used `map(...)` inside `workflow.start{code=...}`, which would
+     fail at runtime because the workflow VM did not register `data_helpers`.
+   - *Runtime fix:* Register pure deterministic `data_helpers` inside `workflow/runtime.zig:setup_env`.
+
+10. **Prompt over-compression regressions & strict `__index` optional fields (Round 10 Tasks AP, AQ)**
+    - *Failure:* Compressing `sort_by(xs, "a.b"|fn?, "asc"|"desc"?)` to `sort_by` caused 2/5 models
+      to pass boolean `true` for descending; dropping explicit `"a.b"` caused fallback closures;
+      3/5 models wrote `res.json or res.rows or res` on MCP results.
+    - *Runtime + prompt fix:* Keep `"a.b"` and `"asc"|"desc"` explicit in `prompts/codemode.zig`,
+      and make `Eval.on_text_table_miss` return `nil` for legitimate optional fields (`json`,
+      `more`, `qid`, `job`, `pid`, `truncated`, `content`) while failing loudly on unknown typos.
+
+11. **Live dogfooding catches (during coordinator execution)**
+    - *Failures:* `plan{id=...}` refused by `static_check` until `help.zig` `ARGUMENTS` lists `"id"`;
+      `resume{run="rN", ...}` rejected when wrapped in `text(resume{...})` (must be sent bare as
+      the sole statement); `query{from=..., full=true}` cannot be combined with `sql=`/`schema=true`.
+    - *Fix:* Fold every live coordinator friction immediately into the acceptance criteria, runtime
+      contract, or prompt one-liner.
+
 ---
 
-## Reusable task-design checklist (7 dimensions)
+## How to cover the full surface and hunt blind spots
 
-When building a new probe suite, cover all 7 orthogonal dimensions across rounds:
+Probing only happy-path tools misses the sharp edges that fail in long real sessions. Follow a
+four-step coverage method before declaring a prompt or helper change complete:
+
+### A. Inventory the actual surface in code (ground truth first)
+
+Never design coverage from memory. Query and inspect the real definitions:
+1. **All helper & tool signatures:** `server/src/codemode/help.zig` (signatures, `ARGUMENTS`,
+   topics), `server/src/codemode/surface.zig`, `server/src/codemode/static_check.zig`, and
+   `server/src/codemode/description.zig`.
+2. **All prompt layers:** `server/src/prompts/{codemode,system,topics,hints,coordination,guides}.zig`
+   and role prompts under `server/src/prompts/roles/`.
+3. **All execution VMs:** both main codemode (`server/src/codemode/codemode.zig`) and the journaled
+   workflow VM (`server/src/workflow/runtime.zig:setup_env`), checking which globals are registered
+   or stripped in each environment.
+
+### B. Cover all 11 orthogonal edge-case dimensions
+
+Track tested tasks (`A`..`Z`, `AA`..`ZZ`) against these 11 dimensions so no area stays dark:
 
 1. **Nested JSON / JSONL + optional fields:** `read{json=true}` (`.data`), `read{jsonl=true}`
    (`.rows`), `flat_map` with missing arrays, dotted paths, `pcall(json.decode)`.
-2. **Query pushdown + SQLite forensics:** `where` (`in`, `gt`, `like`), `group`/`agg`/`order`/`limit`,
-   cross-backend `qid` pipes, `from="messages"` with `of=`, SQLite `db=`/`sql=` (no `from=`) with
-   `json_each`/`json_extract` for >4000B cells, structured files (`zon`/`json`/`logs`).
-3. **Surgical reads & edits:** >800L files (`outline`, `symbol`, `grep{body=true}`, multi-range
-   `lines={{a,b},{c,d}}`), spill `tail=N`, positional `edits={...}` with `#tag`, `before`/`after`
+2. **Query pushdown + SQLite forensics:** `where` (`in`, `gt`, `lt`, `ne`, `like`, `contains`,
+   `prefix`, `suffix`), `group`/`agg`/`having`/`order`/`limit`, cross-backend `qid` pipes,
+   `continue=r.qid` pagination, `from="messages"` with `of=`, `from="handoffs"` with `full=true`,
+   SQLite `schema=true` first then `db=`/`sql=` (no `from=`) with `json_each`/`json_extract`,
+   structured files (`zon`/`toml`/`json`/`logs`).
+3. **Large-codebase reads, AST/call-graph & surgical edits:** >800L and >15kL files (`outline`,
+   `symbol`/`symbols`, `grep{body=true}`, multi-range `lines={{a,b},{c,d}}`), `callers`/`refs`/
+   `imports`/`git_coupled`/`git_churn`/`symbol_history`, spill `tail=N` (never re-run), positional
+   multi-hunk `edits={...}` with `#tag`, `seen=true` after fresh `check{}`/diff, `before`/`after`
    (never `replace` to insert), raw brackets `[==[...]==]` / `[===[...]===]` preserving Zig
-   `\n`, `\t`, `\"`, `]=]`, `]==]`, and bulk `grep -> read{qid} -> edit{qid, expect=N}`.
+   `\n`, `\t`, `\"`, `]=]`, `]==]`, and bulk `edit{glob|qid, dry=true, kinds={"code"}, insert/after/last=true, expect=N}`.
 4. **Unified `git{}` across read, write, and recovery:** cwd shorthand `git{"status","-s"}`,
-   other worktrees `git{args={...}, dir=...}`, write ops (`add`, `commit`, `merge`, `cherry-pick`),
-   `pcall(git, ...)` recovery + `--abort`, zero `git.<verb>` relapse, destructive-op refusal via
-   `ask_user{}`.
+   other worktrees `git{args={...}, dir=...}`, write ops (`add`, `commit`, `merge`, `cherry-pick`,
+   `checkout --`), `pcall(git, ...)` recovery + `--abort`, zero `git.<verb>` relapse,
+   destructive-op refusal via `ask_user{}`.
 5. **Data helpers & output rendering:** all 10 helpers (`filter`, `map`, `flat_map`, `count`,
    `uniq`, `group_by`, `sort_by`, `keys`, `split`, `pick`), literal `count(..., true)` on magic
-   chars, mixed-section `return {...}`, multi-arg `text(...)`, zero `tostring()`, zero `.. text(r)`.
-6. **Zero shell-out & session state:** `stat{}`, `procs{}`, `disk_free{}`, `store()`/`load()`,
-   `run{cmd=..., expect="any"}` for builds/tests only, `help{load="..."}` before non-core tools.
-7. **Coordination & delegation:** `plan{}`, conditional `backlog{}`, `workflow.start` (built-in
-   `"lane"` and custom `code` with `.run` + `wait{runs={...}}`), `subagent.code` + `subagent.review`
-   with `query`/`query_skip`, `subagent.handoff{id=...}`, `wait{mail=true}` (no polling).
+   chars, dotted `"a.b"`, explicit `"asc"|"desc"`, identity `group_by(xs)`, mixed-section
+   `return {...}`, multi-arg `text(...)`, zero `tostring()`, zero `.. text(r)`, zero `ipairs(r)`.
+6. **Lua 5.4 & Ymir runtime sharp edges:** Lua keyword table keys (`["in"]`), `json.array{}` for
+   empty JSON arrays (never `{}`), `:trim()` / `:replace()` (avoiding `string.gsub` pattern magic),
+   `re.match`/`re.find`, `expect="ok"|"any"|"fail"`, `always=true`, `structured=true`, `store()`/
+   `load()`, strict `__index` optional fields vs typo errors.
+7. **HTTP egress & MCP dynamic tools:** `http.get|post|put|patch|delete`, `r.truncated` retry up to
+   4 MiB, `r.json` vs `r.body` (never `json.decode(r.text)`), `help{kind="mcp"}`, `signature()`/
+   `contract()`, hyphenated MCP tool names `mcp.srv["my-tool"]{..., expect="any"}`.
+8. **Zero shell-out, system inspection & verification/UI E2E:** `stat{}`, `procs{}`, `disk_free{}`,
+   `check{}`, `tests{}`, `steps{}`, `headless{}`, `gate{}`, `run{cmd=..., expect="any"}` for
+   builds/tests only, `wait_for{job=...}` on background/auto-promoted jobs, `help{load="..."}`.
+9. **Error recovery & rollback:** bare `resume{run="rN", ...}` (sole statement, never inside
+   `text(...)`), partial-write recovery without re-running completed effects, `pcall` around
+   fallible ops + git rollback on failed `check{}`.
+10. **Coordination & knowledge tools:** `plan{}` create/step/id, `backlog{}`, `claim{}`, `msg{}`
+    (`[ymir finding]` / `[ymir decision]`), `ask_user{}`, `lessons{}`, `lesson{}`,
+    `search{["in"]|scope}`, `decision{}`, `transcript{}`.
+11. **Delegation, workflows & role boundaries:** `main` (`workflow.start`) vs `orchestrator`
+    (`workflow.run` + `subagent.wait` + `subagent.handoff` + `branch` + `done`) vs workers/
+    reviewers/investigators, workflow `code` replay determinism (`.run`, `wait{runs={...}}`
+    before `subagent.review{of=, query|query_skip}`, `workflow.patch` auto-resume, pure
+    `data_helpers` inside workflow VM), `wait{mail=true}` (no polling).
+
+### C. Use an adversarial `claude-fable-5-2` (`high`) blind-spot hunter
+
+After covering the obvious dimensions, spawn one read-only `subagent.investigate` using
+`claude-subscription/claude-fable-5-2` at `high` effort (`worktree = false`) with:
+1. The exact list of tasks already probed (`A`–`...`).
+2. The ground-truth files to inspect (`help.zig`, `prompts/*`, `codemode.zig`, `helpers.zig`,
+   `static_check.zig`, `workflow/runtime.zig`).
+3. A directive to return:
+   - 10–15 ranked, genuinely uncovered blind spots with `file:line` citations.
+   - Ready-to-run task specs for the next 2–3 probe rounds.
+   - Any real prompt/runtime mismatches or footguns to fold into the code lane's acceptance
+     criteria.
+
+Then fan out those new rounds across the 5-model probe harness and feed every new finding back
+into the 3-bucket loop before locking the implementation.
+
+### D. Fold live dogfooding into the loop
+
+Every error you personally hit while orchestrating probes or merging lanes (stale `help.zig`
+argument lists, `resume{}` wrapper restrictions, `query{}` flag incompatibilities) is a real-world
+reproduction. Add it to the task checklist and acceptance criteria immediately.
+
+---
+
+## Acceptance criteria and post-fix leak/correctness verification
+
+Before launching the implementation lane, lock every validated finding into the active plan's
+acceptance criteria (`plan{action="step", plan=N, step=K, accept={...}}`; keep each criterion a
+single line <= 240 bytes). After code lands and before closing the plan, verify all 5 gates:
+
+### 1. Functional & contract parity criteria
+- Every runtime change validated in the probe rounds has focused unit and live integration tests
+  (strict `__index` optional vs typo keys, unified `git{args, dir}` + zero `git.<verb>`, mixed
+  `show_sections`, `data_helpers` in both codemode and workflow VMs, `count(..., plain?)` smart
+  disambiguation, `group_by` identity, `pick` dotted paths, `plan{id=}`, `search{scope=}`,
+  MCP timeout auto-promote/hint, auto-emit bare calls).
+- Contract and golden suites pass (`codemode description`, `contract parity`, `coordination tools`,
+  `codemode hint`, `capability`, `vm_golden`, `bench request: `).
+- Zero deprecated syntax (`git.<verb>`, `db{}`) remains in prompts, topics, hints, surface, or
+  static checks (`grep` returns 0 hits outside intentional rejection/migration tests).
+
+### 2. Zero memory leaks (Zig allocator verification)
+- All affected server test filters run via `tests{names={...}}` / `zig build test_server -Dfilter=...`
+  using `std.testing.allocator`, which automatically fails on any leaked allocation or double free.
+- Verify any newly added arena/table/string allocations in `lua/`, `codemode/`, `git/`, and
+  `workflow/` have explicit `defer`/`errdefer` ownership and pass `test_server` with **0 leaks**.
+
+### 3. Zero hardcoded local-path or secret leaks
+- Run `zig build diff_lint -Dbase=<base>` and confirm **0 fail** — including the permanent
+  `local_path_leak` fail rule in `tools/diff_lint.zig` (which rejects hardcoded user home paths
+  across strings, multiline strings, and comments outside synthetic placeholder names).
+- Audit the full merged diff (`git.diff{range="<base>..HEAD"}`) for any stray debug code (for
+  example temporary golden-dump hooks in `process.zig`), local home paths, or untracked artifacts.
+
+### 4. Compile, format, and independent diff review
+- Run `zig build check` (all targets, not only `-Dui=none`), `zig fmt --check` on all changed
+  `.zig` files, and `zig build verify_table -Dbase=<base>`.
+- Run an independent diff review using `claude-subscription/claude-fable-5-2` at `high` effort
+  (`subagent.review{of=<run_id>, query_skip=...}`) and resolve every blocker before merging onto
+  `main`.
+
+### 5. Real end-to-end execution benchmark
+- Run the end-to-end bench (`zig build bench` / Opus 5.5 `high` bench) on the merged tip to prove
+  the prompt + helper changes improve real tool-calling accuracy, script compactness, and error
+  rates without regressions.
 
 ---
 
@@ -324,9 +453,14 @@ To compare two prompt variants (`A` vs `B`) objectively:
   include *"Do NOT touch `backlog{}` or `plan{}` — ignore open project items"* in read-only probe
   instructions.
 - **Truncated summaries:** Never grade probes from `query{from="reports"}` alone (cut at 2000B).
-  Always read `session.db` via `json_each`.
+  Use `query{from="handoffs", where={run=...}, full=true}` (up to 32 KiB) or read `session.db` via
+  `json_each`.
 - **Missing `query_skip`:** Both `subagent.investigate` and `subagent.review` reject launches
   without `query` or a non-empty `query_skip`.
+- **Do not leak local paths in goldens or debug hooks:** Never leave temporary dump paths or
+  hardcoded local home directories in code, tests, or regenerated fixtures. `zig build diff_lint`
+  enforces `local_path_leak` as a hard failure.
 - **Do not run codegen probes as a substitute for execution benches:** Once prompt/helper changes
-  land in code, always run `zig build check`, affected `-Dfilter` server tests, `zig build diff_lint`,
-  and an end-to-end bench (`zig build bench`) to verify real runtime behavior.
+  land in code, always run `zig build check`, affected `-Dfilter` server tests (0 memory leaks),
+  `zig build diff_lint` (0 path leaks / 0 fail), an independent Fable 5.2 `high` review, and an
+  end-to-end bench to verify real runtime behavior.
