@@ -5,22 +5,29 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::jsonrpc::{
     INITIALIZED_LINE, Incoming, PROTOCOL_VERSION, RpcError, decode_line, encode_request,
 };
+use crate::queue::{Call, Outcome, Queue, QueueError, Reply, StopDecision, StopGuard};
 use crate::sessions::Sessions;
 use crate::timeline::{Change, Timeline};
 use crate::transport::{ConnectionState, Inbound, Transport, TransportError, Wake};
 use crate::types::{
-    ClientCapabilities, ClientInfo, InitializeParams, Input, Method, ProjectSessionsParams,
-    ProjectSessionsResult, SessionParams, SnapshotMode, SubscribeParams, SubscribeResult,
-    TurnStartParams,
+    ClientCapabilities, ClientInfo, CommandInfo, CommandsListResult, EventType, FilesFindParams,
+    FilesFindResult, Image, InitializeParams, Input, Method, ModelInfo, ModelListParams,
+    ModelListResult, MutateParams, ProjectSessionsParams, ProjectSessionsResult, QueueCancelParams,
+    QueueClearResult, QueueEntry, QueueResult, SessionParams, SettingsWriteParams, SkillInfo,
+    SnapshotMode, SubscribeParams, SubscribeResult, TurnMode, TurnStartParams, WriteScope,
 };
 
 pub const CLIENT_NAME: &str = "ymir-gui-rs";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The paths one `x-ymir/files/find` asks for.
+pub const FILES_MAX: i64 = 32;
 
 /// What a reply answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,8 +37,49 @@ enum Pending {
     Subscribe {
         session: String,
     },
-    /// A reply with no state to read (`turn/start`, `turn/interrupt`, `session/unsubscribe`).
+    /// The call the queue has in flight.
+    Queue(Method),
+    QueueList {
+        session: String,
+    },
+    Commands,
+    Models,
+    Files {
+        query: String,
+    },
+    /// A reply with no state to read (`turn/interrupt`, `session/unsubscribe`, `settings/write`).
     Ack(Method),
+}
+
+/// What the composer does after a reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComposerNote {
+    /// The host took the composer's own text: empty it.
+    Sent,
+    /// Put this text in the composer.
+    Replace(String),
+}
+
+/// The completion data of the selected session: `commands/list`, `model/list` and the last
+/// `x-ymir/files/find`.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub commands: Vec<CommandInfo>,
+    pub skills: Vec<SkillInfo>,
+    pub models: Vec<ModelInfo>,
+    /// The query of `files`; the last one asked is `files_asked`.
+    pub files_query: Option<String>,
+    pub files: Vec<String>,
+    files_asked: Option<String>,
+}
+
+impl Catalog {
+    /// The paths of `x-ymir/files/find` for `query`, as a scene or a test gives them.
+    pub fn set_files(&mut self, query: &str, paths: Vec<String>) {
+        self.files_query = Some(query.to_owned());
+        self.files_asked = Some(query.to_owned());
+        self.files = paths;
+    }
 }
 
 pub struct Client<T: Transport> {
@@ -49,8 +97,11 @@ pub struct Client<T: Transport> {
     error: Option<String>,
     /// The link generation `initialize` was last sent on: one handshake per link.
     initialized: Option<u64>,
-    /// The host acknowledged a `turn/start` since `take_turn_accepted` was last called.
-    turn_accepted: bool,
+    /// What the composer does after the last reply that concerns it.
+    note: Option<ComposerNote>,
+    queue: Queue,
+    catalog: Catalog,
+    stop: StopGuard,
 }
 
 impl<T: Transport> Client<T> {
@@ -66,7 +117,10 @@ impl<T: Transport> Client<T> {
             timeline: None,
             error: None,
             initialized: None,
-            turn_accepted: false,
+            note: None,
+            queue: Queue::new(CLIENT_NAME),
+            catalog: Catalog::default(),
+            stop: StopGuard::default(),
         }
     }
 
@@ -119,7 +173,8 @@ impl<T: Transport> Client<T> {
         self.timeline.as_ref().map(Timeline::session)
     }
 
-    /// Takes everything the transport has; returns whether anything the view shows changed.
+    /// Takes everything the transport has; returns whether anything the view shows changed. A
+    /// local queue entry goes once its turn has ended.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
         while let Some(inbound) = self.transport.poll() {
@@ -128,20 +183,181 @@ impl<T: Transport> Client<T> {
                 Inbound::Line(line) => self.read_line(&line),
             };
         }
+        if let Some(call) = self.queue.next_due(self.running()) {
+            self.dispatch(call, Vec::new());
+            changed = true;
+        }
         changed
     }
 
-    /// A `turn/start` waits for its reply.
-    pub fn turn_starting(&self) -> bool {
-        self.pending
-            .values()
-            .any(|pending| *pending == Pending::Ack(Method::TurnStart))
+    /// A turn of the selected session runs.
+    pub fn running(&self) -> bool {
+        self.timeline.as_ref().is_some_and(Timeline::running)
     }
 
-    /// Whether the host acknowledged a `turn/start` since the last call: the composer's text went
-    /// out and may be cleared.
-    pub fn take_turn_accepted(&mut self) -> bool {
-        std::mem::take(&mut self.turn_accepted)
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    /// The queue, for a scene or a test that fills it without a host.
+    pub fn queue_mut(&mut self) -> &mut Queue {
+        &mut self.queue
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// The catalog, for a scene or a test that fills it without a host.
+    pub fn catalog_mut(&mut self) -> &mut Catalog {
+        &mut self.catalog
+    }
+
+    /// What the composer does after the last reply that concerns it, once.
+    pub fn take_note(&mut self) -> Option<ComposerNote> {
+        self.note.take()
+    }
+
+    /// The composer's text (and `images`, which go only with a text sent at once): queued while
+    /// a turn runs in `Queue` mode, else sent as `turn/start` (`Steer` goes into the running turn).
+    pub fn submit(
+        &mut self,
+        text: &str,
+        mode: TurnMode,
+        images: Vec<Image>,
+    ) -> Result<Outcome, QueueError> {
+        let outcome = self.queue.submit(text, mode, self.running())?;
+        self.follow(&outcome, images);
+        Ok(outcome)
+    }
+
+    /// An action on a queue bubble.
+    pub fn act(&mut self, action: crate::queue::Action) -> Result<Outcome, QueueError> {
+        let outcome = self.queue.act(action, self.running())?;
+        self.follow(&outcome, Vec::new());
+        Ok(outcome)
+    }
+
+    fn follow(&mut self, outcome: &Outcome, images: Vec<Image>) {
+        if let Outcome::Call(call) = outcome {
+            self.dispatch(call.clone(), images);
+        }
+    }
+
+    /// Stop: the first press withdraws the host's queue and interrupts; another one within
+    /// `STOP_WAIT_MS` waits for the turn to end.
+    pub fn stop(&mut self, now_ms: u64) -> StopDecision {
+        let decision = self.stop.request_stop(self.running(), now_ms);
+        if decision == StopDecision::ClearAndAbort
+            && !self.queue.remote().is_empty()
+            && let Ok(Outcome::Call(call)) = self.queue.clear()
+        {
+            self.dispatch(call, Vec::new());
+        }
+        if decision != StopDecision::Ignored {
+            // A failed send is kept in `error`.
+            let _sent = self.interrupt();
+        }
+        decision
+    }
+
+    /// Asks for the project's paths that match `query`, once per query.
+    pub fn find_files(&mut self, query: &str) {
+        if self.catalog.files_asked.as_deref() == Some(query) {
+            return;
+        }
+        let Some(session) = self.selected().map(str::to_owned) else {
+            return;
+        };
+        let params = FilesFindParams {
+            session,
+            query: Some(query.to_owned()),
+            limit: Some(FILES_MAX),
+        };
+        let pending = Pending::Files {
+            query: query.to_owned(),
+        };
+        if self.ready && self.send(Method::FilesFind, &params, pending).is_ok() {
+            self.catalog.files_asked = Some(query.to_owned());
+        }
+    }
+
+    /// `settings/write` of a session key (`model`, `mode`, `thinking`).
+    pub fn write_setting(&mut self, key: &str, value: &str) {
+        let Some(session) = self.selected().map(str::to_owned) else {
+            return;
+        };
+        let params = SettingsWriteParams {
+            session,
+            scope: WriteScope::Session,
+            key: key.to_owned(),
+            value: Value::String(value.to_owned()),
+        };
+        self.request_or_note(Method::SettingsWrite, &params);
+    }
+
+    /// Sends the queue's call; one that may have reached the host becomes its hold.
+    fn dispatch(&mut self, call: Call, images: Vec<Image>) {
+        let Some(session) = self.selected().map(str::to_owned) else {
+            self.queue.refused();
+            return;
+        };
+        let result = match call {
+            Call::Start {
+                text,
+                mode,
+                request,
+                ..
+            } => {
+                let params = TurnStartParams {
+                    session,
+                    input: Input {
+                        text,
+                        images: (!images.is_empty()).then_some(images),
+                    },
+                    mode: Some(mode),
+                    client_request_id: Some(request),
+                };
+                self.queued_request(Method::TurnStart, &params)
+            }
+            Call::Cancel { id, request, .. } => {
+                let params = QueueCancelParams {
+                    session,
+                    id,
+                    client_request_id: Some(request),
+                };
+                self.queued_request(Method::QueueCancel, &params)
+            }
+            Call::Clear { request } => {
+                let params = MutateParams {
+                    session,
+                    client_request_id: Some(request),
+                };
+                self.queued_request(Method::QueueClear, &params)
+            }
+        };
+        match result {
+            Ok(()) => {}
+            Err(error @ TransportError::NotConnected) => {
+                self.queue.refused();
+                self.error = Some(error.to_string());
+            }
+            Err(error) => {
+                self.queue.lost();
+                self.error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn queued_request(
+        &mut self,
+        method: Method,
+        params: &impl Serialize,
+    ) -> Result<(), TransportError> {
+        if !self.ready {
+            return Err(TransportError::NotConnected);
+        }
+        self.send(method, params, Pending::Queue(method))
     }
 
     /// Shows `session` and subscribes to it; the previous one is unsubscribed while the link is
@@ -159,25 +375,10 @@ impl<T: Transport> Client<T> {
             self.request_or_note(Method::SessionUnsubscribe, &params);
         }
         self.timeline = Some(Timeline::new(session));
+        self.queue.reset();
+        self.catalog = Catalog::default();
+        self.stop.clear();
         self.subscribe();
-    }
-
-    /// Sends `turn/start` with `text` to the selected session. A failed send is also kept in
-    /// `error`; so is the host's refusal when its reply comes.
-    pub fn start_turn(&mut self, text: &str) -> Result<(), TransportError> {
-        self.error = None;
-        let result = match self.selected() {
-            Some(session) => {
-                let params = TurnStartParams {
-                    session: session.to_owned(),
-                    input: Input { text: text.into() },
-                };
-                self.request(Method::TurnStart, &params)
-            }
-            None => Err(TransportError::NotConnected),
-        };
-        self.note(&result);
-        result
     }
 
     /// Sends `turn/interrupt` to the selected session; a failed send is also kept in `error`.
@@ -208,6 +409,8 @@ impl<T: Transport> Client<T> {
         }
         self.ready = false;
         self.pending.clear();
+        // A call in flight may have reached the host before the link changed.
+        self.queue.lost();
         self.state = state;
         if let ConnectionState::Connected { generation } = self.state
             && self.initialized != Some(generation)
@@ -235,6 +438,9 @@ impl<T: Transport> Client<T> {
             },
             Ok(Incoming::Event(event)) => {
                 let mut changed = self.sessions.apply(&event);
+                if self.selected() == Some(event.session.as_str()) {
+                    changed |= self.queue_event(event.kind, event.seq, &event.data);
+                }
                 if let Some(timeline) = self.timeline.as_mut() {
                     match timeline.apply(&event) {
                         Change::Applied => changed = true,
@@ -256,10 +462,40 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// `queue.updated` loads the host's queue; a turn's end lets the local queue go on.
+    fn queue_event(&mut self, kind: EventType, seq: Option<i64>, data: &Value) -> bool {
+        match kind {
+            EventType::QueueUpdated => {
+                match serde_json::from_value::<Vec<QueueEntry>>(data.clone()) {
+                    Ok(rows) => match self.queue.updated(seq, rows) {
+                        Ok(changed) => changed,
+                        Err(error) => {
+                            self.error = Some(format!("queue.updated: {error}"));
+                            true
+                        }
+                    },
+                    Err(error) => {
+                        self.error = Some(format!("queue.updated: {error}"));
+                        true
+                    }
+                }
+            }
+            EventType::TurnCompleted => {
+                self.queue.turn_ended();
+                self.stop.clear();
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn reply(&mut self, pending: Pending, result: Result<Value, RpcError>) -> bool {
         let value = match result {
             Ok(value) => value,
             Err(error) => {
+                if matches!(pending, Pending::Queue(_)) {
+                    self.queue.refused();
+                }
                 self.error = Some(format!("{}: {}", pending_name(&pending), error.message));
                 return true;
             }
@@ -279,16 +515,12 @@ impl<T: Transport> Client<T> {
                 self.subscribe();
                 true
             }
-            Pending::Sessions => match serde_json::from_value::<ProjectSessionsResult>(value) {
-                Ok(result) => {
+            Pending::Sessions => {
+                if let Some(result) = self.decode::<ProjectSessionsResult>(&pending, value) {
                     self.sessions.set(result);
-                    true
                 }
-                Err(error) => {
-                    self.error = Some(format!("project/sessions: {error}"));
-                    true
-                }
-            },
+                true
+            }
             Pending::Subscribe { session } => {
                 let Some(timeline) = self.timeline.as_mut().filter(|t| t.session() == session)
                 else {
@@ -300,6 +532,7 @@ impl<T: Transport> Client<T> {
                         ..
                     }) => {
                         timeline.load(snapshot);
+                        self.load_session_lists(&session);
                         true
                     }
                     Ok(SubscribeResult { snapshot: None, .. }) => false,
@@ -309,11 +542,96 @@ impl<T: Transport> Client<T> {
                     }
                 }
             }
-            Pending::Ack(Method::TurnStart) => {
-                self.turn_accepted = true;
+            Pending::Queue(_) => self.queue_reply(&value),
+            Pending::QueueList { ref session } => {
+                if self.selected() != Some(session.as_str()) {
+                    return false;
+                }
+                if let Some(result) = self.decode::<QueueResult>(&pending, value)
+                    && let Err(error) = self.queue.load(result.queue)
+                {
+                    self.error = Some(format!("queue/list: {error}"));
+                }
+                true
+            }
+            Pending::Commands => {
+                if let Some(result) = self.decode::<CommandsListResult>(&pending, value) {
+                    self.catalog.commands = result.commands;
+                    self.catalog.skills = result.skills;
+                }
+                true
+            }
+            Pending::Models => {
+                if let Some(result) = self.decode::<ModelListResult>(&pending, value) {
+                    self.catalog.models = result.models;
+                }
+                true
+            }
+            Pending::Files { ref query } => {
+                if self.catalog.files_asked.as_deref() != Some(query.as_str()) {
+                    return false;
+                }
+                let query = query.clone();
+                if let Some(result) = self.decode::<FilesFindResult>(&pending, value) {
+                    self.catalog.files_query = Some(query);
+                    self.catalog.files = result.paths;
+                }
                 true
             }
             Pending::Ack(_) => false,
+        }
+    }
+
+    /// The host took the queue's call in flight: the composer may get text back.
+    fn queue_reply(&mut self, value: &Value) -> bool {
+        let draft = matches!(self.queue.flight(), Some(Call::Start { key: None, .. }));
+        let seq = value.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        let withdrawn = serde_json::from_value::<QueueClearResult>(value.clone())
+            .map(|result| result.withdrawn)
+            .unwrap_or_default();
+        self.note = match self.queue.accepted(seq, &withdrawn) {
+            Reply::Done if draft => Some(ComposerNote::Sent),
+            Reply::Done => self.note.take(),
+            Reply::Edit(text) | Reply::Restore(text) => Some(ComposerNote::Replace(text)),
+        };
+        true
+    }
+
+    /// The selected session's queue, commands and models.
+    fn load_session_lists(&mut self, session: &str) {
+        let params = SessionParams {
+            session: session.to_owned(),
+        };
+        let lists = [
+            (
+                Method::QueueList,
+                Pending::QueueList {
+                    session: session.to_owned(),
+                },
+            ),
+            (Method::CommandsList, Pending::Commands),
+        ];
+        for (method, pending) in lists {
+            if let Err(error) = self.send(method, &params, pending) {
+                self.error = Some(error.to_string());
+            }
+        }
+        let params = ModelListParams {
+            session: session.to_owned(),
+        };
+        if let Err(error) = self.send(Method::ModelList, &params, Pending::Models) {
+            self.error = Some(error.to_string());
+        }
+    }
+
+    /// The result of `pending`, or `None` with the error kept.
+    fn decode<R: DeserializeOwned>(&mut self, pending: &Pending, value: Value) -> Option<R> {
+        match serde_json::from_value(value) {
+            Ok(result) => Some(result),
+            Err(error) => {
+                self.error = Some(format!("{}: {error}", pending_name(pending)));
+                None
+            }
         }
     }
 
@@ -376,7 +694,11 @@ fn pending_name(pending: &Pending) -> &'static str {
         Pending::Initialize => Method::Initialize.as_str(),
         Pending::Sessions => Method::ProjectSessions.as_str(),
         Pending::Subscribe { .. } => Method::SessionSubscribe.as_str(),
-        Pending::Ack(method) => method.as_str(),
+        Pending::QueueList { .. } => Method::QueueList.as_str(),
+        Pending::Commands => Method::CommandsList.as_str(),
+        Pending::Models => Method::ModelList.as_str(),
+        Pending::Files { .. } => Method::FilesFind.as_str(),
+        Pending::Queue(method) | Pending::Ack(method) => method.as_str(),
     }
 }
 
@@ -436,12 +758,21 @@ mod tests {
         );
         assert_eq!(client.timeline().map(|t| t.rows().len()), Some(1));
 
-        client.start_turn("hello there").unwrap();
+        client
+            .submit("hello there", TurnMode::Steer, Vec::new())
+            .unwrap();
         let start = client.transport().requests(Method::TurnStart);
         assert_eq!(
             start[0].params,
-            json!({ "session": "s1", "input": { "text": "hello there" } })
+            json!({
+                "session": "s1",
+                "input": { "text": "hello there" },
+                "mode": "steer",
+                "client_request_id": "ymir-gui-rs-1"
+            })
         );
+        while client.pump() {}
+        assert_eq!(client.take_note(), Some(ComposerNote::Sent));
 
         let host = client.transport_mut();
         let turn = json!({ "id": "t1", "status": "running", "input_item": "u1" });
@@ -508,10 +839,9 @@ mod tests {
             ConnectionState::Disconnected { .. }
         ));
         assert!(!client.ready());
-        assert!(matches!(
-            client.start_turn("x"),
-            Err(TransportError::NotConnected)
-        ));
+        client.submit("x", TurnMode::Steer, Vec::new()).unwrap();
+        assert_eq!(client.error(), Some("not connected to the host"));
+        assert!(client.queue().flight().is_none() && client.queue().hold().is_none());
     }
 
     #[test]

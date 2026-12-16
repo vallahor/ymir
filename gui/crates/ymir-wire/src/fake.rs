@@ -1,5 +1,9 @@
 //! An in-memory host for tests and scenes: it answers requests from a fixed list of sessions and
 //! sends the events a test queues. No socket, no thread, no clock.
+//!
+//! It keeps one queue per session: `turn/start` in `queue` mode adds an entry, `queue/cancel` and
+//! `queue/clear` take entries out, and each change sends `queue.updated` (without a seq, so the
+//! timeline's order stays the test's).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -11,8 +15,9 @@ use crate::jsonrpc::{
 };
 use crate::transport::{ConnectionState, Inbound, Transport, TransportError};
 use crate::types::{
-    ErrorKind, Event, Item, Method, ServerMethod, Session, Snapshot, SubscribeParams,
-    SubscribeResult,
+    CommandsListResult, ErrorKind, Event, EventType, FilesFindParams, Item, Method, ModelInfo,
+    QueueCancelParams, QueueEntry, SearchBackend, ServerMethod, Session, SessionParams, Snapshot,
+    SubscribeParams, SubscribeResult, TurnMode, TurnStartParams,
 };
 
 #[derive(Debug, Default)]
@@ -20,6 +25,14 @@ pub struct FakeHost {
     sessions: Vec<Session>,
     /// The items of each session's snapshot.
     items: HashMap<String, Vec<Item>>,
+    /// The inputs each session keeps for later.
+    queues: HashMap<String, Vec<QueueEntry>>,
+    commands: CommandsListResult,
+    models: Vec<ModelInfo>,
+    /// The project's paths `x-ymir/files/find` searches.
+    files: Vec<String>,
+    /// The seq of the last queue change.
+    seq: i64,
     /// What the client gets next: the `Connected` state first, then lines.
     outbox: VecDeque<Inbound>,
     /// Every line the client sent, in order, without its LF.
@@ -43,6 +56,29 @@ impl FakeHost {
         self.items.insert(session.to_owned(), items);
     }
 
+    /// The queue `queue/list` of `session` gives.
+    pub fn set_queue(&mut self, session: &str, entries: Vec<QueueEntry>) {
+        self.queues.insert(session.to_owned(), entries);
+    }
+
+    pub fn queue(&self, session: &str) -> &[QueueEntry] {
+        self.queues.get(session).map_or(&[], Vec::as_slice)
+    }
+
+    /// What `commands/list` gives.
+    pub fn set_commands(&mut self, commands: CommandsListResult) {
+        self.commands = commands;
+    }
+
+    /// What `model/list` gives.
+    pub fn set_models(&mut self, models: Vec<ModelInfo>) {
+        self.models = models;
+    }
+
+    /// The paths `x-ymir/files/find` searches, best first.
+    pub fn set_files(&mut self, files: Vec<String>) {
+        self.files = files;
+    }
     /// Answers every later request of `method` with an `invalid_request` error of `message`.
     pub fn refuse(&mut self, method: Method, message: &str) {
         self.refusals.insert(method, message.to_owned());
@@ -123,10 +159,53 @@ impl FakeHost {
                 )?,
             },
             Method::TurnStart => {
-                let item = format!("u{}", request.id);
-                encode_result(&id, &json!({ "item": item, "queued": false, "seq": 0 }))?
+                let result = self.start(&request)?;
+                encode_result(&id, &result)?
             }
-            Method::TurnInterrupt | Method::SessionUnsubscribe => encode_result(&id, &json!({}))?,
+            Method::QueueList => {
+                let queue = self
+                    .session_of(&request)
+                    .map_or(&[][..], |s| self.queue(&s));
+                encode_result(&id, &json!({ "queue": queue }))?
+            }
+            Method::QueueCancel => {
+                let params: Option<QueueCancelParams> =
+                    serde_json::from_value(request.params.clone()).ok();
+                if let Some(params) = params {
+                    let entries = self.queues.entry(params.session.clone()).or_default();
+                    entries.retain(|entry| entry.id != params.id);
+                    self.queue_changed(&params.session)?;
+                }
+                encode_result(&id, &json!({ "seq": self.seq }))?
+            }
+            Method::QueueClear => {
+                let session = self.session_of(&request).unwrap_or_default();
+                let withdrawn = self.queues.remove(&session).unwrap_or_default();
+                self.queue_changed(&session)?;
+                encode_result(&id, &json!({ "withdrawn": withdrawn, "seq": self.seq }))?
+            }
+            Method::CommandsList => encode_result(&id, &json!(self.commands))?,
+            Method::ModelList => encode_result(&id, &json!({ "models": self.models }))?,
+            Method::FilesFind => {
+                let params: Option<FilesFindParams> =
+                    serde_json::from_value(request.params.clone()).ok();
+                let query = params
+                    .as_ref()
+                    .and_then(|p| p.query.clone())
+                    .unwrap_or_default();
+                let limit = params.and_then(|p| p.limit).unwrap_or(50);
+                let paths: Vec<&String> = self
+                    .files
+                    .iter()
+                    .filter(|path| crate::mention::fuzzy_match(path, &query))
+                    .take(usize::try_from(limit).unwrap_or(0))
+                    .collect();
+                let backend = SearchBackend::Builtin;
+                encode_result(&id, &json!({ "paths": paths, "backend": backend }))?
+            }
+            Method::TurnInterrupt | Method::SessionUnsubscribe | Method::SettingsWrite => {
+                encode_result(&id, &json!({}))?
+            }
             other => {
                 let message = format!("the fake host does not serve {}", other.as_str());
                 encode_error(
@@ -150,6 +229,47 @@ impl FakeHost {
                 items: self.items.get(&session.id).cloned().unwrap_or_default(),
             }),
         })
+    }
+
+    fn session_of(&self, request: &Request) -> Option<String> {
+        serde_json::from_value::<SessionParams>(request.params.clone())
+            .ok()
+            .map(|params| params.session)
+    }
+
+    /// `turn/start`: a `queue` input is kept, any other one goes into the session.
+    fn start(&mut self, request: &Request) -> Result<Value, TransportError> {
+        let item = format!("u{}", request.id);
+        let params: Option<TurnStartParams> = serde_json::from_value(request.params.clone()).ok();
+        let Some(params) = params.filter(|p| p.mode == Some(TurnMode::Queue)) else {
+            return Ok(json!({ "item": item, "queued": false, "seq": self.seq }));
+        };
+        let entry = QueueEntry {
+            id: format!("q{}", request.id),
+            author: None,
+            text: params.input.text,
+            mode: TurnMode::Queue,
+            at: String::new(),
+            image_count: params
+                .input
+                .images
+                .map_or(0, |images| u8::try_from(images.len()).unwrap_or(u8::MAX)),
+        };
+        let id = entry.id.clone();
+        self.queues
+            .entry(params.session.clone())
+            .or_default()
+            .push(entry);
+        self.queue_changed(&params.session)?;
+        Ok(json!({ "item": id, "queued": true, "seq": self.seq }))
+    }
+
+    /// Sends `queue.updated` of `session` after a change.
+    fn queue_changed(&mut self, session: &str) -> Result<(), TransportError> {
+        self.seq += 1;
+        let data = json!(self.queue(session));
+        let event = crate::fixtures::event(None, session, EventType::QueueUpdated, data);
+        self.push_event(&event)
     }
 }
 

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod composer;
 pub mod fixture;
 pub mod theme;
 
@@ -11,18 +12,16 @@ use std::marker::PhantomData;
 
 use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, hairline, row, text};
 use rune_kit::shell::RowStatus;
-use rune_kit::{Button, ButtonVariant, Kit, Markdown, Sidebar, SidebarRow, TextArea, Toolbar};
-use ymir_wire::fixtures::{event, item};
+use rune_kit::{Kit, Markdown, Sidebar, SidebarRow, Toolbar};
 use ymir_wire::socket::STATE_ENV;
 use ymir_wire::{
-    Client, ConnectionState, EventType, ItemKind, ItemStatus, Row, Session, SocketTransport,
-    Transport, default_socket_path,
+    Client, ConnectionState, ItemKind, ItemStatus, Row, Session, SocketTransport, Transport,
+    default_socket_path,
 };
 
 pub const TITLE: &str = "Ymir";
 pub const SIZE: (f32, f32) = (1100.0, 720.0);
 const SIDEBAR_WIDTH: f32 = 260.0;
-const COMPOSER_ROWS_MAX: usize = 8;
 
 /// Which kit the window draws with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +48,7 @@ pub struct State<T: Transport> {
     /// The client holds the selected session's id (`Client::selected`).
     pub client: Client<T>,
     pub composer: TextEdit,
+    pub dock: composer::Dock,
     /// A scene: no host, the client holds fixtures, and a sent message shows at once.
     pub offline: bool,
 }
@@ -59,6 +59,7 @@ impl<T: Transport> State<T> {
             appearance: Appearance::default(),
             client,
             composer: TextEdit::new(""),
+            dock: composer::Dock::default(),
             offline: false,
         }
     }
@@ -78,66 +79,19 @@ impl<T: Transport> State<T> {
         self.client.timeline().is_some_and(|t| t.running())
     }
 
-    /// The error the toolbar shows: the last send or reply that failed.
+    /// The error the toolbar shows: the last queue refusal, or the last send or reply that failed.
     pub fn notice(&self) -> Option<&str> {
         if self.offline {
             return None;
         }
-        self.client.error()
+        self.dock.notice.as_deref().or(self.client.error())
     }
 
-    /// Takes what the transport has; never blocks. The composer is emptied once the host accepts
-    /// its turn.
+    /// Takes what the transport has; never blocks. The composer follows the host's replies: it
+    /// empties once a sent text is accepted, and takes back a text to edit or restore.
     pub fn pump(&mut self) -> bool {
-        let mut changed = self.client.pump();
-        if self.client.take_turn_accepted() {
-            self.composer.clear();
-            changed = true;
-        }
-        changed
-    }
-
-    /// Sends the composer's text as `turn/start`. The composer keeps the text until the host
-    /// accepts the turn (`pump`); a failure shows in the notice.
-    pub fn submit(&mut self) {
-        let prompt = self.composer.text.trim().to_owned();
-        if prompt.is_empty() || self.running() || self.client.turn_starting() {
-            return;
-        }
-        if self.offline {
-            self.echo(&prompt);
-            self.composer.clear();
-            return;
-        }
-        // A failed send is kept in `Client::error`.
-        let _sent = self.client.start_turn(&prompt);
-    }
-
-    /// Sends `turn/interrupt` for the running turn.
-    pub fn stop(&mut self) {
-        if self.offline {
-            return;
-        }
-        // A failed send is kept in `Client::error`.
-        let _sent = self.client.interrupt();
-    }
-
-    /// A scene has no host to echo the prompt: the timeline adds it as the host would.
-    fn echo(&mut self, prompt: &str) {
-        let Some(timeline) = self.client.timeline_mut() else {
-            return;
-        };
-        let id = format!("local-{}", timeline.rows().len());
-        let message = item(
-            &id,
-            "local",
-            ItemKind::UserMessage,
-            ItemStatus::Completed,
-            prompt,
-        );
-        let session = timeline.session().to_owned();
-        let data = serde_json::to_value(message).unwrap_or_default();
-        timeline.apply(&event(None, &session, EventType::ItemStarted, data));
+        let changed = self.client.pump();
+        self.take_note() || changed
     }
 
     fn status(&self) -> String {
@@ -176,6 +130,8 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         );
     }
     let toolbar = toolbar.trailing(connection).build(k).key("toolbar");
+    let mut overlays = Vec::new();
+    let main = main_pane(s, k, cx.window_size(), &mut overlays);
     let body = row()
         .key("body")
         .w_full()
@@ -192,15 +148,16 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
                 .child(session_list(s, k)),
         )
         .child(el().key("sidebar-rule").w(1.0).h_full().fill(c.border_base))
-        .child(main_pane(s, k));
-    col()
+        .child(main);
+    let frame = col()
         .key("root")
         .w_full()
         .h_full()
         .fill(c.bg_base)
         .child(toolbar)
         .child(hairline(c.border_base).key("toolbar-rule").w_full())
-        .child(body)
+        .child(body);
+    rune_kit::root(frame, overlays)
 }
 
 fn session_list<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
@@ -240,7 +197,12 @@ fn session_row<T: Transport + 'static>(
     r.build(k).key(format!("session-{}", session.id))
 }
 
-fn main_pane<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
+fn main_pane<T: Transport + 'static>(
+    s: &State<T>,
+    k: &Kit,
+    window: (f32, f32),
+    overlays: &mut Vec<El>,
+) -> El {
     let c = &k.c;
     let pane = col().key("main").grow(1.0).h_full().min_h(0.0);
     let Some(timeline) = s.client.timeline() else {
@@ -285,7 +247,7 @@ fn main_pane<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     pane.child(header)
         .child(hairline(c.border_base).key("header-rule").w_full())
         .child(rows)
-        .child(composer(s, k))
+        .child(composer::dock(s, k, window, overlays))
 }
 
 fn timeline_row(item: &Row, k: &Kit) -> El {
@@ -337,58 +299,17 @@ fn timeline_row(item: &Row, k: &Kit) -> El {
     }
 }
 
-fn composer<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
-    let action = if s.running() {
-        Button::new("Stop")
-            .variant(ButtonVariant::Danger)
-            .on_press(|s: &mut State<T>| s.stop())
-            .build(k)
-            .key("stop")
-    } else {
-        Button::new("Send")
-            .variant(ButtonVariant::Contrast)
-            .disabled(s.composer.text.trim().is_empty() || s.client.turn_starting())
-            .on_press(|s: &mut State<T>| s.submit())
-            .build(k)
-            .key("send")
-    };
-    col()
-        .key("composer-dock")
-        .role("form")
-        .label("Composer")
-        .w_full()
-        .px(24.0)
-        .pb(16.0)
-        .child(
-            row()
-                .key("composer-row")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    TextArea::new(&s.composer)
-                        .label("Message")
-                        .placeholder("Ask anything…")
-                        .width(None)
-                        .auto_grow(1, COMPOSER_ROWS_MAX)
-                        .on_edit(|s: &mut State<T>| &mut s.composer)
-                        .on_submit(|s: &mut State<T>, _: &mut Tx| s.submit())
-                        .build(k)
-                        .key("composer")
-                        .grow(1.0),
-                )
-                .child(action),
-        )
-}
-
 fn setup<T: Transport>(s: &mut State<T>, waker: Waker) {
+    s.dock.attachments.set_waker(waker.clone());
     if !s.offline {
         s.client.start(waker);
     }
 }
 
 /// Takes what the I/O thread queued; never blocks. A scene has no host to take from.
-fn poll<T: Transport>(s: &mut State<T>, _: f64, _: &mut Tx) -> bool {
+fn poll<T: Transport>(s: &mut State<T>, now: f64, _: &mut Tx) -> bool {
+    // Whole milliseconds; a negative or huge clock saturates.
+    s.dock.clock_ms = (now * 1000.0) as u64;
     !s.offline && s.pump()
 }
 
@@ -426,6 +347,30 @@ pub fn scene_streaming<T: Transport>(s: &mut State<T>) {
     }
 }
 
+/// `s1` with an ended turn, a draft with a file mention and an image, and the pickers' data.
+pub fn scene_composer<T: Transport>(s: &mut State<T>) {
+    scene_timeline(s);
+    fixture::catalog(s.client.catalog_mut());
+    s.composer = TextEdit::new("Review @src/lib.rs before the release");
+    s.dock
+        .attachments
+        .add_pixels("screenshot.png", fixture::picture());
+    s.dock.model = Some("anthropic/claude-sonnet".into());
+}
+
+/// `s1` mid-turn with a host steer, two local entries and a held message.
+pub fn scene_queue<T: Transport>(s: &mut State<T>) {
+    scene_streaming(s);
+    fixture::queue(s.client.queue_mut());
+}
+
+/// `s1` with `@sr` typed: the popup lists the files that match.
+pub fn scene_mentions<T: Transport>(s: &mut State<T>) {
+    scene_timeline(s);
+    fixture::catalog(s.client.catalog_mut());
+    s.composer = TextEdit::new("Look at @sr");
+    s.composer.set_caret(s.composer.text.len());
+}
 fn scene_empty<T: Transport>(s: &mut State<T>) {
     s.offline = true;
 }
@@ -443,6 +388,9 @@ impl<T: Transport + 'static> Scenes<T> {
         ("light", scene_light::<T>),
         ("timeline", scene_timeline::<T>),
         ("streaming", scene_streaming::<T>),
+        ("composer", scene_composer::<T>),
+        ("queue", scene_queue::<T>),
+        ("mentions", scene_mentions::<T>),
     ];
 }
 

@@ -9,6 +9,8 @@ pub mod client;
 pub mod fake;
 pub mod fixtures;
 pub mod jsonrpc;
+pub mod mention;
+pub mod queue;
 pub mod sessions;
 pub mod socket;
 pub mod timeline;
