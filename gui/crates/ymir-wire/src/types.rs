@@ -47,6 +47,7 @@ macro_rules! wire_enum {
         }
     };
 }
+pub(crate) use wire_enum;
 
 wire_enum!(SessionStatus { Idle = "idle", Running = "running", Interrupted = "interrupted" });
 
@@ -124,6 +125,9 @@ wire_enum!(
         Sandbox = "sandbox",
         SandboxLevel = "sandbox_level",
         SandboxNet = "sandbox_net",
+        PolicyEnabled = "policy_enabled",
+        SecretGrants = "secret_grants",
+        PolicyGrants = "policy_grants",
     }
 );
 
@@ -1006,6 +1010,12 @@ pub struct ProvidersResult {
     pub env_file: String,
     #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub signin: crate::admin::Signin,
+    #[serde(default)]
+    pub custom: Vec<crate::admin::CustomProvider>,
+    #[serde(default)]
+    pub claude: crate::admin::ClaudeLogin,
 }
 
 /// `x-ymir/providers/list` and `x-ymir/plugin/inspect`; with an empty session, the project

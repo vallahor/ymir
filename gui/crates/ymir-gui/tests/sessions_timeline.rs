@@ -154,7 +154,7 @@ fn worktrees() -> Value {
 fn rename_sends_session_update_with_the_new_title() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(
+        host.set_reply(
             Method::SessionUpdate,
             json!({ "session": { "id": "s1", "title": "Renamed" }, "seq": 1 }),
         );
@@ -184,12 +184,12 @@ fn rename_sends_session_update_with_the_new_title() {
 fn trash_asks_first_then_closes_trashes_and_offers_undo() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(Method::SessionClose, json!({}));
-        host.answer(
+        host.set_reply(Method::SessionClose, json!({}));
+        host.set_reply(
             Method::SessionTrash,
             json!({ "trashed": true, "trash_path": "/trash/s1", "ended": true, "lock": "" }),
         );
-        host.answer(Method::SessionUntrash, json!({ "restored": true }));
+        host.set_reply(Method::SessionUntrash, json!({ "restored": true }));
         new_state(host)
     });
     select_s1(&mut rt);
@@ -237,7 +237,7 @@ fn trash_asks_first_then_closes_trashes_and_offers_undo() {
 fn close_asks_first_forces_the_close_and_clears_the_selection() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(Method::SessionClose, json!({}));
+        host.set_reply(Method::SessionClose, json!({}));
         new_state(host)
     });
     select_s1(&mut rt);
@@ -272,7 +272,7 @@ fn close_asks_first_forces_the_close_and_clears_the_selection() {
 fn closing_the_selected_session_keeps_the_drafts_of_the_others() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(Method::SessionClose, json!({}));
+        host.set_reply(Method::SessionClose, json!({}));
         new_state(host)
     });
     select_s1(&mut rt);
@@ -312,12 +312,12 @@ fn closing_the_selected_session_keeps_the_drafts_of_the_others() {
 fn subagent_cancel_and_discard_ask_first() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(
+        host.set_reply(
             Method::SubagentsList,
             json!({ "subagents": scenes::runs() }),
         );
-        host.answer(Method::SubagentsCancel, json!({}));
-        host.answer(Method::SubagentsDiscard, json!({}));
+        host.set_reply(Method::SubagentsCancel, json!({}));
+        host.set_reply(Method::SubagentsDiscard, json!({}));
         new_state(host)
     });
     select_s1(&mut rt);
@@ -362,10 +362,10 @@ fn subagent_cancel_and_discard_ask_first() {
 fn worktrees_create_and_merge_or_remove_after_a_confirm() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(Method::WorktreeList, worktrees());
-        host.answer(Method::WorktreeCreate, json!({}));
-        host.answer(Method::WorktreeRemove, json!({}));
-        host.answer(Method::WorktreeMerge, json!({ "merged": true }));
+        host.set_reply(Method::WorktreeList, worktrees());
+        host.set_reply(Method::WorktreeCreate, json!({}));
+        host.set_reply(Method::WorktreeRemove, json!({}));
+        host.set_reply(Method::WorktreeMerge, json!({ "merged": true }));
         new_state(host)
     });
     select_s1(&mut rt);
@@ -428,7 +428,7 @@ fn worktrees_create_and_merge_or_remove_after_a_confirm() {
 fn fork_goes_through_the_last_turn_and_selects_the_fork() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(Method::SessionFork, json!({ "session": { "id": "s2" } }));
+        host.set_reply(Method::SessionFork, json!({ "session": { "id": "s2" } }));
         new_state(host)
     });
     select_s1(&mut rt);
@@ -460,7 +460,7 @@ fn fork_goes_through_the_last_turn_and_selects_the_fork() {
 fn new_session_creates_in_the_project_and_selects_it() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(Method::SessionCreate, json!({ "session": "s2" }));
+        host.set_reply(Method::SessionCreate, json!({ "session": "s2" }));
         new_state(host)
     });
     select_s1(&mut rt);
@@ -481,7 +481,7 @@ fn new_session_creates_in_the_project_and_selects_it() {
 fn open_folder_lists_the_sessions_of_the_typed_path() {
     let mut rt = runtime(|| {
         let mut host = host();
-        host.answer(Method::SessionsOpen, json!({ "sessions": [] }));
+        host.set_reply(Method::SessionsOpen, json!({ "sessions": [] }));
         new_state(host)
     });
     select_s1(&mut rt);

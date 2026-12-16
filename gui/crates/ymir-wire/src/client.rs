@@ -34,6 +34,8 @@ use crate::types::{
 };
 use crate::usage::Query as UsageQuery;
 
+mod admin_calls;
+
 pub const CLIENT_NAME: &str = "ymir-gui-rs";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -72,6 +74,7 @@ enum Pending {
     Usage,
     /// A `settings/write` of `key`: the host's acknowledgement puts `value` in force.
     SettingWrite {
+        scope: WriteScope,
         key: SettingKey,
         value: Value,
     },
@@ -82,6 +85,8 @@ enum Pending {
         method: Method,
         target: String,
     },
+    /// A call of the admin pages (`crate::admin`).
+    Admin(crate::admin::Call),
 }
 
 /// A reply or an event the client leaves to the state beside it (`roster::Roster`).
@@ -202,6 +207,7 @@ pub struct Client<T: Transport> {
     panels: Panels,
     stop: StopGuard,
     extras: Vec<Extra>,
+    admin: crate::admin::Admin,
 }
 
 impl<T: Transport> Client<T> {
@@ -226,6 +232,7 @@ impl<T: Transport> Client<T> {
             panels: Panels::default(),
             stop: StopGuard::default(),
             extras: Vec::new(),
+            admin: crate::admin::Admin::default(),
         }
     }
 
@@ -483,7 +490,7 @@ impl<T: Transport> Client<T> {
         self.load(
             Method::SettingsWrite,
             &params,
-            Pending::SettingWrite { key, value },
+            Pending::SettingWrite { scope, key, value },
         );
     }
 
@@ -830,6 +837,7 @@ impl<T: Transport> Client<T> {
                     self.extras.push(Extra::Event(event.clone()));
                     changed = true;
                 }
+                changed |= self.admin_event(event.kind, &event.data);
                 if self.selected() == Some(event.session.as_str()) {
                     changed |= self.queue_event(event.kind, event.seq, &event.data);
                 } else if event.kind == EventType::TurnCompleted
@@ -935,6 +943,11 @@ impl<T: Transport> Client<T> {
                             queue.lost();
                         }
                     }
+                }
+                if let Pending::Admin(call) = &pending
+                    && self.admin.failed(call, &error)
+                {
+                    return true;
                 }
                 self.error = Some(format!("{}: {}", pending_name(&pending), error.message));
                 return true;
@@ -1062,12 +1075,20 @@ impl<T: Transport> Client<T> {
                 }
                 true
             }
-            Pending::SettingWrite { key, value } => {
-                self.panels.set_setting(key, value);
+            Pending::SettingWrite { scope, key, value } => {
+                // Only the session layer is sure to be in force; a lower layer waits for the
+                // `settings/read` that follows.
+                if scope == WriteScope::Session && !value.is_null() {
+                    self.panels.set_setting(key, value.clone());
+                }
+                self.admin
+                    .acked
+                    .push(crate::admin::Written { scope, key, value });
                 self.load_settings();
                 true
             }
             Pending::Ack(_) | Pending::Extra { .. } => false,
+            Pending::Admin(call) => self.admin_reply(call, value),
         }
     }
 
@@ -1265,6 +1286,7 @@ fn pending_name(pending: &Pending) -> &'static str {
         Pending::Queue { method, .. } | Pending::Ack(method) | Pending::Extra { method, .. } => {
             method.as_str()
         }
+        Pending::Admin(call) => call.method().as_str(),
     }
 }
 

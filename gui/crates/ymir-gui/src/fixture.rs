@@ -154,6 +154,7 @@ pub fn providers() -> ProvidersResult {
         ],
         env_file: String::new(),
         message: String::new(),
+        ..ProvidersResult::default()
     }
 }
 

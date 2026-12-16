@@ -84,9 +84,9 @@ Make them again:
   - `ui/app/link.zig` (`fetch_sessions`, `load_sessions`, `project_sessions`, `show_opened`, `finish_opening`)
   - `ui/app/frame_layout.zig`, `dock.zig`
 - Odin source: `src/gui/app_sidebar*.odin`, `app_sessions.odin`, `app_project_list.odin`, `app_layout.odin`.
-- Rust source: `gui/crates/ymir-gui/src/lib.rs` (scenes `empty`, `sessions`, `light`), `src/fixture.rs`, `crates/ymir-wire/src/sessions.rs`.
+- Rust source: `gui/crates/ymir-gui/src/lib.rs` (scenes `empty`, `sessions`, `light`), `src/fixture.rs`, `crates/ymir-wire/src/sessions.rs`. The first run (scene `first_run`) is in `src/admin/providers.rs`.
   - Done: `src/sidebar.rs` (New session `session/create`; Open folder from a typed path, `x-ymir/sessions/open` op `get` and `project/sessions` for that root; row menu Rename `session/update`, Fork `session/fork` through the last turn of the shown session, Close `session/close` force, Move to Trash `session/close` force then `x-ymir/session/trash` force with an Undo toast `x-ymir/session/untrash`; Close and Trash of the selected session unsubscribe it and clear the selection; Sessions and Trash filters with Restore `x-ymir/session/untrash`; subagent rows under their session from `subagents/list` and `subagent.updated`, detail card with Pause, Resume, Cancel, Discard; worktrees list, create, remove, merge `x-ymir/worktree/*`, no Merge for a detached worktree; one confirm dialog (`roster::Confirm`) before Close, Trash, worktree Remove and Merge, subagent Cancel and Discard), `src/keys.rs` (`Cmd/Ctrl+B`), `src/scenes.rs` (scenes `session_menu`, `subagents`, `worktrees`), `crates/ymir-wire/src/roster.rs`, tests `tests/sessions_timeline.rs`.
-  - Not done: plan rows (the wire has no plan list for the sidebar), the first-run provider flow, `x-ymir/session/reload`, a native folder dialog, `Enter`/`Esc` keyboard navigation of the row menu beyond what `Menu` gives, `Shift+Esc` layout restore, the Zig look. The Trash list holds only the sessions trashed while the GUI runs: `project/sessions` takes only `project`, `root`, `limit` and `before`, and the wire lists no trashed sessions.
+  - Not done: plan rows (the wire has no plan list for the sidebar), `x-ymir/session/reload`, a native folder dialog, `Enter`/`Esc` keyboard navigation of the row menu beyond what `Menu` gives, `Shift+Esc` layout restore, the Zig look. The Trash list holds only the sessions trashed while the GUI runs: `project/sessions` takes only `project`, `root`, `limit` and `before`, and the wire lists no trashed sessions.
 
 ### 2. Timeline and streaming
 
@@ -453,7 +453,7 @@ Make them again:
   - `ui/app/settings_providers.zig`, `settings_pool.zig`, `settings_themes.zig`, `settings_keyboard.zig`, `settings_plugins.zig`, `settings_fff.zig`, `settings_about.zig`, `settings_controls.zig`
   - `ui/app/WindowThemes.zig`, `theme_presets.zig`, `FontSettings.zig`
 - Odin source: `src/gui/app_settings*.odin`, `app_providers.odin`, `app_themes.odin`.
-- Rust source: `src/theme.rs` (themes only). The model, access and effort pickers send `settings/write` but do not read the values.
+- Rust source: `src/theme.rs` (themes), `src/pages.rs` (sections), `src/admin/` (`providers.rs`, `grammars.rs`, `search.rs`, scenes `providers`, `first_run`, `plugins`, `grammars`), `crates/ymir-wire/src/admin.rs` and `client/admin_calls.rs`. Done: the providers list with a masked key field (`x-ymir/providers/key`; the key is never kept or shown), sign-in, custom providers (add, remove), a provider's models, the credential pool list; the first run "Set up a provider" in the start view when no provider is set; the plugin enable and trust; the grammars status, install of the missing ones and the progress and installed events; the settings search over the `settings/schema` labels, with the value of each layer (global, project, session) and a write per layer (a switch for booleans, Clear for the others). Not done: the pool add/remove/reset actions, the custom provider edit, a free-text editor of a searched value, the fff search tool page and the about page.
 
 ### 12. Usage page
 
@@ -473,6 +473,7 @@ Make them again:
   - `x-ymir/usage`
 - Zig source: `ui/app/UsagePage.zig`, `usage_view.zig`, `model_prices.zig`, `spend_watch.zig`.
 - Odin source: `src/gui/app_usage.odin`, `app_model_prices.odin`, `app_spend.odin`.
+- Rust source: the usage page in `src/pages.rs` and `src/admin/usage.rs`, `crates/ymir-wire/src/usage.rs` and `admin.rs` (prices and limits). Done: windows, group by, charts and table; the provider limit windows with their pace (`x-ymir/usage`); the manual prices (list, set with rate checks, delete) and the price refresh. Not done: the spend watch and the price table of all models.
 
 ### 13. Sandbox and security view
 
@@ -489,6 +490,7 @@ Make them again:
 - Wire: `settings/write`, `settings/read`, `session/policy_log`.
 - Zig source: `ui/app/SandboxView.zig`, `security_flow.zig`.
 - Odin source: `src/gui/app_sandbox.odin`, `app_security.odin`, `app_trust.odin`.
+- Rust source: `crates/ymir-gui/src/admin/sandbox.rs` (scene `sandbox`), `crates/ymir-wire/src/admin.rs` (`Scope`, `layer_value`, `grants`, `revoked`, `PolicyLogRow`). Done: the Policy and OS sandbox choice (Inherit, Off, On) of each layer (global, project, session), a notice of each acknowledged security write, the revoke of secret and policy grants (project and session only), the policy log with a note when the host lacks `session/policy_log`. The level and network selects write the project layer. Not done: the policy default, the rule lists, `net_allow`, the effective banner and the `/ymir-sandbox` command.
 
 ## Gaps in the captures
 
@@ -506,3 +508,4 @@ Make them again:
 
 - The Zig GUI has no headless script for the Git/jj panel or the pull requests. Use the Odin captures.
 - The Odin repo has no `gui_sidebar` or `gui_turn` script.
+- For the Rust settings keys and sandbox layers (sections 11 and 13), `settings_keys` and `sandbox_switch` give only their first shots: compare the Rust scenes `sandbox` and `providers` with the Odin captures.

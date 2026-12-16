@@ -14,16 +14,18 @@ pub enum Section {
     Appearance,
     Keyboard,
     Plugins,
+    Grammars,
     Sandbox,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Section::Providers,
         Section::Models,
         Section::Appearance,
         Section::Keyboard,
         Section::Plugins,
+        Section::Grammars,
         Section::Sandbox,
     ];
 
@@ -34,6 +36,7 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Keyboard => "Keyboard",
             Section::Plugins => "Plugins",
+            Section::Grammars => "Grammars",
             Section::Sandbox => "Sandbox",
         }
     }
@@ -45,6 +48,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Keyboard => "keyboard",
             Section::Plugins => "plugins",
+            Section::Grammars => "grammars",
             Section::Sandbox => "sandbox",
         }
     }
@@ -176,7 +180,7 @@ mod tests {
             choice(Some(&unknown), SandboxLevel::parse, SANDBOX_LEVEL_DEFAULT),
             SandboxLevel::Standard
         );
-        assert_eq!(Section::ALL.map(Section::id).len(), 6);
+        assert_eq!(Section::ALL.map(Section::id).len(), 7);
     }
 
     #[test]
