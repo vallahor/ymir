@@ -11631,6 +11631,60 @@ test "codemode topics: help load/drop/topics dedup, reload, fold, and help(\"htt
     try testing.expectEqualStrings("r4-ok", r4.text);
 }
 
+test "codemode data helpers: a script shapes rows to a TOON table, with help and signature" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local rows = {
+        \\  {role = "user", content = "hi"},
+        \\  {role = "assistant", content = {
+        \\    {type = "text", text = "ok"},
+        \\    {type = "toolCall", name = "codemode", code = "a\nb\nc"}}},
+        \\  {role = "assistant", content = {{type = "toolCall", name = "read", code = "x"}}},
+        \\  {role = "assistant", content = {{type = "toolCall", name = "read", code = "y\nz"}}},
+        \\}
+        \\local xs = filter(flat_map(filter(rows, {role = "assistant"}), "content"),
+        \\  {type = "toolCall"})
+        \\assert(count(xs) == 3 and count(xs, {name = "read"}) == 2)
+        \\local by_name = group_by(xs, "name")
+        \\assert(table.concat(keys(by_name), ",") == "codemode,read")
+        \\assert(#by_name.read == 2 and #uniq(xs, "name") == 2)
+        \\assert(table.concat(split("a,b,c", ","), "|") == "a|b|c")
+        \\assert(#pick(xs, {"name"}).items == 3)
+        \\return sort_by(map(xs, function(x, i)
+        \\  return {n = i, tool = x.name, lines = count(x.code, "\n") + 1}
+        \\end), "lines", "desc")
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(
+        \\[3]{lines,n,tool}:
+        \\  3,1,codemode
+        \\  2,3,read
+        \\  1,2,read
+    , r.result.text);
+
+    // The pick of the helpers stays: its items are the rows of a TOON table.
+    try r.go(
+        \\return pick(filter({{name = "a", line = 1, kind = "fn"}, {name = "b", line = 3}},
+        \\  {kind = "fn"}), {"name", "line"}).items
+    , r.opts());
+    try testing.expectEqualStrings(
+        \\[1]{line,name}:
+        \\  1,a
+    , r.result.text);
+
+    try r.go(
+        \\assert(signature("filter"):find("filter(list, pred:table|string|function)", 1, true))
+        \\assert(signature("pick"):find("pick(r, fields:string[], max?:integer (200))", 1, true))
+        \\for _, name in ipairs({"map", "flat_map", "count", "uniq", "group_by", "sort_by",
+        \\  "keys", "split"}) do
+        \\  assert(signature(name):find(name .. "(", 1, true) == 1, name)
+        \\end
+        \\return "data-ok"
+    , r.opts());
+    try testing.expectEqualStrings("data-ok", r.result.text);
+}
+
 test "codemode http: r.json auto-parse and truncation hint on cut body" {
     const http_egress_mod = @import("http_egress.zig");
     const gpa = testing.allocator;

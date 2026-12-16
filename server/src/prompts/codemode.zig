@@ -432,6 +432,19 @@ pub const DIRECT_INTRO =
     "Reads parallelize; effects run in order, stop on error, and do not roll back. " ++
     "Minimize turns: 1 call per known edit, <=2 for multi-file.";
 
+/// The data helper recipes of both recipe lists: whole pipelines that a model copies and adapts.
+const DIRECT_SHAPE =
+    "- Data helpers (MUST use instead of manual filter/count/sort/format loops; return prints " ++
+    "rows as a TOON table; a tool result is its rows/items/lines list, a \"a.b\" key is a " ++
+    "nested path):\n" ++
+    "  Filter+TOON: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"}).items\n" ++
+    "  Nested JSONL+count: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), " ++
+    "\"content\"), {type=\"toolCall\"}); return map(xs, function(x, i) return {n=i, " ++
+    "lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n" ++
+    "  Count/dedup/sort/group: count(rows, {isError=true}) | count(rows, \"error\") | " ++
+    "count(str, pat) | sort_by(uniq(rows, \"path\"), \"lines\", \"desc\") | " ++
+    "group_by(rows, \"kind\") | map(calls, \"arguments.code\") | keys(tbl) | split(str, sep?)\n";
+
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
     "- Batch reads: read{path=\"a\"} (whole <=800L, omit lines) or " ++
@@ -450,6 +463,7 @@ pub const DIRECT_PATTERNS_EDIT =
     "expect=N}.\n" ++
     "- Multi-file: edit{glob=\"src/**/*.zig\", steps={{find=\"old\", " ++
     "with=\"new\"}}, expect=N}; text(tests{names={\"...\"}}).\n" ++
+    DIRECT_SHAPE ++
     "- Recover (writes stay): resume{run=\"rN\", ...}.";
 
 pub const DIRECT_PATTERNS_RO =
@@ -460,6 +474,7 @@ pub const DIRECT_PATTERNS_RO =
     "never split a <=800L file across slices.\n" ++
     "- Hits->files (qid): local g = grep{pattern=\"sym\", path=\"src\"}; " ++
     "text(read{qid=g.qid}).\n" ++
+    DIRECT_SHAPE ++
     "- Recover a stopped read script: resume{run=\"rN\"}.";
 pub const DIRECT_CORE_EDIT =
     "\nCore 7:\n" ++

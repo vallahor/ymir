@@ -367,6 +367,35 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "patterns." },
     .{ "fmt", "fmt(format, ...) -> string; string.format is the same: %s %d %i %f %g %e %x %X %o " ++
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
+    .{ "filter", "filter(list, pred:table|string|function) -> list: the items that a match " ++
+        "pattern {k=v, ...} matches (each item[k] raw-equal to v), that have a truthy field " ++
+        "\"key\" (\"a.b\" is a nested path), or that fn(item, i) accepts. Pure; a nil list " ++
+        "gives {}; a tool result is its rows, items or lines list." },
+    .{ "map", "map(list, key_or_fn:string|function) -> list: item[key] (\"a.b\" is a nested " ++
+        "path) or fn(item, i) of each item; a nil result is left out. Pure; a nil list gives " ++
+        "{}; a tool result is its rows, items or lines list." },
+    .{ "flat_map", "flat_map(list, key_or_fn:string|function) -> list: as map, with each list " ++
+        "result spliced in; a table with fields and no item 1 is appended whole, an empty " ++
+        "table adds nothing." },
+    .{ "count", "count(text:string, pattern:string) -> integer: the matches of a Lua pattern " ++
+        "(literal when it has no magic character) | count(list, pred:table|string|function) " ++
+        "-> the items filter(list, pred) keeps | count(t) -> #t, or the entries of a table " ++
+        "with no item 1. count(nil) is 0." },
+    .{ "uniq", "uniq(list, key_or_fn?:string|function) -> list: the first item of each " ++
+        "distinct value (or item[key], or fn(item, i)), in the order of the input; an item " ++
+        "with a nil key is left out." },
+    .{ "group_by", "group_by(list, key_or_fn:string|function) -> table: each group key to the " ++
+        "list of its items, groups in the order of their first item. A key is a string; a " ++
+        "number or boolean key becomes its text; an item with a nil key is left out." },
+    .{ "sort_by", "sort_by(list, key_or_fn?:string|function, order?:\"asc\"|\"desc\"|boolean) " ++
+        "-> list: a new list in the order of item[key], fn(item, i) or the item itself; " ++
+        "\"desc\" or true is descending. Numbers come before strings, a nil key is last, equal " ++
+        "keys keep the order of the input." },
+    .{ "keys", "keys(t:table) -> list: the keys of t, numbers in rising order, then strings in " ++
+        "byte order, then any other key. keys(nil) is {}." },
+    .{ "split", "split(text:string, sep?:string (\"\\n\")) -> list: the parts of text between " ++
+        "each literal sep; 2 separators in a row, or 1 at an end, give an empty part. An " ++
+        "empty sep is an error." },
 
     .{ "parent", "me() -> {id, name, state, kind=\"subagent\", phase, reason, plan, " ++
         "step} of this subagent; " ++

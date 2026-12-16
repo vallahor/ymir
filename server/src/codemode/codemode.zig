@@ -55,6 +55,7 @@ const wait_loop = @import("wait_loop.zig");
 const query_session = @import("../runner/query_session.zig");
 const vault = @import("../vault/root.zig");
 const keepwarm_module = @import("../agent/keepwarm.zig");
+const data_helpers = @import("data_helpers.zig");
 const helpers = @import("helpers.zig");
 const SpecTests = @import("SpecTests.zig");
 const checks_config = @import("checks_config.zig");
@@ -2996,6 +2997,9 @@ fn setup(ev: *Eval) LuaFailure!void {
     const mail_wait = value.raw_get_str(&ev.o, ev.globals, "wait");
     const subagent_wait = try coordination_builtin(ev, .subagent_wait);
     const subagent_list = try coordination_builtin(ev, .subagent_list);
+    // Before `helpers.setup`: the `pick` of the helpers (with `max` and `text`) replaces the
+    // data one, so its recorded contract stays.
+    try data_helpers.register(ev);
     try helpers.setup(
         ev,
         helper_tools,
