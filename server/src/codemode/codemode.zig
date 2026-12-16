@@ -1097,7 +1097,16 @@ fn begin_read_call(options: Options) u32 {
     defer store.mutex.unlock(io);
     return store.read_history.begin_call();
 }
-
+/// A failed run may stop before the model gets the text of its reads: the dedup entries of
+/// this call go, so a later read{} shows those lines again rather than "unchanged".
+fn rollback_failed_reads(runner: *Runner, result: Result) void {
+    if (!result.failed or runner.read_call_num == 0) return;
+    const store = runner.options.session_store orelse return;
+    const io = runner.options.io orelse return;
+    store.mutex.lockUncancelable(io);
+    defer store.mutex.unlock(io);
+    store.read_history.invalidate_dedup_call(runner.read_call_num);
+}
 fn invalidate_read_path(runner: *Runner, raw_path: []const u8) Allocator.Error!void {
     if (raw_path.len == 0) return;
     const store = runner.options.session_store orelse return;
@@ -1861,6 +1870,7 @@ fn run_parsed(
     else
         false;
     const result = try report(&runner, gated, source);
+    rollback_failed_reads(&runner, result);
     if (keep) options.kept.?.put(kept.?);
     return result;
 }
@@ -2003,6 +2013,7 @@ fn resume_run(
     const gated = try gate_end(&runner, end);
     const keep = try keep_plan(&runner, k, slot, end, &parser.ast);
     const result = try report(&runner, gated, ready.source);
+    rollback_failed_reads(&runner, result);
     if (keep) {
         slot.put(k);
     } else {
@@ -3799,12 +3810,13 @@ fn lua_table_call_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]
         if (form.expect == .ok) return err;
         const message = ev.err;
         ev.err = NIL;
-        return lib.ret1(ev, message);
+        return lib.ret1(ev, try expect_failure(ev, message, null));
     };
     if (top) {
         if (enabled) try entry_miss(ev, runner, name, null, form, out);
         if (ev.protected == 0) try record_last_call_value(ev, runner, out);
     }
+    if (enabled and form.expect != .ok) return expect_success(ev, out);
     return out;
 }
 fn bind_entry(ev: *Eval, name: []const u8) LuaFailure!void {
@@ -3896,12 +3908,13 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         if (form.expect == .ok) return err;
         const message = ev.err;
         ev.err = NIL;
-        return lib.ret1(ev, message);
+        return lib.ret1(ev, try expect_failure(ev, message, null));
     };
     if (top) {
         if (enabled) try entry_miss(ev, runner, name, helper, form, out);
         if (ev.protected == 0) try record_last_call_value(ev, runner, out);
     }
+    if (enabled and form.expect != .ok) return expect_success(ev, out);
     return out;
 }
 /// The expect= field of a helper's named arguments, else of its result options table ("ok"
@@ -6114,10 +6127,11 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             }
         }
     }
-    const fields = if (helper == .subagent_wait)
-        try helpers.subagent_wait_fields(ev, lib.arg(args, 0), lib.arg(args, 1))
+    const noted: helpers.CoordinationFields = if (helper == .subagent_wait)
+        .{ .value = try helpers.subagent_wait_fields(ev, lib.arg(args, 0), lib.arg(args, 1)) }
     else
-        try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
+        try helpers.coordination_fields_noted(ev, helper, lib.arg(args, 0));
+    const fields = noted.value;
     if (helper == .plan and fields.kind == .table) {
         const id = value.raw_get_str(&ev.o, fields.u.t, "id");
         const plan = value.raw_get_str(&ev.o, fields.u.t, "plan");
@@ -6201,7 +6215,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const hop_overran_before = runner.hop_overran;
     try drain_handles(runner, runner.handles.len);
     try check_call_stop(ev, runner);
-    const result = if (native_wait)
+    var result = if (native_wait)
         try call_wait_tools(ev, runner, call_json, wait_left_ms)
     else if (link) |coord|
         try call_coordination(ev, runner, coord, helper, call_json)
@@ -6215,6 +6229,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ev,
             try ev.arena.print("{s}: not available in this server yet", .{name}),
         );
+    if (noted.note.len > 0) {
+        result.text = try std.mem.concat(ev.arena, u8, &.{ result.text, "\n", noted.note });
+    }
     const took_ms = runner.clock.untimed_mark() - untimed_from;
     if (!native_wait and (UNTIMED.has(name) or helper == .subagent_wait)) {
         runner.clock.add_untimed(took_ms);
@@ -7508,6 +7525,55 @@ fn json_equal(a: std.json.Value, b: std.json.Value, depth: u32) bool {
     }
 }
 
+/// The value of a call that failed under expect="any" or expect="fail": a table that reads as
+/// its text, with `ok=false`, `text`, `error` and empty `rows`, `items` and `lines`, so a script
+/// reads `.ok` and walks a list with no check of the type first. `into` (a structured failure
+/// table) keeps its fields and gets the missing ones.
+fn expect_failure(ev: *Eval, message: Value, into: ?TableId) LuaFailure!Value {
+    const t = into orelse try value.new_table(&ev.o, ev.arena, 0, .object);
+    const text = if (message.kind == .string) message else try value.str_copy(&ev.o, ev.arena, "");
+    const keys = [_][]const u8{ "ok", "text", "error", "rows", "items", "lines" };
+    for (keys, 0..) |key, index| {
+        if (value.raw_get_str(&ev.o, t, key).kind != .nil) continue;
+        const v = switch (index) {
+            0 => value.bool_value(false),
+            1 => text,
+            2 => message,
+            else => value.table_value(try value.new_table(&ev.o, ev.arena, 0, .array)),
+        };
+        try value.raw_set_str(&ev.o, ev.arena, t, key, v);
+    }
+    const own_mt = ev.o.tables.items(.mt)[@backingInt(t)] != .none;
+    if (into != null and own_mt) return value.table_value(t);
+    return helpers.text_result(ev, t);
+}
+
+/// The value of a call that passed under expect="any" or expect="fail": `.ok` reads true. A
+/// text becomes a table that reads as that text; a table with its own metatable (a structured
+/// result reads ok through it) stays as it is.
+fn expect_success(ev: *Eval, out: []const Value) LuaFailure![]const Value {
+    if (out.len == 0) return out;
+    const first = out[0];
+    switch (first.kind) {
+        .string => {
+            const t = try value.new_table(&ev.o, ev.arena, 0, .object);
+            try value.raw_set_str(&ev.o, ev.arena, t, "text", first);
+            try value.raw_set_str(&ev.o, ev.arena, t, "ok", value.bool_value(true));
+            const copy = try ev.arena.dupe(Value, out);
+            copy[0] = helpers.text_result(ev, t);
+            return copy;
+        },
+        .table => {
+            const mt = ev.o.tables.items(.mt)[@backingInt(first.u.t)];
+            if (mt != .none and mt != ev.string_mt) return out;
+            if (value.raw_get_str(&ev.o, first.u.t, "ok").kind != .nil) return out;
+            try value.raw_set_str(&ev.o, ev.arena, first.u.t, "ok", value.bool_value(true));
+            return out;
+        },
+        else => return out,
+    }
+}
+
 /// The call's value as its form asks, and its outcome.
 fn give_result(
     ev: *Eval,
@@ -7549,6 +7615,19 @@ fn give_result(
     if (result.failed and form.expect == .ok and (!exit_field or raise_in_pcall)) {
         return tool_error(ev, name, text);
     }
+    // expect="any"|"fail": one result shape, whatever the call gave (a bash exit table stays).
+    // Only a script's own call gets it: a helper reads the raw tool result (check's items).
+    // The message is the failure text: the table's own error field moved to its outcome.
+    const shaped = if (form.expect == .ok or exit_field or kept == .bash or runner.helper_call)
+        v
+    else if (result.failed)
+        try expect_failure(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, text),
+            if (v.kind == .table) v.u.t else null,
+        )
+    else
+        (try expect_success(ev, &.{v}))[0];
     const missed =
         (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
     if (missed and runner.helper_depth == 0 and !runner.miss.set) {
@@ -7576,7 +7655,7 @@ fn give_result(
         };
         if (exit_field) ev.watch = v.u.t;
     }
-    return lib.ret1(ev, v);
+    return lib.ret1(ev, shaped);
 }
 /// Build the script result from the public fields of the completion, not its wire details.
 fn bash_run(
@@ -10452,19 +10531,13 @@ fn lua_unified_read(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
         if (form.expect == .ok) return err;
         const message = ev.err;
         ev.err = NIL;
-        if (form.structured) {
-            const err_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-            try set_val(ev, err_tbl, "ok", value.bool_value(false));
-            try set_val(ev, err_tbl, "text", message);
-            try set_val(ev, err_tbl, "error", message);
-            return lib.ret1(ev, try helpers.checked_result(ev, err_tbl, .failure));
-        }
-        return lib.ret1(ev, message);
+        return lib.ret1(ev, try expect_failure(ev, message, null));
     };
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "read", null, form, out);
     }
     try record_last_call_value(ev, runner, out);
+    if (enabled and form.expect != .ok) return expect_success(ev, out);
     return out;
 }
 fn execute_unified_read(
@@ -12418,28 +12491,19 @@ fn lua_unified_edit(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]cons
     var form: CallForm = .{};
     const enabled = runner.options.outcome.contains(.expect);
     const given = if (enabled) try entry_expect(ev, "edit", null, args, &form) else args;
-    const opts_arg = lib.arg(args, 1);
-    const structured = opts_arg.kind == .table and
-        value.truthy(value.raw_get_str(&ev.o, opts_arg.u.t, "structured"));
     const result = execute_unified_edit(ev, runner, lib.arg(given, 0));
     const out = result catch |err| {
         if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
         if (form.expect == .ok) return err;
         const message = ev.err;
         ev.err = NIL;
-        if (structured) {
-            const err_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-            try set_val(ev, err_tbl, "ok", value.bool_value(false));
-            try set_val(ev, err_tbl, "text", message);
-            try set_val(ev, err_tbl, "error", message);
-            return lib.ret1(ev, helpers.text_result(ev, err_tbl));
-        }
-        return lib.ret1(ev, message);
+        return lib.ret1(ev, try expect_failure(ev, message, null));
     };
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "edit", null, form, out);
     }
     try record_last_call_value(ev, runner, out);
+    if (enabled and form.expect != .ok) return expect_success(ev, out);
     return out;
 }
 fn execute_unified_edit(
@@ -13034,28 +13098,19 @@ fn lua_unified_grep(ev: *Eval, args: []const Value, func: FuncId) LuaFailure![]c
         try entry_expect(ev, "grep", null, grep_args[0..grep_n], &form)
     else
         grep_args[0..grep_n];
-    const opts_arg = lib.arg(args, 1);
-    const structured = opts_arg.kind == .table and
-        value.truthy(value.raw_get_str(&ev.o, opts_arg.u.t, "structured"));
     const result = execute_unified_grep(ev, runner, given_grep[0]);
     const out = result catch |err| {
         if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
         if (form.expect == .ok) return err;
         const message = ev.err;
         ev.err = NIL;
-        if (structured) {
-            const err_tbl = try value.new_table(&ev.o, ev.arena, 0, .object);
-            try set_val(ev, err_tbl, "ok", value.bool_value(false));
-            try set_val(ev, err_tbl, "text", message);
-            try set_val(ev, err_tbl, "error", message);
-            return lib.ret1(ev, try helpers.checked_result(ev, err_tbl, .failure));
-        }
-        return lib.ret1(ev, message);
+        return lib.ret1(ev, try expect_failure(ev, message, null));
     };
     if (runner.helper_depth == 0 and enabled) {
         try entry_miss(ev, runner, "grep", null, form, out);
     }
     try record_last_call_value(ev, runner, out);
+    if (enabled and form.expect != .ok) return expect_success(ev, out);
     return out;
 }
 

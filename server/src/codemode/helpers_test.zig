@@ -1329,6 +1329,19 @@ test "codemode helpers: a clean check after a change ends with the check pass li
     try testing.expect(std.mem.find(u8, bare.text, "Source at the failures") == null);
 }
 
+test "codemode helpers: a failed check keeps the items it parses from its report" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .tools = &WRITE_TOOLS };
+    const options: codemode.Options = .{ .stop = &stop };
+    const source = "local r = check{paths={'src/a.txt'}}; assert(not r.ok); " ++
+        "return #r.items .. ' ' .. r.items[1].path .. ':' .. r.items[1].line";
+    const r = try codemode.run(testing.allocator, arena, fake.catalog(), source, options);
+    try testing.expectEqualStrings("1 src/a.txt:12", r.text);
+}
+
 test "codemode helpers: a failed check finds its source through a linked or uncleaned root" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1657,8 +1670,7 @@ test "codemode helpers: pick keeps the fields of each item" {
         },
         .{
             .source = "return select(2, pcall(pick, {items={{a=1}}}, {'zz'}))",
-            .text = "pick: unknown field zz; fields: a, after, before, col, def, depth, kind, " ++
-                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+            .text = "pick: unknown field zz; fields: a",
         },
         // A grep{} or query{} result holds its items in rows.
         .{
@@ -1668,8 +1680,19 @@ test "codemode helpers: pick keeps the fields of each item" {
         },
         .{
             .source = "return select(2, pcall(pick, {rows={{a=1}}, qid='q1', text='t'}, {'zz'}))",
-            .text = "pick: unknown field zz; fields: a, after, before, col, def, depth, kind, " ++
-                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+            .text = "pick: unknown field zz; fields: a",
+        },
+        // A grep-like row: its own keys first, then the fields every AST or grep row keeps.
+        .{
+            .source = "return select(2, pcall(pick, {rows={{path='a',zeta=1}}}, {'zz'}))",
+            .text = "pick: unknown field zz; fields: path, zeta, after, before, col, def, " ++
+                "depth, kind, label, last, line, parent, signature, source, symbol, " ++
+                "symbol_kind, text",
+        },
+        .{
+            .source = "local r = pick({rows={{path='a'},{path='b'},{path='c'}}}, {'path'}) " ++
+                "return #r .. ' ' .. #pick({{a=1}}, {'a'})",
+            .text = "3 1",
         },
         .{ .source = "return tostring(pick(json.null, {'path'}).total)", .text = "0" },
         .{
@@ -1707,8 +1730,7 @@ test "codemode helpers: pick keeps the fields of each item" {
         },
         .{
             .source = "return select(2, pcall(pick, {{a={b=1}}}, 'a.zz'))",
-            .text = "pick: unknown field a.zz; fields: a, after, before, col, def, depth, kind, " ++
-                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+            .text = "pick: unknown field a.zz; fields: a",
         },
     });
 }

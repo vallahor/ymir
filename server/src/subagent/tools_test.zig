@@ -2973,8 +2973,10 @@ test "coordination tools: a script sees the reference names and flags; helpers k
     try testing.expectEqualStrings("nil function nil function", got.text);
     const calls = try rig.go("return select(2, pcall(query, {}))");
     try testing.expectEqualStrings(
-        "query: from is required (entity/table/qid, or continue=/recall=/queries=); " ++
-            "fields: from, db, path, paths, files, glob, lang, where, select, group, agg, " ++
+        "query: from is required (entity/table/qid, db=... with schema=true/sql=..., " ++
+            "or continue=/recall=/queries=); " ++
+            "fields: from, db, sql, schema, args, path, paths, files, glob, lang, where, " ++
+            "select, group, agg, " ++
             "having, order, limit, offset, count, format, by, value, slice, full, with, " ++
             "continue, cursor, recall, queries, id, match, pattern, inside, not_inside, " ++
             "contains, " ++

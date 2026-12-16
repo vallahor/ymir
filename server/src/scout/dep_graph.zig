@@ -33,6 +33,14 @@ pub const GraphTable = enum {
     };
 };
 
+/// The columns of each graph table, for `where`, `select` and `schema=true`.
+pub fn table_columns(table: GraphTable) []const []const u8 {
+    return switch (table) {
+        .imports => &.{ "path", "line", "target", "kind", "resolved_path" },
+        .callers => &.{ "path", "line", "enclosing", "callee", "snippet" },
+    };
+}
+
 pub fn is_graph_table(name: []const u8) bool {
     return std.meta.stringToEnum(GraphTable, name) != null;
 }
@@ -187,7 +195,7 @@ pub fn execute(
             return file_query.run_pipeline(
                 arena,
                 raw_rows.items,
-                &.{ "path", "line", "target", "kind", "resolved_path" },
+                table_columns(.imports),
                 "imports",
                 discovered.files.len,
                 scan_truncated,
@@ -247,7 +255,7 @@ pub fn execute(
             const result = try file_query.run_pipeline(
                 arena,
                 raw_rows.items,
-                &.{ "path", "line", "enclosing", "callee", "snippet" },
+                table_columns(.callers),
                 "callers",
                 discovered.files.len,
                 scan_truncated,

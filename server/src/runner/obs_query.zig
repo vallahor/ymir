@@ -58,6 +58,18 @@ pub const ObsTable = enum {
         break :blk &final;
     };
 };
+/// The default and optional columns of each table, for `schema=true`.
+pub fn table_columns(table: ObsTable) []const []const u8 {
+    return switch (table) {
+        .logs => &LOG_ALL_COLS,
+        .procs => &PROC_ALL_COLS,
+        .diagnostics => DIAG_DEFAULT_COLS,
+    };
+}
+const LOG_ALL_COLS = LOG_DEFAULT_COLS[0..LOG_DEFAULT_COLS.len].* ++
+    LOG_OPTIONAL_COLS[0..LOG_OPTIONAL_COLS.len].*;
+const PROC_ALL_COLS = PROC_DEFAULT_COLS[0..PROC_DEFAULT_COLS.len].* ++
+    PROC_OPTIONAL_COLS[0..PROC_OPTIONAL_COLS.len].*;
 
 pub fn is_obs_table(name: []const u8) bool {
     return std.meta.stringToEnum(ObsTable, name) != null;

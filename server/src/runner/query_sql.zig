@@ -17,6 +17,10 @@ const context_budget = @import("../codemode/context_budget.zig");
 const file_query = @import("../scout/file_query.zig");
 const query_next = @import("../scout/query_next.zig");
 const query_time = @import("../scout/query_time.zig");
+const repo_query = @import("../scout/repo_query.zig");
+const dep_graph = @import("../scout/dep_graph.zig");
+const git_query = @import("../scout/git_query.zig");
+const obs_query = @import("obs_query.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 const db_module = @import("../subagent/db.zig");
 const run_module = @import("../subagent/run.zig");
@@ -190,6 +194,62 @@ pub const YmirEntity = enum {
 
 pub fn is_ymir_entity(name: []const u8) bool {
     return std.meta.stringToEnum(YmirEntity, name) != null;
+}
+
+const SCHEMA_HEAD = "strict fields: use only these names (entity: columns)\n";
+const SCHEMA_FILTER = "\nfilter keys: where={<column>=value} or where={<column>={op=value}}, " ++
+    "with the columns above";
+
+/// The text of `query{from="<entity>", schema=true}` for each entity `from=` reads: Ymir
+/// entities, repository/AST tables, graph, Git, observability and structured-file tables.
+/// Null: the name is not an entity.
+pub fn entity_schema(arena: Allocator, from_name: []const u8) Allocator.Error!?[]const u8 {
+    if (std.meta.stringToEnum(YmirEntity, from_name)) |entity| {
+        const head = switch (entity) {
+            .handoffs => SCHEMA_HEAD ++ "handoffs: " ++ HANDOFF_COLUMN_NAMES,
+            else => (try Query.entity_schema_text(arena, from_name)) orelse return null,
+        };
+        return try std.mem.concat(arena, u8, &.{ head, SCHEMA_FILTER });
+    }
+    // `imports` reads the graph table unless an AST key routes it (coordination.classify_entity).
+    const columns: []const []const u8 = if (std.meta.stringToEnum(
+        dep_graph.GraphTable,
+        from_name,
+    )) |table|
+        dep_graph.table_columns(table)
+    else if (std.meta.stringToEnum(repo_query.RepoEntity, from_name)) |entity|
+        repo_query.entity_columns(entity)
+    else if (std.meta.stringToEnum(git_query.GitTable, from_name)) |table|
+        git_query.table_columns(table)
+    else if (std.meta.stringToEnum(obs_query.ObsTable, from_name)) |table|
+        obs_query.table_columns(table)
+    else if (std.meta.stringToEnum(file_query.FileTable, from_name)) |table|
+        file_query.default_columns_for(table)
+    else
+        return null;
+    return try std.mem.concat(arena, u8, &.{
+        SCHEMA_HEAD,
+        from_name,
+        ": ",
+        try std.mem.join(arena, ", ", columns),
+        SCHEMA_FILTER,
+    });
+}
+
+/// The schema text when `obj` is `{from="<entity>", schema=true}` with no db, sql or args;
+/// null otherwise.
+pub fn schema_request_text(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+) Allocator.Error!?[]const u8 {
+    const schema_val = obj.get("schema") orelse return null;
+    if (schema_val != .bool or !schema_val.bool) return null;
+    for ([_][]const u8{ "db", "sql", "args" }) |key| {
+        if (obj.get(key)) |v| if (v != .null) return null;
+    }
+    const from_val = obj.get("from") orelse return null;
+    if (from_val != .string or from_val.string.len == 0) return null;
+    return entity_schema(arena, from_val.string);
 }
 
 const SafeFieldAlias = enum {
@@ -780,15 +840,7 @@ fn run_single(
     const has_sql = sql_val != null and sql_val.? != .null;
     const has_args = args_val != null and args_val.? != .null;
     if (is_ymir and schema_true and !has_sql and !has_args and from_name.len > 0) {
-        if (std.meta.stringToEnum(YmirEntity, from_name)) |entity| switch (entity) {
-            .handoffs => return .{
-                .text = "strict fields: use only these names (entity: columns)\nhandoffs: " ++
-                    HANDOFF_COLUMN_NAMES,
-            },
-            else => if (try Query.entity_schema_text(arena, from_name)) |schema_text| {
-                return .{ .text = schema_text };
-            },
-        };
+        if (try entity_schema(arena, from_name)) |schema_text| return .{ .text = schema_text };
     }
     if (is_ymir) if (std.meta.stringToEnum(YmirEntity, from_name)) |entity| switch (entity) {
         .handoffs => return run_handoffs(
