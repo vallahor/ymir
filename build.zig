@@ -659,6 +659,55 @@ pub fn build(b: *std.Build) void {
         const root: impact.Root = @field(impact.Root, name);
         impact.attach(b, step, runs, .initOne(root), driver, test_filters);
     }
+    // Pure-leaf inner-loop server test steps: compile without tree-sitter, stb, pty, or fixtures.
+    const leaf_server_tests = [_]struct {
+        step: []const u8,
+        path: []const u8,
+        desc: []const u8,
+        needs_pty: bool = false,
+    }{
+        .{
+            .step = "test_server_lua",
+            .path = "server/src/test_lua.zig",
+            .desc = "Fast leaf tests: Lua 5.4 VM, regex engine, and script runner",
+            .needs_pty = true,
+        },
+        .{
+            .step = "test_server_foundation",
+            .path = "server/src/test_foundation.zig",
+            .desc = "Fast leaf tests: wire, SQLite store, spend, vault, platform, process, loop",
+        },
+    };
+    for (leaf_server_tests) |leaf| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(leaf.path),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .omit_frame_pointer = omit_frame_pointer,
+        });
+        if (target.result.os.tag == .macos) {
+            mod.linkFramework("IOKit", .{});
+            mod.linkFramework("CoreFoundation", .{});
+        }
+        mod.addOptions("build_options", options);
+        mod.addOptions("test_options", no_fixture_options);
+        mod.addAnonymousImport(
+            "wire_schema",
+            .{ .root_source_file = b.path("docs/api/schema-v1.json") },
+        );
+        mod.addImport("ymir_version", version_module);
+        mod.addImport("state_paths", state_paths);
+        mod.addImport("safe_root", safe_root);
+        mod.addImport("state_db", state_db);
+        mod.addImport("sqlite", sqlite);
+        if (leaf.needs_pty) mod.addImport("pty", pty);
+        const leaf_bin = b.addTest(.{ .root_module = mod });
+        const leaf_run = b.addRunArtifact(leaf_bin);
+        const leaf_step = b.step(leaf.step, leaf.desc);
+        impact.attach_runs(b, leaf_step, &.{leaf_run}, driver, test_filters);
+        check.dependOn(&leaf_bin.step);
+    }
     const lane = b.step("test_impact", "Run tests for git diff BASE...HEAD (-Dbase=BASE)");
     if (base != null) {
         switch (selected) {
