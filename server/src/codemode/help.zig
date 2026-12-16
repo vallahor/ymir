@@ -436,7 +436,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "helper's own check, and the result of each mode; an unknown part says unknown. " ++
         "tostring gives one line per part." },
 
-    .{ "query", "query{from?:entity|table|qid, db?:string, schema?:boolean, sql?:string, " ++
+    .{ "query", "query{from?:entity|table|qid, " ++
+        "db?:\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<id>\"|\"<path.db>\", " ++
+        "schema?:boolean, sql?:string, " ++
         "args?:any[], path?:string|qid, paths?:string[]|qid, files?:string[], glob?:string, " ++
         "lang?:string, where?:{field=value|{eq,ne,gt,lt,ge,le,like,[\"in\"],not_in,null," ++
         "contains," ++
@@ -477,9 +479,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "created, backlog, requests, commitments, commitment_parts, strategies, handoffs. " ++
         "Dot-paths " ++
         "traverse relations (runs: plan.title); of= reads another session/run.\n" ++
-        "- The Ymir databases: query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|" ++
-        "\"<session_or_run_id>\", schema=true|sql=...} (schema=true first; a session's " ++
-        "session.db by its id).\n" ++
+        "- The Ymir databases (strict built-in names and closed SQL table sets): " ++
+        "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
+        "schema=true|sql=...|from=\"<table>\"} (schema=true first for columns; " ++
+        "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting; " ++
+        "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step " ++
+        "(table is plan, not planner; backlog/requests use query{from=\"backlog\"|\"requests\"}); " ++
+        "ymir: ask_log|kv|model_price|queue|usage_ledger; " ++
+        "session/<id>: agent_message|event|inbox|item|meta|policy_event|provider_request|" ++
+        "queue|setting).\n" ++
         "- Generic SQLite (db=\"project\"|\"planner\"|\"session\"|\"ymir\"|id|\"path.db\"): " ++
         "declarative from=\"<table>\" (auto-FK dot-path LEFT JOINs, with={cte={...}}, " ++
         "queries={...}), OR read-only raw SQL / schema: query{db=\"app.db\", schema=true} " ++

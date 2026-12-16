@@ -614,6 +614,27 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             desc,
             "expect?=\"ok\"|\"any\"|\"fail\"",
         ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "ymir: ask_log|kv|model_price|queue|usage_ledger",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "session: agent_message|event|inbox|item|meta|policy_event|provider_request|queue|" ++
+                "setting",
+        ) != null);
     }
     try testing.expect(std.mem.find(
         u8,

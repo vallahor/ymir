@@ -3022,8 +3022,8 @@ fn unknown_table_error(
         return arena.print(
             "Error: query: unknown table '{s}'. query{{}} reads typed Ymir/repo tables, not " ++
                 "raw SQLite catalogs.\n" ++
-                "Next step: db{{name=\"session\"|\"project\"|\"ymir\", schema=true}} or " ++
-                "query{{from=\"sessions\", limit=20}}.",
+                "Next step: query{{db=\"project\"|\"planner\"|\"ymir\"|\"session\", " ++
+                "schema=true}} or query{{from=\"sessions\", limit=20}}.",
             .{name},
         );
     }
@@ -20278,7 +20278,7 @@ const QUERY_REFERENCE_BAD = [_]QueryReferenceCase{
     },
     .{
         .code = "query{from=\"sqlite_master\"}",
-        .want = "db{name=\"session\"|\"project\"|\"ymir\", schema=true}",
+        .want = "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\", schema=true}",
         .bad = true,
     },
     .{

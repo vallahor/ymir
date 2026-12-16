@@ -429,7 +429,8 @@ const LUA_LINE =
 /// the forms that models got wrong most.
 const NOTES_LINE =
     "\nStrict API -- discover, never guess: every built-in accepts only its documented args, " ++
-    "closed enum values (`a|b|c` sets are finite -- never invent aliases or other words), and " ++
+    "closed enum values (`a|b|c` sets are finite -- never invent aliases or other words), " ++
+    "exact default DB/table names, and " ++
     "documented return fields (unknown args/values/fields throw). Before using any unlisted " ++
     "option, enum value, table, column, or complex recipe, call signature(\"name\"), " ++
     "contract(\"name\"), help{load=\"<topic>\"}, query{db=..., schema=true}, or grep{}.\n" ++
@@ -445,9 +446,15 @@ const CORE_QUERY =
     "glob?, where?, limit?} -> {rows,count,qid,text} (where: {col=v} exact, " ++
     "{col={contains|like|prefix|suffix=\"...\"}}; files: depth=1 lists dir; refs: " ++
     "where={name=\"...\"} (symbol= is for symbol_history); handoffs: where={run=ID}, " ++
-    "full=true)\n" ++
+    "full=true; Ymir from= entities are plural, e.g. runs/plans/steps/events/lessons)\n" ++
     "  query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
-    "schema=true|sql=...} (schema=true also works with from=\"<entity>\"); " ++
+    "schema=true|sql=...|from=\"<table>\"} (strict SQL tables, singular -- " ++
+    "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting; " ++
+    "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step [no planner/backlog/" ++
+    "requests table]; " ++
+    "ymir: ask_log|kv|model_price|queue|usage_ledger; " ++
+    "session: agent_message|event|inbox|item|meta|policy_event|provider_request|queue|setting; " ++
+    "schema=true also works with from=\"<entity>\"); " ++
     "transcript{id?=\"session\", last?, grep?, role?=\"user\"|\"assistant\"|\"toolResult\", " ++
     "tool?} reads session/run messages (items have n, role, tool, is_error, text; there is no " ++
     "SQL table named transcript)\n";

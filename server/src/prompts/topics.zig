@@ -154,11 +154,22 @@ pub fn card(topic: Topic) Card {
                 "(4000-byte cell limit).",
             .body =
             \\Signature:
-            \\  query{db="project"|"session"|"planner"|"ymir"|id|path, schema?=true,
-            \\        sql?, args?, limit?=200, project?}
+            \\  query{db="project"|"planner"|"ymir"|"session"|"<session_or_run_id>"|"path.db",
+            \\        schema?=true, sql?, from?, args?, limit?=200, project?, of?}
             \\Returns: {columns, rows={{col=val}}, count, more, text}
+            \\Strict default databases & SQL tables (closed sets; singular names):
+            \\  - db="project": event | kv | lesson | mail | run | run_result | run_summary |
+            \\    run_test | setting
+            \\  - db="planner": criterion | decision | entry | link | plan | plan_seq |
+            \\    run_verdict | step (table is "plan", not "planner"/"plans"; use
+            \\    query{from="backlog"|"requests"} for backlog/requests)
+            \\  - db="ymir": ask_log | kv | model_price | queue | usage_ledger
+            \\  - db="session" or "<session_or_run_id>": agent_message | event | inbox | item |
+            \\    meta | policy_event | provider_request | queue | setting (no "transcript" table;
+            \\    use transcript{})
             \\Limits & defaults:
-            \\  - Prefer query{from=...} for Ymir sessions, runs, events, messages, plans, backlog.
+            \\  - Prefer query{from=...} for Ymir entities (plural: sessions, runs, events,
+            \\    messages, plans, steps, backlog, requests, lessons, handoffs).
             \\  - query{from="handoffs", where={run="<run id>"}, full=true}: the handoff that a
             \\    run filed with done{}, whole (where: run, status; newest first).
             \\  - Declarative mode: query{db="app.db", from="items", where={...}, limit=20}.
@@ -167,7 +178,7 @@ pub fn card(topic: Topic) Card {
             \\  - Cells past 4000 bytes are cut: query{from=..., full=true} keeps up to 32768
             \\    bytes per cell (slice=N keeps N, 1..4000); with sql= use
             \\    json_extract(col,'$.k') or substr(col,1,N) before json.decode.
-            \\  - Call schema=true (omit sql) first to inspect table and column names + notes.
+            \\  - Call schema=true (omit sql) first to inspect column names and .ymir/notes.json.
             \\Recipe:
             \\  local s = query{db="app.db", schema=true}
             \\  local r = query{db="app.db",

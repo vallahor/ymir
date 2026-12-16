@@ -302,15 +302,31 @@ fn locked_t2(arena: Allocator, id: []const u8, layer: peer.LockedBy) Allocator.E
     };
 }
 
+const NAMED_DB_NAMES = blk: {
+    const names = @typeInfo(Query.NamedDb).@"enum".field_names;
+    var out: [names.len][]const u8 = undefined;
+    for (names, 0..) |n, i| out[i] = n;
+    break :blk out;
+};
+
 fn t12_refusal(place: Query.Place, arena: Allocator, name: []const u8) Error!Result {
     const local = std.fs.path.dirname(place.project.filename()) orelse
         return error.UnregisteredFile;
-    return .{
-        .text = try arena.print(
+    const near = try closest(arena, name, &NAMED_DB_NAMES);
+    const text = if (near.len > 0)
+        try arena.print(
+            "db: no session or run {s} in {s} or in another project of this machine " ++
+                "(names: project, session, planner, ymir, an id, or a .db path); closest: {s}",
+            .{ try quoted(arena, name), local, near },
+        )
+    else
+        try arena.print(
             "db: no session or run {s} in {s} or in another project of this machine " ++
                 "(names: project, session, planner, ymir, an id, or a .db path)",
             .{ try quoted(arena, name), local },
-        ),
+        );
+    return .{
+        .text = text,
         .failed = true,
     };
 }
@@ -1013,6 +1029,25 @@ const SESSION_TABLES: []const []const u8 = &.{
     "item",          "queue",            "inbox",
 };
 
+fn rule_table_names(comptime rules: []const Rule) [rules.len][]const u8 {
+    var names: [rules.len][]const u8 = undefined;
+    for (rules, 0..) |rule, i| names[i] = rule.name;
+    return names;
+}
+
+const PROJECT_TABLE_NAMES = rule_table_names(PROJECT_RULES);
+const PLANNER_TABLE_NAMES = rule_table_names(PLANNER_RULES);
+const YMIR_TABLE_NAMES = rule_table_names(YMIR_RULES);
+
+/// Strict readable SQL table names of each built-in Ymir database.
+pub fn default_table_names(named_db: Query.NamedDb) []const []const u8 {
+    return switch (named_db) {
+        .project => &PROJECT_TABLE_NAMES,
+        .planner => &PLANNER_TABLE_NAMES,
+        .ymir => &YMIR_TABLE_NAMES,
+        .session => SESSION_TABLES,
+    };
+}
 const SNAPSHOT_TREE = "WITH root(id) AS (SELECT " ++ Query.tree_root_sql("project") ++ ")\n" ++
     \\INSERT OR IGNORE INTO temp.ymir_scope
     \\SELECT ?1 WHERE ?1<>'' UNION SELECT ?2 WHERE ?2<>'' UNION SELECT id FROM root WHERE id<>''
@@ -2711,7 +2746,7 @@ fn miss_hint(
         }
     }
     const missing_lower = try std.ascii.allocLowerString(arena, missing);
-    const HintTableAlias = enum { transcript };
+    const HintTableAlias = enum { transcript, backlog, requests };
     if (kind == .table) if (std.meta.stringToEnum(HintTableAlias, missing_lower)) |alias| {
         switch (alias) {
             .transcript => try text.writeAll(
@@ -2719,6 +2754,14 @@ fn miss_hint(
                     "transcript{id=\"session\", tool=\"codemode\", last=200} " ++
                     "(returns .items with n, role, tool, is_error, text) " ++
                     "or query agent_message/item.",
+            ),
+            .backlog => try text.writeAll(
+                "\nnote: backlog is not a readable SQL table here; use " ++
+                    "query{from=\"backlog\", where={state=\"open\"}}.",
+            ),
+            .requests => try text.writeAll(
+                "\nnote: requests is not a readable SQL table here; use " ++
+                    "query{from=\"requests\", where={state=\"open\"}}.",
             ),
         }
     };
@@ -5465,6 +5508,90 @@ test "db read: transcript bad arguments names transcript form instead of query d
     const db_res = try refusal(arena, "db", error.BadArguments);
     try testing.expect(db_res.failed);
     try testing.expect(std.mem.find(u8, db_res.text, "query{db=..., sql=") != null);
+}
+
+test "db read: strict default db names and table lists stay in sync with prompts and help" {
+    const prompts_codemode = @import("../prompts/codemode.zig");
+    const prompts_topics = @import("../prompts/topics.zig");
+    const help = @import("../codemode/help.zig");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const query_sig = help.SIGNATURES.get("query").?;
+    const db_card = prompts_topics.card(.db).body;
+    const direct_core = prompts_codemode.DIRECT_CORE_EDIT;
+    const direct_ro = prompts_codemode.DIRECT_CORE_RO;
+
+    for (std.enums.values(Query.NamedDb)) |named_db| {
+        for (default_table_names(named_db)) |table_name| {
+            try testing.expect(std.mem.find(u8, query_sig, table_name) != null);
+            try testing.expect(std.mem.find(u8, db_card, table_name) != null);
+            try testing.expect(std.mem.find(u8, direct_core, table_name) != null);
+            try testing.expect(std.mem.find(u8, direct_ro, table_name) != null);
+        }
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    for (schema.of(.project).objects) |object| try project.exec(object.sql);
+    var planner_db = try fixture_db(tmp.dir, arena, "planner.db");
+    defer planner_db.close();
+    for (schema.of(.planner).objects) |object| try planner_db.exec(object.sql);
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const place: Query.Place = .{
+        .project = project,
+        .planner = planner_db,
+        .session = "",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+
+    // Unknown db="plan" suggests closest built-in db "planner".
+    const bad_db = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"plan\",\"schema\":true}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_db.failed);
+    try testing.expect(std.mem.find(u8, bad_db.text, "; closest: planner") != null);
+
+    // Querying FROM planner on db="planner" suggests closest table "plan" + strict fields.
+    const bad_tbl = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"planner\",\"sql\":\"SELECT * FROM planner\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_tbl.failed);
+    try testing.expect(
+        std.mem.find(u8, bad_tbl.text, "; closest: plan; plan strict fields:") != null,
+    );
+
+    // Querying FROM backlog on db="planner" points to query{from="backlog"}.
+    const bad_backlog = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"planner\",\"sql\":\"SELECT * FROM backlog\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_backlog.failed);
+    try testing.expect(
+        std.mem.find(u8, bad_backlog.text, "query{from=\"backlog\"") != null,
+    );
 }
 
 test {
