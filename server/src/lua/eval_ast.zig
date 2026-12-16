@@ -171,6 +171,34 @@ pub fn code_grow(
     c.nodes = tree.nodes.slice();
 }
 
+/// `c` with its own copy of the source when its parse reads `buffer`, a text that goes before
+/// `c` does (a streamed run's source, freed with the stream): the tree's source, the names and
+/// the chunk texts that are slices of it then read the copy in `arena`.
+pub fn rebase_source(arena: Allocator, c: *Code, buffer: []const u8) Allocator.Error!void {
+    const old = c.tree.source;
+    if (old.len == 0 or !inside(old, buffer)) return;
+    const owned = try arena.dupe(u8, old);
+    for (c.tree.names.items) |*n| n.text = rebased(n.text, old, owned);
+    c.chunk = rebased(c.chunk, old, owned);
+    c.source = rebased(c.source, old, owned);
+    c.tree.source = owned;
+    assert(c.tree.source.ptr != old.ptr);
+}
+
+/// `text` lies in `buffer`.
+fn inside(text: []const u8, buffer: []const u8) bool {
+    const start = @intFromPtr(buffer.ptr);
+    const at = @intFromPtr(text.ptr);
+    return at >= start and at + text.len <= start + buffer.len;
+}
+
+/// `text` at the same offset in `owned` when it is a slice of `old`, else `text`.
+fn rebased(text: []const u8, old: []const u8, owned: []const u8) []const u8 {
+    assert(old.len == owned.len);
+    if (text.len == 0 or !inside(text, old)) return text;
+    return owned[@intFromPtr(text.ptr) - @intFromPtr(old.ptr) ..][0..text.len];
+}
+
 /// Field f of node id (ast.field): 0 or an empty span when its kind has none.
 pub inline fn field(c: *const Code, id: NodeId, comptime f: ast.Field) @FieldType(
     ast.Full,

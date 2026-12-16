@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const ast_module = @import("../lua/ast.zig");
 const Parser = @import("../lua/parser.zig");
 const engine = @import("../lua/engine.zig");
+const eval_ast = @import("../lua/eval_ast.zig");
 const Lexer = @import("../lua/lexer.zig");
 const lua_meta = @import("../lua/meta.zig");
 const lua_host = @import("../lua/host.zig");
@@ -2543,6 +2544,10 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
                 k.top_empty = true;
                 const slot = runner.options.kept.?;
                 keep = try keep_plan(runner, k, slot, s.end.end, &kept_parser.ast);
+                // The stream frees its source when the call ends: the kept code reads a copy.
+                if (keep) for (k.ev.codes.items[1..]) |*c| {
+                    try eval_ast.rebase_source(k.memory.allocator(), c, source);
+                };
             }
         }
     }

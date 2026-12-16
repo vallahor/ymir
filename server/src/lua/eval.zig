@@ -1231,9 +1231,9 @@ fn unary_op(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
         .len => switch (x.kind) {
             .string => return value.int_value(x.n),
             .table => {
-                // A text result is its text, as for `..` and the string functions: #r is r:len().
-                // A result with a list (pick, query, grep, transcript, read) counts its rows,
-                // items or lines.
+                // A text result with a list (pick, query, grep, transcript, read) counts its rows,
+                // items or lines: #read{...} == #r.lines. Plain text without a list gives its
+                // byte length, as r:len() and #r.text do.
                 if (ev.o.tables.items(.meta)[@backingInt(x.u.t)] == .text) {
                     inline for (.{ "rows", "items", "lines" }) |key| {
                         const list = value.raw_get_str(&ev.o, x.u.t, key);
