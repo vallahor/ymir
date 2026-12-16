@@ -2353,8 +2353,14 @@ test "codemode helpers: wait_for and procs read a log and the processes" {
             .text = "wait_for: job is an owned background job id; command and pid cannot bind it",
         },
         .{
-            .source = "return select(2, pcall(wait_for, {job='j1'}))",
-            .text = "wait_for: nonempty match is required with job",
+            .source = "local r = wait_for{job='j1'} return r.text..' | '..tostring(r.found)..' " ++
+                "'..r.reason..' '..r.exit",
+            .text = "wait_for: producer_exited after 0 s (job j1, ended, exit 0; 0 " ++
+                "extensions)\nstart\nready at 3 | true producer_exited 0",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {job='j1', match=''}))",
+            .text = "wait_for: match must be a nonempty string",
         },
         .{
             .source = "local r = wait_for{job='j1', match='ready'} return r.text..' | " ++

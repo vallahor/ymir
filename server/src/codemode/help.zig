@@ -261,9 +261,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "capture regex), idle_seconds?:number, max_seconds?:integer} -> {found:boolean, " ++
         "reason, seconds, line?, tail, text, job?, producer_state?, exit?, counter?, " ++
         "last_progress_seconds?, extensions?, max_seconds?, window_bytes?, evidence?}. " ++
-        "Legacy path/command/pid polling stays compatible. With job: bounded 64 KiB log " ++
-        "window; native failure wins marker; exit without marker ends promptly; only " ++
-        "increasing task counters permit bounded extension. fail/progress/idle/max options " ++
+        "Legacy path/command/pid polling stays compatible. With job: omitting match waits for " ++
+        "the job to exit; bounded 64 KiB log window; native failure wins marker; exit without " ++
+        "marker ends promptly; only increasing task counters permit bounded extension. " ++
         "require job. Stop and script/job deadlines remain enforced; no kill/retry. See " ++
         "docs/codemode.md Producer-aware waits." },
     .{ "procs", "procs{match?:string, regex?:boolean} -> {items={{pid, ppid, etime, rss_kb, " ++

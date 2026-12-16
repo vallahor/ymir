@@ -6363,14 +6363,15 @@ fn job_state(state: []const u8) ?JobState {
     return map.get(state);
 }
 
-/// wait_for{job=ID, match, fail?, progress?, idle_seconds?, max_seconds?, path?}: the owned
+/// wait_for{job=ID, match?, fail?, progress?, idle_seconds?, max_seconds?, path?}: the owned
 /// background job gives its identity, its end, its run time and its output file (run{job=,
-/// status_only=true}); the log at `path`, else that file, is read for match and fail. Progress
-/// counts only as the integer that the `progress` regex captures, and only when it grows.
+/// status_only=true}). When match is omitted, waits until the job finishes (or fails/times out);
+/// otherwise the log at `path`, else that file, is read for match and fail. Progress counts only
+/// as the integer that the `progress` regex captures, and only when it grows.
 fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Value {
     const ev = c.ev;
     const id = get(ev, t, "job");
-    const pattern = get(ev, t, "match");
+    const pattern = either(get(ev, t, "match"), get(ev, t, "pattern"));
     const fail_pattern = get(ev, t, "fail");
     const progress = get(ev, t, "progress");
     const id_ok = (id.kind == .string and id.n > 0) or id.kind == .int;
@@ -6381,8 +6382,8 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
     ).kind != .nil) return c.fail(
         "wait_for: job is an owned background job id; command and pid cannot bind it",
     );
-    if (pattern.kind != .string or pattern.n == 0) return c.fail(
-        "wait_for: nonempty match is required with job",
+    if (pattern.kind != .nil and (pattern.kind != .string or pattern.n == 0)) return c.fail(
+        "wait_for: match must be a nonempty string",
     );
     const secs: f64 = @floatFromInt(seconds);
     const max_value = get(ev, t, "max_seconds");
@@ -6408,7 +6409,7 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
         "wait_for: progress is a regex with an integer capture",
     );
     const regex = value.truthy(get(ev, t, "regex"));
-    const match_text = try text_of(ev, pattern);
+    const match_text: ?[]const u8 = if (pattern.kind == .nil) null else try text_of(ev, pattern);
     const fail_text: ?[]const u8 = if (fail_pattern.kind == .nil) null else try text_of(
         ev,
         fail_pattern,
@@ -6416,7 +6417,7 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
     const progress_text: ?[]const u8 = if (no_progress) null else try text_of(ev, progress);
     // Invalid expressions fail before the wait, also when the log is absent.
     if (regex) {
-        _ = try regex_find(c, "", match_text);
+        if (match_text) |x| _ = try regex_find(c, "", x);
         if (fail_text) |x| _ = try regex_find(c, "", x);
     }
     if (progress_text) |x| _ = try regex_find(c, "", x);
@@ -6425,15 +6426,20 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
         "wait_for: the job's status has no ms",
     );
     const given = get(ev, t, "path");
-    const path_value = if (given.kind == .string and given.n > 0) given else try get_field(
-        ev,
-        job,
-        "spill",
-    );
-    if (path_value.kind != .string or path_value.n == 0) return c.fail(
-        "wait_for: job has no output path; give path explicitly",
-    );
-    const path = try quote(ev.arena, try text_of(ev, path_value));
+    const needs_log = match_text != null or fail_text != null or progress_text != null or
+        given.kind != .nil;
+    var path: ?[]const u8 = null;
+    if (needs_log) {
+        const path_value = if (given.kind == .string and given.n > 0) given else try get_field(
+            ev,
+            job,
+            "spill",
+        );
+        if (path_value.kind != .string or path_value.n == 0) return c.fail(
+            "wait_for: job has no output path; give path explicitly",
+        );
+        path = try quote(ev.arena, try text_of(ev, path_value));
+    }
     var elapsed: f64 = 0;
     var deadline = secs;
     var counter: ?i64 = null;
@@ -6445,36 +6451,46 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
     // Bounded by WAIT_POLLS_MAX polls and max_secs.
     while (true) : (polls += 1) {
         elapsed = @max(elapsed, try seconds_since(c, job, start_ms));
-        var log = try job_log(c, path, max_secs, elapsed);
-        const observed = try job_status(c, id, null);
-        elapsed = @max(elapsed, try seconds_since(c, observed, start_ms));
-        const was_running = try job_state_of(c, job) == .running;
-        job = observed;
-        const state = try job_state_of(c, job);
-        // One more read after an end that raced the first one.
-        if (was_running and state != .running) log = try job_log(c, path, max_secs, elapsed);
-        // A line still being written is no match and no progress.
-        if (state == .running) log = log[0..if (std.mem.findScalarLast(
-            u8,
-            log,
-            '\n',
-        )) |nl| nl + 1 else 0];
+        var log: []const u8 = "";
+        var state: JobState = undefined;
+        if (needs_log) {
+            log = try job_log(c, path.?, max_secs, elapsed);
+            const observed = try job_status(c, id, null);
+            elapsed = @max(elapsed, try seconds_since(c, observed, start_ms));
+            const was_running = try job_state_of(c, job) == .running;
+            job = observed;
+            state = try job_state_of(c, job);
+            // One more read after an end that raced the first one.
+            if (was_running and state != .running) log = try job_log(c, path.?, max_secs, elapsed);
+            // A line still being written is no match and no progress.
+            if (state == .running) log = log[0..if (std.mem.findScalarLast(
+                u8,
+                log,
+                '\n',
+            )) |nl| nl + 1 else 0];
+        } else {
+            state = try job_state_of(c, job);
+        }
         var line: ?[]const u8 = null;
         var failure: ?[]const u8 = null;
-        var it: LineIter = .{ .s = log };
-        while (it.next()) |l| {
-            if (fail_text) |x| {
-                if (try holds(c, l, x, regex)) failure = utf8_cut(l, WAIT_DIAG_BYTES);
+        if (needs_log) {
+            var it: LineIter = .{ .s = log };
+            while (it.next()) |l| {
+                if (fail_text) |x| {
+                    if (try holds(c, l, x, regex)) failure = utf8_cut(l, WAIT_DIAG_BYTES);
+                }
+                if (match_text) |m| {
+                    if (line == null and try holds(c, l, m, regex)) line = utf8_cut(
+                        l,
+                        WAIT_DIAG_BYTES,
+                    );
+                }
             }
-            if (line == null and try holds(c, l, match_text, regex)) line = utf8_cut(
-                l,
-                WAIT_DIAG_BYTES,
-            );
         }
         const native_failure = state != .running and state != .exited;
         if (progress_text) |x| {
             if (!native_failure and failure == null) {
-                it = .{ .s = log };
+                var it: LineIter = .{ .s = log };
                 while (it.next()) |l| {
                     const n = try progress_of(c, l, x) orelse continue;
                     if (counter == null) {
@@ -6518,12 +6534,21 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
             }
         }
         if (reason) |outcome| {
+            if (!needs_log) {
+                const spill_val = try get_field(ev, job, "spill");
+                if (spill_val.kind == .string and spill_val.n > 0) {
+                    const spill_path = try quote(ev.arena, try text_of(ev, spill_val));
+                    log = try job_log(c, spill_path, max_secs, elapsed);
+                }
+            }
             const why = @tagName(outcome);
             const tail_log = log[log.len -| WAIT_DIAG_BYTES..];
             const tail_text = try last_lines(ev.arena, tail_log, WAIT_DIAG_LINES);
             const exit_value = try get_field(ev, job, "exit");
             const out = try new_table(ev);
-            try put(ev, out, "found", bool_value(outcome == .matched));
+            const found = outcome == .matched or
+                (match_text == null and outcome == .producer_exited);
+            try put(ev, out, "found", bool_value(found));
             try put_text(ev, out, "reason", why);
             try put(ev, out, "seconds", num_value(elapsed));
             if (line) |l| try put_text(ev, out, "line", l);
