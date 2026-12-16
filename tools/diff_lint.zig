@@ -49,10 +49,13 @@ const Rule = enum {
     /// `subagent activity id=`, `msg send`, `db{name=`) in a string literal of a server source
     /// file; a `_test.zig` file may name one.
     dead_coordination_cli,
+    /// Privacy: a hardcoded local user home path (`/Users/<name>/`, `/home/<name>/`, or
+    /// `<drive>:\Users\<name>\`) outside synthetic test placeholders.
+    local_path_leak,
 
     fn level(rule: Rule) Level {
         return switch (rule) {
-            .line_long, .catch_empty, .dead_coordination_cli => .fail,
+            .line_long, .catch_empty, .dead_coordination_cli, .local_path_leak => .fail,
             .any_error,
             .any_type,
             .error_set_inferred,
@@ -87,6 +90,7 @@ const SHOWN_BYTES_MAX = 80;
 fn scan_line(line: []const u8) Hits {
     var hits: Hits = .empty;
     if (line.len > LINE_BYTES_MAX) hits.insert(.line_long);
+    if (has_local_path_leak(line)) hits.insert(.local_path_leak);
     var buffer: [SCAN_BYTES_MAX + 1]u8 = undefined;
     const len = @min(line.len, SCAN_BYTES_MAX);
     @memcpy(buffer[0..len], line[0..len]);
@@ -221,6 +225,56 @@ fn has_dead_coordination_cli(literal: []const u8) bool {
 }
 fn is_word_byte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+/// Synthetic placeholder usernames allowed in unit tests and docs.
+const SAFE_HOME_SEGMENTS = [_][]const u8{
+    "a",       "u",       "x",         "me",       "alice",  "alice2",
+    "bob",     "dev",     "developer", "user",     "tester", "test",
+    "example", "someone", "someuser",  "yourname", ".ymir",  ".ssh",
+};
+
+fn is_safe_home_segment(segment: []const u8) bool {
+    for (SAFE_HOME_SEGMENTS) |safe| {
+        if (std.ascii.eqlIgnoreCase(segment, safe)) return true;
+    }
+    return false;
+}
+
+fn is_home_segment_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.';
+}
+
+/// True when `line` holds a hardcoded local user home path with a non-placeholder username.
+fn has_local_path_leak(line: []const u8) bool {
+    const posix_prefixes = [_][]const u8{ "/Users/", "/home/" };
+    for (posix_prefixes) |prefix| {
+        if (has_leaked_segment_after(line, prefix, false)) return true;
+    }
+    const win_prefixes = [_][]const u8{ ":\\\\Users\\\\", ":\\Users\\" };
+    for (win_prefixes) |prefix| {
+        if (has_leaked_segment_after(line, prefix, true)) return true;
+    }
+    return false;
+}
+
+fn has_leaked_segment_after(line: []const u8, prefix: []const u8, need_drive: bool) bool {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, line, from, prefix)) |start| : (from = start + 1) {
+        if (need_drive) {
+            if (start == 0 or !std.ascii.isAlphabetic(line[start - 1])) continue;
+        } else {
+            if (start > 0 and is_word_byte(line[start - 1])) continue;
+        }
+        const seg_start = start + prefix.len;
+        if (seg_start >= line.len) continue;
+        if (!is_home_segment_byte(line[seg_start])) continue;
+        var seg_end = seg_start;
+        while (seg_end < line.len and is_home_segment_byte(line[seg_end])) : (seg_end += 1) {}
+        const segment = line[seg_start..seg_end];
+        if (segment.len == 0 or is_safe_home_segment(segment)) continue;
+        return true;
+    }
+    return false;
 }
 
 /// True when `comment` contains a standalone uppercase stub marker.
@@ -1333,4 +1387,29 @@ test "diff lint: dead_coordination_cli fails on a dead CLI form in a server sour
             "const hint = \"msg send to=parent\";\n",
         out.written(),
     );
+}
+test "diff lint: local_path_leak fails on hardcoded user home paths" {
+    try expect_hits(
+        "    const dump = \"/Users" ++ "/jdoe/projects/app/.ymir/local/runs/r1/out.txt\";",
+        &.{.local_path_leak},
+    );
+    try expect_hits(
+        "    const home = \"/home" ++ "/jdoe/work/file.zig\";",
+        &.{.local_path_leak},
+    );
+    try expect_hits(
+        "    const win = \"C:\\\\" ++ "Users\\\\jdoe\\\\repo\\\\a.zig\";",
+        &.{.local_path_leak},
+    );
+    try expect_hits(
+        "    // debug path: /Users" ++ "/jdoe/tmp/dump.txt",
+        &.{.local_path_leak},
+    );
+    // Synthetic test placeholders and format/env templates stay clean.
+    try expect_hits("    const cwd = \"/Users/dev/project\";", &.{});
+    try expect_hits("    const test_home = \"/home/u/repo\";", &.{});
+    try expect_hits("    const win_ok = \"C:\\\\Users\\\\alice\\\\repo\";", &.{});
+    try expect_hits("    const fmt_ok = \"/Users/{s}/project\";", &.{});
+    try expect_hits("    const env_ok = \"/home/$USER/project\";", &.{});
+    try std.testing.expectEqual(.fail, Rule.local_path_leak.level());
 }
