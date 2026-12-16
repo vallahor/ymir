@@ -590,8 +590,24 @@ pub fn steps_for_paths(
     doc_cited: *const std.StringHashMapUnmanaged(void),
 ) Allocator.Error![]const []const u8 {
     var roots: impact.Roots = .empty;
-    for (paths) |path| roots.setUnion(impact.path_roots(path));
+    var leaf_steps: impact.LeafSteps = .empty;
+    var all_leaf_tests = paths.len != 0;
+    for (paths) |path| {
+        roots.setUnion(impact.path_roots(path));
+        if (impact.is_leaf_test_file(path)) {
+            if (impact.leaf_step_for_path(path)) |leaf| leaf_steps.insert(leaf);
+        } else {
+            all_leaf_tests = false;
+        }
+    }
     var steps: std.ArrayList([]const u8) = .empty;
+    if (all_leaf_tests and leaf_steps.count() != 0 and !needs_doc_check(paths, doc_cited)) {
+        var leaf_it = leaf_steps.iterator();
+        while (leaf_it.next()) |leaf| {
+            try steps.append(arena, try arena.print("zig build {t}", .{leaf}));
+        }
+        return steps.items;
+    }
     var it = roots.iterator();
     while (it.next()) |root| {
         try steps.append(arena, try arena.print("zig build test_{t}", .{root}));
@@ -600,6 +616,31 @@ pub fn steps_for_paths(
         try steps.append(arena, DOC_CHECK_STEP);
     }
     return steps.items;
+}
+
+/// Fast inner-loop steps for `paths` (leaf server binaries or `test_server_unit`).
+pub fn fast_steps_for_paths(
+    arena: Allocator,
+    paths: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var leaves: impact.LeafSteps = .empty;
+    var has_other_server = false;
+    for (paths) |path| {
+        if (impact.leaf_step_for_path(path)) |leaf| {
+            leaves.insert(leaf);
+        } else if (std.mem.startsWith(u8, path, "server/src/")) {
+            has_other_server = true;
+        }
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = leaves.iterator();
+    while (it.next()) |leaf| {
+        try out.append(arena, try arena.print("zig build {t}", .{leaf}));
+    }
+    if (has_other_server) {
+        try out.append(arena, "zig build test_server_unit");
+    }
+    return out.items;
 }
 
 fn all_steps(arena: Allocator) Allocator.Error![]const []const u8 {
@@ -626,11 +667,16 @@ fn write_lane_text(
     out: *Io.Writer,
     base: []const u8,
     steps: []const []const u8,
+    fast_steps: []const []const u8,
     extra_filters: []const ExtraFilter,
     review: ReviewSummary,
 ) Io.Writer.Error!void {
     try out.print("## lane {s}...HEAD\nsteps:    ", .{base});
     for (steps) |step| try out.print(" {s};", .{step});
+    if (fast_steps.len != 0) {
+        try out.writeAll("\nfast:     ");
+        for (fast_steps) |step| try out.print(" {s};", .{step});
+    }
     try out.print("\nor:        zig build test_impact -Dbase={s}\n", .{base});
     for (extra_filters) |extra| {
         try out.print("extra:     -Dfilter=\"{s}\" ({s})\n", .{
@@ -736,12 +782,18 @@ pub fn plan_for_paths(
 
 fn write_area(init: std.process.Init, out: *Io.Writer, area: Area, scan: Scan) !void {
     const arena = init.arena.allocator();
-    const roots = impact.path_roots(try arena.print("{s}/", .{area.folder}));
+    const folder_slash = try arena.print("{s}/", .{area.folder});
+    const roots = impact.path_roots(folder_slash);
     try out.print("## {s}: {s} ({d} tests)\n", .{ area.name, area.folder, scan.tests });
     try out.writeAll("check:     zig build check\n");
     try out.writeAll("steps:    ");
     var root_it = roots.iterator();
     while (root_it.next()) |root| try out.print(" zig build test_{t};", .{root});
+    if (impact.leaf_step_for_path(folder_slash)) |leaf| {
+        try out.print("\nfast:      zig build {t}", .{leaf});
+    } else if (std.mem.startsWith(u8, folder_slash, "server/src/")) {
+        try out.writeAll("\nfast:      zig build test_server_unit");
+    }
     try out.writeAll("\nfilters:  ");
     const shown = try sorted_prefixes(arena, scan);
     for (shown) |prefix| try out.print(" -Dfilter=\"{s}\" ({d});", .{ prefix.name, prefix.count });
@@ -837,7 +889,8 @@ fn run(init: std.process.Init) !u8 {
     }
     if (opts.format == .text) {
         if (opts.base) |ref| {
-            try write_lane_text(out, ref, steps, extra_filters, review);
+            const fast_steps = if (paths) |list| try fast_steps_for_paths(arena, list) else &.{};
+            try write_lane_text(out, ref, steps, fast_steps, extra_filters, review);
         } else {
             try write_docs_area_text(out);
         }
@@ -1295,7 +1348,7 @@ test "verify table: doc_check triggers for docs/, AGENTS.md, cited files and not
     try std.testing.expect(contains_step(parsed_yes.steps, DOC_CHECK_STEP));
 
     var text_yes: Io.Writer.Allocating = .init(arena);
-    try write_lane_text(&text_yes.writer, "main", docs_md_plan.steps, &.{}, clean_review);
+    try write_lane_text(&text_yes.writer, "main", docs_md_plan.steps, &.{}, &.{}, clean_review);
     try std.testing.expect(std.mem.find(u8, text_yes.written(), "zig build doc_check;") != null);
 
     const unrelated_plan = try plan_for_paths(
@@ -1325,7 +1378,7 @@ test "verify table: doc_check triggers for docs/, AGENTS.md, cited files and not
     try std.testing.expect(contains_step(parsed_no.steps, "zig build test_tools"));
 
     var text_no: Io.Writer.Allocating = .init(arena);
-    try write_lane_text(&text_no.writer, "main", unrelated_plan.steps, &.{}, clean_review);
+    try write_lane_text(&text_no.writer, "main", unrelated_plan.steps, &.{}, &.{}, clean_review);
     try std.testing.expect(std.mem.find(u8, text_no.written(), "zig build doc_check") == null);
     try std.testing.expect(std.mem.find(u8, text_no.written(), "zig build test_tools;") != null);
 }

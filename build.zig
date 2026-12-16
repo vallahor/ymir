@@ -347,22 +347,19 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the tests");
     // TV2 can pass this same binary to its shard driver without another test compile.
     b.addNamedLazyPath("server_tests", server_tests.getEmittedBin());
-    const shards = b.addRunArtifact(tool_exe(b, "test_shards"));
-    shards.setCwd(b.path("."));
-    shards.has_side_effects = true;
-    shards.addFileArg(b.named_lazy_paths.get("server_tests").?);
     const count = b.option(u8, "shards", "Server test concurrency (1..16, default 4)") orelse 4;
-    shards.addArg(b.fmt("{d}", .{count}));
     const seed = b.option(u32, "shard_seed", "Server test seed (default 0)") orelse 0;
-    shards.addArg(b.fmt("--seed=0x{x}", .{seed}));
-    shards.addArgs(test_filters);
+    const shards_exe = tool_exe(b, "test_shards");
+    const server_bin = b.named_lazy_paths.get("server_tests").?;
+    const shards = add_sharded_run(b, shards_exe, server_bin, count, seed, "tsv", test_filters);
     b.step("test_shards", "Run one server binary in isolated shards").dependOn(&shards.step);
-    test_step.dependOn(&b.addRunArtifact(server_tests).step);
+    const shards_zig = add_sharded_run(b, shards_exe, server_bin, count, seed, "zig", &.{});
+    const server_run = b.addRunArtifact(server_tests);
+    test_step.dependOn(&server_run.step);
     const safe_root_tests = b.addTest(.{ .root_module = safe_root });
     test_step.dependOn(&b.addRunArtifact(safe_root_tests).step);
     const pty_tests = b.addTest(.{ .root_module = pty });
     test_step.dependOn(&b.addRunArtifact(pty_tests).step);
-
     // The pattern step-limit case takes over four billion steps. Optimize this server
     // so the case can reach the limit before the timeout, with safety checks still on.
     const conformance_exe = b.addExecutable(.{
@@ -719,7 +716,20 @@ pub fn build(b: *std.Build) void {
         "test_server_unit",
         "Run server tests without building ymir-server or fake-* fixtures",
     );
-    impact.attach_runs(b, server_unit_step, &.{server_unit_run}, driver, test_filters);
+    if (test_filters.len == 0 and count > 1) {
+        const unit_sharded = add_sharded_run(
+            b,
+            shards_exe,
+            server_unit_bin.getEmittedBin(),
+            count,
+            seed,
+            "zig",
+            &.{},
+        );
+        server_unit_step.dependOn(&unit_sharded.step);
+    } else {
+        impact.attach_runs(b, server_unit_step, &.{server_unit_run}, driver, test_filters);
+    }
     const lane = b.step("test_impact", "Run tests for git diff BASE...HEAD (-Dbase=BASE)");
     if (base != null) {
         switch (selected) {
@@ -743,8 +753,13 @@ pub fn build(b: *std.Build) void {
         }
         test_step.dependencies.clearRetainingCapacity();
         impact.attach_runs(b, test_step, runs, driver, test_filters);
+    } else if (count > 1) {
+        replace_step_dep(test_step, &server_run.step, &shards_zig.step);
+        if (b.top_level_steps.get("test_server")) |tls| {
+            replace_step_dep(&tls.step, &server_run.step, &shards_zig.step);
+        }
+        replace_step_dep(lane, &server_run.step, &shards_zig.step);
     }
-    // `zig build diff_lint -Dbase=BASE`: the handoff faults that a token scan finds on the Zig
     // lines a lane added (tools/diff_lint.zig). `zig build verify_table [-Dbase=BASE]`: the
     // check, test steps and filters by area, read from the tree (tools/verify_table.zig).
     const diff_lint = b.step("diff_lint", "Lint the Zig lines added in BASE...HEAD (-Dbase=BASE)");
@@ -810,8 +825,36 @@ pub fn build(b: *std.Build) void {
     b.step("check_windows", "Type check the server, wire client, GUI and tests for Windows")
         .dependOn(&check_windows.step);
 }
+fn add_sharded_run(
+    b: *std.Build,
+    shards_exe: *std.Build.Step.Compile,
+    test_bin: std.Build.LazyPath,
+    count: u8,
+    seed: u32,
+    format: []const u8,
+    filters: []const []const u8,
+) *std.Build.Step.Run {
+    const run = b.addRunArtifact(shards_exe);
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    run.addFileArg(test_bin);
+    run.addArg(b.fmt("{d}", .{count}));
+    run.addArg(b.fmt("--seed=0x{x}", .{seed}));
+    run.addArg(b.fmt("--format={s}", .{format}));
+    run.addArgs(filters);
+    return run;
+}
 
-/// Share the full gate's test binaries and fixture edges with the lane and timing steps.
+fn replace_step_dep(
+    step: *std.Build.Step,
+    old_dep: *std.Build.Step,
+    new_dep: *std.Build.Step,
+) void {
+    for (step.dependencies.items) |*dep| {
+        if (dep.* == old_dep) dep.* = new_dep;
+    }
+}
+
 fn test_runs(b: *std.Build, test_step: *std.Build.Step) []const *std.Build.Step.Run {
     var runs: std.ArrayList(*std.Build.Step.Run) = .empty;
     const DEPTH_MAX = 4;

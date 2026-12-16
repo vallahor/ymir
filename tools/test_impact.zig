@@ -4,6 +4,14 @@ const std = @import("std");
 pub const Root = enum { server, client, tui, ymui, app, gui, tools };
 pub const Roots = std.EnumSet(Root);
 
+/// Pure-leaf inner-loop server test steps that compile in ~12-20 s without the full server graph.
+pub const LeafStep = enum {
+    test_server_lua,
+    test_server_foundation,
+    test_server_providers,
+    test_server_syntax,
+};
+pub const LeafSteps = std.EnumSet(LeafStep);
 /// Result of resolving `-Dbase=BASE` during build configuration. An empty diff is deferred to the
 /// `test_impact` step so `diff_lint` and `verify_table` can run on a clean HEAD.
 pub const Selection = union(enum) {
@@ -54,6 +62,41 @@ pub fn path_roots(path: []const u8) Roots {
     return .full;
 }
 
+/// Returns the fast leaf server test step that covers `path`, if any.
+pub fn leaf_step_for_path(path: []const u8) ?LeafStep {
+    const exact = std.StaticStringMap(LeafStep).initComptime(.{
+        .{ "server/src/script.zig", .test_server_lua },
+        .{ "server/src/test_lua.zig", .test_server_lua },
+        .{ "server/src/clock.zig", .test_server_foundation },
+        .{ "server/src/zip_pack.zig", .test_server_foundation },
+        .{ "server/src/test_foundation.zig", .test_server_foundation },
+        .{ "server/src/test_providers.zig", .test_server_providers },
+        .{ "server/src/test_syntax.zig", .test_server_syntax },
+    });
+    if (exact.get(path)) |step| return step;
+    for ([_]struct { []const u8, LeafStep }{
+        .{ "server/src/lua/", .test_server_lua },
+        .{ "server/src/regex/", .test_server_lua },
+        .{ "server/src/wire/", .test_server_foundation },
+        .{ "server/src/store/", .test_server_foundation },
+        .{ "server/src/spend/", .test_server_foundation },
+        .{ "server/src/vault/", .test_server_foundation },
+        .{ "server/src/platform/", .test_server_foundation },
+        .{ "server/src/process/", .test_server_foundation },
+        .{ "server/src/loop/", .test_server_foundation },
+        .{ "server/src/catalog/", .test_server_foundation },
+        .{ "server/src/providers/", .test_server_providers },
+        .{ "server/src/syntax/", .test_server_syntax },
+    }) |rule| if (std.mem.startsWith(u8, path, rule[0])) return rule[1];
+    return null;
+}
+
+/// True when `path` is a leaf test root or `*_test.zig` covered solely by its leaf test binary.
+pub fn is_leaf_test_file(path: []const u8) bool {
+    if (leaf_step_for_path(path) == null) return false;
+    const base = std.fs.path.basename(path);
+    return std.mem.startsWith(u8, base, "test_") or std.mem.endsWith(u8, base, "_test.zig");
+}
 /// Git emits the old and new names as a deletion and an addition with --no-renames.
 /// This avoids a similarity threshold and keeps tabs and newlines as filename bytes.
 pub fn changed_roots(b: *std.Build, base: []const u8) Selection {
@@ -547,4 +590,34 @@ test "test impact: unknown, shared and wire changes broaden the union" {
 test "test impact: empty and truncated diffs cannot give a green lane" {
     try std.testing.expectError(error.EmptyDiff, from_diff(""));
     try std.testing.expectError(error.BadDiff, from_diff("ui/tui/screen.zig"));
+}
+
+test "test impact: leaf steps classify fast server roots and test-only leaf edits" {
+    try std.testing.expectEqual(
+        @as(?LeafStep, .test_server_lua),
+        leaf_step_for_path("server/src/lua/eval.zig"),
+    );
+    try std.testing.expectEqual(
+        @as(?LeafStep, .test_server_lua),
+        leaf_step_for_path("server/src/regex/pike.zig"),
+    );
+    try std.testing.expectEqual(
+        @as(?LeafStep, .test_server_foundation),
+        leaf_step_for_path("server/src/vault/crypto.zig"),
+    );
+    try std.testing.expectEqual(
+        @as(?LeafStep, .test_server_providers),
+        leaf_step_for_path("server/src/providers/anthropic.zig"),
+    );
+    try std.testing.expectEqual(
+        @as(?LeafStep, .test_server_syntax),
+        leaf_step_for_path("server/src/syntax/highlight.zig"),
+    );
+    try std.testing.expectEqual(
+        @as(?LeafStep, null),
+        leaf_step_for_path("server/src/agent/agent.zig"),
+    );
+    try std.testing.expect(is_leaf_test_file("server/src/lua/eval_test.zig"));
+    try std.testing.expect(is_leaf_test_file("server/src/test_lua.zig"));
+    try std.testing.expect(!is_leaf_test_file("server/src/lua/eval.zig"));
 }
