@@ -234,6 +234,7 @@ pub fn adopt(store: *ImageStore, gpa: std.mem.Allocator, id: ImageId, decoded: D
     assert(entries.items(.tags)[index] == .ready);
     const ready = &entries.items(.data)[index].ready;
     assert(ready.texture == null);
+    store.wanted.unset(index);
     switch (decoded) {
         .failed => |failure| store.entries.set(index, .{ .failed = failure }),
         .ready => |view| {

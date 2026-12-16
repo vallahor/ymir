@@ -384,3 +384,35 @@ test "image jobs: a draw of an evicted texture decodes it on a job, not in the d
     const view = store.resolve(id) orelse return error.NotDecoded;
     try std.testing.expectEqual(3, view.dimensions.width);
 }
+
+test "image jobs: a redraw while a texture decodes does not decode it twice" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var renderer: Renderer = undefined;
+    try renderer.init(gpa, io, .{ .target = .offscreen, .width = 64, .height = 64 });
+    defer renderer.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var jobs: ImageJobs = .{};
+    defer jobs.deinit(renderer.gpa, io);
+    var sample: gui.png.Image = try .init(gpa, 3, 2);
+    defer sample.deinit(gpa);
+    var encoded: std.Io.Writer.Allocating = .init(gpa);
+    defer encoded.deinit();
+    try gui.png.encode(gpa, sample, &encoded.writer);
+    const store = &renderer.images;
+    const id = try store.register(renderer.gpa, encoded.written());
+    for (0..ImageStore.TEXTURE_IDLE_FRAMES + 1) |_| store.begin_frame(renderer.gpa);
+    try std.testing.expectEqual(null, store.resolve(id));
+
+    try std.testing.expect(jobs.pump(&app, &renderer) == false);
+    // A second frame draws the placeholder before the first decode is taken, marking the id again.
+    try std.testing.expectEqual(null, store.resolve(id));
+    try std.testing.expect(store.wanted.isSet(@backingInt(id)));
+
+    try std.testing.expect(try jobs.settle(&app, &renderer, 10_000));
+    try std.testing.expectEqual(null, jobs.wait_handle());
+    try std.testing.expect(!store.wanted.isSet(@backingInt(id)));
+    const view = store.resolve(id) orelse return error.NotDecoded;
+    try std.testing.expectEqual(3, view.dimensions.width);
+}

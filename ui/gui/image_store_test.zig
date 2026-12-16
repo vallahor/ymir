@@ -209,6 +209,7 @@ test "gui image_store: a texture no draw used for TEXTURE_IDLE_FRAMES frames is 
     try std.testing.expectEqual(12, store.texture_bytes);
     try std.testing.expect(store.wanted.isSet(@backingInt(idle)));
     store.adopt(gpa, idle, try ImageStore.decode(store.limits, gpa, store.encoded_of(idle)));
+    try std.testing.expect(!store.wanted.isSet(@backingInt(idle)));
     const again = store.resolve(idle).?.texture.rgba;
     try std.testing.expectEqualSlices(u8, &(RED ++ GREEN ++ BLUE), again);
     try std.testing.expectEqual(24, store.texture_bytes);
