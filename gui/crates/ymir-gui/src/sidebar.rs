@@ -4,9 +4,12 @@
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::shell::RowStatus;
-use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem, Sidebar, SidebarRow, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, Dialog, Kit, Menu, MenuItem, Sidebar, SidebarRow, TextInput, Toast,
+    ToastRegion,
+};
 use ymir_wire::roster::{
-    Filter, Roster, SessionAction, SubagentAction, SubagentInfo, WorktreeEntry,
+    Confirm, Filter, Roster, SessionAction, SubagentAction, SubagentInfo, WorktreeEntry,
 };
 use ymir_wire::{Session, Transport};
 
@@ -27,6 +30,8 @@ pub struct SidebarPane {
     pub branch: TextEdit,
     /// The subagent run the detail card shows.
     pub subagent: Option<String>,
+    /// The destructive action the confirm dialog asks about.
+    pub confirm: Option<Confirm>,
 }
 
 impl SidebarPane {
@@ -46,18 +51,43 @@ impl SidebarPane {
 }
 
 impl<T: Transport> State<T> {
-    /// Runs `action` from the menu of `session`.
+    /// Runs `action` from the menu of `session`; Close and Move to Trash ask first.
     pub fn session_action(&mut self, action: SessionAction, session: &str) {
         self.sidebar.menu = None;
-        if action == SessionAction::Rename {
-            if let Some(found) = self.client.sessions().get(session).cloned() {
-                self.sidebar.start_rename(&found);
+        match action {
+            SessionAction::Rename => {
+                if let Some(found) = self.client.sessions().get(session).cloned() {
+                    self.sidebar.start_rename(&found);
+                }
             }
-            return;
+            SessionAction::Close => self.ask(Confirm::Close(session.to_owned())),
+            SessionAction::Trash => self.ask(Confirm::Trash(session.to_owned())),
+            SessionAction::Fork | SessionAction::Untrash => {
+                self.sidebar
+                    .roster
+                    .session_action(&mut self.client, action, session, "");
+            }
         }
-        self.sidebar
-            .roster
-            .session_action(&mut self.client, action, session, "");
+    }
+
+    /// Opens the confirm dialog for `confirm`.
+    pub fn ask(&mut self, confirm: Confirm) {
+        self.sidebar.menu = None;
+        self.sidebar.roster.begin();
+        self.sidebar.confirm = Some(confirm);
+    }
+
+    /// Runs the action the confirm dialog asks about. The selected session that it ends is
+    /// unsubscribed and no longer selected.
+    pub fn confirm_yes(&mut self) {
+        let Some(confirm) = self.sidebar.confirm.take() else {
+            return;
+        };
+        if confirm.ends_session().is_some() && confirm.ends_session() == self.client.selected() {
+            self.client.deselect();
+            self.composer = TextEdit::new("");
+        }
+        self.sidebar.roster.confirmed(&mut self.client, &confirm);
     }
 
     /// Sends the title being edited as the new title of its session.
@@ -82,10 +112,17 @@ impl<T: Transport> State<T> {
         self.sidebar.roster.open_folder(&mut self.client, &path);
     }
 
+    /// Runs `action` on the subagent `run`; Cancel and Discard ask first.
     pub fn subagent_action(&mut self, action: SubagentAction, run: &str) {
-        self.sidebar
-            .roster
-            .subagent_action(&mut self.client, action, run);
+        match action {
+            SubagentAction::Cancel => self.ask(Confirm::CancelSubagent(run.to_owned())),
+            SubagentAction::Discard => self.ask(Confirm::DiscardSubagent(run.to_owned())),
+            SubagentAction::Pause | SubagentAction::Resume => {
+                self.sidebar
+                    .roster
+                    .subagent_action(&mut self.client, action, run);
+            }
+        }
     }
 
     pub fn create_worktree(&mut self) {
@@ -107,9 +144,57 @@ impl<T: Transport> State<T> {
     }
 }
 
-/// A part of a key made from a wire id that may hold `/` (a key path separator).
+/// A part of a key made from a wire id that may hold `/` (a key path separator): `%` and `/` are
+/// escaped, so two ids never give the same part.
 fn key_part(id: &str) -> String {
-    id.replace('/', ":")
+    id.replace('%', "%25").replace('/', "%2F")
+}
+
+/// The confirm dialog of a destructive action and the Undo toast of a trash.
+pub fn overlays<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>) {
+    if let Some(confirm) = &s.sidebar.confirm {
+        let actions = row()
+            .key("confirm-actions")
+            .gap(8.0)
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut State<T>| s.sidebar.confirm = None)
+                    .build(k)
+                    .key("confirm-no"),
+            )
+            .child(
+                Button::new(confirm.yes_label())
+                    .variant(ButtonVariant::Danger)
+                    .on_press(|s: &mut State<T>| s.confirm_yes())
+                    .build(k)
+                    .key("confirm-yes"),
+            );
+        Dialog::alert("confirm", confirm.title())
+            .open(true)
+            .width(420.0)
+            .fit()
+            .on_close(|s: &mut State<T>| s.sidebar.confirm = None)
+            .footer(actions)
+            .build(k, overlays);
+    }
+    if let Some(session) = s.sidebar.roster.undo() {
+        let session = session.to_owned();
+        let undo = Button::new("Undo")
+            .variant(ButtonVariant::Outline)
+            .on_press(move |s: &mut State<T>| {
+                s.sidebar
+                    .roster
+                    .session_action(&mut s.client, SessionAction::Untrash, &session, "")
+            })
+            .build(k)
+            .key("undo-trash");
+        let toast = Toast::new("trash-toast", "Moved to Trash")
+            .on_close(|s: &mut State<T>| s.sidebar.roster.dismiss_undo())
+            .child(undo)
+            .build(k);
+        overlays.push(ToastRegion::new().toast(toast).build(k));
+    }
 }
 
 pub fn pane<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>) -> El {
@@ -525,21 +610,26 @@ fn worktree_row<T: Transport + 'static>(entry: &WorktreeEntry, k: &Kit) -> El {
                 .grow(1.0),
         );
     if !entry.is_main {
-        let merged = entry.clone();
-        let removed = entry.path.clone();
-        line = line
-            .child(button(
+        // A detached worktree has no branch to merge.
+        if !entry.detached && !entry.branch.is_empty() {
+            let merged = Confirm::MergeWorktree {
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+            };
+            line = line.child(button(
                 "Merge",
                 format!("worktree-merge-{part}"),
                 k,
-                move |s: &mut State<T>| s.sidebar.roster.merge_worktree(&mut s.client, &merged),
-            ))
-            .child(button(
-                "Remove",
-                format!("worktree-remove-{part}"),
-                k,
-                move |s: &mut State<T>| s.sidebar.roster.remove_worktree(&mut s.client, &removed),
+                move |s: &mut State<T>| s.ask(merged.clone()),
             ));
+        }
+        let removed = Confirm::RemoveWorktree(entry.path.clone());
+        line = line.child(button(
+            "Remove",
+            format!("worktree-remove-{part}"),
+            k,
+            move |s: &mut State<T>| s.ask(removed.clone()),
+        ));
     }
     line
 }

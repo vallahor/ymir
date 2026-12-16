@@ -140,6 +140,61 @@ impl SubagentAction {
     }
 }
 
+/// A destructive action that waits for the user to confirm it, keyed by the wire id it acts on
+/// (the session, the worktree path or the subagent run). The wording follows the Zig GUI
+/// (`ui/app/EndSession.zig`, `ui/app/git_panel.zig`, `ui/app/CleanupDialog.zig`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    /// Close the session, then move it to the Trash.
+    Trash(String),
+    /// End the session.
+    Close(String),
+    /// Remove the worktree at the path.
+    RemoveWorktree(String),
+    /// Merge the branch of the worktree at `path` into the main branch.
+    MergeWorktree {
+        path: String,
+        branch: String,
+    },
+    CancelSubagent(String),
+    DiscardSubagent(String),
+}
+
+impl Confirm {
+    pub fn title(&self) -> String {
+        match self {
+            Confirm::Trash(_) => "Move this session to the Trash?".into(),
+            Confirm::Close(_) => "End this session?".into(),
+            Confirm::RemoveWorktree(path) => format!("Remove the worktree at {path}?"),
+            Confirm::MergeWorktree { branch, .. } => {
+                format!("Merge branch {branch} into the main branch?")
+            }
+            Confirm::CancelSubagent(_) => "Cancel this subagent?".into(),
+            Confirm::DiscardSubagent(_) => "Discard its changes?".into(),
+        }
+    }
+
+    /// The label of the button that runs the action.
+    pub fn yes_label(&self) -> &'static str {
+        match self {
+            Confirm::Trash(_) => "Move to Trash",
+            Confirm::Close(_) => "End session",
+            Confirm::RemoveWorktree(_) => "Remove",
+            Confirm::MergeWorktree { .. } => "Merge",
+            Confirm::CancelSubagent(_) => "Cancel subagent",
+            Confirm::DiscardSubagent(_) => "Discard",
+        }
+    }
+
+    /// The session the action ends, if any.
+    pub fn ends_session(&self) -> Option<&str> {
+        match self {
+            Confirm::Trash(session) | Confirm::Close(session) => Some(session),
+            _ => None,
+        }
+    }
+}
+
 /// One subagent of `subagents/list` or `subagent.updated`: the fields the sidebar shows of the
 /// wire's `SubagentInfo`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +280,22 @@ struct SessionParams<'a> {
     session: &'a str,
 }
 
+/// `session/close` with `force`: the host ends a busy session too.
+#[derive(Serialize)]
+struct CloseParams<'a> {
+    session: &'a str,
+    force: bool,
+}
+
+/// `x-ymir/session/trash` with `force`, after the session is closed.
+#[derive(Serialize)]
+struct TrashParams<'a> {
+    session: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<&'a str>,
+    force: bool,
+}
+
 #[derive(Serialize)]
 struct RootedParams<'a> {
     session: &'a str,
@@ -296,12 +367,20 @@ pub enum Effect {
     Open(String),
     /// Load the worktree list again.
     Worktrees,
+    /// The session is closed: move it to the Trash.
+    Trash(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roster {
     pub filter: Filter,
+    /// The sessions moved to the Trash while this GUI runs: the wire lists no trashed sessions
+    /// (`project/sessions` takes only `project`, `root`, `limit` and `before`).
     trash: Vec<Session>,
+    /// The sessions whose close goes on with a trash once the host replies.
+    trash_after: HashSet<String>,
+    /// The session the Undo toast puts back from the Trash.
+    undo: Option<String>,
     /// The runs of each session, by the session's id.
     subagents: HashMap<String, Vec<SubagentInfo>>,
     /// The sessions whose `subagents/list` went out on this link.
@@ -341,6 +420,21 @@ impl Roster {
     /// The last action that failed.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    /// The session the Undo toast restores, after a trash.
+    pub fn undo(&self) -> Option<&str> {
+        self.undo.as_deref()
+    }
+
+    pub fn dismiss_undo(&mut self) {
+        self.undo = None;
+    }
+
+    /// A new action starts: the notice and the Undo toast of the last one go.
+    pub fn begin(&mut self) {
+        self.notice = None;
+        self.undo = None;
     }
 
     /// The runs of a scene or a test, without a host.
@@ -385,12 +479,15 @@ impl Roster {
             } => (method, target, value),
             Extra::Reply {
                 method,
+                target,
                 result: Err(message),
-                ..
             } => {
                 // A list that fails leaves the sidebar as it was; an action says why it failed.
                 if matches!(method, Method::SubagentsList | Method::WorktreeList) {
                     return Effect::None;
+                }
+                if method == Method::SessionClose {
+                    self.trash_after.remove(&target);
                 }
                 self.notice = Some(format!("{}: {message}", method.as_str()));
                 return Effect::Changed;
@@ -409,6 +506,7 @@ impl Roster {
             Method::SessionTrash => {
                 if value.get("trashed").and_then(Value::as_bool) == Some(true) {
                     self.put_in_trash(sessions, &target);
+                    self.undo = Some(target);
                 } else {
                     self.notice = Some("Could not move the session to the Trash".into());
                 }
@@ -424,6 +522,7 @@ impl Roster {
                 }
                 Effect::Reload
             }
+            Method::SessionClose if self.trash_after.remove(&target) => Effect::Trash(target),
             Method::SessionClose => Effect::Reload,
             Method::SessionCreate | Method::SessionFork => match session_ref(&value) {
                 Some(id) => Effect::Open(id),
@@ -496,6 +595,16 @@ impl Roster {
                     self.load_worktrees(client);
                     changed = true;
                 }
+                Effect::Trash(session) => {
+                    let root = client.root().map(str::to_owned);
+                    let params = TrashParams {
+                        session: &session,
+                        root: root.as_deref(),
+                        force: true,
+                    };
+                    self.send(client, Method::SessionTrash, &session, &params);
+                    changed = true;
+                }
             }
         }
         if !client.ready() {
@@ -525,7 +634,9 @@ impl Roster {
         self.send(client, Method::WorktreeList, "", &params);
     }
 
-    /// Sends the request of `action` on `session`; `title` is the new title of a rename.
+    /// Sends the request of `action` on `session`; `title` is the new title of a rename. Close
+    /// and Trash force the close of a busy session; Trash sends `x-ymir/session/trash` once the
+    /// close is done (`ui/app/link.zig`).
     pub fn session_action<T: Transport>(
         &mut self,
         client: &mut Client<T>,
@@ -533,6 +644,7 @@ impl Roster {
         session: &str,
         title: &str,
     ) {
+        self.begin();
         let root = client.root().map(str::to_owned);
         let root = root.as_deref();
         match action {
@@ -553,12 +665,22 @@ impl Roster {
                 self.send(client, Method::SessionFork, session, &params);
             }
             SessionAction::Close => {
-                let params = SessionParams { session };
+                let params = CloseParams {
+                    session,
+                    force: true,
+                };
                 self.send(client, Method::SessionClose, session, &params);
             }
             SessionAction::Trash => {
-                let params = RootedParams { session, root };
-                self.send(client, Method::SessionTrash, session, &params);
+                self.trash_after.insert(session.to_owned());
+                let params = CloseParams {
+                    session,
+                    force: true,
+                };
+                self.send(client, Method::SessionClose, session, &params);
+                if !client.ready() {
+                    self.trash_after.remove(session);
+                }
             }
             SessionAction::Untrash => {
                 let params = RootedParams { session, root };
@@ -567,8 +689,29 @@ impl Roster {
         }
     }
 
+    /// Runs a confirmed destructive action.
+    pub fn confirmed<T: Transport>(&mut self, client: &mut Client<T>, confirm: &Confirm) {
+        match confirm {
+            Confirm::Trash(session) => {
+                self.session_action(client, SessionAction::Trash, session, "")
+            }
+            Confirm::Close(session) => {
+                self.session_action(client, SessionAction::Close, session, "")
+            }
+            Confirm::RemoveWorktree(path) => self.remove_worktree(client, path),
+            Confirm::MergeWorktree { path, branch } => self.merge_worktree(client, path, branch),
+            Confirm::CancelSubagent(run) => {
+                self.subagent_action(client, SubagentAction::Cancel, run)
+            }
+            Confirm::DiscardSubagent(run) => {
+                self.subagent_action(client, SubagentAction::Discard, run)
+            }
+        }
+    }
+
     /// `session/create` in the project of the client.
     pub fn create<T: Transport>(&mut self, client: &mut Client<T>) {
+        self.begin();
         let root = client.root().map(str::to_owned);
         let params = CreateParams {
             root: root.as_deref(),
@@ -578,6 +721,7 @@ impl Roster {
 
     /// Lists the sessions of the folder `path` and asks which sessions the host keeps open.
     pub fn open_folder<T: Transport>(&mut self, client: &mut Client<T>, path: &str) {
+        self.begin();
         let path = path.trim();
         if path.is_empty() {
             self.notice = Some("Open folder: type a folder path".into());
@@ -598,6 +742,7 @@ impl Roster {
         action: SubagentAction,
         run: &str,
     ) {
+        self.begin();
         let root = client.root().map(str::to_owned);
         match action {
             SubagentAction::Discard => {
@@ -615,6 +760,7 @@ impl Roster {
     }
 
     pub fn create_worktree<T: Transport>(&mut self, client: &mut Client<T>, branch: &str) {
+        self.begin();
         let branch = branch.trim();
         if branch.is_empty() {
             self.notice = Some("New worktree: type a branch name".into());
@@ -628,7 +774,8 @@ impl Roster {
         self.send(client, Method::WorktreeCreate, branch, &params);
     }
 
-    pub fn remove_worktree<T: Transport>(&mut self, client: &mut Client<T>, path: &str) {
+    fn remove_worktree<T: Transport>(&mut self, client: &mut Client<T>, path: &str) {
+        self.begin();
         let root = client.root().map(str::to_owned);
         let params = WorktreeRemoveParams {
             path,
@@ -637,14 +784,15 @@ impl Roster {
         self.send(client, Method::WorktreeRemove, path, &params);
     }
 
-    pub fn merge_worktree<T: Transport>(&mut self, client: &mut Client<T>, entry: &WorktreeEntry) {
+    fn merge_worktree<T: Transport>(&mut self, client: &mut Client<T>, path: &str, branch: &str) {
+        self.begin();
         let root = client.root().map(str::to_owned);
         let params = WorktreeMergeParams {
-            branch: &entry.branch,
-            path: &entry.path,
+            branch,
+            path,
             root: root.as_deref(),
         };
-        self.send(client, Method::WorktreeMerge, &entry.path, &params);
+        self.send(client, Method::WorktreeMerge, path, &params);
     }
 
     fn send<T: Transport>(

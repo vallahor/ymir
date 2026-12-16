@@ -83,12 +83,11 @@ pub fn count_label(hits: usize, cursor: usize, query: &str) -> String {
     }
 }
 
-/// The find bar over the timeline, when open.
-pub fn bar<T: Transport + 'static>(s: &State<T>, k: &Kit) -> Option<El> {
+/// The find bar over the timeline, when open; `hits` are `State::find_hits` of this frame.
+pub fn bar<T: Transport + 'static>(s: &State<T>, hits: &[Hit], k: &Kit) -> Option<El> {
     if !s.find.open {
         return None;
     }
-    let hits = s.find_hits();
     let count = count_label(hits.len(), s.find.cursor, &s.find.query.text);
     let query = TextInput::new(&s.find.query)
         .label("Find in timeline")

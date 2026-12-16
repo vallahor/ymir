@@ -169,6 +169,7 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         }
     };
     pages::finder(s, k, &mut overlays);
+    sidebar::overlays(s, k, &mut overlays);
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0);
     if !s.sidebar.hidden {
         body = body
@@ -248,7 +249,7 @@ fn main_pane<T: Transport + 'static>(
     let mut pane = pane
         .child(header)
         .child(hairline(c.border_base).key("header-rule").w_full());
-    if let Some(bar) = timeline_find::bar(s, k) {
+    if let Some(bar) = timeline_find::bar(s, &hits, k) {
         pane = pane.child(bar);
     }
     pane = pane.child(rows);
@@ -263,7 +264,7 @@ fn timeline_row<T: Transport + 'static>(s: &State<T>, item: &Row, k: &Kit) -> El
         return card;
     }
     let c = &k.c;
-    let key = format!("item-{}", item.id);
+    let key = timeline_find::row_key(&item.id);
     match item.kind {
         ItemKind::UserMessage => row().key(key).role("article").label("You").w_full().child(
             col()

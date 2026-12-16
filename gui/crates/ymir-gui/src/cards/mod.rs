@@ -74,7 +74,7 @@ pub fn card<T: Transport + 'static>(s: &State<T>, row: &Row, k: &Kit) -> Option<
     };
     Some(
         col()
-            .key(format!("item-{}", row.id))
+            .key(crate::timeline_find::row_key(&row.id))
             .role("article")
             .label(label)
             .w_full()

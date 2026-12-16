@@ -723,6 +723,24 @@ impl<T: Transport> Client<T> {
         self.subscribe();
     }
 
+    /// Shows no session: ends the subscription of the selected one, as after its close or trash.
+    /// Its queue and composer note go with it.
+    pub fn deselect(&mut self) {
+        let Some(previous) = self.timeline.take() else {
+            return;
+        };
+        if self.ready {
+            let params = SessionParams {
+                session: previous.session().to_owned(),
+            };
+            self.request_or_note(Method::SessionUnsubscribe, &params);
+        }
+        self.queue = Queue::new();
+        self.note = None;
+        self.catalog = Catalog::default();
+        self.stop.clear();
+    }
+
     /// Sends `turn/interrupt` to the selected session; a failed send is also kept in `error`.
     pub fn interrupt(&mut self) -> Result<(), TransportError> {
         let result = match self.selected() {
