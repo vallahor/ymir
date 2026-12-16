@@ -7772,11 +7772,6 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
             .text = "[script error]\ndisk_free: unknown field pth (did you mean path?); " ++
                 "fields: path",
         },
-        .{
-            .code = "store{key='k', value='v'}",
-            .text = "[script error]\nstore: the key and the value are two arguments, not the " ++
-                "fields of a table\nintent: store(\"k\", value)",
-        },
     };
     for (cases) |case| {
         const result = try run_session_cm(arena, tools, &stop, case.code);
@@ -7784,8 +7779,12 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
         try testing.expect(result.is_error);
         try testing.expectEqualStrings(case.text, result.text);
     }
-    // The call options are no fields; a path given as a string or as path= still works.
+    // The call options are no fields; a path given as a string, as path= or as the one
+    // positional value still works; store{key=..., value=...} is store(key, value).
     const taken = try run_session_cm(arena, tools, &stop,
+        \\store{key='k', value='v'}
+        \\text(load('k'))
+        \\text(stat{'a.txt'}.exists)
         \\text(stat{path='a.txt', expect='any'}.exists)
         \\text(stat('a.txt').exists)
         \\text(disk_free{path='.'}.free_bytes > 0)
@@ -7793,7 +7792,44 @@ test "codemode: grep, stat, disk_free and store refuse an unknown field and name
     );
     errdefer std.debug.print("{s}\n", .{taken.text});
     try testing.expect(!taken.is_error);
-    try testing.expect(std.mem.startsWith(u8, taken.text, "true\ntrue\ntrue\n"));
+    try testing.expect(std.mem.startsWith(u8, taken.text, "v\ntrue\ntrue\ntrue\ntrue\n"));
+}
+
+test "codemode: expect any gives one result shape: ok on a pass, a failure table on a fail" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha x\n" });
+    var clock = SystemClock.init(io);
+    var harness: FileHarness = undefined;
+    var session: SessionCatalog = undefined;
+    var mcp_set: McpSet = undefined;
+    try file_catalog(&harness, &session, &mcp_set, arena, root, &clock, null);
+    defer harness.deinit();
+    defer session.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try run_session_cm(arena, session.tools(), &stop,
+        \\local a = read{path='nope.txt', expect='any'}
+        \\text(a.ok)
+        \\text(#a.rows + #a.items + #a.lines)
+        \\text(type(a.error) .. ' ' .. type(a.text))
+        \\local b = grep{pattern='zz', path='nope_dir', expect='any'}
+        \\text(b.ok)
+        \\text(#b.rows)
+        \\text(read{path='a.txt', expect='any'}.ok)
+        \\text(grep{pattern='alpha', path='.', expect='any'}.ok)
+    );
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings(
+        "false\n0\nstring string\nfalse\n0\ntrue\ntrue",
+        result.text,
+    );
 }
 
 /// The tree of the grep route tests: one word in two letter cases, two extensions and three
@@ -8714,6 +8750,26 @@ test "codemode read: sparse grep does not punch holes in read and truncated dedu
     try testing.expect(std.mem.find(u8, r_retry.text, "unchanged since call") == null);
     try expect_has(r_retry.text, "  1#10\talpha\n");
     try expect_has(r_retry.text, "  3#e7\tgamma\n");
+}
+test "codemode read: a script that fails rolls back the read dedup of its reads" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "seen.zig",
+        .data = "const one = 1;\nconst two = 2;\nconst three = 3;\n",
+    });
+    // The read of the missing file stops the script: the model never gets seen.zig.
+    const failed = try tree.run(
+        \\local a = read{path="seen.zig"}
+        \\local b = read{path="missing.md"}
+        \\return {a = a, b = b}
+    );
+    try testing.expect(failed.is_error);
+    const retry = try tree.run("text(read{path='seen.zig'})");
+    try testing.expect(!retry.is_error);
+    try testing.expect(std.mem.find(u8, retry.text, "unchanged since call") == null);
+    try expect_has(retry.text, "const two = 2;");
 }
 test "codemode grep: context=0, max=N, expect=any return table with rows, paths, qid, text" {
     var tree: GrepTree = undefined;

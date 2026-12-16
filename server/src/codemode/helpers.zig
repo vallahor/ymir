@@ -1514,9 +1514,21 @@ pub fn rows_without_null(ev: *Eval, details: TableId) LuaFailure!void {
 /// interface: without the call options (expect, always), then through `check_named`. A value
 /// that is no table, and claim's list of paths, go as they are.
 pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
+    return (try coordination_fields_noted(ev, helper, given)).value;
+}
+
+/// `coordination_fields` and the note of the typos it took ("(took paln as plan)"; "" when
+/// it took none), which the call's result text carries as a tool call's does.
+pub const CoordinationFields = struct { value: Value, note: []const u8 = "" };
+
+pub fn coordination_fields_noted(
+    ev: *Eval,
+    helper: Helper,
+    given: Value,
+) LuaFailure!CoordinationFields {
     assert(is_coordination(helper));
     switch (helper) {
-        .decision => return reference_coordination_fields(ev, helper, given),
+        .decision => return .{ .value = try reference_coordination_fields(ev, helper, given) },
         else => {},
     }
     if (helper == .db) switch (given.kind) {
@@ -1528,8 +1540,8 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         .int, .float => return eval.throw(ev, "attempt to index a number value (local 'a')"),
         else => {},
     };
-    if (!is_table(ev, given)) return given;
-    if (helper == .claim and at(ev, given.u.t, 1).kind != .nil) return given;
+    if (!is_table(ev, given)) return .{ .value = given };
+    if (helper == .claim and at(ev, given.u.t, 1).kind != .nil) return .{ .value = given };
     const copy = try new_table(ev);
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
@@ -1571,7 +1583,7 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
     }
     const input = value.table_value(copy);
-    if (helper == .subagent_cancel) return value.table_value((try check_named_form(
+    if (helper == .subagent_cancel) return .{ .value = value.table_value((try check_named_form(
         ev,
         helper,
         input,
@@ -1582,18 +1594,18 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
             .required = &.{.{ .field = "id" }},
             .custom_fields = true,
         },
-    )).table);
+    )).table) };
     if (helper == .wait and
         (value.truthy(get(ev, copy, "ids")) or
             value.truthy(get(ev, copy, "id")) or
             value.truthy(get(ev, copy, "run"))))
     {
         if (!value.truthy(get(ev, copy, "mail")))
-            return subagent_wait_fields(ev, input, NIL);
+            return .{ .value = try subagent_wait_fields(ev, input, NIL) };
     }
-    const named = try check_named(ev, helper, input, ev.builtin_lua);
-    if (helper == .transcript) try transcript_args(ev, named);
-    return value.table_value(named);
+    const named = try check_named_noted(ev, helper, input, ev.builtin_lua);
+    if (helper == .transcript) try transcript_args(ev, named.table);
+    return .{ .value = value.table_value(named.table), .note = named.note };
 }
 
 /// transcript's row count is `last or limit`: a number or a numeric string, else the arithmetic
@@ -2232,14 +2244,18 @@ fn pick_known(
         if (!contains(missing.items, field)) try missing.append(ev.arena, field);
     }
     if (missing.items.len == 0) return;
+    // The keys the rows have come first; the kept fields of an AST or grep row (a row with
+    // path, line or symbol) come after them, only for such rows.
     var names: std.ArrayList([]const u8) = .empty;
     for (keys.items) |k| {
         if (!contains(names.items, k)) try names.append(ev.arena, k);
     }
-    for (PICK_KNOWN) |k| {
-        if (!contains(names.items, k)) try names.append(ev.arena, k);
-    }
     std.mem.sort([]const u8, names.items, {}, text_less);
+    const ast_like = contains(keys.items, "path") or contains(keys.items, "line") or
+        contains(keys.items, "symbol");
+    if (ast_like) for (PICK_KNOWN) |k| {
+        if (!contains(names.items, k)) try names.append(ev.arena, k);
+    };
     return eval.throw(
         ev,
         try ev.arena.print(
@@ -6930,7 +6946,9 @@ fn facts_path(ev: *Eval, args: []const Value, facts: Facts) LuaFailure![]const u
         var problems: std.ArrayList([]const u8) = .empty;
         try tool_fields.unknown_fields(ev, given.u.t, accepted, &problems);
         if (problems.items.len > 0) {
-            if (!optional and get(ev, given.u.t, "path").kind == .nil) {
+            if (!optional and get(ev, given.u.t, "path").kind == .nil and
+                at(ev, given.u.t, 1).kind == .nil)
+            {
                 try problems.append(ev.arena, "path is required");
             }
             return eval.throw(
@@ -6946,10 +6964,11 @@ fn facts_path(ev: *Eval, args: []const Value, facts: Facts) LuaFailure![]const u
     }
     const path_value = switch (given.kind) {
         .string => given,
-        .table => if (facts == .disk_free)
+        // NAME{"..."}: the one positional value is the path.
+        .table => either(if (facts == .disk_free)
             either(get(ev, given.u.t, "path"), get(ev, given.u.t, "dir"))
         else
-            get(ev, given.u.t, "path"),
+            get(ev, given.u.t, "path"), at(ev, given.u.t, 1)),
         .nil => NIL,
         else => return eval.throw(ev, try ev.arena.print("usage: {s}", .{usage})),
     };

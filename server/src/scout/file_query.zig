@@ -466,7 +466,7 @@ pub fn execute(
     );
 }
 
-fn default_columns_for(table: FileTable) []const []const u8 {
+pub fn default_columns_for(table: FileTable) []const []const u8 {
     return switch (table) {
         .json => &.{ "path", "key", "type", "value", "depth" },
         .jsonl => &.{ "path", "line", "key", "fields", "raw" },

@@ -350,7 +350,11 @@ fn eval_regex_match(ev: *Eval, s: []const u8, pat: []const u8, cache: *regex.Cac
     var out: std.ArrayList(i64) = .empty;
     defer out.deinit(ev.arena);
     _ = regex.exec_cached(ev.arena, s, pat, "", 0, 1, &out, false, 32, -1, cache) catch |err| {
-        const msg = try ev.arena.print("filter: invalid match regex \"{s}\": {t}", .{ pat, err });
+        const msg = try ev.arena.print(
+            "filter: invalid match regex \"{s}\": {t}; use {{contains=\"...\"}} for literal " ++
+                "match, or \\\\ (not Lua %) for regex escapes",
+            .{ pat, err },
+        );
         return eval.throw_at_caller(ev, msg);
     };
     return out.items.len > 0;
@@ -1752,6 +1756,11 @@ test "data helpers: argument errors" {
         .{
             .script = "print(pcall(keys, 'x'))",
             .message = "keys(tbl): argument 1 is string, not a table",
+        },
+        .{
+            .script = "print(pcall(filter, {'a'}, {match = '['}))",
+            .message = "filter: invalid match regex \"[\": BadRegex; use {contains=\"...\"} " ++
+                "for literal match, or \\\\ (not Lua %) for regex escapes",
         },
     };
     for (cases) |case| {

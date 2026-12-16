@@ -15,7 +15,7 @@ a=2
 12 error: pick(r, {"path","line"}, max?): r is a structured result, a list of item tables or one record; give the fields to keep
 13 error: pick: max is an integer from 1
 14 error: pick: max is an integer from 1
-15 error: pick: unknown field zz, yy; fields: a, after, before, col, def, depth, kind, label, last, line, parent, path, signature, source, symbol, symbol_kind, text
+15 error: pick: unknown field zz, yy; fields: a
 16 error: pick(r, {"path","line"}, max?): r is a structured result, a list of item tables or one record; item 1 is a number
 17 string null
 18 string {"a":[1,2,null],"b":1,"c":[],"d":{}}

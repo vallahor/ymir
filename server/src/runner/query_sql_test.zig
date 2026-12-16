@@ -2066,3 +2066,51 @@ test "query_sql: of= works with raw db sql= and declarative db from= and enforce
     try testing.expect(bad.failed);
     try testing.expect(std.mem.find(u8, bad.text, "of is a session or run id") != null);
 }
+
+test "query_sql: schema=true names the fields and filter keys of every from= entity" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const filter = "\nfilter keys: where={<column>=value} or where={<column>={op=value}}, " ++
+        "with the columns above";
+    const head = "strict fields: use only these names (entity: columns)\n";
+    const cases = [_]struct { from: []const u8, fields: []const u8 }{
+        .{ .from = "callers", .fields = "callers: path, line, enclosing, callee, snippet" },
+        .{
+            .from = "symbols",
+            .fields = "symbols: path, line, end_line, name, kind, enclosing, signature, text",
+        },
+        .{ .from = "refs", .fields = "refs: path, line, name, enclosing, kind, text" },
+        .{
+            .from = "files",
+            .fields = "files: path, lang, bytes, lines, ext, frecency, mtime, kind, ignored, " ++
+                "tree_size, depth, target, name",
+        },
+        .{
+            .from = "commits",
+            .fields = "commits: hash, short_hash, author, email, date, subject, files_count, " ++
+                "insertions, deletions",
+        },
+    };
+    for (cases) |case| {
+        const args = try arena.print("{{\"from\":\"{s}\",\"schema\":true}}", .{case.from});
+        const got = try query_sql.run_sql_query(f.place(), testing.io, arena, args, .{});
+        try testing.expect(!got.failed);
+        const want = try std.mem.concat(arena, u8, &.{ head, case.fields, filter });
+        try testing.expectEqualStrings(want, got.text);
+    }
+    // A Ymir entity keeps its strict fields and gets the same filter line.
+    const lessons = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"from\":\"lessons\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!lessons.failed);
+    try testing.expect(std.mem.startsWith(u8, lessons.text, head ++ "lessons: "));
+    try testing.expect(std.mem.endsWith(u8, lessons.text, filter));
+    // Not an entity: no schema text.
+    try testing.expectEqual(null, try query_sql.entity_schema(arena, "nope"));
+}

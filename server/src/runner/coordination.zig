@@ -4582,6 +4582,13 @@ fn dispatch_query(
     };
 
     switch (backend) {
+        .sql => {},
+        .repo, .file, .graph, .git, .obs => {
+            const schema_text = try query_sql.schema_request_text(arena, effective_val.object);
+            if (schema_text) |text| return .{ .text = text };
+        },
+    }
+    switch (backend) {
         .sql => {
             if (query_reads_commitments(effective_val.object)) {
                 sync_green_gates_for_coordination(coordination, arena);

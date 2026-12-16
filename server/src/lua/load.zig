@@ -490,21 +490,11 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const first = lib.arg(args, 0);
-    if (first.kind == .table) {
-        // store{key=..., value=...}: the error gives the call that was meant.
-        const key_field = value.raw_get_str(&ev.o, first.u.t, "key");
-        const value_field = value.raw_get_str(&ev.o, first.u.t, "value");
-        if (key_field.kind != .nil or value_field.kind != .nil) {
-            const head = "store: the key and the value are two arguments, not the fields of a " ++
-                "table\nintent: ";
-            if (key_field.kind != .string) return eval.throw(ev, head ++ "store(key, value)");
-            return eval.throw(ev, try ev.arena.print(
-                head ++ "store({f}, value)",
-                .{std.json.fmt(value.as_str(&ev.o, key_field), .{})},
-            ));
-        }
-    }
-    const v = lib.arg(args, 1);
+    // store{key=..., value=...} is store(key, value).
+    const named = first.kind == .table and args.len == 1 and
+        value.raw_get_str(&ev.o, first.u.t, "key").kind == .string;
+    const key = if (named) value.raw_get_str(&ev.o, first.u.t, "key") else first;
+    const v = if (named) value.raw_get_str(&ev.o, first.u.t, "value") else lib.arg(args, 1);
     // The JSON encoder reports its caller, which is the prelude's store wrapper.
     if (v.kind == .function) {
         const e = eval.prelude_error(
@@ -521,7 +511,6 @@ fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         return e;
     };
     const text = try ev.arena.dupe(u8, encoded);
-    const key = lib.arg(args, 0);
     if (key.kind != .string) return eval.prelude_error(
         ev,
         PRELUDE_LINE_STORE,
@@ -532,7 +521,7 @@ fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         ev,
         "store: this run keeps no values",
     );
-    const refused = try keep(ev.host.ctx, value.as_str(&ev.o, lib.arg(args, 0)), text);
+    const refused = try keep(ev.host.ctx, value.as_str(&ev.o, key), text);
     // The store's refusal is the message alone, as error(msg, 0) gives it.
     if (refused.len > 0) return eval.throw(ev, refused);
     return &.{};

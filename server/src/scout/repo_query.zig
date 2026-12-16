@@ -4404,7 +4404,7 @@ fn write_single_line(w: *std.Io.Writer, text: []const u8) Allocator.Error!void {
 // Schema & utility helpers
 // ---------------------------------------------------------------------------
 
-fn entity_columns(entity: RepoEntity) []const []const u8 {
+pub fn entity_columns(entity: RepoEntity) []const []const u8 {
     return switch (entity) {
         .files => &FILES_COLUMNS,
         .symbols => &.{

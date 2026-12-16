@@ -162,6 +162,20 @@ const SYMBOL_HISTORY_COLS = [_][]const u8{
     "snippet",
 };
 
+/// The columns of each Git table, for `schema=true`.
+pub fn table_columns(table: GitTable) []const []const u8 {
+    return switch (table) {
+        .commits => &COMMITS_COLS,
+        .diff => &DIFF_COLS,
+        .hunks => &HUNKS_COLS,
+        .blame => &BLAME_COLS,
+        .status => &STATUS_COLS,
+        .branches => &BRANCHES_COLS,
+        .git_coupled => &COUPLED_COLS,
+        .git_churn => &CHURN_COLS,
+        .symbol_history => &SYMBOL_HISTORY_COLS,
+    };
+}
 /// Executes a structured Git virtual table query from a JSON request object.
 pub fn execute_json(
     io: Io,

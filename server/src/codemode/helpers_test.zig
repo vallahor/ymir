@@ -1657,8 +1657,7 @@ test "codemode helpers: pick keeps the fields of each item" {
         },
         .{
             .source = "return select(2, pcall(pick, {items={{a=1}}}, {'zz'}))",
-            .text = "pick: unknown field zz; fields: a, after, before, col, def, depth, kind, " ++
-                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+            .text = "pick: unknown field zz; fields: a",
         },
         // A grep{} or query{} result holds its items in rows.
         .{
@@ -1668,8 +1667,19 @@ test "codemode helpers: pick keeps the fields of each item" {
         },
         .{
             .source = "return select(2, pcall(pick, {rows={{a=1}}, qid='q1', text='t'}, {'zz'}))",
-            .text = "pick: unknown field zz; fields: a, after, before, col, def, depth, kind, " ++
-                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+            .text = "pick: unknown field zz; fields: a",
+        },
+        // A grep-like row: its own keys first, then the fields every AST or grep row keeps.
+        .{
+            .source = "return select(2, pcall(pick, {rows={{path='a',zeta=1}}}, {'zz'}))",
+            .text = "pick: unknown field zz; fields: path, zeta, after, before, col, def, " ++
+                "depth, kind, label, last, line, parent, signature, source, symbol, " ++
+                "symbol_kind, text",
+        },
+        .{
+            .source = "local r = pick({rows={{path='a'},{path='b'},{path='c'}}}, {'path'}) " ++
+                "return #r .. ' ' .. #pick({{a=1}}, {'a'})",
+            .text = "3 1",
         },
         .{ .source = "return tostring(pick(json.null, {'path'}).total)", .text = "0" },
         .{
@@ -1707,8 +1717,7 @@ test "codemode helpers: pick keeps the fields of each item" {
         },
         .{
             .source = "return select(2, pcall(pick, {{a={b=1}}}, 'a.zz'))",
-            .text = "pick: unknown field a.zz; fields: a, after, before, col, def, depth, kind, " ++
-                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+            .text = "pick: unknown field a.zz; fields: a",
         },
     });
 }
