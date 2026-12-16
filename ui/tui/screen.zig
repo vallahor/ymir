@@ -33,6 +33,7 @@ const COLLAPSE_CODEMODE_LINES: usize = 4;
 const COLLAPSE_OUTPUT_LINES: usize = 6;
 const COLLAPSE_DIFF_LINES: usize = 12;
 const EXPANDED_LINES_MAX: usize = 200;
+const TAB_COLUMNS: u16 = @intCast(markdown.TAB_COLUMNS);
 const NESTED_CHILDREN_MAX: usize = 64;
 pub const KEY_HINT_LINE =
     "/ commands · ? help · Ctrl+O tools · Ctrl+L model · Ctrl+S subagents · F3 usage";
@@ -351,6 +352,79 @@ pub const Lines = struct {
         wrap_prefix_style: Style,
         wrap_bg: Color,
     ) !void {
+        if (std.mem.findScalar(u8, text.bytes, '\t') == null) {
+            return lines.put_run_segment_with_wrap(
+                text,
+                indent,
+                wrap_prefix,
+                wrap_prefix_style,
+                wrap_bg,
+            );
+        }
+        var offset: usize = 0;
+        var first = true;
+        var parts = std.mem.splitScalar(u8, text.bytes, '\t');
+        while (parts.next()) |part| {
+            if (!first) {
+                const tab_style = if (text.styles.len == 0) text.plain else text.styles[offset];
+                try lines.apply_link(text.link_at(offset));
+                const stop = try lines.put_tab_with_wrap(
+                    tab_style,
+                    indent,
+                    wrap_prefix,
+                    wrap_prefix_style,
+                    wrap_bg,
+                );
+                if (stop) break;
+                offset += 1;
+            }
+            first = false;
+            if (part.len > 0) {
+                try lines.put_run_segment_with_wrap(
+                    text.slice(offset, offset + part.len),
+                    indent,
+                    wrap_prefix,
+                    wrap_prefix_style,
+                    wrap_bg,
+                );
+                offset += part.len;
+            }
+        }
+        if (lines.active_link.len > 0) try lines.apply_link("");
+    }
+
+    fn put_tab_with_wrap(
+        lines: *Lines,
+        style: Style,
+        indent: ?u16,
+        wrap_prefix: []const u8,
+        wrap_prefix_style: Style,
+        wrap_bg: Color,
+    ) !bool {
+        const wrap_width = lines.width -| lines.right_pad;
+        var remaining: u16 = TAB_COLUMNS;
+        while (remaining > 0) {
+            if (lines.column >= wrap_width) {
+                const target_indent = indent orelse return true;
+                if (target_indent >= wrap_width) return true;
+                try lines.wrap_newline(target_indent, wrap_prefix, wrap_prefix_style, wrap_bg);
+            }
+            const take = @min(remaining, wrap_width -| lines.column);
+            if (take == 0) return true;
+            try lines.put_spaces(take, style);
+            remaining -= take;
+        }
+        return false;
+    }
+
+    fn put_run_segment_with_wrap(
+        lines: *Lines,
+        text: StyledText,
+        indent: ?u16,
+        wrap_prefix: []const u8,
+        wrap_prefix_style: Style,
+        wrap_bg: Color,
+    ) !void {
         if (text.links.len == 0 and lines.active_link.len == 0 and
             cells.is_printable_ascii(text.bytes))
         {
@@ -497,7 +571,25 @@ pub const Lines = struct {
     }
 
     fn measure(lines: *const Lines, text: []const u8) u16 {
-        return @intCast(cells.display_width_capped(text, lines.method, lines.width));
+        if (std.mem.findScalar(u8, text, '\t') == null) {
+            return @intCast(cells.display_width_capped(text, lines.method, lines.width));
+        }
+        var total: u32 = 0;
+        var first = true;
+        var parts = std.mem.splitScalar(u8, text, '\t');
+        while (parts.next()) |part| {
+            if (!first) {
+                total += TAB_COLUMNS;
+                if (total >= lines.width) return lines.width;
+            }
+            first = false;
+            if (part.len > 0) {
+                const cap = lines.width - total;
+                total += cells.display_width_capped(part, lines.method, cap);
+                if (total >= lines.width) return lines.width;
+            }
+        }
+        return @intCast(total);
     }
     fn put_words(lines: *Lines, text: StyledText, indent: u16) !void {
         try lines.put_words_styled(text, indent, "", .{}, .default);
@@ -600,6 +692,35 @@ pub const Lines = struct {
     }
 
     fn put_highlighted_slice(
+        lines: *Lines,
+        slice: []const u8,
+        base_offset: u32,
+        spans: []const timeline.CodeSpan,
+        bg: Color,
+        fallback_fg: Color,
+    ) !void {
+        if (std.mem.findScalar(u8, slice, '\t') == null) {
+            return lines.put_highlighted_segment(slice, base_offset, spans, bg, fallback_fg);
+        }
+        var seg_offset = base_offset;
+        var first = true;
+        var parts = std.mem.splitScalar(u8, slice, '\t');
+        while (parts.next()) |part| {
+            if (!first) {
+                if (lines.column >= lines.width) break;
+                try lines.put_spaces(TAB_COLUMNS, .{ .bg = bg });
+                seg_offset += 1;
+            }
+            first = false;
+            if (part.len > 0) {
+                if (lines.column >= lines.width) break;
+                try lines.put_highlighted_segment(part, seg_offset, spans, bg, fallback_fg);
+                seg_offset += @intCast(part.len);
+            }
+        }
+    }
+
+    fn put_highlighted_segment(
         lines: *Lines,
         slice: []const u8,
         base_offset: u32,
@@ -6632,4 +6753,53 @@ test "tui screen: wrapped user card paints full width surface bg on every line" 
         const idx = buf.index(width - 1, @intCast(row));
         try testing.expectEqual(pal.surface, buf.cells.items(.style)[idx].bg);
     }
+}
+
+test "tui screen: tabs expand to 4 spaces in highlighted read output and plain text" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const pal = theme.palette(.targino);
+    const body =
+        "text[2\t]{line\ttext:raw}:\n" ++
+        "  1028#7a\tfunction foo()\n" ++
+        "  1029#3a\t\tlocal s = 1\n";
+    const fn_start: u32 = @intCast(std.mem.find(u8, body, "function").?);
+    const local_start: u32 = @intCast(std.mem.find(u8, body, "local").?);
+    const spans = [_]timeline.CodeSpan{
+        .{ .start = fn_start, .len = "function".len, .role = .keyword },
+        .{ .start = local_start, .len = "local".len, .role = .keyword },
+    };
+
+    var lines = Lines.init(arena, 80, .grapheme_cluster, .truecolor, pal);
+    try draw_highlighted_lines(&lines, body, &spans, 10, true, 0, pal.text);
+    try testing.expectEqual(@as(usize, 3), lines.lines.items.len);
+
+    const row0 = try test_strip_ansi(arena, lines.row_text(0));
+    const row1 = try test_strip_ansi(arena, lines.row_text(1));
+    const row2 = try test_strip_ansi(arena, lines.row_text(2));
+    try testing.expect(std.mem.startsWith(u8, row0, "text[2    ]{line    text:raw}:"));
+    try testing.expect(std.mem.startsWith(u8, row1, "  1028#7a    function foo()"));
+    try testing.expect(std.mem.startsWith(u8, row2, "  1029#3a        local s = 1"));
+
+    // Highlight offsets stay aligned with the original bytes across tab expansion.
+    var buf = try cells.Buffer.init(gpa, 80, 3);
+    defer buf.deinit(gpa);
+    paint_lines(&buf, &lines, 0, 3, 0);
+    const kw_color = pal.code.get(.keyword);
+    const fn_col: u16 = @intCast("  1028#7a    ".len);
+    const local_col: u16 = @intCast("  1029#3a        ".len);
+    try testing.expectEqual(kw_color, buf.cells.items(.style)[buf.index(fn_col, 1)].fg);
+    try testing.expectEqual(kw_color, buf.cells.items(.style)[buf.index(local_col, 2)].fg);
+
+    // Plain output and width measurement also expand tabs to 4 columns.
+    var plain_lines = Lines.init(arena, 40, .grapheme_cluster, .truecolor, pal);
+    try testing.expectEqual(@as(u16, 1 + 4 + 1), plain_lines.measure("a\tb"));
+    try plain_lines.put("a\tb", .{ .fg = pal.text }, false);
+    try plain_lines.newline();
+    const plain_row = try test_strip_ansi(arena, plain_lines.row_text(0));
+    try testing.expectEqualStrings("a    b", plain_row);
 }
