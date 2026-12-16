@@ -8289,6 +8289,7 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const report = try git_answer(c, t, output, names.items, out);
     if (out) |table| {
         try put_text(ev, table, "text", report);
+        try put_text(ev, table, "stdout", report);
         try put_text(ev, table, "command", command);
         return lib.ret1(ev, text_result(ev, table));
     }

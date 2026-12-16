@@ -687,10 +687,10 @@ pub const DIRECT_DELEGATE_MAIN =
     "workflow.start{name|code, args?} (native names: " ++ NATIVE_WORKFLOW_NAMES ++
     "; workflow.start{name=\"lane\", args={task=\"...\"}} is code + independent review; " ++
     "help{load=\"workflow\"} gives the args of each). " ++
-    "One slice -> subagent.code|fix|investigate|design|docs" ++
-    "{task,accept={...},query|query_skip}|review{of?=}|eval{of=} (worktree); a 2nd " ++
+    "One slice -> subagent.code|fix|docs{task,accept={...},query|query_skip} | " ++
+    "subagent.investigate|design{task,query|query_skip} | " ++
+    "subagent.review{of?=...,task}|eval{of=...} (worktree); a 2nd " ++
     "concurrent raw subagent.code from main is refused: use workflow.start or " ++
-    "subagent.orchestrator. " ++
     "Scout first: run query{}/grep{} first and pass query={{clone=r.qid}} so children " ++
     "skip re-discovery (or query_skip). " ++
     "Do not duplicate child work; review delegated code diffs before merging " ++
@@ -709,10 +709,9 @@ pub const DIRECT_MAIN_RESTRICTED =
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "\nDelegation: run children via workflow.run{name|code, args?} using " ++
-    "subagent.<verb>{task,accept={...},query|query_skip} " ++
-    "(query={{clone=r.qid}} or query_skip; reviews go to subagent.review{of?=}).\n" ++
-    "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
-    "wait{mail=true}.\n" ++ WAIT_FORMS ++ "\n" ++
+    "subagent.code|fix|docs{task,accept={...},query|query_skip} or " ++
+    "subagent.investigate|design{task,query|query_skip} " ++
+    "(query={{clone=r.qid}} or query_skip; reviews go to subagent.review{of?=...,task}).\n" ++
     done_guidance(.orchestrator);
 
 pub const DIRECT_SUBAGENT =

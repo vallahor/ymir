@@ -36,7 +36,7 @@ pub const CHANGED_LINE = "the file changed since io.open (another write came in 
 pub const STD_CLOSE_LINE = "cannot close standard file";
 pub const BAD_FD_LINE = "Bad file descriptor";
 pub const BINARY_LINE = "the content is not valid UTF-8, and codemode writes files through " ++
-    "the write tool, which carries text only; write binary data with bash (printf, base64 -d)";
+    "the write tool, which carries UTF-8 text only";
 
 pub const Kind = enum(u8) { disk, stdin, stdout, stderr, pipe };
 

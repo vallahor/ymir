@@ -3856,15 +3856,31 @@ fn resolve_to(
     }
     if (std.mem.eql(u8, to, EVERYONE)) return to;
     if (std.mem.startsWith(u8, to, SESSION_PREFIX)) return to;
-    var statement = try db.prepare(
-        "SELECT id FROM run WHERE id = ?1 OR " ++
-            "(name = ?1 AND state IN ('queued', 'running', 'sleeping')) " ++
-            "ORDER BY id = ?1 DESC, created DESC LIMIT 1",
-    );
-    defer statement.finalize();
-    try statement.bind_text(1, to);
-    if (!try statement.step()) return null;
-    return try arena.dupe(u8, statement.column_text(0));
+    {
+        var statement = try db.prepare(
+            "SELECT id FROM run WHERE id = ?1 OR " ++
+                "(name = ?1 AND state IN ('queued', 'running', 'sleeping')) " ++
+                "ORDER BY id = ?1 DESC, created DESC LIMIT 1",
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, to);
+        if (try statement.step()) return try arena.dupe(u8, statement.column_text(0));
+    }
+    if (std.mem.startsWith(u8, to, "yw_") and to.len >= 6) {
+        // Resolve unique short run ID prefix (e.g. `yw_b8c519` printed by `[ymir status]`).
+        var live_stmt = try db.prepare(
+            "SELECT id FROM run WHERE substr(id, 1, length(?1)) = ?1 " ++
+                "AND state IN ('queued', 'running', 'sleeping') LIMIT 2",
+        );
+        defer live_stmt.finalize();
+        try live_stmt.bind_text(1, to);
+        if (try live_stmt.step()) {
+            const first = try arena.dupe(u8, live_stmt.column_text(0));
+            if (!try live_stmt.step()) return first;
+            return null;
+        }
+    }
+    return null;
 }
 
 /// msg progress: history rows for the recipients; nobody is woken.

@@ -160,13 +160,15 @@ pub fn card(topic: Topic) Card {
             \\Strict built-in databases & SQL tables (CLOSED WORLD -- ONLY these 4 built-in DBs and
             \\ONLY these listed singular tables exist; NOTHING else exists or is readable in these
             \\DBs; ALWAYS call schema=true before sql= and NEVER guess column names):
-            \\  - db="project": event | kv | lesson | mail | run | run_result | run_summary |
-            \\    run_test | setting
+            \\  - db="project": event(seq,at,run,kind,text) | kv(key,value) | lesson | mail |
+            \\    run(id,parent,name,state,created,ended,data,session) | run_result |
+            \\    run_summary | run_test | setting
             \\  - db="planner": criterion | decision | entry | link | plan | plan_seq |
             \\    run_verdict | step (table is "plan", not "planner"/"plans"; use
             \\    query{from="backlog"|"requests"} for backlog/requests)
             \\  - db="ymir": ask_log | kv | model_price | queue | usage_ledger
-            \\  - db="session" or "<session_or_run_id>": agent_message | event | inbox | item |
+            \\  - db="session" or "<session_or_run_id>": agent_message(n,at,data,ctx_window) |
+            \\    event(seq,type,turn,item,author,at,data) | inbox | item(id,seq,kind,data) |
             \\    meta | policy_event | provider_request | queue | setting (no "transcript" or
             \\    "messages" table; use transcript{})
             \\Limits & defaults:
@@ -243,11 +245,12 @@ pub fn card(topic: Topic) Card {
             .topic = .subagent,
             .title = "Subagent lanes (subagent.<verb>{})",
             .summary = "Isolated worktree lanes with query cloning, review/eval, and mail.",
-            .body = "Signature:\n" ++
-                "  subagent.code|fix|investigate|design|docs{task, accept={...}, " ++
-                "query|query_skip,\n" ++
-                "    name?, model?, effort?=\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?, " ++
-                "request?, strategy?=\"one_for_all\"|\"rest_for_one\"}\n" ++
+            .body = "Signatures:\n" ++
+                "  subagent.code|fix|docs{task, accept={...}, " ++
+                "query={{clone=qid}}|query_skip=\"why\"}\n" ++
+                "  subagent.investigate|design{task, " ++
+                "query={{clone=qid}}|query_skip=\"why\"}\n" ++
+                "  subagent.review{of?=run_id, task} | subagent.eval{of=run_id, task}\n" ++
                 "  subagent.orchestrator{task|goal, accept?, query|query_skip, name?, model?,\n" ++
                 "    effort?=\"low\"|\"medium\"|\"high\"|\"xhigh\"}\n" ++
                 "  subagent.fix{issue=\"#42\"|pr=\"#88\", task?, accept?}\n" ++

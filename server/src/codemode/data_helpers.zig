@@ -156,16 +156,43 @@ fn too_many(ev: *Eval, name: []const u8, n: i64) Error {
 const ResultField = enum { rows, items, lines };
 
 /// The table a list helper reads for t. A tool result (a text-like table with no item 1) gives
-/// its rows, items or lines list; any other table is the list itself.
+/// its rows, items or lines list; if none is a table (e.g. `read{}`/`run{}` where `.lines` is a
+/// line count), splits `.content` or `.text` into lines. Any other table is the list itself.
 fn unwrap_result(ev: *Eval, t: TableId) Error!TableId {
     if (ev.o.tables.items(.meta)[@backingInt(t)] != .text) return t;
     if (value.raw_get(&ev.o, t, value.int_value(1)).kind != .nil) return t;
+    var lines_is_count = false;
     for (std.enums.values(ResultField)) |result_field| {
         const key = try value.str_copy(&ev.o, ev.arena, @tagName(result_field));
         const list = value.raw_get(&ev.o, t, key);
         if (list.kind == .table) return list.u.t;
+        if (result_field == .lines and list.kind == .int) lines_is_count = true;
+    }
+    if (lines_is_count) {
+        inline for (.{ "content", "text" }) |field_name| {
+            const key = try value.str_copy(&ev.o, ev.arena, field_name);
+            const s = value.raw_get(&ev.o, t, key);
+            if (s.kind == .string) return split_lines_table(ev, value.as_str(&ev.o, s));
+        }
     }
     return t;
+}
+
+fn split_lines_table(ev: *Eval, raw: []const u8) Error!TableId {
+    const copied = try ev.arena.dupe(u8, raw);
+    const out = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var rest = copied;
+    var i: i64 = 0;
+    while (rest.len != 0) {
+        if (i >= ITEMS_MAX) return too_many(ev, "lines", i + 1);
+        const cut = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+        const line = if (cut > 0 and rest[cut - 1] == '\r') rest[0 .. cut - 1] else rest[0..cut];
+        i += 1;
+        const lv = try value.str_copy(&ev.o, ev.arena, line);
+        try value.raw_set(&ev.o, ev.arena, out, value.int_value(i), lv);
+        rest = if (cut < rest.len) rest[cut + 1 ..] else rest[rest.len..];
+    }
+    return out;
 }
 
 /// The list argument i with its length; null for nil.
@@ -174,6 +201,15 @@ fn list_arg(ev: *Eval, args: []const Value, i: usize, helper: Helper) Error!?Lis
     switch (v.kind) {
         .nil => return null,
         .table => {},
+        .int, .float => {
+            @branchHint(.cold);
+            const msg = try ev.arena.print(
+                "{s}: argument {d} is number, not a table " ++
+                    "(on read{{}}/run{{}}, .lines is a line count; pass r directly or split(r.text, \"\\n\"))",
+                .{ helper.usage(), i + 1 },
+            );
+            return eval.throw_at_caller(ev, msg);
+        },
         else => return usage_error(ev, args, i, helper, "a table"),
     }
     const t = try unwrap_result(ev, v.u.t);
@@ -1929,6 +1965,19 @@ test "data helpers: new helpers unwrap tool results and tolerate nil" {
         \\0
         \\a,b,c,d
         \\a,b,c,d
+        \\
+    );
+}
+
+test "data helpers: take unwraps tool results whose lines field is a count and hints on numbers" {
+    try expect_output(
+        \\local r = result({lines = 3, content = "a\nb\nc"})
+        \\print(join(take(r, -2), ","))
+        \\local ok, err = pcall(take, r.lines, -2)
+        \\print(ok, err:find("line count", 1, true) ~= nil)
+    ,
+        \\b,c
+        \\false true
         \\
     );
 }

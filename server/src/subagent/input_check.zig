@@ -424,6 +424,7 @@ pub fn validate_json(
         const query_given = list_length(object, .query) > 0;
         const handoff_given = if (string_of(object, .handoff)) |text| !is_blank(text) else false;
         const from_given = if (string_of(object, .from)) |text| !is_blank(text) else false;
+        const of_scopes = verb == .review and of_given;
         const task_has_path = (if (string_of(object, .task)) |text|
             task_names_repo_path(text)
         else
@@ -431,7 +432,7 @@ pub fn validate_json(
             task_names_repo_path(text)
         else
             false);
-        if (!query_given and !skip_given and !handoff_given and !from_given and !task_has_path) {
+        if (!query_given and !skip_given and !handoff_given and !from_given and !of_scopes and !task_has_path) {
             return .{ .refusal = .no_query, .verb = verb, .field = "query" };
         }
     }
@@ -643,6 +644,7 @@ test "input_check: valid inputs pass for each verb shape" {
     );
     try fixture.expect_ok(.investigate, "{\"task\":\"t\",\"query\":[{\"clone\":\"q1-aa\"}]}");
     try fixture.expect_ok(.review, "{\"task\":\"t\",\"of\":\"yw_1\",\"query_skip\":\"diff\"}");
+    try fixture.expect_ok(.review, "{\"task\":\"t\",\"of\":\"yw_1\"}");
     try fixture.expect_ok(.review, "{\"task\":\"t\",\"query_skip\":\"uncommitted diff\"}");
     try fixture.expect_ok(
         .summarize,
