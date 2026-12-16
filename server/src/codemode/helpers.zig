@@ -1583,18 +1583,15 @@ pub fn coordination_fields_noted(
         }
     }
     const input = value.table_value(copy);
-    if (helper == .subagent_cancel) return .{ .value = value.table_value((try check_named_form(
-        ev,
-        helper,
-        input,
-        false,
-        .{
+    if (helper == .subagent_cancel) {
+        const named = try check_named_form(ev, helper, input, false, .{
             .fields = &.{ "id", "force", "reason" },
             .field_text = "id, force, reason",
             .required = &.{.{ .field = "id" }},
             .custom_fields = true,
-        },
-    )).table) };
+        });
+        return .{ .value = value.table_value(named.table), .note = named.note };
+    }
     if (helper == .wait and
         (value.truthy(get(ev, copy, "ids")) or
             value.truthy(get(ev, copy, "id")) or

@@ -1025,6 +1025,18 @@ test "codemode: a failed structured call raises its tool error; a structured bas
     for (r.result.nested) |call| try testing.expect(call.structured);
 }
 
+test "codemode: a failed structured call under expect=any gives its error text, no cycle" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local g = read({path="gone.txt"}, {structured=true, expect="any"})
+        \\assert(g.ok == false and type(g.error) == "string", type(g.error))
+        \\return type(json.encode(g))
+    , r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expectEqualStrings("string", r.result.text);
+}
+
 test "codemode: structured bash serializes the run and its metadata" {
     var r: Run = .init();
     defer r.deinit();
@@ -1289,15 +1301,23 @@ test "codemode: a helper takes expect= from its result options table too" {
     try r.go("read({path='a'}, {expect='fail'})", r.opts());
     try testing.expectEqualStrings("[outcome] line 1: read passed (expected fail)", r.result.text);
     // A helper that raises: the options table's expect='any' gives its error as the value.
-    try r.go("return type(tests({packages={'x'}}, {expect='any'}))", r.opts());
-    try testing.expectEqualStrings("string", r.result.text);
+    try r.go(
+        "local t = tests({packages={'x'}}, {expect='any'})\n" ++
+            "return type(t) .. ' ' .. type(t.ok) .. ' ' .. type(t.text) .. ' ' .. type(t.error)",
+        r.opts(),
+    );
+    try testing.expectEqualStrings("table boolean string string", r.result.text);
 }
 
 test "codemode: a helper that raises returns its error under expect=any" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("return type(pick{expect='any'})", r.opts());
-    try testing.expectEqualStrings("string", r.result.text);
+    try r.go(
+        "local t = pick{expect='any'}\n" ++
+            "return type(t) .. ' ' .. type(t.ok) .. ' ' .. type(t.text) .. ' ' .. type(t.error)",
+        r.opts(),
+    );
+    try testing.expectEqualStrings("table boolean string string", r.result.text);
 }
 
 test "codemode: a local whose statement did not run after an outcome stop is nil" {
@@ -8587,12 +8607,13 @@ test "first-try: read expect=any and expect=fail work with whole, jsonl, lines, 
         \\local c = read({path="missing.txt", jsonl=true}, {structured=true, expect="any"})
         \\local d = read({path="missing.txt", lines=true}, {expect="any"})
         \\local e = read({path="missing.txt", tail=5}, {expect="any"})
-        \\assert(type(a) == "string" and a:find("file not found", 1, true) ~= nil, tostring(a))
-        \\assert(type(b) == "string" and b:find("file not found", 1, true) ~= nil, tostring(b))
-        \\assert(type(c) == "table" and c.ok == false)
-        \\assert(c.text:find("file not found", 1, true) ~= nil, tostring(c.text))
-        \\assert(type(d) == "string" and d:find("file not found", 1, true) ~= nil, tostring(d))
-        \\assert(type(e) == "string" and e:find("file not found", 1, true) ~= nil, tostring(e))
+        \\local function miss(x, name)
+        \\  assert(type(x) == "table" and x.ok == false and type(x.error) == "string", name)
+        \\  assert(x.text:find("file not found", 1, true) ~= nil, x.text)
+        \\  assert(x.error:find("file not found", 1, true) ~= nil, x.error)
+        \\end
+        \\miss(a, "a") miss(b, "b") miss(c, "c") miss(d, "d") miss(e, "e")
+        \\assert(json.encode(c):find("file not found", 1, true) ~= nil, "c encodes")
         \\return "all-caught"
     ,
         opts,

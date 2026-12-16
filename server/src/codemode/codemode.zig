@@ -7616,10 +7616,16 @@ fn give_result(
         return tool_error(ev, name, text);
     }
     // expect="any"|"fail": one result shape, whatever the call gave (a bash exit table stays).
-    const shaped = if (form.expect == .ok or exit_field or kept == .bash)
+    // Only a script's own call gets it: a helper reads the raw tool result (check's items).
+    // The message is the failure text: the table's own error field moved to its outcome.
+    const shaped = if (form.expect == .ok or exit_field or kept == .bash or runner.helper_call)
         v
     else if (result.failed)
-        try expect_failure(ev, v, if (v.kind == .table) v.u.t else null)
+        try expect_failure(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, text),
+            if (v.kind == .table) v.u.t else null,
+        )
     else
         (try expect_success(ev, &.{v}))[0];
     const missed =
