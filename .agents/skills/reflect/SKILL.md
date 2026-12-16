@@ -37,12 +37,15 @@ Count first, then read a few rows. `like` ignores case.
 text(query{from="reports", group="status"}.text)       -- pass / issues / blocked
 text(query{from="runs", where={state={["in"]={"failed","died"}}}, group="model"}.text)
 for _, w in ipairs{"flaky", "leak", "NOT CHECKED"} do
-  local r = query({from="reports", where={status="issues", summary={like="%"..w.."%"}},
-    count=true}, {structured=true})
-  text(w .. ": " .. tostring(r.rows[1].count))
+  local r = query{from="reports", where={status="issues", summary={like="%"..w.."%"}},
+    count=true}
+  text(w .. ": " .. r.rows[1].count)
 end
 text(query{from="reports", where={status="issues", summary={like="%flaky%"}},
-  select={"run", "summary"}, limit=5}.text)
+  select={"run", "status", "summary"}, limit=5}.text)
+-- Cross-session codemode errors: list sessions with query{from="sessions"}, then read
+-- transcript{id=s.id, role="toolResult", tool="codemode"} (filter on item.is_error) or
+-- query{db=s.id, sql="SELECT ... FROM agent_message WHERE json_extract(data,'$.isError')=1"}.
 ```
 
 The handoffs and review results behind a count, one row per run (`full=true` keeps the whole

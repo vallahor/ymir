@@ -499,3 +499,52 @@ test "db read: transcript bounds JSON payload below 1 MiB for large escaped mess
     try testing.expect(parsed_fwd.items.len > 0);
     try testing.expectEqual(@as(i64, 1), parsed_fwd.items[0].n);
 }
+
+test "db read: transcript items expose is_error from agent_message isError" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const io = testing.io;
+
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    try session.exec(
+        \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+        \\INSERT INTO meta VALUES (0, 's_1');
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+        \\INSERT INTO agent_message VALUES
+        \\ (1, 10, '{"role":"toolResult","toolName":"codemode","isError":false,"content":"ok"}'),
+        \\ (2, 20, '{"role":"toolResult","toolName":"codemode","isError":true,"content":"boom"}'),
+        \\ (3, 30, '{"role":"user","content":"hi"}');
+    );
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const res = try db_read.transcript(
+        place,
+        io,
+        arena,
+        "{\"id\":\"session\",\"limit\":10}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!res.failed);
+    const parsed = try std.json.parseFromSliceLeaky(struct {
+        items: []const struct { n: i64, is_error: bool },
+    }, arena, res.details_json, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(@as(usize, 3), parsed.items.len);
+    try testing.expect(!parsed.items[0].is_error);
+    try testing.expect(parsed.items[1].is_error);
+    try testing.expect(!parsed.items[2].is_error);
+}

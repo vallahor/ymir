@@ -2701,7 +2701,7 @@ fn column_names(
 /// ?7 is the value limit of the connection. A message over it fails the whole statement when
 /// SQLite reads it, so the statement reads only its size and gives a row that says so.
 const TRANSCRIPT_SQL =
-    \\SELECT n, at, role, tool, text FROM (
+    \\SELECT n, at, role, tool, text, is_error FROM (
     \\ SELECT m.n, m.at, json_extract(m.data,'$.role') AS role,
     \\ coalesce(json_extract(m.data,'$.toolName'), (SELECT group_concat(
     \\   CASE WHEN c.type='object' AND json_extract(c.value,'$.type')='toolCall'
@@ -2715,7 +2715,8 @@ const TRANSCRIPT_SQL =
     \\     WHEN 'text' THEN json_extract(c.value,'$.text')
     \\     WHEN 'toolCall' THEN 'call '||json_extract(c.value,'$.name')||' '||
     \\       coalesce(json_extract(c.value,'$.arguments'), '') END END, char(10))
-    \\   FROM json_each(m.data,'$.content') c), '') END AS text
+    \\   FROM json_each(m.data,'$.content') c), '') END AS text,
+    \\ coalesce(json_extract(m.data,'$.isError'), 0) AS is_error
     \\ FROM (SELECT n, at, octet_length(data) AS bytes,
     \\   CASE WHEN octet_length(data)<=?7 THEN data END AS data
     \\   FROM main.agent_message WHERE n>=?1 AND n<=?6) m
@@ -2729,8 +2730,8 @@ const Message = struct {
     role: ?[]const u8,
     tool: ?[]const u8,
     text: []const u8,
+    is_error: bool = false,
 };
-
 fn read_transcript(
     place: Query.Place,
     io: std.Io,
@@ -2861,6 +2862,7 @@ fn select_messages(
             .role = if (role.len == 0) null else role,
             .tool = if (tool.len == 0) null else tool,
             .text = text,
+            .is_error = statement.column_int(5) != 0,
         });
     }
     if (last) std.mem.reverse(Message, items.items);
