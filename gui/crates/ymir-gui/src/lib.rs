@@ -143,7 +143,7 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         pages::Page::Timeline => main_pane(s, k, cx.window_size(), &mut overlays),
         page => pages::page(s, k, page, dark),
     };
-    overlays.extend(pages::finder(s, k));
+    pages::finder(s, k, &mut overlays);
     let body = row()
         .key("body")
         .w_full()

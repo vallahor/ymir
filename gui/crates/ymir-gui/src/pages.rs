@@ -9,8 +9,8 @@ use rune_kit::code_editor::CodeView;
 use rune_kit::diff::{DiffState, DiffView, parse};
 use rune_kit::shell::{TabItem, TabOrientation, TabStrip};
 use rune_kit::{
-    BarChart, Button, Cell, FileNode, FileTree, Kit, ShortcutRecorder, ShortcutRecorderState,
-    Switch, Table, TableColumn, TableState, Tree, TreeModel,
+    BarChart, Button, Cell, Dialog, FileNode, FileTree, Kit, ShortcutRecorder,
+    ShortcutRecorderState, Switch, Table, TableColumn, TableState, Tree, TreeModel,
 };
 use serde_json::Value;
 use ymir_wire::Transport;
@@ -386,9 +386,11 @@ pub fn nav<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
         .build(k)
 }
 
-/// The open palette or switcher, for the overlay layer.
-pub fn finder<T: Transport + 'static>(s: &State<T>, k: &Kit) -> Option<El> {
-    let finder = s.pages.finder.as_ref()?;
+/// The open palette or switcher, as a dialog of the overlay layer.
+pub fn finder<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(finder) = s.pages.finder.as_ref() else {
+        return;
+    };
     let c = &k.c;
     let (key, title) = match finder.kind {
         FinderKind::Palette => ("palette", "Command palette"),
@@ -421,15 +423,12 @@ pub fn finder<T: Transport + 'static>(s: &State<T>, k: &Kit) -> Option<El> {
                 .key(format!("{key}-{}", entry.id)),
         );
     }
-    let card = col()
-        .key(key)
-        .role("dialog")
-        .label(title)
-        .w(560.0)
-        .padding(12.0)
-        .gap(8.0)
-        .radius(k.radius.lg)
-        .fill(c.bg_base)
+    Dialog::new(key, title)
+        .open(true)
+        .width(560.0)
+        .fit()
+        .body_scrollable(true)
+        .on_close(|s: &mut State<T>| s.pages.finder = None)
         .child(
             text(shown)
                 .key("query")
@@ -439,16 +438,8 @@ pub fn finder<T: Transport + 'static>(s: &State<T>, k: &Kit) -> Option<El> {
                 .color(c.text_base),
         )
         .child(hairline(c.border_base).key("query-rule").w_full())
-        .child(list);
-    Some(
-        col()
-            .key(format!("{key}-layer"))
-            .w_full()
-            .h_full()
-            .items_center()
-            .py(80.0)
-            .child(card),
-    )
+        .child(list)
+        .build(k, overlays);
 }
 
 /// The page of the tab strip other than the timeline.
