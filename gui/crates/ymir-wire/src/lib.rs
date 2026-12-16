@@ -7,12 +7,14 @@
 
 pub mod client;
 pub mod fake;
+pub mod find;
 pub mod fixtures;
 pub mod jsonrpc;
 pub mod mention;
 pub mod palette;
 pub mod queue;
 pub mod rank;
+pub mod roster;
 pub mod sessions;
 pub mod settings;
 pub mod socket;

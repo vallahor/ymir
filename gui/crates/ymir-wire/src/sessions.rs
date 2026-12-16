@@ -78,6 +78,30 @@ impl Sessions {
             _ => false,
         }
     }
+
+    /// Sets the title of `id`; returns whether it changed.
+    pub fn set_title(&mut self, id: &str, title: &str) -> bool {
+        match self.list.iter_mut().find(|session| session.id == id) {
+            Some(session) if session.title != title => {
+                title.clone_into(&mut session.title);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes `id` out of the list.
+    pub fn take(&mut self, id: &str) -> Option<Session> {
+        let at = self.list.iter().position(|session| session.id == id)?;
+        self.busy.remove(id);
+        Some(self.list.remove(at))
+    }
+
+    /// Puts `session` on top of the list, in place of a session of the same id.
+    pub fn put(&mut self, session: Session) {
+        self.list.retain(|kept| kept.id != session.id);
+        self.list.insert(0, session);
+    }
 }
 
 /// A session the list learns of from its first `session.updated`.
