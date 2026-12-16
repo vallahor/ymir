@@ -2,6 +2,7 @@
 //! layers, the prices and limits of usage, and the sandbox layers, grants and policy log. The
 //! model is `ymir_wire::admin`; this module draws it and keeps the form state.
 
+pub mod grammars;
 pub mod providers;
 pub mod scenes;
 

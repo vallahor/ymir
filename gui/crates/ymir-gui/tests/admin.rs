@@ -7,8 +7,9 @@ use rune::memo::MemoVerifyMode;
 use rune::{Env, Key, KeyEvent, Runtime};
 use serde_json::{Value, json};
 use ymir_gui::{SIZE, State, app_with, fixture};
+use ymir_wire::fixtures::event;
 use ymir_wire::types::KeySource;
-use ymir_wire::{Client, FakeHost, Method};
+use ymir_wire::{Client, EventType, FakeHost, Method};
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -179,5 +180,68 @@ fn a_set_provider_shows_no_first_run() {
     }
     let tree = rt.accessibility_json();
     assert!(by_key(&tree, "first-run").is_none());
+    assert_clean(&rt);
+}
+
+#[test]
+fn a_plugin_toggle_sends_plugin_set() {
+    let mut rt = runtime(pages_host);
+    open_section(&mut rt, "plugins");
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "plugin-lint").is_some(), "the lint row");
+    rt.click_by_role_in("plugin-lint", "switch", "Enable lint");
+    rt.frame(DT);
+    pump(&mut rt);
+    let sent = requests(&rt, Method::PluginSet);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["plugin"], json!("lint"));
+    assert_eq!(sent[0]["action"], json!("enable"));
+    assert_eq!(sent[0]["scope"], json!("project"));
+    assert_clean(&rt);
+}
+
+#[test]
+fn grammars_install_and_follow_the_progress_events() {
+    fn grammars() -> State<FakeHost> {
+        let mut host = host();
+        host.set_reply(
+            Method::GrammarsStatus,
+            json!({"languages": [
+                {"name": "zig", "status": "builtin", "files": 4},
+                {"name": "python", "status": "missing", "files": 2},
+            ]}),
+        );
+        host.set_reply(Method::GrammarsInstall, json!({"started": true}));
+        State::new(Client::new(host, Some("/project".into())))
+    }
+    let mut rt = runtime(grammars);
+    open_section(&mut rt, "grammars");
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "grammar-python").is_some());
+    click(&mut rt, "grammars-install");
+    let sent = requests(&rt, Method::GrammarsInstall);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["ids"], json!(["python"]));
+    let running = json!({"id": "python", "state": "running"});
+    rt.update(|s, _| {
+        let host = s.client.transport_mut();
+        host.push_event(&event(None, "s1", EventType::GrammarProgress, running))
+            .unwrap();
+    });
+    pump(&mut rt);
+    assert!(
+        by_key(&rt.accessibility_json(), "grammar-python")
+            .is_some_and(|n| n.to_string().contains("install running"))
+    );
+    let done = json!({"installed": ["python"], "failed": []});
+    rt.update(|s, _| {
+        let host = s.client.transport_mut();
+        host.push_event(&event(None, "s1", EventType::GrammarsInstalled, done))
+            .unwrap();
+    });
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "grammar-python").is_some_and(|n| n.to_string().contains("installed")));
+    assert!(by_key(&tree, "grammars-installed").is_some());
     assert_clean(&rt);
 }

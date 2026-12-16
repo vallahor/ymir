@@ -487,6 +487,8 @@ impl<T: Transport + 'static> Scenes<T> {
         ("usage", scene_usage::<T>),
         ("providers", admin::scenes::providers::<T>),
         ("first_run", admin::scenes::first_run::<T>),
+        ("plugins", admin::scenes::plugins::<T>),
+        ("grammars", admin::scenes::grammars::<T>),
         ("git", git::scenes::git::<T>),
         ("git_hunks", git::scenes::git_hunks::<T>),
         ("jj", git::scenes::jj::<T>),

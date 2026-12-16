@@ -169,6 +169,7 @@ impl<T: Transport> State<T> {
                 self.client.load_settings();
                 self.client.load_providers();
                 self.client.load_plugins();
+                self.client.load_grammars();
             }
             Page::Usage => {
                 let offset = LocalTime::at(self.pages.unix_ms).offset;
@@ -650,7 +651,7 @@ fn settings_page<T: Transport + 'static>(
         Section::Appearance => appearance_section(s, k, overlays, dark),
         Section::Keyboard => keyboard_section(s, k),
         Section::Plugins => plugins_section(s, k),
-        Section::Grammars => muted(k, "grammars-loading", "Loading grammars…"),
+        Section::Grammars => crate::admin::grammars::section(s, k),
         Section::Sandbox => sandbox_section(s, k, overlays),
     };
     let section = s.pages.section;
