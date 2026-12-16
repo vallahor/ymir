@@ -62,14 +62,23 @@ Get-FileHash -Algorithm SHA256 .\ymir-server.exe
 
 ## Unsigned binaries
 
-The binaries are not signed yet. Signing is a later item. Each system warns before it runs an unsigned download.
+Default local and release builds are unsigned unless a signing option is passed (`docs/release.md`). Each OS applies
+its own checks:
 
-- **macOS.** Gatekeeper refuses a downloaded binary that has the quarantine flag. Check the sums first, then remove
-  the flag: `xattr -d com.apple.quarantine ymir-server ymir-tui libfff_c.dylib`. Or open System Settings, Privacy &
-  Security, and click Open Anyway.
-- **Windows.** SmartScreen says "Windows protected your PC". Click More info, then Run anyway. For a zip, open its
-  Properties and set the Unblock check box before you unpack it.
-
+- **macOS.** Gatekeeper refuses a downloaded unsigned binary that has the quarantine flag: check the sums first, then
+  remove the flag (`xattr -d com.apple.quarantine ymir-server ymir-tui libfff_c.dylib`) or click Open Anyway in System
+  Settings → Privacy & Security. For local development builds of `ymir-gui`, assemble an `.app` bundle with
+  `zig build macos_app` (optionally `-Dmacos_sign="<identity>"`, using `packaging/macos/*.entitlements` for Hardened
+  Runtime) and enable your launching terminal under **System Settings → Privacy & Security → Developer Tools** so
+  XProtect does not treat unsigned child chains as scripted execution.
+- **Windows.** SmartScreen warns on unsigned downloads ("Windows protected your PC" → More info → Run anyway). For a
+  zip, check **Unblock** in Properties (or run `Unblock-File`) before unpacking. Release builds can sign `.exe` and
+  `.dll` files via Authenticode (`-Drelease_windows_sign_thumbprint`). Native plugins reuse a stable content-addressed
+  path under `<state>\plugin-cache\<sha256>\` to avoid repeated Defender dropper scans and locked-DLL leaks.
+- **Linux.** Verify archives with `sha256sum -c SHA256SUMS`. Native plugins load from the stable, read-only
+  `<state>/plugin-cache/<sha256>/` cache so `fapolicyd`, AppArmor, and SELinux see one immutable path per plugin
+  version. If `$HOME` is mounted `noexec`, pass `--state DIR` on an `exec`-mounted filesystem; loader policy denials
+  report the underlying `dlerror()` detail instead of a generic missing-file error.
 ## Put it on PATH
 
 Keep `ymir-server`, `ymir`, `ymir-tui` and `libfff_c.*` in one folder: the client starts the server beside its own binary,

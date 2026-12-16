@@ -24,24 +24,46 @@ const store = @import("../store/store.zig");
 arena: std.heap.ArenaAllocator,
 manifest: manifest_module.Manifest,
 runtime: Runtime,
-/// Set when `load` created a private native snapshot; removed by `deinit`.
-snapshot: ?OwnedSnapshot = null,
+/// Set when `load` verified and loaded a native plugin from the content-addressed cache.
+cache: ?OwnedCache = null,
 
 pub const MANIFEST_NAME = "plugin.json";
 /// The most bytes of one file of a package (a native library is the largest).
 pub const FILE_BYTES_MAX: u32 = 256 << 20;
 /// A fingerprint: the SHA-256 of the package content, in lower-case hex.
 pub const Fingerprint = [64]u8;
-/// The folder of the private copy of one loaded library, in the state folder: the prefix,
-/// then random letters.
+/// Content-addressed native library cache root inside the state folder:
+/// `<state>/plugin-cache/<sha256>/<basename>`.
+pub const CACHE_FOLDER = "plugin-cache";
+/// Legacy per-load snapshot folder prefix; still swept on startup to clean older installs.
 pub const SNAPSHOT_PREFIX = "plugin-load-";
-pub const SNAPSHOT_TAG_BYTES = 16;
+const STAGE_PREFIX = ".stage-";
+const STAGE_TAG_BYTES = 16;
 const SNAPSHOT_PID_FILE = ".owner.pid";
 const STALE_SNAPSHOT_GRACE_NS: i96 = 60 * std.time.ns_per_s;
-pub const SnapshotName = [SNAPSHOT_PREFIX.len + SNAPSHOT_TAG_BYTES]u8;
-const OwnedSnapshot = struct {
+/// SHA-256 lower-case hex key of the verified native entry bytes.
+pub const CacheKey = [64]u8;
+/// Outcome of checking an existing cached native library against the verified entry bytes.
+pub const CacheVerify = enum {
+    verified,
+    missing,
+    tampered,
+    invalid_kind,
+};
+/// How `ensure_native_cache` produced the stable cached library path.
+pub const CacheStatus = enum {
+    reused,
+    created,
+    repaired,
+};
+pub const CacheEntry = struct {
+    key: CacheKey,
+    status: CacheStatus,
+};
+pub const OwnedCache = struct {
     dir: []const u8,
-    name: SnapshotName,
+    key: CacheKey,
+    status: CacheStatus,
 };
 
 /// Why a private native library snapshot cannot be written.
@@ -116,7 +138,7 @@ pub fn load(
     assert(trust.id.len > 0);
     package.arena = .init(gpa);
     errdefer package.arena.deinit();
-    package.snapshot = null;
+    package.cache = null;
     const read = switch (try admit(package.arena.allocator(), scratch, io, dir, root, .install)) {
         .admitted => |admitted| admitted,
         .refused => |why| return refuse(diagnostics, .{ .manifest = why }, error.ManifestRefused),
@@ -180,7 +202,7 @@ pub fn load(
                 return error.ContentChanged;
             }
             const owned_snapshot_dir = try package.arena.allocator().dupe(u8, snapshot_dir);
-            var snapshot: ?SnapshotName = null;
+            var cache_entry: ?CacheEntry = null;
             package.runtime = .{ .native = undefined };
             var refused: NativePlugin.Diagnostics = .{};
             load_native_snapshot(
@@ -193,27 +215,31 @@ pub fn load(
                 entry,
                 entry_bytes,
                 config,
-                &snapshot,
+                &cache_entry,
                 &refused,
             ) catch |err| {
-                if (snapshot) |*name| remove_snapshot(io, snapshot_dir, name);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => |refusal| refuse(diagnostics, .{ .native = refused }, refusal),
                 };
             };
-            package.snapshot = .{ .dir = owned_snapshot_dir, .name = snapshot.? };
+            const loaded = cache_entry.?;
+            package.cache = .{
+                .dir = owned_snapshot_dir,
+                .key = loaded.key,
+                .status = loaded.status,
+            };
         },
     }
     assert((package.runtime == .lua) == (manifest.runtime == .lua));
 }
 
 pub fn deinit(package: *Package, io: std.Io) void {
+    _ = io;
     switch (package.runtime) {
         .lua => |*lua| lua.deinit(),
         .native => |*native| native.deinit(),
     }
-    if (package.snapshot) |*snap| remove_snapshot(io, snap.dir, &snap.name);
     package.arena.deinit();
     package.* = undefined;
 }
@@ -292,68 +318,168 @@ pub fn read_entry(
         };
 }
 
-/// Writes `bytes` as the file `name` in a new 0700 folder inside `state_path`, and returns
-/// that folder's name.
-pub fn write_snapshot(
+/// Ensures `bytes` is stored as a verified read-only file at
+/// `<state_path>/plugin-cache/<sha256>/<name>` and returns its content key and status.
+/// Reusing a stable content-addressed path avoids random drop-and-delete binary churn that
+/// triggers macOS AMFI/XProtect, Windows Defender/locked-DLL leaks, and Linux fapolicyd/EDR
+/// alerts while still verifying the exact trusted bytes before every load.
+pub fn ensure_native_cache(
     io: std.Io,
+    scratch: Allocator,
     state_path: []const u8,
     name: []const u8,
     bytes: []const u8,
-) SnapshotError!SnapshotName {
-    if (state_path.len == 0) return error.NativeSnapshotCreate;
+) (SnapshotError || Allocator.Error)!CacheEntry {
+    if (state_path.len == 0 or name.len == 0) return error.NativeSnapshotCreate;
+    if (std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or
+        std.mem.eql(u8, name, ".."))
+    {
+        return error.NativeSnapshotCreate;
+    }
+    const key = sha256_hex(bytes);
     const windows = builtin.os.tag == .windows;
+    const folder_mode: std.Io.File.Permissions = if (windows) .default_dir else .fromMode(0o700);
+
     var state = std.Io.Dir.cwd().openDir(io, state_path, .{}) catch
         return error.NativeSnapshotCreate;
     defer state.close(io);
-    var snapshot: SnapshotName = undefined;
-    @memcpy(snapshot[0..SNAPSHOT_PREFIX.len], SNAPSHOT_PREFIX);
-    const tag = snapshot[SNAPSHOT_PREFIX.len..];
-    io.random(tag);
-    for (tag) |*c| c.* = 'a' + c.* % 26;
-    const folder_mode: std.Io.File.Permissions = if (windows) .default_dir else .fromMode(0o700);
-    state.createDir(io, &snapshot, folder_mode) catch return error.NativeSnapshotCreate;
-    errdefer remove_snapshot(io, state_path, &snapshot);
-    var folder = open_folder(io, state, &snapshot, .{}) catch return error.NativeSnapshotCreate;
-    defer folder.close(io);
-    // The mode of a new folder passes through the umask: set it again, as a whole.
-    if (!windows) folder.setPermissions(io, .fromMode(0o700)) catch
-        return error.NativeSnapshotMode;
-    const file_mode: std.Io.File.Permissions = if (windows) .default_file else .fromMode(0o700);
-    folder.writeFile(io, .{
-        .sub_path = name,
-        .data = bytes,
-        .flags = .{ .exclusive = true, .permissions = file_mode },
-    }) catch return error.NativeSnapshotWrite;
-    if (!windows) {
-        var pid_buf: [32]u8 = undefined;
-        const pid_text = std.fmt.bufPrint(&pid_buf, "{d}\n", .{std.c.getpid()}) catch "";
-        if (pid_text.len > 0) {
-            folder.writeFile(io, .{
-                .sub_path = SNAPSHOT_PID_FILE,
-                .data = pid_text,
-                .flags = .{ .permissions = .fromMode(0o600) },
-            }) catch |err| std.log.debug("plugins: snapshot pid file skipped: {t}", .{err});
-        }
+
+    var cache_root = open_or_create_private_dir(io, state, CACHE_FOLDER, folder_mode, windows) catch
+        return error.NativeSnapshotCreate;
+    defer cache_root.close(io);
+
+    var entry_dir = open_or_create_private_dir(io, cache_root, &key, folder_mode, windows) catch
+        return error.NativeSnapshotCreate;
+    defer entry_dir.close(io);
+
+    const prior = try verify_cached_file(io, scratch, entry_dir, name, bytes, windows);
+    if (prior == .verified) {
+        return .{ .key = key, .status = .reused };
     }
-    return snapshot;
+    const status = try stage_cached_file(io, scratch, entry_dir, name, bytes, prior, windows);
+    return .{ .key = key, .status = status };
 }
 
-/// Removes the private copy folder `snapshot` from `state_path`.
-pub fn remove_snapshot(
+fn sha256_hex(bytes: []const u8) CacheKey {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn open_or_create_private_dir(
     io: std.Io,
-    state_path: []const u8,
-    snapshot: *const SnapshotName,
-) void {
-    if (state_path.len == 0) return;
-    var state = std.Io.Dir.cwd().openDir(io, state_path, .{}) catch |err| {
-        std.log.debug("plugins: the state folder does not open: {t}", .{err});
-        return;
+    parent: std.Io.Dir,
+    name: []const u8,
+    folder_mode: std.Io.File.Permissions,
+    windows: bool,
+) SnapshotError!std.Io.Dir {
+    parent.createDir(io, name, folder_mode) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return error.NativeSnapshotCreate,
     };
-    defer state.close(io);
-    state.deleteTree(io, snapshot) catch |err| std.log.debug(
-        "plugins: the native snapshot {s} stays: {t}",
-        .{ snapshot, err },
+    var folder = open_folder(io, parent, name, .{}) catch return error.NativeSnapshotCreate;
+    errdefer folder.close(io);
+    if (!windows) {
+        const st = folder.stat(io) catch return error.NativeSnapshotMode;
+        if ((st.permissions.toMode() & 0o777) != 0o700) {
+            folder.setPermissions(io, .fromMode(0o700)) catch return error.NativeSnapshotMode;
+        }
+    }
+    return folder;
+}
+
+fn verify_cached_file(
+    io: std.Io,
+    scratch: Allocator,
+    entry_dir: std.Io.Dir,
+    name: []const u8,
+    bytes: []const u8,
+    windows: bool,
+) Allocator.Error!CacheVerify {
+    const st = entry_dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| {
+        return switch (err) {
+            error.FileNotFound => .missing,
+            else => .invalid_kind,
+        };
+    };
+    if (st.kind != .file) return .invalid_kind;
+    if (st.size != bytes.len) return .tampered;
+    const file = open_file(io, entry_dir, name) catch return .invalid_kind;
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    const existing = reader.interface.allocRemaining(scratch, .limited(bytes.len + 1)) catch |err| {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ReadFailed, error.StreamTooLong => .tampered,
+        };
+    };
+    if (!std.mem.eql(u8, existing, bytes)) return .tampered;
+    if (!windows and (st.permissions.toMode() & 0o777) != 0o500) {
+        file.setPermissions(io, .fromMode(0o500)) catch |err| std.log.debug(
+            "plugins: cached library chmod skipped: {t}",
+            .{err},
+        );
+    }
+    return .verified;
+}
+
+fn stage_cached_file(
+    io: std.Io,
+    scratch: Allocator,
+    entry_dir: std.Io.Dir,
+    name: []const u8,
+    bytes: []const u8,
+    prior: CacheVerify,
+    windows: bool,
+) (SnapshotError || Allocator.Error)!CacheStatus {
+    var stage: [STAGE_PREFIX.len + STAGE_TAG_BYTES]u8 = undefined;
+    @memcpy(stage[0..STAGE_PREFIX.len], STAGE_PREFIX);
+    const tag = stage[STAGE_PREFIX.len..];
+    io.random(tag);
+    for (tag) |*c| c.* = 'a' + c.* % 26;
+
+    const write_mode: std.Io.File.Permissions = if (windows) .default_file else .fromMode(0o700);
+    entry_dir.writeFile(io, .{
+        .sub_path = &stage,
+        .data = bytes,
+        .flags = .{ .exclusive = true, .permissions = write_mode },
+    }) catch return error.NativeSnapshotWrite;
+    errdefer entry_dir.deleteFile(io, &stage) catch |err| std.log.debug(
+        "plugins: staged file cleanup skipped: {t}",
+        .{err},
     );
+
+    if (!windows) {
+        const staged = open_file(io, entry_dir, &stage) catch return error.NativeSnapshotMode;
+        defer staged.close(io);
+        staged.setPermissions(io, .fromMode(0o500)) catch return error.NativeSnapshotMode;
+    }
+
+    if (prior == .invalid_kind) {
+        entry_dir.deleteFile(io, name) catch |del_err| switch (del_err) {
+            error.FileNotFound => {},
+            error.IsDir => entry_dir.deleteTree(io, name) catch return error.NativeSnapshotWrite,
+            else => return error.NativeSnapshotWrite,
+        };
+    } else if (prior == .tampered and windows) {
+        entry_dir.deleteFile(io, name) catch |del_err| switch (del_err) {
+            error.FileNotFound => {},
+            else => std.log.debug("plugins: tampered file delete skipped: {t}", .{del_err}),
+        };
+    }
+
+    entry_dir.rename(&stage, entry_dir, name, io) catch {
+        // Another concurrent process may have placed the identical verified file (notably on
+        // Windows where a mapped DLL cannot be replaced in-place). Verify and reuse if exact.
+        entry_dir.deleteFile(io, &stage) catch |err| std.log.debug(
+            "plugins: race stage cleanup skipped: {t}",
+            .{err},
+        );
+        const raced = try verify_cached_file(io, scratch, entry_dir, name, bytes, windows);
+        if (raced == .verified) return .reused;
+        return error.NativeSnapshotWrite;
+    };
+    return if (prior == .missing) .created else .repaired;
 }
 
 fn is_pid_alive(pid: i32) bool {
@@ -364,8 +490,8 @@ fn is_pid_alive(pid: i32) bool {
     return std.posix.errno(rc) != .SRCH;
 }
 
-/// Removes orphan `plugin-load-*` snapshot folders left behind by crashed processes.
-/// Skips snapshots owned by a live PID and legacy snapshots newer than `STALE_SNAPSHOT_GRACE_NS`.
+/// Sweeps legacy `plugin-load-*` orphan snapshot folders and stale `.stage-*` temporary files
+/// left inside `plugin-cache/*/` after crashed processes.
 pub fn sweep_stale_snapshots(io: std.Io, state_path: []const u8) void {
     if (state_path.len == 0) return;
     var state = std.Io.Dir.cwd().openDir(io, state_path, .{ .iterate = true }) catch return;
@@ -393,12 +519,40 @@ pub fn sweep_stale_snapshots(io: std.Io, state_path: []const u8) void {
             .{ entry.name, err },
         );
     }
+    sweep_stale_cache_stages(io, state, now_ns);
 }
 
-/// Writes `bytes` to a private 0700 snapshot inside `state_path` and loads the native plugin
-/// from that snapshot so only the verified bytes run. Refusal diagnostics name `root/entry`,
-/// not the snapshot copy. On `OutOfMemory` or `LibraryOpen` the snapshot is removed; on later
-/// load failures `snapshot_out` keeps the folder name so the caller can pin or remove it.
+fn sweep_stale_cache_stages(io: std.Io, state: std.Io.Dir, now_ns: i96) void {
+    var cache_root = open_folder(io, state, CACHE_FOLDER, .{ .iterate = true }) catch return;
+    defer cache_root.close(io);
+    var hash_iter = cache_root.iterate();
+    while (hash_iter.next(io) catch null) |hash_entry| {
+        if (hash_entry.kind != .directory) continue;
+        var entry_dir = open_folder(io, cache_root, hash_entry.name, .{ .iterate = true }) catch
+            continue;
+        defer entry_dir.close(io);
+        var file_iter = entry_dir.iterate();
+        while (file_iter.next(io) catch null) |file_entry| {
+            if (file_entry.kind != .file) continue;
+            if (!std.mem.startsWith(u8, file_entry.name, STAGE_PREFIX)) continue;
+            const st = entry_dir.statFile(
+                io,
+                file_entry.name,
+                .{ .follow_symlinks = false },
+            ) catch continue;
+            if ((now_ns - st.mtime.nanoseconds) >= STALE_SNAPSHOT_GRACE_NS) {
+                entry_dir.deleteFile(io, file_entry.name) catch |err| std.log.debug(
+                    "plugins: stale stage {s} stays: {t}",
+                    .{ file_entry.name, err },
+                );
+            }
+        }
+    }
+}
+
+/// Ensures `bytes` is cached and verified under `<state_path>/plugin-cache/<sha256>/<basename>`
+/// and loads the native plugin from that stable path so only the verified bytes run. Refusal
+/// diagnostics name `root/entry`, not the cache path.
 pub fn load_native_snapshot(
     native: *NativePlugin,
     gpa: Allocator,
@@ -409,40 +563,33 @@ pub fn load_native_snapshot(
     entry: []const u8,
     bytes: []const u8,
     config: []const u8,
-    snapshot_out: *?SnapshotName,
+    cache_out: *?CacheEntry,
     diagnostics: ?*NativePlugin.Diagnostics,
 ) (SnapshotError || NativePlugin.LoadError || Allocator.Error)!void {
-    snapshot_out.* = null;
+    cache_out.* = null;
     if (state_path.len == 0) return error.NativeSnapshotCreate;
     const base = std.fs.path.basename(entry);
     const installed = try std.fs.path.join(scratch, &.{ root, entry });
-    const snapshot = try write_snapshot(io, state_path, base, bytes);
-    const path = std.fs.path.join(scratch, &.{ state_path, &snapshot, base }) catch |err| {
-        remove_snapshot(io, state_path, &snapshot);
-        return err;
-    };
+    const cached = try ensure_native_cache(io, scratch, state_path, base, bytes);
+    const path = try std.fs.path.join(scratch, &.{ state_path, CACHE_FOLDER, &cached.key, base });
     var refused: NativePlugin.Diagnostics = .{};
     native.load(gpa, scratch, path, config, &refused) catch |err| {
-        // A refusal names the package file, not its private copy.
+        // A refusal names the package file, not its cache copy.
         if (refused.path.len > 0) refused.path = installed;
         switch (err) {
-            error.OutOfMemory => {
-                remove_snapshot(io, state_path, &snapshot);
-                return error.OutOfMemory;
-            },
+            error.OutOfMemory => return error.OutOfMemory,
             error.LibraryOpen => {
-                remove_snapshot(io, state_path, &snapshot);
                 if (diagnostics) |out| out.* = refused;
                 return error.LibraryOpen;
             },
             else => |failure| {
-                snapshot_out.* = snapshot;
+                cache_out.* = cached;
                 if (diagnostics) |out| out.* = refused;
                 return failure;
             },
         }
     };
-    snapshot_out.* = snapshot;
+    cache_out.* = cached;
 }
 
 /// A part's name and length go before its bytes, so two packages hash the same only when
@@ -1161,18 +1308,62 @@ test "plugin package: load refuses a mismatched trust fingerprint or id" {
     ));
 }
 
-test "plugin package: sweep_stale_snapshots removes dead-pid snapshots and keeps live/other dirs" {
+test "plugin package: ensure_native_cache reuses stable path and repairs tampering" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const state_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const payload = "verified-native-bytes-v1";
+    const first = try ensure_native_cache(io, arena, state_path, "libhello.dylib", payload);
+    try testing.expectEqual(CacheStatus.created, first.status);
+
+    const second = try ensure_native_cache(io, arena, state_path, "libhello.dylib", payload);
+    try testing.expectEqual(CacheStatus.reused, second.status);
+    try testing.expectEqualStrings(&first.key, &second.key);
+
+    // Tampering with the cached file must be detected and repaired before reuse.
+    const rel = try arena.print("{s}/{s}/libhello.dylib", .{ CACHE_FOLDER, &first.key });
+    if (builtin.os.tag != .windows) {
+        const f = try tmp.dir.openFile(io, rel, .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o700));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = rel, .data = "tampered-evil-bytes" });
+
+    const third = try ensure_native_cache(io, arena, state_path, "libhello.dylib", payload);
+    try testing.expectEqual(CacheStatus.repaired, third.status);
+    try testing.expectEqualStrings(&first.key, &third.key);
+    const read_back = try tmp.dir.readFileAlloc(io, rel, arena, .limited(1024));
+    try testing.expectEqualStrings(payload, read_back);
+    if (builtin.os.tag != .windows) {
+        const st = try tmp.dir.statFile(io, rel, .{ .follow_symlinks = false });
+        try testing.expectEqual(@as(u32, 0o500), st.permissions.toMode() & 0o777);
+    }
+}
+
+test "plugin package: sweep_stale_snapshots removes dead-pid legacy snapshots and keeps live/other dirs" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const state_path = try tmp.dir.realPathFileAlloc(io, ".", arena_state.allocator());
+    const arena = arena_state.allocator();
+    const state_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
 
-    // 1. Live snapshot created by current process must stay.
-    const live = try write_snapshot(io, state_path, "live.so", "bytes");
-    // 2. Dead-PID snapshot must be swept immediately.
+    // 1. Live legacy snapshot owned by current PID must stay.
+    try tmp.dir.createDir(io, "plugin-load-livepid0000000000", .default_dir);
+    var pid_buf: [32]u8 = undefined;
+    const pid_text = try std.fmt.bufPrint(&pid_buf, "{d}\n", .{std.c.getpid()});
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "plugin-load-livepid0000000000/" ++ SNAPSHOT_PID_FILE,
+        .data = pid_text,
+    });
+    // 2. Dead-PID legacy snapshot must be swept immediately.
     try tmp.dir.createDir(io, "plugin-load-deadpid0000000000", .default_dir);
     try tmp.dir.writeFile(io, .{
         .sub_path = "plugin-load-deadpid0000000000/" ++ SNAPSHOT_PID_FILE,
@@ -1180,18 +1371,20 @@ test "plugin package: sweep_stale_snapshots removes dead-pid snapshots and keeps
     });
     // 3. Fresh legacy snapshot (no pid file, recent mtime) must stay during grace period.
     try tmp.dir.createDir(io, "plugin-load-freshlegacy000000", .default_dir);
-    // 4. Unrelated directory must stay untouched.
+    // 4. Verified plugin-cache entry and unrelated directory must stay untouched.
+    const cached = try ensure_native_cache(io, arena, state_path, "live.so", "bytes");
     try tmp.dir.createDir(io, "other-dir", .default_dir);
 
     sweep_stale_snapshots(io, state_path);
 
-    // Live, fresh legacy, and other-dir stay; dead-pid is removed.
-    var d_live = try tmp.dir.openDir(io, &live, .{});
+    var d_live = try tmp.dir.openDir(io, "plugin-load-livepid0000000000", .{});
     d_live.close(io);
     var d_fresh = try tmp.dir.openDir(io, "plugin-load-freshlegacy000000", .{});
     d_fresh.close(io);
     var d_other = try tmp.dir.openDir(io, "other-dir", .{});
     d_other.close(io);
+    const cache_rel = try arena.print("{s}/{s}/live.so", .{ CACHE_FOLDER, &cached.key });
+    try tmp.dir.access(io, cache_rel, .{});
     try testing.expectError(
         error.FileNotFound,
         tmp.dir.openDir(io, "plugin-load-deadpid0000000000", .{}),

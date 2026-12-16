@@ -24,7 +24,10 @@ Options of the three steps:
 | `-Drelease_out=DIR` | the output folder (default `zig-out/release`) |
 | `-Drelease_jobs=N` | `-jN` for the nested build |
 | `-Drelease_debug` | builds Debug: a check of the steps, never a release |
-
+| `-Drelease_macos_sign=ID` | signs macOS binaries with `/usr/bin/codesign` (Hardened Runtime + `packaging/macos/*.entitlements` for real identities, or `-` for ad-hoc) before summing and zipping |
+| `-Drelease_macos_notarize_profile=P` | submits the macOS zip to `xcrun notarytool submit --wait` using keychain profile `P` (requires a non-ad-hoc `-Drelease_macos_sign`) |
+| `-Drelease_windows_sign_thumbprint=SHA1` | signs Windows `.exe` and `.dll` files with `signtool.exe` (SHA-256 + RFC 3161 timestamp) before summing and zipping |
+| `-Drelease_windows_timestamp_url=URL` | RFC 3161 timestamp server URL for Windows signing (default `http://timestamp.digicert.com`) |
 To build and restart `main` (or another revision) before a release: `zig build restart` (`-Dbuild_only` to build without restarting; [gate.md](gate.md#restart-and-build)).
 
 ## The files
@@ -39,11 +42,13 @@ share one OUT. NAME is:
 | without the fff library | `ymir-VERSION-OS-ARCH-nofff` |
 
 `ymir-server update --install` takes `ymir-VERSION-OS-ARCH.zip` of its system, the variant with fff. OS is `macos`,
-`linux` or `windows`; ARCH is `aarch64` or `x86_64`. The binaries are stripped and unsigned.
+`linux` or `windows`; ARCH is `aarch64` or `x86_64`. The binaries are stripped (and unsigned unless a signing option
+above is passed).
 
 The desktop GUI binary (`ymir-gui`) builds from this repository (`zig build gui -Doptimize=ReleaseFast` or
-`zig build -Dui=gui -Doptimize=ReleaseFast`) and connects to `ymir-server`.
-
+`zig build -Dui=gui -Doptimize=ReleaseFast`) and connects to `ymir-server`. On macOS, `zig build macos_app`
+(with optional `-Dmacos_sign=ID`) assembles `zig-out/Ymir.app` with `Info.plist`, `ymir-gui`, `ymir-server`, and
+`libfff_c.dylib`.
 ## Publish
 
 1. Check that the tree has no changes (`git status`), else the version gets `+dirty`.

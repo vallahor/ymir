@@ -20,6 +20,7 @@ const builtin = @import("builtin");
 const Version = @import("Version");
 const zip_pack = @import("zip_pack");
 const plan = @import("plan.zig");
+const sign = @import("sign.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -28,6 +29,8 @@ const USAGE =
     \\usage: release [--dry] [--all] [--debug] [--zig ZIG] [--out DIR]
     \\               [--version V | --channel stable|nightly] [--fff FILE | --no-fff]
     \\               [--repo OWNER/REPO] [--jobs N] [--target OS-ARCH]
+    \\               [--macos-sign ID] [--macos-notarize-profile PROFILE]
+    \\               [--windows-sign-thumbprint SHA1] [--windows-timestamp-url URL]
     \\
 ;
 const BUILD_SECONDS = 3600;
@@ -52,7 +55,20 @@ const NAME_START = 64 + 2;
 const DEST_WIDTH = 34;
 
 const Flag = enum { dry, all, debug, @"no-fff" };
-const Value = enum { zig, out, version, channel, fff, repo, jobs, target };
+const Value = enum {
+    zig,
+    out,
+    version,
+    channel,
+    fff,
+    repo,
+    jobs,
+    target,
+    @"macos-sign",
+    @"macos-notarize-profile",
+    @"windows-sign-thumbprint",
+    @"windows-timestamp-url",
+};
 
 const Options = struct {
     dry: bool = false,
@@ -67,6 +83,19 @@ const Options = struct {
     repo: []const u8 = plan.REPO_DEFAULT,
     jobs: ?[]const u8 = null,
     system: ?plan.System = null,
+    macos_sign: ?[]const u8 = null,
+    macos_notarize_profile: ?[]const u8 = null,
+    windows_sign_thumbprint: ?[]const u8 = null,
+    windows_timestamp_url: []const u8 = sign.DEFAULT_WINDOWS_TIMESTAMP_URL,
+
+    fn signing_for(options: Options, os: plan.Os) sign.Signing {
+        return sign.for_system(os, .{
+            .macos_identity = options.macos_sign,
+            .macos_notarize_profile = options.macos_notarize_profile,
+            .windows_thumbprint = options.windows_sign_thumbprint,
+            .windows_timestamp_url = options.windows_timestamp_url,
+        });
+    }
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -215,6 +244,28 @@ fn parse_args(args: []const []const u8, why: *[]const u8) error{Usage}!Options {
             .target => options.system = system_of(value) orelse
                 return usage(why, "--target takes OS-ARCH: macos, linux or windows; " ++
                     "aarch64 or x86_64"),
+            .@"macos-sign" => {
+                if (value.len == 0) return usage(why, "--macos-sign takes a non-empty identity");
+                options.macos_sign = value;
+            },
+            .@"macos-notarize-profile" => {
+                if (value.len == 0) {
+                    return usage(why, "--macos-notarize-profile takes a non-empty profile");
+                }
+                options.macos_notarize_profile = value;
+            },
+            .@"windows-sign-thumbprint" => {
+                if (!sign.valid_thumbprint(value)) {
+                    return usage(why, "--windows-sign-thumbprint takes a 40-hex SHA-1 thumbprint");
+                }
+                options.windows_sign_thumbprint = value;
+            },
+            .@"windows-timestamp-url" => {
+                if (!sign.valid_timestamp_url(value)) {
+                    return usage(why, "--windows-timestamp-url takes an http:// or https:// URL");
+                }
+                options.windows_timestamp_url = value;
+            },
         }
     }
     if (options.fff != null and options.no_fff) {
@@ -229,6 +280,13 @@ fn parse_args(args: []const []const u8, why: *[]const u8) error{Usage}!Options {
     if (options.all and (options.fff != null or options.no_fff)) {
         return usage(why, "--all makes both variants with the fff package of each system: " ++
             "no --fff or --no-fff");
+    }
+    if (options.macos_notarize_profile != null) {
+        const identity = options.macos_sign orelse
+            return usage(why, "--macos-notarize-profile requires --macos-sign");
+        if (sign.macos_mode(identity) == .ad_hoc) {
+            return usage(why, "--macos-notarize-profile requires a Developer ID, not ad-hoc '-'");
+        }
     }
     return options;
 }
@@ -391,7 +449,7 @@ fn package_system(
             }
             continue;
         }
-        make_folder(context, files, folder, archive, sums, report) catch |err| switch (err) {
+        make_folder(context, release, files, folder, archive, sums, report) catch |err| switch (err) {
             error.WriteFailed => |rest| return rest,
             error.Canceled => |rest| return rest,
             else => {
@@ -648,16 +706,35 @@ fn print_plan(
     try out.print("sums      {s} (the archive's sha256; the lines of other archives stay)\n", .{
         sums,
     });
+    switch (options.signing_for(release.system.os)) {
+        .none => {},
+        .macos => |cfg| {
+            try out.print("sign      macOS codesign ({t}: {s})\n", .{
+                sign.macos_mode(cfg.identity),
+                cfg.identity,
+            });
+            if (cfg.notarize_profile) |profile| {
+                try out.print("notarize  xcrun notarytool profile {s}\n", .{profile});
+            }
+        },
+        .windows => |cfg| {
+            try out.print("sign      Windows signtool SHA-1 {s} ({s})\n", .{
+                cfg.thumbprint,
+                cfg.timestamp_url,
+            });
+        },
+    }
     if (release.system.os == .linux) {
         try out.print("note      SQLite is built in from its public-domain amalgamation; " ++
             "it has no licence file\n", .{});
     }
 }
 
-/// Copies the files into a new folder, sums them, packs the folder and puts the archive's line
-/// in the shared sums file.
+/// Copies the files into a new folder, signs them when configured, sums them, packs the folder
+/// and puts the archive's line in the shared sums file.
 fn make_folder(
     context: Context,
+    release: plan.Release,
     files: []const Resolved,
     folder: []const u8,
     archive: []const u8,
@@ -673,16 +750,94 @@ fn make_folder(
         const dest = try std.fs.path.join(arena, &.{ folder, file.dest });
         try cwd.copyFile(file.path.?, cwd, dest, io, .{ .make_path = true, .replace = true });
     }
+    const signing = context.options.signing_for(release.system.os);
+    try sign_release_folder(context, signing, files, folder, report);
     const line = try pack(context.gpa, arena, io, folder, archive, sums);
+    if (signing == .macos) {
+        if (signing.macos.notarize_profile) |profile| {
+            const argv = try sign.macos_notarize_argv(arena, archive, profile);
+            try run_signing_cmd(context, argv, report);
+        }
+    }
     try report.out.print("release: {d} files in {s}\n", .{ files.len + 1, folder });
     try report.out.print("release: {s} and its sha256 in {s} ({s})\n", .{
         archive,
         sums,
         line[0..64],
     });
-    try report.out.print("note      the binaries are unsigned (docs/install.md)\n", .{});
+    switch (signing) {
+        .none => try report.out.print("note      the binaries are unsigned (docs/install.md)\n", .{}),
+        .macos => |cfg| try report.out.print("note      signed with macOS identity {s}\n", .{
+            cfg.identity,
+        }),
+        .windows => |cfg| try report.out.print(
+            "note      signed with Windows certificate {s}\n",
+            .{cfg.thumbprint},
+        ),
+    }
 }
 
+fn sign_release_folder(
+    context: Context,
+    signing: sign.Signing,
+    files: []const Resolved,
+    folder: []const u8,
+    report: *Report,
+) !void {
+    const arena = context.arena;
+    switch (signing) {
+        .none => return,
+        .macos => |cfg| {
+            // Sign dynamic libraries first, then executables (macOS inside-out order).
+            for (files) |file| {
+                const target = sign.macos_target_for_dest(file.dest) orelse continue;
+                if (target != .library) continue;
+                const dest = try std.fs.path.join(arena, &.{ folder, file.dest });
+                const argv = try sign.macos_codesign_argv(arena, cfg.identity, target, dest);
+                try run_signing_cmd(context, argv, report);
+            }
+            for (files) |file| {
+                const target = sign.macos_target_for_dest(file.dest) orelse continue;
+                if (target == .library) continue;
+                const dest = try std.fs.path.join(arena, &.{ folder, file.dest });
+                const argv = try sign.macos_codesign_argv(arena, cfg.identity, target, dest);
+                try run_signing_cmd(context, argv, report);
+            }
+        },
+        .windows => |cfg| {
+            for (files) |file| {
+                if (!sign.is_windows_signable(file.dest)) continue;
+                const dest = try std.fs.path.join(arena, &.{ folder, file.dest });
+                const argv = try sign.windows_signtool_argv(arena, cfg, dest);
+                try run_signing_cmd(context, argv, report);
+            }
+        },
+    }
+}
+
+fn run_signing_cmd(
+    context: Context,
+    argv: []const []const u8,
+    report: *Report,
+) !void {
+    const result = try std.process.run(context.gpa, context.io, .{
+        .argv = argv,
+        .stdout_limit = .limited(OUTPUT_BYTES_MAX),
+        .stderr_limit = .limited(OUTPUT_BYTES_MAX),
+    });
+    defer context.gpa.free(result.stdout);
+    defer context.gpa.free(result.stderr);
+    const ok = switch (result.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        if (result.stderr.len > 0) {
+            try report.out.print("{s}\n", .{result.stderr});
+        }
+        return error.SigningFailed;
+    }
+}
 /// Writes FOLDER/SHA256SUMS with the sha256 of every other file of the folder, packs the folder
 /// into ARCHIVE, then puts the archive's line in SUMS; returns that line.
 fn pack(
@@ -998,10 +1153,34 @@ test "release: the arguments, and the pairs that exclude each other" {
     try testing.expectError(error.Usage, parse_args(&.{ "--all", "--no-fff" }, &why));
     try testing.expectError(error.Usage, parse_args(&.{"--version"}, &why));
     try testing.expectEqualStrings("an option needs a value", why);
+    try testing.expectError(error.Usage, parse_args(&.{
+        "--macos-notarize-profile", "prof",
+    }, &why));
+    try testing.expectError(error.Usage, parse_args(&.{
+        "--macos-sign", "-", "--macos-notarize-profile", "prof",
+    }, &why));
+    try testing.expectError(error.Usage, parse_args(&.{
+        "--windows-sign-thumbprint", "not-hex",
+    }, &why));
+    const signed_opts = try parse_args(&.{
+        "--macos-sign",
+        "Developer ID Application: Example",
+        "--macos-notarize-profile",
+        "ymir-notary",
+        "--windows-sign-thumbprint",
+        "0123456789abcdef0123456789abcdef01234567",
+    }, &why);
+    try testing.expect(signed_opts.signing_for(.macos) == .macos);
+    try testing.expect(signed_opts.signing_for(.windows) == .windows);
+    try testing.expect(signed_opts.signing_for(.linux) == .none);
     try testing.expectEqualStrings(
         "tree-sitter-lua",
         licence_name("licenses/tree-sitter-lua-LICENSE.md"),
     );
+}
+
+test {
+    _ = sign;
 }
 
 // no reference test: release packaging is not in the reference app

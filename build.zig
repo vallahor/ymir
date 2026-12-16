@@ -825,7 +825,14 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
     const jobs = b.option(u16, "release_jobs", "Release: -jN for the nested zig build");
     const debug = b.option(bool, "release_debug", "Release: build Debug, a check of the " ++
         "release steps, never a release") orelse false;
-
+    const macos_sign = b.option([]const u8, "release_macos_sign", "Release: macOS codesign " ++
+        "identity (Developer ID Application, Apple Development, or '-')");
+    const macos_notarize = b.option([]const u8, "release_macos_notarize_profile", "Release: " ++
+        "xcrun notarytool keychain profile for macOS archives");
+    const windows_sign = b.option([]const u8, "release_windows_sign_thumbprint", "Release: " ++
+        "Windows Authenticode certificate SHA-1 thumbprint");
+    const windows_ts = b.option([]const u8, "release_windows_timestamp_url", "Release: " ++
+        "Windows Authenticode RFC 3161 timestamp server URL");
     const zip_pack_module = b.addModule("zip_pack", .{
         .root_source_file = b.path("server/src/zip_pack.zig"),
         .target = b.graph.host,
@@ -883,6 +890,10 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
         if (debug) run.addArg("--debug");
         if (out) |path| run.addArgs(&.{ "--out", path });
         if (jobs) |count| run.addArgs(&.{ "--jobs", b.fmt("{d}", .{count}) });
+        if (macos_sign) |id| run.addArgs(&.{ "--macos-sign", id });
+        if (macos_notarize) |prof| run.addArgs(&.{ "--macos-notarize-profile", prof });
+        if (windows_sign) |sha1| run.addArgs(&.{ "--windows-sign-thumbprint", sha1 });
+        if (windows_ts) |url| run.addArgs(&.{ "--windows-timestamp-url", url });
         b.step(@tagName(kind), description).dependOn(&run.step);
     }
 }
@@ -1864,7 +1875,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .sdl = sdl_host,
     }, sdl_host, stb, shared_ui.clay_license);
     b.getInstallStep().dependOn(gui_step);
-
+    add_macos_app(b, opt, exe);
     const idle = b.addRunArtifact(b.addExecutable(.{
         .name = "gui_idle",
         .root_module = gui_tool_module(b, .gui_idle, host_shared.safe_root),
@@ -2002,6 +2013,126 @@ fn install_gui(
     return exe;
 }
 
+/// `zig build macos_app` (optional `-Dmacos_sign=<identity>`): assembles `zig-out/Ymir.app`
+/// with Info.plist, ymir-gui, ymir-server, and libfff_c.dylib inside Contents/MacOS so macOS
+/// assigns Ymir its own bundle identity rather than inheriting the launching terminal's container.
+fn add_macos_app(b: *std.Build, opt: UiOptions, gui_exe: *std.Build.Step.Compile) void {
+    const macos_app = b.step(
+        "macos_app",
+        "Assemble zig-out/Ymir.app bundle (macOS; optional -Dmacos_sign=ID)",
+    );
+    const macos_sign = b.option(
+        []const u8,
+        "macos_sign",
+        "macOS: codesign identity for zig build macos_app (Apple Development, Developer ID, or '-')",
+    );
+    if (opt.target.result.os.tag != .macos or b.graph.host.result.os.tag != .macos) {
+        macos_app.dependOn(&b.addFail("macos_app requires a macOS host and target").step);
+        return;
+    }
+
+    const app_contents: std.Build.InstallDir = .{ .custom = "Ymir.app/Contents" };
+    const app_macos: std.Build.InstallDir = .{ .custom = "Ymir.app/Contents/MacOS" };
+
+    const plist = b.addInstallFileWithDir(b.path("ui/gui/Info.plist"), app_contents, "Info.plist");
+    const app_gui = b.addInstallArtifact(gui_exe, .{
+        .dest_dir = .{ .override = app_macos },
+    });
+    const app_server = b.addInstallArtifact(opt.server_exe, .{
+        .dest_dir = .{ .override = app_macos },
+    });
+
+    const fff_pkg: ?[]const u8 = switch (opt.target.result.cpu.arch) {
+        .aarch64 => "fff_darwin_arm64",
+        .x86_64 => "fff_darwin_x64",
+        else => null,
+    };
+    var app_fff_step: ?*std.Build.Step = null;
+    if (fff_pkg) |pkg_name| {
+        if (b.lazyDependency(pkg_name, .{})) |fff_dep| {
+            const app_fff = b.addInstallFileWithDir(
+                fff_dep.path("libfff_c.dylib"),
+                app_macos,
+                "libfff_c.dylib",
+            );
+            app_fff_step = &app_fff.step;
+        }
+    }
+
+    const stage_deps = [_]?*std.Build.Step{
+        &plist.step,
+        &app_gui.step,
+        &app_server.step,
+        app_fff_step,
+    };
+    const identity = macos_sign orelse {
+        for (stage_deps) |maybe_dep| {
+            if (maybe_dep) |dep| macos_app.dependOn(dep);
+        }
+        return;
+    };
+    const is_ad_hoc = std.mem.eql(u8, identity, "-");
+    var first_sign: ?*std.Build.Step = null;
+    var prev: ?*std.Build.Step = null;
+
+    if (app_fff_step != null) {
+        prev = add_macos_codesign(
+            b,
+            identity,
+            is_ad_hoc,
+            null,
+            "Ymir.app/Contents/MacOS/libfff_c.dylib",
+            prev,
+        );
+        first_sign = prev;
+    }
+    prev = add_macos_codesign(
+        b,
+        identity,
+        is_ad_hoc,
+        "packaging/macos/server.entitlements",
+        "Ymir.app/Contents/MacOS/ymir-server",
+        prev,
+    );
+    if (first_sign == null) first_sign = prev;
+    prev = add_macos_codesign(
+        b,
+        identity,
+        is_ad_hoc,
+        "packaging/macos/gui.entitlements",
+        "Ymir.app/Contents/MacOS/ymir-gui",
+        prev,
+    );
+    prev = add_macos_codesign(
+        b,
+        identity,
+        is_ad_hoc,
+        "packaging/macos/gui.entitlements",
+        "Ymir.app",
+        prev,
+    );
+    for (stage_deps) |maybe_dep| {
+        if (maybe_dep) |dep| first_sign.?.dependOn(dep);
+    }
+    macos_app.dependOn(prev.?);
+}
+
+fn add_macos_codesign(
+    b: *std.Build,
+    identity: []const u8,
+    is_ad_hoc: bool,
+    entitlements: ?[]const u8,
+    install_sub_path: []const u8,
+    dep: ?*std.Build.Step,
+) *std.Build.Step {
+    const cmd = b.addSystemCommand(&.{ "/usr/bin/codesign", "--force", "--sign", identity });
+    if (!is_ad_hoc) cmd.addArgs(&.{ "--options", "runtime", "--timestamp" });
+    if (entitlements) |path| cmd.addArgs(&.{ "--entitlements", path });
+    cmd.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = install_sub_path } });
+    if (dep) |d| cmd.step.dependOn(d);
+    cmd.has_side_effects = true;
+    return &cmd.step;
+}
 fn settings_store(
     b: *std.Build,
     target: std.Build.ResolvedTarget,

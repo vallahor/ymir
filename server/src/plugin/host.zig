@@ -60,7 +60,7 @@ pub const Fingerprint = Package.Fingerprint;
 /// The most native instances a host makes: a library may have run code when it loaded, so
 /// it is never unloaded, and a reload of the same content uses its instance again.
 const NATIVE_PINS_MAX: u32 = 16;
-const SnapshotName = Package.SnapshotName;
+const CacheKey = Package.CacheKey;
 
 /// The native instance of one package id and fingerprint, or the memory that its library
 /// loaded and then failed.
@@ -68,8 +68,8 @@ const Pin = struct {
     id: [manifest_module.ID_BYTES_MAX]u8,
     id_len: u8,
     fingerprint: Fingerprint,
-    /// The folder of the private copy the library loaded from; removed with the host.
-    snapshot: SnapshotName,
+    /// Content-addressed key under `<state>/plugin-cache/<key>/` the library loaded from.
+    cache_key: CacheKey,
     state: union(enum) { ready: NativePlugin, failed },
 
     fn id_text(pin: *const Pin) []const u8 {
@@ -252,14 +252,11 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Allocator.Error!Host {
 
 pub fn deinit(host: *Host) void {
     unload(host.gpa, host.io, host.active);
-    const state_path = std.fs.path.dirname(host.plugins_dir);
     for (host.pins[0..host.pin_count]) |*pin| {
         switch (pin.state) {
             .ready => |*native| native.deinit(),
             .failed => {},
         }
-        // The library is closed: its private copy goes.
-        if (state_path) |dir| Package.remove_snapshot(host.io, dir, &pin.snapshot);
     }
     host.registry.deinit();
     host.gpa.free(host.root);
@@ -848,7 +845,7 @@ fn load_native(
     assert(trust.runtime == .native);
     package.arena = .init(host.gpa);
     errdefer package.arena.deinit();
-    package.snapshot = null;
+    package.cache = null;
     const arena = package.arena.allocator();
     const read = switch (try Package.admit(arena, scratch, host.io, dir, root, .install)) {
         .admitted => |admitted| admitted,
@@ -917,7 +914,7 @@ fn make_pin(
     slot.fingerprint = trust.fingerprint;
     const state_path = std.fs.path.dirname(host.plugins_dir) orelse
         return error.NativeSnapshotCreate;
-    var snapshot: ?SnapshotName = null;
+    var cache_entry: ?Package.CacheEntry = null;
     var refused: NativePlugin.Diagnostics = .{};
     var native: NativePlugin = undefined;
     Package.load_native_snapshot(
@@ -930,7 +927,7 @@ fn make_pin(
         entry,
         bytes,
         config,
-        &snapshot,
+        &cache_entry,
         &refused,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -945,14 +942,14 @@ fn make_pin(
             return open_err;
         },
         else => |failure| {
-            slot.snapshot = snapshot.?;
+            slot.cache_key = cache_entry.?.key;
             slot.state = .failed;
             host.pin_count += 1;
             if (diagnostics) |out| out.* = .{ .native = refused };
             return failure;
         },
     };
-    slot.snapshot = snapshot.?;
+    slot.cache_key = cache_entry.?.key;
     slot.state = .{ .ready = native };
     host.pin_count += 1;
     return host.pin_count - 1;
@@ -2447,15 +2444,21 @@ test "plugin host: a native library loads from a private copy of the hashed byte
     try host.set(arena, "hello-c", .enable, null);
     try host.reload(arena, null);
     try testing.expectEqual(1, host.pin_count);
-    const folder = try arena.print("state/{s}", .{&host.pins[0].snapshot});
+    const folder = try arena.print("state/{s}/{s}", .{
+        Package.CACHE_FOLDER,
+        &host.pins[0].cache_key,
+    });
     const folder_stat = try fixture.tmp.dir.statFile(io, folder, .{ .follow_symlinks = false });
     try testing.expectEqual(Io.File.Kind.directory, folder_stat.kind);
     try testing.expectEqual(0o700, folder_stat.permissions.toMode() & 0o777);
+    const cached_path = try arena.print("{s}/plugin.so", .{folder});
+    const file_stat = try fixture.tmp.dir.statFile(io, cached_path, .{ .follow_symlinks = false });
+    try testing.expectEqual(0o500, file_stat.permissions.toMode() & 0o777);
     const library = @import("test_options").hello_c;
     const expected = try Io.Dir.cwd().readFileAlloc(io, library, arena, .limited(FILE_BYTES_MAX));
     const copied = try fixture.tmp.dir.readFileAlloc(
         io,
-        try arena.print("{s}/plugin.so", .{folder}),
+        cached_path,
         arena,
         .limited(FILE_BYTES_MAX),
     );
@@ -2466,7 +2469,8 @@ test "plugin host: a native library loads from a private copy of the hashed byte
     try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", outcome.text);
     host_live = false;
     host.deinit();
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, folder, .{}));
+    // Content-addressed cache entry stays for reuse across restarts.
+    try fixture.tmp.dir.access(io, cached_path, .{});
 }
 
 test "plugin host: native instances limit: a seventeenth content needs a restart" {

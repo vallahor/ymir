@@ -772,7 +772,8 @@ test "plugin check: a native entry replaced between admission and load does not 
     const state_dir = std.fs.path.dirname(f.store_path) orelse return error.TestUnexpectedResult;
     const marker = try std.fs.path.join(f.arena(), &.{ f.base, "marker" });
     const config = try f.arena().print("{{\"marker\":\"{s}\"}}", .{marker});
-    var snapshot_folder: []const u8 = "";
+    var cache_folder: []const u8 = "";
+    var cache_file: []const u8 = "";
     {
         var package: Package = undefined;
         var diag: Package.Diagnostics = .{};
@@ -797,20 +798,48 @@ test "plugin check: a native entry replaced between admission and load does not 
         );
         try testing.expect(!outcome.is_error);
         try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", outcome.text);
-        try testing.expect(package.snapshot != null);
-        snapshot_folder = try f.arena().print("state/{s}", .{&package.snapshot.?.name});
+        try testing.expect(package.cache != null);
+        try testing.expectEqual(Package.CacheStatus.created, package.cache.?.status);
+        cache_folder = try f.arena().print(
+            "state/{s}/{s}",
+            .{ Package.CACHE_FOLDER, &package.cache.?.key },
+        );
+        cache_file = try f.arena().print("{s}/plugin.so", .{cache_folder});
         const snap_stat = try f.tmp.dir.statFile(
             testing.io,
-            snapshot_folder,
+            cache_folder,
             .{ .follow_symlinks = false },
         );
         try testing.expectEqual(std.Io.File.Kind.directory, snap_stat.kind);
         try testing.expectEqual(@as(u32, 0o700), snap_stat.permissions.toMode() & 0o777);
+        const file_stat = try f.tmp.dir.statFile(
+            testing.io,
+            cache_file,
+            .{ .follow_symlinks = false },
+        );
+        try testing.expectEqual(@as(u32, 0o500), file_stat.permissions.toMode() & 0o777);
     }
-    try testing.expectError(
-        error.FileNotFound,
-        f.tmp.dir.access(testing.io, snapshot_folder, .{}),
-    );
+    // The content-addressed cache entry persists across loads and is reused without rewriting.
+    try f.tmp.dir.access(testing.io, cache_file, .{});
+    {
+        var second: Package = undefined;
+        var diag: Package.Diagnostics = .{};
+        try second.load(
+            testing.allocator,
+            f.arena(),
+            testing.io,
+            pkg_dir,
+            f.pkg_path,
+            config,
+            null,
+            admitted.trust.?,
+            state_dir,
+            &diag,
+        );
+        defer second.deinit(testing.io);
+        try testing.expect(second.cache != null);
+        try testing.expectEqual(Package.CacheStatus.reused, second.cache.?.status);
+    }
 
     // In-place replacement of the entry after admission is refused before loading.
     try f.tmp.dir.writeFile(testing.io, .{

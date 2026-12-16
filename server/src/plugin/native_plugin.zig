@@ -57,14 +57,107 @@ pub const ApiError = error{
 pub const StartError = ApiError || error{CreateFailed};
 pub const LoadError = StartError || error{ LibraryOpen, EntryMissing };
 
+/// Classified OS reason a shared library failed to open.
+pub const OpenFailure = enum {
+    not_found,
+    permission_or_policy,
+    invalid_image,
+    missing_dependency,
+    other,
+};
+
+/// Platform-specific detail captured when `Library.open_detailed` fails.
+pub const OpenDetail = union(enum) {
+    none,
+    posix: struct {
+        failure: OpenFailure,
+        message: []const u8,
+    },
+    windows: struct {
+        failure: OpenFailure,
+        win32_code: u32,
+    },
+};
+
 /// The detail of a refused library.
 pub const Diagnostics = struct {
     path: []const u8 = "",
     /// The error name of a library that does not load.
     cause: []const u8 = "",
+    /// OS loader failure classification and detail (dlerror / Win32 GetLastError).
+    open_detail: OpenDetail = .none,
     /// The table size, the ABI or contract number, or the create result.
     number: i64 = 0,
 };
+
+const DLERROR_BYTES_MAX: usize = 512;
+
+/// Classifies a POSIX `dlerror()` message (macOS AMFI/XProtect/dyld, Linux ld.so/noexec/fapolicyd).
+pub fn classify_posix_dlerror(message: []const u8) OpenFailure {
+    const policy_markers = [_][]const u8{
+        "code signature",
+        "not valid for use in process",
+        "disallowed by system policy",
+        "library validation",
+        "Team ID",
+        "AMFI",
+        "quarantine",
+        "Operation not permitted",
+        "Permission denied",
+        "failed to map segment",
+        "cannot enable executable stack",
+    };
+    for (policy_markers) |marker| {
+        if (std.mem.find(u8, message, marker) != null) return .permission_or_policy;
+    }
+    const image_markers = [_][]const u8{
+        "incompatible architecture",
+        "wrong ELF class",
+        "invalid ELF header",
+        "not a mach-o",
+        "not a valid Mach-O",
+        "file too short",
+    };
+    for (image_markers) |marker| {
+        if (std.mem.find(u8, message, marker) != null) return .invalid_image;
+    }
+    const dep_markers = [_][]const u8{
+        "Library not loaded",
+        "dependent dylib",
+        "undefined symbol",
+        "cannot find symbol",
+    };
+    for (dep_markers) |marker| {
+        if (std.mem.find(u8, message, marker) != null) return .missing_dependency;
+    }
+    const missing_markers = [_][]const u8{
+        "no such file",
+        "No such file",
+        "file does not exist",
+        "cannot open shared object file",
+    };
+    for (missing_markers) |marker| {
+        if (std.mem.find(u8, message, marker) != null) return .not_found;
+    }
+    return .other;
+}
+
+/// Classifies a Win32 `GetLastError()` code from `LoadLibraryExW` (Defender, AppLocker, WDAC, etc.).
+pub fn classify_windows_error(code: u32) OpenFailure {
+    return switch (code) {
+        2, 3 => .not_found, // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+        5, // ERROR_ACCESS_DENIED
+        225, // ERROR_VIRUS_INFECTED
+        226, // ERROR_VIRUS_DELETED
+        577, // ERROR_INVALID_IMAGE_HASH (Code Integrity / WDAC)
+        1260, // ERROR_ACCESS_DISABLED_BY_POLICY (AppLocker / SRP)
+        1275, // ERROR_DRIVER_BLOCKED
+        => .permission_or_policy,
+        193, 216 => .invalid_image, // ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH
+        126, 127, 182 => .missing_dependency, // ERROR_MOD_NOT_FOUND, PROC_NOT_FOUND, ORDINAL
+        else => .other,
+    };
+}
 
 /// The refusal line of `err`, in `arena`.
 pub fn describe(
@@ -98,10 +191,17 @@ pub fn describe(
         error.NoInvoke => "the api table has no invoke function",
         error.NoDestroy => "the api table has no destroy function",
         error.CreateFailed => arena.print("create returned {d}", .{d.number}),
-        error.LibraryOpen => arena.print(
-            "{s}: the library does not load ({s})",
-            .{ d.path, d.cause },
-        ),
+        error.LibraryOpen => switch (d.open_detail) {
+            .none => arena.print("{s}: the library does not load ({s})", .{ d.path, d.cause }),
+            .posix => |p| arena.print(
+                "{s}: the library does not load ({t}: {s})",
+                .{ d.path, p.failure, p.message },
+            ),
+            .windows => |w| arena.print(
+                "{s}: the library does not load ({t}: win32 error {d})",
+                .{ d.path, w.failure, w.win32_code },
+            ),
+        },
         error.EntryMissing => arena.print("{s}: the library exports no " ++ ENTRY, .{d.path}),
     };
 }
@@ -187,12 +287,29 @@ pub const Library = if (builtin.os.tag == .windows) struct {
         name: [*:0]const u8,
     ) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn FreeLibrary(module: *anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 
     pub fn open(scratch: Allocator, path: []const u8) OpenError!@This() {
+        return open_detailed(scratch, path, null);
+    }
+
+    pub fn open_detailed(
+        scratch: Allocator,
+        path: []const u8,
+        detail: ?*OpenDetail,
+    ) OpenError!@This() {
+        if (detail) |out| out.* = .none;
         const full = try library_path_windows(scratch, path);
         const wide = try std.unicode.wtf8ToWtf16LeAllocZ(scratch, full);
         const flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        const handle = LoadLibraryExW(wide.ptr, null, flags) orelse return error.FileNotFound;
+        const handle = LoadLibraryExW(wide.ptr, null, flags) orelse {
+            const code = GetLastError();
+            if (detail) |out| out.* = .{ .windows = .{
+                .failure = classify_windows_error(code),
+                .win32_code = code,
+            } };
+            return error.FileNotFound;
+        };
         return .{ .handle = handle };
     }
 
@@ -211,14 +328,41 @@ pub const Library = if (builtin.os.tag == .windows) struct {
     /// until the process ends (docs/plugins.md, "Unload"). std.debug keeps the address ranges
     /// and unwind tables of the libraries it saw and does not see an unload, so a stack trace
     /// through a later library mapped at the same addresses reads the old tables and faults.
+    extern "c" fn dlerror() ?[*:0]const u8;
+
     pub fn open(scratch: Allocator, path: []const u8) std.DynLib.Error!@This() {
-        _ = scratch;
+        return open_detailed(scratch, path, null);
+    }
+
+    pub fn open_detailed(
+        scratch: Allocator,
+        path: []const u8,
+        detail: ?*OpenDetail,
+    ) std.DynLib.Error!@This() {
+        if (detail) |out| out.* = .none;
         if (!@hasField(@FieldType(std.DynLib, "inner"), "handle")) {
             return .{ .inner = try std.DynLib.open(path) };
         }
         const path_c = try std.posix.toPosixPath(path);
         const flags: std.c.RTLD = .{ .LAZY = true, .NODELETE = true };
-        const handle = std.c.dlopen(&path_c, flags) orelse return error.FileNotFound;
+        const handle = std.c.dlopen(&path_c, flags) orelse {
+            if (detail) |out| {
+                if (dlerror()) |raw| {
+                    const text = std.mem.span(raw);
+                    const bounded = text[0..@min(text.len, DLERROR_BYTES_MAX)];
+                    if (scratch.dupe(u8, bounded)) |owned| {
+                        out.* = .{ .posix = .{
+                            .failure = classify_posix_dlerror(owned),
+                            .message = owned,
+                        } };
+                    } else |err| std.log.debug(
+                        "plugins: dlerror copy skipped: {t}",
+                        .{err},
+                    );
+                }
+            }
+            return error.FileNotFound;
+        };
         return .{ .inner = .{ .inner = .{ .handle = handle } } };
     }
 
@@ -241,10 +385,15 @@ pub fn load(
     config: []const u8,
     diagnostics: ?*Diagnostics,
 ) (LoadError || Allocator.Error)!void {
-    var library = Library.open(scratch, path) catch |err| switch (err) {
+    var open_detail: OpenDetail = .none;
+    var library = Library.open_detailed(scratch, path, &open_detail) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |open_error| {
-            if (diagnostics) |out| out.* = .{ .path = path, .cause = @errorName(open_error) };
+            if (diagnostics) |out| out.* = .{
+                .path = path,
+                .cause = @errorName(open_error),
+                .open_detail = open_detail,
+            };
             return error.LibraryOpen;
         },
     };
@@ -572,10 +721,49 @@ test "native plugin: a library with no entry is refused" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var plugin: NativePlugin = undefined;
+    var diag: Diagnostics = .{};
     try testing.expectError(
         error.LibraryOpen,
-        plugin.load(testing.allocator, arena.allocator(), "/nonexistent/plugin.so", "{}", null),
+        plugin.load(testing.allocator, arena.allocator(), "/nonexistent/plugin.so", "{}", &diag),
     );
+    if (builtin.os.tag != .windows) {
+        try testing.expect(diag.open_detail == .posix);
+        try testing.expectEqual(OpenFailure.not_found, diag.open_detail.posix.failure);
+    }
+}
+
+test "native plugin: OS loader errors classify policy, image, dependency, and missing failures" {
+    try testing.expectEqual(
+        OpenFailure.permission_or_policy,
+        classify_posix_dlerror("dlopen(...): code signature in (...) not valid for use in process"),
+    );
+    try testing.expectEqual(
+        OpenFailure.permission_or_policy,
+        classify_posix_dlerror("libfoo.so: failed to map segment from shared object: Operation not permitted"),
+    );
+    try testing.expectEqual(
+        OpenFailure.invalid_image,
+        classify_posix_dlerror("mach-o file, but is an incompatible architecture (have 'x86_64', need 'arm64')"),
+    );
+    try testing.expectEqual(
+        OpenFailure.invalid_image,
+        classify_posix_dlerror("libfoo.so: wrong ELF class: ELFCLASS32"),
+    );
+    try testing.expectEqual(
+        OpenFailure.missing_dependency,
+        classify_posix_dlerror("Library not loaded: @rpath/libdep.dylib"),
+    );
+    try testing.expectEqual(
+        OpenFailure.not_found,
+        classify_posix_dlerror("libmissing.so: cannot open shared object file: No such file or directory"),
+    );
+    try testing.expectEqual(OpenFailure.not_found, classify_windows_error(2));
+    try testing.expectEqual(OpenFailure.permission_or_policy, classify_windows_error(5));
+    try testing.expectEqual(OpenFailure.permission_or_policy, classify_windows_error(225));
+    try testing.expectEqual(OpenFailure.permission_or_policy, classify_windows_error(577));
+    try testing.expectEqual(OpenFailure.permission_or_policy, classify_windows_error(1260));
+    try testing.expectEqual(OpenFailure.invalid_image, classify_windows_error(193));
+    try testing.expectEqual(OpenFailure.missing_dependency, classify_windows_error(126));
 }
 
 // no reference test: git grep -n -i "LoadLibrary" a0301b53d -- src (none; the reference
