@@ -825,17 +825,22 @@ fn lib_count_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const name = "count_by";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .count_by);
-    const selector = try selector_arg(ev, args, 1, .count_by, true);
-    const top_val = arg(args, 2);
+    const a1 = arg(args, 1);
+    const selector: Selector = if (a1.kind == .int or (a1.kind == .string and a1.n == 0))
+        .identity
+    else
+        try selector_arg(ev, args, 1, .count_by, true);
+    const top_idx: usize = if (a1.kind == .int) 1 else 2;
+    const top_val = arg(args, top_idx);
     const top: ?usize = switch (top_val.kind) {
         .nil => null,
         .int => blk: {
             if (top_val.u.i < 0) {
-                return usage_error(ev, args, 2, .count_by, "a non-negative integer");
+                return usage_error(ev, args, top_idx, .count_by, "a non-negative integer");
             }
             break :blk @intCast(top_val.u.i);
         },
-        else => return usage_error(ev, args, 2, .count_by, "a non-negative integer"),
+        else => return usage_error(ev, args, top_idx, .count_by, "a non-negative integer"),
     };
     var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
@@ -1849,6 +1854,7 @@ test "data helpers: count_by, take, sum, stats, first, index_by, values, and 1-a
         \\print(join(map(top, function(x) return x.key .. "=" .. x.count end), ","))
         \\local cb2 = count_by({"x", "y", "x"})
         \\print(join(map(cb2, function(x) return x.key .. ":" .. x.count end), ","))
+        \\print(count_by({"x", "y", "x"}, 1)[1].key .. ":" .. count_by({"x", "y", "x"}, "", 1)[1].count)
         \\print(join(map(take(rows, 2), "id"), ","))
         \\print(join(map(take(rows, 2, 3), "id"), ","))
         \\print(join(map(take(rows, -2), "id"), ","))
@@ -1865,6 +1871,7 @@ test "data helpers: count_by, take, sum, stats, first, index_by, values, and 1-a
     ,
         \\err=3,ok=1
         \\x:2,y:1
+        \\x:2
         \\a,b
         \\c,d
         \\d,e

@@ -469,7 +469,7 @@ const DIRECT_SHAPE =
     "path):\n" ++
     "  Filter+pick+first: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"}) | " ++
     "first(r, {name=\"main\"})\n" ++
-    "  Top-N/rank/slice: return count_by(filter(t, {is_error=true}), \"tool\", 15) | " ++
+    "  Top-N/rank/slice: return count_by(r, \"key\"|fn, 15) | count_by(xs, 15) | " ++
     "take(sort_by(r, \"lines\", \"desc\"), 15) | take(r, -10)\n" ++
     "  Sum/stats/lookup: sum(r, \"bytes\") | stats(r, \"cost\") | index_by(r, \"id\") | " ++
     "keys(tbl) | values(tbl)\n" ++
