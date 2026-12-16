@@ -577,7 +577,7 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "db?, sql?, schema?, path?") != null);
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
-        try testing.expect(std.mem.find(u8, desc, "[==[") != null);
+        try testing.expect(std.mem.find(u8, desc, "[=tag[") != null);
     }
     for ([_][]const u8{ direct_main, direct_sub, direct_orch }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "git{\"add\",\"-A\"}") != null);

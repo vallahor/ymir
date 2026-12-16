@@ -91,7 +91,8 @@ pub const codemode = struct {
         .multiline_string_open = "a multi-line string opens with two " ++
             "brackets and closes with the same level: [=[ ... ]=].",
         .invalid_long_string_delim = "a long string opens with [, the =s, " ++
-            "then [ again: [=[ ... ]=] (not [= ... ]=); its close has the same number of =s.",
+            "then [ again: [=[ ... ]=] or [=tag[ ... ]=tag] (not [= ... ]=); " ++
+            "its close matches the opener.",
         .join_alone = "a join alone is no statement: put the whole expression in the call, " ++
             "text(a .. b), or in a local, local s = a .. b.",
         .json_object_keys = "a table for JSON (json.encode, store, tool arguments) is a list " ++
@@ -262,6 +263,9 @@ pub const codemode = struct {
     pub const LONG_UNFINISHED_FMT =
         "line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: " ++
         "end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).";
+    pub const LONG_TAG_UNFINISHED_FMT =
+        "line {d} opens a [={s}[ long string that no ]={s}] closes, so the code ends inside " ++
+        "it: end its text with ]={s}] (if the text holds ]={s}], pick a distinct outer tag).";
     pub const SYNTAX_LUA_KEYWORD_KEY_FMT =
         "{s} is a Lua reserved keyword and cannot be an unquoted table key: " ++
         "quote it as [\"{s}\"]=....";

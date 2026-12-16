@@ -902,8 +902,8 @@ pub fn names_params(code: []const u8) bool {
                 }
             },
             '[' => {
-                if (long_bracket_level(code, i)) |level| {
-                    i = skip_long_bracket(code, i + level + 2, level);
+                if (Lexer.scan_long_open(code, i)) |open| {
+                    i = Lexer.skip_long_close(code, open) orelse code.len;
                 } else {
                     i += 1;
                 }
@@ -960,43 +960,12 @@ fn skip_short_string(code: []const u8, start: usize, quote: u8) usize {
 }
 
 fn skip_comment(code: []const u8, start: usize) usize {
-    if (start < code.len and code[start] == '[') {
-        if (long_bracket_level(code, start)) |level| {
-            return skip_long_bracket(code, start + level + 2, level);
-        }
+    if (Lexer.scan_long_open(code, start)) |open| {
+        return Lexer.skip_long_close(code, open) orelse code.len;
     }
     var i = start;
     while (i < code.len and code[i] != '\n' and code[i] != '\r') : (i += 1) {}
     return i;
-}
-
-/// Number of `=` in a Lua long bracket `[=*[` starting at `at`; null if not a long bracket.
-fn long_bracket_level(code: []const u8, at: usize) ?usize {
-    assert(at < code.len and code[at] == '[');
-    var i = at + 1;
-    while (i < code.len and code[i] == '=') : (i += 1) {}
-    if (i < code.len and code[i] == '[') return i - at - 1;
-    return null;
-}
-
-fn skip_long_bracket(code: []const u8, start: usize, level: usize) usize {
-    var i = start;
-    while (i < code.len) {
-        if (code[i] != ']') {
-            i += 1;
-            continue;
-        }
-        var j = i + 1;
-        while (j < code.len and code[j] == '=') : (j += 1) {}
-        if (j < code.len and code[j] == ']') {
-            if (j - i - 1 == level) return j + 1;
-            // The trailing `]` may itself open the real closing bracket (e.g. `]]=]`).
-            i = j;
-        } else {
-            i = j;
-        }
-    }
-    return code.len;
 }
 
 /// Starts literal reads up to the latest complete line, if this delta added one.
@@ -1360,6 +1329,8 @@ test "codemode stream: names_params ignores strings and comments and catches rea
         "-- params\nlocal x = 1",
         "--[[ multi\nparams\nline ]] local x = 1",
         "--[=[ nested ]] params ]=] local x = 1",
+        "local s = [=wf[nested [=[params]=] and [=inner[params]=inner]]=wf]",
+        "--[=doc[ tagged comment params ]=doc] local x = 1",
         "--[= short comment params\nlocal x = 1",
         "local my_params = params1 + 0params",
     }) |source| {
@@ -1371,8 +1342,10 @@ test "codemode stream: names_params ignores strings and comments and catches rea
         "local x = params.a",
         "local s = \"a\\\\\" .. params",
         "local s = [=[a ]]=] .. params.x",
+        "local s = [=wf[a ]=inner] ]=wf] .. params.x",
         "-- comment\nlocal x = params",
         "--[[ comment ]] return params.k",
+        "--[=doc[ comment ]=doc] return params.k",
         "--[=\nreturn params",
         "local s = \"unclosed\nreturn params",
     }) |source| {

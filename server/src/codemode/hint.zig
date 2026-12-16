@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const Lexer = @import("../lua/lexer.zig");
 const prompts = @import("../prompts/hints.zig").codemode;
 
 /// The helpers a hint names, in this order: the closest names and the full list of a name
@@ -840,17 +841,10 @@ pub fn lua_skip(code: []const u8, i: usize) usize {
     return i;
 }
 
-/// The index after the long bracket `[=*[ ... ]=*]` at `i`; `i` when none opens there.
+/// The index after the long bracket `[=*[ ... ]=*]` or `[=tag[ ... ]=tag]` at `i`; `i` when none.
 fn long_end(code: []const u8, i: usize) usize {
-    const open = long_open(code, i) orelse return i;
-    var at = open.body;
-    while (std.mem.findScalarPos(u8, code, at, ']')) |close| {
-        var k = close + 1;
-        while (k < code.len and code[k] == '=') k += 1;
-        if (k - close - 1 == open.level and k < code.len and code[k] == ']') return k + 1;
-        at = close + 1;
-    }
-    return code.len;
+    const open = Lexer.scan_long_open(code, i) orelse return i;
+    return Lexer.skip_long_close(code, open) orelse code.len;
 }
 
 pub const Open = struct { bracket: u8, at: usize, before: []const u8 };
@@ -983,25 +977,30 @@ fn long_open(s: []const u8, i: usize) ?LongOpen {
     return null;
 }
 
-pub const Unfinished = struct { open: usize, level: usize, body: usize, comment: bool };
+pub const Unfinished = struct {
+    open: usize,
+    delim: Lexer.LongDelim,
+    body: usize,
+    comment: bool,
+};
 
 /// The first long string or comment the code never closes, as Lua's lexer reads it.
 pub fn long_unfinished(arena: Allocator, s: []const u8) Allocator.Error!?Unfinished {
+    _ = arena;
     var i: usize = 0;
     while (i < s.len) {
         const ch = s[i];
         const is_comment = ch == '-' and i + 1 < s.len and s[i + 1] == '-';
         if (is_comment) i += 2;
-        if (long_open(s, i)) |open| {
+        if (Lexer.scan_long_open(s, i)) |open| {
             if (is_comment or ch == '[') {
-                const close = try arena.print("]{s}]", .{try equals(arena, open.level)});
-                const e = std.mem.findPos(u8, s, open.body, close) orelse return .{
+                const end = Lexer.skip_long_close(s, open) orelse return .{
                     .open = i,
-                    .level = open.level,
+                    .delim = open.delim,
                     .body = open.body,
                     .comment = is_comment,
                 };
-                i = e + close.len;
+                i = end;
                 continue;
             }
         }
@@ -1062,23 +1061,34 @@ pub fn long_slip(s: []const u8, body: usize, n: usize) ?Span {
 pub fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
     const open = try long_unfinished(arena, code) orelse return "";
     if (open.comment) return "";
-    const eq = try equals(arena, open.level);
-    if (long_slip(code, open.body, open.level)) |slip| {
-        return arena.print(
-            prompts.LONG_SLIP_FMT,
-            .{
-                line_at(code, slip.start),
-                code[slip.start..slip.end],
-                eq,
-                line_at(code, open.open),
-                eq,
-            },
-        );
+    switch (open.delim) {
+        .level => |level| {
+            const eq = try equals(arena, level);
+            if (long_slip(code, open.body, level)) |slip| {
+                return arena.print(
+                    prompts.LONG_SLIP_FMT,
+                    .{
+                        line_at(code, slip.start),
+                        code[slip.start..slip.end],
+                        eq,
+                        line_at(code, open.open),
+                        eq,
+                    },
+                );
+            }
+            return arena.print(
+                prompts.LONG_UNFINISHED_FMT,
+                .{ line_at(code, open.open), eq, eq, eq, eq },
+            );
+        },
+        .tag => |tag| {
+            const name = tag.slice();
+            return arena.print(
+                prompts.LONG_TAG_UNFINISHED_FMT,
+                .{ line_at(code, open.open), name, name, name, name },
+            );
+        },
     }
-    return arena.print(
-        prompts.LONG_UNFINISHED_FMT,
-        .{ line_at(code, open.open), eq, eq, eq, eq },
-    );
 }
 
 /// The files a script's shell commands write their output to (> f, >> f, &> f), quoted and
@@ -1452,8 +1462,8 @@ test "codemode hint: an invalid long string delimiter" {
         "x = [= a ]=",
         "[string \"codemode\"]:1: invalid long string delimiter near '[='",
         &.{},
-        "a long string opens with [, the =s, then [ again: [=[ ... ]=] (not [= ... ]=); its " ++
-            "close has the same number of =s.",
+        "a long string opens with [, the =s, then [ again: [=[ ... ]=] or [=tag[ ... ]=tag] " ++
+            "(not [= ... ]=); its close matches the opener.",
     );
 }
 
@@ -3063,4 +3073,22 @@ test "codemode hint: non-table helper indexing and planner db queries give targe
         h_db,
         "query{from=\"backlog\"|\"requests\"|\"lessons\"}",
     ) != null);
+}
+
+test "codemode hint: lua_skip and long_hint handle tagged raw strings" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const s = "local x = [=wf[ { ( [=[ ]=] ]=wf]\nlocal y = 1";
+    try testing.expectEqual(@as(usize, 33), lua_skip(s, 10));
+
+    const h = try hint(
+        arena,
+        "local s = [=wf[hello\nreturn s",
+        "[string \"codemode\"]:1: unfinished long string (starting at line 1) near <eof>",
+    );
+    try testing.expect(
+        std.mem.find(u8, h, "opens a [=wf[ long string that no ]=wf] closes") != null,
+    );
 }

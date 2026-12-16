@@ -91,8 +91,12 @@ pub fn long_closers(gpa: Allocator, arena: Allocator, code: []const u8) Allocato
         const s = at.source;
         const open = try hint.long_unfinished(scratch, s) orelse continue;
         if (open.comment) continue;
-        const slip = hint.long_slip(s, open.body, open.level) orelse continue;
-        const eq = try hint.equals(scratch, open.level);
+        const level = switch (open.delim) {
+            .level => |n| n,
+            .tag => continue,
+        };
+        const slip = hint.long_slip(s, open.body, level) orelse continue;
+        const eq = try hint.equals(scratch, level);
         const closer = try scratch.print("]{s}]", .{eq});
         var ends: [2]usize = .{ slip.end, 0 };
         var count: usize = 1;
@@ -216,8 +220,8 @@ fn last_long_string_before(
         } else if (t.kind == .string and t.start + 3 < src.len and
             src[t.start] == '[' and src[t.start + 1] == '=')
         {
-            if (nested_long == null) {
-                if (long_level(src, t.start)) |lvl| {
+            if (long_level(src, t.start)) |lvl| {
+                if (nested_long == null) {
                     const dlen = lvl + 2;
                     if (t.end >= t.start + 2 * dlen and t.end <= src.len) {
                         const op = src[t.start .. t.start + dlen];
@@ -225,8 +229,8 @@ fn last_long_string_before(
                         if (std.mem.find(u8, body, op) != null) nested_long = t;
                     }
                 }
+                last_long = t;
             }
-            last_long = t;
         }
     }
     return nested_long orelse last_long;

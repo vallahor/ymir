@@ -160,6 +160,79 @@ inline fn is_class(c: i32, class: u8) bool {
 
 const EOZ: i32 = -1;
 
+pub const LONG_TAG_LEN_MAX: usize = 32;
+
+pub const LongTag = struct {
+    buf: [LONG_TAG_LEN_MAX]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const LongTag) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+pub const LongDelim = union(enum) {
+    level: u32,
+    tag: LongTag,
+};
+
+pub const LongOpen = struct {
+    delim: LongDelim,
+    body: usize,
+};
+
+/// Scans a Lua long bracket opener (`[=*[` or tagged `[=<ident>[`) at `i`; null if none opens.
+pub fn scan_long_open(s: []const u8, i: usize) ?LongOpen {
+    if (i >= s.len or s[i] != '[') return null;
+    var j = i + 1;
+    while (j < s.len and s[j] == '=') j += 1;
+    if (j < s.len and s[j] == '[') {
+        return .{ .delim = .{ .level = @intCast(j - i - 1) }, .body = j + 1 };
+    }
+    if (j == i + 2 and j < s.len and (CHAR_CLASS[s[j]] & CC_ALPHA) != 0) {
+        var tag: LongTag = .{};
+        while (j < s.len and (CHAR_CLASS[s[j]] & CC_ALNUM) != 0 and tag.len < LONG_TAG_LEN_MAX) {
+            tag.buf[tag.len] = s[j];
+            tag.len += 1;
+            j += 1;
+        }
+        if (j < s.len and s[j] == '[') {
+            return .{ .delim = .{ .tag = tag }, .body = j + 1 };
+        }
+    }
+    return null;
+}
+
+/// Index right after the matching closer (`]=*]` or `]=<tag>]`) for `open`, or null if unclosed.
+pub fn skip_long_close(s: []const u8, open: LongOpen) ?usize {
+    assert(open.body <= s.len);
+    var at = open.body;
+    switch (open.delim) {
+        .level => |level| {
+            while (std.mem.findScalarPos(u8, s, at, ']')) |close| {
+                var k = close + 1;
+                while (k < s.len and s[k] == '=') k += 1;
+                if (k - close - 1 == level and k < s.len and s[k] == ']') return k + 1;
+                at = close + 1;
+            }
+            return null;
+        },
+        .tag => |tag| {
+            const t = tag.slice();
+            while (std.mem.findScalarPos(u8, s, at, ']')) |close| {
+                const end = close + 2 + t.len;
+                if (end < s.len and s[close + 1] == '=' and
+                    std.mem.eql(u8, s[close + 2 .. end], t) and s[end] == ']')
+                {
+                    return end + 1;
+                }
+                at = close + 1;
+            }
+            return null;
+        },
+    }
+}
+
 /// Reserved words by length, then by text.
 pub fn keyword(s: []const u8) Tk {
     const eql = std.mem.eql;
@@ -273,19 +346,68 @@ fn inc_line(lx: *Lexer) void {
     lx.line += 1;
 }
 
-/// llex.c skip_sep: at '[' or ']'; 2 + the level for a full bracket, 1 for a lone bracket,
-/// 0 for '[=' without a second '['.
-fn skip_sep(lx: *Lexer) u32 {
-    const s = lx.cur();
-    assert(s == '[' or s == ']');
+const OpenBracket = union(enum) {
+    delim: LongDelim,
+    lone,
+    invalid,
+};
+
+/// Scans `[=*[` or tagged `[=<ident>[` at '['. Restores `pos` after '=' when a tag lacks '['
+/// so invalid delimiter diagnostics keep the exact `[=` span.
+fn skip_long_open(lx: *Lexer) OpenBracket {
+    assert(lx.cur() == '[');
     lx.pos += 1;
     var count: u32 = 0;
     while (lx.cur() == '=') {
         lx.pos += 1;
         count += 1;
     }
-    if (lx.cur() == s) return count + 2;
+    if (lx.cur() == '[') return .{ .delim = .{ .level = count } };
+    if (count == 0) return .lone;
+    if (count == 1 and is_class(lx.cur(), CC_ALPHA)) {
+        const saved = lx.pos;
+        var tag: LongTag = .{};
+        while (is_class(lx.cur(), CC_ALNUM) and tag.len < LONG_TAG_LEN_MAX) {
+            tag.buf[tag.len] = @intCast(lx.cur());
+            tag.len += 1;
+            lx.pos += 1;
+        }
+        if (lx.cur() == '[') return .{ .delim = .{ .tag = tag } };
+        lx.pos = saved;
+    }
+    return .invalid;
+}
+
+/// llex.c skip_sep at ']': 2 + the level for a full closer, 1 for a lone ']', 0 for ']='.
+fn skip_close_sep(lx: *Lexer) u32 {
+    assert(lx.cur() == ']');
+    lx.pos += 1;
+    var count: u32 = 0;
+    while (lx.cur() == '=') {
+        lx.pos += 1;
+        count += 1;
+    }
+    if (lx.cur() == ']') return count + 2;
     return if (count == 0) 1 else 0;
+}
+
+/// Matches the closing delimiter at ']'. Always advances `pos` by at least 1 and never consumes
+/// a mismatched ']', newline, or EOZ so the caller still sees them on the next iteration.
+fn match_long_close(lx: *Lexer, delim: LongDelim) bool {
+    assert(lx.cur() == ']');
+    switch (delim) {
+        .level => |level| return lx.skip_close_sep() == level + 2,
+        .tag => |tag| {
+            lx.pos += 1;
+            if (lx.cur() != '=') return false;
+            lx.pos += 1;
+            for (tag.slice()) |b| {
+                if (lx.cur() != b) return false;
+                lx.pos += 1;
+            }
+            return lx.cur() == ']';
+        },
+    }
 }
 
 /// The next token (llex.c llex).
@@ -317,10 +439,12 @@ pub fn scan(lx: *Lexer) Fail!Token {
                 } else {
                     lx.pos += 1;
                     if (lx.cur() == '[') {
-                        const sep = lx.skip_sep();
-                        if (sep >= 2) {
-                            try lx.read_long_string(&t, sep, false);
-                            continue;
+                        switch (lx.skip_long_open()) {
+                            .delim => |delim| {
+                                try lx.read_long_string(&t, delim, false);
+                                continue;
+                            },
+                            .lone, .invalid => {},
                         }
                     }
                     while (lx.pos < src.len and src[lx.pos] != '\n' and src[lx.pos] != '\r') {
@@ -330,18 +454,19 @@ pub fn scan(lx: *Lexer) Fail!Token {
                 }
             },
             '[' => {
-                const sep = lx.skip_sep();
-                if (sep >= 2) {
-                    try lx.read_long_string(&t, sep, true);
-                    t.kind = .string;
-                } else if (sep == 0) {
-                    return lx.fail(
-                        .syntax,
-                        "invalid long string delimiter",
-                        try lx.quote(lx.src[t.start..lx.pos]),
-                    );
-                } else {
-                    t.kind = ch('[');
+                switch (lx.skip_long_open()) {
+                    .delim => |delim| {
+                        try lx.read_long_string(&t, delim, true);
+                        t.kind = .string;
+                    },
+                    .invalid => {
+                        return lx.fail(
+                            .syntax,
+                            "invalid long string delimiter",
+                            try lx.quote(lx.src[t.start..lx.pos]),
+                        );
+                    },
+                    .lone => t.kind = ch('['),
                 }
             },
             '=' => t.kind = lx.two(ch('='), '=', .eq),
@@ -488,9 +613,9 @@ fn read_numeral(lx: *Lexer, t: *Token) Fail!void {
     return lx.fail(.syntax, "malformed number", try lx.quote(text));
 }
 
-/// llex.c read_long_string after skip_sep returned sep (>= 2) at the second '['.
-fn read_long_string(lx: *Lexer, t: *Token, sep: u32, is_string: bool) Fail!void {
-    assert(sep >= 2);
+/// llex.c read_long_string after skip_long_open stopped at the second '['.
+fn read_long_string(lx: *Lexer, t: *Token, delim: LongDelim, is_string: bool) Fail!void {
+    assert(lx.cur() == '[');
     const line = lx.line;
     lx.pos += 1;
     if (is_newline(lx.cur())) lx.inc_line();
@@ -510,7 +635,7 @@ fn read_long_string(lx: *Lexer, t: *Token, sep: u32, is_string: bool) Fail!void 
             },
             ']' => {
                 const last = lx.pos;
-                if (lx.skip_sep() == sep) {
+                if (lx.match_long_close(delim)) {
                     lx.pos += 1;
                     if (is_string) {
                         if (has_cr) {

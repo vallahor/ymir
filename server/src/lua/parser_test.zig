@@ -626,3 +626,77 @@ fn fuzz_edit(random: std.Random, buffer: *[FUZZ_LEN_MAX]u8, len: usize) usize {
         },
     }
 }
+
+test "lexer: tagged raw strings and comments" {
+    const alloc = testing.allocator;
+    const cases = [_]struct { src: []const u8, expected: []const u8 }{
+        .{ .src = "return [=wf[hello]=wf]", .expected = "hello" },
+        .{ .src = "return [=wf[\nhello\n]=wf]", .expected = "hello\n" },
+        .{ .src = "return [=wf[\r\nline1\r\nline2]=wf]", .expected = "line1\nline2" },
+        .{
+            .src = "return [=outer[a [=[x]=] [==[y]==] [=inner[z]=inner] b]=outer]",
+            .expected = "a [=[x]=] [==[y]==] [=inner[z]=inner] b",
+        },
+        .{
+            .src = "return [=re[\\d+\\s+\\\\$]=re]",
+            .expected = "\\d+\\s+\\\\$",
+        },
+        .{
+            .src = "return [=lua[return a[b[1]]]=lua]",
+            .expected = "return a[b[1]]",
+        },
+        .{
+            .src = "return [=ab[x]=a]=ab]",
+            .expected = "x]=a",
+        },
+        .{
+            .src = "return [=ab[x]]=ab]",
+            .expected = "x]",
+        },
+        .{
+            .src = "return [=ab[x]=ab\n]=ab]",
+            .expected = "x]=ab\n",
+        },
+        .{
+            .src = "--[=c[ignored ]=other] ]=c]\nreturn [=a1_b2[ok]=a1_b2]",
+            .expected = "ok",
+        },
+    };
+    for (cases) |tc| {
+        var p: Parser = undefined;
+        p.init(alloc);
+        defer p.deinit();
+        try testing.expect(try p.parse(tc.src, .{}));
+        try testing.expectEqual(@as(usize, 2), p.ast.strs.items.len);
+        try testing.expectEqualStrings(tc.expected, p.ast.str_text(1));
+    }
+
+    const bad = [_]struct { src: []const u8, msg: []const u8 }{
+        .{
+            .src = "x = [=wf[unclosed ]=other]",
+            .msg = "[string \"codemode\"]:1: unfinished long string " ++
+                "(starting at line 1) near <eof>",
+        },
+        .{
+            .src = "--[=wf[unclosed comment",
+            .msg = "[string \"codemode\"]:1: unfinished long comment " ++
+                "(starting at line 1) near <eof>",
+        },
+        .{
+            .src = "x = [=123[bad]=123]",
+            .msg = "[string \"codemode\"]:1: invalid long string delimiter near '[='",
+        },
+        .{
+            .src = "x = [==tag[bad]==tag]",
+            .msg = "[string \"codemode\"]:1: invalid long string delimiter near '[=='",
+        },
+        .{
+            .src = "x = [=abcdefghijklmnopqrstuvwxyz0123456[too_long]" ++
+                "=abcdefghijklmnopqrstuvwxyz0123456]",
+            .msg = "[string \"codemode\"]:1: invalid long string delimiter near '[='",
+        },
+    };
+    for (bad) |tc| {
+        try expect_message(tc.src, tc.msg);
+    }
+}

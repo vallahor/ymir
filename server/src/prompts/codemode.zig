@@ -422,8 +422,9 @@ const LUA_LINE =
     "Lua: .. to join (never ++/+, never tostring()); non-nil text/tail/rows/paths/lines/items " ++
     "(no `or \"\"`/`or {}`). text(r) prints r and returns nil: never `.. text(r)`, join " ++
     "`.. r.text`. wait->str|nil,why; skill->str " ++
-    "(local m,why=wait{mail=true}). Raw [=[...]=] for multiline/code/regex " ++
-    "([==[...]==] if text has ]=]/[=[, [===[...]===] if it has ]==]; no [[...]] on ]]).";
+    "(local m,why=wait{mail=true}). Raw [=[...]=] or tagged [=tag[...]=tag] for " ++
+    "multiline/code/regex (100% raw, no \\ escapes; pick any distinct tag like " ++
+    "[=edit[ or [=wf[ to nest; avoid [[...]] on ]]).";
 /// The rules that both cores end with: discovery first, the result of a handled failure, and
 /// the forms that models got wrong most.
 const NOTES_LINE =

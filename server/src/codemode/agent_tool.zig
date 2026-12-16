@@ -117,8 +117,8 @@ pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"," ++
     "\"description\":\"Lua 5.4 code. Write regex, backslashes a" ++
     "nd multi-line text in long brackets: [=[usage\\\\.input]=" ++
-    "]. If text holds ]=] or [=[, use [==[...]==]; if it holds ]==]" ++
-    ", use [===[...]===] (avoid [[...]]" ++
+    "] or tagged [=tag[...]=tag] (100% raw; pick a distinct tag like " ++
+    "[=edit[ or [=wf[ to nest instead of counting =s; avoid [[...]]" ++
     " around ]]).\"}},\"required\":[\"code\"]}";
 
 /// The text of a call whose arguments are not `{code}` (with an optional `language` of "lua").
