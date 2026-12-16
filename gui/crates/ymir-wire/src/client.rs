@@ -77,6 +77,22 @@ enum Pending {
     },
     /// A reply with no state to read (`turn/interrupt`, `session/unsubscribe`).
     Ack(Method),
+    /// A call `Client::call` made for the state beside the client (`roster`), about `target`.
+    Extra {
+        method: Method,
+        target: String,
+    },
+}
+
+/// A reply or an event the client leaves to the state beside it (`roster::Roster`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Extra {
+    Reply {
+        method: Method,
+        target: String,
+        result: Result<Value, String>,
+    },
+    Event(crate::types::Event),
 }
 
 /// The lines one `fs/read` asks for.
@@ -185,6 +201,7 @@ pub struct Client<T: Transport> {
     catalog: Catalog,
     panels: Panels,
     stop: StopGuard,
+    extras: Vec<Extra>,
 }
 
 impl<T: Transport> Client<T> {
@@ -208,6 +225,7 @@ impl<T: Transport> Client<T> {
             catalog: Catalog::default(),
             panels: Panels::default(),
             stop: StopGuard::default(),
+            extras: Vec::new(),
         }
     }
 
@@ -279,6 +297,42 @@ impl<T: Transport> Client<T> {
             changed = true;
         }
         changed
+    }
+
+    /// Sends `method` for the state beside the client; its reply comes back from `take_extras`
+    /// with `target`, and is not kept in `error`.
+    pub fn call(
+        &mut self,
+        method: Method,
+        target: &str,
+        params: &impl Serialize,
+    ) -> Result<(), TransportError> {
+        if !self.ready {
+            return Err(TransportError::NotConnected);
+        }
+        let pending = Pending::Extra {
+            method,
+            target: target.to_owned(),
+        };
+        self.send(method, params, pending)
+    }
+
+    /// The replies of `call` and the `subagent.updated` events since the last take, in order.
+    pub fn take_extras(&mut self) -> Vec<Extra> {
+        std::mem::take(&mut self.extras)
+    }
+
+    /// Loads the session list of the project folder again.
+    pub fn reload_sessions(&mut self) {
+        let params = ProjectSessionsParams {
+            root: self.root.clone(),
+        };
+        self.request_or_note(Method::ProjectSessions, &params);
+    }
+
+    /// Makes `root` the project folder of the session list.
+    pub fn set_root(&mut self, root: &str) {
+        self.root = Some(root.to_owned());
     }
 
     /// A turn of the selected session runs.
@@ -754,6 +808,10 @@ impl<T: Transport> Client<T> {
             },
             Ok(Incoming::Event(event)) => {
                 let mut changed = self.sessions.apply(&event);
+                if event.kind == EventType::SubagentUpdated {
+                    self.extras.push(Extra::Event(event.clone()));
+                    changed = true;
+                }
                 if self.selected() == Some(event.session.as_str()) {
                     changed |= self.queue_event(event.kind, event.seq, &event.data);
                 } else if event.kind == EventType::TurnCompleted
@@ -835,6 +893,15 @@ impl<T: Transport> Client<T> {
     }
 
     fn reply(&mut self, pending: Pending, result: Result<Value, RpcError>) -> bool {
+        if let Pending::Extra { method, target } = pending {
+            let result = result.map_err(|error| error.message);
+            self.extras.push(Extra::Reply {
+                method,
+                target,
+                result,
+            });
+            return true;
+        }
         let value = match result {
             Ok(value) => value,
             Err(error) => {
@@ -982,7 +1049,7 @@ impl<T: Transport> Client<T> {
                 self.load_settings();
                 true
             }
-            Pending::Ack(_) => false,
+            Pending::Ack(_) | Pending::Extra { .. } => false,
         }
     }
 
@@ -1177,7 +1244,9 @@ fn pending_name(pending: &Pending) -> &'static str {
         Pending::Plugins => Method::PluginInspect.as_str(),
         Pending::Usage => Method::UsageSummary.as_str(),
         Pending::SettingWrite { .. } => Method::SettingsWrite.as_str(),
-        Pending::Queue { method, .. } | Pending::Ack(method) => method.as_str(),
+        Pending::Queue { method, .. } | Pending::Ack(method) | Pending::Extra { method, .. } => {
+            method.as_str()
+        }
     }
 }
 
