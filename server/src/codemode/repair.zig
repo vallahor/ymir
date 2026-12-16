@@ -26,11 +26,14 @@ pub fn escapes(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
         if (c == '-' and i + 1 < code.len and code[i + 1] == '-') {
             var end = std.mem.findScalarPos(u8, code, i, '\n') orelse code.len;
             if (i + 2 < code.len and code[i + 2] == '[') {
-                if (long_level(code, i + 2)) |level| end = long_end(code, i + 2, level);
+                if (Lexer.scan_long_open(code, i + 2)) |open| {
+                    end = Lexer.skip_long_close(code, open) orelse code.len;
+                }
             }
             i = end;
-        } else if (c == '[' and long_level(code, i) != null) {
-            i = long_end(code, i, long_level(code, i).?);
+        } else if (c == '[' and Lexer.scan_long_open(code, i) != null) {
+            const open = Lexer.scan_long_open(code, i).?;
+            i = Lexer.skip_long_close(code, open) orelse code.len;
         } else if (c == '\'' or c == '"') {
             i = try short_string(arena, code, i, &out, &copied);
         } else {
@@ -419,18 +422,6 @@ fn long_level(s: []const u8, i: usize) ?usize {
     return null;
 }
 
-/// The index after the `]=*]` of `level` from `from`, or the end of `s`.
-fn long_end(s: []const u8, from: usize, level: usize) usize {
-    var i = from;
-    while (i < s.len) : (i += 1) {
-        if (s[i] != ']') continue;
-        var j = i + 1;
-        while (j < s.len and s[j] == '=') j += 1;
-        if (j - i - 1 == level and j < s.len and s[j] == ']') return j + 1;
-    }
-    return s.len;
-}
-
 /// Repairs the short string that opens at `start` and gives the index after it.
 fn short_string(
     arena: Allocator,
@@ -767,4 +758,24 @@ test "codemode repair: long_strings repairs leaked unbalanced closer and unfinis
     try testing.expect(
         try long_strings(testing.allocator, arena, ambig, "syntax error near ']'") == null,
     );
+}
+
+test "repair escapes: leaves tagged raw strings and comments untouched" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tagged =
+        "local s = [=wf[\n" ++
+        "local a = \"line1\n" ++
+        "line2\"\n" ++
+        "local re = '\\d+\\s+'\n" ++
+        "]=wf]\n" ++
+        "--[=note[\n" ++
+        "\"unterminated\n" ++
+        "quote\"\n" ++
+        "]=note]\n" ++
+        "return s";
+    const out = try escapes(arena, tagged);
+    try testing.expectEqualStrings(tagged, out);
 }
