@@ -2,7 +2,7 @@
 //! the custom providers, a provider's models and the credential pool; and the first run's
 //! "Set up a provider" when no provider is set.
 
-use rune::{El, TextEdit, col, row, secret_input, text};
+use rune::{El, col, row, secret_input, text};
 use rune_kit::{Button, Kit, TextInput};
 use ymir_wire::Transport;
 use ymir_wire::admin::{SigninAction, SigninPhase, custom_params, key_text, no_provider};
@@ -149,19 +149,26 @@ fn key_form<T: Transport + 'static>(s: &State<T>, k: &Kit, env: &str) -> El {
         )
 }
 
-/// Sends the typed key; the field is emptied at once and the key is never kept elsewhere.
+/// Sends the typed key; the key is read only into the sent params, and the form closes when
+/// the host acknowledges it (`super::sync`).
 fn save_key<T: Transport>(s: &mut State<T>) {
     let Some(id) = s.pages.forms.key_for.clone() else {
         return;
     };
-    let secret = s.pages.forms.key.take_secret();
-    let key = secret.expose_secret(|text| text.trim().to_owned());
-    if key.is_empty() {
+    if s.pages
+        .forms
+        .key
+        .expose_secret(|text| text.trim().is_empty())
+    {
         s.pages.forms.provider_notice = Some("Type a key first".into());
         return;
     }
     s.pages.forms.provider_notice = None;
-    s.pages.forms.key_for = None;
+    let key = s
+        .pages
+        .forms
+        .key
+        .expose_secret(|text| text.trim().to_owned());
     s.client.set_provider_key(&id, Some(key));
 }
 
@@ -245,22 +252,19 @@ fn custom<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
 fn save_custom<T: Transport>(s: &mut State<T>) {
     let target = s.client.custom_target();
     let forms = &mut s.pages.forms;
-    let key = forms.custom_key.expose_secret(str::to_owned);
+    // The form is checked first; the key is read only into the sent params, and the form
+    // resets when the host acknowledges it (`super::sync`).
     match custom_params(
         target.session,
         target.root,
         &forms.custom_name.text,
         &forms.custom_url.text,
-        key,
+        String::new(),
         &forms.custom_models.text,
     ) {
-        Ok(params) => {
-            forms.custom_open = false;
-            forms.custom_name = TextEdit::new("");
-            forms.custom_url = TextEdit::new("");
-            forms.custom_models = TextEdit::new("");
-            forms.custom_key.clear();
+        Ok(mut params) => {
             forms.provider_notice = None;
+            params.key = forms.custom_key.expose_secret(str::to_owned);
             s.client.set_custom_provider(&params);
         }
         // The typed key stays in its masked field only.

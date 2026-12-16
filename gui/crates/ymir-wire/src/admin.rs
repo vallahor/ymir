@@ -810,8 +810,13 @@ pub enum Call {
     PolicyLog,
     ProviderKey,
     Signin,
-    Custom,
-    Models { provider: String },
+    /// `x-ymir/providers/custom`: an add, or a remove of a listed one.
+    Custom {
+        remove: bool,
+    },
+    Models {
+        provider: String,
+    },
     Pool,
     PriceOverride,
     PriceRefresh,
@@ -819,6 +824,25 @@ pub enum Call {
 }
 
 impl Call {
+    /// A read the pages gate on the methods the host serves: a host that does not serve it
+    /// gets a "not available" line, not an error.
+    pub fn is_gated_read(&self) -> bool {
+        matches!(self, Call::Limits | Call::Grammars | Call::PolicyLog)
+    }
+
+    /// A write a page form sends: its form waits for the outcome.
+    pub fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Call::ProviderKey
+                | Call::Signin
+                | Call::Custom { .. }
+                | Call::PriceOverride
+                | Call::PriceRefresh
+                | Call::GrammarsInstall
+        )
+    }
+
     pub fn method(&self) -> Method {
         match self {
             Call::Schema => Method::SettingsSchema,
@@ -827,7 +851,7 @@ impl Call {
             Call::PolicyLog => Method::SessionPolicyLog,
             Call::ProviderKey => Method::ProvidersKey,
             Call::Signin => Method::ProvidersSignin,
-            Call::Custom => Method::ProvidersCustom,
+            Call::Custom { .. } => Method::ProvidersCustom,
             Call::Models { .. } => Method::ProvidersModels,
             Call::Pool => Method::ProvidersPool,
             Call::PriceOverride => Method::UsagePriceOverride,
@@ -866,9 +890,18 @@ pub struct Admin {
     pub signin_url: Option<String>,
     /// The methods the host answered as not found or unsupported.
     pub unsupported: Vec<Method>,
+    /// The outcomes of the page writes, oldest first, until the pages take them.
+    pub outcomes: Vec<Outcome>,
     /// The `settings/write` calls the host acknowledged, oldest first, until the pages take
     /// them (`std::mem::take`).
     pub acked: Vec<Written>,
+}
+
+/// What the host did with a page write: a form closes on its ack and shows its refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Acked(Call),
+    Refused(Call, String),
 }
 
 /// A `settings/write` the host acknowledged.
@@ -939,7 +972,11 @@ impl Admin {
         if unserved && self.serves(method) {
             self.unsupported.push(method);
         }
-        unserved
+        if call.is_write() {
+            self.outcomes
+                .push(Outcome::Refused(call.clone(), error.message.clone()));
+        }
+        unserved && call.is_gated_read()
     }
 
     /// Takes the reply of `call`; a key, sign-in or custom provider reply gives the providers.
@@ -949,6 +986,9 @@ impl Admin {
         value: Value,
         providers: &mut Option<ProvidersResult>,
     ) -> Result<After, serde_json::Error> {
+        if call.is_write() {
+            self.outcomes.push(Outcome::Acked(call.clone()));
+        }
         match call {
             Call::Schema => {
                 let result: SettingsSchemaResult = serde_json::from_value(value)?;
@@ -960,7 +1000,9 @@ impl Admin {
                 let result: PolicyLogResult = serde_json::from_value(value)?;
                 self.policy_log = Some(result.events);
             }
-            Call::ProviderKey | Call::Custom => *providers = Some(serde_json::from_value(value)?),
+            Call::ProviderKey | Call::Custom { .. } => {
+                *providers = Some(serde_json::from_value(value)?)
+            }
             Call::Signin => {
                 let result: ProviderSigninResult = serde_json::from_value(value)?;
                 self.signin_url = result.url;
@@ -1060,6 +1102,14 @@ mod tests {
         .unwrap();
         assert!(admin.failed(&Call::Limits, &error));
         assert!(!admin.serves(Method::Usage));
+        assert!(
+            !admin.failed(&Call::PriceOverride, &error),
+            "a write keeps its error"
+        );
+        assert_eq!(
+            admin.outcomes,
+            vec![Outcome::Refused(Call::PriceOverride, "no reader".into())]
+        );
     }
 
     fn schema(key: &str) -> SettingSchema {

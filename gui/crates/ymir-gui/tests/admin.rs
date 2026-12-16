@@ -522,3 +522,110 @@ fn a_host_without_the_policy_log_says_so() {
     assert!(by_key(&tree, "policy-log-unsupported").is_some());
     assert_clean(&rt);
 }
+
+/// A regression: a custom provider form that fails its check sends nothing and keeps the
+/// typed key in its masked field only; a checked form sends the key and resets on the ack.
+#[test]
+fn a_custom_provider_reads_its_key_only_when_the_form_is_sent() {
+    const KEY: &str = "sk-custom-0123456789";
+    fn custom_host() -> State<FakeHost> {
+        let mut state = pages_host();
+        state.client.transport_mut().set_reply(
+            Method::ProvidersCustom,
+            json!({"providers": [], "custom": [], "signin": {}, "claude": {}, "message": ""}),
+        );
+        state
+    }
+    let mut rt = runtime(custom_host);
+    open_section(&mut rt, "providers");
+    click(&mut rt, "custom-open");
+    click(&mut rt, "custom-name");
+    type_text(&mut rt, "local");
+    click(&mut rt, "custom-url");
+    type_text(&mut rt, "ftp://bad");
+    click(&mut rt, "custom-key");
+    type_text(&mut rt, KEY);
+    click(&mut rt, "custom-save");
+    pump(&mut rt);
+    assert!(requests(&rt, Method::ProvidersCustom).is_empty());
+    let tree = rt.accessibility_json();
+    assert!(
+        !tree.to_string().contains(KEY),
+        "the typed key shows nowhere"
+    );
+    assert!(
+        rt.state
+            .pages
+            .forms
+            .custom_key
+            .expose_secret(|key| key == KEY),
+        "the key stays in its field"
+    );
+    click(&mut rt, "custom-url");
+    rt.state.pages.forms.custom_url = rune::TextEdit::new("http://localhost:8080/v1");
+    click(&mut rt, "custom-save");
+    let sent = requests(&rt, Method::ProvidersCustom);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["key"], json!(KEY));
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(
+        by_key(&tree, "custom-open").is_some(),
+        "the form resets on the ack"
+    );
+    assert!(!tree.to_string().contains(KEY));
+    assert_clean(&rt);
+}
+
+/// A regression: a key write the host does not serve shows its error on the providers page
+/// and keeps the form open; a refused price write shows on the usage page.
+#[test]
+fn a_refused_write_keeps_its_form_and_tells_why() {
+    fn refusing() -> State<FakeHost> {
+        let mut state = pages_host();
+        let host = state.client.transport_mut();
+        host.refuse_as(Method::ProvidersKey, "no env file", ErrorKind::Unsupported);
+        host.refuse_as(
+            Method::UsagePriceOverride,
+            "no price table",
+            ErrorKind::MethodNotFound,
+        );
+        state
+    }
+    let mut rt = runtime(refusing);
+    open_section(&mut rt, "providers");
+    click(&mut rt, "provider-key-openai");
+    click(&mut rt, "provider-key-input");
+    type_text(&mut rt, "sk-test-0123456789");
+    click(&mut rt, "provider-key-save");
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::ProvidersKey).len(), 1);
+    let tree = rt.accessibility_json();
+    assert!(
+        by_key(&tree, "provider-key-input").is_some(),
+        "the form stays open"
+    );
+    assert!(tree.to_string().contains("no env file"));
+    assert!(!tree.to_string().contains("sk-test-0123456789"));
+
+    let mut rt = runtime(refusing);
+    select_s1(&mut rt);
+    click(&mut rt, "t-usage");
+    pump(&mut rt);
+    for (key, text) in [
+        ("price-provider", "openai"),
+        ("price-model", "gpt-5"),
+        ("price-input", "1"),
+        ("price-output", "2"),
+    ] {
+        click(&mut rt, key);
+        type_text(&mut rt, text);
+    }
+    click(&mut rt, "price-set");
+    pump(&mut rt);
+    assert!(
+        by_key(&rt.accessibility_json(), "price-notice")
+            .is_some_and(|n| n.to_string().contains("no price table"))
+    );
+    assert_clean(&rt);
+}

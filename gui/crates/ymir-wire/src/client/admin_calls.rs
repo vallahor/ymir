@@ -87,7 +87,7 @@ impl<T: Transport> Client<T> {
 
     /// `x-ymir/providers/custom` of a form `crate::admin::custom_params` checked.
     pub fn set_custom_provider(&mut self, params: &ProviderCustomParams) {
-        self.admin_call(Call::Custom, params);
+        self.admin_call(Call::Custom { remove: false }, params);
     }
 
     pub fn remove_custom_provider(&mut self, name: &str) {
@@ -101,7 +101,7 @@ impl<T: Transport> Client<T> {
             remove: true,
             root,
         };
-        self.admin_call(Call::Custom, &params);
+        self.admin_call(Call::Custom { remove: true }, &params);
     }
 
     /// The parameters a custom provider form sends.

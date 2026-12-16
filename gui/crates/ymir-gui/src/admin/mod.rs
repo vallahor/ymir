@@ -11,7 +11,7 @@ pub mod usage;
 
 use rune::{SecretInput, TextEdit};
 use ymir_wire::Transport;
-use ymir_wire::admin::{RATES, is_security, write_notice};
+use ymir_wire::admin::{Call, Outcome, RATES, is_security, write_notice};
 use ymir_wire::types::{SettingKey, SettingValue};
 
 use crate::State;
@@ -74,6 +74,30 @@ pub fn sync<T: Transport>(s: &mut State<T>) {
     let acked = std::mem::take(&mut s.client.admin_mut().acked);
     if let Some(last) = acked.iter().rev().find(|w| is_security(w.key)) {
         s.pages.forms.sandbox_notice = Some(write_notice(last));
+    }
+    let outcomes = std::mem::take(&mut s.client.admin_mut().outcomes);
+    let forms = &mut s.pages.forms;
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Acked(Call::ProviderKey) => {
+                forms.key.clear();
+                forms.key_for = None;
+            }
+            Outcome::Acked(Call::Custom { remove: false }) => {
+                forms.custom_open = false;
+                forms.custom_name = TextEdit::new("");
+                forms.custom_url = TextEdit::new("");
+                forms.custom_models = TextEdit::new("");
+                forms.custom_key.clear();
+            }
+            Outcome::Refused(Call::ProviderKey | Call::Custom { .. } | Call::Signin, why) => {
+                forms.provider_notice = Some(why);
+            }
+            Outcome::Refused(Call::PriceOverride | Call::PriceRefresh, why) => {
+                forms.price_notice = Some(why);
+            }
+            Outcome::Acked(_) | Outcome::Refused(..) => {}
+        }
     }
     if !s.offline
         && s.client.ready()
