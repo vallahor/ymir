@@ -350,12 +350,17 @@ test "subagents pin: on another volume the pin is a copy (RAM disk)" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
-    const exe = try std.process.executablePathAlloc(io, gpa);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiny-bin", .data = "#!/bin/sh\nexit 0\n" });
+    var tiny_file = try tmp.dir.openFile(io, "tiny-bin", .{});
+    try tiny_file.setPermissions(io, .executable_file);
+    tiny_file.close(io);
+    const exe = try tmp.dir.realPathFileAlloc(io, "tiny-bin", gpa);
     defer gpa.free(exe);
     const source = try Io.Dir.cwd().statFile(io, exe, .{});
-    // Room for the binary twice, in 512-byte sectors.
-    var sectors_buffer: [64]u8 = undefined;
-    const sectors = try std.mem.print(&sectors_buffer, "ram://{d}", .{source.size / 256 + 16384});
+    // Small 2 MiB RAM disk (4096 * 512-byte sectors) avoids copying a 200+ MiB debug test binary.
+    const sectors = "ram://4096";
     const attach = std.process.run(
         gpa,
         io,
@@ -401,8 +406,9 @@ test "subagents pin: on another volume the pin is a copy (RAM disk)" {
     const stat = try Io.Dir.cwd().statFile(io, pinned, .{});
     try testing.expectEqual(source.size, stat.size);
     try testing.expectEqual(@as(File.NLink, 1), stat.nlink);
-    // The copy runs: the pinned test binary lists its tests.
-    const listed = try std.process.run(gpa, io, .{ .argv = &.{ pinned, "--help" } });
-    gpa.free(listed.stdout);
-    gpa.free(listed.stderr);
+    // The copy runs across volumes with executable permissions preserved.
+    const ran = try std.process.run(gpa, io, .{ .argv = &.{pinned} });
+    defer gpa.free(ran.stdout);
+    defer gpa.free(ran.stderr);
+    try testing.expect(ran.term.success());
 }

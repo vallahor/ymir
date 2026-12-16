@@ -94,7 +94,7 @@ fn report(
 
     var isolated = try safe_root.IsolatedRoot.create_private(arena, io);
     defer isolated.deinit(arena, io);
-    var extra_buf: [6]safe_root.EnvPair = undefined;
+    var extra_buf: [7]safe_root.EnvPair = undefined;
     var extra_len: usize = 0;
     for ([_][]const u8{
         "YMIR_FFF_LIB",
@@ -107,6 +107,12 @@ fn report(
             extra_len += 1;
         }
     }
+    const zig_cache = environ.get("ZIG_GLOBAL_CACHE_DIR") orelse blk: {
+        try Io.Dir.cwd().createDirPath(io, ".zig-cache/test-zig-global");
+        break :blk try Io.Dir.cwd().realPathFileAlloc(io, ".zig-cache/test-zig-global", arena);
+    };
+    extra_buf[extra_len] = .{ .name = "ZIG_GLOBAL_CACHE_DIR", .value = zig_cache };
+    extra_len += 1;
     extra_buf[extra_len] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
     extra_len += 1;
     extra_buf[extra_len] = .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" };
@@ -114,7 +120,6 @@ fn report(
     var env_cfg = isolated.env();
     if (environ.get("PATH")) |path| env_cfg.path = path;
     env_cfg.extra_env = extra_buf[0..extra_len];
-
     var timings: std.ArrayList(Timing) = .empty;
     var names: [BINARIES_MAX][]const u8 = undefined;
     var totals: [BINARIES_MAX]Totals = @splat(.{});

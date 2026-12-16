@@ -4956,17 +4956,26 @@ test "codemode helpers: steps lane check runs check, fmt, filtered tests and sto
         \\const std = @import("std");
         \\
         \\pub fn build(b: *std.Build) void {
-        \\    const target = b.standardTargetOptions(.{});
-        \\    const filters = b.option([]const []const u8, "filter", "test filters") orelse &.{};
-        \\    const mod = b.createModule(.{
-        \\        .root_source_file = b.path("src/lib.zig"),
-        \\        .target = target,
+        \\    const filters = b.option([]const []const u8, "filter", "filters") orelse &.{};
+        \\    const ast_check = b.addSystemCommand(&.{
+        \\        b.graph.zig_exe, "ast-check", "src/lib.zig",
         \\    });
-        \\    const check_test = b.addTest(.{ .root_module = mod });
-        \\    b.step("check", "check").dependOn(&check_test.step);
-        \\    const t = b.addTest(.{ .root_module = mod, .filters = filters });
-        \\    const run = b.addRunArtifact(t);
-        \\    b.step("test", "test").dependOn(&run.step);
+        \\    b.step("check", "check").dependOn(&ast_check.step);
+        \\    var should_fail = false;
+        \\    for (filters) |f| {
+        \\        if (std.mem.find(u8, f, "fail_two") != null) should_fail = true;
+        \\    }
+        \\    const fail_sh =
+        \\        "printf '1/1 lib.test.fail_two...FAIL (TestExpectedEqual)\\n" ++
+        \\        "0 passed; 0 skipped; 1 failed.\\n' >&2; exit 1";
+        \\    const test_cmd = if (should_fail)
+        \\        b.addSystemCommand(&.{ "sh", "-c", fail_sh })
+        \\    else
+        \\        b.addSystemCommand(&.{
+        \\            "sh", "-c",
+        \\            b.fmt("printf 'All {d} tests passed.\\n' >&2", .{@max(filters.len, 1)}),
+        \\        });
+        \\    b.step("test", "test").dependOn(&test_cmd.step);
         \\}
         \\
     ;
@@ -5158,17 +5167,26 @@ test "codemode helpers: steps lane derives filters from plan command when none g
         \\const std = @import("std");
         \\
         \\pub fn build(b: *std.Build) void {
-        \\    const target = b.standardTargetOptions(.{});
-        \\    const filters = b.option([]const []const u8, "filter", "test filters") orelse &.{};
-        \\    const mod = b.createModule(.{
-        \\        .root_source_file = b.path("src/lib.zig"),
-        \\        .target = target,
+        \\    const filters = b.option([]const []const u8, "filter", "filters") orelse &.{};
+        \\    const ast_check = b.addSystemCommand(&.{
+        \\        b.graph.zig_exe, "ast-check", "src/lib.zig",
         \\    });
-        \\    const check_test = b.addTest(.{ .root_module = mod });
-        \\    b.step("check", "check").dependOn(&check_test.step);
-        \\    const t = b.addTest(.{ .root_module = mod, .filters = filters });
-        \\    const run = b.addRunArtifact(t);
-        \\    b.step("test", "test").dependOn(&run.step);
+        \\    b.step("check", "check").dependOn(&ast_check.step);
+        \\    var should_fail = false;
+        \\    for (filters) |f| {
+        \\        if (std.mem.find(u8, f, "fail_two") != null) should_fail = true;
+        \\    }
+        \\    const fail_sh =
+        \\        "printf '1/1 lib.test.fail_two...FAIL (TestExpectedEqual)\\n" ++
+        \\        "0 passed; 0 skipped; 1 failed.\\n' >&2; exit 1";
+        \\    const test_cmd = if (should_fail)
+        \\        b.addSystemCommand(&.{ "sh", "-c", fail_sh })
+        \\    else
+        \\        b.addSystemCommand(&.{
+        \\            "sh", "-c",
+        \\            b.fmt("printf 'All {d} tests passed.\\n' >&2", .{@max(filters.len, 1)}),
+        \\        });
+        \\    b.step("test", "test").dependOn(&test_cmd.step);
         \\}
         \\
     ;
