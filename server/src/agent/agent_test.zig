@@ -13715,7 +13715,7 @@ test "guide: live route_cleanup, route_result, route_refused, and route_children
         u8,
         r_cleanup,
         "[ymir guide] w_dirty holds commits that are not in main. Save first: " ++
-            "subagent.handoff{id=\"w_dirty\", save=true}",
+            "subagent.handoff{id=\"w_dirty\"}",
     ) != null);
 
     // 2. route_refused: InputRefusal text from subagent.code.

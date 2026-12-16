@@ -3142,7 +3142,7 @@ test "guide: route_cleanup fires for cleanup refused with not_merged_not_saved" 
     }, &cleanup_call, false);
     try testing.expectEqualStrings(
         PREFIX ++ "w12 holds commits that are not in main. Save first: " ++
-            "subagent.handoff{id=\"w12\", save=true} (writes a bundle), then " ++
+            "subagent.handoff{id=\"w12\"} (writes a bundle), then " ++
             "subagent.cleanup{ids={\"w12\"}}.",
         out,
     );

@@ -27,7 +27,8 @@ pub fn as_text(ev: *Eval, v: Value) Error!Value {
 }
 
 const Kind = enum { lua, regex };
-const Op = enum { gmatch, gsub };
+const Op = enum { gmatch, gsub, find_all };
+const FIND_ALL_MAX: i64 = 262144;
 
 /// "" for nil (null), else tostring as a string value.
 fn arg_text(ev: *Eval, v: Value) Error!?Value {
@@ -351,6 +352,7 @@ fn re_wrap(
     const r = switch (op) {
         .gmatch => re_gmatch(ev, kind, a(args, 0), a(args, 1), a(args, 2)),
         .gsub => re_gsub(ev, kind, a(args, 0), a(args, 1), a(args, 2), a(args, 3), a(args, 4)),
+        .find_all => re_find_all(ev, kind, a(args, 0), a(args, 1), a(args, 2)),
     } catch |err| {
         if (err != error.LuaError or ev.unsupported) return err;
         try eval.check_stop(ev, 0);
@@ -365,9 +367,56 @@ fn re_wrap(
     return r;
 }
 
+fn re_find_all(ev: *Eval, kind: Kind, s: Value, p: Value, flags: Value) Error![]const Value {
+    const out_t = try value.new_table(&ev.o, ev.arena, 0, .array);
+    var out_n: i64 = 0;
+    var init = NIL;
+    var last = NIL;
+    // Bounded by FIND_ALL_MAX; each batch moves past its matches of a finite subject.
+    while (true) {
+        try eval.tick(ev, 0);
+        const rc = try re_call(ev, 'g', kind, s, p, NIL, flags, init, NIL, last);
+        const r = rc.r;
+        const c = batch_count(r);
+        for (0..c) |k| {
+            if (out_n >= FIND_ALL_MAX) {
+                return eval.throw(
+                    ev,
+                    try ev.arena.print("over {d} matches; narrow the pattern", .{FIND_ALL_MAX}),
+                );
+            }
+            const caps = try captures(ev, rc.s, r, k);
+            const item: Value = if (caps.len <= 1)
+                (if (caps.len == 1) caps[0] else NIL)
+            else blk: {
+                const sub = try value.new_table(&ev.o, ev.arena, @intCast(caps.len), .array);
+                for (caps, 0..) |cap, idx| {
+                    try value.raw_set(&ev.o, ev.arena, sub, value.int_value(@intCast(idx + 1)), cap);
+                }
+                break :blk value.table_value(sub);
+            };
+            if (item.kind != .nil) {
+                out_n += 1;
+                try value.raw_set(&ev.o, ev.arena, out_t, value.int_value(out_n), item);
+            }
+        }
+        const more = r[r.len - 1];
+        if (more.kind != .int or more.u.i != 1 or c == 0) break;
+        const e = batch_end(r, c);
+        init = value.int_value(e + 1);
+        last = value.int_value(e);
+    }
+    return lib.ret1(ev, value.table_value(out_t));
+}
+
 pub fn lib_re_gmatch(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     return re_wrap(ev, "re.gmatch: ", .gmatch, .regex, try text_args(ev, args));
+}
+
+pub fn lib_re_find_all(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    return re_wrap(ev, "re.find_all: ", .find_all, .regex, try text_args(ev, args));
 }
 
 pub fn lib_re_gsub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {

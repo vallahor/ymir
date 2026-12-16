@@ -11699,10 +11699,10 @@ test "codemode data helpers: a script shapes rows to a TOON table, with help and
     try testing.expectEqualStrings("a=1 b.c=x\n[2 more: max=1]", r.result.text);
 
     try r.go(
-        \\assert(signature("filter"):find("filter(list, pred:table|string|function)", 1, true))
+        \\assert(signature("filter"):find("filter(list|str, pred:table|string|function)", 1, true))
         \\assert(signature("pick"):find("pick(r, fields:string[], max?:integer (200))", 1, true))
         \\for _, name in ipairs({"map", "flat_map", "count", "uniq", "group_by", "sort_by",
-        \\  "keys", "split"}) do
+        \\  "keys", "split", "join"}) do
         \\  assert(signature(name):find(name .. "(", 1, true) == 1, name)
         \\end
         \\return "data-ok"

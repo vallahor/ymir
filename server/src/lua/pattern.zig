@@ -30,6 +30,7 @@ pub fn setup(ev: *Eval) Error!void {
     const re = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "re", value.table_value(re));
     try lib.set_fn(ev, re, "gmatch", string_pattern.lib_re_gmatch);
+    try lib.set_fn(ev, re, "find_all", string_pattern.lib_re_find_all);
     try lib.set_fn(ev, re, "gsub", string_pattern.lib_re_gsub);
     try lib.set_fn(ev, re, "find", lib_re_find);
     try lib.set_fn(ev, re, "match", lib_re_match);

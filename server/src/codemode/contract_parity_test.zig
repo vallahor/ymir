@@ -169,7 +169,7 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  contract=true, outcome=true, store=true, load=true, me=true, parent=true,
         \\  siblings=true, re=true, json=true, console=true, subagent=true, agent=true,
         \\  filter=true, map=true, flat_map=true, count=true, uniq=true, group_by=true,
-        \\  sort_by=true, keys=true, split=true,
+        \\  sort_by=true, keys=true, split=true, join=true,
         \\}
         \\local namespaces = { "git", "subagent", "agent", "workflow" }
         \\local checked = 0
@@ -855,11 +855,7 @@ const KnownStale = struct {
     call: []const u8,
 };
 
-const KNOWN_STALE = [_]KnownStale{
-    // subagent.handoff{} takes no `save` field: the route_cleanup guide names a call that the
-    // helper refuses.
-    .{ .where = "prompts.guides.TEXT", .call = "subagent.handoff{id=\"%s\", save=true}" },
-};
+const KNOWN_STALE = [_]KnownStale{};
 
 /// The verb that only a workflow program has: `workflow/runtime.zig` binds it for a stage.
 const WORKFLOW_STAGE_VERB = "start";

@@ -127,7 +127,7 @@ pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
     .route_review = "%s (%s) passed its checks. A merge needs a review: " ++
         "subagent.review{of=\"%s\"}; or put both in one workflow next time.",
     .route_cleanup = "%s holds commits that are not in main. Save first: " ++
-        "subagent.handoff{id=\"%s\", save=true} (writes a bundle), then " ++
+        "subagent.handoff{id=\"%s\"} (writes a bundle), then " ++
         "subagent.cleanup{ids={\"%s\"}}.",
 });
 

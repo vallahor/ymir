@@ -465,6 +465,8 @@ const DIRECT_SHAPE =
     "rows as a TOON table; a tool result is its rows/items/lines list, a \"a.b\" key is a " ++
     "nested path):\n" ++
     "  Filter+pick: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"})\n" ++
+    "  Text/strings (no gmatch/ipairs loops): filter(r.text, {match=\"fail|warn\"}) | " ++
+    "filter(r, {path={contains=\"test\"}}) | re.find_all(s, pat) | join(xs, \", \")\n" ++
     "  Sections: return {a = read{path=\"x\"}, b = query{from=\"files\", limit=10}}\n" ++
     "  Nested JSONL+count: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), " ++
     "\"content\"), {type=\"toolCall\"}); return map(xs, function(x, i) return {n=i, " ++

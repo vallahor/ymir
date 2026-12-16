@@ -24,7 +24,7 @@ const lib = @import("../lua/lib.zig");
 const meta = @import("../lua/meta.zig");
 const table_meta = @import("../lua/table_meta.zig");
 const string_pattern = @import("../lua/string_pattern.zig");
-
+const regex = @import("../regex/regex.zig");
 const Eval = eval.Eval;
 const Value = value.Value;
 const FuncId = value.FuncId;
@@ -40,17 +40,18 @@ pub const ITEMS_MAX: i64 = 262144;
 pub const MATCHES_MAX: i64 = 1048576;
 /// The most keys of a match pattern.
 pub const KEYS_MAX: u32 = 256;
+/// The longest text `join` builds.
+const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
     "filter",   "map",     "flat_map", "count", "uniq",
-    "group_by", "sort_by", "keys",     "split",
+    "group_by", "sort_by", "keys",     "split", "join",
 };
 
 const BUILTINS = [_]value.Builtin{
     lib_filter,   lib_map,     lib_flat_map, lib_count, lib_uniq,
-    lib_group_by, lib_sort_by, lib_keys,     lib_split,
+    lib_group_by, lib_sort_by, lib_keys,     lib_split, lib_join,
 };
-
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
 }
@@ -76,18 +77,20 @@ const Helper = enum {
     sort_by,
     keys,
     split,
+    join,
 
     fn usage(helper: Helper) []const u8 {
         return switch (helper) {
-            .filter => "filter(list, {k=v}|\"key\"|fn)",
+            .filter => "filter(list|str, {k=v|op}|op|\"key\"|fn)",
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn)",
-            .count => "count(list, {k=v}|\"key\"|fn?) | count(str|result, pat, plain?)",
+            .count => "count(list, {k=v|op}|\"key\"|fn?) | count(str|result, pat, plain?)",
             .uniq => "uniq(list, \"key\"|fn?)",
             .group_by => "group_by(list, \"key\"|fn?)",
             .sort_by => "sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?)",
             .keys => "keys(tbl)",
             .split => "split(str, sep?)",
+            .join => "join(list, sep?)",
         };
     }
 };
@@ -263,25 +266,175 @@ fn predicate_arg(
     return usage_error(ev, args, i, helper, "a table, a string or a function");
 }
 
-fn pattern_matches(ev: *Eval, pattern: TableId, item: Value) Error!bool {
-    if (item.kind != .table) return false;
+/// Filter operators matching `query{where=...}` syntax, usable inside `{k = {op = val}}`
+/// or directly on scalar/string lists (`filter(paths, {contains = "test"})`).
+const FilterOp = enum {
+    contains,
+    prefix,
+    suffix,
+    match,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    in,
+};
+
+fn is_op_table(ev: *Eval, t: TableId) Error!bool {
+    var key = NIL;
+    var count: u32 = 0;
+    for (0..KEYS_MAX + 1) |_| {
+        const entry = value.table_next(&ev.o, t, key) orelse
+            return eval.throw_at_caller(ev, "the filter operator table changed during the call");
+        if (entry.k.kind == .nil) return count > 0;
+        if (entry.k.kind != .string) return false;
+        const name = value.as_str(&ev.o, entry.k);
+        if (std.meta.stringToEnum(FilterOp, name) == null) return false;
+        count += 1;
+        key = entry.k;
+    }
+    return false;
+}
+
+fn as_number(v: Value) ?f64 {
+    return switch (v.kind) {
+        .int => @floatFromInt(v.u.i),
+        .float => if (std.math.isNan(v.u.f)) null else v.u.f,
+        else => null,
+    };
+}
+
+fn eval_order(ev: *const Eval, op: FilterOp, got: Value, want: Value) bool {
+    if (as_number(got)) |a| {
+        const b = as_number(want) orelse return false;
+        return switch (op) {
+            .lt => a < b,
+            .le => a <= b,
+            .gt => a > b,
+            .ge => a >= b,
+            else => unreachable,
+        };
+    }
+    if (got.kind == .string and want.kind == .string) {
+        const ord = std.mem.order(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, want));
+        return switch (op) {
+            .lt => ord == .lt,
+            .le => ord == .lt or ord == .eq,
+            .gt => ord == .gt,
+            .ge => ord == .gt or ord == .eq,
+            else => unreachable,
+        };
+    }
+    return false;
+}
+
+fn eval_regex_match(ev: *Eval, s: []const u8, pat: []const u8, cache: *regex.Cache) Error!bool {
+    var out: std.ArrayList(i64) = .empty;
+    defer out.deinit(ev.arena);
+    _ = regex.exec_cached(ev.arena, s, pat, "", 0, 1, &out, false, 32, -1, cache) catch |err| {
+        const msg = try ev.arena.print("filter: invalid match regex \"{s}\": {t}", .{ pat, err });
+        return eval.throw_at_caller(ev, msg);
+    };
+    return out.items.len > 0;
+}
+
+fn eval_op_table(
+    ev: *Eval,
+    got: Value,
+    ops: TableId,
+    rx_cache: *regex.Cache,
+) Error!bool {
+    var key = NIL;
+    for (0..KEYS_MAX + 1) |_| {
+        const entry = value.table_next(&ev.o, ops, key) orelse
+            return eval.throw_at_caller(ev, "the filter operator table changed during the call");
+        if (entry.k.kind == .nil) return true;
+        const op = std.meta.stringToEnum(FilterOp, value.as_str(&ev.o, entry.k)).?;
+        const ok = switch (op) {
+            .contains => got.kind == .string and entry.v.kind == .string and
+                std.mem.find(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, entry.v)) != null,
+            .prefix => got.kind == .string and entry.v.kind == .string and
+                std.mem.startsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, entry.v)),
+            .suffix => got.kind == .string and entry.v.kind == .string and
+                std.mem.endsWith(u8, value.as_str(&ev.o, got), value.as_str(&ev.o, entry.v)),
+            .match => blk: {
+                if (entry.v.kind != .string) {
+                    return eval.throw_at_caller(ev, "filter: {match = ...} expects a string regex");
+                }
+                if (got.kind != .string) break :blk false;
+                break :blk try eval_regex_match(
+                    ev,
+                    value.as_str(&ev.o, got),
+                    value.as_str(&ev.o, entry.v),
+                    rx_cache,
+                );
+            },
+            .ne => !value.raw_equal(&ev.o, got, entry.v),
+            .lt, .le, .gt, .ge => eval_order(ev, op, got, entry.v),
+            .in => blk: {
+                if (entry.v.kind != .table) {
+                    return eval.throw_at_caller(ev, "filter: {[\"in\"] = {...}} expects a list");
+                }
+                const list_n = try table_meta.tlen(ev, entry.v.u.t);
+                if (list_n > ITEMS_MAX) return too_many(ev, "filter", list_n);
+                var j: i64 = 1;
+                while (j <= list_n) : (j += 1) {
+                    const elem = try table_meta.tget(ev, entry.v.u.t, j);
+                    if (value.raw_equal(&ev.o, got, elem)) break :blk true;
+                }
+                break :blk false;
+            },
+        };
+        if (!ok) return false;
+        key = entry.k;
+    }
+    const msg = try ev.arena.print("the filter operator table has over {d} keys", .{KEYS_MAX});
+    return eval.throw_at_caller(ev, msg);
+}
+
+fn pattern_matches(
+    ev: *Eval,
+    pattern: TableId,
+    item: Value,
+    rx_cache: *regex.Cache,
+) Error!bool {
+    if (item.kind != .table) {
+        if (try is_op_table(ev, pattern)) {
+            return eval_op_table(ev, item, pattern, rx_cache);
+        }
+        return false;
+    }
     var key = NIL;
     for (0..KEYS_MAX + 1) |_| {
         const entry = value.table_next(&ev.o, pattern, key) orelse
             return eval.throw_at_caller(ev, "the match pattern changed during the call");
         if (entry.k.kind == .nil) return true;
-        const got = try eval.index_value(ev, item, entry.k, null);
-        if (!value.raw_equal(&ev.o, got, entry.v)) return false;
+        const got = if (entry.k.kind == .string)
+            try field(ev, item, try key_of(ev, .filter, entry.k))
+        else
+            try eval.index_value(ev, item, entry.k, null);
+        if (entry.v.kind == .table and try is_op_table(ev, entry.v.u.t)) {
+            if (!try eval_op_table(ev, got, entry.v.u.t, rx_cache)) return false;
+        } else if (!value.raw_equal(&ev.o, got, entry.v)) {
+            return false;
+        }
         key = entry.k;
     }
     const msg = try ev.arena.print("the match pattern has over {d} keys", .{KEYS_MAX});
     return eval.throw_at_caller(ev, msg);
 }
 
-fn matches(ev: *Eval, predicate: Predicate, item: Value, index: i64) Error!bool {
+fn matches(
+    ev: *Eval,
+    predicate: Predicate,
+    item: Value,
+    index: i64,
+    rx_cache: *regex.Cache,
+) Error!bool {
     switch (predicate) {
         .all => return true,
-        .pattern => |pattern| return pattern_matches(ev, pattern, item),
+        .pattern => |pattern| return pattern_matches(ev, pattern, item, rx_cache),
         .key => |key| return value.truthy(try field(ev, item, key)),
         .func => |func| return value.truthy(try call_item(ev, func, item, index)),
     }
@@ -314,21 +467,71 @@ fn is_nan(v: Value) bool {
 
 // ---- filter, map, flat_map
 
-/// filter(list, pred): the items a callback accepts, a match pattern matches, or that have a
-/// truthy field of a string key.
+/// Filter lines of a string (`'\n'` separated, trailing `'\r'` trimmed) with `predicate`.
+fn filter_text_lines(
+    ev: *Eval,
+    text: Value,
+    predicate: Predicate,
+    rx_cache: *regex.Cache,
+) Error![]const Value {
+    const name = "filter";
+    var out = try new_out(ev);
+    var at: usize = 0;
+    var line_no: i64 = 1;
+    // Bounded by ITEMS_MAX; each iteration advances past `\n` or breaks at end.
+    while (true) {
+        try eval.tick(ev, 0);
+        const bytes = value.as_str(&ev.o, text);
+        const hit = std.mem.findScalarPos(u8, bytes, at, '\n');
+        const raw_end = hit orelse bytes.len;
+        const end = if (raw_end > at and bytes[raw_end - 1] == '\r') raw_end - 1 else raw_end;
+        const line_val = try value.str_copy(&ev.o, ev.arena, bytes[at..end]);
+        if (try matches(ev, predicate, line_val, line_no, rx_cache)) {
+            try push(ev, &out, name, line_val);
+        }
+        if (hit == null) break;
+        at = raw_end + 1;
+        if (at == bytes.len) break;
+        line_no += 1;
+        if (line_no > ITEMS_MAX) return too_many(ev, name, line_no);
+    }
+    return ret_out(ev, out);
+}
+
+/// filter(list|str, pred): the items (or lines of a string / text tool result) that a match
+/// pattern `{k=v|op}` or operator table `{contains|prefix|suffix|match|ne|lt|le|gt|ge|in}` matches,
+/// that have a truthy field of a string key, or that a callback accepts.
 fn lib_filter(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const name = "filter";
     try eval.check_stop(ev, 0);
-    const list = try list_arg(ev, args, 0, .filter);
+    const source = arg(args, 0);
     const predicate = try predicate_arg(ev, args, 1, .filter, false);
+    var rx_cache = regex.Cache.init(ev.arena);
+    defer rx_cache.deinit();
     var out = try new_out(ev);
-    const l = list orelse return ret_out(ev, out);
+    switch (source.kind) {
+        .nil => return ret_out(ev, out),
+        .string => return filter_text_lines(ev, source, predicate, &rx_cache),
+        .table => {},
+        else => return usage_error(ev, args, 0, .filter, "a table or a string"),
+    }
+    const unwrapped = try unwrap_result(ev, source.u.t);
+    if (unwrapped == source.u.t and
+        ev.o.tables.items(.meta)[@backingInt(source.u.t)] == .text and
+        value.raw_get(&ev.o, source.u.t, value.int_value(1)).kind == .nil)
+    {
+        const text = try string_pattern.as_text(ev, source);
+        if (text.kind == .string) return filter_text_lines(ev, text, predicate, &rx_cache);
+    }
+    const n = try table_meta.tlen(ev, unwrapped);
+    if (n < 0) return negative_length(ev, 0, .filter);
+    if (n > ITEMS_MAX) return too_many(ev, name, n);
     var i: i64 = 1;
-    while (i <= l.n) : (i += 1) {
+    while (i <= n) : (i += 1) {
         try eval.tick(ev, 0);
-        const item = try table_meta.tget(ev, l.t, i);
-        if (try matches(ev, predicate, item, i)) try push(ev, &out, name, item);
+        const item = try table_meta.tget(ev, unwrapped, i);
+        if (try matches(ev, predicate, item, i, &rx_cache)) try push(ev, &out, name, item);
     }
     return ret_out(ev, out);
 }
@@ -481,12 +684,14 @@ fn count_table(ev: *Eval, args: []const Value, t: TableId) Error!i64 {
     const n = try table_meta.tlen(ev, t);
     if (predicate == .all) return if (n > 0) n else count_entries(ev, t);
     if (n > ITEMS_MAX) return too_many(ev, "count", n);
+    var rx_cache = regex.Cache.init(ev.arena);
+    defer rx_cache.deinit();
     var hits: i64 = 0;
     var i: i64 = 1;
     while (i <= n) : (i += 1) {
         try eval.tick(ev, 0);
         const item = try table_meta.tget(ev, t, i);
-        if (try matches(ev, predicate, item, i)) hits += 1;
+        if (try matches(ev, predicate, item, i, &rx_cache)) hits += 1;
     }
     return hits;
 }
@@ -768,6 +973,59 @@ fn lib_split(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         at = end + needle.len;
     }
     return ret_out(ev, out);
+}
+
+/// join(list, sep?): joins the string/number items of list (or a tool result's rows/items/lines)
+/// with sep (default "\n"), skipping nil items.
+fn lib_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .join);
+    const sep_val = arg(args, 1);
+    switch (sep_val.kind) {
+        .nil, .string => {},
+        else => return usage_error(ev, args, 1, .join, "a string"),
+    }
+    const l = list orelse return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, ""));
+    var buf: std.ArrayList(u8) = .empty;
+    var written: i64 = 0;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        if (item.kind == .nil) continue;
+        const piece: Value = switch (item.kind) {
+            .string => item,
+            .int, .float => try meta.tostring_value(ev, item),
+            .table => blk: {
+                if (ev.o.tables.items(.meta)[@backingInt(item.u.t)] == .text) {
+                    break :blk try meta.tostring_value(ev, item);
+                }
+                const msg = try ev.arena.print(
+                    "{s}: item {d} is table, not a string or number",
+                    .{ Helper.join.usage(), i },
+                );
+                return eval.throw_at_caller(ev, msg);
+            },
+            else => {
+                const msg = try ev.arena.print(
+                    "{s}: item {d} is {s}, not a string or number",
+                    .{ Helper.join.usage(), i, value.type_name(item) },
+                );
+                return eval.throw_at_caller(ev, msg);
+            },
+        };
+        const sep = if (sep_val.kind == .string) value.as_str(&ev.o, sep_val) else "\n";
+        const s = value.as_str(&ev.o, piece);
+        const add_len = (if (written > 0) sep.len else 0) + s.len;
+        if (buf.items.len + add_len > JOIN_BYTES_MAX) {
+            return eval.throw_at_caller(ev, "join: result exceeds 16 MiB");
+        }
+        if (written > 0) try buf.appendSlice(ev.arena, sep);
+        try buf.appendSlice(ev.arena, s);
+        written += 1;
+    }
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, buf.items));
 }
 
 // ---- tests
@@ -1073,15 +1331,16 @@ test "data helpers: a dotted key is a path, and a string key is a truthy test" {
 
 test "data helpers: argument errors" {
     const prefix = "false [string \"codemode\"]:1: ";
-    const count_usage = "count(list, {k=v}|\"key\"|fn?) | count(str|result, pat, plain?): ";
+    const count_usage = "count(list, {k=v|op}|\"key\"|fn?) | count(str|result, pat, plain?): ";
+    const filter_usage = "filter(list|str, {k=v|op}|op|\"key\"|fn): ";
     const cases = [_]struct { script: []const u8, message: []const u8 }{
         .{
-            .script = "print(pcall(filter, 'x', {}))",
-            .message = "filter(list, {k=v}|\"key\"|fn): argument 1 is string, not a table",
+            .script = "print(pcall(filter, 5, {}))",
+            .message = filter_usage ++ "argument 1 is number, not a table or a string",
         },
         .{
             .script = "print(pcall(filter, {}))",
-            .message = "filter(list, {k=v}|\"key\"|fn): argument 2 is no value, " ++
+            .message = filter_usage ++ "argument 2 is no value, " ++
                 "not a table, a string or a function",
         },
         .{
@@ -1157,6 +1416,74 @@ test "data helpers: a list with __len and __index is read through its metatable"
         \\print(table.concat(sort_by(list, nil, true), ","))
     ,
         \\30,20,10
+        \\
+    );
+}
+
+test "data helpers: filter supports operators on table fields, string lists, and text lines" {
+    try expect_output(
+        \\local rows = {
+        \\  {path = "src/a_test.zig", lines = 120, role = "def", meta = {tag = "core"}},
+        \\  {path = "src/b.zig", lines = 40, role = "comment", meta = {tag = "aux"}},
+        \\  {path = "docs/guide.md", lines = 300, role = "ref", meta = {tag = "core"}},
+        \\}
+        \\print(join(map(filter(rows, {path = {contains = "src/"}, role = {ne = "comment"}}), "path"), ","))
+        \\print(join(map(filter(rows, {path = {suffix = ".zig"}, lines = {ge = 100}}), "path"), ","))
+        \\print(join(map(filter(rows, {["meta.tag"] = "core", lines = {gt = 200}}), "path"), ","))
+        \\print(join(map(filter(rows, {role = {["in"] = {"def", "ref"}}}), "role"), ","))
+        \\print(count(rows, {path = {match = "test|guide"}}))
+        \\print(join(filter({"a_test.zig", "b.zig", "c_test.zig"}, {contains = "test"}), ","))
+        \\print(join(filter("ok 1\nFAIL: bad\nwarn: slow\r\nok 2\n", {match = "FAIL|warn"}), " | "))
+        \\local res = result({text = "pass\nerror: boom\nfail: x"})
+        \\print(join(filter(res, {match = "error|fail"}), ";"))
+    ,
+        \\src/a_test.zig
+        \\src/a_test.zig
+        \\docs/guide.md
+        \\def,ref
+        \\2
+        \\a_test.zig,c_test.zig
+        \\FAIL: bad | warn: slow
+        \\error: boom;fail: x
+        \\
+    );
+}
+
+test "data helpers: join unwraps tool results, skips nil, and defaults to newline" {
+    try expect_output(
+        \\print(join({"a", 2, "c"}, "-"))
+        \\print(join({"x", "y"}))
+        \\print(join(nil, ","))
+        \\local sparse = setmetatable({[1] = "p", [3] = "q"}, {__len = function() return 3 end})
+        \\print(join(sparse, ":"))
+        \\local r = result({lines = {"first", "second"}})
+        \\print(join(r, "/"))
+    ,
+        \\a-2-c
+        \\x
+        \\y
+        \\
+        \\p:q
+        \\first/second
+        \\
+    );
+}
+
+test "data helpers: re.find_all collects full matches, single captures, and capture tables" {
+    try expect_output(
+        \\print(join(re.find_all("a=1 b=22 c=333", "\\d+"), ","))
+        \\print(join(re.find_all("k:foo k:bar", "k:(\\w+)"), ","))
+        \\local pairs_out = re.find_all("x=1 y=2", "(\\w+)=(\\d+)")
+        \\print(join(map(pairs_out, function(p) return p[1] .. ":" .. p[2] end), " "))
+        \\print(#re.find_all("nothing", "\\d+"))
+        \\local r = result({text = "err: alpha\nerr: beta"})
+        \\print(join(re.find_all(r, "err: (\\w+)"), ","))
+    ,
+        \\1,22,333
+        \\foo,bar
+        \\x:1 y:2
+        \\0
+        \\alpha,beta
         \\
     );
 }
