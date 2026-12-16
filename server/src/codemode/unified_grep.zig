@@ -3722,22 +3722,39 @@ test "unified_grep: a regex of literal alternatives matches as literals, at the 
         "A|b",   "a\\|b",  "b\\-a|a", "map_entry|ab ::|_",
     };
     const alphabet = "abAB_:.| -";
-    var cache: regex.Cache = .init(testing.allocator);
-    defer cache.deinit();
+    var fast_matchers: [patterns.len]Matcher = undefined;
+    for (patterns, 0..) |pattern, idx| {
+        fast_matchers[idx] = try matcher_of(arena, pattern, true);
+        try testing.expect(fast_matchers[idx] != .regex);
+    }
+    const LINE_COUNT = 2000;
+    const LINE_MAX = 24;
+    var lines_buf: [LINE_COUNT][LINE_MAX]u8 = undefined;
+    var lines_len: [LINE_COUNT]u8 = undefined;
     var prng: std.Random.DefaultPrng = .init(0x5eed_1211);
     const random = prng.random();
-    var line_buffer: [24]u8 = undefined;
-    for (0..2000) |_| {
-        const line = line_buffer[0..random.uintAtMost(usize, line_buffer.len)];
-        for (line) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
-        for (patterns) |pattern| {
-            const fast = try matcher_of(arena, pattern, true);
-            try testing.expect(fast != .regex);
-            for ([_]bool{ false, true }) |ignore_case| {
-                const slow: Matcher = .{ .regex = .{ .pattern = pattern } };
+    for (0..LINE_COUNT) |i| {
+        const len = random.uintAtMost(usize, LINE_MAX);
+        lines_len[i] = @intCast(len);
+        for (lines_buf[i][0..len]) |*byte| {
+            byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        }
+    }
+    var cache: regex.Cache = .init(testing.allocator);
+    defer cache.deinit();
+    var scratch_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    // Iterate (pattern, ignore_case) outside lines so the single-slot regex.Cache stays warm.
+    for (patterns, fast_matchers) |pattern, fast| {
+        const slow: Matcher = .{ .regex = .{ .pattern = pattern } };
+        for ([_]bool{ false, true }) |ignore_case| {
+            for (0..LINE_COUNT) |i| {
+                _ = scratch_state.reset(.retain_capacity);
+                const line = lines_buf[i][0..lines_len[i]];
                 try testing.expectEqual(
-                    try match_line(testing.allocator, line, slow, ignore_case, &cache),
-                    try match_line(testing.allocator, line, fast, ignore_case, &cache),
+                    try match_line(scratch, line, slow, ignore_case, &cache),
+                    try match_line(scratch, line, fast, ignore_case, &cache),
                 );
             }
         }

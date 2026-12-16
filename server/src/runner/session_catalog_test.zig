@@ -4186,6 +4186,13 @@ fn verify_fixture_reuse(fixture: ReuseFixture) !void {
     project.session.codemode.test_harness = &project.harness;
     project.harness.test_reuse.configure(io, .on);
     const path = try testing.environ.getAlloc(arena, "PATH");
+    const zig_cache = testing.environ.getAlloc(
+        arena,
+        "ZIG_GLOBAL_CACHE_DIR",
+    ) catch |err| switch (err) {
+        error.EnvironmentVariableMissing => "",
+        else => return err,
+    };
     const checks = try std.json.Stringify.valueAlloc(arena, .{
         .runners = .{.{ .id = "tests", .run = .{ "sh", "run.sh" }, .format = fixture.format }},
     }, .{});
@@ -4198,16 +4205,31 @@ fn verify_fixture_reuse(fixture: ReuseFixture) !void {
         try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
     const shell_path = try checks_config.shell_quote(arena, path);
+    const cache_export = if (zig_cache.len > 0)
+        try arena.print(
+            "export ZIG_GLOBAL_CACHE_DIR={s}\n",
+            .{try checks_config.shell_quote(arena, zig_cache)},
+        )
+    else
+        "";
     const pass_output = try checks_config.shell_quote(arena, fixture.pass_output);
     const fail_output = try checks_config.shell_quote(arena, fixture.fail_output);
     const runner = try arena.print(
-        "export PATH={s}\necho run >> runs.log\n" ++
+        "export PATH={s}\n{s}echo run >> runs.log\n" ++
             "if [ -p run_started ]; then echo x > run_started; fi\n" ++
             "if {s} --version >/dev/null 2>&1 || {s} version >/dev/null 2>&1; then\n" ++
             "  exec {s}\nfi\n" ++
             "if [ \"$(head -1 a.txt)\" = good ]; then printf '%b\\n' {s}; exit 0; fi\n" ++
             "printf '%b\\n' {s}; exit 1\n",
-        .{ shell_path, fixture.tool, fixture.tool, fixture.command, pass_output, fail_output },
+        .{
+            shell_path,
+            cache_export,
+            fixture.tool,
+            fixture.tool,
+            fixture.command,
+            pass_output,
+            fail_output,
+        },
     );
     try dir.writeFile(io, .{ .sub_path = "run.sh", .data = runner });
 
@@ -4271,7 +4293,8 @@ test "test result reuse: Go project" {
 test "test result reuse: Zig project" {
     try verify_fixture_reuse(.{
         .tool = "zig",
-        .command = "env ZIG_GLOBAL_CACHE_DIR=\"$PWD/.fixture-cache/zig\" " ++
+        .command = "env ZIG_GLOBAL_CACHE_DIR=" ++
+            "\"${ZIG_GLOBAL_CACHE_DIR:-$PWD/.fixture-cache/zig}\" " ++
             "zig build test -j1 --cache-dir .zig-cache --summary all",
         .pass_output = "Build Summary: 3/3 steps succeeded; 1/1 tests passed",
         .fail_output = "Build Summary: 1/3 steps succeeded (1 failed); 0/1 tests passed (1 failed)",
@@ -4283,14 +4306,19 @@ test "test result reuse: Zig project" {
                 \\pub fn build(b: *std.Build) void {
                 \\    const suite = b.addTest(.{ .root_module = b.createModule(.{
                 \\        .root_source_file = b.path("fixture.zig"), .target = b.graph.host,
-                \\    }), .use_llvm = true });
-                \\    b.step("test", "Run tests").dependOn(&b.addRunArtifact(suite).step);
+                \\    }) });
+                \\    const run = b.addRunArtifact(suite);
+                \\    run.has_side_effects = true;
+                \\    b.step("test", "Run tests").dependOn(&run.step);
                 \\}
             },
             .{
                 "fixture.zig",
+                \\const std = @import("std");
                 \\test "fixture" {
-                \\    try @import("std").testing.expectEqual('g', @embedFile("a.txt")[0]);
+                \\    var buf: [64]u8 = undefined;
+                \\    const data = try std.Io.Dir.cwd().readFile(std.testing.io, "a.txt", &buf);
+                \\    try std.testing.expect(data.len > 0 and data[0] == 'g');
                 \\}
             },
         },

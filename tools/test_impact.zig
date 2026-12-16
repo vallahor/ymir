@@ -237,7 +237,7 @@ fn run_filtered(init: std.process.Init) !u8 {
     const safe_root = @import("safe_root");
     var isolated = try safe_root.IsolatedRoot.create_private(init.gpa, io);
     defer isolated.deinit(init.gpa, io);
-    var extra_buf: [6]safe_root.EnvPair = undefined;
+    var extra_buf: [7]safe_root.EnvPair = undefined;
     var extra_len: usize = 0;
     for ([_][]const u8{
         "YMIR_FFF_LIB",
@@ -250,6 +250,12 @@ fn run_filtered(init: std.process.Init) !u8 {
             extra_len += 1;
         }
     }
+    const zig_cache = init.environ_map.get("ZIG_GLOBAL_CACHE_DIR") orelse blk: {
+        try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/test-zig-global");
+        break :blk try std.Io.Dir.cwd().realPathFileAlloc(io, ".zig-cache/test-zig-global", arena);
+    };
+    extra_buf[extra_len] = .{ .name = "ZIG_GLOBAL_CACHE_DIR", .value = zig_cache };
+    extra_len += 1;
     extra_buf[extra_len] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
     extra_len += 1;
     extra_buf[extra_len] = .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" };
@@ -257,7 +263,6 @@ fn run_filtered(init: std.process.Init) !u8 {
     var env_cfg = isolated.env();
     if (init.environ_map.get("PATH")) |path| env_cfg.path = path;
     env_cfg.extra_env = extra_buf[0..extra_len];
-
     var stderr_buf: [4096]u8 = undefined;
     var stderr_file = std.Io.File.stderr().writer(io, &stderr_buf);
     const err_out = &stderr_file.interface;

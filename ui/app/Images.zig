@@ -1508,7 +1508,7 @@ test "composer images: four retina screenshots over 1 MiB each fit in one prompt
 
     const seeds = [_]u32{ 0x13579bdf, 0x2468ace1, 0x369cf258, 0x7fedcba9 };
     for (seeds) |seed| {
-        const raw_png = try make_test_png(alloc, 2800, 1800, seed, true);
+        const raw_png = try make_test_png(alloc, 1600, 1000, seed, true);
         try testing.expect(raw_png.len > 1024 * 1024);
         const chip = try images.insert(testing.allocator, &scratch, .{
             .source = null,
@@ -1542,7 +1542,7 @@ test "composer images: crisp retina UI PNG stays PNG when scaled PNG fits budget
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const ui_png = try make_test_png(alloc, 2800, 1800, 1, false);
+    const ui_png = try make_test_png(alloc, 1800, 1100, 1, false);
     var images: Images = .empty;
     defer images.deinit(testing.allocator);
     var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;

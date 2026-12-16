@@ -7,11 +7,12 @@ use rune::memo::MemoVerifyMode;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 use ymir_gui::{
-    Appearance, SIZE, State, app_with, cards, fixture, scene_light, scene_sessions, theme,
+    Appearance, SIZE, State, app_with, cards, fixture, git, scene_light, scene_sessions, theme,
 };
 use ymir_wire::fixtures::{event, item, tool_call};
 use ymir_wire::queue::{Action, ActionKind, Source};
 use ymir_wire::types::{SettingKey, UsageHourlyPoint, UsageResolution, UsageSummaryResult};
+use ymir_wire::vcs;
 use ymir_wire::{
     ApprovalDecision, Client, EventType, FakeHost, ItemKind, ItemStatus, Method, RequestKind,
 };
@@ -1093,6 +1094,84 @@ fn the_usage_request_sends_the_local_offset_and_24h_charts_hours() {
     assert!(by_key(&tree, "window-all").is_some());
     assert_clean(&rt);
 }
+type Runner = std::sync::Arc<ymir_wire::vcs::FakeRunner>;
+type Scene = fn(&mut State<FakeHost>);
+
+/// Takes what the git worker sent until it is idle.
+fn settle(rt: &mut Gui) {
+    for _ in 0..5000 {
+        rt.update(|s, _| {
+            s.git.poll();
+        });
+        rt.frame(DT);
+        if !rt.state.git.busy() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the git worker did not answer");
+}
+
+/// The sessions scene with the panel on `runner`, opened from the toolbar.
+fn git_runtime(runner: &Runner) -> Gui {
+    let mut rt = runtime(offline, scene_sessions);
+    let runner = runner.clone();
+    rt.update(move |s, _| s.git = git::GitPanel::new(runner, "/project"));
+    rt.click("git-toggle");
+    settle(&mut rt);
+    rt
+}
+
+fn type_into(rt: &mut Gui, key: &str, typed: &str) {
+    rt.click(key);
+    rt.frame(DT);
+    for ch in typed.chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(DT);
+    }
+}
+
+#[test]
+fn the_git_panel_stages_and_unstages_a_hunk() {
+    let runner: Runner = std::sync::Arc::new(vcs::fixtures::git_runner());
+    let mut rt = git_runtime(&runner);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "git-file-unstaged-src/lib.rs").is_some());
+    assert!(by_key(&tree, "git-file-staged-README.md").is_some());
+    assert!(by_key(&tree, "git-file-untracked-notes.txt").is_some());
+    assert_eq!(
+        name(&tree, "git-head").as_deref(),
+        Some("main → origin/main ↑2 ↓1")
+    );
+    assert_eq!(
+        runner.commands()[..3],
+        [
+            vcs::Command::git_status(),
+            vcs::Command::git_diff(false),
+            vcs::Command::git_diff(true)
+        ]
+    );
+    rt.click("git-stage-hunk-1");
+    settle(&mut rt);
+    let lib = &vcs::parse_patch(vcs::fixtures::GIT_UNSTAGED)[0];
+    assert_eq!(
+        runner.commands()[3],
+        vcs::Command::git_apply(&lib.hunk_patch(1).unwrap(), false)
+    );
+    rt.click("git-open-staged-README.md");
+    rt.frame(DT);
+    rt.click("git-unstage-hunk-0");
+    settle(&mut rt);
+    let readme = &vcs::parse_patch(vcs::fixtures::GIT_STAGED)[0];
+    let apply = runner.commands()[7].clone();
+    assert_eq!(
+        apply,
+        vcs::Command::git_apply(&readme.hunk_patch(0).unwrap(), true)
+    );
+    assert_eq!(apply.args, ["apply", "--cached", "--reverse", "-"]);
+    assert!(rt.state.git.error().is_none());
+    assert_clean(&rt);
+}
 
 #[test]
 fn the_diff_page_loads_the_patch() {
@@ -1104,5 +1183,63 @@ fn the_diff_page_loads_the_patch() {
     assert_eq!(requests(&rt, Method::VcsDiff).len(), 1);
     let tree = rt.accessibility_json();
     assert!(shows(&tree, "page-diff", "timeline.rs"));
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_git_panel_commits_the_typed_message() {
+    let runner: Runner = std::sync::Arc::new(vcs::fixtures::git_runner());
+    let mut rt = git_runtime(&runner);
+    type_into(&mut rt, "git-message", "Fix the parser");
+    rt.click("git-commit");
+    settle(&mut rt);
+    assert_eq!(
+        runner.commands()[3],
+        vcs::Command::git_commit("Fix the parser")
+    );
+    assert_eq!(rt.state.git.message.text, "");
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_git_scenes_draw_with_strict_memos() {
+    let scenes: [(Scene, &str); 3] = [
+        (git::scenes::git, "git-file-unstaged-src/lib.rs"),
+        (git::scenes::git_hunks, "git-unstage-hunk-0"),
+        (git::scenes::jj, "jj-change-kxqyzpwn"),
+    ];
+    for (scene, key) in scenes {
+        let mut rt = runtime(offline, scene);
+        rt.frame(DT);
+        assert!(by_key(&rt.accessibility_json(), key).is_some(), "{key}");
+        assert!(rt.state.git.error().is_none());
+        assert_clean(&rt);
+    }
+}
+#[test]
+fn the_jj_panel_renders_the_status_and_describes_the_change() {
+    let runner: Runner = std::sync::Arc::new(vcs::fixtures::jj_runner());
+    let mut rt = git_runtime(&runner);
+    let tree = rt.accessibility_json();
+    assert_eq!(name(&tree, "git-panel").as_deref(), Some("jj"));
+    assert!(by_key(&tree, "git-file-working-copy-src/lib.rs").is_some());
+    assert!(by_key(&tree, "git-file-working-copy-src/new.rs").is_some());
+    assert_eq!(
+        name(&tree, "jj-change-qpvuntsm").as_deref(),
+        Some("○ qpvuntsm [main] Add the parser")
+    );
+    assert_eq!(
+        name(&tree, "git-head").as_deref(),
+        Some("@ kxqyzpwn · @- qpvuntsm main | Add the parser")
+    );
+    // jj has no index: the hunks of the working copy have no stage button.
+    assert!(by_key(&tree, "git-stage-hunk-0").is_none());
+    type_into(&mut rt, "git-message", "Add new");
+    rt.click("jj-describe");
+    settle(&mut rt);
+    assert_eq!(runner.commands()[3], vcs::Command::jj_describe("Add new"));
+    rt.click("jj-new");
+    settle(&mut rt);
+    assert_eq!(runner.commands()[7], vcs::Command::jj_new());
     assert_clean(&rt);
 }

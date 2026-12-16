@@ -185,7 +185,7 @@ fn report(
     const config = (try parse_args(arena, args, out)) orelse return 2;
     var isolated = try safe_root.IsolatedRoot.create_private(arena, io);
     defer isolated.deinit(arena, io);
-    var extra_buf: [6]safe_root.EnvPair = undefined;
+    var extra_buf: [7]safe_root.EnvPair = undefined;
     var extra_len: usize = 0;
     if (environ) |env_map| {
         for ([_][]const u8{
@@ -200,6 +200,13 @@ fn report(
             }
         }
     }
+    const zig_cache = if (environ) |env_map| env_map.get("ZIG_GLOBAL_CACHE_DIR") else null;
+    const resolved_zig_cache = zig_cache orelse blk: {
+        try Io.Dir.cwd().createDirPath(io, ".zig-cache/test-zig-global");
+        break :blk try Io.Dir.cwd().realPathFileAlloc(io, ".zig-cache/test-zig-global", arena);
+    };
+    extra_buf[extra_len] = .{ .name = "ZIG_GLOBAL_CACHE_DIR", .value = resolved_zig_cache };
+    extra_len += 1;
     extra_buf[extra_len] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
     extra_len += 1;
     extra_buf[extra_len] = .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" };
@@ -209,7 +216,6 @@ fn report(
         if (env_map.get("PATH")) |path| env_cfg.path = path;
     }
     env_cfg.extra_env = extra_buf[0..extra_len];
-
     const outcomes = try arena.alloc(BinaryOutcome, config.binaries.len);
     for (config.binaries, 0..) |spec, i| {
         outcomes[i] = try repeat_binary(arena, io, spec, config.count, config.filters, env_cfg);

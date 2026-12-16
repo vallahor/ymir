@@ -404,7 +404,7 @@ Make them again:
   - `src/gui/app_git.odin`, `app_git_panel.odin`, `app_git_tabs.odin`
   - `src/gui/app_branches.odin`, `app_commits.odin`, `app_stage.odin`, `app_jj.odin`, `app_panel_keep.odin`
   - `src/git/` (the worker, and the `jj` code)
-- Rust source: none yet.
+- Rust source: `crates/ymir-gui/src/git/` (`mod.rs` state and worker, `view.rs`, `scenes.rs`: scenes `git`, `git_hunks`, `jj`) and `crates/ymir-wire/src/vcs.rs` (commands, the `Runner` trait, parsers of `git status --porcelain=v2`, `git diff` hunks, `jj status` and `jj log`). The panel runs `git` and `jj` as child processes on a worker thread, as Odin does. Done: the staged, unstaged and untracked lists, the diff of a file, stage and unstage of a file or a hunk, commit, jj status, log, describe and new change, the branch and the bookmarks. Not done: the tabs, Fetch, Pull, Push, discard, line staging, stash, the log actions, the banners and the worktrees.
 
 ### 10. Pull requests (Odin reference)
 
@@ -417,6 +417,7 @@ Make them again:
 - Wire: none. The GitHub API is called from the client (`YMIR_GITHUB_FAKE` for tests).
 - Zig source: `ui/app/PullRequests.zig`, `pull_requests_view.zig`, `GitHubSource.zig`, `github.zig`, `issue_pr_search.zig`, `ui/gui/github_loader.zig`.
 - Odin source: `src/gui/app_pr.odin`.
+- Rust source: none. The host has no wire method for the pull requests; a port must call the GitHub API from the client.
 
 ### 11. Settings window
 

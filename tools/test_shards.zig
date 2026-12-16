@@ -1,28 +1,67 @@
-//! `zig build test_shards -j2 [-Dshards=2] [-Dshard_seed=123]`.
-//! Run unknown or exclusive cases in metadata order, with no other shard alive. Only exact,
-//! reviewed names can overlap. Print one TSV result per completed case; inherit its stderr.
+//! `zig build test_shards -j2 [-Dshards=4] [-Dshard_seed=123] [-Dfilter=NAME]`.
+//! Run host-wide exclusive cases in metadata order with no other shard alive, then run all
+//! isolated cases across N isolated private roots in parallel. Print one TSV result per
+//! completed case; inherit its stderr.
 const std = @import("std");
 const safe_root = @import("safe_root");
 const gate = @import("gate/common.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Message = std.zig.Server.Message;
-const Lane = enum { serial, first, second };
+
+const SHARDS_MAX: u8 = 16;
 const TESTS_MAX = 100_000;
 const METADATA_BYTES_MAX = 16 << 20;
 const SHARD_SECONDS_MAX = 3600;
 const STARTS_MAX = 64;
 const RECORD_BYTES_MAX = 8192;
+const DEFAULT_WEIGHT_MS: u32 = 50;
 
-// TS test-times-main.log, milliseconds rounded to the nearest integer. These cases only use
-// memory or per-test files. Never opt in a namespace: new cases may mount volumes, change
-// cwd, bind fixed ports, acquire OS locks or exhaust host-wide limits.
+const Lane = union(enum) {
+    serial,
+    shard: u8,
+
+    fn format_label(self: Lane, buf: []u8) []const u8 {
+        return switch (self) {
+            .serial => "serial",
+            .shard => |id| std.fmt.bufPrint(buf, "shard{d}", .{id}) catch "shard",
+        };
+    }
+
+    fn eql(a: Lane, b: Lane) bool {
+        return switch (a) {
+            .serial => b == .serial,
+            .shard => |ai| switch (b) {
+                .serial => false,
+                .shard => |bi| ai == bi,
+            },
+        };
+    }
+};
+
+// Cases that touch host-wide OS resources (e.g. macOS RAM disk mounts under /Volumes)
+// must always run alone in `.serial` before parallel shards start.
+const SERIAL_ONLY = std.StaticStringMap(void).initComptime(.{
+    .{ "subagent.pin.test.subagents pin: on another volume the pin is a copy (RAM disk)", {} },
+    .{ "harness.harness_test.test.harness check: a full disk on a small RAM volume is a " ++
+        "machine problem", {} },
+});
+
+// Measured slow server cases (ms) so greedy load balancing spreads heavy tests across shards.
 const MEASURED_MS = std.StaticStringMap(u32).initComptime(.{
     .{ "providers.golden.test.providers golden 3: a split at every offset and CRLF lines " ++
         "give the same events", 19125 },
+    .{ "agent.tree_print.test.tree print: a git of the print that runs past the git run time " ++
+        "limit gives the same print", 11130 },
     .{ "codemode.codemode_test.test.codemode parity replay: read all large files", 6045 },
+    .{ "syntax.install_tools.test.syntax install tools: live sandbox: zig cc builds the " ++
+        "grammar in the writable folder and cannot write outside it", 5950 },
+    .{ "harness.files_test.test.reference search: scope and failure contract", 5670 },
+    .{ "runner.session_catalog_test.test.test result reuse: Zig project", 4500 },
     .{ "plugin.lua_plugin.test.lua plugin: a provider request hook maps a request body of " ++
         "16 MiB", 3593 },
+    .{ "codemode.helpers_test.test.codemode helpers: steps lane check runs check, fmt, " ++
+        "filtered tests and stops on fail", 3000 },
     .{ "agent.tree_print.test.tree print: a wide last directory includes its last entry", 2573 },
     .{ "regex.pike.test.run's fast paths give the plain Pike VM's results", 2353 },
 });
@@ -30,7 +69,10 @@ const MEASURED_MS = std.StaticStringMap(u32).initComptime(.{
 const Config = struct {
     bin: []const u8,
     seed: []const u8,
-    parallel: bool,
+    shards: u8,
+    zig_cache: []const u8,
+    filters: []const []const u8,
+    stdout_mutex: *Io.Mutex,
 };
 
 pub fn main(init: std.process.Init) u8 {
@@ -43,23 +85,43 @@ pub fn main(init: std.process.Init) u8 {
 fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 4) return error.ExpectedBinaryCountSeed;
+    if (args.len < 4) return error.ExpectedBinaryCountSeed;
     const count = try std.fmt.parseUnsigned(u8, args[2], 10);
-    if (count != 1 and count != 2) return error.ExpectedOneOrTwoShards;
+    if (count == 0 or count > SHARDS_MAX) return error.BadShardCount;
     const seed = std.mem.cutPrefix(u8, args[3], "--seed=") orelse return error.ExpectedSeed;
     _ = try std.fmt.parseUnsigned(u32, seed, 0);
+    const zig_cache = init.environ_map.get("ZIG_GLOBAL_CACHE_DIR") orelse blk: {
+        try Io.Dir.cwd().createDirPath(init.io, ".zig-cache/test-zig-global");
+        break :blk try Io.Dir.cwd().realPathFileAlloc(init.io, ".zig-cache/test-zig-global", arena);
+    };
+    var stdout_mutex: Io.Mutex = .init;
     const config: Config = .{
         .bin = try Io.Dir.cwd().realPathFileAlloc(init.io, args[1], arena),
-        .parallel = count == 2,
+        .shards = count,
         .seed = args[3],
+        .zig_cache = zig_cache,
+        .filters = args[4..],
+        .stdout_mutex = &stdout_mutex,
     };
+
     var failed = try bounded_lane(init, config, .serial);
-    if (config.parallel) {
-        var first = try init.io.concurrent(bounded_lane, .{ init, config, .first });
-        defer _ = first.cancel(init.io) catch false;
-        const second_bad = try bounded_lane(init, config, .second);
-        const first_bad = try first.await(init.io);
-        failed = failed or first_bad or second_bad;
+    if (config.shards > 1) {
+        const Future = Io.Future(@typeInfo(@TypeOf(bounded_lane)).@"fn".return_type.?);
+        var futures: [SHARDS_MAX]?Future = @splat(null);
+        defer for (futures[0..config.shards]) |*slot| {
+            if (slot.*) |*f| _ = f.cancel(init.io) catch false;
+        };
+        for (0..config.shards) |idx| {
+            futures[idx] = try init.io.concurrent(
+                bounded_lane,
+                .{ init, config, Lane{ .shard = @intCast(idx) } },
+            );
+        }
+        for (futures[0..config.shards]) |*slot| {
+            const shard_failed = try slot.*.?.await(init.io);
+            slot.* = null;
+            failed = failed or shard_failed;
+        }
     }
     return @intFromBool(failed);
 }
@@ -116,10 +178,10 @@ fn run_in_root(
     var cwd = try Io.Dir.openDirAbsolute(io, project, .{});
     defer cwd.close(io);
     try Io.Dir.cwd().copyFile(".gitignore", cwd, ".gitignore", io, .{});
-    if (lane == .serial) try stage_inputs(io, project);
+    try stage_inputs(io, project);
 
-    // Do not give child processes the runner's state DB, credentials, git overrides or caches.
-    var extra_buf: [6]safe_root.EnvPair = undefined;
+    // Do not give child processes the runner's state DB, credentials, git overrides or home caches.
+    var extra_buf: [7]safe_root.EnvPair = undefined;
     var extra_len: usize = 0;
     for ([_][]const u8{
         "YMIR_FFF_LIB",
@@ -132,6 +194,8 @@ fn run_in_root(
             extra_len += 1;
         }
     }
+    extra_buf[extra_len] = .{ .name = "ZIG_GLOBAL_CACHE_DIR", .value = config.zig_cache };
+    extra_len += 1;
     extra_buf[extra_len] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
     extra_len += 1;
     extra_buf[extra_len] = .{ .name = "GIT_TERMINAL_PROMPT", .value = "0" };
@@ -210,6 +274,14 @@ fn metadata(arena: Allocator, client: std.zig.Client) !Metadata {
     return .{ .offsets = offsets, .strings = strings };
 }
 
+fn matches_filters(name: []const u8, filters: []const []const u8) bool {
+    if (filters.len == 0) return true;
+    for (filters) |filter| {
+        if (std.mem.find(u8, name, filter) != null) return true;
+    }
+    return false;
+}
+
 fn run_session(
     arena: Allocator,
     io: Io,
@@ -234,30 +306,35 @@ fn run_session(
     var writer = child.stdin.?.writerStreaming(io, &write_buffer);
     const client: std.zig.Client = .{ .in = &reader.interface, .out = &writer.interface };
     const meta = try metadata(arena, client);
-    var loads: [2]u64 = .{ 0, 0 };
+    var loads: [SHARDS_MAX]u64 = @splat(0);
+    var lane_buf: [16]u8 = undefined;
+    const lane_label = lane.format_label(&lane_buf);
     for (meta.offsets, 0..) |offset, index| {
         if (offset >= meta.strings.len) return error.InvalidOffset;
         const name = std.mem.sliceTo(meta.strings[offset..], 0);
-        const dest = if (config.parallel) assign(MEASURED_MS.get(name), &loads) else .serial;
-        if (dest != lane or index < next.*) continue;
+        if (!matches_filters(name, config.filters)) continue;
+        const dest = assign(name, config.shards, loads[0..config.shards]);
+        if (!dest.eql(lane) or index < next.*) continue;
         const start: Io.Timestamp = .now(io, .awake);
         try client.serveRunTest(@intCast(index));
         const flags = read_result(client, index) catch |err| {
             if (err != error.EndOfStream) {
-                std.log.err("{t}: {s} ({s}): {t}", .{ lane, name, config.seed, err });
+                std.log.err("{s}: {s} ({s}): {t}", .{ lane_label, name, config.seed, err });
                 return err;
             }
             const term = try child.wait(io);
-            std.log.err("{t}: crash in {s} ({s}): {any}", .{ lane, name, config.seed, term });
+            std.log.err("{s}: crash in {s} ({s}): {any}", .{ lane_label, name, config.seed, term });
             failed.* = true;
             next.* = @intCast(index + 1);
             return false;
         };
         const ns = start.untilNow(io, .awake).nanoseconds;
         var buffer: [RECORD_BYTES_MAX]u8 = undefined;
-        const line = try std.mem.print(&buffer, "{t}\t{t}\t{d}\t{d}\t{d}\t{s}\t{s}\n", .{
-            lane, flags.status, flags.leak_count, flags.log_err_count, ns, config.seed, name,
+        const line = try std.mem.print(&buffer, "{s}\t{t}\t{d}\t{d}\t{d}\t{s}\t{s}\n", .{
+            lane_label, flags.status, flags.leak_count, flags.log_err_count, ns, config.seed, name,
         });
+        try config.stdout_mutex.lock(io);
+        defer config.stdout_mutex.unlock(io);
         try Io.File.stdout().writeStreamingAll(io, line);
         if (flags.status == .fail or flags.leak_count != 0 or flags.log_err_count != 0)
             failed.* = true;
@@ -277,18 +354,46 @@ fn read_result(client: std.zig.Client, index: usize) !Message.TestResults.Flags 
     return result.flags;
 }
 
-fn assign(duration: ?u32, loads: *[2]u64) Lane {
-    const ms = duration orelse return .serial;
-    const index: u1 = @intFromBool(loads[1] < loads[0]);
-    loads[index] += ms;
-    return if (index == 0) .first else .second;
+fn assign(name: []const u8, shards: u8, loads: []u64) Lane {
+    if (shards <= 1 or SERIAL_ONLY.has(name)) return .serial;
+    var best: u8 = 0;
+    for (1..shards) |i| {
+        if (loads[i] < loads[best]) best = @intCast(i);
+    }
+    loads[best] += MEASURED_MS.get(name) orelse DEFAULT_WEIGHT_MS;
+    return .{ .shard = best };
 }
 
-test "test shards: measured names use the lighter lane; unknown names run alone" {
-    var loads: [2]u64 = .{ 0, 0 };
-    try std.testing.expectEqual(.first, assign(900, &loads));
-    try std.testing.expectEqual(.second, assign(400, &loads));
-    try std.testing.expectEqual(.serial, assign(null, &loads));
-    try std.testing.expectEqual(.second, assign(200, &loads));
-    try std.testing.expectEqualSlices(u64, &.{ 900, 600 }, &loads);
+test "test shards: exclusive cases run serial and isolated cases balance across shards" {
+    var loads: [3]u64 = @splat(0);
+    try std.testing.expectEqual(
+        Lane.serial,
+        assign(
+            "subagent.pin.test.subagents pin: on another volume the pin is a copy (RAM disk)",
+            3,
+            &loads,
+        ),
+    );
+    try std.testing.expectEqual(
+        Lane{ .shard = 0 },
+        assign(
+            "codemode.codemode_test.test.codemode parity replay: read all large files",
+            3,
+            &loads,
+        ),
+    );
+    try std.testing.expectEqual(
+        Lane{ .shard = 1 },
+        assign("regex.pike.test.run's fast paths give the plain Pike VM's results", 3, &loads),
+    );
+    try std.testing.expectEqual(
+        Lane{ .shard = 2 },
+        assign("wire.event.test.small case", 3, &loads),
+    );
+    try std.testing.expectEqual(
+        Lane{ .shard = 2 },
+        assign("wire.event.test.second small case", 3, &loads),
+    );
+    try std.testing.expectEqualSlices(u64, &.{ 6045, 2353, 100 }, &loads);
+    try std.testing.expectEqual(Lane.serial, assign("wire.event.test.small case", 1, loads[0..1]));
 }
