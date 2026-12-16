@@ -7,7 +7,10 @@
 //! The reducer does no I/O: it says which wire call to make (`Call`), and the client reports the
 //! reply (`accepted`, `refused`, `lost`).
 
-use std::fmt;
+use std::collections::hash_map::RandomState;
+use std::fmt::{self, Write as _};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::types::{QueueEntry, TurnMode};
 
@@ -92,6 +95,9 @@ pub enum HoldKind {
     DraftSend,
     Cancel,
     Clear,
+    /// After a lost link, a host entry is gone from the new list and from the timeline: it may
+    /// have run or have been withdrawn.
+    Gap,
 }
 
 /// The known text of a call the host may have applied.
@@ -165,6 +171,15 @@ pub enum Outcome {
     Edit(String),
 }
 
+/// What Stop leaves: the local entries' texts go back to the composer, and `queue/clear` goes
+/// when no other call waits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    /// The local entries' texts, joined; empty when there were none.
+    pub restore: String,
+    pub call: Option<Call>,
+}
+
 /// What the client does with the text a reply gives back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -203,16 +218,13 @@ impl fmt::Display for QueueError {
 
 impl std::error::Error for QueueError {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Queue {
     local: Vec<Entry>,
     remote: Vec<Entry>,
     /// The local entries taken back from the host come first: this many.
     pulled: usize,
     next: u32,
-    requests: u64,
-    /// The prefix of each `client_request_id`.
-    prefix: String,
     hold: Option<Hold>,
     flight: Option<Call>,
     editor: Editor,
@@ -220,16 +232,47 @@ pub struct Queue {
     due: bool,
     /// A `queue.updated` older than this sequence number is stale.
     floor_seq: i64,
+    /// The link was lost: the next host list may miss entries the queue knew (`snapshot`).
+    needs_snapshot: bool,
+}
+
+/// A fresh `client_request_id`: 16 random bytes in lowercase hex, as `ui/app/queue.zig` makes
+/// it. The host replays a cached answer for a known id, so an id must never come back after a
+/// restart; each `RandomState` has keys from the OS's random source.
+pub fn request_id() -> String {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut id = String::with_capacity(32);
+    for half in 0..2u8 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(call);
+        hasher.write_u8(half);
+        // Writing into a String does not fail.
+        let _written = write!(id, "{:016x}", hasher.finish()).is_ok();
+    }
+    id
+}
+
+impl Default for Queue {
+    fn default() -> Queue {
+        Queue {
+            local: Vec::new(),
+            remote: Vec::new(),
+            pulled: 0,
+            next: 1,
+            hold: None,
+            flight: None,
+            editor: Editor::None,
+            due: false,
+            floor_seq: 0,
+            needs_snapshot: false,
+        }
+    }
 }
 
 impl Queue {
-    /// `prefix` starts each `client_request_id`; it names this client among the host's clients.
-    pub fn new(prefix: &str) -> Queue {
-        Queue {
-            prefix: prefix.to_owned(),
-            next: 1,
-            ..Queue::default()
-        }
+    pub fn new() -> Queue {
+        Queue::default()
     }
 
     pub fn local(&self) -> &[Entry] {
@@ -269,9 +312,10 @@ impl Queue {
         }
     }
 
-    /// A new session: every list, hold and edit goes.
-    pub fn reset(&mut self) {
-        *self = Queue::new(&self.prefix);
+    /// Nothing waits: no entry, hold, edit or call in flight. A session's queue that is idle
+    /// need not be kept when another session opens.
+    pub fn idle(&self) -> bool {
+        self.is_empty() && self.flight.is_none() && self.editor == Editor::None
     }
 
     fn key(&mut self) -> Result<Key, QueueError> {
@@ -281,8 +325,7 @@ impl Queue {
     }
 
     fn request(&mut self) -> String {
-        self.requests += 1;
-        format!("{}-{}", self.prefix, self.requests)
+        request_id()
     }
 
     /// The host's list (`queue/list`, `queue.updated`). An entry keeps its key by id.
@@ -314,9 +357,64 @@ impl Queue {
         Ok(())
     }
 
+    /// The host's list after a lost link (`queue/list`). An entry the queue knew that is in
+    /// neither the new list nor the timeline (`delivered`) may have run or have been withdrawn:
+    /// its text joins the hold (`HoldKind::Gap`), as `ui/app/link.zig` installs a snapshot.
+    pub fn snapshot(
+        &mut self,
+        rows: Vec<QueueEntry>,
+        delivered: impl Fn(&str) -> bool,
+    ) -> Result<(), QueueError> {
+        let missing: Vec<String> = if self.needs_snapshot {
+            self.remote
+                .iter()
+                .filter(|e| !rows.iter().any(|row| row.id == e.id) && !delivered(&e.id))
+                .map(|e| e.text.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.load(rows)?;
+        self.needs_snapshot = false;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let missing = missing.join("\n\n");
+        match self.hold.as_mut() {
+            Some(hold) => {
+                if !hold.text.is_empty() {
+                    hold.text.push_str("\n\n");
+                }
+                hold.text.push_str(&missing);
+            }
+            None => {
+                self.hold = Some(Hold {
+                    kind: HoldKind::Gap,
+                    text: missing,
+                    request: String::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The link was lost: the call in flight may have reached the host (`lost`), and the next
+    /// host list is a snapshot (`snapshot`).
+    pub fn link_lost(&mut self) {
+        self.lost();
+        self.needs_snapshot = true;
+    }
+
+    /// A reply with the host's `seq` (`turn/start` with `queued: true`): an older
+    /// `queue.updated` is stale.
+    pub fn floor(&mut self, seq: i64) {
+        self.floor_seq = self.floor_seq.max(seq);
+    }
+
     /// A `queue.updated` event; one older than the last mutation's reply is stale.
     pub fn updated(&mut self, seq: Option<i64>, rows: Vec<QueueEntry>) -> Result<bool, QueueError> {
-        if seq.is_some_and(|seq| seq < self.floor_seq) {
+        // After a lost link only the `queue/list` snapshot may drop a known entry.
+        if self.needs_snapshot || seq.is_some_and(|seq| seq < self.floor_seq) {
             return Ok(false);
         }
         self.load(rows)?;
@@ -508,6 +606,35 @@ impl Queue {
         Ok(Outcome::Call(call))
     }
 
+    /// Stop while a turn runs (`ui/app/queue_link.zig` `clear`): `queue/clear` withdraws the
+    /// host's entries, and its reply puts them and every local entry back in the composer, so
+    /// nothing goes when the interrupted turn ends. While another call waits for its reply, the
+    /// local entries come back at once and the host's stay.
+    pub fn stop(&mut self) -> Stopped {
+        self.due = false;
+        // The entry the composer edits is already in the composer.
+        let editing = match self.editor {
+            Editor::Queue(key) | Editor::Steer(key) => Some(key),
+            Editor::None => None,
+        };
+        let texts: Vec<String> = self
+            .local
+            .drain(..)
+            .filter(|e| Some(e.key) != editing && !e.text.is_empty())
+            .map(|e| e.text)
+            .collect();
+        self.pulled = 0;
+        self.editor = Editor::None;
+        let call = self.clear().ok().and_then(|outcome| match outcome {
+            Outcome::Call(call) => Some(call),
+            _ => None,
+        });
+        Stopped {
+            restore: texts.join("\n\n"),
+            call,
+        }
+    }
+
     /// The host took the call in flight. `turn/start` takes no text back; `queue/cancel` with
     /// its `seq` and `queue/clear` with its `withdrawn` texts and `seq` do.
     pub fn accepted(&mut self, seq: i64, withdrawn: &[QueueEntry]) -> Reply {
@@ -683,6 +810,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn request_ids_are_random_hex_and_a_new_queue_does_not_repeat_them() {
+        let (a, b) = (request_id(), request_id());
+        assert_eq!(a.len(), 32);
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_ne!(a, b);
+        let first = Queue::new().submit("x", TurnMode::Steer, false).unwrap();
+        let again = Queue::new().submit("x", TurnMode::Steer, false).unwrap();
+        let (Outcome::Call(first), Outcome::Call(again)) = (first, again) else {
+            panic!("two calls")
+        };
+        assert_ne!(first.request(), again.request());
+    }
+
+    #[test]
+    fn stop_puts_the_local_entries_back_and_clears_the_host() {
+        let mut q = Queue::new();
+        q.load(vec![row("h1", "R", TurnMode::Queue)]).unwrap();
+        q.submit("A", TurnMode::Queue, true).unwrap();
+        q.submit("B", TurnMode::Queue, true).unwrap();
+        let stopped = q.stop();
+        assert_eq!(stopped.restore, "A\n\nB");
+        assert!(matches!(stopped.call, Some(Call::Clear { .. })));
+        assert!(q.local().is_empty());
+        q.turn_ended();
+        assert!(q.next_due(false).is_none());
+    }
+
+    #[test]
+    fn a_snapshot_after_a_lost_link_holds_the_entries_it_misses() {
+        let mut q = Queue::new();
+        let rows = ["A", "B", "C"].map(|t| row(&format!("h{t}"), t, TurnMode::Queue));
+        q.load(rows.to_vec()).unwrap();
+        q.link_lost();
+        // Only the snapshot may drop a known entry.
+        assert!(!q.updated(Some(9), Vec::new()).unwrap());
+        q.snapshot(vec![rows[1].clone()], |id| id == "hC").unwrap();
+        let hold = q.hold().unwrap();
+        assert_eq!((hold.kind, hold.text.as_str()), (HoldKind::Gap, "A"));
+        assert_eq!(q.remote().len(), 1);
+        // A later list is no snapshot.
+        q.snapshot(Vec::new(), |_| false).unwrap();
+        assert_eq!(q.hold().map(|h| h.text.as_str()), Some("A"));
+    }
+
     fn local(q: &Queue, key: Key, kind: ActionKind) -> Action {
         assert!(q.entry(Source::Local, key).is_some());
         Action {
@@ -694,7 +869,7 @@ mod tests {
 
     #[test]
     fn a_reload_keeps_each_key_by_id_not_by_index() {
-        let mut q = Queue::new("t");
+        let mut q = Queue::new();
         q.load(vec![
             row("a", "A", TurnMode::Queue),
             row("b", "B", TurnMode::Steer),
@@ -721,7 +896,7 @@ mod tests {
 
     #[test]
     fn typing_while_a_turn_runs_queues_locally_and_steer_goes_at_once() {
-        let mut q = Queue::new("t");
+        let mut q = Queue::new();
         let Outcome::Queued(key) = q.submit("later", TurnMode::Queue, true).unwrap() else {
             panic!("queued")
         };
@@ -735,7 +910,7 @@ mod tests {
         else {
             panic!("a steer")
         };
-        assert_eq!((mode, request.as_str()), (TurnMode::Steer, "t-1"));
+        assert_eq!((mode, request.len()), (TurnMode::Steer, 32));
         assert_eq!(q.accepted(0, &[]), Reply::Done);
         assert_eq!(q.next_due(true), None);
         q.turn_ended();
@@ -755,7 +930,7 @@ mod tests {
 
     #[test]
     fn send_now_remove_and_edit_act_on_their_key() {
-        let mut q = Queue::new("t");
+        let mut q = Queue::new();
         let Outcome::Queued(a) = q.submit("A", TurnMode::Queue, true).unwrap() else {
             panic!()
         };
@@ -795,7 +970,7 @@ mod tests {
 
     #[test]
     fn a_lost_reply_holds_the_text_and_it_is_never_resent() {
-        let mut q = Queue::new("t");
+        let mut q = Queue::new();
         let Outcome::Queued(a) = q.submit("A", TurnMode::Queue, true).unwrap() else {
             panic!()
         };
@@ -818,7 +993,7 @@ mod tests {
 
     #[test]
     fn a_refusal_keeps_the_entry_and_does_not_retry() {
-        let mut q = Queue::new("t");
+        let mut q = Queue::new();
         let Outcome::Queued(_) = q.submit("A", TurnMode::Queue, true).unwrap() else {
             panic!()
         };
@@ -832,7 +1007,7 @@ mod tests {
 
     #[test]
     fn a_steer_taken_back_or_edited_returns_to_the_local_queue() {
-        let mut q = Queue::new("t");
+        let mut q = Queue::new();
         q.load(vec![
             row("s1", "steer one", TurnMode::Steer),
             row("q1", "queued", TurnMode::Queue),
@@ -877,7 +1052,7 @@ mod tests {
 
     #[test]
     fn a_clear_restores_every_text_and_a_lost_clear_holds_them() {
-        let mut q = Queue::new("t");
+        let mut q = Queue::new();
         q.load(vec![row("a", "A", TurnMode::Steer)]).unwrap();
         q.submit("L", TurnMode::Queue, true).unwrap();
         q.clear().unwrap();

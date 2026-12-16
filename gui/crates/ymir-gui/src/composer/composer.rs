@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, Kit, Select, SelectOption, SelectState, Te
 use ymir_wire::client::ComposerNote;
 use ymir_wire::fixtures::{event, item};
 use ymir_wire::queue::{Action, Call, Outcome};
-use ymir_wire::types::TurnMode;
+use ymir_wire::types::{Access, SettingKey, Thinking, TurnMode};
 use ymir_wire::{EventType, ItemKind, ItemStatus, Transport};
 
 use super::attachments::{self, Attachments};
@@ -17,78 +17,25 @@ use crate::State;
 const ROWS_MAX: usize = 8;
 const COMPOSER: &str = "composer";
 
-/// The session's `mode` setting: what the agent may do without asking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    ReadOnly,
-    Ask,
-    Auto,
-    Full,
-}
-
-impl Access {
-    pub const ALL: [Access; 4] = [Access::ReadOnly, Access::Ask, Access::Auto, Access::Full];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Access::ReadOnly => "read-only",
-            Access::Ask => "ask",
-            Access::Auto => "auto",
-            Access::Full => "full",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Access::ReadOnly => "Read-only",
-            Access::Ask => "Ask",
-            Access::Auto => "Auto",
-            Access::Full => "Full access",
-        }
+/// The access picker's text of each `mode` setting.
+const fn access_label(access: Access) -> &'static str {
+    match access {
+        Access::ReadOnly => "Read-only",
+        Access::Ask => "Ask",
+        Access::Auto => "Auto",
+        Access::Full => "Full access",
     }
 }
 
-/// The session's `thinking` setting: the reasoning effort.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Thinking {
-    Adaptive,
-    Off,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-}
-
-impl Thinking {
-    pub const ALL: [Thinking; 6] = [
-        Thinking::Adaptive,
-        Thinking::Off,
-        Thinking::Low,
-        Thinking::Medium,
-        Thinking::High,
-        Thinking::Xhigh,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Thinking::Adaptive => "adaptive",
-            Thinking::Off => "off",
-            Thinking::Low => "low",
-            Thinking::Medium => "medium",
-            Thinking::High => "high",
-            Thinking::Xhigh => "xhigh",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Thinking::Adaptive => "Adaptive",
-            Thinking::Off => "Off",
-            Thinking::Low => "Low",
-            Thinking::Medium => "Medium",
-            Thinking::High => "High",
-            Thinking::Xhigh => "Extra high",
-        }
+/// The effort picker's text of each `thinking` setting.
+const fn thinking_label(thinking: Thinking) -> &'static str {
+    match thinking {
+        Thinking::Adaptive => "Adaptive",
+        Thinking::Off => "Off",
+        Thinking::Low => "Low",
+        Thinking::Medium => "Medium",
+        Thinking::High => "High",
+        Thinking::Xhigh => "Extra high",
     }
 }
 
@@ -176,6 +123,29 @@ impl<T: Transport> State<T> {
         }
     }
 
+    /// Shows `session`: the picks of the previous one go, and its queue waits for its return.
+    pub fn select_session(&mut self, session: &str) {
+        self.client.select(session);
+        self.dock.model = None;
+        self.dock.access = None;
+        self.dock.thinking = None;
+        self.dock.pickers = Pickers::default();
+        self.dock.popup = Popup::default();
+        self.dock.notice = None;
+    }
+
+    /// Attaches the dropped files the reader thread sent; a refused one shows in the notice.
+    pub(crate) fn poll_attachments(&mut self) -> bool {
+        match self.dock.attachments.poll() {
+            Some(Ok(())) => true,
+            Some(Err(error)) => {
+                self.dock.notice = Some(error);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The user checked the session: the held text comes back into an empty composer.
     pub fn release_hold(&mut self) {
         if let Some(hold) = self.client.queue_mut().release_hold()
@@ -195,11 +165,25 @@ impl<T: Transport> State<T> {
     /// What the last reply asks of the composer.
     pub(crate) fn take_note(&mut self) -> bool {
         match self.client.take_note() {
-            Some(ComposerNote::Sent) => {
-                self.composer.clear();
+            Some(ComposerNote::Sent(sent)) => {
+                // Text typed while the send was in flight stays.
+                let text = &self.composer.text;
+                if let Some(rest) = text.trim_start().strip_prefix(sent.as_str()) {
+                    let rest = rest.trim_start().to_owned();
+                    self.replace(rest);
+                }
                 self.dock.attachments.clear();
             }
             Some(ComposerNote::Replace(text)) => self.replace(text),
+            Some(ComposerNote::Restore(text)) => {
+                let draft = self.composer.text.trim();
+                let text = if draft.is_empty() {
+                    text
+                } else {
+                    format!("{text}\n\n{draft}")
+                };
+                self.replace(text);
+            }
             None => return false,
         }
         true
@@ -258,7 +242,7 @@ pub fn dock<T: Transport + 'static>(
         .accepts_extensions(&["png"])
         .on_drop_files(
             |s: &mut State<T>, files: &[std::path::PathBuf], _: &mut Tx| {
-                s.dock.attachments.drop_files(files);
+                s.dock.notice = s.dock.attachments.drop_files(files).err();
             },
         );
     if let Some(queue) = queue_view(s, k) {
@@ -289,9 +273,11 @@ pub fn dock<T: Transport + 'static>(
                 let Some(image) = content.image() else {
                     return false;
                 };
-                s.dock
+                s.dock.notice = s
+                    .dock
                     .attachments
-                    .add_png("Pasted image", image.png().to_vec());
+                    .add_png("Pasted image", image.png().to_vec())
+                    .err();
                 true
             },
         )
@@ -352,11 +338,11 @@ fn pickers<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>
         .collect();
     let access: Vec<SelectOption> = Access::ALL
         .iter()
-        .map(|a| SelectOption::new(a.as_str(), a.label()))
+        .map(|&a| SelectOption::new(a.as_str(), access_label(a)))
         .collect();
     let thinking: Vec<SelectOption> = Thinking::ALL
         .iter()
-        .map(|t| SelectOption::new(t.as_str(), t.label()))
+        .map(|&t| SelectOption::new(t.as_str(), thinking_label(t)))
         .collect();
     let turn_modes = [
         SelectOption::new(TurnMode::Queue.as_str(), "Queue while running"),
@@ -371,7 +357,7 @@ fn pickers<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>
         })
         .on_choose(|s: &mut State<T>, id, _| {
             s.dock.model = Some(id.to_owned());
-            s.client.write_setting("model", id);
+            s.client.write_setting(SettingKey::Model, id);
         })
         .build(k, overlays)
         .key("model");
@@ -383,8 +369,8 @@ fn pickers<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>
             &mut s.dock.pickers.access
         })
         .on_choose(|s: &mut State<T>, id, _| {
-            s.dock.access = Access::ALL.into_iter().find(|a| a.as_str() == id);
-            s.client.write_setting("mode", id);
+            s.dock.access = Access::parse(id);
+            s.client.write_setting(SettingKey::Mode, id);
         })
         .build(k, overlays)
         .key("access");
@@ -396,8 +382,8 @@ fn pickers<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>
             &mut s.dock.pickers.thinking
         })
         .on_choose(|s: &mut State<T>, id, _| {
-            s.dock.thinking = Thinking::ALL.into_iter().find(|t| t.as_str() == id);
-            s.client.write_setting("thinking", id);
+            s.dock.thinking = Thinking::parse(id);
+            s.client.write_setting(SettingKey::Thinking, id);
         })
         .build(k, overlays)
         .key("thinking");
@@ -408,10 +394,7 @@ fn pickers<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>
             &mut s.dock.pickers.turn_mode
         })
         .on_choose(|s: &mut State<T>, id, _| {
-            if let Some(mode) = [TurnMode::Queue, TurnMode::Steer]
-                .into_iter()
-                .find(|m| m.as_str() == id)
-            {
+            if let Some(mode) = TurnMode::parse(id) {
                 s.dock.turn_mode = mode;
             }
         })

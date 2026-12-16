@@ -35,8 +35,9 @@ toolbar shows the connection state and the last error; the client connects again
 - No server requests: the client offers no approval or dialog capability in `initialize`, so
   turns that need an approval or a dialog do not go on from the GUI.
 - Attachments: images come from a paste (`on_input_paste`, the clipboard's PNG) or a drop of
-  `.png` files (`on_drop_files`, read in the drop handler); other image types are not decoded
-  for the wire. Images go only with a text sent at once, never with a queued entry.
+  `.png` files (`on_drop_files`, read on a reader thread, at most 2 MiB of PNG per message);
+  other image types are not decoded for the wire. Images go only with a text sent at once,
+  never with a queued entry.
 - Settings: the model, access and effort pickers send `settings/write` (session scope) but do
   not read the current values (`settings/read`), so they show a value only after a choice.
 - Unix sockets only: there is no Windows named-pipe transport yet.

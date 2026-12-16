@@ -23,6 +23,8 @@ const FENCE_MIN: usize = 3;
 const FENCE_INDENT_MAX: usize = 3;
 /// A session mention: its colon is part of the path.
 const SESSION_PREFIX: &str = "ymir:";
+/// A subagent mention (`@subagent:yw_…`): its colon is part of the path too.
+const SUBAGENT_PREFIX: &str = "subagent:";
 
 /// What a trigger symbol opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,9 +211,12 @@ fn mention_at(text: &str, start: usize, symbol_len: usize) -> Mention {
         }
         at += 1;
     } else {
-        let session = text[at..]
-            .get(..SESSION_PREFIX.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(SESSION_PREFIX));
+        let prefixed = |prefix: &str| {
+            text[at..]
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        };
+        let session = prefixed(SESSION_PREFIX) || prefixed(SUBAGENT_PREFIX);
         while let Some(c) = char_at(text, at) {
             if is_space(c) || c == '`' {
                 break;
@@ -569,6 +574,8 @@ mod tests {
         );
         expect_mention("@C:/x/a.zig:main", "C:/x/a.zig", "main", Status::Valid);
         expect_mention("@ymir:s_1", "ymir:s_1", "", Status::Plain);
+        expect_mention("@subagent:yw_1", "subagent:yw_1", "", Status::Plain);
+        expect_mention("@SUBAGENT:yw_2", "SUBAGENT:yw_2", "", Status::Plain);
         expect_mention("@:main", "", "main", Status::Valid);
         expect_mention("@a.zig:", "a.zig", "", Status::Incomplete);
         expect_mention("@a.zig:$", "a.zig", "$", Status::Incomplete);

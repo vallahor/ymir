@@ -193,7 +193,7 @@ fn session_row<T: Transport + 'static>(
     let mut r = SidebarRow::new(title)
         .detail(session.status.as_str())
         .selected(selected)
-        .on_select(move |s: &mut State<T>, _: &mut Tx| s.client.select(&id));
+        .on_select(move |s: &mut State<T>, _: &mut Tx| s.select_session(&id));
     if busy {
         r = r.status(RowStatus::Busy);
     }
@@ -316,7 +316,8 @@ fn setup<T: Transport>(s: &mut State<T>, waker: Waker) {
 fn poll<T: Transport>(s: &mut State<T>, now: f64, _: &mut Tx) -> bool {
     // Whole milliseconds; a negative or huge clock saturates.
     s.dock.clock_ms = (now * 1000.0) as u64;
-    !s.offline && s.pump()
+    let attached = s.poll_attachments();
+    (!s.offline && s.pump()) || attached
 }
 
 /// The scenes: the client holds fixtures and no host is started.

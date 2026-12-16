@@ -4,7 +4,7 @@
 use rune::{El, col, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit};
 use ymir_wire::Transport;
-use ymir_wire::queue::{Action, ActionKind, Editor, Entry, Source};
+use ymir_wire::queue::{Action, ActionKind, Editor, Entry, Hold, HoldKind, Source};
 use ymir_wire::types::TurnMode;
 
 use crate::State;
@@ -25,7 +25,7 @@ pub fn queue_view<T: Transport + 'static>(s: &State<T>, k: &Kit) -> Option<El> {
         .w_full()
         .gap(6.0);
     if let Some(hold) = queue.hold() {
-        list = list.child(hold_bubble::<T>(&hold.text, k));
+        list = list.child(hold_bubble::<T>(hold, k));
     }
     for entry in queue.remote() {
         list = list.child(bubble::<T>(Source::Remote, entry, queue.editor(), k));
@@ -97,8 +97,16 @@ fn bubble<T: Transport + 'static>(source: Source, entry: &Entry, editor: Editor,
         .child(actions)
 }
 
-/// A call whose reply was lost: its text is never sent again; the user checks the session.
-fn hold_bubble<T: Transport + 'static>(held: &str, k: &Kit) -> El {
+/// A call whose reply was lost, or host entries a lost link hid: the text is never sent again;
+/// the user checks the session.
+fn hold_bubble<T: Transport + 'static>(hold: &Hold, k: &Kit) -> El {
+    let held = hold.text.as_str();
+    let tag = match hold.kind {
+        HoldKind::Gap => "Queue history incomplete. Review last known text before sending",
+        HoldKind::Send | HoldKind::DraftSend | HoldKind::Cancel | HoldKind::Clear => {
+            "May have been delivered: check the session"
+        }
+    };
     let release = Button::new("Checked")
         .variant(ButtonVariant::Ghost)
         .on_press(|s: &mut State<T>| s.release_hold())
@@ -106,7 +114,7 @@ fn hold_bubble<T: Transport + 'static>(held: &str, k: &Kit) -> El {
         .key("queue-hold-release");
     dashed("queue-hold".to_owned(), held, k)
         .child(
-            Badge::new("May have been delivered: check the session")
+            Badge::new(tag)
                 .variant(BadgeVariant::Warning)
                 .build(k)
                 .key("tag"),

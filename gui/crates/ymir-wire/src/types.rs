@@ -97,6 +97,28 @@ wire_enum!(EventType {
 });
 
 wire_enum!(
+    /// The session's `mode` setting: what the agent may do without asking.
+    Access { ReadOnly = "read-only", Ask = "ask", Auto = "auto", Full = "full" }
+);
+
+wire_enum!(
+    /// The session's `thinking` setting: the reasoning effort.
+    Thinking {
+        Adaptive = "adaptive",
+        Off = "off",
+        Low = "low",
+        Medium = "medium",
+        High = "high",
+        Xhigh = "xhigh",
+    }
+);
+
+wire_enum!(
+    /// The session keys the composer's pickers write (`settings/write`).
+    SettingKey { Model = "model", Mode = "mode", Thinking = "thinking" }
+);
+
+wire_enum!(
     /// The `data.kind` of an error reply.
     ErrorKind {
         Parse = "parse",
@@ -771,6 +793,9 @@ mod tests {
         round_trip(TurnMode::ALL, TurnMode::as_str);
         round_trip(SearchBackend::ALL, SearchBackend::as_str);
         round_trip(WriteScope::ALL, WriteScope::as_str);
+        round_trip(Access::ALL, Access::as_str);
+        round_trip(Thinking::ALL, Thinking::as_str);
+        round_trip(SettingKey::ALL, SettingKey::as_str);
         round_trip(RequestCapability::ALL, RequestCapability::as_str);
         round_trip(RequestKind::ALL, RequestKind::as_str);
         round_trip(ApprovalDecision::ALL, ApprovalDecision::as_str);

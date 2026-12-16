@@ -12,5 +12,6 @@ mod mention_popup;
 mod queue_view;
 
 pub use attachments::{Attachment, Attachments};
-pub use composer::{Access, Dock, Thinking, dock};
+pub use composer::{Dock, dock};
 pub use mention_popup::KEY as MENTION_POPUP;
+pub use ymir_wire::types::{Access, Thinking};

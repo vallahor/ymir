@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::jsonrpc::{
     INITIALIZED_LINE, Incoming, PROTOCOL_VERSION, RpcError, decode_line, encode_request,
 };
+use crate::mention::QUERY_BYTES_MAX;
 use crate::queue::{
     Call, Outcome, Queue, QueueError, Reply as QueueReply, StopDecision, StopGuard,
 };
@@ -18,12 +19,12 @@ use crate::sessions::Sessions;
 use crate::timeline::{Change, Reply, Timeline};
 use crate::transport::{ConnectionState, Inbound, Transport, TransportError, Wake};
 use crate::types::{
-    ClientCapabilities, ClientInfo, CommandInfo, CommandsListResult, EventType, FilesFindParams,
-    FilesFindResult, Image, InitializeParams, Input, Method, ModelInfo, ModelListParams,
-    ModelListResult, MutateParams, ProjectSessionsParams, ProjectSessionsResult, QueueCancelParams,
-    QueueClearResult, QueueEntry, QueueResult, Request, RequestCapability, RespondParams,
-    SessionParams, SettingsWriteParams, SkillInfo, SnapshotMode, SubscribeParams, SubscribeResult,
-    TurnMode, TurnStartParams, WriteScope,
+    ClientCapabilities, ClientInfo, CommandInfo, CommandsListResult, ErrorKind, EventType,
+    FilesFindParams, FilesFindResult, Image, InitializeParams, Input, Method, ModelInfo,
+    ModelListParams, ModelListResult, MutateParams, ProjectSessionsParams, ProjectSessionsResult,
+    QueueCancelParams, QueueClearResult, QueueEntry, QueueResult, Request, RequestCapability,
+    RespondParams, SessionParams, SettingKey, SettingsWriteParams, SkillInfo, SnapshotMode,
+    SubscribeParams, SubscribeResult, TurnMode, TurnStartParams, WriteScope,
 };
 
 pub const CLIENT_NAME: &str = "ymir-gui-rs";
@@ -40,8 +41,12 @@ enum Pending {
     Subscribe {
         session: String,
     },
-    /// The call the queue has in flight.
-    Queue(Method),
+    /// The call the queue of `session` has in flight, by its `client_request_id`.
+    Queue {
+        method: Method,
+        session: String,
+        request: String,
+    },
     QueueList {
         session: String,
     },
@@ -57,10 +62,12 @@ enum Pending {
 /// What the composer does after a reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComposerNote {
-    /// The host took the composer's own text: empty it.
-    Sent,
+    /// The host took this text of the composer: take it out, and keep what was typed since.
+    Sent(String),
     /// Put this text in the composer.
     Replace(String),
+    /// Put this text back in the composer, before its draft.
+    Restore(String),
 }
 
 /// The completion data of the selected session: `commands/list`, `model/list` and the last
@@ -104,7 +111,12 @@ pub struct Client<T: Transport> {
     initialized: Option<u64>,
     /// What the composer does after the last reply that concerns it.
     note: Option<ComposerNote>,
+    /// The queue of the selected session.
     queue: Queue,
+    /// The queues of the other sessions that still hold entries, a hold or a call in flight.
+    parked: HashMap<String, Queue>,
+    /// The texts a reply gave back to a session not shown: its selection restores them.
+    parked_notes: HashMap<String, String>,
     catalog: Catalog,
     stop: StopGuard,
 }
@@ -124,7 +136,9 @@ impl<T: Transport> Client<T> {
             error: None,
             initialized: None,
             note: None,
-            queue: Queue::new(CLIENT_NAME),
+            queue: Queue::new(),
+            parked: HashMap::new(),
+            parked_notes: HashMap::new(),
             catalog: Catalog::default(),
             stop: StopGuard::default(),
         }
@@ -250,15 +264,19 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Stop: the first press withdraws the host's queue and interrupts; another one within
-    /// `STOP_WAIT_MS` waits for the turn to end.
+    /// Stop: the first press withdraws the host's queue (`queue/clear`), puts the local entries
+    /// back in the composer and interrupts, so nothing goes when the turn ends; another press
+    /// within `STOP_WAIT_MS` waits for the turn to end.
     pub fn stop(&mut self, now_ms: u64) -> StopDecision {
         let decision = self.stop.request_stop(self.running(), now_ms);
-        if decision == StopDecision::ClearAndAbort
-            && !self.queue.remote().is_empty()
-            && let Ok(Outcome::Call(call)) = self.queue.clear()
-        {
-            self.dispatch(call, Vec::new());
+        if decision == StopDecision::ClearAndAbort {
+            let stopped = self.queue.stop();
+            if !stopped.restore.is_empty() {
+                self.note = Some(ComposerNote::Restore(stopped.restore));
+            }
+            if let Some(call) = stopped.call {
+                self.dispatch(call, Vec::new());
+            }
         }
         if decision != StopDecision::Ignored {
             // A failed send is kept in `error`.
@@ -267,9 +285,10 @@ impl<T: Transport> Client<T> {
         decision
     }
 
-    /// Asks for the project's paths that match `query`, once per query.
+    /// Asks for the project's paths that match `query`, once per query; the host takes a query
+    /// of at most `QUERY_BYTES_MAX` bytes.
     pub fn find_files(&mut self, query: &str) {
-        if self.catalog.files_asked.as_deref() == Some(query) {
+        if query.len() > QUERY_BYTES_MAX || self.catalog.files_asked.as_deref() == Some(query) {
             return;
         }
         let Some(session) = self.selected().map(str::to_owned) else {
@@ -288,15 +307,15 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// `settings/write` of a session key (`model`, `mode`, `thinking`).
-    pub fn write_setting(&mut self, key: &str, value: &str) {
+    /// `settings/write` of a session key.
+    pub fn write_setting(&mut self, key: SettingKey, value: &str) {
         let Some(session) = self.selected().map(str::to_owned) else {
             return;
         };
         let params = SettingsWriteParams {
             session,
             scope: WriteScope::Session,
-            key: key.to_owned(),
+            key: key.as_str().to_owned(),
             value: Value::String(value.to_owned()),
         };
         self.request_or_note(Method::SettingsWrite, &params);
@@ -308,6 +327,8 @@ impl<T: Transport> Client<T> {
             self.queue.refused();
             return;
         };
+        let request = call.request().to_owned();
+        let target = (session.clone(), request);
         let result = match call {
             Call::Start {
                 text,
@@ -324,7 +345,7 @@ impl<T: Transport> Client<T> {
                     mode: Some(mode),
                     client_request_id: Some(request),
                 };
-                self.queued_request(Method::TurnStart, &params)
+                self.queued_request(Method::TurnStart, &params, target)
             }
             Call::Cancel { id, request, .. } => {
                 let params = QueueCancelParams {
@@ -332,26 +353,28 @@ impl<T: Transport> Client<T> {
                     id,
                     client_request_id: Some(request),
                 };
-                self.queued_request(Method::QueueCancel, &params)
+                self.queued_request(Method::QueueCancel, &params, target)
             }
             Call::Clear { request } => {
                 let params = MutateParams {
                     session,
                     client_request_id: Some(request),
                 };
-                self.queued_request(Method::QueueClear, &params)
+                self.queued_request(Method::QueueClear, &params, target)
             }
         };
-        match result {
-            Ok(()) => {}
-            Err(error @ TransportError::NotConnected) => {
-                self.queue.refused();
-                self.error = Some(error.to_string());
+        if let Err(error) = result {
+            // No byte of an unencoded line or a line for no link went out: the host never saw
+            // the call. A line the link took may have reached it.
+            match error {
+                TransportError::NotConnected
+                | TransportError::Encode(_)
+                | TransportError::Frame(_) => {
+                    self.queue.refused();
+                }
+                TransportError::Closed => self.queue.lost(),
             }
-            Err(error) => {
-                self.queue.lost();
-                self.error = Some(error.to_string());
-            }
+            self.error = Some(error.to_string());
         }
     }
 
@@ -359,11 +382,27 @@ impl<T: Transport> Client<T> {
         &mut self,
         method: Method,
         params: &impl Serialize,
+        (session, request): (String, String),
     ) -> Result<(), TransportError> {
         if !self.ready {
             return Err(TransportError::NotConnected);
         }
-        self.send(method, params, Pending::Queue(method))
+        let pending = Pending::Queue {
+            method,
+            session,
+            request,
+        };
+        self.send(method, params, pending)
+    }
+
+    /// The queue of `session` whose call in flight went with `request`; `None` for a late reply.
+    fn queue_of(&mut self, session: &str, request: &str) -> Option<&mut Queue> {
+        let queue = if self.selected() == Some(session) {
+            Some(&mut self.queue)
+        } else {
+            self.parked.get_mut(session)
+        };
+        queue.filter(|q| q.flight().is_some_and(|call| call.request() == request))
     }
 
     /// Shows `session` and subscribes to it; the previous one is unsubscribed while the link is
@@ -372,6 +411,15 @@ impl<T: Transport> Client<T> {
         if self.selected() == Some(session) {
             return;
         }
+        // Each session keeps its own entries, hold and call in flight.
+        let queue = self.parked.remove(session).unwrap_or_default();
+        let previous = std::mem::replace(&mut self.queue, queue);
+        if let Some(name) = self.selected().map(str::to_owned)
+            && !previous.idle()
+        {
+            self.parked.insert(name, previous);
+        }
+        self.note = self.parked_notes.remove(session).map(ComposerNote::Restore);
         if let Some(previous) = self.timeline.take()
             && self.ready
         {
@@ -385,7 +433,6 @@ impl<T: Transport> Client<T> {
             timeline.open_request(request);
         }
         self.timeline = Some(timeline);
-        self.queue.reset();
         self.catalog = Catalog::default();
         self.stop.clear();
         self.subscribe();
@@ -443,7 +490,10 @@ impl<T: Transport> Client<T> {
         self.ready = false;
         self.pending.clear();
         // A call in flight may have reached the host before the link changed.
-        self.queue.lost();
+        self.queue.link_lost();
+        for queue in self.parked.values_mut() {
+            queue.link_lost();
+        }
         self.state = state;
         if let ConnectionState::Connected { generation } = self.state
             && self.initialized != Some(generation)
@@ -553,8 +603,18 @@ impl<T: Transport> Client<T> {
         let value = match result {
             Ok(value) => value,
             Err(error) => {
-                if matches!(pending, Pending::Queue(_)) {
-                    self.queue.refused();
+                if let Pending::Queue {
+                    session, request, ..
+                } = &pending
+                {
+                    let refused = refusal(&error);
+                    if let Some(queue) = self.queue_of(session, request) {
+                        if refused {
+                            queue.refused();
+                        } else {
+                            queue.lost();
+                        }
+                    }
                 }
                 self.error = Some(format!("{}: {}", pending_name(&pending), error.message));
                 return true;
@@ -602,13 +662,20 @@ impl<T: Transport> Client<T> {
                     }
                 }
             }
-            Pending::Queue(_) => self.queue_reply(&value),
+            Pending::Queue {
+                ref session,
+                ref request,
+                ..
+            } => self.queue_reply(session, request, &value),
             Pending::QueueList { ref session } => {
                 if self.selected() != Some(session.as_str()) {
                     return false;
                 }
-                if let Some(result) = self.decode::<QueueResult>(&pending, value)
-                    && let Err(error) = self.queue.load(result.queue)
+                let timeline = self.timeline.as_ref();
+                let delivered = |id: &str| timeline.is_some_and(|t| t.row(id).is_some());
+                if let Some(result) =
+                    decode_or_note::<QueueResult>(&mut self.error, &pending, value)
+                    && let Err(error) = self.queue.snapshot(result.queue, delivered)
                 {
                     self.error = Some(format!("queue/list: {error}"));
                 }
@@ -642,19 +709,55 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// The host took the queue's call in flight: the composer may get text back.
-    fn queue_reply(&mut self, value: &Value) -> bool {
-        let draft = matches!(self.queue.flight(), Some(Call::Start { key: None, .. }));
+    /// The host took the call in flight of `session`'s queue: the composer may get text back.
+    /// A `turn/start` the host queued (`queued: true`) makes an older `queue.updated` stale.
+    fn queue_reply(&mut self, session: &str, request: &str, value: &Value) -> bool {
+        let shown = self.selected() == Some(session);
+        let Some(queue) = self.queue_of(session, request) else {
+            return false;
+        };
+        let sent = match queue.flight() {
+            Some(Call::Start {
+                key: None, text, ..
+            }) => Some(text.clone()),
+            _ => None,
+        };
         let seq = value.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        if value.get("queued").and_then(Value::as_bool) == Some(true) {
+            queue.floor(seq);
+        }
         let withdrawn = serde_json::from_value::<QueueClearResult>(value.clone())
             .map(|result| result.withdrawn)
             .unwrap_or_default();
-        self.note = match self.queue.accepted(seq, &withdrawn) {
-            QueueReply::Done if draft => Some(ComposerNote::Sent),
-            QueueReply::Done => self.note.take(),
-            QueueReply::Edit(text) | QueueReply::Restore(text) => Some(ComposerNote::Replace(text)),
+        let note = match queue.accepted(seq, &withdrawn) {
+            QueueReply::Done => sent.map(ComposerNote::Sent),
+            QueueReply::Edit(text) => Some(ComposerNote::Replace(text)),
+            QueueReply::Restore(text) if text.is_empty() => None,
+            QueueReply::Restore(text) => Some(ComposerNote::Restore(text)),
         };
+        match note {
+            Some(note) if shown => self.set_note(note),
+            // The composer shows another session: its text comes back on its selection.
+            Some(ComposerNote::Replace(text) | ComposerNote::Restore(text)) if !text.is_empty() => {
+                let kept = self.parked_notes.entry(session.to_owned()).or_default();
+                if !kept.is_empty() {
+                    kept.push_str("\n\n");
+                }
+                kept.push_str(&text);
+            }
+            _ => {}
+        }
         true
+    }
+
+    /// Keeps `note` for the composer; a text to restore joins one not yet taken, before it.
+    fn set_note(&mut self, note: ComposerNote) {
+        self.note = match (self.note.take(), note) {
+            (Some(ComposerNote::Restore(kept)), ComposerNote::Restore(text)) => {
+                Some(ComposerNote::Restore(format!("{text}\n\n{kept}")))
+            }
+            (_, note) => Some(note),
+        };
     }
 
     /// The selected session's queue, commands and models.
@@ -686,13 +789,7 @@ impl<T: Transport> Client<T> {
 
     /// The result of `pending`, or `None` with the error kept.
     fn decode<R: DeserializeOwned>(&mut self, pending: &Pending, value: Value) -> Option<R> {
-        match serde_json::from_value(value) {
-            Ok(result) => Some(result),
-            Err(error) => {
-                self.error = Some(format!("{}: {error}", pending_name(pending)));
-                None
-            }
-        }
+        decode_or_note(&mut self.error, pending, value)
     }
 
     /// Subscribes to the selected session once the handshake is done.
@@ -749,6 +846,46 @@ impl<T: Transport> Client<T> {
     }
 }
 
+/// The result of `pending`, or `None` with the error kept in `error`.
+fn decode_or_note<R: DeserializeOwned>(
+    error: &mut Option<String>,
+    pending: &Pending,
+    value: Value,
+) -> Option<R> {
+    match serde_json::from_value(value) {
+        Ok(result) => Some(result),
+        Err(decode) => {
+            *error = Some(format!("{}: {decode}", pending_name(pending)));
+            None
+        }
+    }
+}
+
+/// The error proves the host applied nothing (`ui/app/queue_link.zig`): a known precondition or
+/// admission failure. An internal error may follow a committed call, and an error without a
+/// kind proves nothing.
+fn refusal(error: &RpcError) -> bool {
+    let Some(data) = &error.data else {
+        return false;
+    };
+    match data.kind {
+        ErrorKind::Parse
+        | ErrorKind::InvalidRequest
+        | ErrorKind::MethodNotFound
+        | ErrorKind::InvalidParams
+        | ErrorKind::Overloaded
+        | ErrorKind::NotInitialized
+        | ErrorKind::Forbidden
+        | ErrorKind::Unsupported
+        | ErrorKind::NotFound
+        | ErrorKind::Unauthorized => true,
+        ErrorKind::Internal
+        | ErrorKind::CursorGone
+        | ErrorKind::Conflict
+        | ErrorKind::SettingScope => false,
+    }
+}
+
 fn pending_name(pending: &Pending) -> &'static str {
     match pending {
         Pending::Initialize => Method::Initialize.as_str(),
@@ -758,7 +895,7 @@ fn pending_name(pending: &Pending) -> &'static str {
         Pending::Commands => Method::CommandsList.as_str(),
         Pending::Models => Method::ModelList.as_str(),
         Pending::Files { .. } => Method::FilesFind.as_str(),
-        Pending::Queue(method) | Pending::Ack(method) => method.as_str(),
+        Pending::Queue { method, .. } | Pending::Ack(method) => method.as_str(),
     }
 }
 
@@ -767,6 +904,7 @@ mod tests {
     use super::*;
     use crate::fake::FakeHost;
     use crate::fixtures::{event, item, session};
+    use crate::queue::HoldKind;
     use crate::types::{EventType, ItemKind, ItemStatus, SessionStatus};
     use serde_json::json;
 
@@ -876,18 +1014,27 @@ mod tests {
         client
             .submit("hello there", TurnMode::Steer, Vec::new())
             .unwrap();
-        let start = client.transport().requests(Method::TurnStart);
+        let mut start = client
+            .transport()
+            .requests(Method::TurnStart)
+            .remove(0)
+            .params;
+        let request = start["client_request_id"].take();
+        assert_eq!(request.as_str().map(str::len), Some(32));
         assert_eq!(
-            start[0].params,
+            start,
             json!({
                 "session": "s1",
                 "input": { "text": "hello there" },
                 "mode": "steer",
-                "client_request_id": "ymir-gui-rs-1"
+                "client_request_id": null
             })
         );
         while client.pump() {}
-        assert_eq!(client.take_note(), Some(ComposerNote::Sent));
+        assert_eq!(
+            client.take_note(),
+            Some(ComposerNote::Sent("hello there".into()))
+        );
 
         let host = client.transport_mut();
         let turn = json!({ "id": "t1", "status": "running", "input_item": "u1" });
@@ -920,6 +1067,132 @@ mod tests {
         client.pump();
         assert!(!client.timeline().unwrap().running());
         assert_eq!(client.error(), None);
+    }
+
+    fn selected() -> Client<FakeHost> {
+        let mut client = connected();
+        client.select("s1");
+        while client.pump() {}
+        client
+    }
+
+    fn entry(id: &str, text: &str) -> QueueEntry {
+        QueueEntry {
+            id: id.into(),
+            author: None,
+            text: text.into(),
+            mode: TurnMode::Queue,
+            at: String::new(),
+            image_count: 0,
+        }
+    }
+
+    fn turn_event(client: &mut Client<FakeHost>, seq: i64, kind: EventType, data: Value) {
+        let event = event(Some(seq), "s1", kind, data);
+        client.transport_mut().push_event(&event).unwrap();
+        while client.pump() {}
+    }
+
+    #[test]
+    fn an_uncertain_error_holds_the_text_and_a_refusal_does_not() {
+        let mut client = selected();
+        let host = client.transport_mut();
+        host.refuse_as(Method::TurnStart, "runner died", ErrorKind::Internal);
+        client.submit("hi", TurnMode::Steer, Vec::new()).unwrap();
+        while client.pump() {}
+        let hold = client.queue().hold().unwrap();
+        assert_eq!((hold.kind, hold.text.as_str()), (HoldKind::DraftSend, "hi"));
+        client.queue_mut().release_hold();
+        for kind in [
+            ErrorKind::CursorGone,
+            ErrorKind::Conflict,
+            ErrorKind::SettingScope,
+        ] {
+            client
+                .transport_mut()
+                .refuse_as(Method::TurnStart, "?", kind);
+            client.submit("hi", TurnMode::Steer, Vec::new()).unwrap();
+            while client.pump() {}
+            assert!(client.queue_mut().release_hold().is_some(), "{kind:?}");
+        }
+        client
+            .transport_mut()
+            .refuse(Method::TurnStart, "bad input");
+        client.submit("again", TurnMode::Steer, Vec::new()).unwrap();
+        while client.pump() {}
+        assert!(client.queue().hold().is_none() && client.queue().flight().is_none());
+    }
+
+    #[test]
+    fn a_line_over_the_limit_is_a_refusal_not_a_hold() {
+        let mut client = selected();
+        let text = "x".repeat(crate::jsonrpc::MESSAGE_BYTES_MAX);
+        client.submit(&text, TurnMode::Steer, Vec::new()).unwrap();
+        assert!(client.queue().hold().is_none() && client.queue().flight().is_none());
+        assert!(client.error().unwrap().contains("over the limit"));
+        assert!(client.transport().requests(Method::TurnStart).is_empty());
+    }
+
+    #[test]
+    fn stop_clears_the_host_queue_and_no_local_entry_goes_after_the_turn() {
+        let mut client = connected();
+        client
+            .transport_mut()
+            .set_queue("s1", vec![entry("h1", "R")]);
+        client.select("s1");
+        while client.pump() {}
+        let turn = json!({ "id": "t1", "status": "running", "input_item": "u1" });
+        turn_event(&mut client, 1, EventType::TurnStarted, turn);
+        client.submit("A", TurnMode::Queue, Vec::new()).unwrap();
+        assert_eq!(client.stop(1), StopDecision::ClearAndAbort);
+        assert_eq!(client.take_note(), Some(ComposerNote::Restore("A".into())));
+        assert_eq!(client.transport().requests(Method::QueueClear).len(), 1);
+        while client.pump() {}
+        assert_eq!(client.take_note(), Some(ComposerNote::Restore("R".into())));
+        let done = json!({ "status": "interrupted" });
+        turn_event(&mut client, 9, EventType::TurnCompleted, done);
+        assert!(client.transport().requests(Method::TurnStart).is_empty());
+        // With an empty host queue, Stop still withdraws it.
+        turn_event(
+            &mut client,
+            10,
+            EventType::TurnStarted,
+            json!({ "id": "t2", "status": "running" }),
+        );
+        client.stop(100_000);
+        assert_eq!(client.transport().requests(Method::QueueClear).len(), 2);
+    }
+
+    #[test]
+    fn each_session_keeps_its_hold_and_a_late_reply_stays_with_its_session() {
+        let mut client = selected();
+        client.submit("lost", TurnMode::Steer, Vec::new()).unwrap();
+        client.queue_mut().lost();
+        client.select("s2");
+        assert!(client.queue().is_empty());
+        client.select("s1");
+        assert_eq!(client.queue().hold().map(|h| h.text.as_str()), Some("lost"));
+        client.queue_mut().release_hold();
+        while client.pump() {}
+        // The reply of s1's call comes after s2 has sent its own.
+        client.submit("one", TurnMode::Steer, Vec::new()).unwrap();
+        client.select("s2");
+        client.submit("two", TurnMode::Steer, Vec::new()).unwrap();
+        while client.pump() {}
+        assert_eq!(client.take_note(), Some(ComposerNote::Sent("two".into())));
+        assert!(client.queue().flight().is_none());
+        client.select("s1");
+        assert!(client.queue().flight().is_none() && client.queue().hold().is_none());
+    }
+
+    #[test]
+    fn a_query_over_the_limit_asks_for_no_files() {
+        let mut client = selected();
+        client.find_files(&"a".repeat(QUERY_BYTES_MAX + 1));
+        client.find_files("src");
+        let asked = client.transport().requests(Method::FilesFind);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].params["query"], json!("src"));
     }
 
     #[test]

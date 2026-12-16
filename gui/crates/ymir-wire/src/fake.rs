@@ -5,7 +5,7 @@
 //! `queue/clear` take entries out, and each change sends `queue.updated` (without a seq, so the
 //! timeline's order stays the test's).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -33,6 +33,8 @@ pub struct FakeHost {
     files: Vec<String>,
     /// The seq of the last queue change.
     seq: i64,
+    /// The sessions whose turn runs, as the events pushed so far tell.
+    running: HashSet<String>,
     /// The open requests of each session's snapshot, until a `request/respond` answers them.
     requests: HashMap<String, Vec<WireRequest>>,
     /// What the client gets next: the `Connected` state first, then lines.
@@ -41,8 +43,8 @@ pub struct FakeHost {
     received: Vec<String>,
     connected: bool,
     closed: bool,
-    /// The methods the host answers with an error, and its message.
-    refusals: HashMap<Method, String>,
+    /// The methods the host answers with an error, its message and kind.
+    refusals: HashMap<Method, (String, ErrorKind)>,
 }
 
 impl FakeHost {
@@ -90,7 +92,12 @@ impl FakeHost {
 
     /// Answers every later request of `method` with an `invalid_request` error of `message`.
     pub fn refuse(&mut self, method: Method, message: &str) {
-        self.refusals.insert(method, message.to_owned());
+        self.refuse_as(method, message, ErrorKind::InvalidRequest);
+    }
+
+    /// Answers every later request of `method` with an error of `kind` and `message`.
+    pub fn refuse_as(&mut self, method: Method, message: &str, kind: ErrorKind) {
+        self.refusals.insert(method, (message.to_owned(), kind));
     }
 
     /// The lines received so far, without their LF.
@@ -109,6 +116,15 @@ impl FakeHost {
 
     /// Queues an `event` notification for the client.
     pub fn push_event(&mut self, event: &Event) -> Result<(), TransportError> {
+        match event.kind {
+            EventType::TurnStarted => {
+                self.running.insert(event.session.clone());
+            }
+            EventType::TurnCompleted => {
+                self.running.remove(&event.session);
+            }
+            _ => {}
+        }
         let params =
             serde_json::to_value(event).map_err(|error| TransportError::Encode(error.into()))?;
         let line = encode_notification(ServerMethod::Event, &params)?;
@@ -169,8 +185,8 @@ impl FakeHost {
             }
         };
         let id = json!(request.id);
-        if let Some(message) = self.refusals.get(&request.method) {
-            let error = rpc_error(-32600, message.clone(), ErrorKind::InvalidRequest);
+        if let Some((message, kind)) = self.refusals.get(&request.method) {
+            let error = rpc_error(-32600, message.clone(), *kind);
             return Ok(Some(encode_error(&id, &error)?));
         }
         let line = match request.method {
@@ -272,11 +288,14 @@ impl FakeHost {
             .map(|params| params.session)
     }
 
-    /// `turn/start`: a `queue` input is kept, any other one goes into the session.
+    /// `turn/start`: a `queue` input is kept while a turn runs; any other one goes into the
+    /// session.
     fn start(&mut self, request: &Request) -> Result<Value, TransportError> {
         let item = format!("u{}", request.id);
         let params: Option<TurnStartParams> = serde_json::from_value(request.params.clone()).ok();
-        let Some(params) = params.filter(|p| p.mode == Some(TurnMode::Queue)) else {
+        let Some(params) =
+            params.filter(|p| p.mode == Some(TurnMode::Queue) && self.running.contains(&p.session))
+        else {
             return Ok(json!({ "item": item, "queued": false, "seq": self.seq }));
         };
         let entry = QueueEntry {
@@ -392,6 +411,43 @@ mod tests {
         assert_eq!(sessions, vec![session("s1", "One"), session("s2", "Two")]);
         assert_eq!(host.received().len(), 3);
         assert_eq!(host.requests(Method::ProjectSessions).len(), 1);
+    }
+
+    #[test]
+    fn a_queue_turn_start_is_kept_only_while_a_turn_runs() {
+        let mut host = FakeHost::new(vec![session("s1", "One")]);
+        host.poll();
+        let params = json!({ "session": "s1", "input": { "text": "x" }, "mode": "queue" });
+        host.send_line(&encode_request(1, Method::TurnStart, &params).unwrap())
+            .unwrap();
+        let Incoming::Reply {
+            result: Ok(idle), ..
+        } = next(&mut host)
+        else {
+            panic!("the turn/start reply")
+        };
+        assert_eq!(idle["queued"], json!(false));
+        assert!(host.queue("s1").is_empty());
+        let turn = json!({ "id": "t1", "status": "running" });
+        host.push_event(&fixtures::event(
+            Some(1),
+            "s1",
+            EventType::TurnStarted,
+            turn,
+        ))
+        .unwrap();
+        next(&mut host);
+        host.send_line(&encode_request(2, Method::TurnStart, &params).unwrap())
+            .unwrap();
+        next(&mut host);
+        let Incoming::Reply {
+            result: Ok(busy), ..
+        } = next(&mut host)
+        else {
+            panic!("the turn/start reply")
+        };
+        assert_eq!(busy["queued"], json!(true));
+        assert_eq!(host.queue("s1").len(), 1);
     }
 
     #[test]

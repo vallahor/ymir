@@ -187,13 +187,16 @@ fn a_session_streams_a_turn_and_the_composer_starts_and_stops_it() {
     assert!(by_key(&tree, "item-u1").is_some());
     assert!(by_key(&tree, "item-a1").is_some());
     assert!(by_key(&tree, "send").is_some());
+    let mut starts = requests(&rt, Method::TurnStart);
+    let request = starts[0]["client_request_id"].take();
+    assert_eq!(request.as_str().map(str::len), Some(32));
     assert_eq!(
-        requests(&rt, Method::TurnStart),
+        starts,
         vec![json!({
             "session": "s1",
             "input": { "text": "Add a test" },
             "mode": "steer",
-            "client_request_id": "ymir-gui-rs-1"
+            "client_request_id": null
         })]
     );
     assert!(rt.state.composer.text.is_empty());
@@ -344,6 +347,60 @@ fn typing_while_a_turn_runs_queues_and_send_now_steers() {
     assert_eq!(starts[2]["mode"], "steer");
     assert!(rt.state.composer.text.is_empty());
     assert_clean(&rt);
+}
+
+#[test]
+fn stop_puts_the_queue_back_in_the_composer_and_nothing_goes_after_the_turn() {
+    let mut rt = runtime(connected, |_| {});
+    running(&mut rt);
+    rt.click("composer");
+    rt.frame(DT);
+    type_text(&mut rt, "later");
+    enter(&mut rt);
+    type_text(&mut rt, "draft");
+    rt.click("stop");
+    rt.frame(DT);
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::QueueClear).len(), 1);
+    assert_eq!(rt.state.composer.text, "later\n\ndraft");
+    assert!(rt.state.client.queue().local().is_empty());
+    push(
+        &mut rt,
+        20,
+        EventType::TurnCompleted,
+        json!({ "status": "interrupted" }),
+    );
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::TurnStart).len(), 1);
+    assert_clean(&rt);
+}
+
+#[test]
+fn text_typed_while_a_send_waits_stays_in_the_composer() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    rt.update(|s, _| {
+        s.composer = rune::TextEdit::new("first");
+        s.submit();
+        s.composer.text.push_str(" then more");
+    });
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::TurnStart).len(), 1);
+    assert_eq!(rt.state.composer.text, "then more");
+}
+
+#[test]
+fn a_new_session_drops_the_picks_of_the_previous_one() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    rt.update(|s, _| {
+        s.dock.access = Some(ymir_wire::types::Access::Full);
+        s.dock.model = Some("p/m".into());
+    });
+    rt.click("session-s2");
+    rt.frame(DT);
+    assert_eq!(rt.state.dock.access, None);
+    assert_eq!(rt.state.dock.model, None);
 }
 
 #[test]
