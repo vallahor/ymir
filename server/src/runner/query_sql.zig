@@ -64,6 +64,9 @@ const LogicalKey = enum { any, not };
 
 /// Closed set of accepted `where` operators including forgiving aliases.
 const SqlWhereOp = enum {
+    // The first name: a short unknown operator is as near to it as to `ne`, and the hint is
+    // the first near name.
+    eq,
     ne,
     gt,
     lt,
@@ -89,6 +92,7 @@ const SqlWhereOp = enum {
 
     fn to_operator(op: SqlWhereOp) Query.Operator {
         return switch (op) {
+            .eq => .eq,
             .ne => .ne,
             .gt => .gt,
             .lt => .lt,
@@ -1685,6 +1689,14 @@ const SqlBuilder = struct {
         val: Value,
     ) BuildError!void {
         switch (op) {
+            // {eq=v} is the plain value v: null is IS NULL and a list is `in`.
+            .eq => {
+                if (val == .object) return b.invalid(try b.arena.print(
+                    "query: where '{s}': eq takes a value, as {{eq=\"value\"}}",
+                    .{field_name},
+                ));
+                try b.emit_field_cond(out, field_name, expr, val);
+            },
             .ne => {
                 try b.bind_scalar(val, field_name);
                 try out.print(" AND {s} <> ?", .{expr});
@@ -3750,6 +3762,43 @@ test "query_sql: gte, lte, one_of, any_of normalize cleanly and detect conflicti
         .err => |msg| try testing.expect(std.mem.find(u8, msg, "duplicate operator 'ge'") != null),
     }
 
+    // eq, starts_with and ends_with are accepted, with the canonical names in the result.
+    const eq_json = "{\"from\":\"messages\",\"where\":{\"n\":{\"eq\":7}," ++
+        "\"kind\":{\"starts_with\":\"a\",\"ends_with\":\"b\"}}}";
+    const eq_parsed = try std.json.parseFromSliceLeaky(Value, arena, eq_json, .{});
+    switch (try normalize_query_object(arena, eq_parsed.object, "messages", true)) {
+        .ok => |obj| {
+            const where_obj = obj.get("where").?.object;
+            try testing.expectEqual(@as(i64, 7), where_obj.get("n").?.object.get("eq").?.integer);
+            const kind_obj = where_obj.get("kind").?.object;
+            try testing.expectEqualStrings("a", kind_obj.get("prefix").?.string);
+            try testing.expectEqualStrings("b", kind_obj.get("suffix").?.string);
+        },
+        .err => |msg| {
+            std.debug.print("unexpected error: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+    try testing.expectEqual(Query.Operator.eq, SqlWhereOp.eq.to_operator());
+
+    // An unknown word for equality gets eq as its hint, never ne.
+    for ([_][]const u8{ "eql", "==", "eqs" }) |word| {
+        const bad_json = try arena.print(
+            "{{\"from\":\"messages\",\"where\":{{\"n\":{{\"{s}\":7}}}}}}",
+            .{word},
+        );
+        const bad_parsed = try std.json.parseFromSliceLeaky(Value, arena, bad_json, .{});
+        switch (try normalize_query_object(arena, bad_parsed.object, "messages", true)) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |msg| {
+                errdefer std.debug.print("{s}: {s}\n", .{ word, msg });
+                try testing.expect(std.mem.find(u8, msg, "did you mean 'eq'?") != null);
+                try testing.expect(std.mem.find(u8, msg, "'ne'") == null);
+                try testing.expect(std.mem.find(u8, msg, "{ne=") == null);
+            },
+        }
+    }
+
     // Direct SqlWhereOp parity check for gte, lte, one_of, any_of.
     try testing.expectEqual(Query.Operator.ge, SqlWhereOp.gte.to_operator());
     try testing.expectEqual(Query.Operator.le, SqlWhereOp.lte.to_operator());
@@ -3854,6 +3903,26 @@ test "query_sql: unified raw db schema=true, sql= read-only, write refusal, miss
     );
     try testing.expect(!decl_res.failed);
     try testing.expect(std.mem.find(u8, decl_res.text, "alpha") != null);
+
+    // 4b. eq is the plain value; starts_with and ends_with are prefix and suffix.
+    // Each case: the where table, the name it keeps, the name it removes.
+    const wheres = [_][3][]const u8{
+        .{ "{\"name\":{\"eq\":\"beta\"}}", "beta", "alpha" },
+        .{ "{\"id\":{\"eq\":1}}", "alpha", "beta" },
+        .{ "{\"name\":{\"starts_with\":\"al\"}}", "alpha", "beta" },
+        .{ "{\"name\":{\"ends_with\":\"eta\"}}", "beta", "alpha" },
+        .{ "{\"name\":{\"eq\":[\"beta\"]}}", "beta", "alpha" },
+    };
+    for (wheres) |case| {
+        const res = try run_sql_query(place, io, arena, try arena.print(
+            "{{\"db\":\"app.db\",\"from\":\"items\",\"select\":[\"id\",\"name\"],\"where\":{s}}}",
+            .{case[0]},
+        ), .{});
+        errdefer std.debug.print("where {s}: {s}\n", .{ case[0], res.text });
+        try testing.expect(!res.failed);
+        try testing.expect(std.mem.find(u8, res.text, case[1]) != null);
+        try testing.expect(std.mem.find(u8, res.text, case[2]) == null);
+    }
 
     // 5. Omitting from, schema=true, and sql returns a clear error naming all three.
     const missing_res = try run_sql_query(

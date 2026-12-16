@@ -629,11 +629,15 @@ test "a named map of tool results shows sorted sections with no JSON escapes" {
         try host.show(&ev, value.table_value(map), &buf),
     );
 
-    // A map with a plain table as a value stays JSON.
+    // A plain table as a value is a section too, as show gives it (host.zig show_sections).
     const plain = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, plain, "n", value.int_value(1));
     try value.raw_set_str(&ev.o, ev.arena, map, "plain", value.table_value(plain));
-    const json_text = try host.show(&ev, value.table_value(map), &buf);
-    try std.testing.expect(std.mem.startsWith(u8, json_text, "{\"count\":2,"));
+    try std.testing.expectEqualStrings(
+        "=== count ===\n2\n\n=== files ===\na.zig\nb.zig\n\n=== ok ===\ntrue\n\n" ++
+            "=== plain ===\n{\"n\":1}\n\n=== status ===\n M \"a b\".zig\n?? c.zig",
+        try host.show(&ev, value.table_value(map), &buf),
+    );
 }
 
 test "plain tables keep the TOON table and the compact JSON" {

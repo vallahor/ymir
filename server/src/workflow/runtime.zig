@@ -17,8 +17,10 @@ const lua_eval = @import("../lua/eval.zig");
 const lua_host = @import("../lua/host.zig");
 const lua_json = @import("../lua/json.zig");
 const lua_lib = @import("../lua/lib.zig");
+const lua_math = @import("../lua/lib_math.zig");
 const lua_parser = @import("../lua/parser.zig");
 const lua_value = @import("../lua/value.zig");
+const data_helpers = @import("../codemode/data_helpers.zig");
 const journal = @import("journal.zig");
 const planner_steps_max = @import("../subagent/planner.zig").PLAN_STEPS_MAX;
 
@@ -479,12 +481,22 @@ const Runtime = struct {
         have: journal.Verb,
         called: journal.Verb,
     ) LuaError {
-        const div_msg = try std.fmt.allocPrint(
-            rt.gpa,
-            "workflow: the replay diverged at step {d}: " ++
-                "the journal has {s} and the program called {s}",
-            .{ step_n, @tagName(have), @tagName(called) },
-        );
+        // The same verb reached here with another arguments hash: name the arguments, because
+        // "the journal has start and the program called start" does not say what changed.
+        const div_msg = if (have == called)
+            try std.fmt.allocPrint(
+                rt.gpa,
+                "workflow: the replay diverged at step {d}: " ++
+                    "the journal has {s} and the program called {s} with different arguments",
+                .{ step_n, @tagName(have), @tagName(called) },
+            )
+        else
+            try std.fmt.allocPrint(
+                rt.gpa,
+                "workflow: the replay diverged at step {d}: " ++
+                    "the journal has {s} and the program called {s}",
+                .{ step_n, @tagName(have), @tagName(called) },
+            );
         if (!rt.opts.dry_run) {
             if (rt.opts.callbacks.send_decide) |send_decide| {
                 const call_text = try std.fmt.allocPrint(
@@ -1530,6 +1542,10 @@ fn setup_env(ev: *Eval) LuaError!void {
     }
     try lua_value.raw_set_str(&ev.o, ev.arena, ev.string_lib, "dump", NIL);
 
+    // A replay runs the program again from its first line, so math.random must give the same
+    // numbers each time: its seed comes from the owner, not from the run.
+    lua_math.seed(ev, std.hash.Wyhash.hash(0, rt.opts.owner));
+
     // args global
     if (rt.opts.args_json.len > 0) {
         const decoded = try decode_json_value(ev, rt.opts.args_json);
@@ -1558,6 +1574,10 @@ fn setup_env(ev: *Eval) LuaError!void {
     try lua_lib.set_fn(ev, g, "wait", binding_wait);
     try lua_lib.set_fn(ev, g, "sleep", binding_sleep);
     try lua_lib.set_fn(ev, g, "decide", binding_decide);
+
+    // The data helpers of codemode scripts (filter, map, count, ...): pure built-ins with no
+    // journal step, so a replay gives the same values.
+    try data_helpers.register(ev);
 
     // state table (read-only readers, not journaled)
     const state_tbl = try lua_value.new_table(&ev.o, ev.arena, 0, .none);
@@ -1837,4 +1857,143 @@ fn first_line_cap(raw: []const u8) []const u8 {
     var end: usize = 120;
     while (end > 0 and (trimmed[end] & 0xc0) == 0x80) end -= 1;
     return trimmed[0..end];
+}
+
+const testing = std.testing;
+
+/// Callbacks of a replay that starts no child and reads no mail.
+const TestCallbacks = struct {
+    fn start_child(_: *anyopaque, _: Allocator, spec: ChildSpec) CallbackError!StartResult {
+        return .{ .ok = spec.id };
+    }
+    fn lookup_child(_: *anyopaque, _: Allocator, _: []const u8) CallbackError!?ChildStatus {
+        return null;
+    }
+    fn list_children(_: *anyopaque, _: Allocator) CallbackError![]const ChildStatus {
+        return &.{};
+    }
+    fn read_mail(_: *anyopaque, _: Allocator) CallbackError![]const MailItem {
+        return &.{};
+    }
+    fn callbacks(self: *TestCallbacks) Callbacks {
+        return .{
+            .ctx = self,
+            .start_child = start_child,
+            .lookup_child = lookup_child,
+            .list_children = list_children,
+            .read_mail = read_mail,
+        };
+    }
+};
+
+test "workflow runtime: a workflow script has the data helpers of codemode" {
+    const gpa = testing.allocator;
+    var tdb = try db_module.TestDb.init();
+    defer tdb.deinit();
+    var host_callbacks: TestCallbacks = .{};
+    var res = try replay(gpa, .{
+        .db = tdb.db,
+        .owner = "yw_00000000000009a1",
+        .code =
+        \\local rows = { {name="a", ok=true}, {name="b"}, {name="c", ok=true} }
+        \\local names = map(filter(rows, "ok"), "name")
+        \\local groups = group_by(rows, function(row) return row.ok and "pass" or "open" end)
+        \\return table.concat(names, ",") .. ":" .. count(rows, "ok") .. ":" ..
+        \\  #groups.open .. ":" .. table.concat(sort_by(keys(groups)), ",") .. ":" ..
+        \\  #uniq({1, 1, 2}) .. ":" .. #split("a,b", ",") .. ":" ..
+        \\  #flat_map(rows, function(row) return { row.name, row.name } end)
+        ,
+        .now_ms = 10_000,
+        .callbacks = host_callbacks.callbacks(),
+    });
+    defer res.deinit(gpa);
+    switch (res) {
+        .done => |text| try testing.expectEqualStrings("a,c:2:1:open,pass:2:2:6", text),
+        .failed => |text| {
+            std.debug.print("workflow failed: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        },
+        .wait, .stage => return error.TestUnexpectedResult,
+    }
+}
+
+test "workflow runtime: math.random gives the same numbers in each replay of one workflow" {
+    const gpa = testing.allocator;
+    var tdb = try db_module.TestDb.init();
+    defer tdb.deinit();
+    var host_callbacks: TestCallbacks = .{};
+    var texts: [3][]u8 = undefined;
+    var made: usize = 0;
+    defer for (texts[0..made]) |text| gpa.free(text);
+    const owners = [texts.len][]const u8{
+        "yw_00000000000009a3", "yw_00000000000009a3", "yw_00000000000009a4",
+    };
+    for (owners) |owner| {
+        var res = try replay(gpa, .{
+            .db = tdb.db,
+            .owner = owner,
+            .code = "return math.random(0) .. ' ' .. math.random(0)",
+            .now_ms = 10_000,
+            .callbacks = host_callbacks.callbacks(),
+        });
+        defer res.deinit(gpa);
+        if (res != .done) return error.TestUnexpectedResult;
+        texts[made] = try gpa.dupe(u8, res.done);
+        made += 1;
+    }
+    try testing.expectEqualStrings(texts[0], texts[1]);
+    try testing.expect(!std.mem.eql(u8, texts[0], texts[2]));
+}
+
+test "workflow runtime: the same verb with other arguments names the arguments in the divergence" {
+    const gpa = testing.allocator;
+    var tdb = try db_module.TestDb.init();
+    defer tdb.deinit();
+    const owner = "yw_00000000000009a2";
+    const step = try journal.journal_begin(tdb.db, owner, .sleep, "{\"ms\":100}", 10_000);
+    try journal.journal_end(tdb.db, step, .{ .done = "{\"ok\":true}" }, 10_100);
+    var host_callbacks: TestCallbacks = .{};
+
+    // The same verb, another argument: the text names the arguments.
+    var same_verb = try replay(gpa, .{
+        .db = tdb.db,
+        .owner = owner,
+        .code = "sleep{ms=250}\nreturn 'ok'",
+        .now_ms = 10_200,
+        .callbacks = host_callbacks.callbacks(),
+    });
+    defer same_verb.deinit(gpa);
+    try testing.expect(same_verb == .failed);
+    try testing.expectEqualStrings(
+        "workflow: the replay diverged at step 1: " ++
+            "the journal has sleep and the program called sleep with different arguments",
+        same_verb.failed,
+    );
+
+    var dry = try dry_replay(gpa, .{
+        .db = tdb.db,
+        .owner = owner,
+        .code = "sleep{ms=250}\nreturn 'ok'",
+        .now_ms = 10_200,
+        .callbacks = host_callbacks.callbacks(),
+    });
+    defer dry.deinit(gpa);
+    try testing.expect(dry == .refused);
+    try testing.expectEqualStrings(same_verb.failed, dry.refused);
+
+    // Another verb: the text names the two verbs, as before.
+    var other_verb = try replay(gpa, .{
+        .db = tdb.db,
+        .owner = owner,
+        .code = "local a = subagent.start{task=\"other\"}\nreturn a.run",
+        .now_ms = 10_200,
+        .callbacks = host_callbacks.callbacks(),
+    });
+    defer other_verb.deinit(gpa);
+    try testing.expect(other_verb == .failed);
+    try testing.expectEqualStrings(
+        "workflow: the replay diverged at step 1: " ++
+            "the journal has sleep and the program called start",
+        other_verb.failed,
+    );
 }

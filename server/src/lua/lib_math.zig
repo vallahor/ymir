@@ -1,5 +1,6 @@
-//! The math library (Lua 5.4 manual §6.7). math.random is xoshiro256** with a fixed seeding, so a
-//! seeded script gives the same numbers on every run and platform.
+//! The math library (Lua 5.4 manual §6.7). math.random is xoshiro256**. A fresh evaluator starts
+//! from a state of its own, so two runs do not give the same numbers; after math.randomseed(n) a
+//! script gives the same numbers on every run and platform.
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
@@ -53,7 +54,7 @@ pub fn setup(ev: *Eval) Error!void {
     try value.raw_set_str(&ev.o, ev.arena, m, "maxinteger", value.int_value(std.math.maxInt(i64)));
     try value.raw_set_str(&ev.o, ev.arena, m, "mininteger", value.int_value(std.math.minInt(i64)));
     const rng = try ev.arena.create(Rng);
-    rng.* = .{ 0, 0xff, 0, 0 };
+    seed_state(rng, fresh_seed(rng));
     const states = ev.o.natives.items(.state);
     for ([_][]const u8{ "random", "randomseed" }) |name| {
         const fv = value.raw_get_str(&ev.o, m, name);
@@ -317,12 +318,42 @@ fn lib_random(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret1(ev, value.int_value(low +% @as(i64, @bitCast(offset))));
 }
 
-/// {n, 0xff, 0, 0} and 16 discarded draws.
+/// The fresh states this process made, so that two of them never start the same.
+var fresh_states: std.atomic.Value(u64) = .init(0);
+
+/// The seed of a fresh evaluator. The evaluator has no clock and no Io, so the seed is the
+/// address of the state (the address space layout changes from process to process) and the
+/// count of the fresh states of this process, mixed. lmathlib.c (luai_makeseed) also mixes the
+/// address of its state. It is not for secrets.
+fn fresh_seed(rng: *const Rng) u64 {
+    const nth = fresh_states.fetchAdd(1, .monotonic);
+    // The finalizer of splitmix64: each input bit changes about half of the output bits.
+    var z = @as(u64, @intFromPtr(rng)) ^ (nth *% 0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+/// {n, 0xff, 0, 0} and 16 discarded draws (lmathlib.c setseed). Without the discarded draws
+/// the first two draws are equal: each is made from s[1], and one step leaves 0xff there.
+fn seed_state(s: *Rng, n: u64) void {
+    s.* = .{ n, 0xff, 0, 0 };
+    for (0..16) |_| _ = next_rand(s);
+}
+
+/// Seeds the generator of `ev` as math.randomseed(n) does, for an embedder whose runs must give
+/// the same numbers again (the replay of a workflow). Call it after `setup`.
+pub fn seed(ev: *Eval, n: u64) void {
+    const m = value.raw_get_str(&ev.o, ev.globals, "math");
+    assert(m.kind == .table);
+    const random = value.raw_get_str(&ev.o, m.u.t, "random");
+    assert(random.kind == .function);
+    seed_state(rng_of(ev, random.u.func), n);
+}
+
 fn lib_randomseed(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const n = eval.to_integer_strict(&ev.o, arg(args, 0)) orelse 0;
-    const s = rng_of(ev, f);
-    s.* = .{ @bitCast(n), 0xff, 0, 0 };
-    for (0..16) |_| _ = next_rand(s);
+    seed_state(rng_of(ev, f), @bitCast(n));
     return &.{};
 }
 
@@ -333,4 +364,56 @@ test "xoshiro256** from a fixed seed gives the expected float" {
     const r = next_rand(&s);
     try std.testing.expectEqual(std.math.rotl(u64, 0xff * 5, 7) * 9, r);
     try std.testing.expectEqual(@as(u64, 0xff), s[0]);
+}
+
+/// The output of one fresh run of `script`; the caller frees it.
+fn run_output(gpa: std.mem.Allocator, script: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var console: std.Io.Writer.Allocating = .init(gpa);
+    defer console.deinit();
+    _ = try @import("engine.zig").run_to(gpa, script, &out.writer, &console.writer);
+    return gpa.dupe(u8, out.written());
+}
+
+test "math.random: the first two draws of a fresh run are not equal" {
+    const gpa = std.testing.allocator;
+    const output = try run_output(gpa,
+        \\local a, b = math.random(0), math.random(0)
+        \\local x, y = math.random(), math.random()
+        \\print(a ~= b, x ~= y, x >= 0 and x < 1, math.type(a))
+    );
+    defer gpa.free(output);
+    try std.testing.expectEqualStrings("true true true integer\n", output);
+}
+
+test "math.random: fresh runs do not all start with the same value" {
+    const gpa = std.testing.allocator;
+    const RUNS = 8;
+    var firsts: [RUNS][]u8 = undefined;
+    var made: usize = 0;
+    defer for (firsts[0..made]) |first| gpa.free(first);
+    var distinct: u32 = 0;
+    for (0..RUNS) |_| {
+        firsts[made] = try run_output(gpa, "print(math.random(0))");
+        made += 1;
+        if (!std.mem.eql(u8, firsts[0], firsts[made - 1])) distinct += 1;
+    }
+    try std.testing.expect(distinct > 0);
+}
+
+test "math.randomseed: a seeded run gives the same numbers in each run" {
+    const gpa = std.testing.allocator;
+    const script =
+        \\math.randomseed(42)
+        \\local a, b = math.random(0), math.random(1, 100)
+        \\math.randomseed(42)
+        \\print(a == math.random(0), b == math.random(1, 100), a, b)
+    ;
+    const first = try run_output(gpa, script);
+    defer gpa.free(first);
+    const second = try run_output(gpa, script);
+    defer gpa.free(second);
+    try std.testing.expect(std.mem.startsWith(u8, first, "true true "));
+    try std.testing.expectEqualStrings(first, second);
 }

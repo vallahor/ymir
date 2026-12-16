@@ -569,18 +569,49 @@ fn has_any_control_global(tree: *const Ast) bool {
 }
 
 /// The call node of a chunk that is one call of global `resume` or `continue`; null otherwise.
+/// The one statement may hand the result on: `return resume{...}` and `text(resume{...})` are the
+/// same request as the bare call, so both forms resolve to the inner call.
 fn only_call(tree: *const Ast) ?SingleCall {
-    const nodes = tree.nodes.slice();
+    const kinds = tree.nodes.items(.kind);
     const statements = tree.span_ids(tree.get(tree.body, .list));
     if (statements.len != 1) return null;
     const statement = statements[0];
-    if (nodes.items(.kind)[statement] != .call_stmt) return null;
-    const call = tree.get(statement, .a);
-    if (nodes.items(.kind)[call] != .call) return null;
-    const callee = tree.get(call, .a);
-    if (nodes.items(.kind)[callee] != .global) return null;
+    const outer: NodeId = switch (kinds[statement]) {
+        .call_stmt => tree.get(statement, .a),
+        .return_stmt => blk: {
+            const values = tree.span_ids(tree.get(statement, .list));
+            if (values.len != 1) return null;
+            break :blk values[0];
+        },
+        else => return null,
+    };
+    if (control_call(tree, outer)) |single| return single;
+    if (kinds[statement] != .call_stmt) return null;
+    if (!is_printer_call(tree, outer)) return null;
+    const wrapped = tree.span_ids(tree.get(outer, .list));
+    if (wrapped.len != 1) return null;
+    return control_call(tree, wrapped[0]);
+}
+
+/// `node` as a call of global `resume` or `continue`; null for any other expression.
+fn control_call(tree: *const Ast, node: NodeId) ?SingleCall {
+    const kinds = tree.nodes.items(.kind);
+    if (kinds[node] != .call) return null;
+    const callee = tree.get(node, .a);
+    if (kinds[callee] != .global) return null;
     const call_kind = CALLS.get(tree.name_text(tree.get(callee, .name))) orelse return null;
-    return .{ .node = call, .kind = call_kind };
+    return .{ .node = node, .kind = call_kind };
+}
+
+/// The globals that only show their one argument, so a control call inside one is the request.
+const Printer = enum { text };
+
+fn is_printer_call(tree: *const Ast, node: NodeId) bool {
+    const kinds = tree.nodes.items(.kind);
+    if (kinds[node] != .call) return false;
+    const callee = tree.get(node, .a);
+    if (kinds[callee] != .global) return false;
+    return std.meta.stringToEnum(Printer, tree.name_text(tree.get(callee, .name))) != null;
 }
 
 fn parse_run_id(run: []const u8) ?u32 {
@@ -2036,6 +2067,47 @@ test "codemode resume: continue{run} and bare resume{run} parsing and rejections
     try testing.expect(is_resume("  \ncontinue{run=\"r4\"}"));
     try testing.expect(!is_continue("continued()"));
     try testing.expect(!is_continue("print(1)\ncontinue{run=\"r4\"}"));
+}
+
+test "codemode resume: return and text() around the one resume or continue call are the call" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = testing.allocator;
+
+    const returned = (try form(gpa, arena, "return resume{run=\"r2\", code=[[print(1)]]}")).args;
+    try testing.expectEqual(@as(?u32, 2), returned.id);
+    try testing.expectEqual(CallKind.resume_call, returned.call);
+    try testing.expectEqualStrings("print(1)", returned.code);
+
+    const shown = (try form(gpa, arena, "text(resume{run=\"r3\", code=[[print(2)]]})")).args;
+    try testing.expectEqual(@as(?u32, 3), shown.id);
+    try testing.expectEqualStrings("print(2)", shown.code);
+
+    const returned_wait = (try form(gpa, arena, "return continue{run=\"r4\"}")).args;
+    try testing.expectEqual(@as(?u32, 4), returned_wait.id);
+    try testing.expectEqual(ResumeMode.continue_wait, returned_wait.mode);
+    try testing.expectEqual(CallKind.continue_call, returned_wait.call);
+
+    const shown_wait = (try form(gpa, arena, "text(continue{run=\"r5\"})")).args;
+    try testing.expectEqual(@as(?u32, 5), shown_wait.id);
+    try testing.expectEqual(CallKind.continue_call, shown_wait.call);
+    const spec = (try parse_continue(gpa, arena, "return continue{run=\"r6\"}")).spec;
+    try testing.expectEqual(@as(u32, 6), spec.id);
+
+    // The usage errors of the bare call stay the same inside the wrappers.
+    try testing.expect(try form(gpa, arena, "return resume('r1')") == .usage);
+    try testing.expect(try form(gpa, arena, "text(continue{run=\"r0\"})") == .usage);
+
+    // More than the one call is still a longer script.
+    try testing.expect(try form(gpa, arena, "print(1)\nreturn resume{run=\"r1\"}") == .alone);
+    try testing.expect(try form(gpa, arena, "text(resume{run=\"r1\"})\nprint(1)") == .alone);
+    try testing.expect(try form(gpa, arena, "return resume{run=\"r1\"}, 2") == .alone);
+    try testing.expect(try form(gpa, arena, "text(resume{run=\"r1\"}, 2)") == .alone);
+    try testing.expect(try form(gpa, arena, "return text(resume{run=\"r1\"})") == .alone);
+    try testing.expect(try form(gpa, arena, "print(resume{run=\"r1\"})") == .alone);
+    try testing.expect(try form(gpa, arena, "local text = print text(resume{run=\"r1\"})") ==
+        .alone);
 }
 
 test "codemode resume: waiting run drops on fold, WAIT_TTL_MS, and effects" {

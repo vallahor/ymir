@@ -969,7 +969,7 @@ test "codemode data helpers: count takes a pattern for a real tool result, a fie
         \\local r = read{path="src/r.c"}
         \\local g = grep{pattern="old_name", path="src", glob="*.go"}
         \\return table.concat({count(r, "old_name"), count(r, "#include <%a+%.h>"),
-        \\  count(g, "old_name%("), count(g), count(g, {path = "src/a.go"}),
+        \\  count(g, "old_name%(", false), count(g), count(g, {path = "src/a.go"}),
         \\  count(g.rows, "old_name"), count(g.rows, "path")}, " ")
     , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
     errdefer std.debug.print("{s}\n", .{got.text});

@@ -11653,7 +11653,7 @@ test "codemode data helpers: a script shapes rows to a TOON table, with help and
         \\assert(#pick(xs, {"name"}).items == 3)
         \\assert(count(xs, "code") == 3 and count(rows, "content.code") == 0)
         \\local outcomes = {{error = "x"}, {ok = true}, {error = false}, {error = "y"}}
-        \\assert(count(outcomes, "error") == 2 and count(pick(outcomes, "ok"), "ok=") == 4)
+        \\assert(count(outcomes, "error") == 2 and count(pick(outcomes, "ok"), "ok=", true) == 4)
         \\return sort_by(map(xs, function(x, i)
         \\  return {n = i, tool = x.name, lines = count(x.code, "\n") + 1}
         \\end), "lines", "desc")

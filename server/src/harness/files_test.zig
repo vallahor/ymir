@@ -3474,30 +3474,31 @@ test "harness files: a grep on a path that moved names the same name elsewhere i
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
+    const root = fixture.context.root;
     try fixture.put(".git/HEAD", "ref: refs/heads/main\n");
     try fixture.put("src/gui/projects/app_projects.zig", "const a = 1;\n");
     try fixture.put("src/git/vcs/a.zig", "const b = 1;\n");
     try fixture.put("build/vcs/x", "\n");
-    const root = fixture.context.root;
     const moved = try fixture.search(
         grep,
         "{\"pattern\":\"a\",\"path\":\"src/gui/app_projects.zig\"}",
         false,
     );
     try testing.expect(moved.failed);
-    try testing.expectStringEndsWith(moved.text, try arena.print(
+    try testing.expectStringEndsWith(
+        moved.text,
         "\nNearest folder that exists: src/gui. Close names there: projects/. Same name " ++
-            "elsewhere: {s}/src/gui/projects/app_projects.zig.",
-        .{root},
-    ));
+            "elsewhere: src/gui/projects/app_projects.zig.",
+    );
     const folder = try fixture.search(grep, "{\"pattern\":\"a\",\"path\":\"src/vcs\"}", false);
     try testing.expect(folder.failed);
-    try testing.expectStringEndsWith(folder.text, try arena.print(
+    try testing.expectStringEndsWith(
+        folder.text,
         "\nNearest folder that exists: src. It has: git/, gui/. Same name elsewhere: " ++
-            "{s}/src/git/vcs/.",
-        .{root},
-    ));
+            "src/git/vcs/.",
+    );
+    try testing.expectEqual(null, std.mem.find(u8, moved.text, root));
+    try testing.expectEqual(null, std.mem.find(u8, folder.text, root));
 }
 
 test "read: the binary check reads the first 8000 bytes of a file" {

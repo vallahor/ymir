@@ -809,6 +809,7 @@ const entities = std.EnumArray(From, Entity).init(.{
     },
 });
 pub const Operator = enum {
+    eq,
     ne,
     gt,
     lt,
@@ -829,6 +830,7 @@ pub const Operator = enum {
 
 /// Closed set of accepted `where`/`having` operator keys including advertised aliases.
 const InputOperator = enum {
+    eq,
     ne,
     gt,
     lt,
@@ -845,13 +847,16 @@ const InputOperator = enum {
     contains,
     icontains,
     prefix,
+    starts_with,
     suffix,
+    ends_with,
     between,
     any,
     not,
 
     fn canonical(self: InputOperator) Operator {
         return switch (self) {
+            .eq => .eq,
             .ne => .ne,
             .gt => .gt,
             .lt => .lt,
@@ -863,8 +868,8 @@ const InputOperator = enum {
             .null => .null,
             .contains => .contains,
             .icontains => .icontains,
-            .prefix => .prefix,
-            .suffix => .suffix,
+            .prefix, .starts_with => .prefix,
+            .suffix, .ends_with => .suffix,
             .between => .between,
             .any => .any,
             .not => .not,
@@ -1500,6 +1505,14 @@ fn operator(
     const arena = builder.arena;
     const column = ref.column;
     switch (op) {
+        // {eq=v} is the plain value v: the same rules (a list is `in`, no null).
+        .eq => {
+            if (value == .object) return builder.invalid(try arena.print(
+                "query: where {s}: eq takes a value, as {{eq=\"value\"}}",
+                .{name},
+            ));
+            return field_condition(builder, out, ref, name, raw, value);
+        },
         .ne => {
             const v = try caller_value(builder, ref, name, value);
             try builder.where_value(ref, v, false);
@@ -1975,11 +1988,12 @@ fn having_condition(
         };
         const val = input.object.get(key).?;
         switch (op) {
-            .ne, .gt, .lt, .ge, .le => {
+            .eq, .ne, .gt, .lt, .ge, .le => {
                 if (val != .integer and val != .float) {
                     return builder.invalid("query: having comparison takes a number");
                 }
                 const sign = switch (op) {
+                    .eq => "=",
                     .ne => "<>",
                     .gt => ">",
                     .lt => "<",
@@ -4787,7 +4801,7 @@ const BAD = [_][2][]const u8{
         "relations: plan.<field of plans>, parent.<field of runs>" },
     .{ "{\"from\":\"kv\",\"select\":\"key.x\"}", "query: unknown relation key in kv; " ++
         "relations: none" },
-    .{ "{\"from\":\"runs\",\"where\":{\"plan\":{\"eq\":1}}}", "query: unknown operator eq on " ++
+    .{ "{\"from\":\"runs\",\"where\":{\"plan\":{\"is\":1}}}", "query: unknown operator is on " ++
         "runs.plan; operators: gt, lt, ge, le, like, in, null (or a value for equality)" },
     .{ "{\"from\":\"runs\",\"where\":{\"plan\":\"900\"}}", "query: runs.plan takes an integer; " ++
         "got text \"900\"" },
@@ -5543,6 +5557,54 @@ test "subagent query: gte, lte, one_of, any_of aliases and order table error for
     );
     try testing.expectEqualStrings("", b_any_of.problem);
     try testing.expect(std.mem.find(u8, b_any_of.sql, "IN (?, ?)") != null);
+
+    // eq is the plain value; starts_with and ends_with are prefix and suffix.
+    const pairs = [_][2][]const u8{
+        .{ "{\"state\":\"running\"}", "{\"state\":{\"eq\":\"running\"}}" },
+        .{ "{\"state\":[\"running\",\"done\"]}", "{\"state\":{\"eq\":[\"running\",\"done\"]}}" },
+        .{ "{\"id\":{\"prefix\":\"yw_\"}}", "{\"id\":{\"starts_with\":\"yw_\"}}" },
+        .{ "{\"id\":{\"suffix\":\"9a\"}}", "{\"id\":{\"ends_with\":\"9a\"}}" },
+    };
+    for (pairs) |pair| {
+        const plain = try build_text(arena, try arena.print(
+            "{{\"from\":\"runs\",\"where\":{s}}}",
+            .{pair[0]},
+        ), MAIN_CALLER, 0);
+        const alias = try build_text(arena, try arena.print(
+            "{{\"from\":\"runs\",\"where\":{s}}}",
+            .{pair[1]},
+        ), MAIN_CALLER, 0);
+        try testing.expectEqualStrings("", plain.problem);
+        try testing.expectEqualStrings("", alias.problem);
+        try testing.expectEqualStrings(plain.sql, alias.sql);
+    }
+    const b_eq = try build_text(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"id\":{\"eq\":\"yw_1\"}}}",
+        MAIN_CALLER,
+        0,
+    );
+    try testing.expectEqualStrings("", b_eq.problem);
+    try testing.expect(std.mem.find(u8, b_eq.sql, " = ?") != null);
+    const b_eq_table = try build_text(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"id\":{\"eq\":{\"gt\":\"a\"}}}}",
+        MAIN_CALLER,
+        0,
+    );
+    try testing.expectEqualStrings(
+        "query: where id: eq takes a value, as {eq=\"value\"}",
+        b_eq_table.problem,
+    );
+    const b_having = try build_text(
+        arena,
+        "{\"from\":\"runs\",\"group\":\"state\",\"agg\":{\"n\":\"count\"}," ++
+            "\"having\":{\"n\":{\"eq\":2}}}",
+        MAIN_CALLER,
+        0,
+    );
+    try testing.expectEqualStrings("", b_having.problem);
+    try testing.expect(std.mem.find(u8, b_having.sql, " = ?") != null);
 
     // Table value for order shows accepted order="-id" / order={"-id"} syntax.
     const r_ord = try run(place, arena, try parse_args(
