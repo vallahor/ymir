@@ -382,5 +382,6 @@ test "unicode: ASCII, wide, combining, emoji ZWJ, VS16, flags, keycap, tags" {
     const england = [_]u21{ 0x1F3F4, 0xE0067, 0xE0062, 0xE0065, 0xE006E, 0xE0067, 0xE007F };
     const eng_got = graphemeWidth(u21, &england);
     try std.testing.expectEqual(Measure{ .len = england.len, .width = 2 }, eng_got);
+    const keycap = [_]u21{ '1', 0xFE0F, 0x20E3 };
     try std.testing.expectEqual(Measure{ .len = 3, .width = 2 }, graphemeWidth(u21, &keycap));
 }

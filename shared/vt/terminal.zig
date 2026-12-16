@@ -209,6 +209,7 @@ pub const Page = struct {
         const slot = cell.grapheme_slot;
         if (slot == 0 or slot > self.grapheme_spans.items.len) return null;
         const span = self.grapheme_spans.items[slot - 1];
+        return self.grapheme_cps.items[span.offset..][0..span.len];
     }
 
     pub fn lookupHyperlink(self: *const Page, cell: *const Cell) ?HyperlinkId {
