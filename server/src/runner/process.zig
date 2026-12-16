@@ -1871,6 +1871,12 @@ pub fn run(
             .form = prompt_role.form(),
             .can_edit = prompt_role.can_edit(),
             .report = if (subagent_run) |run_row| Status.report_expected(&run_row) else false,
+            .done_profile = if (prompt_role == .orchestrator)
+                .orchestrator
+            else if (subagent_run) |run_row|
+                .{ .task = run_row.kind }
+            else
+                .generic,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
             .project_lines = try description.project_lines(scratch.allocator(), io, launch),
             .outcome = outcome,

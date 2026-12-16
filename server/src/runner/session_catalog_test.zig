@@ -3516,7 +3516,7 @@ test "session catalog: codemode descriptions gate delegation and report helper b
     try testing.expect(std.mem.find(u8, main, "done{") == null);
     try testing.expect(std.mem.find(u8, main, description.PROJECT_HEAD) != null);
     try testing.expect(std.mem.find(u8, main, "zig build check -> check{}") != null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, orch, "done{"));
+    try testing.expect(std.mem.count(u8, orch, "done{") >= 2);
 
     const subagent = try described_codemode(
         arena,
@@ -3528,15 +3528,17 @@ test "session catalog: codemode descriptions gate delegation and report helper b
             .form = prompt.Role.reviewer.form(),
             .tree_sitter = true,
             .report = true,
+            .done_profile = .{ .task = .review },
             .can_edit = prompt.Role.reviewer.can_edit(),
         },
     );
     try testing.expect(!std.mem.eql(u8, subagent, reviewer));
     try testing.expect(std.mem.find(u8, subagent, "subagent.code") == null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, subagent, "done{"));
+    try testing.expect(std.mem.count(u8, subagent, "done{") >= 2);
     try testing.expect(std.mem.find(u8, reviewer, "edit{") == null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, reviewer, "done{"));
-
+    try testing.expect(std.mem.count(u8, reviewer, "done{") >= 2);
+    try testing.expect(std.mem.find(u8, reviewer, "verdict=\"approve\"") != null);
+    try testing.expect(std.mem.find(u8, reviewer, "verdict=\"changes\"") != null);
     const subagent_plain = try described_codemode(
         arena,
         .{ .form = .subagent, .tree_sitter = true },

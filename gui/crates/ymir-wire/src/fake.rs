@@ -16,8 +16,8 @@ use crate::jsonrpc::{
 use crate::transport::{ConnectionState, Inbound, Transport, TransportError};
 use crate::types::{
     CommandsListResult, ErrorKind, Event, EventType, FilesFindParams, Item, Method, ModelInfo,
-    QueueCancelParams, QueueEntry, SearchBackend, ServerMethod, Session, SessionParams, Snapshot,
-    SubscribeParams, SubscribeResult, TurnMode, TurnStartParams,
+    QueueCancelParams, QueueEntry, Request as WireRequest, SearchBackend, ServerMethod, Session,
+    SessionParams, Snapshot, SubscribeParams, SubscribeResult, TurnMode, TurnStartParams,
 };
 
 #[derive(Debug, Default)]
@@ -33,6 +33,8 @@ pub struct FakeHost {
     files: Vec<String>,
     /// The seq of the last queue change.
     seq: i64,
+    /// The open requests of each session's snapshot, until a `request/respond` answers them.
+    requests: HashMap<String, Vec<WireRequest>>,
     /// What the client gets next: the `Connected` state first, then lines.
     outbox: VecDeque<Inbound>,
     /// Every line the client sent, in order, without its LF.
@@ -79,6 +81,13 @@ impl FakeHost {
     pub fn set_files(&mut self, files: Vec<String>) {
         self.files = files;
     }
+    /// Opens `request` in the snapshot of its session, without sending it.
+    pub fn open_request(&mut self, request: &WireRequest) {
+        let open = self.requests.entry(request.session.clone()).or_default();
+        open.retain(|kept| kept.request != request.request);
+        open.push(request.clone());
+    }
+
     /// Answers every later request of `method` with an `invalid_request` error of `message`.
     pub fn refuse(&mut self, method: Method, message: &str) {
         self.refusals.insert(method, message.to_owned());
@@ -105,6 +114,24 @@ impl FakeHost {
         let line = encode_notification(ServerMethod::Event, &params)?;
         self.queue_line(line);
         Ok(())
+    }
+
+    /// Opens `request` (`open_request`) and queues it as a `request/approval` (an approval kind)
+    /// or a `request/dialog` for the client, with the id `h_<request>`.
+    pub fn push_request(&mut self, request: &WireRequest) {
+        self.open_request(request);
+        let method = if request.kind.is_approval() {
+            ServerMethod::RequestApproval
+        } else {
+            ServerMethod::RequestDialog
+        };
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": format!("h_{}", request.request),
+            "method": method.as_str(),
+            "params": request,
+        });
+        self.outbox.push_back(Inbound::Line(line.to_string()));
     }
 
     /// Ends the connection: after the queued lines the client reads `Disconnected`, then a send
@@ -206,6 +233,13 @@ impl FakeHost {
             Method::TurnInterrupt | Method::SessionUnsubscribe | Method::SettingsWrite => {
                 encode_result(&id, &json!({}))?
             }
+            Method::RequestRespond => {
+                let answered = request.params.get("request").and_then(Value::as_str);
+                for open in self.requests.values_mut() {
+                    open.retain(|kept| Some(kept.request.as_str()) != answered);
+                }
+                encode_result(&id, &json!({ "seq": 0 }))?
+            }
             other => {
                 let message = format!("the fake host does not serve {}", other.as_str());
                 encode_error(
@@ -227,6 +261,7 @@ impl FakeHost {
                 session: session.clone(),
                 turn: None,
                 items: self.items.get(&session.id).cloned().unwrap_or_default(),
+                requests: self.requests.get(&session.id).cloned().unwrap_or_default(),
             }),
         })
     }

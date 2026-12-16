@@ -3,8 +3,96 @@
 //! workflow cannot be absent from a prompt or a help text.
 
 const std = @import("std");
-const NativeWorkflow = @import("../subagent/run.zig").NativeWorkflow;
+const run_module = @import("../subagent/run.zig");
+const NativeWorkflow = run_module.NativeWorkflow;
+pub const TaskKind = run_module.TaskKind;
 
+/// Closed profile selecting tailored `done{}` examples for agents that finish with `done{}`.
+/// Never shown to `main`, `oracle`, or non-reporting subagents.
+pub const DoneProfile = union(enum) {
+    generic,
+    orchestrator,
+    task: TaskKind,
+};
+
+/// Concise copy-ready `done{}` examples for agents that must finish with `done{}`.
+pub fn done_guidance(profile: DoneProfile) []const u8 {
+    return switch (profile) {
+        .generic => "End work with done{} in codemode (flat top-level fields, never " ++
+            "result={...}; host fills checks, red_green, git, not_checked):\n" ++
+            "  -- pass: done{status=\"pass\", summary=\"what changed and verified\"} " ++
+            "(if an earlier command exited non-zero and a different final check passed, " ++
+            "pass explicit checks={{cmd=\"...\", exit=0}})\n" ++
+            "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
+            "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
+            "summary=\"what stops you and what you need\"}",
+        .orchestrator => "End work with done{} in codemode after all children finish " ++
+            "(flat top-level fields, never result={...}; host fills checks, red_green, " ++
+            "git, not_checked):\n" ++
+            "  -- pass: done{status=\"pass\", summary=\"slices merged, verdicts, checks\"}\n" ++
+            "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
+            "issues={\"...\"}} | done{status=\"blocked\", " ++
+            "summary=\"what stops you and what you need\"}",
+        .task => |kind| switch (kind) {
+            .code, .integrate, .docs => "End work with done{} in codemode (flat top-level " ++
+                "fields, never result={...}; host fills checks, red_green, git, " ++
+                "not_checked):\n" ++
+                "  -- pass: done{status=\"pass\", summary=\"implemented X; verified Y\"} " ++
+                "(if an earlier command exited non-zero and a different final check passed, " ++
+                "pass explicit checks={{cmd=\"...\", exit=0}})\n" ++
+                "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
+                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
+                "summary=\"what stops you and what you need\"}",
+            .fix => "End work with done{} in codemode (flat top-level fields, never " ++
+                "result={...}; host fills checks, git, not_checked):\n" ++
+                "  -- pass: done{status=\"pass\", summary=\"fixed X\", cause=\"root cause\", " ++
+                "red_green={\"<test name>\"}, checks={{cmd=\"...\", exit=0}}}\n" ++
+                "  -- issues/blocked: done{status=\"issues\", summary=\"...\", " ++
+                "issues={\"...\"}, not_checked={\"...\"}} | done{status=\"blocked\", " ++
+                "summary=\"what stops you and what you need\"}",
+            .review => "End review with done{} in codemode (never plain text alone; flat " ++
+                "top-level fields, never result={...}; always include " ++
+                "verdict=\"approve\"|\"changes\"):\n" ++
+                "  -- approve: done{status=\"pass\", verdict=\"approve\", " ++
+                "summary=\"verified diff; no blockers\", " ++
+                "notes={{text=\"...\", owner=\"reviewer\"}}}\n" ++
+                "  -- changes: done{status=\"pass\", verdict=\"changes\", " ++
+                "summary=\"1 blocker\", " ++
+                "blockers={{path=\"src/a.zig\", line=12, why=\"...\"}}}\n" ++
+                "  -- blocked: done{status=\"blocked\", summary=\"what stopped the review\"}",
+            .investigate => "End work with done{} in codemode (flat top-level fields, " ++
+                "never result={...}):\n" ++
+                "  -- pass: done{status=\"pass\", summary=\"short answer\", " ++
+                "answer=\"full answer\", " ++
+                "findings={{path=\"src/a.zig\", line=12, claim=\"...\", evidence=\"...\"}}}\n" ++
+                "  -- blocked: done{status=\"blocked\", summary=\"what stops you\"}",
+            .design => "End work with done{} in codemode (flat top-level fields, " ++
+                "never result={...}):\n" ++
+                "  -- pass: done{status=\"pass\", summary=\"wrote design doc\", " ++
+                "doc_path=\"docs/x.md\", " ++
+                "slices={{title=\"slice 1\", accept=\"check passes\", " ++
+                "files={\"src/a.zig\"}}}}\n" ++
+                "  -- blocked: done{status=\"blocked\", summary=\"what stops you\"}",
+            .eval => "End eval with done{} in codemode (never plain text alone; flat " ++
+                "top-level fields, never result={...}; always include " ++
+                "verdict=\"pass\"|\"fail\" and criteria):\n" ++
+                "  -- pass: done{status=\"pass\", verdict=\"pass\", " ++
+                "summary=\"all criteria met\", " ++
+                "criteria={{text=\"criterion 1\", verdict=\"pass\", " ++
+                "evidence={cmd=\"...\"}}}}\n" ++
+                "  -- fail: done{status=\"pass\", verdict=\"fail\", " ++
+                "summary=\"1 criterion failed\", " ++
+                "criteria={{text=\"criterion 1\", verdict=\"fail\", " ++
+                "evidence={path=\"src/a.zig\", line=12}}}, " ++
+                "rework={{criterion=\"1\", hint=\"...\"}}}",
+            .summarize => "End summary with done{} in codemode (flat top-level fields, " ++
+                "never result={...}):\n" ++
+                "  -- pass: done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
+                "done_since={{item=\"...\", evidence=\"<item id>\"}}, blockers={}, " ++
+                "decisions_needed={}, next={}, cursor=\"<cursor>\"}",
+        },
+    };
+}
 /// The end of bash's description while the preference is on, after a space: the choice is made
 /// where bash is picked.
 pub const BASH_PREFERENCE = "One command or project script; chains of grep, sed, cat, ls or git " ++
@@ -428,12 +516,14 @@ const LUA_LINE =
 /// The rules that both cores end with: discovery first, the result of a handled failure, and
 /// the forms that models got wrong most.
 const NOTES_LINE =
-    "\nStrict API -- discover, never guess: every built-in accepts only its documented args, " ++
-    "closed enum values (`a|b|c` sets are finite -- never invent aliases or other words), " ++
-    "exact default DB/table names, and " ++
-    "documented return fields (unknown args/values/fields throw). Before using any unlisted " ++
-    "option, enum value, table, column, or complex recipe, call signature(\"name\"), " ++
-    "contract(\"name\"), help{load=\"<topic>\"}, query{db=..., schema=true}, or grep{}.\n" ++
+    "\nStrict API -- discover, never guess (closed world: NOTHING exists beyond what is listed " ++
+    "or discovered): every built-in accepts ONLY its documented args, closed enum values " ++
+    "(`a|b|c` sets are finite -- no aliases or unlisted words exist), exact listed built-in " ++
+    "DB/table names (NO other built-in DBs or readable tables exist), and exact columns/return " ++
+    "fields returned by schema=true/signature/contract (unknown args/values/tables/columns " ++
+    "throw). Before using any unlisted option, enum value, table, column, or complex recipe, " ++
+    "call signature(\"name\"), contract(\"name\"), help{load=\"<topic>\"}, " ++
+    "query{db=..., schema=true}, or grep{}.\n" ++
     "ok=false was not checked via r.ok/r.exit/r.tail; pass expect=\"any\" to run " ++
     "independent checks in one script; more: help{load=\"expect\"}); re.match(s, pat) -> " ++
     "match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, new); " ++
@@ -443,12 +533,17 @@ const NOTES_LINE =
 const CORE_QUERY =
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|" ++
     "\"reports\"|\"sessions\"|\"handoffs\"|\"backlog\"|\"lessons\", db?, sql?, schema?, path?, " ++
-    "glob?, where?, limit?} -> {rows,count,qid,text} (where: {col=v} exact, " ++
+    "glob?, where?, limit?} -> {rows,count,qid,text} (closed arg/entity sets -- never invent " ++
+    "unlisted flags like all=true or unlisted entities; where: {col=v} exact, " ++
     "{col={contains|like|prefix|suffix=\"...\"}}; files: depth=1 lists dir; refs: " ++
     "where={name=\"...\"} (symbol= is for symbol_history); handoffs: where={run=ID}, " ++
-    "full=true; Ymir from= entities are plural, e.g. runs/plans/steps/events/lessons)\n" ++
+    "full=true; Ymir from= entities are plural, e.g. runs/plans/steps/events/lessons -- see " ++
+    "signature(\"query\") for the full closed list)\n" ++
     "  query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
-    "schema=true|sql=...|from=\"<table>\"} (strict SQL tables, singular -- " ++
+    "schema=true|sql=...|from=\"<table>\"} (CLOSED WORLD: ONLY these 4 built-in DBs and ONLY " ++
+    "these listed singular tables exist -- NOTHING else exists or is readable in these DBs; " ++
+    "ALWAYS call schema=true before any sql= and use ONLY its exact columns, never guess " ++
+    "column names -- " ++
     "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting; " ++
     "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step [no planner/backlog/" ++
     "requests table]; " ++
@@ -457,7 +552,7 @@ const CORE_QUERY =
     "schema=true also works with from=\"<entity>\"); " ++
     "transcript{id?=\"session\", last?, grep?, role?=\"user\"|\"assistant\"|\"toolResult\", " ++
     "tool?} reads session/run messages (items have n, role, tool, is_error, text; there is no " ++
-    "SQL table named transcript)\n";
+    "SQL table named transcript or messages)\n";
 /// The 3 waits and the run management calls, for the roles that delegate.
 const WAIT_FORMS =
     "Waits (strict; card: help{load=\"waits\"}): wait{mail=true, seconds?} -> str|nil,why " ++
@@ -618,16 +713,11 @@ pub const DIRECT_DELEGATE_ORCHESTRATOR =
     "(query={{clone=r.qid}} or query_skip; reviews go to subagent.review{of?=}).\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to?=parent, text}; " ++
     "wait{mail=true}.\n" ++ WAIT_FORMS ++ "\n" ++
-    "End work with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
-    "checks, red_green, git, not_checked).";
-
-pub const DIRECT_SUBAGENT_REPORT =
-    "\nCoordination: msg{to?=parent, text}; wait{mail=true}.\n" ++
-    "End work with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
-    "checks, red_green, git, not_checked).";
+    done_guidance(.orchestrator);
 
 pub const DIRECT_SUBAGENT =
     "\nCoordination: msg{to?=parent, text}; wait{mail=true}.";
 
+pub const DIRECT_SUBAGENT_REPORT = DIRECT_SUBAGENT ++ "\n" ++ done_guidance(.generic);
 pub const DIRECT_ORACLE =
     "\nCoordination: msg{to?=parent, text}; wait{mail=true}.";

@@ -10380,10 +10380,8 @@ test "runner coordination: a db miss names the tables or columns, in db{} and db
         .stop = &stop,
         .coordination = coordination.helpers(),
     };
-    const tables = "tables: approval, bell, claim, criterion, decision, entry, event, kv, " ++
-        "link, mail, plan, plan_link, reply, request, run, run_summary, search_doc, " ++
-        "search_unit, session, setting, share, step, summary, task_context_bundle, " ++
-        "task_context_record, task_context_task";
+    const tables = "tables: event, kv, lesson, mail, run, run_result, run_summary, run_test, " ++
+        "setting";
     const run_columns = "run strict fields: id, parent, name, state, created, ended, data, " ++
         "answer, metadata, session, orchestrator, plan, step, cost_reported, cost_estimate";
     const mail_columns = "mail strict fields: id, at, sender, recipient, text, urgent, call, " ++

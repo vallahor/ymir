@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cards;
 pub mod composer;
 pub mod fixture;
 pub mod theme;
@@ -51,6 +52,7 @@ pub struct State<T: Transport> {
     pub dock: composer::Dock,
     /// A scene: no host, the client holds fixtures, and a sent message shows at once.
     pub offline: bool,
+    pub cards: cards::CardState,
 }
 
 impl<T: Transport> State<T> {
@@ -61,6 +63,7 @@ impl<T: Transport> State<T> {
             composer: TextEdit::new(""),
             dock: composer::Dock::default(),
             offline: false,
+            cards: cards::CardState::default(),
         }
     }
 
@@ -242,7 +245,7 @@ fn main_pane<T: Transport + 'static>(
         .gap(12.0)
         .scroll(ScrollSpec { stick_bottom: true });
     for item in timeline.rows() {
-        rows = rows.child(timeline_row(item, k));
+        rows = rows.child(timeline_row(s, item, k));
     }
     pane.child(header)
         .child(hairline(c.border_base).key("header-rule").w_full())
@@ -250,7 +253,10 @@ fn main_pane<T: Transport + 'static>(
         .child(composer::dock(s, k, window, overlays))
 }
 
-fn timeline_row(item: &Row, k: &Kit) -> El {
+fn timeline_row<T: Transport + 'static>(s: &State<T>, item: &Row, k: &Kit) -> El {
+    if let Some(card) = cards::card(s, item, k) {
+        return card;
+    }
     let c = &k.c;
     let key = format!("item-{}", item.id);
     match item.kind {
@@ -391,6 +397,10 @@ impl<T: Transport + 'static> Scenes<T> {
         ("composer", scene_composer::<T>),
         ("queue", scene_queue::<T>),
         ("mentions", scene_mentions::<T>),
+        ("tools", cards::scenes::tools::<T>),
+        ("approval", cards::scenes::approval::<T>),
+        ("ask", cards::scenes::ask::<T>),
+        ("plan", cards::scenes::plan::<T>),
     ];
 }
 
