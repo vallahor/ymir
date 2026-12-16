@@ -15,6 +15,8 @@ const STEP_SHAPE = ". A step is a string or {title=\"...\" (required), summary?=
     "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}.";
 const CHECKS_SHAPE = ". checks={{n=1, pass=true, note=\"...\"}}: n is the accept criterion's " ++
     "number (an integer, not its text), one check per criterion.";
+/// The plan tool's own refusal of the same payload has these bytes.
+const TWO_NUMBERS = "plan: pass either plan= or id=, not two different numbers";
 
 const SchemaType = enum { object, array, string, integer, boolean };
 const Action = enum { create, step, entry, decide, show, list, drop, continuation };
@@ -96,9 +98,11 @@ fn check_schema(
         .drop => "action plan",
     };
     for (o.keys()) |key| {
+        // id is the plan number's other name: an action takes it where it takes plan.
+        const name = if (std.mem.eql(u8, key, "id")) "plan" else key;
         var fields = std.mem.tokenizeScalar(u8, allowed, ' ');
         const found = while (fields.next()) |field| {
-            if (std.mem.eql(u8, field, key)) break true;
+            if (std.mem.eql(u8, field, name)) break true;
         } else false;
         if (!found) return try arena.print(
             "plan: {s} does not accept {s}; fields: {s}",
@@ -107,7 +111,7 @@ fn check_schema(
     }
     // Positive identifiers only. after=0 stays the first page; an omitted step can mean a run
     // review or a decision.
-    for ([_][]const u8{ "plan", "step", "decision", "after" }) |key| {
+    for ([_][]const u8{ "plan", "id", "step", "decision", "after" }) |key| {
         const field = o.get(key) orelse continue;
         const n: i64 = switch (field) {
             .integer => |n| n,
@@ -119,13 +123,14 @@ fn check_schema(
             .{ key, if (after) " (or 0 for the first page)" else "" },
         );
     }
+    if (two_numbers(o)) return TWO_NUMBERS;
     return null;
 }
 
 /// The refusal of a show or list payload; null when it is valid.
 fn read_problem(o: std.json.ObjectMap) ?[]const u8 {
     for (o.keys(), o.values()) |key, field| {
-        const Key = enum { action, all, after, plan, step };
+        const Key = enum { action, all, after, plan, id, step };
         switch (std.meta.stringToEnum(Key, key) orelse
             return "plan: show accepts only action, plan, step, all and after") {
             .action => {},
@@ -136,13 +141,26 @@ fn read_problem(o: std.json.ObjectMap) ?[]const u8 {
             .plan, .step => if (field != .integer or field.integer <= 0) {
                 return "plan: plan/step must be positive integers";
             },
+            .id => if (field != .integer or field.integer <= 0) {
+                return "plan: id must be a positive integer";
+            },
         }
     }
     const list = std.mem.eql(u8, text_of(o.get("action")), "list");
     if (list and o.count() != 1) {
         return "plan: list accepts only action; one plan: plan action=show plan=N";
     }
+    if (two_numbers(o)) return TWO_NUMBERS;
     return null;
+}
+
+/// plan= and id= name two different plans; the caller checked that each is an integer.
+fn two_numbers(o: std.json.ObjectMap) bool {
+    const plan = o.get("plan") orelse return false;
+    const id = o.get("id") orelse return false;
+    assert(plan == .integer);
+    assert(id == .integer);
+    return plan.integer != id.integer;
 }
 
 /// The first field of `item` that `schema` refuses, by its path; null when it fits.

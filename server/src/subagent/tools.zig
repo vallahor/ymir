@@ -158,7 +158,8 @@ const PLAN_SCHEMA =
     "pe\":\"array\",\"items\":{\"type\":\"integer\"}},\"accept\":{\"type\":\"array\",\"it" ++
     "ems\":{\"type\":\"string\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"st" ++
     "ring\"}}},\"required\":[\"title\"]}]}},\"plan\":{\"type\":\"integer\",\"description" ++
-    "\":\"its number (default: the current plan)\"},\"step\":{\"type\":\"integer\",\"desc" ++
+    "\":\"its number (default: the current plan)\"},\"id\":{\"type\":\"integer\"," ++
+    "\"description\":\"alias for plan\"},\"step\":{\"type\":\"integer\",\"desc" ++
     "ription\":\"1-based; append: default the next\"},\"accept\":{\"type\":\"array\",\"it" ++
     "ems\":{\"type\":\"string\"}},\"checks\":{\"type\":\"array\",\"items\":{\"type\":\"ob" ++
     "ject\",\"required\":[\"n\",\"pass\"],\"properties\":{\"n\":{\"type\":\"integer\",\"d" ++
