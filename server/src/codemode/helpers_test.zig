@@ -1881,7 +1881,7 @@ test "codemode helpers: fmt, signature and contract" {
         .{
             .source = "return signature('pick')",
             .text =
-            \\pick(r, fields:string[], max?:integer (200)) -> {items (each: the fields asked, plus path and line when the item has them), shown, total? (r's when known), truncated (r's truncated/more/partial, or true when max cut), path? (r's), text (one "path:line field=value" row each)}: a bounded projection of a structured result's items (or a list of item tables, or one record such as tests{}'s result as one row). A field no item has raises with the valid ones. Debug loop: locate evidence (grep{}, query{}, read{}), state a hypothesis, make the smallest fix, check{} and tests{}, then review git{}.
+            \\pick(r, fields:string[], max?:integer (200)) -> {items (each: the fields asked, plus path and line when the item has them), shown, total? (r's when known), truncated (r's truncated/more/partial, or true when max cut), path? (r's), text (one "path:line field=value" row each)}: a bounded projection of a structured result's items (or a list of item tables, or one record such as tests{}'s result as one row). The fields can be string arguments: pick(r, "a", "b", max?). A "a.b" field that an item does not have is a nested path (item.a.b). A field no item has raises with the valid ones. Debug loop: locate evidence (grep{}, query{}, read{}), state a hypothesis, make the smallest fix, check{} and tests{}, then review git{}.
             \\As data (fields, required ones, return modes): contract("pick").
             ,
         },

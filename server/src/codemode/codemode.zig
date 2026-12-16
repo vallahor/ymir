@@ -5954,10 +5954,13 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         }
     }
     if (helper == .claim) return lua_claim(ev, runner, fields);
-    const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(
-        u8,
-        try json.encode(ev, &.{try args_value(ev, fields, 0)}),
-    );
+    const args_json = if (fields.kind == .nil) "{}" else blk: {
+        const copy = try args_value(ev, fields, 0);
+        if (helper == .plan and fields.kind == .table and copy.kind == .table) {
+            plan_arrays(ev, fields.u.t, copy.u.t);
+        }
+        break :blk try ev.arena.dupe(u8, try json.encode(ev, &.{copy}));
+    };
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     var call_json = args_json;
