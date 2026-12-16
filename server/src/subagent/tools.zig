@@ -101,27 +101,7 @@ pub const ForgeEnv = struct {
     token_override: ?[]const u8 = null,
 };
 
-pub const Name = enum {
-    subagent,
-    plan,
-    msg,
-    wait,
-    agent,
-    query,
-    changes,
-    handoff,
-    approval,
-    claim,
-    decisions,
-    ask_user,
-    db_query,
-    search_index,
-    lesson_store,
-    proc_stack,
-    coord,
-    read_link,
-    workflow,
-};
+pub const Name = @import("../codemode/tool_names.zig").SubagentName;
 
 /// The tools that give a helper's data as JSON text (db{} and query{}, search{}, lessons{}
 /// and lesson{}, stacks{}). The runner serves each with the code of its helper.

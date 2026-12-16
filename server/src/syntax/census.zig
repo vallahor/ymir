@@ -14,8 +14,7 @@ const Io = std.Io;
 const grammars = @import("grammars.zig");
 const Store = @import("installer.zig");
 const Stop = @import("../search/stop.zig");
-const glob_match = @import("../harness/project_notes.zig").glob_match;
-
+const glob_match = @import("../platform/glob.zig").pattern_match;
 /// The most files one census counts; the rest are not read.
 pub const FILES_MAX: u32 = 20_000;
 /// The longest one census runs (off the runner's thread).

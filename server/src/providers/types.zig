@@ -53,6 +53,23 @@ pub const ToolResult = struct {
     refused: bool = false,
 };
 
+/// Thinking setting values; text becomes a level only in the settings/routing layer.
+pub const ThinkingLevel = enum(u8) {
+    adaptive,
+    off,
+    low,
+    medium,
+    high,
+    xhigh,
+
+    pub fn parse(text: []const u8) ?ThinkingLevel {
+        const aliases = std.StaticStringMap(ThinkingLevel).initComptime(.{
+            .{ "minimal", .low },
+            .{ "max", .xhigh },
+        });
+        return aliases.get(text) orelse std.meta.stringToEnum(ThinkingLevel, text);
+    }
+};
 pub const Thinking = struct {
     text: []const u8,
     /// Kept as the bytes that came: Anthropic's signature, or the Responses reasoning item.

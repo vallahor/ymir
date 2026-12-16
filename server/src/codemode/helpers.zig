@@ -39,60 +39,7 @@ const FuncId = value.FuncId;
 const LuaFailure = value.Error;
 const NIL = value.NIL;
 
-pub const Helper = enum {
-    // data
-    pick,
-    lines,
-    fmt,
-    signature,
-    contract,
-    // processes and checks
-    check,
-    tests,
-    gate,
-    steps,
-    wait_for,
-    procs,
-    disk,
-    remove,
-    headless,
-    stacks,
-    // the repository and the project's knowledge
-    git,
-    search,
-    lessons,
-    lesson,
-    // flow
-    outcome,
-    // coordination (the Coordination interface)
-    wait,
-    subagent,
-    agent,
-    subagent_list,
-    subagent_status,
-    subagent_cancel,
-    subagent_wait,
-    subagent_handoff,
-    subagent_cleanup,
-    msg,
-    query,
-    changes,
-    me,
-    parent,
-    siblings,
-    db,
-    transcript,
-    claim,
-    decision,
-    done,
-    ask_user,
-    backlog,
-    branch,
-    request,
-    workflow,
-    commitment,
-    plan,
-};
+pub const Helper = @import("tool_names.zig").Helper;
 /// The global coordination helpers: each calls `Coordination.call` and is bound in globals.
 pub const COORDINATION = [_]Helper{
     .wait,

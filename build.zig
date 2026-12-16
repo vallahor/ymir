@@ -667,6 +667,7 @@ pub fn build(b: *std.Build) void {
         path: []const u8,
         desc: []const u8,
         needs_pty: bool = false,
+        needs_tree_sitter: bool = false,
     }{
         .{
             .step = "test_server_lua",
@@ -678,6 +679,17 @@ pub fn build(b: *std.Build) void {
             .step = "test_server_foundation",
             .path = "server/src/test_foundation.zig",
             .desc = "Fast leaf tests: wire, SQLite store, spend, vault, platform, process, loop",
+        },
+        .{
+            .step = "test_server_providers",
+            .path = "server/src/test_providers.zig",
+            .desc = "Fast leaf tests: provider adapters, SSE/stream parsers, usage, and goldens",
+        },
+        .{
+            .step = "test_server_syntax",
+            .path = "server/src/test_syntax.zig",
+            .desc = "Fast leaf tests: tree-sitter grammars, AST rules, highlighting, and census",
+            .needs_tree_sitter = true,
         },
     };
     for (leaf_server_tests) |leaf| {
@@ -704,6 +716,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("state_db", state_db);
         mod.addImport("sqlite", sqlite);
         if (leaf.needs_pty) mod.addImport("pty", pty);
+        if (leaf.needs_tree_sitter) link_tree_sitter(b, &.{mod}, target);
         const leaf_bin = b.addTest(.{ .root_module = mod });
         const leaf_run = b.addRunArtifact(leaf_bin);
         const leaf_step = b.step(leaf.step, leaf.desc);

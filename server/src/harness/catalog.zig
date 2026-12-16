@@ -175,8 +175,7 @@ pub const Catalog = struct {
 };
 
 /// The harness tools, in catalog order.
-pub const Kind = enum(u8) { read, write, edit, bash, grep, find, ls, powershell };
-
+pub const Kind = @import("../codemode/tool_names.zig").BuiltinKind;
 pub const KIND_COUNT = @backingInt(Kind.powershell);
 // no reference test: git grep -in powershell a0301b53d -- src
 test "Windows catalog: PowerShell replaces only the shell slot" {
@@ -381,9 +380,7 @@ fn schemas_of(tools: [KIND_COUNT]Tool) [KIND_COUNT]types.ToolSchema {
     return out;
 }
 
-pub fn kind_of(name: []const u8) ?Kind {
-    return std.meta.stringToEnum(Kind, name);
-}
+pub const kind_of = @import("../codemode/tool_names.zig").kind_of;
 
 pub fn tool_of(kind: Kind) *const Tool {
     if (kind == .powershell) return &POWERSHELL_7_TOOLS[@backingInt(Kind.bash)];

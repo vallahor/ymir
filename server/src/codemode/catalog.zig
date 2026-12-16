@@ -9,46 +9,7 @@ pub fn shown_name(name: []const u8) []const u8 {
     return CallName.decode(name).shown();
 }
 
-pub const CallName = union(enum) {
-    builtin: harness_catalog.Kind,
-    mcp: []const u8,
-    other: []const u8,
-
-    pub fn decode(text: []const u8) CallName {
-        if (harness_catalog.kind_of(text)) |kind| return .{ .builtin = kind };
-        if (std.mem.startsWith(u8, text, "mcp__")) return .{ .mcp = text };
-        return .{ .other = text };
-    }
-
-    pub fn spelling(name: CallName) []const u8 {
-        return switch (name) {
-            .builtin => |kind| @tagName(kind),
-            .mcp, .other => |open_name| open_name,
-        };
-    }
-
-    /// The name a script calls the tool by, for text the model reads: a script runs the shell
-    /// tools as `run{}`. Comparisons and records keep `spelling`.
-    pub fn shown(name: CallName) []const u8 {
-        return switch (name) {
-            .builtin => |kind| switch (kind) {
-                .bash, .powershell => "run",
-                .read, .write, .edit, .grep, .find, .ls => @tagName(kind),
-            },
-            .mcp, .other => |open_name| open_name,
-        };
-    }
-
-    pub fn is_patch(name: CallName) bool {
-        return switch (name) {
-            .builtin => |kind| switch (kind) {
-                .edit, .write => true,
-                .read, .bash, .powershell, .grep, .find, .ls => false,
-            },
-            .mcp, .other => false,
-        };
-    }
-};
+pub const CallName = @import("tool_names.zig").CallName;
 
 pub const McpDisplay = struct {
     server: []const u8,
@@ -264,7 +225,7 @@ pub const Nested = struct {
     patch_omitted: bool = false,
     created_plan: i64 = 0,
 
-    pub const Status = enum { ok, @"error" };
+    pub const Status = @import("tool_names.zig").NestedStatus;
 };
 
 /// Sees each call of a script as it starts and as it ends, so a client shows it while the

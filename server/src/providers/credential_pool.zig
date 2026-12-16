@@ -10,7 +10,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sqlite = @import("sqlite");
-const thinking = @import("../agent/thinking.zig");
+const thinking = struct {
+    pub const Level = @import("types.zig").ThinkingLevel;
+};
 const descriptor = @import("descriptor.zig");
 
 /// Returns the owned path of the pool shared by the CLI, Settings and runners.

@@ -16,22 +16,7 @@ const Effort = types.Effort;
 const Descriptor = descriptor_module.Descriptor;
 
 /// The setting's values; text becomes a level only in the settings layer.
-pub const Level = enum(u8) {
-    adaptive,
-    off,
-    low,
-    medium,
-    high,
-    xhigh,
-
-    pub fn parse(text: []const u8) ?Level {
-        const aliases = std.StaticStringMap(Level).initComptime(.{
-            .{ "minimal", .low },
-            .{ "max", .xhigh },
-        });
-        return aliases.get(text) orelse std.meta.stringToEnum(Level, text);
-    }
-};
+pub const Level = types.ThinkingLevel;
 
 /// The request's part of a level.
 pub const Sent = struct {
