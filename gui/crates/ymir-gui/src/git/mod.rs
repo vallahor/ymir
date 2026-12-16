@@ -13,8 +13,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use rune::{Chord, Key, KeyEvent, TextEdit, Tx, Waker};
 use rune_kit::diff::DiffState;
 use ymir_wire::vcs::{
-    self, Branch, Command, FilePatch, GitCommit, GitStatus, JjLogEntry, JjStatus, ProcessRunner,
-    Remote, Runner, StashEntry, StashOp, Vcs,
+    self, ApplyTo, Branch, Change, Command, FilePatch, GitCommit, GitStatus, JjLogEntry, JjStatus,
+    ProcessRunner, Remote, Runner, StashEntry, StashOp, Vcs,
 };
 
 pub use view::{panel, toggle};
@@ -179,16 +179,22 @@ pub enum Action {
     Describe(String),
     NewChange,
     /// Puts the file back: the work tree (unstaged), index and work tree (staged), or removes it
-    /// (untracked).
+    /// (untracked). `old_path`: the old path of a staged rename, which comes back.
     Discard {
         area: Area,
         path: String,
+        old_path: Option<String>,
     },
     /// `git apply --reverse` of the patch of one unstaged hunk.
     DiscardHunk(String),
     Remote(Vcs, Remote),
     StashPush(String),
-    Stash(StashOp, usize),
+    /// Pops or drops `stash@{index}` when it is still the commit `hash`.
+    Stash {
+        op: StashOp,
+        index: usize,
+        hash: String,
+    },
     Checkout(String),
     Revert(String),
     Switch(String),
@@ -205,36 +211,73 @@ impl Action {
                 let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
                 Command::git_unstage(&paths, *unborn)
             }
-            Action::StageHunk(patch) => Command::git_apply(patch, false),
-            Action::UnstageHunk(patch) => Command::git_apply(patch, true),
+            Action::StageHunk(patch) => Command::git_apply(patch, ApplyTo::Index, false),
+            Action::UnstageHunk(patch) => Command::git_apply(patch, ApplyTo::Index, true),
             Action::Commit(message) => Command::git_commit(message),
             Action::Describe(message) => Command::jj_describe(message),
             Action::NewChange => Command::jj_new(),
-            Action::Discard { area, path } => match area {
-                Area::Unstaged => Command::git_discard(path, false),
-                Area::Staged => Command::git_discard(path, true),
-                Area::Untracked => Command::git_clean(path),
-                Area::WorkingCopy => return None,
-            },
-            Action::DiscardHunk(patch) => Command::git_discard_hunk(patch),
+            Action::Discard {
+                area,
+                path,
+                old_path,
+            } => {
+                let mut paths = vec![path.as_str()];
+                paths.extend(old_path.as_deref());
+                match area {
+                    Area::Unstaged => Command::git_discard(&paths, false),
+                    Area::Staged => Command::git_discard(&paths, true),
+                    Area::Untracked => Command::git_clean(path),
+                    Area::WorkingCopy => return None,
+                }
+            }
+            Action::DiscardHunk(patch) => Command::git_apply(patch, ApplyTo::WorkTree, true),
             Action::Remote(vcs, remote) => return Command::remote(*vcs, *remote),
             Action::StashPush(message) => Command::git_stash_push(message),
-            Action::Stash(op, index) => Command::git_stash(*op, *index),
+            Action::Stash { op, index, .. } => Command::git_stash(*op, *index),
             Action::Checkout(hash) => Command::git_checkout(hash),
             Action::Revert(hash) => Command::git_revert(hash),
             Action::Switch(branch) => Command::git_switch(branch),
             Action::CreateBranch(name) => Command::git_create_branch(name),
         })
     }
+    /// Refuses an action whose target changed since the dialog asked: a stash that is no longer
+    /// at its place in the list (an agent or the CLI pushed or dropped one).
+    fn check_target(&self, runner: &dyn Runner, root: &std::path::Path) -> Result<(), String> {
+        let Action::Stash { index, hash, .. } = self else {
+            return Ok(());
+        };
+        let now = run(runner, root, &Command::git_stash_hash(*index)).unwrap_or_default();
+        if now.trim() == hash {
+            return Ok(());
+        }
+        Err(format!(
+            "{} changed while the dialog was open: nothing was done",
+            vcs::stash_name(*index)
+        ))
+    }
 }
 
 /// A destructive action that waits for a yes in the confirm dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
-    Discard { area: Area, path: String },
-    DiscardHunk { path: String, patch: String },
-    Stash { op: StashOp, index: usize },
-    Revert { commit: GitCommit },
+    /// `new_file`: a staged new file, which the discard deletes from the disk.
+    Discard {
+        area: Area,
+        path: String,
+        old_path: Option<String>,
+        new_file: bool,
+    },
+    DiscardHunk {
+        path: String,
+        patch: String,
+    },
+    Stash {
+        op: StashOp,
+        stash: StashEntry,
+    },
+    Revert {
+        commit: GitCommit,
+    },
 }
 
 impl Confirm {
@@ -243,10 +286,26 @@ impl Confirm {
             Confirm::Discard {
                 area: Area::Untracked,
                 path,
+                ..
             } => format!("Delete the untracked file {path}?"),
+            Confirm::Discard {
+                path,
+                new_file: true,
+                ..
+            } => format!("Delete the new file {path}?"),
+            Confirm::Discard {
+                path,
+                old_path: Some(old),
+                ..
+            } => format!("Discard the rename of {old} to {path}?"),
             Confirm::Discard { path, .. } => format!("Discard the changes to {path}?"),
             Confirm::DiscardHunk { path, .. } => format!("Discard this hunk of {path}?"),
-            Confirm::Stash { op, index } => format!("{} {}?", op.label(), vcs::stash_name(*index)),
+            Confirm::Stash { op, stash } => format!(
+                "{} {}: {}?",
+                op.label(),
+                vcs::stash_name(stash.index),
+                stash.message
+            ),
             Confirm::Revert { commit } => format!("Revert {} {}?", commit.short, commit.subject),
         }
     }
@@ -256,7 +315,8 @@ impl Confirm {
             Confirm::Discard {
                 area: Area::Untracked,
                 ..
-            } => "Delete",
+            }
+            | Confirm::Discard { new_file: true, .. } => "Delete",
             Confirm::Discard { .. } | Confirm::DiscardHunk { .. } => "Discard",
             Confirm::Stash { op, .. } => op.label(),
             Confirm::Revert { .. } => "Revert",
@@ -265,9 +325,22 @@ impl Confirm {
 
     fn action(self) -> Action {
         match self {
-            Confirm::Discard { area, path } => Action::Discard { area, path },
+            Confirm::Discard {
+                area,
+                path,
+                old_path,
+                ..
+            } => Action::Discard {
+                area,
+                path,
+                old_path,
+            },
             Confirm::DiscardHunk { patch, .. } => Action::DiscardHunk(patch),
-            Confirm::Stash { op, index } => Action::Stash(op, index),
+            Confirm::Stash { op, stash } => Action::Stash {
+                op,
+                index: stash.index,
+                hash: stash.hash,
+            },
             Confirm::Revert { commit } => Action::Revert(commit.hash),
         }
     }
@@ -356,9 +429,11 @@ pub fn load(runner: &dyn Runner, root: &std::path::Path, tab: Tab) -> Result<Sna
 }
 
 fn work(runner: &dyn Runner, root: &std::path::Path, action: Action, tab: Tab) -> Finished {
-    let failed = action
-        .command()
-        .and_then(|command| run(runner, root, &command).err());
+    let failed = action.check_target(runner, root).err().or_else(|| {
+        action
+            .command()
+            .and_then(|command| run(runner, root, &command).err())
+    });
     Finished {
         action,
         failed,
@@ -495,33 +570,46 @@ impl GitPanel {
     }
 
     fn row_count(&self) -> usize {
-        match (&self.snapshot, self.tab) {
-            (Some(Snapshot::Git { log, .. }), Tab::Log) => log.len(),
-            (Some(Snapshot::Git { branches, .. }), Tab::Branches) => branches.len(),
-            (Some(Snapshot::Git { stashes, .. }), Tab::Stash) => stashes.len(),
-            _ => 0,
+        match self.tab {
+            Tab::Log => self.log().len(),
+            Tab::Branches => self.branches().len(),
+            Tab::Stash => self.stashes().len(),
+            Tab::Changes => 0,
+        }
+    }
+
+    /// The lists of the Log, Branches and Stash tabs; empty before a Git read.
+    fn log(&self) -> &[GitCommit] {
+        match &self.snapshot {
+            Some(Snapshot::Git { log, .. }) => log,
+            _ => &[],
+        }
+    }
+
+    fn branches(&self) -> &[Branch] {
+        match &self.snapshot {
+            Some(Snapshot::Git { branches, .. }) => branches,
+            _ => &[],
+        }
+    }
+
+    fn stashes(&self) -> &[StashEntry] {
+        match &self.snapshot {
+            Some(Snapshot::Git { stashes, .. }) => stashes,
+            _ => &[],
         }
     }
 
     fn commit_at(&self, row: usize) -> Option<&GitCommit> {
-        match &self.snapshot {
-            Some(Snapshot::Git { log, .. }) => log.get(row),
-            _ => None,
-        }
+        self.log().get(row)
     }
 
     fn branch_at(&self, row: usize) -> Option<&Branch> {
-        match &self.snapshot {
-            Some(Snapshot::Git { branches, .. }) => branches.get(row),
-            _ => None,
-        }
+        self.branches().get(row)
     }
 
     fn stash_at(&self, row: usize) -> Option<&StashEntry> {
-        match &self.snapshot {
-            Some(Snapshot::Git { stashes, .. }) => stashes.get(row),
-            _ => None,
-        }
+        self.stashes().get(row)
     }
 
     /// Opens the confirm dialog of `confirm`; nothing runs before its yes.
@@ -542,14 +630,30 @@ impl GitPanel {
         }
     }
 
-    /// Asks to discard `path` of `area`; jj has no discard of a file here.
+    /// Asks to discard `path` of `area`; jj has no discard of a file here. The dialog tells a
+    /// staged rename (its old path comes back) and a staged new file (it is deleted).
     pub fn ask_discard(&mut self, area: Area, path: &str) {
-        if area != Area::WorkingCopy {
-            self.ask(Confirm::Discard {
-                area,
-                path: path.to_owned(),
-            });
+        if area == Area::WorkingCopy {
+            return;
         }
+        let staged = match (&self.snapshot, area) {
+            (Some(Snapshot::Git { status, .. }), Area::Staged) => status
+                .staged()
+                .find(|(e, _)| e.path == path)
+                .map(|(e, change)| (e.orig_path.clone(), change)),
+            _ => None,
+        };
+        let (old_path, new_file) = match staged {
+            Some((orig, Change::Renamed)) => (orig, false),
+            Some((_, Change::Added)) => (None, true),
+            _ => (None, false),
+        };
+        self.ask(Confirm::Discard {
+            area,
+            path: path.to_owned(),
+            old_path,
+            new_file,
+        });
     }
 
     /// Asks to discard hunk `index` of the selected unstaged file.
@@ -563,14 +667,16 @@ impl GitPanel {
         }
     }
 
-    /// Asks to pop or drop stash `index`.
-    pub fn ask_stash(&mut self, op: StashOp, index: usize) {
-        self.ask(Confirm::Stash { op, index });
+    /// Asks to pop or drop the stash with commit `hash`.
+    pub fn ask_stash(&mut self, op: StashOp, hash: &str) {
+        if let Some(stash) = self.stashes().iter().find(|s| s.hash == hash).cloned() {
+            self.ask(Confirm::Stash { op, stash });
+        }
     }
 
-    /// Asks to revert the commit of log row `row`.
-    pub fn ask_revert(&mut self, row: usize) {
-        if let Some(commit) = self.commit_at(row).cloned() {
+    /// Asks to revert the log commit `hash`.
+    pub fn ask_revert(&mut self, hash: &str) {
+        if let Some(commit) = self.log().iter().find(|c| c.hash == hash).cloned() {
             self.ask(Confirm::Revert { commit });
         }
     }
@@ -594,17 +700,24 @@ impl GitPanel {
         }
     }
 
-    pub fn checkout(&mut self, row: usize) {
-        if let Some(commit) = self.commit_at(row) {
-            let hash = commit.hash.clone();
-            self.perform(Action::Checkout(hash));
+    /// Checks out the log commit `hash`.
+    pub fn checkout(&mut self, hash: &str) {
+        if self.log().iter().any(|c| c.hash == hash) {
+            self.perform(Action::Checkout(hash.to_owned()));
         }
     }
 
-    pub fn switch_branch(&mut self, row: usize) {
-        if let Some(branch) = self.branch_at(row).filter(|b| !b.current) {
-            let name = branch.name.clone();
-            self.perform(Action::Switch(name));
+    /// Switches to the local branch `name`. A name that starts with `-` is refused: git could
+    /// read it as an option.
+    pub fn switch_branch(&mut self, name: &str) {
+        if name.starts_with('-') {
+            self.error = Some(format!(
+                "Cannot switch to {name}: a branch name that starts with '-' reads as an option"
+            ));
+            return;
+        }
+        if self.branches().iter().any(|b| b.name == name && !b.current) {
+            self.perform(Action::Switch(name.to_owned()));
         }
     }
 
@@ -649,8 +762,16 @@ impl GitPanel {
                 self.select_row(row.saturating_sub(1));
             }
             (Key::Down, Tab::Log | Tab::Branches | Tab::Stash) => self.select_row(row + 1),
-            (Key::Enter, Tab::Log) => self.checkout(row),
-            (Key::Enter, Tab::Branches) => self.switch_branch(row),
+            (Key::Enter, Tab::Log) => {
+                if let Some(hash) = self.commit_at(row).map(|c| c.hash.clone()) {
+                    self.checkout(&hash);
+                }
+            }
+            (Key::Enter, Tab::Branches) => {
+                if let Some(name) = self.branch_at(row).map(|b| b.name.clone()) {
+                    self.switch_branch(&name);
+                }
+            }
             (Key::Enter, Tab::Stash) => self.ask_stash_at(StashOp::Pop, row),
             (Key::Text(typed), tab) => match (typed.as_str(), tab) {
                 ("j", Tab::Log | Tab::Branches | Tab::Stash) => self.select_row(row + 1),
@@ -679,8 +800,8 @@ impl GitPanel {
     }
 
     fn ask_stash_at(&mut self, op: StashOp, row: usize) {
-        if let Some(index) = self.stash_at(row).map(|s| s.index) {
-            self.ask_stash(op, index);
+        if let Some(hash) = self.stash_at(row).map(|s| s.hash.clone()) {
+            self.ask_stash(op, &hash);
         }
     }
 

@@ -426,12 +426,13 @@ fn tab_list<T: Transport + 'static>(s: &State<T>, snapshot: &Snapshot, k: &Kit) 
                     "{short} {} · {}, {}",
                     commit.subject, commit.author, commit.date
                 );
+                let (checkout, revert) = (commit.hash.clone(), commit.hash.clone());
                 let actions = vec![
                     row_button(
                         s,
                         "Checkout",
                         format!("git-checkout-{short}"),
-                        move |s: &mut State<T>| s.git.checkout(index),
+                        move |s: &mut State<T>| s.git.checkout(&checkout),
                         k,
                     ),
                     Button::new("Copy hash")
@@ -447,7 +448,7 @@ fn tab_list<T: Transport + 'static>(s: &State<T>, snapshot: &Snapshot, k: &Kit) 
                         s,
                         "Revert",
                         format!("git-revert-{short}"),
-                        move |s: &mut State<T>| s.git.ask_revert(index),
+                        move |s: &mut State<T>| s.git.ask_revert(&revert),
                         k,
                     ),
                 ];
@@ -477,10 +478,11 @@ fn tab_list<T: Transport + 'static>(s: &State<T>, snapshot: &Snapshot, k: &Kit) 
                 if let Some(upstream) = &branch.upstream {
                     title.push_str(&format!(" → {upstream}"));
                 }
+                let name = branch.name.clone();
                 let switch = Button::new("Switch")
                     .variant(ButtonVariant::Outline)
                     .disabled(s.git.busy() || branch.current)
-                    .on_press(move |s: &mut State<T>| s.git.switch_branch(index))
+                    .on_press(move |s: &mut State<T>| s.git.switch_branch(&name))
                     .build(k)
                     .key(format!("git-switch-{}", branch.name));
                 rows.push(list_row(
@@ -509,11 +511,12 @@ fn tab_list<T: Transport + 'static>(s: &State<T>, snapshot: &Snapshot, k: &Kit) 
                 let actions = [StashOp::Pop, StashOp::Drop]
                     .into_iter()
                     .map(|op| {
+                        let hash = stash.hash.clone();
                         row_button(
                             s,
                             op.label(),
                             format!("git-stash-{}-{index}", op.verb()),
-                            move |s: &mut State<T>| s.git.ask_stash(op, index),
+                            move |s: &mut State<T>| s.git.ask_stash(op, &hash),
                             k,
                         )
                     })

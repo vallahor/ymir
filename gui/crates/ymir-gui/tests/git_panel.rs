@@ -9,7 +9,7 @@ use rune::memo::MemoVerifyMode;
 use rune::{Env, Key, KeyEvent, Runtime};
 use serde_json::Value;
 use ymir_gui::{SIZE, State, app_with, git, scene_sessions};
-use ymir_wire::vcs::{self, Command, FakeRunner, Output, Remote, StashOp, Vcs, fixtures};
+use ymir_wire::vcs::{self, ApplyTo, Command, FakeRunner, Output, Remote, StashOp, Vcs, fixtures};
 use ymir_wire::{Client, FakeHost};
 
 const DT: f64 = 1.0 / 60.0;
@@ -132,7 +132,7 @@ fn confirm(rt: &mut Gui, runner: &Runner, title: &str) {
 fn discard_asks_first_then_sends_the_restore() {
     let runner: Runner = Arc::new(fixtures::git_runner());
     let mut rt = git_runtime(&runner);
-    let discard = Command::git_discard("src/lib.rs", false);
+    let discard = Command::git_discard(&["src/lib.rs"], false);
     click(&mut rt, "git-discard-unstaged-src/lib.rs");
     assert!(!ran(&runner, &discard));
     // Cancel closes the dialog and runs nothing.
@@ -157,7 +157,7 @@ fn discard_asks_first_then_sends_the_restore() {
     let lib = &vcs::parse_patch(fixtures::GIT_UNSTAGED)[0];
     click(&mut rt, "git-discard-hunk-1");
     confirm(&mut rt, &runner, "Discard this hunk of src/lib.rs?");
-    let hunk = Command::git_discard_hunk(&lib.hunk_patch(1).unwrap());
+    let hunk = Command::git_apply(&lib.hunk_patch(1).unwrap(), ApplyTo::WorkTree, true);
     assert!(ran(&runner, &hunk));
     assert_eq!(hunk.args, ["apply", "--reverse", "-"]);
     // An untracked file is deleted with `git clean`, after its own question.
@@ -165,6 +165,34 @@ fn discard_asks_first_then_sends_the_restore() {
     confirm(&mut rt, &runner, "Delete the untracked file notes.txt?");
     assert!(ran(&runner, &Command::git_clean("notes.txt")));
     assert!(rt.state.git.error().is_none());
+    assert_clean(&rt);
+}
+
+#[test]
+fn discarding_a_staged_rename_or_new_file_says_what_it_does() {
+    let runner: Runner = Arc::new(fixtures::git_runner());
+    let mut rt = git_runtime(&runner);
+    click(&mut rt, "git-discard-staged-src/new name.rs");
+    confirm(
+        &mut rt,
+        &runner,
+        "Discard the rename of src/old.rs to src/new name.rs?",
+    );
+    assert!(ran(
+        &runner,
+        &Command::git_discard(&["src/new name.rs", "src/old.rs"], true)
+    ));
+    assert_clean(&rt);
+    // A staged new file is deleted from the disk: the dialog says so.
+    let added: Runner = Arc::new(FakeRunner::new(Vcs::Git).answer(
+        Vcs::Git,
+        &["status"],
+        Output::ok("# branch.oid abc\n# branch.head main\n1 A. N... 000000 100644 100644 0000000 aaaaaaa new.rs\n"),
+    ));
+    let mut rt = git_runtime(&added);
+    click(&mut rt, "git-discard-staged-new.rs");
+    confirm(&mut rt, &added, "Delete the new file new.rs?");
+    assert!(ran(&added, &Command::git_discard(&["new.rs"], true)));
     assert_clean(&rt);
 }
 
@@ -200,8 +228,13 @@ fn push_shows_the_result_banner() {
 }
 
 #[test]
-fn stash_pop_asks_first() {
-    let runner: Runner = Arc::new(fixtures::git_runner());
+fn stash_pop_asks_with_the_message_and_checks_the_stash_commit() {
+    let stashes = vcs::parse_stash_list(fixtures::GIT_STASHES);
+    let runner: Runner = Arc::new(fixtures::git_runner().answer(
+        Vcs::Git,
+        &Command::git_stash_hash(1).args,
+        Output::ok(&format!("{}\n", stashes[1].hash)),
+    ));
     let mut rt = git_runtime(&runner);
     open_tab(&mut rt, git::Tab::Stash);
     assert!(ran(&runner, &Command::git_stash_list()));
@@ -211,12 +244,24 @@ fn stash_pop_asks_first() {
         Some("stash@{1} On main: try a fix")
     );
     click(&mut rt, "git-stash-pop-1");
-    confirm(&mut rt, &runner, "Pop stash@{1}?");
+    confirm(&mut rt, &runner, "Pop stash@{1}: On main: try a fix?");
+    assert!(ran(&runner, &Command::git_stash_hash(1)));
     assert!(ran(&runner, &Command::git_stash(StashOp::Pop, 1)));
-    // Drop asks too, from `d` on the selected row.
+    assert!(rt.state.git.error().is_none());
+    // Drop asks too, from `d` on the selected row. stash@{0} no longer names the commit the
+    // dialog showed: nothing is dropped.
     press(&mut rt, Key::Text("d".into()));
-    confirm(&mut rt, &runner, "Drop stash@{0}?");
-    assert!(ran(&runner, &Command::git_stash(StashOp::Drop, 0)));
+    confirm(
+        &mut rt,
+        &runner,
+        "Drop stash@{0}: WIP on main: 1a2b3c4 Fix the parser?",
+    );
+    assert!(!ran(&runner, &Command::git_stash(StashOp::Drop, 0)));
+    assert_eq!(
+        rt.state.git.error(),
+        Some("stash@{0} changed while the dialog was open: nothing was done")
+    );
+    assert!(by_key(&rt.accessibility_json(), "git-error").is_some());
     // A push runs at once, with the typed message.
     click(&mut rt, "git-stash-push-input");
     for ch in "wip".chars() {
@@ -243,7 +288,15 @@ fn log_checkout_issues_the_right_command() {
     settle(&mut rt);
     let checkout = Command::git_checkout(&log[0].hash);
     assert!(ran(&runner, &checkout));
-    assert_eq!(checkout.args, ["switch", "--detach", log[0].hash.as_str()]);
+    assert_eq!(
+        checkout.args,
+        [
+            "switch",
+            "--detach",
+            "--end-of-options",
+            log[0].hash.as_str()
+        ]
+    );
     // Down then Enter checks out the second commit; `y` copies its hash.
     press(&mut rt, Key::Down);
     assert_eq!(rt.state.git.row(), 1);
@@ -282,6 +335,31 @@ fn branches_switch_and_create() {
     settle(&mut rt);
     assert!(ran(&runner, &Command::git_create_branch("fix")));
     assert_eq!(rt.state.git.branch_name.text, "");
+    assert_clean(&rt);
+}
+
+#[test]
+fn a_branch_name_that_starts_with_a_dash_is_refused() {
+    let runner: Runner = Arc::new(FakeRunner::new(Vcs::Git).answer(
+        Vcs::Git,
+        &["branch"],
+        Output::ok("*\tmain\t\n \t--orphan=x\t\n"),
+    ));
+    let mut rt = git_runtime(&runner);
+    open_tab(&mut rt, git::Tab::Branches);
+    click(&mut rt, "git-switch---orphan=x");
+    settle(&mut rt);
+    assert!(
+        !runner.commands().iter().any(|c| c.args[0] == "switch"),
+        "no switch runs"
+    );
+    assert!(
+        rt.state
+            .git
+            .error()
+            .is_some_and(|e| e.contains("starts with '-'"))
+    );
+    assert!(by_key(&rt.accessibility_json(), "git-error").is_some());
     assert_clean(&rt);
 }
 

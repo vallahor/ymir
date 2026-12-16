@@ -1156,7 +1156,7 @@ fn the_git_panel_stages_and_unstages_a_hunk() {
     let lib = &vcs::parse_patch(vcs::fixtures::GIT_UNSTAGED)[0];
     assert_eq!(
         runner.commands()[3],
-        vcs::Command::git_apply(&lib.hunk_patch(1).unwrap(), false)
+        vcs::Command::git_apply(&lib.hunk_patch(1).unwrap(), vcs::ApplyTo::Index, false)
     );
     rt.click("git-open-staged-README.md");
     rt.frame(DT);
@@ -1166,7 +1166,7 @@ fn the_git_panel_stages_and_unstages_a_hunk() {
     let apply = runner.commands()[7].clone();
     assert_eq!(
         apply,
-        vcs::Command::git_apply(&readme.hunk_patch(0).unwrap(), true)
+        vcs::Command::git_apply(&readme.hunk_patch(0).unwrap(), vcs::ApplyTo::Index, true)
     );
     assert_eq!(apply.args, ["apply", "--cached", "--reverse", "-"]);
     assert!(rt.state.git.error().is_none());
