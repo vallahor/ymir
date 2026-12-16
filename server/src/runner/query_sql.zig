@@ -763,16 +763,6 @@ fn run_single(
         (if (fv == .string) fv.string else "")
     else
         "";
-    if (is_ymir) if (std.meta.stringToEnum(YmirEntity, from_name)) |entity| switch (entity) {
-        .handoffs => return run_handoffs(
-            place,
-            arena,
-            effective_obj,
-            active_budget().query_body_bytes_max,
-        ),
-        else => {},
-    };
-
     const schema_val = effective_obj.get("schema");
     const sql_val = effective_obj.get("sql");
     const args_val = effective_obj.get("args");
@@ -786,6 +776,30 @@ fn run_single(
             ),
         };
     }
+    const schema_true = if (schema_val) |sv| (sv == .bool and sv.bool) else false;
+    const has_sql = sql_val != null and sql_val.? != .null;
+    const has_args = args_val != null and args_val.? != .null;
+    if (is_ymir and schema_true and !has_sql and !has_args and from_name.len > 0) {
+        if (std.mem.eql(u8, from_name, "handoffs")) {
+            return .{
+                .text = "strict fields: use only these names (entity: columns)\nhandoffs: " ++
+                    HANDOFF_COLUMN_NAMES,
+            };
+        }
+        if (try Query.entity_schema_text(arena, from_name)) |schema_text| {
+            return .{ .text = schema_text };
+        }
+    }
+    if (is_ymir) if (std.meta.stringToEnum(YmirEntity, from_name)) |entity| switch (entity) {
+        .handoffs => return run_handoffs(
+            place,
+            arena,
+            effective_obj,
+            active_budget().query_body_bytes_max,
+        ),
+        else => {},
+    };
+
     if (sql_val) |sv| {
         if (sv != .null and sv != .string) return .{
             .failed = true,
@@ -806,9 +820,6 @@ fn run_single(
             ),
         };
     }
-    const schema_true = if (schema_val) |sv| (sv == .bool and sv.bool) else false;
-    const has_sql = sql_val != null and sql_val.? != .null;
-    const has_args = args_val != null and args_val.? != .null;
     if (schema_true or has_sql or has_args) {
         if (is_ymir) {
             return .{
@@ -3936,6 +3947,50 @@ test "query_sql: unified raw db schema=true, sql= read-only, write refusal, miss
     try testing.expect(std.mem.find(u8, missing_res.text, "from") != null);
     try testing.expect(std.mem.find(u8, missing_res.text, "schema=true") != null);
     try testing.expect(std.mem.find(u8, missing_res.text, "sql") != null);
+}
+
+test "query_sql: schema=true on Ymir entities and handoffs returns strict fields" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+    const proj_path = try std.fs.path.joinZ(arena, &.{ root, "project.db" });
+    var proj_db = try sqlite.Db.open(proj_path, .read_write_create);
+    defer proj_db.close();
+    const place: Query.Place = .{
+        .project = proj_db,
+        .planner = proj_db,
+        .session = "",
+        .caller = .{ .cwd = root, .session = "s_test", .id = "sup:s_test" },
+        .io = testing.io,
+    };
+
+    const reports = try run_sql_query(
+        place,
+        testing.io,
+        arena,
+        "{\"from\":\"reports\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!reports.failed);
+    try testing.expect(std.mem.find(u8, reports.text, "reports: run, at, status, summary") != null);
+    try testing.expect(std.mem.find(u8, reports.text, "relations: run -> runs") != null);
+
+    const handoffs = try run_sql_query(
+        place,
+        testing.io,
+        arena,
+        "{\"from\":\"handoffs\",\"schema\":true}",
+        .{},
+    );
+    try testing.expect(!handoffs.failed);
+    try testing.expect(std.mem.find(u8, handoffs.text, "handoffs: " ++ HANDOFF_COLUMN_NAMES) != null);
 }
 
 test {

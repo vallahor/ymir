@@ -548,17 +548,20 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .name = "filter",
         .kind = .builtin,
         .summary = "Data helpers that shape rows for a TOON table without a manual loop: " ++
-            "filter, map, flat_map, count, uniq, group_by, sort_by, keys, split.",
-        .signature = "filter(list|str, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn)" ++
-            " | count(list, pred?) | count(text|result, pattern, plain?) | uniq(list, key?) | " ++
-            "group_by(list, key?) | sort_by(list, key?, \"asc\"|\"desc\"?) | keys(t) | " ++
-            "split(text, sep?) | join(list, sep?)",
+            "filter, map, flat_map, count, count_by, uniq, group_by, sort_by, take, sum, stats, " ++
+            "first, index_by, keys, values, split, join.",
+        .signature = "filter(list|str, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn?)" ++
+            " | count(list, pred?) | count_by(list, key?, top?) | uniq(list, key?) | " ++
+            "group_by(list, key?) | sort_by(list, key?, \"asc\"|\"desc\"?) | take(list, n, off?)" ++
+            " | sum(list, key?) | stats(list, key?) | first(list, pred?) | index_by(list, key) |" ++
+            " keys(t) | values(t) | split(text, sep?) | join(list, sep?)",
         .example = "local r = query{from=\"symbols\", path=\"src\"}; " ++
-            "return sort_by(filter(r, {kind=\"function\"}), \"line\")",
+            "return take(sort_by(filter(r, {kind=\"function\"}), \"line\", \"desc\"), 15)",
         .tags = &.{
-            "filter", "map",   "flat_map", "count", "uniq",  "group_by", "sort_by",
-            "keys",   "split", "join",     "data",  "rows",  "shape",    "dedup",
-            "sort",   "group", "pipeline", "toon",  "table",
+            "filter",  "map",   "flat_map", "count", "count_by", "uniq",     "group_by",
+            "sort_by", "take",  "sum",      "stats", "first",    "index_by", "keys",
+            "values",  "split", "join",     "data",  "rows",     "shape",    "dedup",
+            "sort",    "group", "rank",     "top",   "pipeline", "toon",     "table",
         },
     },
     .{

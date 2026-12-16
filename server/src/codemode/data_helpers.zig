@@ -1,6 +1,7 @@
-//! Data helpers of codemode scripts: filter, map, flat_map, count, uniq, group_by, sort_by, keys
-//! and split. Each one is a pure built-in that makes a new value and never changes its input, so
-//! a script shapes rows for a TOON table without a loop of its own.
+//! Data helpers of codemode scripts: filter, map, flat_map, count, count_by, uniq, group_by,
+//! sort_by, take, sum, stats, first, index_by, keys, values, split and join. Each one is a pure
+//! built-in that makes a new value and never changes its input, so a script shapes rows for a
+//! TOON table without a loop of its own.
 //!
 //! Shared rules:
 //! - A nil list (or nil text) is an empty input: the result is `{}` or 0, so a pipeline of helpers
@@ -44,13 +45,15 @@ pub const KEYS_MAX: u32 = 256;
 const JOIN_BYTES_MAX: usize = 16 << 20;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "filter",   "map",     "flat_map", "count", "uniq",
-    "group_by", "sort_by", "keys",     "split", "join",
+    "filter",   "map",     "flat_map", "count", "count_by", "uniq",
+    "group_by", "sort_by", "take",     "sum",   "stats",    "first",
+    "index_by", "keys",    "values",   "split", "join",
 };
 
 const BUILTINS = [_]value.Builtin{
-    lib_filter,   lib_map,     lib_flat_map, lib_count, lib_uniq,
-    lib_group_by, lib_sort_by, lib_keys,     lib_split, lib_join,
+    lib_filter,   lib_map,     lib_flat_map, lib_count, lib_count_by, lib_uniq,
+    lib_group_by, lib_sort_by, lib_take,     lib_sum,   lib_stats,    lib_first,
+    lib_index_by, lib_keys,    lib_values,   lib_split, lib_join,
 };
 comptime {
     assert(HELPER_NAMES.len == BUILTINS.len);
@@ -72,10 +75,17 @@ const Helper = enum {
     map,
     flat_map,
     count,
+    count_by,
     uniq,
     group_by,
     sort_by,
+    take,
+    sum,
+    stats,
+    first,
+    index_by,
     keys,
+    values,
     split,
     join,
 
@@ -83,12 +93,19 @@ const Helper = enum {
         return switch (helper) {
             .filter => "filter(list|str, {k=v|op}|op|\"key\"|fn)",
             .map => "map(list, \"key\"|fn)",
-            .flat_map => "flat_map(list, \"key\"|fn)",
+            .flat_map => "flat_map(list, \"key\"|fn?)",
             .count => "count(list, {k=v|op}|\"key\"|fn?) | count(str|result, pat, plain?)",
+            .count_by => "count_by(list, \"key\"|fn?, top?)",
             .uniq => "uniq(list, \"key\"|fn?)",
             .group_by => "group_by(list, \"key\"|fn?)",
             .sort_by => "sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?)",
+            .take => "take(list, n, offset?)",
+            .sum => "sum(list, \"key\"|fn?)",
+            .stats => "stats(list, \"key\"|fn?)",
+            .first => "first(list, {k=v|op}|op|\"key\"|fn?)",
+            .index_by => "index_by(list, \"key\"|fn)",
             .keys => "keys(tbl)",
+            .values => "values(tbl)",
             .split => "split(str, sep?)",
             .join => "join(list, sep?)",
         };
@@ -560,14 +577,15 @@ fn has_entries(ev: *const Eval, t: TableId) bool {
     return entry.k.kind != .nil;
 }
 
-/// flat_map(list, key_or_fn): as map, with each list result spliced in. A table with no item 1
-/// that has fields is one object and is appended whole; an empty table adds nothing.
+/// flat_map(list, key_or_fn?): as map, with each list result spliced in (omitting key_or_fn
+/// flattens one level). A table with no item 1 that has fields is one object and is appended
+/// whole; an empty table adds nothing.
 fn lib_flat_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const name = "flat_map";
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .flat_map);
-    const selector = try selector_arg(ev, args, 1, .flat_map, false);
+    const selector = try selector_arg(ev, args, 1, .flat_map, true);
     var out = try new_out(ev);
     const l = list orelse return ret_out(ev, out);
     var i: i64 = 1;
@@ -775,6 +793,87 @@ fn lib_uniq(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret_out(ev, out);
 }
 
+/// Converts a group/index key (string, number, boolean) into a string key; nil and NaN return
+/// null so the item is skipped; any other value throws a clear error naming `helper_name`.
+fn stringify_group_key(ev: *Eval, key: Value, helper_name: []const u8, i: i64) Error!?Value {
+    return switch (key.kind) {
+        .nil => null,
+        .string => key,
+        .int => try meta.tostring_value(ev, key),
+        .float => if (is_nan(key)) null else try meta.tostring_value(ev, key),
+        .bool => try value.str_copy(&ev.o, ev.arena, if (key.u.b) "true" else "false"),
+        else => {
+            const msg = try ev.arena.print(
+                "{s}: the group key of item {d} is a {s}; use a string or a number",
+                .{ helper_name, i, value.type_name(key) },
+            );
+            return eval.throw_at_caller(ev, msg);
+        },
+    };
+}
+
+const Bucket = struct { key: Value, count: i64 };
+
+fn bucket_desc(_: void, a: Bucket, b: Bucket) bool {
+    return a.count > b.count;
+}
+
+/// count_by(list, key_or_fn?, top?): frequency table `{{key=..., count=n}, ...}` sorted by
+/// count descending (ties keep first-seen order), optionally limited to `top` rows.
+fn lib_count_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "count_by";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .count_by);
+    const selector = try selector_arg(ev, args, 1, .count_by, true);
+    const top_val = arg(args, 2);
+    const top: ?usize = switch (top_val.kind) {
+        .nil => null,
+        .int => blk: {
+            if (top_val.u.i < 0) {
+                return usage_error(ev, args, 2, .count_by, "a non-negative integer");
+            }
+            break :blk @intCast(top_val.u.i);
+        },
+        else => return usage_error(ev, args, 2, .count_by, "a non-negative integer"),
+    };
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    const seen = try value.new_table(&ev.o, ev.arena, 0, .none);
+    var buckets: std.ArrayList(Bucket) = .empty;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        if (item.kind == .nil) continue;
+        const raw = try select(ev, selector, item, i);
+        const key = (try stringify_group_key(ev, raw, name, i)) orelse continue;
+        const pos = value.raw_get(&ev.o, seen, key);
+        if (pos.kind == .int) {
+            buckets.items[@intCast(pos.u.i)].count += 1;
+        } else {
+            if (buckets.items.len >= ITEMS_MAX) {
+                return too_many(ev, name, @intCast(buckets.items.len + 1));
+            }
+            const idx: i64 = @intCast(buckets.items.len);
+            try buckets.append(ev.arena, .{ .key = key, .count = 1 });
+            try value.raw_set(&ev.o, ev.arena, seen, key, value.int_value(idx));
+        }
+    }
+    std.sort.block(Bucket, buckets.items, {}, bucket_desc);
+    const limit = if (top) |t| @min(buckets.items.len, t) else buckets.items.len;
+    const k_key = try value.str_copy(&ev.o, ev.arena, "key");
+    const k_count = try value.str_copy(&ev.o, ev.arena, "count");
+    for (buckets.items[0..limit]) |bucket| {
+        try eval.tick(ev, 0);
+        const row = try value.new_table(&ev.o, ev.arena, 0, .object);
+        try value.raw_set(&ev.o, ev.arena, row, k_key, bucket.key);
+        try value.raw_set(&ev.o, ev.arena, row, k_count, value.int_value(bucket.count));
+        try push(ev, &out, name, value.table_value(row));
+    }
+    return ret_out(ev, out);
+}
+
 /// group_by(list, key_or_fn?): an object from each group key to the list of its items; the
 /// groups are in the order of their first item. With no key the item is its own group key, so
 /// `group_by(map(rows, "ext"))` groups equal values. Each group key is a string, so the result
@@ -792,24 +891,7 @@ fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         try eval.tick(ev, 0);
         const item = try table_meta.tget(ev, l.t, i);
         if (item.kind == .nil) continue;
-        var key = try select(ev, selector, item, i);
-        switch (key.kind) {
-            .nil => continue,
-            .string => {},
-            .int => key = try meta.tostring_value(ev, key),
-            .float => {
-                if (is_nan(key)) continue;
-                key = try meta.tostring_value(ev, key);
-            },
-            .bool => key = try value.str_copy(&ev.o, ev.arena, if (key.u.b) "true" else "false"),
-            else => {
-                const msg = try ev.arena.print(
-                    "group_by: the group key of item {d} is a {s}; use a string or a number",
-                    .{ i, value.type_name(key) },
-                );
-                return eval.throw_at_caller(ev, msg);
-            },
-        }
+        const key = (try stringify_group_key(ev, try select(ev, selector, item, i), "group_by", i)) orelse continue;
         var group = value.raw_get(&ev.o, groups, key);
         if (group.kind == .nil) {
             group = value.table_value(try value.new_table(&ev.o, ev.arena, 0, .array));
@@ -1026,6 +1108,269 @@ fn lib_join(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         written += 1;
     }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, buf.items));
+}
+
+// ---- take, sum, stats, first, index_by, values
+
+/// take(list, n, offset?): slices `list` (or a tool result's rows/items/lines). For `n >= 0`,
+/// takes up to `n` items starting at 1-based `offset` (default 1). For `n < 0`, takes the last
+/// `-n` items (`offset` must be omitted).
+fn lib_take(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "take";
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .take);
+    const n_val = arg(args, 1);
+    if (n_val.kind != .int) return usage_error(ev, args, 1, .take, "an integer");
+    const n = n_val.u.i;
+    const off_val = arg(args, 2);
+    const offset: i64 = switch (off_val.kind) {
+        .nil => 1,
+        .int => blk: {
+            if (n < 0) return eval.throw_at_caller(
+                ev,
+                "take(list, n, offset?): offset cannot be combined with a negative n",
+            );
+            if (off_val.u.i < 1) return usage_error(ev, args, 2, .take, "a positive integer");
+            break :blk off_val.u.i;
+        },
+        else => return usage_error(ev, args, 2, .take, "a positive integer"),
+    };
+    var out = try new_out(ev);
+    const l = list orelse return ret_out(ev, out);
+    if (n == 0 or l.n == 0) return ret_out(ev, out);
+    var start: i64 = 1;
+    var end: i64 = 0;
+    if (n > 0) {
+        if (offset > l.n) return ret_out(ev, out);
+        start = offset;
+        const span = l.n - start + 1;
+        end = start + @min(n, span) - 1;
+    } else {
+        const want: u64 = @abs(n);
+        const total: u64 = @intCast(l.n);
+        start = if (want >= total) 1 else l.n - @as(i64, @intCast(want)) + 1;
+        end = l.n;
+    }
+    var i = start;
+    while (i <= end) : (i += 1) {
+        try eval.tick(ev, 0);
+        try push(ev, &out, name, try table_meta.tget(ev, l.t, i));
+    }
+    return ret_out(ev, out);
+}
+
+const NumericSummary = struct {
+    count: i64 = 0,
+    int_sum: i64 = 0,
+    float_sum: f64 = 0,
+    is_float: bool = false,
+    min_val: Value = NIL,
+    max_val: Value = NIL,
+
+    fn add(summary: *NumericSummary, v: Value) void {
+        if (summary.count == 0) {
+            summary.min_val = v;
+            summary.max_val = v;
+        } else {
+            if (value.lt_num(v, summary.min_val)) summary.min_val = v;
+            if (value.lt_num(summary.max_val, v)) summary.max_val = v;
+        }
+        summary.count += 1;
+        switch (v.kind) {
+            .int => {
+                if (summary.is_float) {
+                    summary.float_sum += @floatFromInt(v.u.i);
+                } else {
+                    const res = @addWithOverflow(summary.int_sum, v.u.i);
+                    if (res[1] != 0) {
+                        summary.float_sum = @as(f64, @floatFromInt(summary.int_sum)) +
+                            @as(f64, @floatFromInt(v.u.i));
+                        summary.is_float = true;
+                    } else {
+                        summary.int_sum = res[0];
+                    }
+                }
+            },
+            .float => {
+                if (!summary.is_float) {
+                    summary.float_sum = @floatFromInt(summary.int_sum);
+                    summary.is_float = true;
+                }
+                summary.float_sum += v.u.f;
+            },
+            else => unreachable,
+        }
+    }
+
+    fn sum_value(summary: NumericSummary) Value {
+        return if (summary.is_float)
+            value.float_value(summary.float_sum)
+        else
+            value.int_value(summary.int_sum);
+    }
+
+    fn sum_f64(summary: NumericSummary) f64 {
+        return if (summary.is_float) summary.float_sum else @floatFromInt(summary.int_sum);
+    }
+};
+
+fn summarize_numbers(ev: *Eval, args: []const Value, helper: Helper) Error!NumericSummary {
+    const list = try list_arg(ev, args, 0, helper);
+    const selector = try selector_arg(ev, args, 1, helper, true);
+    var summary: NumericSummary = .{};
+    const l = list orelse return summary;
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        if (item.kind == .nil) continue;
+        const v = try select(ev, selector, item, i);
+        switch (v.kind) {
+            .nil => continue,
+            .int => summary.add(v),
+            .float => {
+                if (is_nan(v)) continue;
+                summary.add(v);
+            },
+            else => {
+                const msg = try ev.arena.print(
+                    "{s}: item {d} is {s}, not a number",
+                    .{ helper.usage(), i, value.type_name(v) },
+                );
+                return eval.throw_at_caller(ev, msg);
+            },
+        }
+    }
+    return summary;
+}
+
+/// sum(list, key_or_fn?): sums numeric values (or `item[key]`, or `fn(item, i)`), skipping nil.
+fn lib_sum(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const summary = try summarize_numbers(ev, args, .sum);
+    return lib.ret1(ev, summary.sum_value());
+}
+
+/// stats(list, key_or_fn?): single-pass numeric summary `{count, sum, min, max, avg}` (`{count=0,
+/// sum=0}` when empty).
+fn lib_stats(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const summary = try summarize_numbers(ev, args, .stats);
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    try value.raw_set(
+        &ev.o,
+        ev.arena,
+        out,
+        try value.str_copy(&ev.o, ev.arena, "count"),
+        value.int_value(summary.count),
+    );
+    try value.raw_set(
+        &ev.o,
+        ev.arena,
+        out,
+        try value.str_copy(&ev.o, ev.arena, "sum"),
+        summary.sum_value(),
+    );
+    if (summary.count > 0) {
+        try value.raw_set(
+            &ev.o,
+            ev.arena,
+            out,
+            try value.str_copy(&ev.o, ev.arena, "min"),
+            summary.min_val,
+        );
+        try value.raw_set(
+            &ev.o,
+            ev.arena,
+            out,
+            try value.str_copy(&ev.o, ev.arena, "max"),
+            summary.max_val,
+        );
+        const avg = summary.sum_f64() / @as(f64, @floatFromInt(summary.count));
+        try value.raw_set(
+            &ev.o,
+            ev.arena,
+            out,
+            try value.str_copy(&ev.o, ev.arena, "avg"),
+            value.float_value(avg),
+        );
+    }
+    return lib.ret1(ev, value.table_value(out));
+}
+
+/// first(list, pred?): returns the first non-nil item, or the first item matching `pred`
+/// (same forms as `filter`), or nil.
+fn lib_first(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .first);
+    const predicate = try predicate_arg(ev, args, 1, .first, true);
+    const l = list orelse return lib.ret1(ev, NIL);
+    var rx_cache = regex.Cache.init(ev.arena);
+    defer rx_cache.deinit();
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        if (predicate == .all) {
+            if (item.kind != .nil) return lib.ret1(ev, item);
+        } else if (try matches(ev, predicate, item, i, &rx_cache)) {
+            return lib.ret1(ev, item);
+        }
+    }
+    return lib.ret1(ev, NIL);
+}
+/// index_by(list, key_or_fn): lookup object `{[key] = item}` (last item wins on duplicate keys;
+/// nil/NaN keys are skipped).
+fn lib_index_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    try eval.check_stop(ev, 0);
+    const list = try list_arg(ev, args, 0, .index_by);
+    const selector = try selector_arg(ev, args, 1, .index_by, false);
+    const out = try value.new_table(&ev.o, ev.arena, 0, .object);
+    const l = list orelse return lib.ret1(ev, value.table_value(out));
+    var i: i64 = 1;
+    while (i <= l.n) : (i += 1) {
+        try eval.tick(ev, 0);
+        const item = try table_meta.tget(ev, l.t, i);
+        if (item.kind == .nil) continue;
+        const raw = try select(ev, selector, item, i);
+        const key = (try stringify_group_key(ev, raw, "index_by", i)) orelse continue;
+        try value.raw_set(&ev.o, ev.arena, out, key, item);
+    }
+    return lib.ret1(ev, value.table_value(out));
+}
+
+/// values(t): the values of `t`, in the deterministic `keys(t)` order.
+fn lib_values(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const name = "values";
+    try eval.check_stop(ev, 0);
+    const source = arg(args, 0);
+    var out = try new_out(ev);
+    switch (source.kind) {
+        .nil => return ret_out(ev, out),
+        .table => {},
+        else => return usage_error(ev, args, 0, .values, "a table"),
+    }
+    var entries: std.ArrayList(Entry) = .empty;
+    var key = NIL;
+    while (true) {
+        try eval.tick(ev, 0);
+        const entry = value.table_next(&ev.o, source.u.t, key) orelse break;
+        if (entry.k.kind == .nil) break;
+        key = entry.k;
+        if (entries.items.len >= ITEMS_MAX) {
+            return too_many(ev, name, @intCast(entries.items.len + 1));
+        }
+        try entries.append(ev.arena, .{ .key = key, .item = entry.v, .class = key_class(key) });
+    }
+    std.sort.block(Entry, entries.items, Order{ .o = &ev.o, .desc = false }, entry_less);
+    for (entries.items) |entry| try push(ev, &out, name, entry.item);
+    return ret_out(ev, out);
 }
 
 // ---- tests
@@ -1486,6 +1831,74 @@ test "data helpers: re.find_all collects full matches, single captures, and capt
         \\x:1 y:2
         \\0
         \\alpha,beta
+        \\
+    );
+}
+
+test "data helpers: count_by, take, sum, stats, first, index_by, values, and 1-arg flat_map" {
+    try expect_output(
+        \\local rows = {
+        \\  {id = "a", kind = "err", cost = 2},
+        \\  {id = "b", kind = "ok", cost = 5},
+        \\  {id = "c", kind = "err", cost = 3},
+        \\  {id = "d", kind = "warn", cost = 10},
+        \\  {id = "e", kind = "err", cost = 4},
+        \\}
+        \\local top = count_by(rows, "kind", 2)
+        \\print(join(map(top, function(x) return x.key .. "=" .. x.count end), ","))
+        \\local cb2 = count_by({"x", "y", "x"})
+        \\print(join(map(cb2, function(x) return x.key .. ":" .. x.count end), ","))
+        \\print(join(map(take(rows, 2), "id"), ","))
+        \\print(join(map(take(rows, 2, 3), "id"), ","))
+        \\print(join(map(take(rows, -2), "id"), ","))
+        \\print(sum(rows, "cost"))
+        \\print(sum({1.5, 2.5, 1}))
+        \\local st = stats(rows, "cost")
+        \\print(st.count .. " " .. st.sum .. " " .. st.min .. " " .. st.max .. " " .. st.avg)
+        \\local hit = first(rows, {cost = {ge = 5}})
+        \\print(hit.id, first(rows).id, first(rows, {kind = "missing"}) == nil)
+        \\local by_id = index_by(rows, "id")
+        \\print(by_id.d.kind, by_id.d.cost)
+        \\print(join(values({b = 2, a = 1, c = 3}), ","))
+        \\print(join(flat_map({{"p", "q"}, {"r"}, "s"}), "-"))
+    ,
+        \\err=3,ok=1
+        \\x:2,y:1
+        \\a,b
+        \\c,d
+        \\d,e
+        \\24
+        \\5.0
+        \\5 24 2 10 4.8
+        \\b a true
+        \\warn 10
+        \\1,2,3
+        \\p-q-r-s
+        \\
+    );
+}
+
+test "data helpers: new helpers unwrap tool results and tolerate nil" {
+    try expect_output(
+        \\local r = result({items = {
+        \\  {tool = "read", ms = 10}, {tool = "read", ms = 20}, {tool = "edit", ms = 30},
+        \\}})
+        \\local top = count_by(r, "tool")[1]
+        \\print(top.key .. ":" .. top.count)
+        \\print(#take(r, 2) .. ":" .. #take(nil, 5))
+        \\print(sum(r, "ms") .. ":" .. sum(nil))
+        \\print(stats(nil).count .. ":" .. stats(nil).sum)
+        \\print(first(r, {tool = "edit"}).ms, first(nil, {tool = "x"}) == nil)
+        \\print(index_by(r, "tool").read.ms)
+        \\print(#values(nil))
+    ,
+        \\read:2
+        \\2:0
+        \\60:0
+        \\0:0
+        \\30 true
+        \\20
+        \\0
         \\
     );
 }

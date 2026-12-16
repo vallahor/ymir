@@ -95,6 +95,33 @@ const Entity = struct {
     }
 };
 
+/// Strict field schema text for a named Ymir entity (`query{from="<entity>", schema=true}`).
+pub fn entity_schema_text(arena: Allocator, from_name: []const u8) Allocator.Error!?[]const u8 {
+    const from = std.meta.stringToEnum(From, from_name) orelse return null;
+    const entity = entities.get(from);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print(
+        "strict fields: use only these names (entity: columns)\n{s}: ",
+        .{from_name},
+    ) catch return error.OutOfMemory;
+    for (entity.fields, 0..) |field, i| {
+        if (i != 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll(@tagName(field.name)) catch return error.OutOfMemory;
+    }
+    if (entity.relations.len > 0) {
+        w.writeAll("\nrelations: ") catch return error.OutOfMemory;
+        for (entity.relations, 0..) |rel, i| {
+            if (i != 0) w.writeAll(", ") catch return error.OutOfMemory;
+            w.print("{s} -> {s}", .{
+                @tagName(rel.name),
+                @tagName(rel.target),
+            }) catch return error.OutOfMemory;
+        }
+    }
+    return out.written();
+}
+
 const From = enum {
     runs,
     events,

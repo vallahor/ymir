@@ -349,9 +349,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "map", "map(list, key_or_fn:string|function) -> list: item[key] (\"a.b\" is a nested " ++
         "path) or fn(item, i) of each item; a nil result is left out. Pure; a nil list gives " ++
         "{}; a tool result is its rows, items or lines list." },
-    .{ "flat_map", "flat_map(list, key_or_fn:string|function) -> list: as map, with each list " ++
-        "result spliced in; a table with fields and no item 1 is appended whole, an empty " ++
-        "table adds nothing." },
+    .{ "flat_map", "flat_map(list, key_or_fn?:string|function) -> list: as map, with each list " ++
+        "result spliced in (omitting key_or_fn flattens one level); a table with fields and no " ++
+        "item 1 is appended whole, an empty table adds nothing." },
     .{ "count", "count(text:string, pattern:string) -> integer: the matches of a Lua pattern " ++
         "(literal when it has no magic character) | count(list, pred:table|string|function) " ++
         "-> the items filter(list, pred) keeps | count(t) -> #t, or the entries of a table " ++
@@ -361,6 +361,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "{kind=\"fn\"}). A string is a field test (truthy item[key], \"a.b\" is a nested " ++
         "path) only on a plain list: count(r.rows, \"error\"). plain?:boolean (the 3rd " ++
         "argument) true counts the pattern as literal text: count(s, \"a.b\", true)." },
+    .{ "count_by", "count_by(list, key_or_fn?:string|function, top?:integer) -> list of " ++
+        "{key, count}: frequency table sorted by count descending (ties keep first-seen order), " ++
+        "optionally limited to top rows. Pure; nil gives {}; tool results unwrap." },
     .{ "uniq", "uniq(list, key_or_fn?:string|function) -> list: the first item of each " ++
         "distinct value (or item[key], or fn(item, i)), in the order of the input; an item " ++
         "with a nil key is left out." },
@@ -372,8 +375,20 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "-> list: a new list in the order of item[key], fn(item, i) or the item itself; " ++
         "\"desc\" or true is descending. Numbers come before strings, a nil key is last, equal " ++
         "keys keep the order of the input." },
+    .{ "take", "take(list, n:integer, offset?:integer (1)) -> list: first n items starting " ++
+        "at offset, or last -n items when n < 0. Pure; nil gives {}; tool results unwrap." },
+    .{ "sum", "sum(list, key_or_fn?:string|function) -> number: sums numbers (or item[key], " ++
+        "or fn(item, i)), skipping nil. Pure; nil/empty gives 0; tool results unwrap." },
+    .{ "stats", "stats(list, key_or_fn?:string|function) -> {count, sum, min?, max?, avg?}: " ++
+        "single-pass numeric summary ({count=0, sum=0} when empty). Pure; tool results unwrap." },
+    .{ "first", "first(list, pred?:table|string|function) -> item|nil: first non-nil item, " ++
+        "or first item matching pred (same forms as filter). Pure; nil gives nil." },
+    .{ "index_by", "index_by(list, key_or_fn:string|function) -> table: lookup map " ++
+        "{[key] = item} (last wins; nil/NaN keys skipped). Pure; nil gives {}." },
     .{ "keys", "keys(t:table) -> list: the keys of t, numbers in rising order, then strings in " ++
         "byte order, then any other key. keys(nil) is {}." },
+    .{ "values", "values(t:table) -> list: the values of t in deterministic keys(t) order. " ++
+        "values(nil) is {}." },
     .{ "split", "split(text:string, sep?:string (\"\\n\")) -> list: the parts of text between " ++
         "each literal sep; 2 separators in a row, or 1 at an end, give an empty part. An " ++
         "empty sep is an error." },

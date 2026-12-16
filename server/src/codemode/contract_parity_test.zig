@@ -168,8 +168,9 @@ test "contract parity 1: every bound global and namespace verb resolves in signa
         \\  text=true, print=true, fmt=true, pick=true, lines=true, signature=true,
         \\  contract=true, outcome=true, store=true, load=true, me=true, parent=true,
         \\  siblings=true, re=true, json=true, console=true, subagent=true, agent=true,
-        \\  filter=true, map=true, flat_map=true, count=true, uniq=true, group_by=true,
-        \\  sort_by=true, keys=true, split=true, join=true,
+        \\  filter=true, map=true, flat_map=true, count=true, count_by=true, uniq=true,
+        \\  group_by=true, sort_by=true, take=true, sum=true, stats=true, first=true,
+        \\  index_by=true, keys=true, values=true, split=true, join=true,
         \\}
         \\local namespaces = { "git", "subagent", "agent", "workflow" }
         \\local checked = 0

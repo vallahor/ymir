@@ -443,7 +443,9 @@ const CORE_QUERY =
     "where={name=\"...\"} (symbol= is for symbol_history); handoffs: where={run=ID}, " ++
     "full=true)\n" ++
     "  query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
-    "schema=true|sql=...}: schema=true first on an unknown DB\n";
+    "schema=true|sql=...} (schema=true also works with from=\"<entity>\"); " ++
+    "transcript{id?=\"session\", last?, grep?, role?, tool?} reads session/run messages " ++
+    "(items have n, role, tool, is_error, text; there is no SQL table named transcript)\n";
 /// The 3 waits and the run management calls, for the roles that delegate.
 const WAIT_FORMS =
     "Waits: wait{mail=true, seconds?} (mail; wait{seconds=N} alone is the same) | " ++
@@ -461,21 +463,26 @@ pub const DIRECT_INTRO =
 
 /// The data helper recipes of both recipe lists: whole pipelines that a model copies and adapts.
 const DIRECT_SHAPE =
-    "- Data helpers (MUST use instead of manual filter/count/sort/format loops; return prints " ++
-    "rows as a TOON table; a tool result is its rows/items/lines list, a \"a.b\" key is a " ++
-    "nested path):\n" ++
-    "  Filter+pick: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"})\n" ++
-    "  Text/strings (no gmatch/ipairs loops): filter(r.text, {match=\"fail|warn\"}) | " ++
-    "filter(r, {path={contains=\"test\"}}) | re.find_all(s, pat) | join(xs, \", \")\n" ++
+    "- Data helpers (REQUIRED -- NEVER write manual for/ipairs/pairs/gmatch loops to filter, " ++
+    "map, count, rank, slice, sum, deduplicate, index, or format rows/lines; return tables " ++
+    "directly for TOON output; tool results unwrap to rows/items/lines; \"a.b\" is a nested " ++
+    "path):\n" ++
+    "  Filter+pick+first: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"}) | " ++
+    "first(r, {name=\"main\"})\n" ++
+    "  Top-N/rank/slice: return count_by(filter(t, {is_error=true}), \"tool\", 15) | " ++
+    "take(sort_by(r, \"lines\", \"desc\"), 15) | take(r, -10)\n" ++
+    "  Sum/stats/lookup: sum(r, \"bytes\") | stats(r, \"cost\") | index_by(r, \"id\") | " ++
+    "keys(tbl) | values(tbl)\n" ++
+    "  Text/strings (no gmatch/ipairs): filter(r.text, {match=\"fail|warn\"}) | " ++
+    "filter(r, {path={contains=\"test\"}}) | re.find_all(s, pat) | split(s, sep?) | " ++
+    "join(xs, \", \")\n" ++
     "  Sections: return {a = read{path=\"x\"}, b = query{from=\"files\", limit=10}}\n" ++
     "  Nested JSONL+count: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), " ++
     "\"content\"), {type=\"toolCall\"}); return map(xs, function(x, i) return {n=i, " ++
     "lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n" ++
-    "  Count/dedup/sort/group: count(rows, {isError=true}) | count(rows, \"error\") | " ++
-    "count(str|result, pat) | sort_by(uniq(rows, \"path\"), \"lines\", \"desc\") | " ++
-    "group_by(rows, \"kind\") | map(calls, \"arguments.code\") | keys(tbl) | split(str, sep?)\n" ++
-    "  Forms: sort_by(xs, \"a.b\"|fn?, \"asc\"|\"desc\"?), count(x, pred_or_pat?, plain?), " ++
-    "group_by(xs, key?), pick(r, \"k1\", \"k2\", max?)\n";
+    "  More: count(rows, {isError=true}) | count(str|result, pat, plain?) | " ++
+    "uniq(rows, \"path\") | group_by(rows, \"kind\") | map(xs, \"a.b\") | " ++
+    "flat_map(xs, key_or_fn?)\n";
 
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++

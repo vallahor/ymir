@@ -11701,10 +11701,13 @@ test "codemode data helpers: a script shapes rows to a TOON table, with help and
     try r.go(
         \\assert(signature("filter"):find("filter(list|str, pred:table|string|function)", 1, true))
         \\assert(signature("pick"):find("pick(r, fields:string[], max?:integer (200))", 1, true))
-        \\for _, name in ipairs({"map", "flat_map", "count", "uniq", "group_by", "sort_by",
-        \\  "keys", "split", "join"}) do
+        \\for _, name in ipairs({"map", "flat_map", "count", "count_by", "uniq", "group_by",
+        \\  "sort_by", "take", "sum", "stats", "first", "index_by", "keys", "values", "split",
+        \\  "join"}) do
         \\  assert(signature(name):find(name .. "(", 1, true) == 1, name)
         \\end
+        \\local top = count_by({{k="a"},{k="b"},{k="a"}}, "k", 2)
+        \\assert(#top == 2 and top[1].key == "a" and top[1].count == 2)
         \\return "data-ok"
     , r.opts());
     try testing.expectEqualStrings("data-ok", r.result.text);

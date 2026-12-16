@@ -2464,6 +2464,14 @@ fn miss_hint(
         }
     }
     const missing_lower = try std.ascii.allocLowerString(arena, missing);
+    if (kind == .table and std.mem.eql(u8, missing_lower, "transcript")) {
+        try text.writeAll(
+            "\nnote: no SQL table \"transcript\" exists; use " ++
+                "transcript{id=\"session\", tool=\"codemode\", last=200} " ++
+                "(returns .items with n, role, tool, is_error, text) " ++
+                "or query agent_message/item.",
+        );
+    }
     for (notes) |note| {
         for (note.aliases) |alias| {
             const used = std.mem.eql(u8, missing_lower, alias.key) or
