@@ -468,6 +468,19 @@ After the runs finish, inspect the **entire transcript** of every run (not only 
 Discard throwaway worktrees (`subagent.cleanup{ids={...}, discard=true}`), fold every real flaw
 into runtime fixes or criteria, and repeat.
 
+After a few iterations of `criteria -> fix -> criteria 100% -> real -> fix`, run the full
+execution bench + **peer bench** to measure progress against the main target: **fewer peer calls
+and lower model time**. When gains on the current set plateau, expand to untested criteria and
+fresh real tasks. Stay alert throughout for opportunities to add a new high-leverage helper and
+measure its impact.
+
+Once prompt/ergonomics fine-tuning stabilizes with diminishing returns, branch into two tracks:
+1. **Helper profiling and internal optimization:** profile hot codemode helpers/VM paths in
+   `ReleaseFast` and optimize internal execution speed.
+2. **Result-format fine-tuning:** review Ymir and Odin lessons on model-facing outputs
+   (`docs/architecture/model-text.md`, `lessons{}`) to tune density, truncation, and result
+   structure for better model accuracy and speed.
+
 ---
 
 ## Operational pitfalls to avoid

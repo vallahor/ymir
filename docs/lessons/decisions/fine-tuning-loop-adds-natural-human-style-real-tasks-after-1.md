@@ -14,8 +14,9 @@ Explicit task checklists tell models which tools to reach for; real user prompts
 
 ## Fix
 
-- Run the closed fine-tuning loop: acceptance criteria -> refactor/fix -> criteria 100% -> natural human-style real tasks (small feature, refactor, bugfix in throwaway worktrees) -> audit full transcripts + agent feedback -> fix flaws -> re-verify criteria.
-- Write real-task prompts casually as a human would (goal and concept, minimal tool hints), then inspect what models wrote too much or too little in codemode.
+- Loop: acceptance criteria -> fix -> criteria 100% -> natural human-style real tasks -> fix -> repeat several rounds -> run bench + peer bench targeting fewer peer calls and lower model time.
+- When gains plateau on current tasks, expand to untested criteria and new real tasks; stay alert for new helper opportunities and measure each one.
+- After stabilization, branch into two tracks: (1) profiling and internal optimization of codemode helpers, (2) fine-tuning model-facing result formats (citing model-text.md and Odin/Ymir result lessons).
 
 ## Where
 
