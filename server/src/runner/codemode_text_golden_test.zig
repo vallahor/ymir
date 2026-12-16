@@ -811,7 +811,7 @@ test "codemode description examples: each published chain runs on the real tools
         },
         .{
             .desc = "read{path=\"src/a.c\",lines={10,40}}",
-            .want = &.{"\n  10\tline 10\n"},
+            .want = &.{"\n  10#8f\tline 10\n"},
         },
         .{
             .desc = "read({path=\"src/a.c\",limit=1},{structured=true}).total",
@@ -848,7 +848,7 @@ test "codemode description examples: each published chain runs on the real tools
         .{
             .code =
             \\local r=read({path="src/a.go",symbol="old_name"},{structured=true})
-            \\assert(r.lines==nil and r.text==nil); local i=r.items[1]
+            \\assert(rawget(r,"lines")==nil and type(r.text)=="string"); local i=r.items[1]
             \\text(i.path..":"..i.first.."-"..i.last)
             ,
             .want = &.{"src/a.go:3-3"},
@@ -957,6 +957,26 @@ test "codemode description examples: each published chain runs on the real tools
         }
     }
     try testing.expectEqual(0, failed);
+}
+
+test "codemode data helpers: count takes a pattern for a real tool result, a field for rows" {
+    // skip: requires POSIX (not supported on Windows).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const got = try run_configured_case(arena, try example_tree(arena),
+        \\local r = read{path="src/r.c"}
+        \\local g = grep{pattern="old_name", path="src", glob="*.go"}
+        \\return table.concat({count(r, "old_name"), count(r, "#include <%a+%.h>"),
+        \\  count(g, "old_name%("), count(g), count(g, {path = "src/a.go"}),
+        \\  count(g.rows, "old_name"), count(g.rows, "path")}, " ")
+    , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    // The result text goes on after the first line with the notes of the session.
+    var lines = std.mem.splitScalar(u8, got.text, '\n');
+    try testing.expectEqualStrings("3 2 3 3 2 0 3", lines.first());
 }
 
 /// A project with a tests runner `run.sh`: it prints `out.txt` and exits with `rc.txt`.

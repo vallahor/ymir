@@ -24,7 +24,8 @@ const EXTRA_HELPERS = [_][]const u8{
     "msg",      "wait",      "done",   "changes",  "lessons",    "lesson",
     "disk",     "remove",    "pick",   "skill",    "continue",   "resume",
     "ask_user", "backlog",   "branch", "request",  "commitment", "plan",
-    "contract",
+    "contract", "filter",    "map",    "flat_map", "count",      "uniq",
+    "group_by", "sort_by",   "keys",
 };
 /// The longest name the edit distance compares; a longer one is near no name.
 const NAME_MAX = 64;

@@ -55,6 +55,7 @@ const wait_loop = @import("wait_loop.zig");
 const query_session = @import("../runner/query_session.zig");
 const vault = @import("../vault/root.zig");
 const keepwarm_module = @import("../agent/keepwarm.zig");
+const data_helpers = @import("data_helpers.zig");
 const helpers = @import("helpers.zig");
 const SpecTests = @import("SpecTests.zig");
 const checks_config = @import("checks_config.zig");
@@ -2996,6 +2997,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     const mail_wait = value.raw_get_str(&ev.o, ev.globals, "wait");
     const subagent_wait = try coordination_builtin(ev, .subagent_wait);
     const subagent_list = try coordination_builtin(ev, .subagent_list);
+    try data_helpers.register(ev);
     try helpers.setup(
         ev,
         helper_tools,
@@ -6274,6 +6276,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
 /// result), as the reference marks it.
 fn textual(helper: helpers.Helper) bool {
     return switch (helper) {
+        .plan,
         .subagent,
         .msg,
         .db,
@@ -10869,12 +10872,18 @@ fn has_mixed_edit_fields(ev: *Eval, tbl: TableId) bool {
     const steps_v = value.raw_get_str(o, tbl, "steps");
     if (steps_v.kind == .table) {
         const n = value.raw_len(o, steps_v.u.t);
-        const pos_keys = [_][]const u8{ "lines", "line", "replace", "before", "after" };
+        const line_keys = [_][]const u8{ "lines", "line", "replace" };
+        const anchor_keys = [_][]const u8{ "before", "after" };
         var i: i64 = 1;
         while (i <= n) : (i += 1) {
             const item = value.raw_get(o, steps_v.u.t, value.int_value(i));
             if (item.kind != .table) continue;
-            for (pos_keys) |k| {
+            for (line_keys) |k| {
+                if (value.raw_get_str(o, item.u.t, k).kind != .nil) return true;
+            }
+            // An insert step takes its anchor in before or after: they are step fields there.
+            if (value.raw_get_str(o, item.u.t, "insert").kind != .nil) continue;
+            for (anchor_keys) |k| {
                 if (value.raw_get_str(o, item.u.t, k).kind != .nil) return true;
             }
         }

@@ -545,6 +545,23 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .args = &.{ "r", "fields", "max" },
     },
     .{
+        .name = "filter",
+        .kind = .builtin,
+        .summary = "Data helpers that shape rows for a TOON table without a manual loop: " ++
+            "filter, map, flat_map, count, uniq, group_by, sort_by, keys, split.",
+        .signature = "filter(list, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn) | " ++
+            "count(list, pred?) | count(text|result, pattern) | uniq(list, key?) | " ++
+            "group_by(list, key) | sort_by(list, key?, \"asc\"|\"desc\"?) | keys(t) | " ++
+            "split(text, sep?)",
+        .example = "local r = query{from=\"symbols\", path=\"src\"}; " ++
+            "return sort_by(filter(r, {kind=\"function\"}), \"line\")",
+        .tags = &.{
+            "filter", "map",      "flat_map", "count", "uniq",  "group_by", "sort_by",
+            "keys",   "split",    "data",     "rows",  "shape", "dedup",    "sort",
+            "group",  "pipeline", "toon",     "table",
+        },
+    },
+    .{
         .name = "stacks",
         .kind = .builtin,
         .summary = "Capture thread stack frames of a running process started by this agent.",

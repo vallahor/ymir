@@ -11631,6 +11631,68 @@ test "codemode topics: help load/drop/topics dedup, reload, fold, and help(\"htt
     try testing.expectEqualStrings("r4-ok", r4.text);
 }
 
+test "codemode data helpers: a script shapes rows to a TOON table, with help and signature" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local rows = {
+        \\  {role = "user", content = "hi"},
+        \\  {role = "assistant", content = {
+        \\    {type = "text", text = "ok"},
+        \\    {type = "toolCall", name = "codemode", code = "a\nb\nc"}}},
+        \\  {role = "assistant", content = {{type = "toolCall", name = "read", code = "x"}}},
+        \\  {role = "assistant", content = {{type = "toolCall", name = "read", code = "y\nz"}}},
+        \\}
+        \\local xs = filter(flat_map(filter(rows, {role = "assistant"}), "content"),
+        \\  {type = "toolCall"})
+        \\assert(count(xs) == 3 and count(xs, {name = "read"}) == 2)
+        \\local by_name = group_by(xs, "name")
+        \\assert(table.concat(keys(by_name), ",") == "codemode,read")
+        \\assert(#by_name.read == 2 and #uniq(xs, "name") == 2)
+        \\assert(table.concat(split("a,b,c", ","), "|") == "a|b|c")
+        \\assert(#pick(xs, {"name"}).items == 3)
+        \\assert(count(xs, "code") == 3 and count(rows, "content.code") == 0)
+        \\local outcomes = {{error = "x"}, {ok = true}, {error = false}, {error = "y"}}
+        \\assert(count(outcomes, "error") == 2 and count(pick(outcomes, "ok"), "ok=") == 4)
+        \\return sort_by(map(xs, function(x, i)
+        \\  return {n = i, tool = x.name, lines = count(x.code, "\n") + 1}
+        \\end), "lines", "desc")
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(
+        \\[3]{lines,n,tool}:
+        \\  3,1,codemode
+        \\  2,3,read
+        \\  1,2,read
+    , r.result.text);
+
+    // The pick of the helpers is the only pick: its text has the mark of the rows that max cut.
+    try r.go(
+        \\return pick(filter({{name = "a", line = 1, kind = "fn"}, {name = "b", line = 3},
+        \\  {name = "c", line = 5, kind = "fn"}}, {kind = "fn"}), {"name", "line"})
+    , r.opts());
+    try testing.expectEqualStrings("1 name=a\n5 name=c", r.result.text);
+    try r.go(
+        \\local rows = {{a = 1, b = {c = "x"}, d = 0}, {a = 2, b = {}}, {a = 3}}
+        \\local all, cut = pick(rows, "a", "b.c"), pick(rows, "a", "b.c", 1)
+        \\assert(#all.items == 3 and all.items[1]["b.c"] == "x" and all.items[1].d == nil)
+        \\assert(#cut.items == 1 and cut.truncated and cut.total == 3)
+        \\return cut
+    , r.opts());
+    try testing.expectEqualStrings("a=1 b.c=x\n[2 more: max=1]", r.result.text);
+
+    try r.go(
+        \\assert(signature("filter"):find("filter(list, pred:table|string|function)", 1, true))
+        \\assert(signature("pick"):find("pick(r, fields:string[], max?:integer (200))", 1, true))
+        \\for _, name in ipairs({"map", "flat_map", "count", "uniq", "group_by", "sort_by",
+        \\  "keys", "split"}) do
+        \\  assert(signature(name):find(name .. "(", 1, true) == 1, name)
+        \\end
+        \\return "data-ok"
+    , r.opts());
+    try testing.expectEqualStrings("data-ok", r.result.text);
+}
+
 test "codemode http: r.json auto-parse and truncation hint on cut body" {
     const http_egress_mod = @import("http_egress.zig");
     const gpa = testing.allocator;
@@ -12096,6 +12158,13 @@ test "codemode: query{db=..., schema=true|sql=...} read-only + write refusal + d
     , o);
     try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "bolt");
+    // A string counts a pattern in the text of the result; a match table counts its rows.
+    try r.go(
+        \\local q = query{db='app.db', sql='SELECT id, label FROM widgets'}
+        \\return table.concat({count(q), count(q, {label = 'bolt'}), count(q, 'bolt'),
+        \\  count(q, 'label'), count(q.rows, 'label'), count(q.rows, 'bolt')}, ' ')
+    , o);
+    try testing.expectEqualStrings("2 1 1 1 2 0", r.result.text);
 
     // 3. Writes are refused via read-only SQLite authorizer.
     try r.go("query{db='app.db', sql='INSERT INTO widgets VALUES (3, \"nut\")'}", o);
