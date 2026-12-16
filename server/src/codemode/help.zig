@@ -1039,7 +1039,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             .required = &.{"queries"},
         },
         .{
-            .fields = &.{ "db", "sql", "schema", "args", "limit", "project" },
+            .fields = &.{ "db", "sql", "schema", "args", "limit", "project", "of", "partial" },
             .required = null,
         },
     } } },

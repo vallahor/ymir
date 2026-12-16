@@ -68,6 +68,7 @@ const DbArgs = struct {
     limit: i64 = 200,
     schema: bool = false,
     project: []const u8 = "",
+    of: []const u8 = "",
 };
 
 /// role, tool and grep bind as given: a string, a number or a boolean (as 0 or 1).
@@ -199,6 +200,8 @@ fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
         const limit = fields.get("limit") orelse .null;
         const project = fields.get("project") orelse .null;
         if (project != .null and project != .string) return error.BadArguments;
+        const of = fields.get("of") orelse .null;
+        if (of != .null and of != .string) return error.BadArguments;
         return .{
             .name = if (name == .string) name.string else "",
             .sql = if (sql == .string) sql.string else "",
@@ -210,6 +213,7 @@ fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
                 else => 0,
             },
             .project = if (project == .string) project.string else "",
+            .of = if (of == .string) of.string else "",
         };
     }
     return @import("../codemode/catalog.zig").parse_lists(T, arena, input, .{}) catch |err|
@@ -219,6 +223,7 @@ fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
 const SessionTarget = struct {
     path: []const u8,
     own_session: bool = false,
+    verify_id: []const u8 = "",
     cross: bool = false,
     cross_head: []const u8 = "",
     source: ?peer.Source = null,
@@ -230,14 +235,28 @@ const ProjectTarget = struct {
     root: []const u8,
     project_id: []const u8,
     local: []const u8,
+    project_path: []const u8 = "",
+    planner_path: []const u8 = "",
     cross_head: []const u8,
     source: peer.Source,
     mask_target: peer.Target,
     unlocked_sessions: []const []const u8,
 };
 
+const YmirTarget = struct {
+    db: sqlite.Db,
+    cross: ?ProjectTarget = null,
+};
+
 const SessionAdmit = union(enum) {
     allowed: SessionTarget,
+    locked: peer.LockedBy,
+    refused: Result,
+};
+
+const OfProjectAdmit = union(enum) {
+    own,
+    cross: ProjectTarget,
     locked: peer.LockedBy,
     refused: Result,
 };
@@ -248,7 +267,7 @@ const Target = union(enum) {
     cross_project: ProjectTarget,
     session: SessionTarget,
     /// The state folder's ymir.db: the handle that `Query.Place.ymir` holds.
-    ymir: sqlite.Db,
+    ymir: YmirTarget,
     external: []const u8,
 };
 
@@ -523,6 +542,124 @@ fn admit_cross_project(
         .unlocked_sessions = unlocked.items,
     } };
 }
+fn admit_of_project(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    kind: ScopedKind,
+    of_id: []const u8,
+    project_hint: []const u8,
+) Error!OfProjectAdmit {
+    if (project_hint.len == 0 and try Query.tree_id(place, of_id)) return .own;
+    if (project_hint.len > 0 or place.peer_resolver != null) {
+        const resolver = place.peer_resolver orelse return .{
+            .refused = try peer.unregistered_project_refusal(arena, "db", project_hint),
+        };
+        const resolved = try resolver.resolve(arena, of_id, project_hint);
+        switch (resolved.status) {
+            .state_root => return .{
+                .refused = try peer.state_root_refusal(arena, "db", project_hint),
+            },
+            .unregistered_project => return .{
+                .refused = try peer.unregistered_project_refusal(arena, "db", project_hint),
+            },
+            .ambiguous => return .{
+                .refused = try peer.ambiguous_refusal(arena, "db", of_id, resolved.matches),
+            },
+            .not_found => {
+                if (project_hint.len > 0) {
+                    return .{ .refused = try t12_refusal(place, arena, of_id) };
+                }
+                const local_session = try Query.session_of_id(place, arena, of_id);
+                if (local_session.len == 0) {
+                    return .{ .refused = try t12_refusal(place, arena, of_id) };
+                }
+            },
+            .ok => {
+                const caller_root = Query.peer_root(place);
+                const target_local = try std.fs.path.join(
+                    arena,
+                    &.{ resolved.root, ".ymir", "local" },
+                );
+                const target_info: peer.Target = .{
+                    .root = resolved.root,
+                    .session = resolved.session,
+                    .local = target_local,
+                    .global = place.global_settings,
+                };
+                const decision = peer.peer_access(
+                    io,
+                    arena,
+                    .{
+                        .id = place.caller.id,
+                        .session = place.caller.session,
+                        .root = caller_root,
+                        .same_tree = false,
+                    },
+                    target_info,
+                    .read,
+                ) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.Canceled => error.Interrupted,
+                };
+                switch (decision) {
+                    .locked => |layer| return .{ .locked = layer },
+                    .ask => return .{ .locked = .session },
+                    .allow => if (resolved.session.len == 0) return .{ .locked = .session },
+                }
+                const same_project = peer.roots_equal(caller_root, resolved.root);
+                const sessions = try arena.dupe([]const u8, &.{resolved.session});
+                return .{ .cross = .{
+                    .kind = kind,
+                    .root = resolved.root,
+                    .project_id = resolved.project,
+                    .local = target_local,
+                    .project_path = if (same_project) place.project.filename() else "",
+                    .planner_path = if (same_project) place.planner.filename() else "",
+                    .cross_head = try peer.data_head(arena, resolved.session, resolved.root),
+                    .source = .{ .session = resolved.session, .project = resolved.project },
+                    .mask_target = target_info,
+                    .unlocked_sessions = sessions,
+                } };
+            },
+        }
+    }
+    const access = Query.check_peer_read(place_with_io(place, io), arena, of_id, false) catch |err|
+        return switch (err) {
+            error.Canceled => error.Interrupted,
+            else => |e| e,
+        };
+    return switch (access) {
+        .locked => |layer| .{ .locked = layer },
+        .own => .own,
+        .cross => |info| blk: {
+            const local = std.fs.path.dirname(place.project.filename()) orelse
+                return error.UnregisteredFile;
+            const project_id = if (place.project_id.len > 0)
+                place.project_id
+            else
+                peer.project_name(info.root);
+            const sessions = try arena.dupe([]const u8, &.{info.session});
+            break :blk .{ .cross = .{
+                .kind = kind,
+                .root = info.root,
+                .project_id = project_id,
+                .local = local,
+                .project_path = place.project.filename(),
+                .planner_path = place.planner.filename(),
+                .cross_head = try peer.data_head(arena, info.session, info.root),
+                .source = .{ .session = info.session, .project = project_id },
+                .mask_target = .{
+                    .root = info.root,
+                    .session = info.session,
+                    .local = local,
+                    .global = place.global_settings,
+                },
+                .unlocked_sessions = sessions,
+            } };
+        },
+    };
+}
 
 fn target_of(
     place: Query.Place,
@@ -530,11 +667,72 @@ fn target_of(
     arena: Allocator,
     name: []const u8,
     project_hint: []const u8,
+    of_id: []const u8,
 ) Error!union(enum) { target: Target, locked: peer.LockedBy, refused: Result } {
     const named: ?Query.NamedDb = if (name.len == 0)
         .project
     else
         std.meta.stringToEnum(Query.NamedDb, name);
+    if (of_id.len > 0) {
+        if (!Query.valid_id(of_id)) return .{ .refused = .{
+            .text = "db: of is a session or run id (s_... or yw_...)",
+            .failed = true,
+        } };
+        const database = named orelse return .{ .refused = .{
+            .text = "db: of= applies to db=\"project\", \"planner\", \"ymir\", or \"session\"",
+            .failed = true,
+        } };
+        return switch (database) {
+            .session => switch (try admit_session_with_project(
+                place,
+                io,
+                arena,
+                "db",
+                of_id,
+                project_hint,
+            )) {
+                .allowed => |session| blk: {
+                    var target_session = session;
+                    target_session.verify_id = of_id;
+                    break :blk .{ .target = .{ .session = target_session } };
+                },
+                .locked => |layer| .{ .locked = layer },
+                .refused => |res| .{ .refused = res },
+            },
+            .project, .planner => blk: {
+                const kind: ScopedKind = if (database == .planner) .planner else .project;
+                break :blk switch (try admit_of_project(
+                    place,
+                    io,
+                    arena,
+                    kind,
+                    of_id,
+                    project_hint,
+                )) {
+                    .own => .{ .target = if (kind == .planner) .planner else .project },
+                    .cross => |pt| .{ .target = .{ .cross_project = pt } },
+                    .locked => |layer| .{ .locked = layer },
+                    .refused => |res| .{ .refused = res },
+                };
+            },
+            .ymir => blk: {
+                const state = place.ymir orelse return .{ .refused = NO_STATE_DB };
+                break :blk switch (try admit_of_project(
+                    place,
+                    io,
+                    arena,
+                    .project,
+                    of_id,
+                    project_hint,
+                )) {
+                    .own => .{ .target = .{ .ymir = .{ .db = state } } },
+                    .cross => |pt| .{ .target = .{ .ymir = .{ .db = state, .cross = pt } } },
+                    .locked => |layer| .{ .locked = layer },
+                    .refused => |res| .{ .refused = res },
+                };
+            },
+        };
+    }
     if (named) |database| switch (database) {
         .project, .planner => {
             const kind: ScopedKind = if (database == .planner) .planner else .project;
@@ -550,7 +748,7 @@ fn target_of(
             // The state folder has one ymir.db for every project.
             if (project_hint.len > 0) return error.UnregisteredFile;
             const state = place.ymir orelse return .{ .refused = NO_STATE_DB };
-            return .{ .target = .{ .ymir = state } };
+            return .{ .target = .{ .ymir = .{ .db = state } } };
         },
         // The caller's own session: the session admission below resolves it.
         .session => {},
@@ -638,7 +836,7 @@ fn registered_state_target(
         };
         if (std.mem.eql(u8, candidate, reg_canon)) {
             return switch (kind) {
-                .ymir => .{ .ymir = place.ymir.? },
+                .ymir => .{ .ymir = .{ .db = place.ymir.? } },
                 .project => .project,
                 .planner => .planner,
                 .session => .{ .session = .{ .path = place.session, .own_session = true } },
@@ -878,19 +1076,24 @@ fn snapshot(
         "DROP TABLE temp.ymir_plans");
 }
 
-/// Copies the caller's view of the state folder's ymir.db (`state`) into `connection`.
+/// Copies the caller's (or admitted peer session's) view of ymir.db (`target`) into `connection`.
 fn snapshot_state(
     connection: sqlite.Db,
+    io: std.Io,
     place: Query.Place,
     arena: Allocator,
-    state: sqlite.Db,
+    target: YmirTarget,
     args: DbArgs,
     mode: CopyMode,
 ) Error!void {
-    const path = state.filename();
+    const path = target.db.filename();
     if (path.len == 0) return error.UnregisteredFile;
     try connection.exec(SNAPSHOT_SIZE);
-    try snapshot_scope(connection, place);
+    if (target.cross) |pt| {
+        try snapshot_cross_scope(connection, io, arena, pt);
+    } else {
+        try snapshot_scope(connection, place);
+    }
     try Query.attach(connection, "ATTACH DATABASE ? AS source", path);
     try copy_tables_with_rules(connection, connection, arena, .source, YMIR_RULES, args, mode);
     // No source file or scope table remains accessible when the user prepares SQL.
@@ -898,17 +1101,18 @@ fn snapshot_state(
         "DROP TABLE temp.ymir_scope; DROP TABLE temp.ymir_plans");
 }
 
-fn snapshot_cross_project(
+fn snapshot_cross_scope(
     connection: sqlite.Db,
     io: std.Io,
     arena: Allocator,
     target: ProjectTarget,
-    args: DbArgs,
-    mode: CopyMode,
 ) Error!void {
     try connection.exec("CREATE TEMP TABLE ymir_scope(id TEXT PRIMARY KEY); " ++
         "CREATE TEMP TABLE ymir_plans(id INTEGER PRIMARY KEY)");
-    const project_path = try std.fs.path.join(arena, &.{ target.local, "project.db" });
+    const project_path = if (target.project_path.len > 0)
+        target.project_path
+    else
+        try std.fs.path.join(arena, &.{ target.local, "project.db" });
     // Verify no-follow and identity before attaching (same guard as open_file).
     var project_guard = try open_file(io, arena, project_path);
     defer project_guard.close();
@@ -928,8 +1132,22 @@ fn snapshot_cross_project(
         "INSERT OR IGNORE INTO temp.ymir_scope " ++
             "SELECT r.id FROM project.run r WHERE r.session IN (SELECT id FROM temp.ymir_scope)",
     );
+}
+
+fn snapshot_cross_project(
+    connection: sqlite.Db,
+    io: std.Io,
+    arena: Allocator,
+    target: ProjectTarget,
+    args: DbArgs,
+    mode: CopyMode,
+) Error!void {
+    try snapshot_cross_scope(connection, io, arena, target);
     if (target.kind == .planner) {
-        const planner_path = try std.fs.path.join(arena, &.{ target.local, "planner.db" });
+        const planner_path = if (target.planner_path.len > 0)
+            target.planner_path
+        else
+            try std.fs.path.join(arena, &.{ target.local, "planner.db" });
         var planner_guard = try open_file(io, arena, planner_path);
         defer planner_guard.close();
         try Query.attach(connection, "ATTACH DATABASE ? AS source", planner_path);
@@ -1348,17 +1566,18 @@ fn read_db(
             "LIMIT 5\"}, or schema=true",
         .failed = true,
     };
-    if (args.project.len == 0 and place.peer_resolver == null) {
+    if (args.project.len == 0 and args.of.len == 0 and place.peer_resolver == null) {
         if (try name_refusal(place, io, arena, args.name)) |refused| return refused;
     }
-    const target = switch (try target_of(place, io, arena, args.name, args.project)) {
+    const target = switch (try target_of(place, io, arena, args.name, args.project, args.of)) {
         .target => |t| t,
-        .locked => |layer| return locked_t2(arena, args.name, layer),
+        .locked => |layer| return locked_t2(
+            arena,
+            if (args.of.len > 0) args.of else args.name,
+            layer,
+        ),
         .refused => |res| return res,
     };
-    if (args.schema and target == .project) {
-        return project_schema(arena, budget, try notes.of(io, arena, args.name, target));
-    }
     const failing: Failing = .{
         .target = target,
         .sql = args.sql,
@@ -1390,12 +1609,17 @@ fn read_db(
         .ymir => |state| state: {
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
-            try snapshot_state(connection, place, arena, state, args, copy_mode);
+            try snapshot_state(connection, io, place, arena, state, args, copy_mode);
             break :state .snapshot;
         },
         .session => |session| session: {
             try connection.exec("BEGIN");
-            const owner_name = if (session.own_session) "session" else args.name;
+            const owner_name = if (session.own_session)
+                "session"
+            else if (session.verify_id.len > 0)
+                session.verify_id
+            else
+                args.name;
             try verify_session(place, connection, owner_name);
             break :session if (session.cross) .cross_session else .session;
         },
@@ -1404,16 +1628,19 @@ fn read_db(
     const cross_head = switch (target) {
         .session => |session| session.cross_head,
         .cross_project => |pt| pt.cross_head,
+        .ymir => |yt| if (yt.cross) |pt| pt.cross_head else "",
         else => "",
     };
     const source_info: ?peer.Source = switch (target) {
         .session => |session| session.source,
         .cross_project => |pt| pt.source,
+        .ymir => |yt| if (yt.cross) |pt| pt.source else null,
         else => null,
     };
     const mask_target: ?peer.Target = switch (target) {
         .session => |session| session.mask_target,
         .cross_project => |pt| pt.mask_target,
+        .ymir => |yt| if (yt.cross) |pt| pt.mask_target else null,
         else => null,
     };
     var result = try execute_db(
@@ -1584,6 +1811,7 @@ pub fn open_admitted_db(
     arena: Allocator,
     db_name: []const u8,
     project_hint: []const u8,
+    of_hint: []const u8,
     budget: *Budget,
 ) Error!AdmittedOutcome {
     const args: DbArgs = .{
@@ -1591,15 +1819,20 @@ pub fn open_admitted_db(
         .sql = "",
         .schema = false,
         .project = project_hint,
+        .of = of_hint,
     };
-    if (project_hint.len == 0 and place.peer_resolver == null) {
+    if (project_hint.len == 0 and of_hint.len == 0 and place.peer_resolver == null) {
         if (try name_refusal(place, io, arena, db_name)) |refused| {
             return .{ .refused = refused };
         }
     }
-    const target = switch (try target_of(place, io, arena, db_name, project_hint)) {
+    const target = switch (try target_of(place, io, arena, db_name, project_hint, of_hint)) {
         .target => |t| t,
-        .locked => |layer| return .{ .refused = try locked_t2(arena, db_name, layer) },
+        .locked => |layer| return .{ .refused = try locked_t2(
+            arena,
+            if (of_hint.len > 0) of_hint else db_name,
+            layer,
+        ) },
         .refused => |res| return .{ .refused = res },
     };
     switch (target) {
@@ -1631,7 +1864,10 @@ pub fn open_admitted_db(
                 .cross_head = pt.cross_head,
                 .source_info = pt.source,
                 .mask_target = pt.mask_target,
-                .cache_key = try arena.print("cross:{t}:{s}", .{ pt.kind, pt.local }),
+                .cache_key = try arena.print(
+                    "cross:{t}:{s}:{s}",
+                    .{ pt.kind, pt.local, of_hint },
+                ),
             } };
         },
         .ymir => |state| {
@@ -1640,11 +1876,17 @@ pub fn open_admitted_db(
             try budget.install(connection);
             try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
             connection.limit_value_bytes(VALUE_BYTES_MAX);
-            try snapshot_state(connection, place, arena, state, args, .all_rows);
+            try snapshot_state(connection, io, place, arena, state, args, .all_rows);
             return .{ .opened = .{
                 .connection = connection,
                 .policy = .snapshot,
-                .cache_key = "scoped:ymir",
+                .cross_head = if (state.cross) |pt| pt.cross_head else "",
+                .source_info = if (state.cross) |pt| pt.source else null,
+                .mask_target = if (state.cross) |pt| pt.mask_target else null,
+                .cache_key = if (of_hint.len > 0)
+                    try arena.print("scoped:ymir:{s}", .{of_hint})
+                else
+                    "scoped:ymir",
             } };
         },
         .session => |session| {
@@ -1652,7 +1894,12 @@ pub fn open_admitted_db(
             errdefer connection.close();
             try budget.install(connection);
             try connection.exec("BEGIN");
-            const owner_name = if (session.own_session) "session" else db_name;
+            const owner_name = if (session.own_session)
+                "session"
+            else if (session.verify_id.len > 0)
+                session.verify_id
+            else
+                db_name;
             try verify_session(place, connection, owner_name);
             const policy: Policy = if (session.cross) .cross_session else .session;
             const stat = try file_identity(io, session.path);
@@ -1807,7 +2054,7 @@ fn execute_db(
     if (args.schema) return read_schema(
         connection,
         arena,
-        .{ .scoped = policy },
+        policy,
         try failing.notes.of(io, arena, args.name, failing.target),
     );
     for (args.args) |arg| switch (arg) {
@@ -2604,31 +2851,14 @@ fn row_limit(requested: i64, default: u32) u32 {
 
 const SchemaRow = struct { table: []const u8, columns: []const u8, note: []const u8 = "" };
 
-const SchemaView = union(enum) { scoped: Policy, project_layout };
-
-fn project_schema(
-    arena: Allocator,
-    budget: *Budget,
-    notes: []const project_notes.DbNote,
-) Error!Result {
-    // Report the declared layout without attaching any data or reading project-specific DDL.
-    // SQL calls still use the scoped snapshot and its authorizer.
-    var connection = try sqlite.Db.open_workspace();
-    defer connection.close();
-    try budget.install(connection);
-    for (schema.of(.project).objects) |object| try connection.exec(object.sql);
-    try connection.exec(schema.in_place.approval.sql);
-    return read_schema(connection, arena, .project_layout, notes);
-}
-
 const SCHEMA_HEAD = "strict fields: use only these names (table: columns)\n";
 
-/// The strict fields head, then every table with its columns, one line each; then the project's
-/// db notes for the file: the note of each table on its line, the joins, the aliases and the note.
+/// The strict fields head, then every readable table with its readable columns, one line each;
+/// then the project's db notes for the file: table notes, joins, aliases and the note.
 fn read_schema(
     connection: sqlite.Db,
     arena: Allocator,
-    view: SchemaView,
+    policy: Policy,
     notes: []const project_notes.DbNote,
 ) Error!Result {
     var tables = try connection.prepare(
@@ -2646,8 +2876,8 @@ fn read_schema(
         if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
         const table = tables.column_text(0);
         if (std.ascii.startsWithIgnoreCase(table, "sqlite_")) continue;
-        if (view == .scoped and !readable_table(view.scoped, table)) continue;
-        const names = try column_names(arena, columns, table, view);
+        if (!readable_table(policy, table)) continue;
+        const names = try column_names(arena, columns, table);
         var note: []const u8 = "";
         for (notes) |entry| {
             for (entry.tables) |pair| {
@@ -2691,7 +2921,6 @@ fn column_names(
     arena: Allocator,
     columns: sqlite.Statement,
     table: []const u8,
-    view: SchemaView,
 ) Error![]const u8 {
     defer columns.reset();
     try columns.bind_text(1, table);
@@ -2701,7 +2930,7 @@ fn column_names(
         count += 1;
         if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
         const name = columns.column_text(0);
-        if (view == .scoped and !readable_column(name)) continue;
+        if (!readable_column(name)) continue;
         if (names.written().len != 0) try names.writer.writeAll(", ");
         try names.writer.writeAll(name);
         if (names.written().len > INPUT_BYTES_MAX) return error.SchemaTooLarge;
@@ -3141,48 +3370,15 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     try testing.expect(!described.failed);
     try testing.expectEqualStrings(
         "strict fields: use only these names (table: columns)\n" ++
-            "approval: id, at, origin, holder, nonce, body, taken, answer, answered_by, " ++
-            "note, answered_at" ++
-            "\nbell: port, who, pid" ++
-            "\nclaim: owner, pattern, at, note" ++
-            "\ncriterion: plan, n, k, text, pass, note" ++
-            "\ndecision: id, at, session, key, question, answer" ++
-            "\nentry: id, plan, n, kind, verdict, body, author, created, source" ++
-            "\nevent: seq, at, run, kind, text" ++
-            "\nkv: key, value" ++
-            "\nlink: a, b, kind" ++
-            "\nmail: id, at, sender, recipient, text, urgent, call, reply_to, read, hops, " ++
-            "chain, delivered, failed, kind, priority, run, status, exit, tip, verdict" ++
-            "\nplan: id, session, owner_run, title, summary, state, created, updated" ++
-            "\nplan_link: plan, a, b, kind" ++
-            "\nreply: key, at, body" ++
-            "\nrequest: seq, at, op, sender, run, body, reply" ++
-            "\nrun: id, parent, name, state, created, ended, data, answer, metadata, " ++
-            "session, orchestrator, plan, step, cost_reported, cost_estimate" ++
-            "\nrun_summary: run, project_id, parent_session, of, agent, model, task_title, " ++
-            "plan, step, state, result, error, created_ms, started_ms, ended_ms, attempts, " ++
-            "restarts, input, output, cache_read, cache_write, cost, branch, base, " ++
-            "base_commit, tip, landed_commit, commits_json, retained_ref, verdicts_json, " ++
-            "files_changed, insertions, deletions, lessons_json, cleanup_outcome, " ++
-            "cleanup_why, kind, strategy, source, turns, stall_ms, false_pass" ++
-            "\nsearch_doc: id, source, unit, path, line, title, body" ++
-            "\nsearch_unit: source, unit, stamp" ++
-            "\nsession: id, kind, title, parent, backend, created, last_seq, last_active" ++
-            "\nsetting: key, value, author, at" ++
-            "\nshare: id, session, level, label, created_by, created_at, expires_at, " ++
-            "revoked_at, from_seq, uses, last_used, token_hash" ++
-            "\nstep: plan, n, title, summary, state, who, brief, updated, notes, skills" ++
-            "\nsummary: session, at, through_seq, text" ++
-            "\ntask_context_bundle: task, generation, version, schema, hash, idem, bytes, " ++
-            "created" ++
-            "\ntask_context_record: task, version, position, key, kind, summary, hash, " ++
-            "data, bytes" ++
-            "\ntask_context_task: id, project_id, owner, publisher, generation, version, " ++
-            "planner_store, planner_id, created, expires, hard_expires, closed",
+            "event: run, text\n" ++
+            "kv: key, value\n" ++
+            "run: id, session, plan, answer",
         described.text,
     );
     try testing.expect(std.mem.find(u8, described.text, "password") == null);
     try testing.expect(std.mem.find(u8, described.text, "vault") == null);
+    try testing.expect(std.mem.find(u8, described.text, "share") == null);
+    try testing.expect(std.mem.find(u8, described.text, "session:") == null);
 }
 
 // reference: src/agent_core/db_query_test.odin:58
@@ -5269,6 +5465,140 @@ test "db read: transcript bad arguments names transcript form instead of query d
     const db_res = try refusal(arena, "db", error.BadArguments);
     try testing.expect(db_res.failed);
     try testing.expect(std.mem.find(u8, db_res.text, "query{db=..., sql=") != null);
+}
+test "db read: project schema=true omits unreadable tables and of= scopes cross-session SQL" {
+    var f: PeerFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.memory.allocator();
+    const place = f.place_as("sup:s_one", "s_one", f.s_one_path);
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    // 1. project schema=true lists only readable PROJECT_RULES tables, never session/share/etc.
+    const proj_schema = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"schema\":true}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!proj_schema.failed);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "run: ") != null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "run_summary: ") != null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "mail: ") != null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "session: ") == null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "share: ") == null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "approval: ") == null);
+    try testing.expect(std.mem.find(u8, proj_schema.text, "token_hash") == null);
+
+    // 2. db="project", of="s_two" reads s_two's runs with cross-session header and hides env/secrets.
+    try f.project.exec(
+        \\INSERT INTO setting(key, value, author, at) VALUES
+        \\  ('env', '{"API":"top-secret"}', 'u', 1),
+        \\  ('model', '"m/1"', 'u', 1);
+    );
+    const cross_proj = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"of\":\"s_two\",\"sql\":\"SELECT id FROM run ORDER BY id\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_proj.failed);
+    try testing.expect(std.mem.find(u8, cross_proj.text, "Data of session s_two") != null);
+    try testing.expect(std.mem.find(u8, cross_proj.text, "yw_x") != null);
+    try testing.expect(std.mem.find(u8, cross_proj.text, "yw_a") == null);
+
+    const cross_set = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"of\":\"s_two\",\"sql\":\"SELECT key FROM setting ORDER BY key\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_set.failed);
+    try testing.expect(std.mem.find(u8, cross_set.text, "model") != null);
+    try testing.expect(std.mem.find(u8, cross_set.text, "env") == null);
+
+    // 3. db="planner", of="s_two" scopes to s_two's plans; db="session", of="s_two" reads s_two.
+    try f.planner.exec(
+        \\INSERT INTO plan(id, cwd, session, title, state, created, updated) VALUES
+        \\  (1, '/repo', 's_one', 'plan one', 1, 1, 1),
+        \\  (2, '/repo', 's_two', 'plan two', 1, 2, 2);
+    );
+    const cross_plan = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"planner\",\"of\":\"s_two\",\"sql\":\"SELECT title FROM plan ORDER BY id\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_plan.failed);
+    try testing.expect(std.mem.find(u8, cross_plan.text, "Data of session s_two") != null);
+    try testing.expect(std.mem.find(u8, cross_plan.text, "plan two") != null);
+    try testing.expect(std.mem.find(u8, cross_plan.text, "plan one") == null);
+
+    const cross_sess = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"session\",\"of\":\"s_two\",\"sql\":\"SELECT n FROM agent_message\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(!cross_sess.failed);
+    try testing.expect(std.mem.find(u8, cross_sess.text, "Data of session s_two") != null);
+
+    // 4. Locking s_two refuses of="s_two" on project, planner, and session.
+    try f.write_file(
+        "repo/.ymir/local/sessions/s_two/settings.json",
+        "{\"cross_read\":\"locked\"}",
+    );
+    for ([_][]const u8{
+        "{\"name\":\"project\",\"of\":\"s_two\",\"sql\":\"SELECT id FROM run\"}",
+        "{\"name\":\"planner\",\"of\":\"s_two\",\"sql\":\"SELECT title FROM plan\"}",
+        "{\"name\":\"session\",\"of\":\"s_two\",\"sql\":\"SELECT n FROM agent_message\"}",
+    }) |req| {
+        const locked = try db(place, testing.io, arena, req, &stop, null, .{});
+        try testing.expect(locked.failed);
+        try testing.expect(
+            std.mem.find(u8, locked.text, "locked by its session settings (cross_read)") != null,
+        );
+    }
+
+    // 5. Invalid of= id and of= with non-Ymir db name are refused clearly.
+    const bad_id = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"of\":\"bad\",\"sql\":\"SELECT 1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_id.failed);
+    try testing.expect(std.mem.find(u8, bad_id.text, "of is a session or run id") != null);
+
+    const bad_db = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"other.db\",\"of\":\"s_two\",\"sql\":\"SELECT 1\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_db.failed);
+    try testing.expect(std.mem.find(u8, bad_db.text, "of= applies to db=") != null);
 }
 
 test {

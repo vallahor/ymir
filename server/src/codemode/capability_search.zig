@@ -530,7 +530,7 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Run one read-only SQL SELECT or schema=true on a SQLite DB via " ++
             "query{db=..., schema=true|sql=...} (prefer query{from=...} for Ymir " ++
             "sessions/runs/events/messages/plans/backlog).",
-        .signature = "query{db, sql?, args?, limit?, schema?, project?}",
+        .signature = "query{db, sql?, args?, limit?, schema?, of?, project?}",
         .example = "text(query{db=\"app.db\", schema=true})",
         .tags = &.{ "db", "sqlite", "sql", "select", "schema" },
         .args = &.{ "db", "sql", "args", "limit", "schema", "project" },

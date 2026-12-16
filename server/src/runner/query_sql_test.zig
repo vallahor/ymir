@@ -1991,3 +1991,78 @@ test "query_sql: schema=true on Ymir entities and handoffs returns strict fields
     const want_h = "handoffs: run, status, summary, body, issues, not_checked, created";
     try testing.expect(std.mem.find(u8, handoffs.text, want_h) != null);
 }
+
+test "query_sql: of= works with raw db sql= and declarative db from= and enforces locks" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+
+    // Add an unlocked peer session s_two with its own run row, and a run row for s_locked.
+    try f.tmp.dir.createDirPath(testing.io, "repo/.ymir/local/sessions/s_two");
+    try f.project.exec(
+        \\INSERT INTO run(id, name, state, parent, session, created, ended, plan, step,
+        \\  data, answer, cost_reported, cost_estimate) VALUES
+        \\  ('yw_b1', 'peer_ok', 'done', 'sup:s_two', 's_two', 500, 550, '', 0,
+        \\   '{"task":"Peer ok"}', 'ok peer', 1.0, 1.0),
+        \\  ('yw_l1', 'locked_run', 'done', 'sup:s_locked', 's_locked', 600, 650, '', 0,
+        \\   '{"task":"Locked"}', 'secret', 1.0, 1.0);
+    );
+
+    // 1. Raw SQL with db="project", of="s_two".
+    const raw = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"project\",\"of\":\"s_two\",\"sql\":\"SELECT id, name FROM run ORDER BY id\"}",
+        .{},
+    );
+    try testing.expect(!raw.failed);
+    try testing.expect(std.mem.find(u8, raw.text, "Data of session s_two") != null);
+    try testing.expect(std.mem.find(u8, raw.text, "yw_b1") != null);
+    try testing.expect(std.mem.find(u8, raw.text, "yw_a1") == null);
+
+    // 2. Declarative SQL with db="project", from="run", of="s_two".
+    const decl = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"project\",\"from\":\"run\",\"of\":\"s_two\",\"select\":[\"id\",\"name\"]}",
+        .{},
+    );
+    try testing.expect(!decl.failed);
+    try testing.expect(std.mem.find(u8, decl.text, "yw_b1") != null);
+    try testing.expect(std.mem.find(u8, decl.text, "yw_a1") == null);
+
+    // 3. Locked session s_locked is refused on both raw SQL and declarative db queries.
+    const locked_raw = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"project\",\"of\":\"s_locked\",\"sql\":\"SELECT id FROM run\"}",
+        .{},
+    );
+    try testing.expect(locked_raw.failed);
+    try testing.expect(std.mem.find(u8, locked_raw.text, "cross_read") != null);
+
+    const locked_decl = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"project\",\"from\":\"run\",\"of\":\"s_locked\"}",
+        .{},
+    );
+    try testing.expect(locked_decl.failed);
+    try testing.expect(std.mem.find(u8, locked_decl.text, "cross_read") != null);
+
+    // 4. Invalid of= value fails cleanly.
+    const bad = try query_sql.run_sql_query(
+        f.place(),
+        testing.io,
+        arena,
+        "{\"db\":\"project\",\"of\":\"bad\",\"sql\":\"SELECT 1\"}",
+        .{},
+    );
+    try testing.expect(bad.failed);
+    try testing.expect(std.mem.find(u8, bad.text, "of is a session or run id") != null);
+}

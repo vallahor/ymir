@@ -2187,7 +2187,7 @@ fn run_raw_db(
             };
         }
     }
-    const RawAllowed = enum { db, sql, schema, args, limit, project, partial };
+    const RawAllowed = enum { db, sql, schema, args, limit, project, of, partial };
     for (try sorted_object_keys(arena, obj)) |key| {
         if (std.meta.stringToEnum(RawAllowed, key) == null) {
             const val = obj.get(key) orelse .null;
@@ -2228,6 +2228,12 @@ fn run_raw_db(
             .text = "query: project is a project id or absolute root path",
         };
     }
+    if (obj.get("of")) |ov| {
+        if (ov != .null and (ov != .string or !Query.valid_id(ov.string))) return .{
+            .failed = true,
+            .text = "query: of is a session or run id (s_... or yw_...)",
+        };
+    }
     if (obj.get("limit")) |lv| {
         if (lv != .null and (lv != .integer or lv.integer < 1 or lv.integer > db_read.ROWS_MAX)) {
             return .{
@@ -2248,6 +2254,9 @@ fn run_raw_db(
     }
     if (obj.get("project")) |pv| {
         if (pv == .string and pv.string.len > 0) try req.put(arena, "project", pv);
+    }
+    if (obj.get("of")) |ov| {
+        if (ov == .string and ov.string.len > 0) try req.put(arena, "of", ov);
     }
     const req_json = try serialize_object(arena, req);
     var local_stop: std.atomic.Value(bool) = .init(false);
@@ -2279,10 +2288,25 @@ fn run_generic_db(
     partial_mode: bool,
 ) Allocator.Error!Result {
     const project_hint: []const u8 = if (obj.get("project")) |pv| switch (pv) {
+        .null => "",
         .string => pv.string,
         else => return .{
             .failed = true,
             .text = "query: project is a project id or absolute root path",
+        },
+    } else "";
+    const of_hint: []const u8 = if (obj.get("of")) |ov| switch (ov) {
+        .null => "",
+        .string => blk: {
+            if (ov.string.len > 0 and !Query.valid_id(ov.string)) return .{
+                .failed = true,
+                .text = "query: of is a session or run id (s_... or yw_...)",
+            };
+            break :blk ov.string;
+        },
+        else => return .{
+            .failed = true,
+            .text = "query: of is a session or run id (s_... or yw_...)",
         },
     } else "";
 
@@ -2321,6 +2345,7 @@ fn run_generic_db(
         arena,
         db_name,
         project_hint,
+        of_hint,
         &budget,
     ) catch |err| return admission_refusal(arena, db_name, json_str_field(obj, "from"), err)) {
         .opened => |db| db,
