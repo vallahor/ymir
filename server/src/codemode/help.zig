@@ -333,16 +333,16 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "captures | nil; re.find_all(s, re, flags?) -> list (string per match/1st group, or " ++
         "table of groups when >=2); re.gmatch(s, re, flags?) -> iterator; re.gsub(s, re, repl, " ++
         "n?, flags?) -> string, count (repl: string with %0-%9, table or function). Regex: \\d " ++
-        "\\w \\s \\b . [a-z] (...) (?:...) * + ? {n,m} *? | ^ $; no backreferences or lookaround; " ++
-        "match the neighbour too and put it back from a group: (?<=_)x -> (_)x with %1y; " ++
-        "x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> ([^A-Za-z])x with %1y (or \\bx when a " ++
-        "word edge is enough); at most 9 groups. flags: i (ignore case), m (^ and $ at line " ++
-        "bounds), x (ignore spaces). Linear time. string.find/match/gmatch/gsub: Lua " ++
+        "\\w \\s \\b . [a-z] (...) (?:...) * + ? {n,m} *? | ^ $; no backreferences or " ++
+        "lookaround; match the neighbour too and put it back from a group: (?<=_)x -> (_)x " ++
+        "with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> ([^A-Za-z])x with %1y (or \\bx " ++
+        "when a word edge is enough); at most 9 groups. flags: i (ignore case), m (^ and $ at " ++
+        "line bounds), x (ignore spaces). Linear time. string.find/match/gmatch/gsub: Lua " ++
         "patterns." },
     .{ "fmt", "fmt(format, ...) -> string; string.format is the same: %s %d %i %f %g %e %x %X %o " ++
         "%c %q %%, with flags, width and precision; %v is %s of any value (a table as JSON)." },
-    .{ "filter", "filter(list|str, pred:table|string|function) -> list: the items (or lines of a " ++
-        "string / text tool result) that a match pattern {k=v|op, ...} or operator table " ++
+    .{ "filter", "filter(list|str, pred:table|string|function) -> list: the items (or lines " ++
+        "of a string / text tool result) that a match pattern {k=v|op, ...} or operator table " ++
         "{contains|prefix|suffix|match|ne|lt|le|gt|ge|in=...} matches, that have a truthy field " ++
         "\"key\" (\"a.b\" is a nested path), or that fn(item, i) accepts. Pure; a nil input " ++
         "gives {}; a tool result is its rows, items, lines or text." },
@@ -378,7 +378,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "each literal sep; 2 separators in a row, or 1 at an end, give an empty part. An " ++
         "empty sep is an error." },
     .{ "join", "join(list, sep?:string (\"\\n\")) -> string: joins string/number items of list " ++
-        "(or a tool result's rows, items or lines) with sep, skipping nil items. join(nil) is \"\"." },
+        "(or a tool result's rows, items or lines) with sep, skipping nil items. join(nil) is " ++
+        "\"\"." },
 
     .{ "parent", "me() -> {id, name, state, kind=\"subagent\", phase, reason, plan, " ++
         "step} of this subagent; " ++

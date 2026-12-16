@@ -391,7 +391,8 @@ fn re_find_all(ev: *Eval, kind: Kind, s: Value, p: Value, flags: Value) Error![]
             else blk: {
                 const sub = try value.new_table(&ev.o, ev.arena, @intCast(caps.len), .array);
                 for (caps, 0..) |cap, idx| {
-                    try value.raw_set(&ev.o, ev.arena, sub, value.int_value(@intCast(idx + 1)), cap);
+                    const k_val = value.int_value(@intCast(idx + 1));
+                    try value.raw_set(&ev.o, ev.arena, sub, k_val, cap);
                 }
                 break :blk value.table_value(sub);
             };

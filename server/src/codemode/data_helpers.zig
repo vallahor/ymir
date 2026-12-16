@@ -1427,8 +1427,10 @@ test "data helpers: filter supports operators on table fields, string lists, and
         \\  {path = "src/b.zig", lines = 40, role = "comment", meta = {tag = "aux"}},
         \\  {path = "docs/guide.md", lines = 300, role = "ref", meta = {tag = "core"}},
         \\}
-        \\print(join(map(filter(rows, {path = {contains = "src/"}, role = {ne = "comment"}}), "path"), ","))
-        \\print(join(map(filter(rows, {path = {suffix = ".zig"}, lines = {ge = 100}}), "path"), ","))
+        \\local r1 = filter(rows, {path = {contains = "src/"}, role = {ne = "comment"}})
+        \\print(join(map(r1, "path"), ","))
+        \\local r2 = filter(rows, {path = {suffix = ".zig"}, lines = {ge = 100}})
+        \\print(join(map(r2, "path"), ","))
         \\print(join(map(filter(rows, {["meta.tag"] = "core", lines = {gt = 200}}), "path"), ","))
         \\print(join(map(filter(rows, {role = {["in"] = {"def", "ref"}}}), "role"), ","))
         \\print(count(rows, {path = {match = "test|guide"}}))

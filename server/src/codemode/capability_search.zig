@@ -549,8 +549,8 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .kind = .builtin,
         .summary = "Data helpers that shape rows for a TOON table without a manual loop: " ++
             "filter, map, flat_map, count, uniq, group_by, sort_by, keys, split.",
-        .signature = "filter(list|str, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn) | " ++
-            "count(list, pred?) | count(text|result, pattern, plain?) | uniq(list, key?) | " ++
+        .signature = "filter(list|str, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn)" ++
+            " | count(list, pred?) | count(text|result, pattern, plain?) | uniq(list, key?) | " ++
             "group_by(list, key?) | sort_by(list, key?, \"asc\"|\"desc\"?) | keys(t) | " ++
             "split(text, sep?) | join(list, sep?)",
         .example = "local r = query{from=\"symbols\", path=\"src\"}; " ++
