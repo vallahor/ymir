@@ -278,7 +278,7 @@ pub fn card(topic: Topic) Card {
             \\Forms:
             \\  1. Non-fatal errors: pass expect="any" to run{}, git{}, read{}, http{}, grep{}, or
             \\     mcp.* so failures return a structured table (ok=false, text/exit), not a throw.
-            \\     expect is "ok" (default), "any" or "fail" (a success is the error); no other word.
+            \\     expect: "ok" (default), "any" or "fail" (a success is the error); no other word.
             \\     Add always=true when you also want the call not to short-circuit in a sequence.
             \\  2. Replace-edit match guard: edit{glob=..., steps={{find=..., with=...}}, expect=N}
             \\     applies ONLY if total matches equal N; otherwise fails cleanly with zero writes.

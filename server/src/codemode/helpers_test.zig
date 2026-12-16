@@ -2894,40 +2894,19 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     }
 }
 
-test "codemode helpers: subagent and db take the reference forms and refusal texts" {
+test "codemode helpers: subagent takes the reference form and refusal text; db is no global" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
-        "args, limit, schema, project";
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         .{
             .source = "return select(2, pcall(subagent.cancel, {}))",
             .text = "subagent_cancel: id is required; fields: id, force, reason",
             .seen = "",
         },
-        .{
-            .source = "pcall(db, {'SELECT 1', db='ymir'})",
-            .text = "(no output)",
-            .seen = "db {\"name\":\"ymir\",\"sql\":\"SELECT 1\"}",
-        },
-        .{
-            .source = "pcall(db, {q='SELECT 2', params={1}})",
-            .text = "(no output)",
-            .seen = "db {\"args\":[1],\"sql\":\"SELECT 2\"}",
-        },
-        .{
-            .source = "return select(2, pcall(db, true))",
-            .text = "attempt to index a boolean value (local 'a')",
-            .seen = "",
-        },
-        .{
-            .source = "return select(2, pcall(db, 5))",
-            .text = "attempt to index a number value (local 'a')",
-            .seen = "",
-        },
-        .{ .source = "return select(2, pcall(db, false))", .text = db_needs_sql, .seen = "" },
+        // db{} is not a helper: query{db=...} reads a database.
+        .{ .source = "return type(db)", .text = "nil", .seen = "" },
     };
     for (cases) |c| {
         var desk: Desk = .{ .arena = arena };
@@ -4535,7 +4514,8 @@ test "codemode helpers: search, lessons and lesson send normalized receiver argu
         },
         .{
             .source = "return search{query='x', zz=1}.text",
-            .text = "(ignored unknown field zz; fields: query, q, text, in, scope, limit, k, n)\nsent",
+            .text = "(ignored unknown field zz; fields: query, q, text, in, scope, limit, k, n)" ++
+                "\nsent",
             .seen = "search_index {\"query\":\"x\"}",
         },
         .{
@@ -6782,7 +6762,8 @@ test "codemode git: git{args} and the short form run git with no shell; git.<nam
         \\assert(pushed.ok, pushed.text)
         \\return git{"rev-list", "--count", "origin/main"}.text
     ;
-    const write_res = try codemode.run(testing.allocator, arena, fake.catalog(), write_script, opts);
+    const write_res =
+        try codemode.run(testing.allocator, arena, fake.catalog(), write_script, opts);
     errdefer std.debug.print("write_res: {s}\n", .{write_res.text});
     try testing.expectEqualStrings("4", write_res.text);
 
@@ -6807,13 +6788,15 @@ test "codemode git: git{args} and the short form run git with no shell; git.<nam
         \\assert(not ok3 and tostring(e3):find("args is empty", 1, true), e3)
         \\return "shape-ok"
     ;
-    const shape_res = try codemode.run(testing.allocator, arena, fake.catalog(), shape_script, opts);
+    const shape_res =
+        try codemode.run(testing.allocator, arena, fake.catalog(), shape_script, opts);
     errdefer std.debug.print("shape_res: {s}\n", .{shape_res.text});
     try testing.expectEqualStrings("shape-ok", shape_res.text);
 
     // 5. git has no verb methods: the check refuses a literal git.<name>{} before the run, and a
     // read through another name raises with the form. No git runs for either.
-    const literal = try codemode.run(testing.allocator, arena, fake.catalog(), "git.status{}", opts);
+    const literal =
+        try codemode.run(testing.allocator, arena, fake.catalog(), "git.status{}", opts);
     try testing.expect(literal.failed);
     try testing.expect(std.mem.find(u8, literal.text, "git{\"status\", ...}") != null);
     const dynamic = try codemode.run(

@@ -541,7 +541,8 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
-        try testing.expect(std.mem.find(u8, desc, "- git{\"status\",\"-s\"} | git{args={...}, dir?}") != null);
+        const git_line = "- git{\"status\",\"-s\"} | git{args={...}, dir?}";
+        try testing.expect(std.mem.find(u8, desc, git_line) != null);
         try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
         try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
         try testing.expect(std.mem.find(u8, desc, "where: {col=v} exact") != null);

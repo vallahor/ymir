@@ -1411,7 +1411,9 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "git",
         \\[
-        \\    {"mode":"data","optional":["truncated"],"required":["ok","exit","text","stdout","stderr"],"shape":"table","when":"args (a git command line)"},
+        \\    {"mode":"data","optional":["truncated"],
+        \\     "required":["ok","exit","text","stdout","stderr"],
+        \\     "shape":"table","when":"args (a git command line)"},
         \\    {"mode":"text","shape":"string","when":"default"},
         \\    {"mode":"data","optional":["branch","head","upstream","base","fork","ahead","behind","rev","message","status","log","diff","check","hunks","blame","show","symbols","audit","history"],"required":["text"],"shape":"table","when":"structured=true"}
         \\]
