@@ -11,12 +11,12 @@ use crate::jsonrpc::{
     INITIALIZED_LINE, Incoming, PROTOCOL_VERSION, RpcError, decode_line, encode_request,
 };
 use crate::sessions::Sessions;
-use crate::timeline::{Change, Timeline};
+use crate::timeline::{Change, Reply, Timeline};
 use crate::transport::{ConnectionState, Inbound, Transport, TransportError, Wake};
 use crate::types::{
     ClientCapabilities, ClientInfo, InitializeParams, Input, Method, ProjectSessionsParams,
-    ProjectSessionsResult, SessionParams, SnapshotMode, SubscribeParams, SubscribeResult,
-    TurnStartParams,
+    ProjectSessionsResult, Request, RequestCapability, RespondParams, SessionParams, SnapshotMode,
+    SubscribeParams, SubscribeResult, TurnStartParams,
 };
 
 pub const CLIENT_NAME: &str = "ymir-gui-rs";
@@ -45,6 +45,8 @@ pub struct Client<T: Transport> {
     pending: HashMap<i64, Pending>,
     sessions: Sessions,
     timeline: Option<Timeline>,
+    /// The server requests of the sessions not shown, by session: a selection opens them.
+    held: HashMap<String, Vec<Request>>,
     /// The last error a reply or a send gave, for the status line.
     error: Option<String>,
     /// The link generation `initialize` was last sent on: one handshake per link.
@@ -64,6 +66,7 @@ impl<T: Transport> Client<T> {
             pending: HashMap::new(),
             sessions: Sessions::default(),
             timeline: None,
+            held: HashMap::new(),
             error: None,
             initialized: None,
             turn_accepted: false,
@@ -158,7 +161,11 @@ impl<T: Transport> Client<T> {
             };
             self.request_or_note(Method::SessionUnsubscribe, &params);
         }
-        self.timeline = Some(Timeline::new(session));
+        let mut timeline = Timeline::new(session);
+        for request in self.held.remove(session).unwrap_or_default() {
+            timeline.open_request(request);
+        }
+        self.timeline = Some(timeline);
         self.subscribe();
     }
 
@@ -195,6 +202,29 @@ impl<T: Transport> Client<T> {
         result
     }
 
+    /// Answers the request `request` of the selected session with `reply` (`request/respond`)
+    /// and marks it answered; a failed send is also kept in `error`.
+    pub fn respond(&mut self, request: &str, reply: &Reply) -> Result<(), TransportError> {
+        self.error = None;
+        let result = match self.selected() {
+            Some(session) => {
+                let params = RespondParams {
+                    session: session.to_owned(),
+                    request: request.to_owned(),
+                    decision: reply.decision(),
+                };
+                self.request(Method::RequestRespond, &params)
+            }
+            None => Err(TransportError::NotConnected),
+        };
+        self.note(&result);
+        if result.is_ok()
+            && let Some(timeline) = self.timeline.as_mut()
+        {
+            timeline.answer(request, reply);
+        }
+        result
+    }
     /// Keeps the error of `result` for the status line.
     fn note(&mut self, result: &Result<(), TransportError>) {
         if let Err(error) = result {
@@ -219,7 +249,9 @@ impl<T: Transport> Client<T> {
                     name: CLIENT_NAME.into(),
                     version: CLIENT_VERSION.into(),
                 },
-                capabilities: ClientCapabilities::default(),
+                capabilities: ClientCapabilities {
+                    requests: RequestCapability::ALL.to_vec(),
+                },
             };
             let result = self.send(Method::Initialize, &params, Pending::Initialize);
             self.note(&result);
@@ -244,14 +276,39 @@ impl<T: Transport> Client<T> {
                 }
                 changed
             }
-            // This client offers no request kinds in `initialize`, so the host sends none; the
-            // host's closing is followed by the end of the link.
-            Ok(
-                Incoming::ServerRequest { .. } | Incoming::HostClosing(_) | Incoming::Unknown(_),
-            ) => false,
+            // A request is answered with `request/respond`, by its request id; the timeline of
+            // its session shows it.
+            Ok(Incoming::ServerRequest { params, .. }) => {
+                match serde_json::from_value::<Request>(params) {
+                    Ok(request) => self.open_request(request),
+                    Err(error) => {
+                        self.error = Some(format!("server request: {error}"));
+                        true
+                    }
+                }
+            }
+            // The host's closing is followed by the end of the link.
+            Ok(Incoming::HostClosing(_) | Incoming::Unknown(_)) => false,
             Err(error) => {
                 self.error = Some(error.to_string());
                 true
+            }
+        }
+    }
+
+    /// Opens `request` in the timeline of its session, or keeps it until its session is selected.
+    fn open_request(&mut self, request: Request) -> bool {
+        match self
+            .timeline
+            .as_mut()
+            .filter(|timeline| timeline.session() == request.session)
+        {
+            Some(timeline) => timeline.open_request(request) == Change::Applied,
+            None => {
+                let held = self.held.entry(request.session.clone()).or_default();
+                held.retain(|kept| kept.request != request.request);
+                held.push(request);
+                false
             }
         }
     }
@@ -413,7 +470,62 @@ mod tests {
         let sessions = client.transport().requests(Method::ProjectSessions);
         assert_eq!(sessions[0].params, json!({ "root": "/p" }));
     }
+    #[test]
+    fn initialize_offers_approvals_and_dialogs_and_an_approval_is_answered() {
+        let mut client = connected();
+        let init = client.transport().requests(Method::Initialize);
+        assert_eq!(
+            init[0].params["capabilities"],
+            json!({ "requests": ["approval", "dialog"] })
+        );
+        client.select("s1");
+        while client.pump() {}
+        let approval =
+            crate::fixtures::request("q1", "s1", crate::types::RequestKind::Command, "rm", &[]);
+        client.transport_mut().push_request(&approval);
+        assert!(client.pump());
+        assert!(client.timeline().unwrap().row("q1").is_some());
+        let deny = Reply::Approval(crate::types::ApprovalDecision::Deny);
+        client.respond("q1", &deny).unwrap();
+        while client.pump() {}
+        let respond = client.transport().requests(Method::RequestRespond);
+        assert_eq!(
+            respond[0].params,
+            json!({ "session": "s1", "request": "q1", "decision": "deny" })
+        );
+        assert_eq!(client.error(), None);
+    }
 
+    #[test]
+    fn a_request_of_a_session_not_shown_opens_when_it_is_selected() {
+        let mut client = connected();
+        let approval =
+            crate::fixtures::request("q1", "s2", crate::types::RequestKind::Command, "rm", &[]);
+        client.transport_mut().push_request(&approval);
+        assert!(!client.pump());
+        client.select("s1");
+        client.transport_mut().push_request(&approval);
+        while client.pump() {}
+        assert!(client.timeline().unwrap().row("q1").is_none());
+        client.select("s2");
+        assert!(client.timeline().unwrap().row("q1").is_some());
+        while client.pump() {}
+        // The snapshot of `s2` has the request too.
+        assert!(client.timeline().unwrap().row("q1").is_some());
+    }
+
+    #[test]
+    fn a_respond_clears_the_previous_error() {
+        let mut client = connected();
+        client.select("missing");
+        while client.pump() {}
+        assert!(client.error().is_some());
+        client.select("s1");
+        while client.pump() {}
+        let deny = Reply::Approval(crate::types::ApprovalDecision::Deny);
+        client.respond("q1", &deny).unwrap();
+        assert_eq!(client.error(), None);
+    }
     #[test]
     fn a_scripted_turn_streams_and_the_composer_requests_go_out() {
         let mut client = connected();

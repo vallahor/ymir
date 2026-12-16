@@ -6,9 +6,13 @@
 use rune::memo::MemoVerifyMode;
 use rune::{Env, Key, KeyEvent, Runtime};
 use serde_json::{Value, json};
-use ymir_gui::{Appearance, SIZE, State, app_with, fixture, scene_light, scene_sessions, theme};
-use ymir_wire::fixtures::{event, item};
-use ymir_wire::{Client, EventType, FakeHost, ItemKind, ItemStatus, Method};
+use ymir_gui::{
+    Appearance, SIZE, State, app_with, cards, fixture, scene_light, scene_sessions, theme,
+};
+use ymir_wire::fixtures::{event, item, tool_call};
+use ymir_wire::{
+    ApprovalDecision, Client, EventType, FakeHost, ItemKind, ItemStatus, Method, RequestKind,
+};
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -255,4 +259,224 @@ fn a_refused_turn_shows_the_notice_and_keeps_the_composer_text() {
     );
     assert_eq!(rt.state.composer.text, "Add a test");
     assert_clean(&rt);
+}
+
+/// Connects and selects `s1`, whose snapshot is the finished turn.
+fn connect_and_select(rt: &mut Gui) {
+    for _ in 0..3 {
+        pump(rt);
+    }
+    rt.click("session-s1");
+    rt.frame(DT);
+    pump(rt);
+}
+
+/// Queues `request` as a `request/approval` or `request/dialog` and lets the client take it.
+fn push_request(rt: &mut Gui, request: ymir_wire::types::Request) {
+    rt.update(move |s, _| s.client.transport_mut().push_request(&request));
+    pump(rt);
+}
+
+#[test]
+fn a_tool_call_streams_running_then_ok_and_expands_on_click() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    let args = json!({ "command": "cargo test" });
+    let running = tool_call(
+        "c9",
+        "t1",
+        ItemStatus::Running,
+        "bash",
+        args.clone(),
+        "",
+        Value::Null,
+    );
+    push(&mut rt, 11, EventType::ItemStarted, json!(running));
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        name(&tree, "tool-c9-trigger").as_deref(),
+        Some("bash: running")
+    );
+    assert!(by_key(&tree, "tool-c9-content").is_none());
+    let delta = json!({ "item": "c9", "field": "output", "offset": 0, "text": "12 passed" });
+    push(&mut rt, 12, EventType::ItemDelta, delta);
+    let ok = tool_call(
+        "c9",
+        "t1",
+        ItemStatus::Completed,
+        "bash",
+        args,
+        "12 passed",
+        Value::Null,
+    );
+    push(&mut rt, 13, EventType::ItemCompleted, json!(ok));
+    assert_eq!(
+        name(&rt.accessibility_json(), "tool-c9-trigger").as_deref(),
+        Some("bash: ok")
+    );
+
+    rt.click("tool-c9-trigger");
+    rt.frame(DT);
+    assert!(rt.state.cards.expanded("c9"));
+    let tree = rt.accessibility_json();
+    let trigger = by_key(&tree, "tool-c9-trigger").expect("the trigger");
+    assert!(has_state(trigger, "expanded"), "trigger: {trigger}");
+    let content = by_key(&tree, "tool-c9-content").expect("the open card");
+    assert!(
+        content.to_string().contains("12 passed"),
+        "content: {content}"
+    );
+    assert!(
+        content.to_string().contains("cargo test"),
+        "content: {content}"
+    );
+    assert_clean(&rt);
+}
+
+#[test]
+fn a_click_on_approve_or_deny_sends_the_reply() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    push_request(&mut rt, fixture::approval());
+    let mut second = fixture::approval();
+    second.request = "q9".into();
+    push_request(&mut rt, second);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "approve-q1").is_some());
+    assert!(by_key(&tree, "deny-q9").is_some());
+
+    rt.click("approve-q1");
+    rt.frame(DT);
+    rt.click("deny-q9");
+    rt.frame(DT);
+    pump(&mut rt);
+    assert_eq!(
+        requests(&rt, Method::RequestRespond),
+        vec![
+            json!({ "session": "s1", "request": "q1", "decision": "once" }),
+            json!({ "session": "s1", "request": "q9", "decision": "deny" }),
+        ]
+    );
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "approve-q1").is_none());
+    let answered = by_key(&tree, "item-q9").expect("the answered card");
+    assert!(
+        answered.to_string().contains("Answered: deny"),
+        "card: {answered}"
+    );
+    assert!(by_key(&tree, "notice").is_none());
+    assert_clean(&rt);
+}
+
+#[test]
+fn an_ask_answer_sends_the_reply() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    for request in fixture::asks() {
+        push_request(&mut rt, request);
+    }
+    rt.click("option-q2-1");
+    rt.frame(DT);
+    rt.click("answer-q3");
+    rt.frame(DT);
+    for ch in "-x".chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(DT);
+    }
+    rt.click("send-q3");
+    rt.frame(DT);
+    pump(&mut rt);
+    assert_eq!(
+        requests(&rt, Method::RequestRespond),
+        vec![
+            json!({ "session": "s1", "request": "q2", "decision": { "value": "HashMap" } }),
+            json!({ "session": "s1", "request": "q3", "decision": { "value": "ymir/cards-x" } }),
+        ]
+    );
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "option-q2-0").is_none());
+    assert!(by_key(&tree, "send-q3").is_none());
+    assert_clean(&rt);
+}
+
+#[test]
+fn equal_options_have_their_own_keys() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    let same = ymir_wire::fixtures::request(
+        "q4",
+        fixture::SESSION,
+        RequestKind::Select,
+        "Pick",
+        &["Same", "Same"],
+    );
+    push_request(&mut rt, same);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "option-q4-0").is_some());
+    assert!(by_key(&tree, "option-q4-1").is_some());
+    assert_clean(&rt);
+}
+
+#[test]
+fn an_approval_offers_only_the_decisions_of_the_host() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    let mut deny_only = fixture::approval();
+    deny_only.available_decisions = vec![ApprovalDecision::Deny];
+    push_request(&mut rt, deny_only);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "approve-q1").is_none());
+    assert!(by_key(&tree, "deny-q1").is_some());
+    assert_clean(&rt);
+}
+
+#[test]
+fn an_open_approval_of_the_snapshot_shows_after_subscribe_and_resync() {
+    let mut rt = runtime(connected, |s| {
+        s.client.transport_mut().open_request(&fixture::approval());
+    });
+    connect_and_select(&mut rt);
+    assert!(by_key(&rt.accessibility_json(), "approve-q1").is_some());
+    push(&mut rt, 11, EventType::Resync, json!({ "last_seq": 11 }));
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::SessionSubscribe).len(), 2);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "approve-q1").is_some());
+    assert!(by_key(&tree, "deny-q1").is_some());
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_plan_renders_its_checked_steps() {
+    let rt = runtime(offline, cards::scenes::plan);
+    let tree = rt.accessibility_json();
+    let plan = by_key(&tree, "item-p1").expect("the plan card");
+    assert!(plan.to_string().contains("2 of 4 done"), "plan: {plan}");
+    for (key, checked) in [
+        ("step-1", true),
+        ("step-2", true),
+        ("step-3", false),
+        ("step-4", false),
+    ] {
+        let step = by_key(plan, key).expect("a step");
+        assert_eq!(has_state(step, "checked"), checked, "{key}: {step}");
+    }
+    assert_eq!(
+        name(plan, "step-4").as_deref(),
+        Some("Test through FakeHost")
+    );
+    assert_clean(&rt);
+}
+
+#[test]
+fn every_card_scene_draws_with_unique_keys() {
+    for scene in [
+        cards::scenes::tools::<FakeHost>,
+        cards::scenes::approval::<FakeHost>,
+        cards::scenes::ask::<FakeHost>,
+    ] {
+        let rt = runtime(offline, scene);
+        assert!(by_key(&rt.accessibility_json(), "timeline").is_some());
+        assert_clean(&rt);
+    }
 }
