@@ -463,12 +463,15 @@ pub const DIRECT_INTRO =
 
 /// The data helper recipes of both recipe lists: whole pipelines that a model copies and adapts.
 const DIRECT_SHAPE =
-    "- Data helpers (REQUIRED -- NEVER write manual for/ipairs/pairs/gmatch loops to filter, " ++
-    "map, count, rank, slice, sum, deduplicate, index, or format rows/lines; return tables " ++
-    "directly for TOON output; tool results unwrap to rows/items/lines; \"a.b\" is a nested " ++
-    "path):\n" ++
+    "- Data helpers (REQUIRED -- NEVER write manual for/ipairs/pairs/gmatch loops or " ++
+    "`out[#out+1]=...` accumulators to filter, map, collect/flatten, count, rank, slice, sum, " ++
+    "deduplicate, index, or format rows/lines; return tables directly for TOON output; tool " ++
+    "results unwrap to rows/items/lines; \"a.b\" is a nested path):\n" ++
     "  Filter+pick+first: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"}) | " ++
     "first(r, {name=\"main\"})\n" ++
+    "  Fan-out/collect (no ipairs or out[#out+1] loops): flat_map(xs, function(x) " ++
+    "local ok, r = pcall(fn, x); return ok and filter(r, ...) or nil end) -- tool results " ++
+    "unwrap; nil/{} skips\n" ++
     "  Top-N/rank/slice: return count_by(r, \"key\"|fn, 15) | count_by(xs, 15) | " ++
     "take(sort_by(r, \"lines\", \"desc\"), 15) | take(r, -10)\n" ++
     "  Sum/stats/lookup: sum(r, \"bytes\") | stats(r, \"cost\") | index_by(r, \"id\") | " ++
@@ -483,7 +486,6 @@ const DIRECT_SHAPE =
     "  More: count(rows, {isError=true}) | count(str|result, pat, plain?) | " ++
     "uniq(rows, \"path\") | group_by(rows, \"kind\") | map(xs, \"a.b\") | " ++
     "flat_map(xs, key_or_fn?)\n";
-
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
     "- Batch reads: read{path=\"a\"} (whole <=800L, omit lines) or " ++

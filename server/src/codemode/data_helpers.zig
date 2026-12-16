@@ -577,9 +577,9 @@ fn has_entries(ev: *const Eval, t: TableId) bool {
     return entry.k.kind != .nil;
 }
 
-/// flat_map(list, key_or_fn?): as map, with each list result spliced in (omitting key_or_fn
-/// flattens one level). A table with no item 1 that has fields is one object and is appended
-/// whole; an empty table adds nothing.
+/// flat_map(list, key_or_fn?): as map, with each list result (or tool result's rows/items/lines)
+/// spliced in (omitting key_or_fn flattens one level). A plain table with no item 1 that has
+/// fields is one object and is appended whole; an empty table or empty tool result adds nothing.
 fn lib_flat_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const name = "flat_map";
@@ -597,16 +597,18 @@ fn lib_flat_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             try push(ev, &out, name, sub);
             continue;
         }
-        const sub_n = try table_meta.tlen(ev, sub.u.t);
+        const sub_t = try unwrap_result(ev, sub.u.t);
+        const sub_n = try table_meta.tlen(ev, sub_t);
+        if (sub_n < 0) return negative_length(ev, 1, .flat_map);
         if (sub_n > ITEMS_MAX) return too_many(ev, name, sub_n);
         if (sub_n == 0) {
-            if (has_entries(ev, sub.u.t)) try push(ev, &out, name, sub);
+            if (sub_t == sub.u.t and has_entries(ev, sub.u.t)) try push(ev, &out, name, sub);
             continue;
         }
         var j: i64 = 1;
         while (j <= sub_n) : (j += 1) {
             try eval.tick(ev, 0);
-            try push(ev, &out, name, try table_meta.tget(ev, sub.u.t, j));
+            try push(ev, &out, name, try table_meta.tget(ev, sub_t, j));
         }
     }
     return ret_out(ev, out);
@@ -1900,6 +1902,14 @@ test "data helpers: new helpers unwrap tool results and tolerate nil" {
         \\print(first(r, {tool = "edit"}).ms, first(nil, {tool = "x"}) == nil)
         \\print(index_by(r, "tool").read.ms)
         \\print(#values(nil))
+        \\local batches = {
+        \\  result({items = {{id = "a"}, {id = "b"}}}),
+        \\  result({items = {}}),
+        \\  result({rows = {{id = "c"}}}),
+        \\  {id = "d"},
+        \\}
+        \\print(join(map(flat_map(batches, function(b) return b end), "id"), ","))
+        \\print(join(map(flat_map(batches), "id"), ","))
     ,
         \\read:2
         \\2:0
@@ -1908,6 +1918,8 @@ test "data helpers: new helpers unwrap tool results and tolerate nil" {
         \\30 true
         \\20
         \\0
+        \\a,b,c,d
+        \\a,b,c,d
         \\
     );
 }

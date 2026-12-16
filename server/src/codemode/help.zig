@@ -350,8 +350,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "path) or fn(item, i) of each item; a nil result is left out. Pure; a nil list gives " ++
         "{}; a tool result is its rows, items or lines list." },
     .{ "flat_map", "flat_map(list, key_or_fn?:string|function) -> list: as map, with each list " ++
-        "result spliced in (omitting key_or_fn flattens one level); a table with fields and no " ++
-        "item 1 is appended whole, an empty table adds nothing." },
+        "or tool-result rows/items/lines spliced in (omitting key_or_fn flattens one level); " ++
+        "a plain table with fields and no item 1 is appended whole, empty/nil adds nothing." },
     .{ "count", "count(text:string, pattern:string) -> integer: the matches of a Lua pattern " ++
         "(literal when it has no magic character) | count(list, pred:table|string|function) " ++
         "-> the items filter(list, pred) keeps | count(t) -> #t, or the entries of a table " ++
