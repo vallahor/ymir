@@ -346,10 +346,11 @@ pub fn build(b: *std.Build) void {
     shards.setCwd(b.path("."));
     shards.has_side_effects = true;
     shards.addFileArg(b.named_lazy_paths.get("server_tests").?);
-    const count = b.option(u8, "shards", "Server test concurrency (1 or 2)") orelse 1;
+    const count = b.option(u8, "shards", "Server test concurrency (1..16, default 4)") orelse 4;
     shards.addArg(b.fmt("{d}", .{count}));
     const seed = b.option(u32, "shard_seed", "Server test seed (default 0)") orelse 0;
     shards.addArg(b.fmt("--seed=0x{x}", .{seed}));
+    shards.addArgs(test_filters);
     b.step("test_shards", "Run one server binary in isolated shards").dependOn(&shards.step);
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
     const safe_root_tests = b.addTest(.{ .root_module = safe_root });
