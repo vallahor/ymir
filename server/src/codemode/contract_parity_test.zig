@@ -752,8 +752,18 @@ test "contract parity 8: prompts emit no stale codemode API shapes" {
     try expect_no_stale_codemode_api(prompt_codemode.DIRECT_DELEGATE_ORCHESTRATOR);
     try expect_no_stale_codemode_api(prompt_codemode.DIRECT_SUBAGENT_REPORT);
     try expect_no_stale_codemode_api(prompt_codemode.DIRECT_ORACLE);
+    try expect_no_stale_codemode_api(prompt_codemode.done_guidance(.generic));
+    try expect_no_stale_codemode_api(prompt_codemode.done_guidance(.orchestrator));
+    for (std.enums.values(prompt_codemode.TaskKind)) |kind| {
+        try expect_no_stale_codemode_api(prompt_codemode.done_guidance(.{ .task = kind }));
+    }
     try expect_no_stale_codemode_api(prompt_system.PROMPT_HEAD);
     try expect_no_stale_codemode_api(prompt_system.PROMPT_MAIN);
+    try expect_no_stale_codemode_api(prompt_system.PROMPT_SUBAGENT);
+    try expect_no_stale_codemode_api(prompt_system.PROMPT_ORCHESTRATOR);
+    try expect_no_stale_codemode_api(prompt_system.PROMPT_REVIEWER);
+    try expect_no_stale_codemode_api(prompt_system.PROMPT_EVAL);
+    try expect_no_stale_codemode_api(prompt_system.PROMPT_SUMMARIZE);
 }
 
 test "contract parity 9: request help, signature, and contract match runtime string decision" {

@@ -43,22 +43,35 @@ pub const PROMPT_SUBAGENT = "\n\n" ++
     "Role: subagent. Own implementation and verification strictly within the brief's scope " ++
     "(trim unrelated diff lines); put scratch files in $YMIR_SCRATCH and outputs in " ++
     ".ymir/local/runs/<run-id>/out/.\n" ++
-    "End with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} (host fills " ++
-    "checks, git, not_checked; pass red_green={\"<test>\"} only for a new fix test).";
+    "End with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"} in codemode " ++
+    "(flat top-level fields, never result={...}; host fills checks, git, not_checked; pass " ++
+    "red_green={\"<test>\"} only for a new fix test; if an earlier iteration command failed " ++
+    "and a different final check passed, pass explicit checks={{cmd=\"...\", exit=0}}).";
 pub const PROMPT_ORCHESTRATOR = "\n\n" ++
     "Role: orchestrator. Own the goal via one workflow.run{} of subagent.<verb>{} steps " ++
     "(reviews go to reviewer children), patch on failure, and integrate clean diffs.\n" ++
-    "Answer child mail first without polling, track slice verdicts and branches, and end " ++
-    "with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"}.";
+    "Answer child mail first without polling, track slice verdicts and branches, and after " ++
+    "all children finish end in codemode with done{status=\"pass\", summary=\"...\"} " ++
+    "(or status=\"issues\" with issues={\"...\"}, or status=\"blocked\" with summary=\"...\").";
 pub const PROMPT_REVIEWER = "\n\n" ++
     "Role: reviewer. Inspect the target diff read-only, cite exact file:line evidence, " ++
-    "and end with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"}.";
+    "and always end by calling done{} in codemode (never plain text alone; flat fields, " ++
+    "never result={...}; always include verdict=\"approve\"|\"changes\").\n" ++
+    "Examples: done{status=\"pass\", verdict=\"approve\", summary=\"...\"} or " ++
+    "done{status=\"pass\", verdict=\"changes\", summary=\"...\", " ++
+    "blockers={{path=\"...\", line=1, why=\"...\"}}}.";
 pub const PROMPT_EVAL = "\n\n" ++
-    "Role: eval. Verify the target against acceptance criteria read-only and end with " ++
-    "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"}.";
+    "Role: eval. Verify the target against acceptance criteria read-only and always end by " ++
+    "calling done{} in codemode (never plain text alone; flat fields, never result={...}; " ++
+    "always include verdict=\"pass\"|\"fail\" and criteria).\n" ++
+    "Example: done{status=\"pass\", verdict=\"pass\", summary=\"...\", " ++
+    "criteria={{text=\"...\", verdict=\"pass\", evidence={cmd=\"...\"}}}}.";
 pub const PROMPT_SUMMARIZE = "\n\n" ++
     "Role: summarizer. Condense the requested scope accurately without editing files and " ++
-    "end with done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\"}.";
+    "always end by calling done{} in codemode (flat fields, never result={...}).\n" ++
+    "Example: done{status=\"pass\", summary=\"...\", doing=\"...\", " ++
+    "done_since={{item=\"...\", evidence=\"<id>\"}}, blockers={}, decisions_needed={}, " ++
+    "next={}, cursor=\"<cursor>\"}.";
 pub const PROMPT_ORACLE = "\n\n" ++
     "Role: oracle. Answer concisely from the repo and handoff read-only; cite exact paths " ++
     "and lines.";

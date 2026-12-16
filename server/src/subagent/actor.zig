@@ -78,8 +78,7 @@ pub const NUDGE_TEXT = "[ymir report] Your turn ended without report{}. " ++
 
 /// Prefix of the C11 host nudge when a turn ends without `done{}`.
 pub const NO_DONE_NUDGE_PREFIX =
-    "end with done{status=..., summary=..., result={...}}; the form: ";
-
+    "end with done{} in codemode (flat top-level fields, never result={...}); example: ";
 /// Error message when a run ends a second turn without `done{}` after one host nudge.
 pub const NO_REPORT_ERROR = "turn ended without done{} after host nudge";
 

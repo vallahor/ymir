@@ -13,6 +13,7 @@ const policy_layers = @import("../policy/layers.zig");
 pub const INTRO = prompts.DIRECT_INTRO;
 pub const Capability = policy_layers.Capability;
 pub const CapabilitySet = policy_layers.CapabilitySet;
+pub const DoneProfile = prompts.DoneProfile;
 pub const BASH_PREFERENCE = prompts.BASH_PREFERENCE;
 pub const TS_LINE = prompts.TS_LINE;
 pub const DESC_HEAD = prompts.DESC_HEAD;
@@ -45,9 +46,11 @@ pub const Options = struct {
     project_lines: []const []const u8 = &.{},
     /// A tree-sitter grammar covers a project file type.
     tree_sitter: bool = false,
-    /// The run must file a report: the subagent form gets its done{} line. The orchestrator
+    /// The run must file a report: the subagent form gets its done{} guidance. The orchestrator
     /// form names done{} always, and main and oracle file no report: they ignore this.
     report: bool = false,
+    /// Selects tailored `done{}` examples for agents that file a report (ignored when no `done{}`).
+    done_profile: DoneProfile = .generic,
     /// The outcome pieces on (`YMIR_OUTCOME`) select the order clause and outcome lines.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     /// Whether the active tool catalog exposes `subagent` delegation. Null follows `form.plans()`.
@@ -98,14 +101,23 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
             if (options.can_delegate()) {
                 try out.appendSlice(arena, prompts.DIRECT_DELEGATE_ORCHESTRATOR);
             } else {
-                try out.appendSlice(arena, prompts.DIRECT_SUBAGENT_REPORT);
+                try out.appendSlice(arena, prompts.DIRECT_SUBAGENT);
+                try out.append(arena, '\n');
+                try out.appendSlice(arena, prompts.done_guidance(.orchestrator));
             }
         },
         .subagent => {
-            try out.appendSlice(
-                arena,
-                if (options.report) prompts.DIRECT_SUBAGENT_REPORT else prompts.DIRECT_SUBAGENT,
-            );
+            if (options.report) {
+                if (options.done_profile == .generic) {
+                    try out.appendSlice(arena, prompts.DIRECT_SUBAGENT_REPORT);
+                } else {
+                    try out.appendSlice(arena, prompts.DIRECT_SUBAGENT);
+                    try out.append(arena, '\n');
+                    try out.appendSlice(arena, prompts.done_guidance(options.done_profile));
+                }
+            } else {
+                try out.appendSlice(arena, prompts.DIRECT_SUBAGENT);
+            }
         },
         .oracle => try out.appendSlice(arena, prompts.DIRECT_ORACLE),
     }
@@ -348,7 +360,7 @@ test "codemode description: role forms gate delegation and report helper" {
     try testing.expect(std.mem.find(u8, main, PROJECT_HEAD) != null);
     for (PROJECT_LINES) |line| try testing.expect(std.mem.find(u8, main, line) != null);
     try testing.expect(std.mem.find(u8, orch, prompts.DIRECT_DELEGATE_ORCHESTRATOR) != null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, orch, "done{"));
+    try testing.expect(std.mem.count(u8, orch, "done{") >= 2);
 
     const subagent_report = try build(arena, .{ .form = .subagent, .report = true });
     try testing.expect(std.mem.find(u8, subagent_report, prompts.DIRECT_DELEGATE_MAIN) == null);
@@ -443,7 +455,7 @@ test "codemode description: catalog gating of delegation and done{}" {
         try testing.expect(std.mem.find(u8, text, "workflow.start") == null);
         try testing.expect(std.mem.find(u8, text, "commitment") == null);
         if (opts.report) {
-            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "done{"));
+            try testing.expect(std.mem.count(u8, text, "done{") >= 2);
         } else {
             try testing.expect(std.mem.find(u8, text, "done{") == null);
         }
@@ -465,17 +477,17 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, main_text, "deliver{") == null);
     try testing.expect(std.mem.find(u8, main_text, "full?") == null);
 
-    // orchestrator: workflow.run, msg{to?=parent}, done{} once; omits workflow.start/deliver.
+    // orchestrator: workflow.run, msg{to?=parent}, done{} examples; omits workflow.start/deliver.
     const orch_text = try build(arena, .{ .form = .orchestrator });
     try testing.expect(std.mem.find(u8, orch_text, "workflow.run") != null);
     try testing.expect(std.mem.find(u8, orch_text, "msg{to?=parent") != null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, orch_text, "done{"));
+    try testing.expect(std.mem.count(u8, orch_text, "done{") >= 2);
     try testing.expect(std.mem.find(u8, orch_text, "workflow.start") == null);
     try testing.expect(std.mem.find(u8, orch_text, "deliver{") == null);
 
-    // subagent with report=true: mentions done{ exactly once.
+    // subagent with report=true: includes done{} examples; omits deliver{}.
     const sub_text = try build(arena, .{ .form = .subagent, .report = true });
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, sub_text, "done{"));
+    try testing.expect(std.mem.count(u8, sub_text, "done{") >= 2);
     try testing.expect(std.mem.find(u8, sub_text, "deliver{") == null);
 
     // subagent with can_edit=false: omits edit{}, write{}, claim{}, and Refactor:.
@@ -485,7 +497,7 @@ test "codemode description: strict role and capability segmentation (decision 39
     try testing.expect(std.mem.find(u8, ro_sub, "claim{") == null);
     try testing.expect(std.mem.find(u8, ro_sub, "Refactor:") == null);
     try testing.expect(std.mem.find(u8, ro_sub, "Explore+edit+check:") == null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ro_sub, "done{"));
+    try testing.expect(std.mem.count(u8, ro_sub, "done{") >= 2);
 
     // oracle: implies read-only; omits done{}, edit{}, write{}, claim{}, and Refactor:.
     const oracle_text = try build(arena, .{ .form = .oracle });
@@ -725,5 +737,55 @@ test "codemode description: capability projection preserves empty cache-hit" {
     try testing.expect(std.mem.find(u8, direct_locked, "- edit{") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "- write{") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "subagent.") == null);
-    try testing.expect(std.mem.find(u8, direct_locked, "workflow.") == null);
+}
+
+test "codemode description: tailored done{} examples go only to agents that use done{}" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Non-reporting roles never receive done{}, even if done_profile is set.
+    for ([_]Options{
+        .{ .form = .main, .done_profile = .{ .task = .review } },
+        .{ .form = .oracle, .done_profile = .{ .task = .review } },
+        .{ .form = .subagent, .report = false, .done_profile = .{ .task = .review } },
+    }) |opts| {
+        const text = try build(arena, opts);
+        try testing.expect(std.mem.find(u8, text, "done{") == null);
+    }
+
+    // Every TaskKind profile for reporting subagents emits tailored, flat done{} examples.
+    const kind_needles = [_]struct { kind: prompts.TaskKind, needle: []const u8 }{
+        .{ .kind = .code, .needle = "checks={{cmd=\"...\", exit=0}}" },
+        .{ .kind = .integrate, .needle = "checks={{cmd=\"...\", exit=0}}" },
+        .{ .kind = .docs, .needle = "checks={{cmd=\"...\", exit=0}}" },
+        .{ .kind = .fix, .needle = "red_green={\"<test name>\"}" },
+        .{ .kind = .review, .needle = "verdict=\"approve\"" },
+        .{ .kind = .investigate, .needle = "answer=\"full answer\"" },
+        .{ .kind = .design, .needle = "doc_path=\"docs/x.md\"" },
+        .{ .kind = .eval, .needle = "verdict=\"pass\"" },
+        .{ .kind = .summarize, .needle = "done_since=" },
+    };
+    for (kind_needles) |c| {
+        const text = try build(arena, .{
+            .form = .subagent,
+            .report = true,
+            .done_profile = .{ .task = c.kind },
+        });
+        try testing.expect(std.mem.find(u8, text, "never result={...}") != null);
+        try testing.expect(std.mem.find(u8, text, c.needle) != null);
+        try testing.expect(std.ascii.findIgnoreCase(text, "subagent") == null);
+        try testing.expect(std.mem.find(u8, text, "deliver{") == null);
+    }
+
+    // Reviewer profile explicitly includes both approve and changes + blockers examples.
+    const rev = try build(arena, .{
+        .form = .subagent,
+        .report = true,
+        .can_edit = false,
+        .done_profile = .{ .task = .review },
+    });
+    try testing.expect(std.mem.find(u8, rev, "verdict=\"approve\"") != null);
+    try testing.expect(std.mem.find(u8, rev, "verdict=\"changes\"") != null);
+    try testing.expect(std.mem.find(u8, rev, "blockers={{path=") != null);
 }

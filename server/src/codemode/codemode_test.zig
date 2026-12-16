@@ -6267,7 +6267,8 @@ test "prerun: start{} refuses with removed and names subagent.code, no effect" {
         .{
             .script = "review{verdict='approve', text='ok'}",
             .want = "review{} is removed. A reviewer ends with " ++
-                "done{status=\"pass\", result={verdict=..., blockers=..., notes=...}}.",
+                "done{status=\"pass\", verdict=\"approve\"|\"changes\", summary=\"...\", " ++
+                "blockers={{path=\"...\", line=1, why=\"...\"}}}.",
         },
         .{
             .script = "report{status='pass'}",
