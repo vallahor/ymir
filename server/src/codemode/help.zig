@@ -81,67 +81,74 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         ".cleanup{ids?|filters?, dry?, expect?, discard?}." },
     .{ "subagent.code", "subagent.code{task?:string, accept?:string[], fix?:string, " ++
         "issue?:string, pr?:string, query?:table | query_skip?:string, name?:string, " ++
-        "model?:string, effort?:string, worktree?:boolean, lessons?:boolean, " ++
-        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
-        "metadata?:table, request?:integer, strategy?:string} -> " ++
-        "{run:string, role:string, text}: starts a code subagent." },
+        "model?:string, effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?:boolean, " ++
+        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
+        "policy?:table, metadata?:table, request?:integer, " ++
+        "strategy?:\"one_for_all\"|\"rest_for_one\"} -> {run:string, role:string, text}: " ++
+        "starts a code subagent." },
     .{ "subagent.fix", "subagent.fix{task?:string, accept?:string[], issue?:string, " ++
         "pr?:string, fix?:string, query?:table | query_skip?:string, name?:string, " ++
-        "model?:string, effort?:string, worktree?:boolean, lessons?:boolean, " ++
-        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
-        "metadata?:table, request?:integer, strategy?:string} -> " ++
-        "{run:string, role:string, text}: starts a fix subagent." },
+        "model?:string, effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?:boolean, " ++
+        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
+        "policy?:table, metadata?:table, request?:integer, " ++
+        "strategy?:\"one_for_all\"|\"rest_for_one\"} -> {run:string, role:string, text}: " ++
+        "starts a fix subagent." },
     .{ "subagent.investigate", "subagent.investigate{task?:string, issue?:string, pr?:string, " ++
         "fix?:string, query?:table | query_skip?:string, name?:string, model?:string, " ++
-        "effort?:string, worktree?:boolean, lessons?:boolean, step?:integer, " ++
-        "plan?:integer, brief?:string, group?:string, policy?:table, metadata?:table, " ++
-        "request?:integer, strategy?:string} -> {run:string, role:string, text}: starts an " ++
-        "investigate subagent." },
+        "effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?:boolean, lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer, strategy?:\"one_for_all\"|\"rest_for_one\"} -> " ++
+        "{run:string, role:string, text}: starts an investigate subagent." },
     .{ "subagent.design", "subagent.design{task:string, query?:table | query_skip?:string, " ++
-        "name?:string, model?:string, effort?:string, worktree?:boolean, " ++
-        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
-        "policy?:table, metadata?:table, request?:integer, strategy?:string} -> " ++
-        "{run:string, role:string, text}: starts a design subagent." },
-    .{ "subagent.docs", "subagent.docs{task:string, accept:string[], query?:table | " ++
-        "query_skip?:string, name?:string, model?:string, effort?:string, " ++
+        "name?:string, model?:string, effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", " ++
         "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
-        "group?:string, policy?:table, metadata?:table, request?:integer, strategy?:string} " ++
-        "-> {run:string, role:string, text}: starts a docs subagent." },
+        "group?:string, policy?:table, metadata?:table, request?:integer, " ++
+        "strategy?:\"one_for_all\"|\"rest_for_one\"} -> {run:string, role:string, text}: " ++
+        "starts a design subagent." },
+    .{ "subagent.docs", "subagent.docs{task:string, accept:string[], query?:table | " ++
+        "query_skip?:string, name?:string, model?:string, " ++
+        "effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?:boolean, lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer, strategy?:\"one_for_all\"|\"rest_for_one\"} -> " ++
+        "{run:string, role:string, text}: starts a docs subagent." },
     .{ "subagent.review", "subagent.review{task:string, of?:string, pr?:string, " ++
         "issue?:string, fix?:string, query?:table | query_skip?:string, name?:string, " ++
-        "model?:string, effort?:string, worktree?:boolean, lessons?:boolean, " ++
-        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
-        "metadata?:table, request?:integer, strategy?:string} -> " ++
-        "{run:string, role:string, text}: starts a reviewer subagent for finished child `of` " ++
-        "(never self)." },
+        "model?:string, effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?:boolean, " ++
+        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
+        "policy?:table, metadata?:table, request?:integer, " ++
+        "strategy?:\"one_for_all\"|\"rest_for_one\"} -> {run:string, role:string, text}: " ++
+        "starts a reviewer subagent for finished child `of` (never self)." },
     .{ "subagent.eval", "subagent.eval{of:string, task?:string, goal?:string, " ++
         "accept?:string[], checks?:string[], query?:table | query_skip?:string, " ++
-        "name?:string, model?:string, effort?:string, worktree?:boolean, " ++
-        "lessons?:boolean, step?:integer, plan?:integer, brief?:string, group?:string, " ++
-        "policy?:table, metadata?:table, request?:integer, strategy?:string} -> " ++
-        "{run:string, role:string, text}: starts an evaluation reviewer for `of`." },
-    .{ "subagent.summarize", "subagent.summarize{of?:string, scope?:string, task?:string, " ++
-        "audience?:\"user\"|\"agent\", since?:cursor|ms, name?:string, model?:string, " ++
-        "effort?:string, lessons?:boolean, step?:integer, plan?:integer, " ++
-        "brief?:string, group?:string, policy?:table, metadata?:table, request?:integer, " ++
-        "strategy?:string} -> {run:string, role:string, text}: starts a read-only summarize " ++
-        "subagent." },
+        "name?:string, model?:string, effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", " ++
+        "worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, brief?:string, " ++
+        "group?:string, policy?:table, metadata?:table, request?:integer, " ++
+        "strategy?:\"one_for_all\"|\"rest_for_one\"} -> {run:string, role:string, text}: " ++
+        "starts an evaluation reviewer for `of`." },
+    .{ "subagent.summarize", "subagent.summarize{of?:string, scope?:\"session\"|\"project\", " ++
+        "task?:string, audience?:\"user\"|\"agent\", since?:cursor|ms, name?:string, " ++
+        "model?:string, effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer, strategy?:\"one_for_all\"|\"rest_for_one\"} -> " ++
+        "{run:string, role:string, text}: starts a read-only summarize subagent." },
     .{ "subagent.specialist", "subagent.specialist{name:string, task:string, " ++
         "specialist?:string, query?:table | query_skip?:string, model?:string, " ++
-        "effort?:string, worktree?:boolean, lessons?:boolean, " ++
+        "effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?:boolean, lessons?:boolean, " ++
         "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
-        "metadata?:table, request?:integer, strategy?:string} -> " ++
+        "metadata?:table, request?:integer, strategy?:\"one_for_all\"|\"rest_for_one\"} -> " ++
         "{run:string, role:string, text}: starts a named specialist subagent." },
     .{ "subagent.orchestrator", "subagent.orchestrator{task?:string, goal?:string, " ++
         "accept?:string[], query?:table | query_skip?:string, name?:string, model?:string, " ++
-        "effort?:string, worktree?:boolean, lessons?:boolean, step?:integer, plan?:integer, " ++
-        "brief?:string, group?:string, policy?:table, metadata?:table, request?:integer, " ++
-        "strategy?:string} -> {run:string, role:string, text}: starts an orchestrator run." },
-    .{ "subagent.list", "subagent.list{ids?:string[], state?:string, match?:string, " ++
-        "plan?:integer, step?:integer, merged?:boolean, has_worktree?:boolean, " ++
-        "has_branch?:boolean, older_than?:string, tree?:boolean, orphans?:boolean, " ++
-        "leftovers?:boolean, offset?:integer, limit?:integer} -> 2 values: rows, text: " ++
-        "lists subagents." },
+        "effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?:boolean, lessons?:boolean, " ++
+        "step?:integer, plan?:integer, brief?:string, group?:string, policy?:table, " ++
+        "metadata?:table, request?:integer, strategy?:\"one_for_all\"|\"rest_for_one\"} -> " ++
+        "{run:string, role:string, text}: starts an orchestrator run." },
+    .{ "subagent.list", "subagent.list{ids?:string[], " ++
+        "state?:\"queued\"|\"running\"|\"sleeping\"|\"done\"|\"failed\"|\"cancelled\"|\"died\"|" ++
+        "\"live\"|\"ended\", match?:string, plan?:integer, step?:integer, merged?:boolean, " ++
+        "has_worktree?:boolean, has_branch?:boolean, older_than?:string, tree?:boolean, " ++
+        "orphans?:boolean, leftovers?:boolean, offset?:integer, limit?:integer} -> 2 values: " ++
+        "rows, text: lists subagents." },
     .{ "subagent.msg", "subagent.msg{to?:string (default: your parent), text:string, " ++
         "call?:boolean, reply?:integer, urgent?:boolean} -> {resumed?:string, text}: " ++
         "alias for msg{}; to an ended child resumes it with text." },
@@ -152,10 +159,10 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "`id` is omitted or `activity=true` (optional `id`, `minutes`); " ++
         "`brief=true` returns the run's brief/task and later messages (requires `id`)." },
     .{ "subagent.handoff", "subagent.handoff{id?:string, name?:string, model?:string, " ++
-        "effort?:string, limit?:integer, give?:string, restart?:boolean|string, " ++
-        "text?:string} -> {run, text} | {text}: read form (only `id`) returns the " ++
-        "deterministic handoff packet; write forms rename or apply model/effort, tree slot " ++
-        "limit (main only), give, or restart/resume." },
+        "effort?:\"low\"|\"medium\"|\"high\"|\"xhigh\", limit?:integer, give?:string, " ++
+        "restart?:boolean|string, text?:string} -> {run, text} | {text}: read form (only `id`) " ++
+        "returns the deterministic handoff packet; write forms rename or apply model/effort, " ++
+        "tree slot limit (main only), give, or restart/resume." },
     .{ "subagent.cleanup", "subagent.cleanup{ids?:string[] | filters?:table, dry?:boolean, " ++
         "expect?:integer, discard?:boolean} -> {runs, text}: routes to worktree housekeeping; " ++
         "dry=true lists without deleting; expect=N mismatch deletes nothing and reports the " ++
@@ -617,29 +624,33 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "top-level or per item) when lines come from fresh check/compiler/lint/diff output " ++
         "(uses current disk lines, no remap). After an edit/check without re-reading, only " ++
         "lines before earlier edits keep original numbers. edit{path:string, " ++
-        "lines:{a,b}, replace:string, seen?:boolean|string, dry?:boolean} | edit{path:string, " ++
-        "line:integer, last?:integer, before|after|replace:string, seen?:boolean|string, " ++
+        "lines:{a,b}, replace:string, seen?:boolean|\"lint\", dry?:boolean} | edit{path:string, " ++
+        "line:integer, last?:integer, before|after|replace:string, seen?:boolean|\"lint\", " ++
         "dry?:boolean} | edit{path:string, edits:{{lines:{a,b}, replace:string, " ++
-        "seen?:boolean|string} | {line:integer, before|after|replace:string, " ++
-        "seen?:boolean|string}, ...}, seen?:boolean|string, dry?:boolean} | " ++
-        "edit{glob|paths|qid, find:string, with:string, mode?:string, regex?:boolean, " ++
-        "kinds?:string[], expect?:integer, dry?:boolean} | edit{glob|paths|qid, " ++
-        "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, mode?:string, " ++
-        "expect?:integer, dry?:boolean} -> {ok, files_changed, edits_applied, changed_paths, " ++
+        "seen?:boolean|\"lint\"} | {line:integer, before|after|replace:string, " ++
+        "seen?:boolean|\"lint\"}, ...}, seen?:boolean|\"lint\", dry?:boolean} | " ++
+        "edit{glob|paths|qid, find:string, with:string, mode?:\"replace\"|\"steps\", " ++
+        "regex?:boolean, kinds?:string[], expect?:integer, dry?:boolean} | edit{glob|paths|qid, " ++
+        "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, " ++
+        "mode?:\"replace\"|\"steps\", expect?:integer, dry?:boolean} -> " ++
         "mode, text}. Atomic per call; positional edits use inclusive line numbers from read{}." },
     .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
-        "ext?:string, regex?:boolean, literal?:boolean, case?:string, count?:boolean, " ++
-        "depth?:integer, limit?:integer, max?:integer, context?:integer, expand?:string, " ++
-        "body?:boolean} -> {rows, paths, groups?, qid, mode, total, truncated, text} " ++
-        "(text only when context, expand, or body is set). Omit pattern to list files. " ++
-        "Pipes via r.qid into read{paths=r.qid} and edit{paths=r.qid, find=..., with=...}." },
-    .{ "http", "http{url:string, method?:string, headers?:table, query?:table, body?:string, " ++
-        "json?:any, body_kind?:string, auth?:table, credentials?:table, " ++
+        "ext?:string, regex?:boolean, literal?:boolean, case?:\"sensitive\"|\"insensitive\"|" ++
+        "\"smart\", count?:boolean, depth?:integer, limit?:integer, max?:integer, " ++
+        "context?:integer, expand?:\"none\"|\"definition\", body?:boolean} -> {rows, paths, " ++
+        "groups?, qid, mode, total, truncated, text} (text only when context, expand, or body " ++
+        "is set). Omit pattern to list files. Pipes via r.qid into read{paths=r.qid} and " ++
+        "edit{paths=r.qid, find=..., with=...}." },
+    .{ "http", "http{url:string, " ++
+        "method?:\"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"|\"HEAD\", " ++
+        "headers?:table, query?:table, body?:string, json?:any, " ++
+        "body_kind?:\"none\"|\"text\"|\"json\"|\"form\", auth?:table, credentials?:table, " ++
         "credential_bindings?:table, timeout_ms?:integer (30000, max 120000), " ++
         "max_response_bytes?:integer (262144, max 4194304)} -> " ++
         "{ok, status, headers, body, json?, truncated, redacted, text}: vault-backed HTTPS " ++
         "with response redaction and r.json auto-parse (when untruncated JSON)." },
-    .{ "help", "help(query?:string, opts?:{kind?:string, limit?:integer}) | " ++
+    .{ "help", "help(query?:string, " ++
+        "opts?:{kind?:\"builtin\"|\"mcp\"|\"plugin\", limit?:integer}) | " ++
         "help{load:string|string[], full?:boolean} | help{drop:string|string[]|\"all\"} | " ++
         "help{topics:true} -> string: fuzzy capability search and on-demand topic cards " ++
         "(http, db, mcp, workflow, subagent, git, expect, lessons, data, waits)." },
@@ -649,25 +660,31 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "result: patches a failed kept script and runs it on; writes that already ran are " ++
         "not run again." },
     .{ "backlog", "backlog{add?:string, kind?:\"task\"|\"question\", id?:integer, " ++
-        "done?:string, blocked?:string, state?:string, answer?:string} -> {id, state, text}: " ++
-        "adds or updates a session backlog item (bare call auto-outputs receipt)." },
+        "done?:string, blocked?:string, state?:string (user-only), answer?:string (user-only)} " ++
+        "-> {id, state, text}: adds or updates a session backlog item (bare call auto-outputs " ++
+        "receipt)." },
     .{ "branch", "branch{run:string, disposition:\"held_for_user\"|\"rejected\"|" ++
         "\"superseded\", reason:string} | branch{prune:true, run?:string, runs?:string[], " ++
         "confirm?:boolean} -> {..., text}: records branch disposition or prunes branches." },
-    .{ "request", "request{text?:string, kind?:string, id?:integer, state?:string, " ++
-        "run?:string, rank?:integer, done?:string, blocked?:string, decision?:string} -> " ++
-        "{id, kind, state, text, run, rank, session, decision}: creates or updates a backlog " ++
-        "request." },
-    .{ "commitment", "commitment{add?:string, kind?:string, source?:table, parts?:table[], " ++
-        "run?:string, id?:integer, part?:integer, state?:string, branch?:string, " ++
-        "commit?:string, gate?:string, test?:string, reason?:string, check?:boolean, " ++
-        "file?:string} -> {..., text}: tracks commitments and completion gates." },
+    .{ "request", "request{text?:string, " ++
+        "kind?:\"request\"|\"constraint\"|\"question\"|\"task\", " ++
+        "id?:integer, state?:\"open\"|\"approved\"|\"rejected\"|\"done\"|\"blocked\"|" ++
+        "\"queued\"|\"in_lane\"|\"dropped\", run?:string, rank?:integer, done?:string, " ++
+        "blocked?:string, decision?:string} -> {id, kind, state, text, run, rank, session, " ++
+        "decision}: creates or updates a backlog request (kind=\"said\" is host-only)." },
+    .{ "commitment", "commitment{add?:string, kind?:\"feature\"|\"fix\"|\"bench\"|\"tuning\"|" ++
+        "\"text\"|\"cleanup\", source?:table, parts?:table[], run?:string, id?:integer, " ++
+        "part?:integer, state?:\"open\"|\"owned\"|\"in_lane\"|\"merged\"|\"verified\"|" ++
+        "\"dropped\", branch?:string, commit?:string, gate?:string, test?:string, " ++
+        "reason?:string, check?:boolean, file?:string} -> {..., text}: tracks commitments and " ++
+        "completion gates." },
     .{ "plan", "plan{title?:string, summary?:string, steps?:(string|table)[], step?:integer, " ++
         "state?:\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", brief?:string, " ++
-        "accept?:string[], checks?:table[], notes?:string, action?:\"show\"|\"list\"|\"drop\"|" ++
-        "\"decide\", plan?:integer (id= is plan=)} -> {plan?, id?, text}: creates or updates a " ++
-        "live session plan (local pl = plan{...}; plan{id=pl.id, step=1, state=\"active\"}) " ++
-        "(in planner.db and re-injected across folds; bare call auto-outputs " ++
+        "accept?:string[], checks?:table[], notes?:string, " ++
+        "action?:\"create\"|\"step\"|\"entry\"|\"decide\"|\"show\"|\"list\"|\"drop\"|" ++
+        "\"continuation\", plan?:integer (id= is plan=)} -> {plan?, id?, text}: creates or " ++
+        "updates a live session plan (local pl = plan{...}; plan{id=pl.id, step=1, " ++
+        "state=\"active\"}) (in planner.db and re-injected across folds; bare call auto-outputs " ++
         "receipt). steps: " ++ prompts.PLAN_STEP_FORM },
     .{ "ask_user", "ask_user{questions={{question, options?|kind?}} " ++
         "(1-8 items; optional header, context, multi, allow_other, recommendation, min, " ++
@@ -930,8 +947,16 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
             },
             .required = &.{},
             .types = &.{
-                "string",  "string", "integer", "string", "string",
-                "integer", "string", "string",  "string",
+                "string",
+                "\"request\"|\"constraint\"|\"question\"|\"task\"",
+                "integer",
+                "\"open\"|\"approved\"|\"rejected\"|\"done\"|\"blocked\"|" ++
+                    "\"queued\"|\"in_lane\"|\"dropped\"",
+                "string",
+                "integer",
+                "string",
+                "string",
+                "string",
             },
         },
     } } },

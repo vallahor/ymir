@@ -128,8 +128,9 @@ pub fn card(topic: Topic) Card {
             .summary = "Vault-backed HTTPS client with redaction, r.json auto-parse, and caps.",
             .body =
             \\Signature:
-            \\  http{url, method?="GET", headers?, query?, body?, json?, body_kind?,
-            \\       credentials?|auth?, timeout_ms?=30000, max_response_bytes?=262144}
+            \\  http{url, method?="GET"|"POST"|"PUT"|"PATCH"|"DELETE"|"HEAD", headers?, query?,
+            \\       body?, json?, body_kind?="none"|"text"|"json"|"form", credentials?|auth?,
+            \\       timeout_ms?=30000, max_response_bytes?=262144}
             \\  Shorthands: http("https://..."), http.get|post|put|patch|delete|head("url", opts?)
             \\Returns: {ok, status, headers, body, json?, truncated, redacted, text}
             \\Limits & defaults:
@@ -232,16 +233,18 @@ pub fn card(topic: Topic) Card {
             .body = "Signature:\n" ++
                 "  subagent.code|fix|investigate|design|docs{task, accept={...}, " ++
                 "query|query_skip,\n" ++
-                "    name?, model?, effort?, worktree?, request?}\n" ++
-                "  subagent.orchestrator{task|goal, accept?, query|query_skip, name?, model?, " ++
-                "effort?}\n" ++
+                "    name?, model?, effort?=\"low\"|\"medium\"|\"high\"|\"xhigh\", worktree?, " ++
+                "request?, strategy?=\"one_for_all\"|\"rest_for_one\"}\n" ++
+                "  subagent.orchestrator{task|goal, accept?, query|query_skip, name?, model?,\n" ++
+                "    effort?=\"low\"|\"medium\"|\"high\"|\"xhigh\"}\n" ++
                 "  subagent.fix{issue=\"#42\"|pr=\"#88\", task?, accept?}\n" ++
                 "  subagent.review{of=\"<run_id>\", task?}\n" ++
                 "  subagent.eval{of=\"<run_id>\", task?, accept?}\n" ++
                 "  subagent.handoff{id} (restart=true, text=\"...\" for continuation/rework)\n" ++
                 "  subagent.cleanup{ids?|filters?, dry?, expect?, discard?}\n" ++
-                "  Manage: subagent.list{}, .status{id?}, .wait{ids}, .msg{to, text}, " ++
-                ".cancel{id}\n" ++
+                "  Manage: subagent.list{state?=\"queued\"|\"running\"|\"sleeping\"|\"done\"|" ++
+                "\"failed\"|\"cancelled\"|\"died\"|\"live\"|\"ended\"},\n" ++
+                "    .status{id?}, .wait{ids}, .msg{to, text}, .cancel{id}\n" ++
                 "Returns: {run, role, text}\n" ++
                 prompts.HIERARCHY ++
                 "Rules:\n" ++
@@ -311,8 +314,10 @@ pub fn card(topic: Topic) Card {
             .body =
             \\Signature:
             \\  lessons{about?, file?, symbol?, since?, topic?, limit?=5, id?, full?, items?=false}
-            \\  backlog{add?, kind?="task"|"question", id?, done?, blocked?, state?, answer?}
-            \\  request{text?, kind?, id?, state?, run?, rank?, done?, blocked?, decision?}
+            \\  backlog{add?, kind?="task"|"question", id?, done?, blocked?}
+            \\  request{text?, kind?="request"|"constraint"|"question"|"task", id?,
+            \\    state?="open"|"approved"|"rejected"|"done"|"blocked"|"queued"|"in_lane"|"dropped",
+            \\    run?, rank?, done?, blocked?, decision?}
             \\Limits & defaults:
             \\  - lessons limit: default 5, max 20; pass id=N, full=true for the full file.
             \\  - Check recorded decisions before picking defaults, backends, or wording.

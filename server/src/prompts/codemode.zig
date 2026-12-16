@@ -428,11 +428,11 @@ const LUA_LINE =
 /// The rules that both cores end with: discovery first, the result of a handled failure, and
 /// the forms that models got wrong most.
 const NOTES_LINE =
-    "\nStrict API -- discover, never guess: every built-in accepts only its documented args " ++
-    "and returns only its documented fields (unknown args/fields throw). Before using any " ++
-    "unlisted option, table, column, or complex recipe, call signature(\"name\"), " ++
+    "\nStrict API -- discover, never guess: every built-in accepts only its documented args, " ++
+    "closed enum values (`a|b|c` sets are finite -- never invent aliases or other words), and " ++
+    "documented return fields (unknown args/values/fields throw). Before using any unlisted " ++
+    "option, enum value, table, column, or complex recipe, call signature(\"name\"), " ++
     "contract(\"name\"), help{load=\"<topic>\"}, query{db=..., schema=true}, or grep{}.\n" ++
-    "Forms: run/check/tests default to expect=\"ok\" (stops before the next effect if " ++
     "ok=false was not checked via r.ok/r.exit/r.tail; pass expect=\"any\" to run " ++
     "independent checks in one script; more: help{load=\"expect\"}); re.match(s, pat) -> " ++
     "match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, new); " ++
@@ -448,8 +448,9 @@ const CORE_QUERY =
     "full=true)\n" ++
     "  query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
     "schema=true|sql=...} (schema=true also works with from=\"<entity>\"); " ++
-    "transcript{id?=\"session\", last?, grep?, role?, tool?} reads session/run messages " ++
-    "(items have n, role, tool, is_error, text; there is no SQL table named transcript)\n";
+    "transcript{id?=\"session\", last?, grep?, role?=\"user\"|\"assistant\"|\"toolResult\", " ++
+    "tool?} reads session/run messages (items have n, role, tool, is_error, text; there is no " ++
+    "SQL table named transcript)\n";
 /// The 3 waits and the run management calls, for the roles that delegate.
 const WAIT_FORMS =
     "Waits (strict; card: help{load=\"waits\"}): wait{mail=true, seconds?} -> str|nil,why " ++
@@ -545,10 +546,10 @@ pub const DIRECT_CORE_EDIT =
     "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"} -> {ok,exit,text,tail,ms} | " ++
-    "run{job=J, wait?, kill?} -> {state,exit?,tail,text} (ONLY builds, tests, project " ++
-    "scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/" ++
-    "sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
+    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
+    "{ok,exit,text,tail,ms} | run{job=J, wait?, kill?} -> {state,exit?,tail,text} (ONLY builds, " ++
+    "tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/" ++
+    "sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE;
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
@@ -563,10 +564,10 @@ pub const DIRECT_CORE_RO =
     "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"} -> {ok,exit,text,tail,ms} | " ++
-    "run{job=J, wait?, kill?} -> {state,exit?,tail,text} (ONLY builds, tests, project " ++
-    "scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/" ++
-    "sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
+    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"|\"fail\"} -> " ++
+    "{ok,exit,text,tail,ms} | run{job=J, wait?, kill?} -> {state,exit?,tail,text} (ONLY builds, " ++
+    "tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/" ++
+    "sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE ++
     "\nRead-only role: edits, writes and git writes are refused, also through a shell, io or " ++
     "os; report the change that is needed.";
@@ -593,12 +594,15 @@ pub const DIRECT_DELEGATE_MAIN =
     "Do not duplicate child work; review delegated code diffs before merging " ++
     "(subagent.review{of=<run_id>}; a lane workflow reviews its own diff). " ++
     "Deterministic continuation/rework: subagent.handoff{id=\"<run>\"}.\n" ++
-    "Checklist (survives folds): plan{title, steps} / plan{step=N, state=\"done\"}. " ++
-    "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}.\n" ++
+    "Checklist (survives folds): plan{title, steps} / " ++
+    "plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}. " ++
+    "Ask user: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
+    "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}}.\n" ++
     "Never poll children (completions arrive as pushed mail); msg{to, text}; wait{mail=true}.\n" ++
     WAIT_FORMS;
 pub const DIRECT_MAIN_RESTRICTED =
-    "\nCoordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}}}}; " ++
+    "\nCoordination: ask_user{questions={{question=\"...\", options={\"A\",\"B\"}, " ++
+    "kind?=\"choice\"|\"confirm\"|\"number\"|\"rank\"|\"text\"}}}; " ++
     "wait{mail=true}.";
 
 pub const DIRECT_DELEGATE_ORCHESTRATOR =

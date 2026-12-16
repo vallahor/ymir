@@ -599,7 +599,27 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "help(\"topic\")") != null);
         try testing.expect(std.mem.find(u8, desc, "signature(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "[=tag[") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "closed enum values (`a|b|c` sets are finite",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "role?=\"user\"|\"assistant\"|\"toolResult\"",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "expect?=\"ok\"|\"any\"|\"fail\"",
+        ) != null);
     }
+    try testing.expect(std.mem.find(
+        u8,
+        direct_main,
+        "plan{step=N, state=\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\"}",
+    ) != null);
     for ([_][]const u8{ direct_main, direct_sub, direct_orch }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "git{\"add\",\"-A\"}") != null);
         try testing.expect(std.mem.find(u8, desc, "git{\"mv\",a,b}; git{\"rm\",p}") != null);
