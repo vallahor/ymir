@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::types::{
     ApprovalDecision, DeltaField, Event, EventType, Item, ItemDeltaData, ItemKind, ItemStatus,
-    PlanStepState, Request, RequestData, RequestKind, RequestResolvedData, SessionStatus,
-    SessionUpdatedData, Snapshot, ToolCallData, Turn, TurnCompletedData, TurnStatus,
+    PlanStepState, Presentation, Request, RequestData, RequestKind, RequestResolvedData,
+    SessionStatus, SessionUpdatedData, Snapshot, ToolCallData, Turn, TurnCompletedData, TurnStatus,
 };
 
 /// What one event did to the timeline.
@@ -141,22 +141,29 @@ pub struct RequestDetail {
     pub options: Vec<String>,
     /// The `default` of an input, as text.
     pub default_text: String,
+    /// The decisions the host offers for an approval.
     pub decisions: Vec<ApprovalDecision>,
+    /// The host answers the request itself after this many milliseconds; 0: never.
+    pub timeout_ms: i64,
     pub answer: Answer,
 }
 
 impl RequestDetail {
-    /// The decision Approve sends: the first of once, session and project the host offers (once
-    /// when it names none).
-    pub fn approve_decision(&self) -> ApprovalDecision {
+    /// Whether the host offers `decision`.
+    pub fn offers(&self, decision: ApprovalDecision) -> bool {
+        self.decisions.contains(&decision)
+    }
+
+    /// The decision Approve sends: the first of once, session and project the host offers;
+    /// `None` when it offers none of them.
+    pub fn approve_decision(&self) -> Option<ApprovalDecision> {
         [
             ApprovalDecision::Once,
             ApprovalDecision::Session,
             ApprovalDecision::Project,
         ]
         .into_iter()
-        .find(|d| self.decisions.contains(d))
-        .unwrap_or(ApprovalDecision::Once)
+        .find(|&decision| self.offers(decision))
     }
 }
 
@@ -254,12 +261,7 @@ impl Row {
                 Value::Null => String::new(),
                 ref args => serde_json::to_string_pretty(args).unwrap_or_default(),
             };
-            let patch = data
-                .result
-                .get("patch")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let patch = tool_patch(&data);
             row.detail = Detail::Tool(ToolDetail {
                 input,
                 error: data.error,
@@ -386,6 +388,9 @@ impl Timeline {
         }
         for item in snapshot.items {
             timeline.put_item(item);
+        }
+        for request in snapshot.requests {
+            timeline.put_request(request);
         }
         *self = timeline;
     }
@@ -559,6 +564,7 @@ impl Timeline {
                 options: request.options,
                 default_text,
                 decisions: request.available_decisions,
+                timeout_ms: request.timeout_ms.unwrap_or_default(),
                 answer,
             }),
         });
@@ -600,6 +606,24 @@ impl Timeline {
 
 fn decode<T: DeserializeOwned>(data: &Value) -> Option<T> {
     serde_json::from_value(data.clone()).ok()
+}
+
+/// The unified patch of a tool call, as `ui/client/timeline.zig` reads it: the `result.patch` of
+/// a call the host presents as a patch, or with no presentation, of a write or an edit; "" for
+/// another call.
+fn tool_patch(data: &ToolCallData) -> String {
+    let shows_patch = match data.presentation {
+        Some(presentation) => matches!(presentation, Presentation::Patch | Presentation::PatchCut),
+        None => matches!(data.tool.as_str(), "edit" | "write"),
+    };
+    if !shows_patch {
+        return String::new();
+    }
+    data.result
+        .get("patch")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -651,6 +675,7 @@ mod tests {
                     "he",
                 ),
             ],
+            requests: Vec::new(),
         });
         assert_eq!(timeline.rows().len(), 2);
         assert_eq!(timeline.rows()[1].text, "he");
@@ -815,6 +840,93 @@ mod tests {
         assert_eq!(detail.plan, None);
     }
 
+    fn patch_of(timeline: &Timeline, id: &str) -> String {
+        match &timeline.row(id).unwrap().detail {
+            Detail::Tool(detail) => detail.patch.clone(),
+            _ => panic!("a tool row"),
+        }
+    }
+
+    #[test]
+    fn only_an_edit_a_write_or_a_patch_presentation_gives_a_patch() {
+        let mut timeline = Timeline::new("s1");
+        let done = ItemStatus::Completed;
+        let calls = [
+            (
+                "c1",
+                "write",
+                None,
+                json!({ "patch": "@@ -0,0 +1 @@\n+x\n" }),
+            ),
+            ("c2", "edit", None, json!({ "path": "a" })),
+            ("c3", "bash", None, json!({ "patch": "+x\n" })),
+            ("c4", "lua", Some("patch"), json!({ "patch": "+y\n" })),
+            ("c5", "edit", Some("stdout"), json!({ "patch": "+z\n" })),
+        ];
+        for (seq, (id, tool, presentation, result)) in (1..).zip(calls) {
+            let mut call = crate::fixtures::tool_call(id, "t1", done, tool, json!({}), "", result);
+            if let Some(presentation) = presentation {
+                call.data["x-ymir/presentation"] = json!(presentation);
+            }
+            timeline.apply(&event(
+                Some(seq),
+                "s1",
+                EventType::ItemCompleted,
+                json!(call),
+            ));
+        }
+        assert_eq!(patch_of(&timeline, "c1"), "@@ -0,0 +1 @@\n+x\n");
+        assert_eq!(patch_of(&timeline, "c2"), "");
+        assert_eq!(patch_of(&timeline, "c3"), "");
+        assert_eq!(patch_of(&timeline, "c4"), "+y\n");
+        assert_eq!(patch_of(&timeline, "c5"), "");
+    }
+
+    #[test]
+    fn a_snapshot_opens_its_requests_after_a_subscribe_and_a_resync() {
+        let mut approval =
+            crate::fixtures::request("q1", "s1", RequestKind::Command, "rm -rf x", &[]);
+        approval.timeout_ms = Some(15_000);
+        let snapshot = Snapshot {
+            snapshot_seq: 4,
+            session: session("s1", "One", SessionStatus::Running),
+            turn: None,
+            items: Vec::new(),
+            requests: vec![approval],
+        };
+        let mut timeline = Timeline::new("s1");
+        for _ in 0..2 {
+            timeline.load(snapshot.clone());
+            assert_eq!(timeline.rows().len(), 1);
+            let row = timeline.row("q1").unwrap();
+            assert_eq!(row.status, ItemStatus::Running);
+            let Detail::Request(detail) = &row.detail else {
+                panic!("a request row")
+            };
+            assert_eq!(detail.answer, Answer::Open);
+            assert_eq!(detail.timeout_ms, 15_000);
+        }
+    }
+
+    #[test]
+    fn approve_and_deny_are_only_the_offered_decisions() {
+        let mut timeline = Timeline::new("s1");
+        let mut request = crate::fixtures::request("q1", "s1", RequestKind::Tool, "Run", &[]);
+        request.available_decisions = vec![ApprovalDecision::Session];
+        timeline.open_request(request.clone());
+        let Detail::Request(detail) = &timeline.row("q1").unwrap().detail else {
+            panic!("a request row")
+        };
+        assert_eq!(detail.approve_decision(), Some(ApprovalDecision::Session));
+        assert!(!detail.offers(ApprovalDecision::Deny));
+        request.available_decisions = Vec::new();
+        timeline.open_request(request);
+        let Detail::Request(detail) = &timeline.row("q1").unwrap().detail else {
+            panic!("a request row")
+        };
+        assert_eq!(detail.approve_decision(), None);
+        assert_eq!(detail.timeout_ms, 0);
+    }
     #[test]
     fn a_tool_call_with_an_error_or_a_failure_shows_error() {
         let mut timeline = Timeline::new("s1");
@@ -858,7 +970,8 @@ mod tests {
             panic!("a request row")
         };
         assert_eq!(detail.answer, Answer::Open);
-        assert_eq!(detail.approve_decision(), ApprovalDecision::Once);
+        assert_eq!(detail.approve_decision(), Some(ApprovalDecision::Once));
+        assert!(detail.offers(ApprovalDecision::Deny));
         let resolved = json!({ "request": "q1", "decision": "deny" });
         let resolve = event(Some(2), "s1", EventType::RequestResolved, resolved);
         assert_eq!(timeline.apply(&resolve), Change::Applied);

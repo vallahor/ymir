@@ -309,6 +309,9 @@ pub struct Snapshot {
     pub turn: Option<Turn>,
     #[serde(default)]
     pub items: Vec<Item>,
+    /// The open requests of the session.
+    #[serde(default)]
+    pub requests: Vec<Request>,
 }
 
 /// The result of `session/subscribe`.
@@ -472,6 +475,13 @@ pub struct Request {
     pub default: Value,
     #[serde(default)]
     pub available_decisions: Vec<ApprovalDecision>,
+    /// The host answers the request itself after this many milliseconds.
+    #[serde(
+        rename = "x-ymir/timeout_ms",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout_ms: Option<i64>,
 }
 
 /// The data of `request.resolved`: `decision` is an approval decision name or a dialog's
@@ -499,9 +509,29 @@ pub struct RespondParams {
     pub decision: Value,
 }
 
+wire_enum!(
+    /// How the host presents the result of a tool call.
+    Presentation {
+        Source = "source",
+        SourceUnknown = "source_unknown",
+        SourceCut = "source_cut",
+        Patch = "patch",
+        PatchCut = "patch_cut",
+        Stdout = "stdout",
+        StdoutAnsi = "stdout_ansi",
+        Failed = "failed",
+    }
+);
+
 /// The `data` of a `tool_call` item, as far as the timeline shows it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallData {
+    #[serde(
+        rename = "x-ymir/presentation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub presentation: Option<Presentation>,
     #[serde(default)]
     pub tool: String,
     #[serde(default)]
@@ -546,6 +576,7 @@ mod tests {
         round_trip(RequestKind::ALL, RequestKind::as_str);
         round_trip(ApprovalDecision::ALL, ApprovalDecision::as_str);
         round_trip(PlanStepState::ALL, PlanStepState::as_str);
+        round_trip(Presentation::ALL, Presentation::as_str);
         assert_eq!(ItemKind::Custom.as_str(), "x-ymir/custom");
         assert_eq!(Method::ProjectSessions.as_str(), "project/sessions");
     }

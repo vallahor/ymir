@@ -21,29 +21,33 @@ pub(super) fn card<T: Transport + 'static>(row_: &Row, detail: &RequestDetail, k
         Some(answer) => answer,
         None => {
             card = card.accent(k.c.warning.icon);
-            let approve = Reply::Approval(detail.approve_decision());
-            let deny = Reply::Approval(ApprovalDecision::Deny);
+            let approve = detail.approve_decision().map(|decision| {
+                reply_button::<T>(
+                    &row_.id,
+                    format!("approve-{}", row_.id),
+                    "Approve",
+                    ButtonVariant::Contrast,
+                    Reply::Approval(decision),
+                    k,
+                )
+            });
+            let deny = detail.offers(ApprovalDecision::Deny).then(|| {
+                reply_button::<T>(
+                    &row_.id,
+                    format!("deny-{}", row_.id),
+                    "Deny",
+                    ButtonVariant::Danger,
+                    Reply::Approval(ApprovalDecision::Deny),
+                    k,
+                )
+            });
             row()
                 .key("actions")
                 .role("group")
                 .label("Answer")
                 .gap(8.0)
-                .child(reply_button::<T>(
-                    &row_.id,
-                    format!("approve-{}", row_.id),
-                    "Approve",
-                    ButtonVariant::Contrast,
-                    approve,
-                    k,
-                ))
-                .child(reply_button::<T>(
-                    &row_.id,
-                    format!("deny-{}", row_.id),
-                    "Deny",
-                    ButtonVariant::Danger,
-                    deny,
-                    k,
-                ))
+                .children(approve)
+                .children(deny)
         }
     };
     card.child(body).build(k)

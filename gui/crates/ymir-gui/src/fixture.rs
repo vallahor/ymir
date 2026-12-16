@@ -2,7 +2,6 @@
 //! calls, requests and plan of the card scenes.
 
 use serde_json::{Value, json};
-use ymir_wire::btw::BtwNote;
 use ymir_wire::fixtures::{item, request, session, tool_call};
 use ymir_wire::types::Request;
 use ymir_wire::{
@@ -77,6 +76,7 @@ fn turn_snapshot(turn_status: TurnStatus, items: Vec<Item>) -> Snapshot {
         session: session(SESSION, "Port the GUI to Rune", session_status),
         turn: Some(turn(turn_status)),
         items,
+        requests: Vec::new(),
     }
 }
 
@@ -215,14 +215,4 @@ pub fn plan_turn() -> Snapshot {
             step("p4", 3, "active"),
         ],
     )
-}
-
-/// A btw note asked beside the tools scene.
-pub fn btw_note() -> BtwNote {
-    BtwNote {
-        session: "b1".into(),
-        question: "Why a Vec and not a map?".into(),
-        answer: "The timeline shows rows **in order**; the index map finds a row by id.".into(),
-        streaming: false,
-    }
 }

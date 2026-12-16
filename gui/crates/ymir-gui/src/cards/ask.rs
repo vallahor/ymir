@@ -34,11 +34,11 @@ pub(super) fn card<T: Transport + 'static>(
         .role("group")
         .label("Answer")
         .gap(8.0)
-        .wrap();
+        .flex_wrap();
     match detail.kind {
         RequestKind::Select => {
-            for option in &detail.options {
-                let key = format!("option-{id}-{option}");
+            for (at, option) in detail.options.iter().enumerate() {
+                let key = format!("option-{id}-{at}");
                 let reply = Reply::Option(option.clone());
                 actions = actions.child(reply_button::<T>(
                     id,

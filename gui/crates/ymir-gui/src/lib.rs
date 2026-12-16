@@ -288,7 +288,6 @@ fn main_pane<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     pane.child(header)
         .child(hairline(c.border_base).key("header-rule").w_full())
         .child(rows)
-        .children(cards::side_note(s, k))
         .child(composer(s, k))
 }
 

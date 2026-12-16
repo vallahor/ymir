@@ -45,6 +45,8 @@ pub struct Client<T: Transport> {
     pending: HashMap<i64, Pending>,
     sessions: Sessions,
     timeline: Option<Timeline>,
+    /// The server requests of the sessions not shown, by session: a selection opens them.
+    held: HashMap<String, Vec<Request>>,
     /// The last error a reply or a send gave, for the status line.
     error: Option<String>,
     /// The link generation `initialize` was last sent on: one handshake per link.
@@ -64,6 +66,7 @@ impl<T: Transport> Client<T> {
             pending: HashMap::new(),
             sessions: Sessions::default(),
             timeline: None,
+            held: HashMap::new(),
             error: None,
             initialized: None,
             turn_accepted: false,
@@ -158,7 +161,11 @@ impl<T: Transport> Client<T> {
             };
             self.request_or_note(Method::SessionUnsubscribe, &params);
         }
-        self.timeline = Some(Timeline::new(session));
+        let mut timeline = Timeline::new(session);
+        for request in self.held.remove(session).unwrap_or_default() {
+            timeline.open_request(request);
+        }
+        self.timeline = Some(timeline);
         self.subscribe();
     }
 
@@ -198,6 +205,7 @@ impl<T: Transport> Client<T> {
     /// Answers the request `request` of the selected session with `reply` (`request/respond`)
     /// and marks it answered; a failed send is also kept in `error`.
     pub fn respond(&mut self, request: &str, reply: &Reply) -> Result<(), TransportError> {
+        self.error = None;
         let result = match self.selected() {
             Some(session) => {
                 let params = RespondParams {
@@ -271,18 +279,12 @@ impl<T: Transport> Client<T> {
             // A request is answered with `request/respond`, by its request id; the timeline of
             // its session shows it.
             Ok(Incoming::ServerRequest { params, .. }) => {
-                match (
-                    serde_json::from_value::<Request>(params),
-                    self.timeline.as_mut(),
-                ) {
-                    (Ok(request), Some(timeline)) => {
-                        timeline.open_request(request) == Change::Applied
-                    }
-                    (Err(error), _) => {
+                match serde_json::from_value::<Request>(params) {
+                    Ok(request) => self.open_request(request),
+                    Err(error) => {
                         self.error = Some(format!("server request: {error}"));
                         true
                     }
-                    (Ok(_), None) => false,
                 }
             }
             // The host's closing is followed by the end of the link.
@@ -290,6 +292,23 @@ impl<T: Transport> Client<T> {
             Err(error) => {
                 self.error = Some(error.to_string());
                 true
+            }
+        }
+    }
+
+    /// Opens `request` in the timeline of its session, or keeps it until its session is selected.
+    fn open_request(&mut self, request: Request) -> bool {
+        match self
+            .timeline
+            .as_mut()
+            .filter(|timeline| timeline.session() == request.session)
+        {
+            Some(timeline) => timeline.open_request(request) == Change::Applied,
+            None => {
+                let held = self.held.entry(request.session.clone()).or_default();
+                held.retain(|kept| kept.request != request.request);
+                held.push(request);
+                false
             }
         }
     }
@@ -477,6 +496,36 @@ mod tests {
         assert_eq!(client.error(), None);
     }
 
+    #[test]
+    fn a_request_of_a_session_not_shown_opens_when_it_is_selected() {
+        let mut client = connected();
+        let approval =
+            crate::fixtures::request("q1", "s2", crate::types::RequestKind::Command, "rm", &[]);
+        client.transport_mut().push_request(&approval);
+        assert!(!client.pump());
+        client.select("s1");
+        client.transport_mut().push_request(&approval);
+        while client.pump() {}
+        assert!(client.timeline().unwrap().row("q1").is_none());
+        client.select("s2");
+        assert!(client.timeline().unwrap().row("q1").is_some());
+        while client.pump() {}
+        // The snapshot of `s2` has the request too.
+        assert!(client.timeline().unwrap().row("q1").is_some());
+    }
+
+    #[test]
+    fn a_respond_clears_the_previous_error() {
+        let mut client = connected();
+        client.select("missing");
+        while client.pump() {}
+        assert!(client.error().is_some());
+        client.select("s1");
+        while client.pump() {}
+        let deny = Reply::Approval(crate::types::ApprovalDecision::Deny);
+        client.respond("q1", &deny).unwrap();
+        assert_eq!(client.error(), None);
+    }
     #[test]
     fn a_scripted_turn_streams_and_the_composer_requests_go_out() {
         let mut client = connected();

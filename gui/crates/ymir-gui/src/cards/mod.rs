@@ -1,10 +1,9 @@
-//! The cards of the timeline: tool calls, reasoning, approvals, asks, the plan and the btw note.
+//! The cards of the timeline: tool calls, reasoning, approvals, asks and the plan.
 //! Each card is keyed by the wire id of its item or request; a reply goes out as
 //! `request/respond` through the client.
 
 mod approval;
 mod ask;
-mod btw;
 mod plan;
 mod reasoning;
 pub mod scenes;
@@ -14,18 +13,15 @@ use std::collections::{HashMap, HashSet};
 
 use rune::{El, TextEdit, col, text};
 use rune_kit::{Button, ButtonVariant, Kit, Markdown};
-use ymir_wire::btw::BtwNote;
 use ymir_wire::{Answer, Detail, ItemKind, Reply, RequestDetail, Row, Transport};
 
 use crate::State;
 
-/// What the cards keep between frames: the open disclosures, the text answers being typed, and
-/// the btw note shown beside the timeline.
+/// What the cards keep between frames: the open disclosures and the text answers being typed.
 #[derive(Default)]
 pub struct CardState {
     expanded: HashSet<String>,
     answers: HashMap<String, TextEdit>,
-    pub btw: Option<BtwNote>,
 }
 
 impl CardState {
@@ -84,11 +80,6 @@ pub fn card<T: Transport + 'static>(s: &State<T>, row: &Row, k: &Kit) -> Option<
             .w_full()
             .child(body),
     )
-}
-
-/// The btw note beside the timeline, when there is one.
-pub fn side_note<T: Transport>(s: &State<T>, k: &Kit) -> Option<El> {
-    s.cards.btw.as_ref().map(|note| btw::card(note, k))
 }
 
 /// Answers request `id` with `reply`: `request/respond` to the host (a failed send shows in the

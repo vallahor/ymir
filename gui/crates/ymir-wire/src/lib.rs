@@ -5,7 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod btw;
 pub mod client;
 pub mod fake;
 pub mod fixtures;

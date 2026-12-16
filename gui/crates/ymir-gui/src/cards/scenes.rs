@@ -16,11 +16,10 @@ fn load<T: Transport>(s: &mut State<T>, snapshot: Snapshot, requests: Vec<Reques
     }
 }
 
-/// Tool calls in each status, the edit open on its diff, and a btw note.
+/// Tool calls in each status, and the edit open on its diff.
 pub fn tools<T: Transport>(s: &mut State<T>) {
     load(s, fixture::tools_turn(), Vec::new());
     s.cards.toggle("c2");
-    s.cards.btw = Some(fixture::btw_note());
 }
 
 /// A command waits for its approval.

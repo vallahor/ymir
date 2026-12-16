@@ -79,6 +79,7 @@ pub fn request(
         options: options.iter().map(|&o| o.to_owned()).collect(),
         default: Value::Null,
         available_decisions,
+        timeout_ms: None,
     }
 }
 

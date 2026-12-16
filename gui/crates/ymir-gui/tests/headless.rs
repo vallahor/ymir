@@ -10,7 +10,9 @@ use ymir_gui::{
     Appearance, SIZE, State, app_with, cards, fixture, scene_light, scene_sessions, theme,
 };
 use ymir_wire::fixtures::{event, item, tool_call};
-use ymir_wire::{Client, EventType, FakeHost, ItemKind, ItemStatus, Method};
+use ymir_wire::{
+    ApprovalDecision, Client, EventType, FakeHost, ItemKind, ItemStatus, Method, RequestKind,
+};
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -373,7 +375,7 @@ fn an_ask_answer_sends_the_reply() {
     for request in fixture::asks() {
         push_request(&mut rt, request);
     }
-    rt.click("option-q2-HashMap");
+    rt.click("option-q2-1");
     rt.frame(DT);
     rt.click("answer-q3");
     rt.frame(DT);
@@ -392,8 +394,55 @@ fn an_ask_answer_sends_the_reply() {
         ]
     );
     let tree = rt.accessibility_json();
-    assert!(by_key(&tree, "option-q2-Vec").is_none());
+    assert!(by_key(&tree, "option-q2-0").is_none());
     assert!(by_key(&tree, "send-q3").is_none());
+    assert_clean(&rt);
+}
+
+#[test]
+fn equal_options_have_their_own_keys() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    let same = ymir_wire::fixtures::request(
+        "q4",
+        fixture::SESSION,
+        RequestKind::Select,
+        "Pick",
+        &["Same", "Same"],
+    );
+    push_request(&mut rt, same);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "option-q4-0").is_some());
+    assert!(by_key(&tree, "option-q4-1").is_some());
+    assert_clean(&rt);
+}
+
+#[test]
+fn an_approval_offers_only_the_decisions_of_the_host() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    let mut deny_only = fixture::approval();
+    deny_only.available_decisions = vec![ApprovalDecision::Deny];
+    push_request(&mut rt, deny_only);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "approve-q1").is_none());
+    assert!(by_key(&tree, "deny-q1").is_some());
+    assert_clean(&rt);
+}
+
+#[test]
+fn an_open_approval_of_the_snapshot_shows_after_subscribe_and_resync() {
+    let mut rt = runtime(connected, |s| {
+        s.client.transport_mut().open_request(&fixture::approval());
+    });
+    connect_and_select(&mut rt);
+    assert!(by_key(&rt.accessibility_json(), "approve-q1").is_some());
+    push(&mut rt, 11, EventType::Resync, json!({ "last_seq": 11 }));
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::SessionSubscribe).len(), 2);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "approve-q1").is_some());
+    assert!(by_key(&tree, "deny-q1").is_some());
     assert_clean(&rt);
 }
 
