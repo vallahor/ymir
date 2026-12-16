@@ -5,19 +5,30 @@
 
 #![forbid(unsafe_code)]
 
+pub mod client;
 pub mod fake;
+pub mod fixtures;
 pub mod jsonrpc;
+pub mod sessions;
+pub mod socket;
+pub mod timeline;
 pub mod transport;
 pub mod types;
 
+pub use client::Client;
 pub use fake::FakeHost;
 pub use jsonrpc::{
     DecodeError, EncodeError, ErrorData, Incoming, MESSAGE_BYTES_MAX, PROTOCOL_VERSION, Request,
     RpcError, decode_line, decode_request, encode_error, encode_notification, encode_request,
     encode_result,
 };
-pub use transport::{FrameError, LineReader, Transport, TransportError};
+pub use sessions::Sessions;
+pub use socket::{SocketTransport, default_socket_path};
+pub use timeline::{Change, Row, Timeline};
+pub use transport::{
+    ConnectionState, FrameError, Inbound, LineReader, Transport, TransportError, Wake,
+};
 pub use types::{
-    Author, ErrorKind, Event, EventType, ItemDeltaData, ItemKind, ItemStatus, Method, ServerMethod,
-    Session, SessionStatus, TurnStatus,
+    Author, DeltaField, ErrorKind, Event, EventType, Item, ItemDeltaData, ItemKind, ItemStatus,
+    Method, ServerMethod, Session, SessionStatus, Snapshot, Turn, TurnStatus,
 };
