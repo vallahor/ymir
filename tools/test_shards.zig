@@ -49,21 +49,19 @@ const SERIAL_ONLY = std.StaticStringMap(void).initComptime(.{
 
 // Measured slow server cases (ms) so greedy load balancing spreads heavy tests across shards.
 const MEASURED_MS = std.StaticStringMap(u32).initComptime(.{
-    .{ "providers.golden.test.providers golden 3: a split at every offset and CRLF lines " ++
-        "give the same events", 19125 },
     .{ "agent.tree_print.test.tree print: a git of the print that runs past the git run time " ++
         "limit gives the same print", 11130 },
     .{ "codemode.codemode_test.test.codemode parity replay: read all large files", 6045 },
-    .{ "syntax.install_tools.test.syntax install tools: live sandbox: zig cc builds the " ++
-        "grammar in the writable folder and cannot write outside it", 5950 },
     .{ "harness.files_test.test.reference search: scope and failure contract", 5670 },
-    .{ "runner.session_catalog_test.test.test result reuse: Zig project", 4500 },
+    .{ "runner.session_catalog_test.test.test result reuse: Zig project", 4200 },
     .{ "plugin.lua_plugin.test.lua plugin: a provider request hook maps a request body of " ++
         "16 MiB", 3593 },
     .{ "codemode.helpers_test.test.codemode helpers: steps lane check runs check, fmt, " ++
         "filtered tests and stops on fail", 3000 },
     .{ "agent.tree_print.test.tree print: a wide last directory includes its last entry", 2573 },
     .{ "regex.pike.test.run's fast paths give the plain Pike VM's results", 2353 },
+    .{ "syntax.install_tools.test.syntax install tools: live sandbox: zig cc builds the " ++
+        "grammar in the writable folder and cannot write outside it", 2000 },
 });
 const OutputFormat = enum {
     tsv,

@@ -54,12 +54,13 @@ pub const SpawnOptions = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     /// Wire client configuration applied to the attached `Client`.
     client_config: client_module.Config = .{},
+    /// Optional writer-lock wait passed to `--lock-wait-ms` (null uses runner default).
+    lock_wait_ms: ?u32 = null,
     /// Maximum time to wait for `runner/ready` or `runner/failed`.
     ready_timeout_ms: u32 = DEFAULT_READY_TIMEOUT_MS,
     /// Maximum time to wait for graceful child exit on `close` before force-killing.
     close_timeout_ms: u32 = DEFAULT_CLOSE_TIMEOUT_MS,
 };
-
 pub const BusyInfo = struct {
     holder_pid: ?u32 = null,
     message_buf: [ERROR_MESSAGE_BYTES_MAX]u8 = undefined,
@@ -182,8 +183,8 @@ pub const EphemeralSession = struct {
         var server_buf: [std.fs.max_path_bytes]u8 = undefined;
         const server_path = options.server_path orelse
             try discover.server_next_to_self(io, &server_buf);
-
-        var argv_buf: [14][]const u8 = undefined;
+        var argv_buf: [16][]const u8 = undefined;
+        var lock_wait_buf: [16]u8 = undefined;
         var argc: usize = 0;
         argv_buf[argc] = server_path;
         argc += 1;
@@ -215,7 +216,12 @@ pub const EphemeralSession = struct {
             argv_buf[argc] = cwd_arg;
             argc += 1;
         }
-
+        if (options.lock_wait_ms) |wait_ms| {
+            argv_buf[argc] = "--lock-wait-ms";
+            argc += 1;
+            argv_buf[argc] = std.fmt.bufPrint(&lock_wait_buf, "{d}", .{wait_ms}) catch unreachable;
+            argc += 1;
+        }
         const child_cwd = options.cwd orelse options.root;
         var child = try std.process.spawn(io, .{
             .argv = argv_buf[0..argc],

@@ -274,7 +274,8 @@ test "ephemeral: zero-host live turn, WAL SessionObserver, busy contention, and 
         .backend = .fake,
         .state_dir = state_dir,
         .environ_map = &env_map,
-        .client_config = .{ .name = "ephemeral-test-2", .timeout_ms = 15_000 },
+        .lock_wait_ms = 200,
+        .client_config = .{ .name = "ephemeral-test-2", .timeout_ms = 5_000 },
     });
     switch (outcome2) {
         .ready => |*unexpected| {

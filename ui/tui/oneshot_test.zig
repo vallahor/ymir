@@ -788,9 +788,8 @@ test "oneshot: the command line" {
     );
 }
 
-const HOST_PROBE_POLLS_MAX: u32 = 200;
-const HOST_PROBE_STEP_MS: u32 = 25;
-
+const HOST_PROBE_POLLS_MAX: u32 = 500;
+const HOST_PROBE_STEP_MS: u32 = 10;
 fn probe_host_pid(gpa: std.mem.Allocator, io: std.Io, socket_path: []const u8) ?std.posix.pid_t {
     var client: Client = Client.init(gpa, io, .{
         .name = "probe",

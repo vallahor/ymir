@@ -173,6 +173,7 @@ const Args = struct {
     subagent: bool = false,
     session_db: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    lock_wait_ms: ?u32 = null,
 };
 
 /// The flags of the runner command line.
@@ -185,6 +186,7 @@ const Flag = enum {
     @"--backend",
     @"--cwd",
     @"--state",
+    @"--lock-wait-ms",
 };
 
 fn parse_args(args: []const []const u8) ?Args {
@@ -215,11 +217,14 @@ fn parse_args(args: []const []const u8) ?Args {
                 .invalid,
             .@"--cwd" => parsed.cwd = value,
             .@"--state" => parsed.state = value,
+            .@"--lock-wait-ms" => parsed.lock_wait_ms =
+                std.fmt.parseUnsigned(u32, value, 10) catch return null,
         }
     }
     if (parsed.subagent) {
         // A subagent's flags each need a value; the session runner's own flags are not its.
-        if (parsed.root != null or parsed.backend != .unspecified or parsed.state != null)
+        if (parsed.root != null or parsed.backend != .unspecified or parsed.state != null or
+            parsed.lock_wait_ms != null)
             return null;
         for ([_]?[]const u8{ parsed.session, parsed.cwd, parsed.session_db }) |value| {
             if (value == null or value.?.len == 0) return null;
@@ -1800,6 +1805,7 @@ pub fn run(
             break :state_db init.environ_map.get("YMIR_VAULT") orelse "";
         }),
         .approvals = gate.approval_server(),
+        .lock_wait_ms = parsed.lock_wait_ms orelse Runner.LOCK_WAIT_MS,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
