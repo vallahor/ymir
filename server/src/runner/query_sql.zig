@@ -211,11 +211,27 @@ pub fn entity_schema(arena: Allocator, from_name: []const u8) Allocator.Error!?[
         };
         return try std.mem.concat(arena, u8, &.{ head, SCHEMA_FILTER });
     }
-    // `imports` reads the graph table unless an AST key routes it (coordination.classify_entity).
-    const columns: []const []const u8 = if (std.meta.stringToEnum(
-        dep_graph.GraphTable,
+    const columns = (try entity_columns(arena, from_name)) orelse return null;
+    return try std.mem.concat(arena, u8, &.{
+        SCHEMA_HEAD,
         from_name,
-    )) |table|
+        ": ",
+        try std.mem.join(arena, ", ", columns),
+        SCHEMA_FILTER,
+    });
+}
+
+/// The columns `entity_schema` names for `from_name`; null: the name is not an entity.
+pub fn entity_columns(
+    arena: Allocator,
+    from_name: []const u8,
+) Allocator.Error!?[]const []const u8 {
+    if (std.meta.stringToEnum(YmirEntity, from_name)) |entity| return switch (entity) {
+        .handoffs => &HANDOFF_COLUMNS,
+        else => Query.field_names_of(arena, from_name),
+    };
+    // `imports` reads the graph table unless an AST key routes it (coordination.classify_entity).
+    return if (std.meta.stringToEnum(dep_graph.GraphTable, from_name)) |table|
         dep_graph.table_columns(table)
     else if (std.meta.stringToEnum(repo_query.RepoEntity, from_name)) |entity|
         repo_query.entity_columns(entity)
@@ -226,22 +242,36 @@ pub fn entity_schema(arena: Allocator, from_name: []const u8) Allocator.Error!?[
     else if (std.meta.stringToEnum(file_query.FileTable, from_name)) |table|
         file_query.default_columns_for(table)
     else
-        return null;
-    return try std.mem.concat(arena, u8, &.{
-        SCHEMA_HEAD,
-        from_name,
-        ": ",
-        try std.mem.join(arena, ", ", columns),
-        SCHEMA_FILTER,
-    });
+        null;
 }
 
-/// The schema text when `obj` is `{from="<entity>", schema=true}` with no db, sql or args;
+/// One column of an entity in the rows of `entity_schema_result`.
+const EntityColumn = struct { entity: []const u8, column: []const u8 };
+
+/// `query{from="<entity>", schema=true}`: the `entity_schema` text, and one row per column
+/// in the shape of `query{db=..., schema=true}` (columns, rows, count, more, text).
+/// Null: the name is not an entity.
+pub fn entity_schema_result(arena: Allocator, from_name: []const u8) Allocator.Error!?Result {
+    const text = (try entity_schema(arena, from_name)) orelse return null;
+    const columns = (try entity_columns(arena, from_name)) orelse return null;
+    const rows = try arena.alloc(EntityColumn, columns.len);
+    for (rows, columns) |*row, column| row.* = .{ .entity = from_name, .column = column };
+    const details = try std.json.Stringify.valueAlloc(arena, .{
+        .columns = &[_][]const u8{ "entity", "column" },
+        .rows = rows,
+        .count = rows.len,
+        .more = false,
+        .text = text,
+    }, .{});
+    return .{ .text = text, .details_json = details };
+}
+
+/// The schema result when `obj` is `{from="<entity>", schema=true}` with no db, sql or args;
 /// null otherwise.
-pub fn schema_request_text(
+pub fn schema_request_result(
     arena: Allocator,
     obj: std.json.ObjectMap,
-) Allocator.Error!?[]const u8 {
+) Allocator.Error!?Result {
     const schema_val = obj.get("schema") orelse return null;
     if (schema_val != .bool or !schema_val.bool) return null;
     for ([_][]const u8{ "db", "sql", "args" }) |key| {
@@ -249,7 +279,7 @@ pub fn schema_request_text(
     }
     const from_val = obj.get("from") orelse return null;
     if (from_val != .string or from_val.string.len == 0) return null;
-    return entity_schema(arena, from_val.string);
+    return entity_schema_result(arena, from_val.string);
 }
 
 const SafeFieldAlias = enum {
@@ -840,7 +870,7 @@ fn run_single(
     const has_sql = sql_val != null and sql_val.? != .null;
     const has_args = args_val != null and args_val.? != .null;
     if (is_ymir and schema_true and !has_sql and !has_args and from_name.len > 0) {
-        if (try entity_schema(arena, from_name)) |schema_text| return .{ .text = schema_text };
+        if (try entity_schema_result(arena, from_name)) |schema| return schema;
     }
     if (is_ymir) if (std.meta.stringToEnum(YmirEntity, from_name)) |entity| switch (entity) {
         .handoffs => return run_handoffs(

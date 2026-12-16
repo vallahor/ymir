@@ -4584,8 +4584,8 @@ fn dispatch_query(
     switch (backend) {
         .sql => {},
         .repo, .file, .graph, .git, .obs => {
-            const schema_text = try query_sql.schema_request_text(arena, effective_val.object);
-            if (schema_text) |text| return .{ .text = text };
+            const asked = try query_sql.schema_request_result(arena, effective_val.object);
+            if (asked) |result| return result;
         },
     }
     switch (backend) {

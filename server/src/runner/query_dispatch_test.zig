@@ -1725,6 +1725,43 @@ test "query dispatch: git and obs headers name no file count" {
     try testing.expect(std.mem.find(u8, json.text, " json rows in 1 files") != null);
 }
 
+test "query dispatch: schema=true of every from= entity has rows like db= schema" {
+    var fx: DispatchFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    const entities = [_][]const u8{
+        "files", "symbols", "refs", "commits", "handoffs", "backlog", "lessons", "runs",
+    };
+    for (entities) |entity| {
+        const args = try arena.print("{{\"from\":\"{s}\",\"schema\":true}}", .{entity});
+        const got = try fx.coord.query(arena, args);
+        try testing.expect(!got.failed);
+        try testing.expect(std.mem.startsWith(u8, got.text, "strict fields: "));
+        const details = try parse_json(arena, got.details_json);
+        const rows = details.object.get("rows") orelse return error.TestUnexpectedResult;
+        try testing.expect(rows.array.items.len > 0);
+        const count = details.object.get("count") orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(i64, @intCast(rows.array.items.len)), count.integer);
+        const more = details.object.get("more") orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(false, more.bool);
+        const text = details.object.get("text") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(got.text, text.string);
+        const first = rows.array.items[0].object;
+        const name = first.get("entity") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(entity, name.string);
+        const column = first.get("column") orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, got.text, column.string) != null);
+    }
+    // The db= schema has the same keys.
+    const planner = try fx.coord.query(arena, "{\"db\":\"planner\",\"schema\":true}");
+    try testing.expect(!planner.failed);
+    const details = try parse_json(arena, planner.details_json);
+    for ([_][]const u8{ "columns", "rows", "count", "more", "text" }) |key| {
+        try testing.expect(details.object.get(key) != null);
+    }
+}
+
 test "query: unknown where column on an empty source fails with the column list" {
     var fx: DispatchFixture = undefined;
     try fx.init();

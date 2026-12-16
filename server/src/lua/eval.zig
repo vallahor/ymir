@@ -1232,9 +1232,10 @@ fn unary_op(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
             .string => return value.int_value(x.n),
             .table => {
                 // A text result is its text, as for `..` and the string functions: #r is r:len().
-                // A result with a list (pick, query, grep, transcript) counts its rows or items.
+                // A result with a list (pick, query, grep, transcript, read) counts its rows,
+                // items or lines.
                 if (ev.o.tables.items(.meta)[@backingInt(x.u.t)] == .text) {
-                    inline for (.{ "rows", "items" }) |key| {
+                    inline for (.{ "rows", "items", "lines" }) |key| {
                         const list = value.raw_get_str(&ev.o, x.u.t, key);
                         if (list.kind == .table) {
                             return value.int_value(value.raw_len(&ev.o, list.u.t));

@@ -2278,12 +2278,18 @@ pub fn stream_run(
         .notes = true,
         .keep = options.kept != null,
     };
-    // A run that may be kept runs in the kept memory: a resume goes on in its evaluator.
+    // A run that may be kept runs in the kept memory: a resume goes on in its evaluator, and
+    // the functions the run made read their code in the stream's parse, kept there too.
     if (options.kept != null) s.kept = try resume_module.Kept.create(gpa, options.mem_limit);
-    const ran = if (s.kept) |k|
-        engine.run_streamed_at(gpa, k.guard.allocator(), &k.ev, host, source, run_options, gate)
-    else
-        engine.run_streamed(gpa, host, source, run_options, gate);
+    const ran = if (s.kept) |k| engine.run_streamed_at(
+        k.memory.allocator(),
+        k.guard.allocator(),
+        &k.ev,
+        host,
+        source,
+        run_options,
+        gate,
+    ) else engine.run_streamed(gpa, host, source, run_options, gate);
     try drain_handles(&s.runner, s.runner.handles.len);
     s.runner.deinit_local_handles();
     s.end = ran catch |e| switch (e) {

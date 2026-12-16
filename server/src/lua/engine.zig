@@ -414,7 +414,9 @@ pub fn run_streamed(
 }
 
 /// `run_streamed` in the caller's run arena and evaluator: both outlive the call, so a failed
-/// run can go on (`resume_tree`, with `options.keep`). `gpa` holds the parse of the stream.
+/// run can go on (`resume_tree`, with `options.keep`). `gpa` holds the parse of the stream; with
+/// `options.keep` it is the kept run's memory and the parse stays: a function the run made reads
+/// its code after the call.
 pub fn run_streamed_at(
     gpa: Allocator,
     arena: Allocator,
@@ -426,7 +428,7 @@ pub fn run_streamed_at(
 ) Error!StreamEnd {
     var p: Parser = undefined;
     p.init(gpa);
-    defer p.deinit();
+    defer if (!options.keep) p.deinit();
     try ev.init(arena, h);
     ev.io.core.gpa = arena;
     defer if (!options.keep) ev.io.core.deinit_files();
