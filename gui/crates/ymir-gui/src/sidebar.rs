@@ -84,8 +84,7 @@ impl<T: Transport> State<T> {
             return;
         };
         if confirm.ends_session().is_some() && confirm.ends_session() == self.client.selected() {
-            self.client.deselect();
-            self.composer = TextEdit::new("");
+            self.deselect();
         }
         self.sidebar.roster.confirmed(&mut self.client, &confirm);
     }

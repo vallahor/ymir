@@ -147,30 +147,48 @@ impl<T: Transport> State<T> {
     /// Shows `session`: the picks of the previous one go, its draft and queue wait for its
     /// return, and the draft of `session` comes back with the notes its replies left.
     pub fn select_session(&mut self, session: &str) {
-        let Some(previous) = self.client.selected().map(str::to_owned) else {
-            self.client.select(session);
-            return self.reset_picks();
-        };
-        if previous == session {
-            return;
+        match self.client.selected().map(str::to_owned) {
+            Some(previous) if previous == session => return,
+            Some(previous) => {
+                // A note not yet taken concerns the draft shown now.
+                self.take_note();
+                let shown = self.park_shown();
+                self.dock.drafts.insert(previous, shown);
+            }
+            // With no session shown, the text typed stays unless `session` has a draft.
+            None => {}
         }
-        // A note not yet taken concerns the draft shown now.
-        self.take_note();
-        let shown = std::mem::take(&mut self.dock.attachments);
-        let mut restored = self.dock.drafts.remove(session).unwrap_or_default();
-        restored.attachments.adopt_waker(&shown);
-        let draft = Draft {
-            text: std::mem::take(&mut self.composer.text),
-            attachments: shown,
-        };
-        self.dock.drafts.insert(previous, draft);
         self.client.select(session);
-        self.replace(restored.text);
-        self.dock.attachments = restored.attachments;
+        if let Some(mut restored) = self.dock.drafts.remove(session) {
+            restored.attachments.adopt_waker(&self.dock.attachments);
+            self.replace(restored.text);
+            self.dock.attachments = restored.attachments;
+        }
         for note in self.client.take_parked_notes(session) {
             self.apply_note(note);
         }
         self.reset_picks();
+    }
+
+    /// Shows no session, as after the close or trash of the selected one: its draft, images
+    /// and picks go.
+    pub fn deselect(&mut self) {
+        let Some(session) = self.client.selected().map(str::to_owned) else {
+            return;
+        };
+        self.client.deselect();
+        self.park_shown();
+        self.dock.drafts.remove(&session);
+        self.reset_picks();
+    }
+
+    /// Takes the text and images shown; the empty composer keeps the image waker.
+    fn park_shown(&mut self) -> Draft {
+        let text = std::mem::take(&mut self.composer.text);
+        self.replace(String::new());
+        let attachments = std::mem::take(&mut self.dock.attachments);
+        self.dock.attachments.adopt_waker(&attachments);
+        Draft { text, attachments }
     }
 
     fn reset_picks(&mut self) {

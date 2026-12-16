@@ -269,6 +269,46 @@ fn close_asks_first_forces_the_close_and_clears_the_selection() {
 }
 
 #[test]
+fn closing_the_selected_session_keeps_the_drafts_of_the_others() {
+    let mut rt = runtime(|| {
+        let mut host = host();
+        host.answer(Method::SessionClose, json!({}));
+        new_state(host)
+    });
+    select_s1(&mut rt);
+    rt.update(|s, _| {
+        s.select_session("s2");
+        s.composer = rune::TextEdit::new("draft for two");
+        s.dock.attachments.add_pixels("two.png", fixture::picture());
+        s.select_session("s1");
+        s.dock.attachments.add_pixels("one.png", fixture::picture());
+        s.dock.model = Some("anthropic/claude-sonnet".into());
+    });
+    pump(&mut rt);
+    open_menu_and_pick(&mut rt, "s1", "close");
+    confirm(&mut rt, "End this session?");
+    assert_eq!(rt.state.client.selected(), None);
+    assert!(rt.state.composer.text.is_empty());
+    assert!(rt.state.dock.attachments.items().is_empty());
+    assert_eq!(rt.state.dock.model, None);
+    rt.click("session-s2");
+    rt.frame(DT);
+    pump(&mut rt);
+    assert_eq!(rt.state.client.selected(), Some("s2"));
+    assert_eq!(rt.state.composer.text, "draft for two");
+    let names: Vec<&str> = rt
+        .state
+        .dock
+        .attachments
+        .items()
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
+    assert_eq!(names, ["two.png"]);
+    assert_clean(&rt);
+}
+
+#[test]
 fn subagent_cancel_and_discard_ask_first() {
     let mut rt = runtime(|| {
         let mut host = host();
