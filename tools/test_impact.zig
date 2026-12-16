@@ -114,6 +114,28 @@ pub fn attach(
     driver: *std.Build.Step.Compile,
     filters: []const []const u8,
 ) void {
+    attach_filtered(b, step, runs, selected, driver, filters);
+}
+
+/// Attach `runs` directly when `filters` is empty, or through the runtime filter driver otherwise.
+pub fn attach_runs(
+    b: *std.Build,
+    step: *std.Build.Step,
+    runs: []const *std.Build.Step.Run,
+    driver: *std.Build.Step.Compile,
+    filters: []const []const u8,
+) void {
+    attach_filtered(b, step, runs, null, driver, filters);
+}
+
+fn attach_filtered(
+    b: *std.Build,
+    step: *std.Build.Step,
+    runs: []const *std.Build.Step.Run,
+    selected: ?Roots,
+    driver: *std.Build.Step.Compile,
+    filters: []const []const u8,
+) void {
     const filtered = if (filters.len != 0) b.addRunArtifact(driver) else null;
     if (filtered) |run| {
         run.addArg(b.fmt("{d}", .{filters.len}));
@@ -124,9 +146,12 @@ pub fn attach(
     for (runs) |run| {
         const compile = run.producer.?;
         const path = compile.root_module.root_source_file.?.getDisplayName();
-        if (!selected.contains(binary_root(path))) continue;
+        if (selected) |roots| {
+            if (!roots.contains(binary_root(path))) continue;
+        }
         if (filtered) |check| {
             // Ask the standard runner for the names compiled into this exact artifact.
+            // This step depends only on the test binary, so filter changes reuse its output.
             const query = b.addRunFile(compile.getEmittedBin());
             query.addArg("--listen=-");
             var bytes: [2 * @sizeOf(std.zig.Client.Message.Header)]u8 = undefined;
@@ -147,17 +172,44 @@ pub fn attach(
 }
 
 const METADATA_BYTES_MAX = 16 * 1024 * 1024;
-const OUTPUT_BYTES_MAX = 64 * 1024 * 1024;
-const ROOT_TIMEOUT_SECONDS = 3600;
+const BODY_BYTES_MAX = 64 * 1024 * 1024;
 const FILTERS_MAX = 128;
 const BINARIES_MAX = 128;
+const TESTS_MAX = 100_000;
+const SKIPPED_MAX = 1024;
+const STARTS_MAX = 64;
+
+const BinaryPlan = struct {
+    tests_len: u32,
+    names: []const u32,
+    string_bytes: []const u8,
+    matched: []const u32,
+
+    fn name_at(self: BinaryPlan, index: u32) []const u8 {
+        return std.mem.sliceTo(self.string_bytes[self.names[index]..], 0);
+    }
+};
+
+const RunTotals = struct {
+    passed: u32 = 0,
+    skipped: u32 = 0,
+    failed: u32 = 0,
+    crashed: u32 = 0,
+    leaks: u32 = 0,
+    logged_errors: u32 = 0,
+
+    fn bad(self: RunTotals) bool {
+        return self.failed + self.crashed + self.leaks + self.logged_errors > 0;
+    }
+};
 
 pub fn main(init: std.process.Init) u8 {
     return run_filtered(init) catch |err| std.process.fatal("test_impact: {t}", .{err});
 }
 
 fn run_filtered(init: std.process.Init) !u8 {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) return error.ExpectedFilterCount;
     const count = try std.fmt.parseUnsigned(usize, args[1], 10);
     if (count == 0 or count > FILTERS_MAX or args.len - 2 < count) return error.BadFilterCount;
@@ -165,27 +217,26 @@ fn run_filtered(init: std.process.Init) !u8 {
     for (filters) |filter| if (filter.len == 0) return error.EmptyFilter;
     const triples = args[2 + count ..];
     if (triples.len % 3 != 0 or triples.len / 3 > BINARIES_MAX) return error.BadBinaryCount;
+    const binary_count = triples.len / 3;
     var found: [FILTERS_MAX]bool = @splat(false);
-    var selected: [BINARIES_MAX]bool = @splat(false);
+    const plans = try arena.alloc(BinaryPlan, binary_count);
     const io = init.io;
-    const gpa = init.gpa;
-    for (0..triples.len / 3) |i| {
+    for (0..binary_count) |i| {
         const metadata = try std.Io.Dir.cwd().readFileAlloc(
             io,
             triples[3 * i],
-            gpa,
+            arena,
             .limited(METADATA_BYTES_MAX),
         );
-        defer gpa.free(metadata);
-        selected[i] = try matches(metadata, filters, found[0..count]);
+        plans[i] = try plan_matches(arena, metadata, filters, found[0..count]);
     }
     // Check the union first: even a valid first filter must not mask a typo in the second.
     for (filters, found[0..count]) |filter, exists| {
         if (!exists) std.process.fatal("no selected test matches {q}", .{filter});
     }
     const safe_root = @import("safe_root");
-    var isolated = try safe_root.IsolatedRoot.create_private(gpa, io);
-    defer isolated.deinit(gpa, io);
+    var isolated = try safe_root.IsolatedRoot.create_private(init.gpa, io);
+    defer isolated.deinit(init.gpa, io);
     var extra_buf: [6]safe_root.EnvPair = undefined;
     var extra_len: usize = 0;
     for ([_][]const u8{
@@ -207,32 +258,154 @@ fn run_filtered(init: std.process.Init) !u8 {
     if (init.environ_map.get("PATH")) |path| env_cfg.path = path;
     env_cfg.extra_env = extra_buf[0..extra_len];
 
-    for (selected[0 .. triples.len / 3], 0..) |run, i| {
-        if (!run) continue;
-        std.log.info("{s}", .{triples[3 * i + 2]});
-        const result = try safe_root.run_isolated(gpa, io, env_cfg, .{
-            .argv = &.{triples[3 * i + 1]},
-            .stdout_limit = .limited(OUTPUT_BYTES_MAX),
-            .stderr_limit = .limited(OUTPUT_BYTES_MAX),
-            .timeout = .{ .duration = .{
-                .clock = .awake,
-                .raw = .fromSeconds(ROOT_TIMEOUT_SECONDS),
-            } },
-        });
-        defer gpa.free(result.stdout);
-        defer gpa.free(result.stderr);
-        try std.Io.File.stdout().writeStreamingAll(io, result.stdout);
-        try std.Io.File.stderr().writeStreamingAll(io, result.stderr);
-        switch (result.term) {
-            .exited => |code| if (code != 0) return code,
-            else => return error.TestCrashed,
-        }
+    var any_failed = false;
+    for (plans, 0..) |plan, i| {
+        if (plan.matched.len == 0) continue;
+        const bin = triples[3 * i + 1];
+        const label = triples[3 * i + 2];
+        const totals = try run_binary_filtered(arena, io, bin, label, plan, env_cfg);
+        std.log.info(
+            "{s}: {d}/{d} passed, {d} skipped, {d} failed, {d} crashed, {d} leaks, {d} log errors",
+            .{
+                label,
+                totals.passed,
+                plan.matched.len,
+                totals.skipped,
+                totals.failed,
+                totals.crashed,
+                totals.leaks,
+                totals.logged_errors,
+            },
+        );
+        if (totals.bad()) any_failed = true;
     }
-    return 0;
+    return @intFromBool(any_failed);
+}
+
+fn run_binary_filtered(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    bin: []const u8,
+    label: []const u8,
+    plan: BinaryPlan,
+    env_cfg: @import("safe_root").IsolatedEnv,
+) !RunTotals {
+    const safe_root = @import("safe_root");
+    const InMessage = std.zig.Server.Message;
+    var totals: RunTotals = .{};
+    var pos: usize = 0;
+    var starts: u32 = 0;
+
+    while (pos < plan.matched.len) : (starts += 1) {
+        if (starts == STARTS_MAX) return error.TooManyCrashes;
+        var child = try safe_root.spawn_isolated(arena, io, env_cfg, .{
+            .argv = &.{ bin, "--listen=-" },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+        });
+        defer child.kill(io);
+
+        var in_buffer: [64 * 1024]u8 = undefined;
+        var request_buffer: [64]u8 = undefined;
+        var child_out: std.Io.File.Reader = .initStreaming(child.stdout.?, io, &in_buffer);
+        var child_in: std.Io.File.Writer = .initStreaming(child.stdin.?, io, &request_buffer);
+        const client: std.zig.Client = .{
+            .in = &child_out.interface,
+            .out = &child_in.interface,
+        };
+        var small: [256]u8 = undefined;
+
+        try client.serveBodylessMessage(.query_test_metadata);
+        const metadata_body = try receive_message(arena, client, .test_metadata, &small);
+        var meta_reader: std.Io.Reader = .fixed(metadata_body);
+        const meta_hdr = try meta_reader.takeStruct(InMessage.TestMetadata, .little);
+        if (meta_hdr.tests_len != plan.tests_len) return error.TestCountChanged;
+
+        var crashed = false;
+        while (pos < plan.matched.len) : (pos += 1) {
+            const index = plan.matched[pos];
+            const name = plan.name_at(index);
+            try client.serveRunTest(index);
+            const body = receive_message(
+                arena,
+                client,
+                .test_results,
+                &small,
+            ) catch |err| switch (err) {
+                error.EndOfStream, error.ReadFailed => {
+                    std.log.err("{s}: crash in {s}", .{ label, name });
+                    totals.crashed += 1;
+                    pos += 1;
+                    crashed = true;
+                    break;
+                },
+                else => |e| return e,
+            };
+            var r: std.Io.Reader = .fixed(body);
+            const results = try r.takeStruct(InMessage.TestResults, .little);
+            if (results.index != index) return error.WrongTestIndex;
+            switch (results.flags.status) {
+                .pass => totals.passed += 1,
+                .skip => totals.skipped += 1,
+                .fail => {
+                    totals.failed += 1;
+                    std.log.err("{s}: fail: {s}", .{ label, name });
+                },
+            }
+            if (results.flags.leak_count > 0) {
+                totals.leaks += 1;
+                std.log.err(
+                    "{s}: memory leak ({d}): {s}",
+                    .{ label, results.flags.leak_count, name },
+                );
+            }
+            if (results.flags.log_err_count > 0) {
+                totals.logged_errors += 1;
+                std.log.err(
+                    "{s}: logged error ({d}): {s}",
+                    .{ label, results.flags.log_err_count, name },
+                );
+            }
+        }
+        if (!crashed) try client.serveBodylessMessage(.exit);
+        child.stdin.?.close(io);
+        child.stdin = null;
+        const term = try child.wait(io);
+        if (!crashed and !term.success()) return error.UnexpectedTestExit;
+    }
+    return totals;
+}
+
+fn receive_message(
+    arena: std.mem.Allocator,
+    client: std.zig.Client,
+    want: std.zig.Server.Message.Tag,
+    small: []u8,
+) ![]const u8 {
+    for (0..SKIPPED_MAX) |_| {
+        const header = try client.receiveMessage();
+        if (header.bytes_len > BODY_BYTES_MAX) return error.MessageTooLarge;
+        if (header.tag == want) {
+            const buf = if (header.bytes_len <= small.len)
+                small[0..header.bytes_len]
+            else
+                try arena.alloc(u8, header.bytes_len);
+            try client.in.readSliceAll(buf);
+            return buf;
+        }
+        try client.in.discardAll(header.bytes_len);
+    }
+    return error.TooManyMessages;
 }
 
 /// std.zig.Server.serveTestMetadata writes offsets, expected panics and a NUL name table.
-fn matches(bytes: []const u8, filters: []const []const u8, found: []bool) !bool {
+fn plan_matches(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+    filters: []const []const u8,
+    found: []bool,
+) !BinaryPlan {
     const Message = std.zig.Server.Message;
     var in = std.Io.Reader.fixed(bytes);
     const version = try in.takeStruct(Message.Header, .little);
@@ -241,12 +414,27 @@ fn matches(bytes: []const u8, filters: []const []const u8, found: []bool) !bool 
     const msg = try in.takeStruct(Message.Header, .little);
     if (msg.tag != .test_metadata or msg.bytes_len != in.bufferedLen()) return error.BadMetadata;
     const header = try in.takeStruct(Message.TestMetadata, .little);
-    try in.discardAll64(@as(u64, header.tests_len) * 2 * @sizeOf(u32));
+    if (header.tests_len > TESTS_MAX) return error.TooManyTests;
+    const names = try arena.alloc(u32, header.tests_len);
+    for (names) |*offset| offset.* = try in.takeInt(u32, .little);
+    try in.discardAll64(@as(u64, header.tests_len) * @sizeOf(u32));
     if (header.string_bytes_len != in.bufferedLen()) return error.BadMetadata;
-    var names = std.mem.tokenizeScalar(u8, in.buffered(), 0);
-    var selected = false;
-    while (names.next()) |name| selected = mark_matches(name, filters, found) or selected;
-    return selected;
+    const string_bytes = in.buffered();
+
+    var matched: std.ArrayList(u32) = .empty;
+    for (names, 0..) |offset, idx| {
+        if (offset >= string_bytes.len) return error.BadMetadata;
+        const name = std.mem.sliceTo(string_bytes[offset..], 0);
+        if (mark_matches(name, filters, found)) {
+            try matched.append(arena, @intCast(idx));
+        }
+    }
+    return .{
+        .tests_len = header.tests_len,
+        .names = names,
+        .string_bytes = string_bytes,
+        .matched = matched.items,
+    };
 }
 
 fn mark_matches(name: []const u8, filters: []const []const u8, found: []bool) bool {
@@ -268,6 +456,41 @@ test "test impact: one matching filter cannot hide a second missing name" {
     try std.testing.expectEqualSlices(bool, &.{ true, false }, &found);
 }
 
+test "test impact: plan_matches collects matching test indices in metadata order" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Message = std.zig.Server.Message;
+
+    const strings = "a.test.alpha\x00a.test.beta\x00a.test.gamma\x00";
+    const offsets = [_]u32{ 0, 13, 25 };
+    const panics = [_]u32{ 0, 0, 0 };
+
+    var buf: std.Io.Writer.Allocating = .init(arena);
+    const w = &buf.writer;
+    try w.writeStruct(Message.Header{ .tag = .zig_version, .bytes_len = 6 }, .little);
+    try w.writeAll("0.17.1");
+    const meta_len: u32 = @intCast(
+        @sizeOf(Message.TestMetadata) + offsets.len * 4 + panics.len * 4 + strings.len,
+    );
+    try w.writeStruct(Message.Header{ .tag = .test_metadata, .bytes_len = meta_len }, .little);
+    try w.writeStruct(Message.TestMetadata{
+        .tests_len = offsets.len,
+        .string_bytes_len = strings.len,
+    }, .little);
+    for (offsets) |off| try w.writeInt(u32, off, .little);
+    for (panics) |off| try w.writeInt(u32, off, .little);
+    try w.writeAll(strings);
+
+    const filters: []const []const u8 = &.{ "gamma", "alpha" };
+    var found: [2]bool = @splat(false);
+    const plan = try plan_matches(arena, buf.written(), filters, &found);
+    try std.testing.expectEqual(@as(u32, 3), plan.tests_len);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, plan.matched);
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, &found);
+    try std.testing.expectEqualStrings("a.test.alpha", plan.name_at(0));
+    try std.testing.expectEqualStrings("a.test.gamma", plan.name_at(2));
+}
 fn expect_roots(paths: []const u8, expected: Roots) !void {
     try std.testing.expectEqual(expected, try from_diff(paths));
 }

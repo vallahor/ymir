@@ -338,7 +338,7 @@ pub fn build(b: *std.Build) void {
     run_bin.step.dependOn(b.getInstallStep());
     run_step.dependOn(&run_bin.step);
 
-    const server_tests = b.addTest(.{ .root_module = server_test, .filters = test_filters });
+    const server_tests = b.addTest(.{ .root_module = server_test });
     const test_step = b.step("test", "Run the tests");
     // TV2 can pass this same binary to its shard driver without another test compile.
     b.addNamedLazyPath("server_tests", server_tests.getEmittedBin());
@@ -352,9 +352,9 @@ pub fn build(b: *std.Build) void {
     shards.addArg(b.fmt("--seed=0x{x}", .{seed}));
     b.step("test_shards", "Run one server binary in isolated shards").dependOn(&shards.step);
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
-    const safe_root_tests = b.addTest(.{ .root_module = safe_root, .filters = test_filters });
+    const safe_root_tests = b.addTest(.{ .root_module = safe_root });
     test_step.dependOn(&b.addRunArtifact(safe_root_tests).step);
-    const pty_tests = b.addTest(.{ .root_module = pty, .filters = test_filters });
+    const pty_tests = b.addTest(.{ .root_module = pty });
     test_step.dependOn(&b.addRunArtifact(pty_tests).step);
 
     // The pattern step-limit case takes over four billion steps. Optimize this server
@@ -561,14 +561,13 @@ pub fn build(b: *std.Build) void {
     }
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
-    const version_tests = b.addTest(.{ .root_module = version_module, .filters = test_filters });
+    const version_tests = b.addTest(.{ .root_module = version_module });
     test_step.dependOn(&b.addRunArtifact(version_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = version_module }).step);
     for (GATE_TEST_ROOTS) |name| {
         const module = gate_module(b, name);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = module,
-            .filters = test_filters,
         })).step);
         check.dependOn(&b.addTest(.{ .root_module = module }).step);
         if (!std.mem.eql(u8, name, "common")) {
@@ -579,14 +578,12 @@ pub fn build(b: *std.Build) void {
         const module = tool_module(b, name);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = module,
-            .filters = test_filters,
         })).step);
         check.dependOn(&b.addTest(.{ .root_module = module }).step);
         check.dependOn(&b.addExecutable(.{ .name = name, .root_module = module }).step);
     }
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = ast_lint_mod,
-        .filters = test_filters,
     })).step);
     check.dependOn(&b.addTest(.{ .root_module = ast_lint_mod }).step);
     check.dependOn(&ast_lint_exe.step);
@@ -595,7 +592,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .strip = strip,
         .ui_mode = ui_mode,
-        .test_filters = test_filters,
         .test_step = test_step,
         .check = check,
         .check_clients = check_clients,
@@ -616,7 +612,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .version = version,
         .repo = release_repo,
-        .test_filters = test_filters,
         .test_step = test_step,
         .check = check,
     });
@@ -673,6 +668,19 @@ pub fn build(b: *std.Build) void {
         }
     } else {
         lane.dependOn(&b.addFail("test_impact needs -Dbase=BASE (e.g. main)").step);
+    }
+    if (test_filters.len != 0) {
+        for ([_][]const u8{ "ui_test", "gui_test", "ui_lint_test" }) |step_name| {
+            if (b.top_level_steps.get(step_name)) |tls| {
+                const step_runs = test_runs(b, &tls.step);
+                if (step_runs.len != 0) {
+                    tls.step.dependencies.clearRetainingCapacity();
+                    impact.attach_runs(b, &tls.step, step_runs, driver, test_filters);
+                }
+            }
+        }
+        test_step.dependencies.clearRetainingCapacity();
+        impact.attach_runs(b, test_step, runs, driver, test_filters);
     }
     // `zig build diff_lint -Dbase=BASE`: the handoff faults that a token scan finds on the Zig
     // lines a lane added (tools/diff_lint.zig). `zig build verify_table [-Dbase=BASE]`: the
@@ -804,7 +812,6 @@ const ReleaseOptions = struct {
     target: std.Build.ResolvedTarget,
     version: []const u8,
     repo: []const u8,
-    test_filters: []const []const u8,
     test_step: *std.Build.Step,
     check: *std.Build.Step,
 };
@@ -854,7 +861,6 @@ fn add_release(b: *std.Build, options: ReleaseOptions) void {
     const tool = b.addExecutable(.{ .name = "release", .root_module = release_module });
     const tool_tests = b.addTest(.{
         .root_module = release_module,
-        .filters = options.test_filters,
     });
     options.test_step.dependOn(&b.addRunArtifact(tool_tests).step);
     options.check.dependOn(&b.addTest(.{ .root_module = release_module }).step);
@@ -906,7 +912,6 @@ const UiOptions = struct {
     optimize: std.builtin.OptimizeMode,
     strip: ?bool,
     ui_mode: UiMode,
-    test_filters: []const []const u8,
     test_step: *std.Build.Step,
     check: *std.Build.Step,
     check_clients: *std.Build.Step,
@@ -1096,7 +1101,6 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
     client_test.addOptions("build_options", client_build_options);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = client_test,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = client }).step);
 
@@ -1259,7 +1263,6 @@ fn add_tui(
 
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = tui_test,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(
         opt,
@@ -1335,14 +1338,12 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     add_client_check(opt, lint_step);
     const lint_tests = b.addRunArtifact(b.addTest(.{
         .root_module = lint_module,
-        .filters = opt.test_filters,
     }));
     lint_test_step.dependOn(&lint_tests.step);
     gui_test.dependOn(&lint_tests.step);
 
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = shared_ui.ymui,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = shared_ui.ymui }).step);
 
@@ -1379,7 +1380,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     app_test.linkLibrary(stb_png.library);
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = app_test,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = app }).step);
     const qa_audit = b.createModule(.{
@@ -1394,7 +1394,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     });
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = qa_audit,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = qa_audit }).step);
 
@@ -1416,7 +1415,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     gui_qa_step.dependOn(&gui_qa_run.step);
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = gui_qa_mod,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = gui_qa_mod }).step);
     add_client_check(opt, &gui_qa_exe.step);
@@ -1441,7 +1439,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     );
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = state_store,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = state_store }).step);
 
@@ -1457,7 +1454,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     });
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = interoperability,
-        .filters = opt.test_filters,
     })).step);
     opt.check.dependOn(&b.addTest(.{ .root_module = interoperability }).step);
 
@@ -1527,7 +1523,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
 
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = gui,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = gui }).step);
 
@@ -1537,7 +1532,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     const io_threaded = io_threaded_module(b, opt.target, opt.optimize);
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = io_threaded,
-        .filters = opt.test_filters,
     })).step);
 
     const main_options: std.Build.Module.CreateOptions = .{
@@ -1566,7 +1560,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     if (opt.target.query.isNative()) headless_module.linkLibrary(sdl_host.artifact("SDL3"));
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = headless_module,
-        .filters = opt.test_filters,
     })).step);
     const headless_qa_mod = b.createModule(.{
         .root_source_file = b.path("ui/gui/headless_qa_test.zig"),
@@ -1581,7 +1574,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     });
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = headless_qa_mod,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = headless_qa_mod }).step);
 
@@ -1589,7 +1581,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     terminal_options.root_source_file = b.path("ui/gui/TerminalRuntime.zig");
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = b.createModule(terminal_options),
-        .filters = opt.test_filters,
     })).step);
 
     const connection_tests = b.addTest(.{
@@ -1604,7 +1595,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
                 .{ .name = "state_store", .module = state_store_test },
             },
         }),
-        .filters = opt.test_filters,
     });
     gui_test.dependOn(&b.addRunArtifact(connection_tests).step);
 
@@ -1621,7 +1611,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
                 .{ .name = "state_db", .module = opt.state_db },
             },
         }),
-        .filters = opt.test_filters,
     });
     gui_test.dependOn(&b.addRunArtifact(live_subagents_tests).step);
 
@@ -1634,7 +1623,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         opts.root_source_file = b.path(src);
         gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = b.createModule(opts),
-            .filters = opt.test_filters,
         })).step);
     }
 
@@ -1642,7 +1630,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     drop_options.root_source_file = b.path("ui/gui/composer_drop_test.zig");
     const drop_run = b.addRunArtifact(b.addTest(.{
         .root_module = b.createModule(drop_options),
-        .filters = opt.test_filters,
     }));
     gui_test.dependOn(&drop_run.step);
     drop_step.dependOn(&drop_run.step);
@@ -1679,7 +1666,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     });
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = headless_check_mod,
-        .filters = opt.test_filters,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = headless_check_mod }).step);
     add_client_check(opt, &b.addExecutable(.{
@@ -1705,7 +1691,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         const mod = gui_tool_module(b, tool, host_shared.safe_root);
         gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = mod,
-            .filters = opt.test_filters,
         })).step);
         add_client_check(opt, &b.addTest(.{ .root_module = mod }).step);
         add_client_check(opt, &b.addExecutable(.{
@@ -1787,7 +1772,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     cache_module.linkLibrary(sdl_host.artifact("SDL3"));
     cache_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = cache_module,
-        .filters = opt.test_filters,
     })).step);
 
     var tab_options = main_options;
@@ -1796,7 +1780,6 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     tab_module.linkLibrary(sdl_host.artifact("SDL3"));
     const tab_run = b.addRunArtifact(b.addTest(.{
         .root_module = tab_module,
-        .filters = opt.test_filters,
     }));
     b.step("tab_paint_test", "Check tab interactions and paint on the offscreen GUI")
         .dependOn(&tab_run.step);
