@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use rune::{TextEdit, Waker};
+use rune::{Chord, Key, KeyEvent, TextEdit, Tx, Waker};
 use rune_kit::diff::DiffState;
 use ymir_wire::vcs::{
-    self, Command, FilePatch, GitStatus, JjLogEntry, JjStatus, ProcessRunner, Runner, Vcs,
+    self, Branch, Command, FilePatch, GitCommit, GitStatus, JjLogEntry, JjStatus, ProcessRunner,
+    Remote, Runner, StashEntry, StashOp, Vcs,
 };
 
 pub use view::{panel, toggle};
@@ -48,6 +49,45 @@ impl Area {
     }
 }
 
+/// A tab of the Git panel; jj shows the changes only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Changes,
+    Log,
+    Branches,
+    Stash,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Changes, Tab::Log, Tab::Branches, Tab::Stash];
+
+    /// The key of its segment in the tab control.
+    pub fn id(self) -> &'static str {
+        match self {
+            Tab::Changes => "git-tab-changes",
+            Tab::Log => "git-tab-log",
+            Tab::Branches => "git-tab-branches",
+            Tab::Stash => "git-tab-stash",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Changes => "Changes",
+            Tab::Log => "Log",
+            Tab::Branches => "Branches",
+            Tab::Stash => "Stash",
+        }
+    }
+
+    /// The tab of key `1`-`4`.
+    fn from_digit(typed: &str) -> Option<Tab> {
+        let index: usize = typed.parse().ok()?;
+        Tab::ALL.get(index.checked_sub(1)?).copied()
+    }
+}
+
 /// What a refresh read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Snapshot {
@@ -55,6 +95,10 @@ pub enum Snapshot {
         status: GitStatus,
         staged: Vec<FilePatch>,
         unstaged: Vec<FilePatch>,
+        /// Read on the Log tab only, as the two lists below on their tabs.
+        log: Vec<GitCommit>,
+        branches: Vec<Branch>,
+        stashes: Vec<StashEntry>,
     },
     Jj {
         status: JjStatus,
@@ -134,6 +178,21 @@ pub enum Action {
     Commit(String),
     Describe(String),
     NewChange,
+    /// Puts the file back: the work tree (unstaged), index and work tree (staged), or removes it
+    /// (untracked).
+    Discard {
+        area: Area,
+        path: String,
+    },
+    /// `git apply --reverse` of the patch of one unstaged hunk.
+    DiscardHunk(String),
+    Remote(Vcs, Remote),
+    StashPush(String),
+    Stash(StashOp, usize),
+    Checkout(String),
+    Revert(String),
+    Switch(String),
+    CreateBranch(String),
 }
 
 impl Action {
@@ -151,12 +210,82 @@ impl Action {
             Action::Commit(message) => Command::git_commit(message),
             Action::Describe(message) => Command::jj_describe(message),
             Action::NewChange => Command::jj_new(),
+            Action::Discard { area, path } => match area {
+                Area::Unstaged => Command::git_discard(path, false),
+                Area::Staged => Command::git_discard(path, true),
+                Area::Untracked => Command::git_clean(path),
+                Area::WorkingCopy => return None,
+            },
+            Action::DiscardHunk(patch) => Command::git_discard_hunk(patch),
+            Action::Remote(vcs, remote) => return Command::remote(*vcs, *remote),
+            Action::StashPush(message) => Command::git_stash_push(message),
+            Action::Stash(op, index) => Command::git_stash(*op, *index),
+            Action::Checkout(hash) => Command::git_checkout(hash),
+            Action::Revert(hash) => Command::git_revert(hash),
+            Action::Switch(branch) => Command::git_switch(branch),
+            Action::CreateBranch(name) => Command::git_create_branch(name),
         })
     }
+}
 
-    /// Whether a success empties the message box.
-    fn takes_message(&self) -> bool {
-        matches!(self, Action::Commit(_) | Action::Describe(_))
+/// A destructive action that waits for a yes in the confirm dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    Discard { area: Area, path: String },
+    DiscardHunk { path: String, patch: String },
+    Stash { op: StashOp, index: usize },
+    Revert { commit: GitCommit },
+}
+
+impl Confirm {
+    pub fn title(&self) -> String {
+        match self {
+            Confirm::Discard {
+                area: Area::Untracked,
+                path,
+            } => format!("Delete the untracked file {path}?"),
+            Confirm::Discard { path, .. } => format!("Discard the changes to {path}?"),
+            Confirm::DiscardHunk { path, .. } => format!("Discard this hunk of {path}?"),
+            Confirm::Stash { op, index } => format!("{} {}?", op.label(), vcs::stash_name(*index)),
+            Confirm::Revert { commit } => format!("Revert {} {}?", commit.short, commit.subject),
+        }
+    }
+
+    pub fn yes_label(&self) -> &'static str {
+        match self {
+            Confirm::Discard {
+                area: Area::Untracked,
+                ..
+            } => "Delete",
+            Confirm::Discard { .. } | Confirm::DiscardHunk { .. } => "Discard",
+            Confirm::Stash { op, .. } => op.label(),
+            Confirm::Revert { .. } => "Revert",
+        }
+    }
+
+    fn action(self) -> Action {
+        match self {
+            Confirm::Discard { area, path } => Action::Discard { area, path },
+            Confirm::DiscardHunk { patch, .. } => Action::DiscardHunk(patch),
+            Confirm::Stash { op, index } => Action::Stash(op, index),
+            Confirm::Revert { commit } => Action::Revert(commit.hash),
+        }
+    }
+}
+
+/// The result of a fetch, pull or push, until the user closes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Banner {
+    pub remote: Remote,
+    pub error: Option<String>,
+}
+
+impl Banner {
+    pub fn text(&self) -> String {
+        match &self.error {
+            None => format!("{} finished", self.remote.label()),
+            Some(error) => format!("{} failed: {error}", self.remote.label()),
+        }
     }
 }
 
@@ -183,18 +312,38 @@ fn run_patch(
     Ok(vcs::parse_patch_output(&output))
 }
 
-/// Reads the folder: the status and diffs (Git), or the status, log and diff (jj). Blocks: call
-/// it on the worker, or in a scene with a `FakeRunner`.
-pub fn load(runner: &dyn Runner, root: &std::path::Path) -> Result<Snapshot, String> {
+/// Reads the folder: the status and diffs, and the list of `tab` (Git), or the status, log and
+/// diff (jj). Blocks: call it on the worker, or in a scene with a `FakeRunner`.
+pub fn load(runner: &dyn Runner, root: &std::path::Path, tab: Tab) -> Result<Snapshot, String> {
     match runner.vcs(root) {
         Vcs::Git => {
             let status = vcs::parse_git_status(&run(runner, root, &Command::git_status())?);
             let unstaged = run_patch(runner, root, &Command::git_diff(false))?;
             let staged = run_patch(runner, root, &Command::git_diff(true))?;
+            let log = match tab {
+                // A branch without a commit has no log: `git log` fails, the list is empty.
+                Tab::Log => {
+                    vcs::parse_git_log(&run(runner, root, &Command::git_log()).unwrap_or_default())
+                }
+                _ => Vec::new(),
+            };
+            let branches = match tab {
+                Tab::Branches => vcs::parse_branches(&run(runner, root, &Command::git_branches())?),
+                _ => Vec::new(),
+            };
+            let stashes = match tab {
+                Tab::Stash => {
+                    vcs::parse_stash_list(&run(runner, root, &Command::git_stash_list())?)
+                }
+                _ => Vec::new(),
+            };
             Ok(Snapshot::Git {
                 status,
                 staged,
                 unstaged,
+                log,
+                branches,
+                stashes,
             })
         }
         Vcs::Jj => {
@@ -206,14 +355,14 @@ pub fn load(runner: &dyn Runner, root: &std::path::Path) -> Result<Snapshot, Str
     }
 }
 
-fn work(runner: &dyn Runner, root: &std::path::Path, action: Action) -> Finished {
+fn work(runner: &dyn Runner, root: &std::path::Path, action: Action, tab: Tab) -> Finished {
     let failed = action
         .command()
         .and_then(|command| run(runner, root, &command).err());
     Finished {
         action,
         failed,
-        snapshot: load(runner, root),
+        snapshot: load(runner, root, tab),
     }
 }
 
@@ -227,9 +376,20 @@ pub struct GitPanel {
     pub diff: DiffState,
     /// The commit message (Git) or the description (jj).
     pub message: TextEdit,
+    /// The message of the next stash.
+    pub stash_message: TextEdit,
+    /// The name of the next branch.
+    pub branch_name: TextEdit,
+    tab: Tab,
+    /// The selected row of the list of the tab (Log, Branches, Stash).
+    row: usize,
+    confirm: Option<Confirm>,
+    banner: Option<Banner>,
     error: Option<String>,
     /// Actions sent to the worker and not back yet.
     pending: usize,
+    /// The action on the worker.
+    running: Option<Action>,
     waker: Option<Waker>,
     channel: Option<(Sender<Finished>, Receiver<Finished>)>,
 }
@@ -244,8 +404,15 @@ impl GitPanel {
             selected: None,
             diff: DiffState::default(),
             message: TextEdit::new(""),
+            stash_message: TextEdit::new(""),
+            branch_name: TextEdit::new(""),
+            tab: Tab::Changes,
+            row: 0,
+            confirm: None,
+            banner: None,
             error: None,
             pending: 0,
+            running: None,
             waker: None,
             channel: None,
         }
@@ -276,6 +443,247 @@ impl GitPanel {
         self.pending > 0
     }
 
+    /// The status text of the running action: the remote operation, or a generic one.
+    pub fn progress(&self) -> Option<&'static str> {
+        match &self.running {
+            Some(Action::Remote(_, remote)) => Some(remote.progress()),
+            _ if self.busy() => Some("Working…"),
+            _ => None,
+        }
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn row(&self) -> usize {
+        self.row
+    }
+
+    pub fn confirm(&self) -> Option<&Confirm> {
+        self.confirm.as_ref()
+    }
+
+    pub fn banner(&self) -> Option<&Banner> {
+        self.banner.as_ref()
+    }
+
+    pub fn dismiss_banner(&mut self) {
+        self.banner = None;
+    }
+
+    /// The tabs of the tool: Git has all, jj only the changes.
+    pub fn tabs(&self) -> &'static [Tab] {
+        match self.snapshot.as_ref().map(Snapshot::vcs) {
+            Some(Vcs::Git) => &Tab::ALL,
+            _ => &[],
+        }
+    }
+
+    /// Shows `tab` and reads its list.
+    pub fn set_tab(&mut self, tab: Tab) {
+        if self.tab == tab || !self.tabs().contains(&tab) {
+            return;
+        }
+        self.tab = tab;
+        self.row = 0;
+        self.perform(Action::Refresh);
+    }
+
+    pub fn select_row(&mut self, row: usize) {
+        self.row = row.min(self.row_count().saturating_sub(1));
+    }
+
+    fn row_count(&self) -> usize {
+        match (&self.snapshot, self.tab) {
+            (Some(Snapshot::Git { log, .. }), Tab::Log) => log.len(),
+            (Some(Snapshot::Git { branches, .. }), Tab::Branches) => branches.len(),
+            (Some(Snapshot::Git { stashes, .. }), Tab::Stash) => stashes.len(),
+            _ => 0,
+        }
+    }
+
+    fn commit_at(&self, row: usize) -> Option<&GitCommit> {
+        match &self.snapshot {
+            Some(Snapshot::Git { log, .. }) => log.get(row),
+            _ => None,
+        }
+    }
+
+    fn branch_at(&self, row: usize) -> Option<&Branch> {
+        match &self.snapshot {
+            Some(Snapshot::Git { branches, .. }) => branches.get(row),
+            _ => None,
+        }
+    }
+
+    fn stash_at(&self, row: usize) -> Option<&StashEntry> {
+        match &self.snapshot {
+            Some(Snapshot::Git { stashes, .. }) => stashes.get(row),
+            _ => None,
+        }
+    }
+
+    /// Opens the confirm dialog of `confirm`; nothing runs before its yes.
+    pub fn ask(&mut self, confirm: Confirm) {
+        if !self.busy() {
+            self.confirm = Some(confirm);
+        }
+    }
+
+    pub fn cancel_confirm(&mut self) {
+        self.confirm = None;
+    }
+
+    /// Runs the action the confirm dialog asked about.
+    pub fn confirm_yes(&mut self) {
+        if let Some(confirm) = self.confirm.take() {
+            self.perform(confirm.action());
+        }
+    }
+
+    /// Asks to discard `path` of `area`; jj has no discard of a file here.
+    pub fn ask_discard(&mut self, area: Area, path: &str) {
+        if area != Area::WorkingCopy {
+            self.ask(Confirm::Discard {
+                area,
+                path: path.to_owned(),
+            });
+        }
+    }
+
+    /// Asks to discard hunk `index` of the selected unstaged file.
+    pub fn ask_discard_hunk(&mut self, index: usize) {
+        let Some((Area::Unstaged, path)) = self.selected() else {
+            return;
+        };
+        let path = path.to_owned();
+        if let Some(patch) = self.selected_patch().and_then(|p| p.hunk_patch(index)) {
+            self.ask(Confirm::DiscardHunk { path, patch });
+        }
+    }
+
+    /// Asks to pop or drop stash `index`.
+    pub fn ask_stash(&mut self, op: StashOp, index: usize) {
+        self.ask(Confirm::Stash { op, index });
+    }
+
+    /// Asks to revert the commit of log row `row`.
+    pub fn ask_revert(&mut self, row: usize) {
+        if let Some(commit) = self.commit_at(row).cloned() {
+            self.ask(Confirm::Revert { commit });
+        }
+    }
+
+    /// Fetch, pull or push; the banner tells the result.
+    pub fn remote(&mut self, remote: Remote) {
+        let Some(vcs) = self.snapshot.as_ref().map(Snapshot::vcs) else {
+            return;
+        };
+        if Command::remote(vcs, remote).is_some() && !self.busy() {
+            self.banner = None;
+            self.perform(Action::Remote(vcs, remote));
+        }
+    }
+
+    /// Stashes the changes with the stash message.
+    pub fn stash_push(&mut self) {
+        if matches!(self.snapshot, Some(Snapshot::Git { .. })) {
+            let message = self.stash_message.text.trim().to_owned();
+            self.perform(Action::StashPush(message));
+        }
+    }
+
+    pub fn checkout(&mut self, row: usize) {
+        if let Some(commit) = self.commit_at(row) {
+            let hash = commit.hash.clone();
+            self.perform(Action::Checkout(hash));
+        }
+    }
+
+    pub fn switch_branch(&mut self, row: usize) {
+        if let Some(branch) = self.branch_at(row).filter(|b| !b.current) {
+            let name = branch.name.clone();
+            self.perform(Action::Switch(name));
+        }
+    }
+
+    pub fn create_branch(&mut self) {
+        let name = self.branch_name.text.trim().to_owned();
+        if !name.is_empty() {
+            self.perform(Action::CreateBranch(name));
+        }
+    }
+
+    /// What `y` and the copy buttons copy for row `row` of the tab: the hash, the branch name or
+    /// the stash name.
+    pub fn copy_text(&self, row: usize) -> Option<String> {
+        match self.tab {
+            Tab::Changes => None,
+            Tab::Log => self.commit_at(row).map(|c| c.hash.clone()),
+            Tab::Branches => self.branch_at(row).map(|b| b.name.clone()),
+            Tab::Stash => self.stash_at(row).map(|s| vcs::stash_name(s.index)),
+        }
+    }
+
+    /// The panel's keys while it is open: `1`-`4` tabs, `j`/`k`/Up/Down move, Enter opens the
+    /// row, `d` discards or drops, `s` stashes, `c` and Cmd+Enter commit, `y` copies, Esc closes
+    /// the dialog or the banner. Typing in a text field keeps its letters.
+    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if matches!(ev.key, Key::Escape) {
+            return self.confirm.take().is_some() || self.banner.take().is_some();
+        }
+        if self.confirm.is_some() {
+            return false;
+        }
+        if Chord::parse("mod+enter").is_ok_and(|chord| chord.matches_tx(ev, tx)) {
+            self.submit_message();
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || tx.text_focused() {
+            return false;
+        }
+        let row = self.row;
+        match (&ev.key, self.tab) {
+            (Key::Up, Tab::Log | Tab::Branches | Tab::Stash) => {
+                self.select_row(row.saturating_sub(1));
+            }
+            (Key::Down, Tab::Log | Tab::Branches | Tab::Stash) => self.select_row(row + 1),
+            (Key::Enter, Tab::Log) => self.checkout(row),
+            (Key::Enter, Tab::Branches) => self.switch_branch(row),
+            (Key::Enter, Tab::Stash) => self.ask_stash_at(StashOp::Pop, row),
+            (Key::Text(typed), tab) => match (typed.as_str(), tab) {
+                ("j", Tab::Log | Tab::Branches | Tab::Stash) => self.select_row(row + 1),
+                ("k", Tab::Log | Tab::Branches | Tab::Stash) => {
+                    self.select_row(row.saturating_sub(1));
+                }
+                ("d", Tab::Changes) => match self.selected.clone() {
+                    Some((area, path)) => self.ask_discard(area, &path),
+                    None => return false,
+                },
+                ("d", Tab::Stash) => self.ask_stash_at(StashOp::Drop, row),
+                ("s", _) => self.stash_push(),
+                ("c", Tab::Changes) => self.submit_message(),
+                ("y", _) => match self.copy_text(row) {
+                    Some(text) => tx.copy(text),
+                    None => return false,
+                },
+                (digit, _) => match Tab::from_digit(digit) {
+                    Some(tab) if self.tabs().contains(&tab) => self.set_tab(tab),
+                    _ => return false,
+                },
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn ask_stash_at(&mut self, op: StashOp, row: usize) {
+        if let Some(index) = self.stash_at(row).map(|s| s.index) {
+            self.ask_stash(op, index);
+        }
+    }
+
     /// Opens or closes the panel; the first open reads the folder.
     pub fn toggle(&mut self) {
         self.open = !self.open;
@@ -291,22 +699,29 @@ impl GitPanel {
         }
         let (sender, _) = self.channel.get_or_insert_with(mpsc::channel);
         let sender = sender.clone();
-        let (runner, root, waker) = (
+        let (runner, root, waker, tab) = (
             Arc::clone(&self.runner),
             self.root.clone(),
             self.waker.clone(),
+            self.tab,
         );
+        let action_copy = action.clone();
         let spawned = std::thread::Builder::new()
             .name("ymir-gui-vcs".into())
             .spawn(move || {
-                if sender.send(work(runner.as_ref(), &root, action)).is_ok()
+                if sender
+                    .send(work(runner.as_ref(), &root, action, tab))
+                    .is_ok()
                     && let Some(waker) = waker
                 {
                     waker();
                 }
             });
         match spawned {
-            Ok(_) => self.pending += 1,
+            Ok(_) => {
+                self.pending += 1;
+                self.running = Some(action_copy);
+            }
             Err(error) => self.error = Some(format!("cannot start git: {error}")),
         }
     }
@@ -314,7 +729,7 @@ impl GitPanel {
     /// Reads the folder now, on this thread: for scenes, with a `FakeRunner`.
     pub fn load_now(&mut self) {
         let action = Action::Refresh;
-        let finished = work(self.runner.as_ref(), &self.root, action);
+        let finished = work(self.runner.as_ref(), &self.root, action, self.tab);
         self.finish(finished);
     }
 
@@ -329,20 +744,40 @@ impl GitPanel {
             self.pending = self.pending.saturating_sub(1);
             self.finish(f);
         }
+        if self.pending == 0 {
+            self.running = None;
+        }
         changed
     }
 
     fn finish(&mut self, f: Finished) {
-        if f.failed.is_none() && f.action.takes_message() {
-            self.message = TextEdit::new("");
+        if f.failed.is_none() {
+            match f.action {
+                Action::Commit(_) | Action::Describe(_) => self.message = TextEdit::new(""),
+                Action::StashPush(_) => self.stash_message = TextEdit::new(""),
+                Action::CreateBranch(_) => self.branch_name = TextEdit::new(""),
+                _ => {}
+            }
         }
+        // A remote operation tells its result in the banner, not as an error.
+        let failed = match f.action {
+            Action::Remote(_, remote) => {
+                self.banner = Some(Banner {
+                    remote,
+                    error: f.failed,
+                });
+                None
+            }
+            _ => f.failed,
+        };
         match f.snapshot {
             Ok(snapshot) => {
-                self.error = f.failed;
+                self.error = failed;
                 self.snapshot = Some(snapshot);
             }
-            Err(error) => self.error = Some(f.failed.unwrap_or(error)),
+            Err(error) => self.error = Some(failed.unwrap_or(error)),
         }
+        self.row = self.row.min(self.row_count().saturating_sub(1));
         let kept = self.selected.take().filter(|(area, path)| {
             self.snapshot
                 .as_ref()

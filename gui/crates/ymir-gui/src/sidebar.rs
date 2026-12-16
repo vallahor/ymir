@@ -5,8 +5,7 @@
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::shell::RowStatus;
 use rune_kit::{
-    Button, ButtonVariant, Dialog, Kit, Menu, MenuItem, Sidebar, SidebarRow, TextInput, Toast,
-    ToastRegion,
+    Button, ButtonVariant, Kit, Menu, MenuItem, Sidebar, SidebarRow, TextInput, Toast, ToastRegion,
 };
 use ymir_wire::roster::{
     Confirm, Filter, Roster, SessionAction, SubagentAction, SubagentInfo, WorktreeEntry,
@@ -152,30 +151,15 @@ fn key_part(id: &str) -> String {
 /// The confirm dialog of a destructive action and the Undo toast of a trash.
 pub fn overlays<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>) {
     if let Some(confirm) = &s.sidebar.confirm {
-        let actions = row()
-            .key("confirm-actions")
-            .gap(8.0)
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut State<T>| s.sidebar.confirm = None)
-                    .build(k)
-                    .key("confirm-no"),
-            )
-            .child(
-                Button::new(confirm.yes_label())
-                    .variant(ButtonVariant::Danger)
-                    .on_press(|s: &mut State<T>| s.confirm_yes())
-                    .build(k)
-                    .key("confirm-yes"),
-            );
-        Dialog::alert("confirm", confirm.title())
-            .open(true)
-            .width(420.0)
-            .fit()
-            .on_close(|s: &mut State<T>| s.sidebar.confirm = None)
-            .footer(actions)
-            .build(k, overlays);
+        crate::confirm::dialog(
+            "confirm",
+            &confirm.title(),
+            confirm.yes_label(),
+            |s: &mut State<T>| s.sidebar.confirm = None,
+            |s: &mut State<T>| s.confirm_yes(),
+            k,
+            overlays,
+        );
     }
     if let Some(session) = s.sidebar.roster.undo() {
         let session = session.to_owned();
