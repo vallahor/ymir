@@ -111,11 +111,20 @@ pub fn hint(
     }
     const shown = files.display(context, folder);
     if (close.items.len == 0) {
-        if (count > LISTED_MAX) return arena.print(
-            "\nNearest folder that exists: {s} ({d} entries, no close name; " ++
-                "query{{from=\"files\", depth=1}} lists them).{s}",
-            .{ shown, count, elsewhere },
-        );
+        if (count > LISTED_MAX) {
+            if (shown.len == 0 or std.mem.eql(u8, shown, ".")) {
+                return arena.print(
+                    "\nNearest folder that exists: {s} ({d} entries, no close name; " ++
+                        "query{{from=\"files\", depth=1}} lists them).{s}",
+                    .{ shown, count, elsewhere },
+                );
+            }
+            return arena.print(
+                "\nNearest folder that exists: {s} ({d} entries, no close name; " ++
+                    "query{{from=\"files\", path=\"{s}\", depth=1}} lists them).{s}",
+                .{ shown, count, shown, elsewhere },
+            );
+        }
         std.mem.sort([]const u8, all.items, {}, name_less_than);
         return arena.print(
             "\nNearest folder that exists: {s}. It has: {s}.{s}",
@@ -367,4 +376,33 @@ test "missing: a same-name path is shown without an absolute prefix" {
         try testing.expect(!std.fs.path.isAbsolute(text));
         try testing.expectEqual(null, std.mem.find(u8, text, "accounts"));
     }
+}
+
+test "missing: large non-root nearest folder names path= in its query hint" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "server/src");
+    var name_buf: [32]u8 = undefined;
+    for (0..LISTED_MAX + 3) |i| {
+        const sub = std.fmt.bufPrint(&name_buf, "server/src/f_{d:0>2}.zig", .{i}) catch unreachable;
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "" });
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const target = try std.fs.path.join(arena, &.{ root, "server/src/peer" });
+    const ctx: files.Context = .{ .io = io, .root = root };
+    const text = try hint(arena, &ctx, target);
+    try testing.expect(std.mem.find(
+        u8,
+        text,
+        "Nearest folder that exists: server/src (",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        text,
+        "query{from=\"files\", path=\"server/src\", depth=1} lists them",
+    ) != null);
 }

@@ -234,6 +234,8 @@ pub fn resume_tree(
     ev.kept_slots = null;
     // The state of one run starts again.
     ev.err = value.NIL;
+    ev.chunk_error = null;
+    ev.skip_stmt = false;
     ev.unsupported = false;
     ev.stopped = false;
     ev.exit_code = null;

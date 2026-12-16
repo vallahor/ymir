@@ -2075,6 +2075,10 @@ fn keep_plan(
     const spans = tree.top_spans.items;
     var point = k.ev.stmt_index;
     var at = point;
+    if (runner.kept_read_error) |kept| {
+        point = kept.stmt;
+        at = kept.stmt;
+    }
     if (runner.gate_line > 0) {
         if (failure_module.stmt_at(runner.statements, @intCast(runner.gate_line))) |i| at = @min(
             point,
@@ -5889,6 +5893,26 @@ fn helper_tool_error(ev: *Eval, source: helpers.ToolErrorSource, text: []const u
         );
     }
     return tool_error(ev, @tagName(source), text);
+}
+
+/// Records a native read-only tool call (`read`, `grep`, `find`) in `runner.calls` so failure
+/// summaries report native call counts alongside catalog calls.
+fn record_native_read_call(
+    runner: *Runner,
+    ev: *const Eval,
+    name: []const u8,
+    what: []const u8,
+    failed: bool,
+) Allocator.Error!void {
+    if (runner.calls.items.len >= runner.options.calls_max) return;
+    try runner.calls.append(runner.arena, .{
+        .name = try runner.arena.dupe(u8, name),
+        .what = try runner.arena.dupe(u8, what),
+        .failed = failed,
+        .read = true,
+        .stmt = ev.stmt_index,
+        .run = runner.top_started -| 1,
+    });
 }
 
 /// A failed call of the tool `name` ends the run as its tool error, unless pcall catches it.
@@ -10850,6 +10874,7 @@ fn execute_unified_read(
                         }
                         break :blk req.paths[0];
                     };
+                    try record_native_read_call(runner, ev, "read", target, true);
                     return eval.throw_at_caller(
                         ev,
                         try unified_read.format_request_error_with_context(
@@ -10882,6 +10907,11 @@ fn execute_unified_read(
             }
         }
         const enc = try ev.arena.dupe(u8, try json.encode(ev, &.{fields_val}));
+        const read_what = req.path orelse req.qid orelse if (req.paths.len > 0)
+            req.paths[0]
+        else
+            "";
+        try record_native_read_call(runner, ev, "read", read_what, false);
         try nested_record(runner, .{
             .name = "read",
             .args_json = enc,
@@ -13312,16 +13342,21 @@ fn execute_unified_grep(
                 error.Timeout => {
                     // The script's deadline passed in the scan: the run stops as at any point.
                     try eval.check_stop(ev, 0);
+                    try record_native_read_call(runner, ev, gate_tool, err_path, true);
                     return eval.throw_at_caller(
                         ev,
                         try unified_grep.format_error_with_context(ev.arena, &ctx, err, err_path),
                     );
                 },
-                else => return eval.throw_at_caller(
-                    ev,
-                    try unified_grep.format_error_with_context(ev.arena, &ctx, err, err_path),
-                ),
+                else => {
+                    try record_native_read_call(runner, ev, gate_tool, err_path, true);
+                    return eval.throw_at_caller(
+                        ev,
+                        try unified_grep.format_error_with_context(ev.arena, &ctx, err, err_path),
+                    );
+                },
             };
+        try record_native_read_call(runner, ev, gate_tool, err_path, false);
         if (req.pattern != null) {
             try explore_first(runner, .{ .builtin = .grep }, encoded);
             const summary = try runner.arena.print(

@@ -7728,7 +7728,10 @@ test "codemode: a failed read-only helper call keeps its error; the independent 
         \\Nearest folder that exists: .. It has: a.txt, b.zig.
         \\Next step: read a path made from the folder and the names above.
         \\>    1 | text(read{path='missing.txt', whole=true})
-        \\summary: the script failed at line 1 after 0 calls; 0 ok; 1 not run
+        \\summary: the script failed at line 1 after 3 calls; 1 ok (1 read-only); 1 not run
+        \\calls[2]{n,status,tool,arg:raw}:
+        \\  1,failed,read,missing.txt
+        \\  2,failed,grep,nope
         \\not_run[1]{line,code:raw}:
         \\  5,write{path='c.txt', content='x'}
     , whole.text);
@@ -13242,4 +13245,26 @@ test "codemode: run failure tail surfaces error lines buried above trailing OK b
     try expect_has(out.text, "14/53 foo.test.bad...FAIL (TestExpectedEqual)");
     try expect_has(out.text, "expected 1, found 0");
     try expect_has(out.text, "52 passed; 0 skipped; 1 failed.");
+}
+
+test "codemode resume: kept read error points resume to the failed read, not the later stop" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    const script =
+        \\local a = read{path="a.txt"}
+        \\local bad = read{path="missing.txt", fail=true}
+        \\local b = read{path="b.txt"}
+        \\write{path="out.txt", content=a .. "|" .. b .. "|" .. bad}
+    ++ PAD;
+    try go_kept(&r, &slot, script);
+    try testing.expect(r.result.failed);
+    try testing.expect(slot.kept != null);
+    try expect_has(r.result.text, "If only s2 (the failed statement) must change:");
+    try testing.expect(std.mem.find(u8, r.result.text, "If only s4") == null);
+    try expect_has(r.result.text, "\ns2 (line 2):\n  2\tlocal bad = read{path=\"missing.txt\"");
+
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[local bad = read{path=\"c.txt\"}]]}");
+    try testing.expect(!r.result.failed);
 }

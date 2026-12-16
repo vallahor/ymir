@@ -104,7 +104,10 @@ pub fn hint(
         return arena.print(prompts.NEAREST_EMPTY_FMT, .{shown});
     }
     if (visible_count > LISTED_MAX) {
-        return arena.print(prompts.NEAREST_MANY_FMT, .{ shown, visible_count });
+        if (shown.len == 0 or std.mem.eql(u8, shown, ".")) {
+            return arena.print(prompts.NEAREST_MANY_FMT, .{ shown, visible_count });
+        }
+        return arena.print(prompts.NEAREST_MANY_PATH_FMT, .{ shown, visible_count, shown });
     }
     std.mem.sort([]const u8, all.items, {}, name_less_than);
     return arena.print(

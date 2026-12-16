@@ -640,6 +640,18 @@ pub fn format_error_with_context(
     return format_error(arena, err, target_path);
 }
 
+const MissingHintKind = enum {
+    none,
+    list_query,
+    names,
+};
+
+fn classify_missing_hint(hint: []const u8) MissingHintKind {
+    if (hint.len == 0) return .none;
+    if (std.mem.find(u8, hint, "query{from=\"files\"") != null) return .list_query;
+    return .names;
+}
+
 /// Formats an actionable `Error:` / `Next step:` message for a `GrepError` without leaking roots.
 pub fn format_error(
     arena: Allocator,
@@ -649,11 +661,17 @@ pub fn format_error(
     return switch (err) {
         error.MissingPath => blk: {
             const hint = last_error_detail.take(error.MissingPath, target_path) orelse "";
+            const next_step = switch (classify_missing_hint(hint)) {
+                .list_query => "run the query above to list that folder, then retry grep{} " ++
+                    "on an existing path.",
+                .names => "retry grep{} with a path made from the folder and the names above.",
+                .none => "run query{from=\"files\", depth=1} to list workspace folders, " ++
+                    "or omit path= to search the workspace.",
+            };
             break :blk std.fmt.allocPrint(
                 arena,
-                "Error: path not found: {s}{s}\n" ++
-                    "Next step: run grep{{}} with no pattern to list workspace files.",
-                .{ target_path, hint },
+                "Error: path not found: {s}{s}\nNext step: {s}",
+                .{ target_path, hint, next_step },
             );
         },
         error.InvalidEnum => std.fmt.allocPrint(
@@ -4118,7 +4136,36 @@ test "unified_grep: missing path surfaces missing.zig hints without leaking root
     const err_text = try format_error(arena, error.MissingPath, "src/roter.zig");
     try testing.expect(std.mem.find(u8, err_text, "Nearest folder that exists: src") != null);
     try testing.expect(std.mem.find(u8, err_text, "Close names there: router.zig") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        err_text,
+        "Next step: retry grep{} with a path made from the folder and the names above.",
+    ) != null);
+    try testing.expect(std.mem.find(u8, err_text, "with no pattern") == null);
     try testing.expect(std.mem.find(u8, err_text, root_abs) == null);
+
+    // Large nearest folder with no close name points to the scoped query{from="files", path=...}.
+    try tmp.dir.createDirPath(io, "big");
+    var buf: [32]u8 = undefined;
+    for (0..35) |i| {
+        const sub = std.fmt.bufPrint(&buf, "big/item_{d:0>2}.zig", .{i}) catch unreachable;
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "" });
+    }
+    try testing.expectError(
+        error.MissingPath,
+        execute(arena, &ctx, .{ .path = "big/peer", .pattern = "x" }),
+    );
+    const big_err = try format_error(arena, error.MissingPath, "big/peer");
+    try testing.expect(std.mem.find(
+        u8,
+        big_err,
+        "query{from=\"files\", path=\"big\", depth=1} lists them",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        big_err,
+        "Next step: run the query above to list that folder",
+    ) != null);
 }
 
 test "unified_grep: parallel scan across 32 files preserves deterministic order and counts" {
