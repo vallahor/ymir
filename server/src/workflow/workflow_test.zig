@@ -6413,3 +6413,72 @@ test "workflow verbs: check and inspect_tree journal and replay deterministicall
     try testing.expectEqual(@as(u32, 1), counting.inspect_calls);
     try testing.expectEqual(@as(u32, 1), counting.check_calls);
 }
+
+test "workflow patch: replaces trailing failed step with zero side effects without divergence" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+    const gpa = testing.allocator;
+
+    const owner = "yw_00000000000009f1";
+    const s1 = try journal.journal_begin(rig.t.db, owner, .sleep, "{\"ms\":10}", 10_000);
+    try journal.journal_end(rig.t.db, s1, .{ .done = "{\"ok\":true}" }, 10_010);
+    // Trailing step 2 failed before any side effect was recorded.
+    const s2 = try journal.journal_begin(
+        rig.t.db,
+        owner,
+        .start,
+        "{\"task\":\"bad\"}",
+        10_020,
+    );
+    try journal.journal_end(
+        rig.t.db,
+        s2,
+        .{ .failed = .{ .cause = .refused, .result = "{}" } },
+        10_025,
+    );
+
+    const old_code = "sleep{ms=10}\nsubagent.start{task=\"bad\"}";
+    var wf = try make_workflow(owner, "sup:s1", "patch-failed-tail", old_code);
+    defer wf.deinit(gpa);
+    wf.state = .failed;
+    try subagents_db.run_put(rig.t.db, gpa, &wf, "s1", null);
+    try s.actor.entries.append(gpa, .{ .run = try wf.clone(gpa), .saved = .failed });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const reply = try send_patch_request(
+        &s,
+        rig.t.db,
+        arena.allocator(),
+        "sup:s1",
+        owner,
+        "sleep{ms=10}\nsleep{ms=5}\nreturn \"fixed\"",
+        10_500,
+    );
+    try testing.expect(reply.ok);
+    const idx = s.actor.find(owner).?;
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(idx).state);
+    rig.fake_clock.wall += 100;
+    try s.send(.tick);
+    try testing.expectEqual(run_module.State.done, s.actor.get(idx).state);
+    try testing.expectEqualStrings("fixed", s.actor.get(idx).result);
+}
+
+test "workflow scheduler: allows parallel live native lane workflows" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(4);
+    defer s.deinit();
+
+    var wf1 = try make_workflow("yw_00000000000009f2", "sup:s1", "lane", "sleep{ms=100}");
+    wf1.native_workflow = .lane;
+    var wf2 = try make_workflow("yw_00000000000009f3", "sup:s1", "lane", "sleep{ms=100}");
+    wf2.native_workflow = .lane;
+
+    const idx1 = try s.start(wf1);
+    const idx2 = try s.start(wf2);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(idx1).state);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(idx2).state);
+}

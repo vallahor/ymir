@@ -1160,7 +1160,11 @@ fn gate_start(scheduler: *Scheduler, gated: *Run) Error!void {
             if (inherited.len > 0) try gated.set(scheduler.gpa, "workflow_id", inherited);
         }
     }
-    if (gated.role == .workflow and gated.workflow_name.len > 0) {
+    const is_default_native_name = if (gated.native_workflow) |nw|
+        std.mem.eql(u8, gated.workflow_name, @tagName(nw))
+    else
+        false;
+    if (gated.role == .workflow and gated.workflow_name.len > 0 and !is_default_native_name) {
         if (try scheduler.has_live_workflow_name(gated.workflow_name)) {
             const text = std.mem.print(
                 &scheduler.refused_buffer,
@@ -1753,6 +1757,45 @@ fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) 
     return facts;
 }
 
+/// Formats a warning listing live direct/nested children still running under an ended parent
+/// so the parent/main does not spawn duplicate agents for work already in flight.
+fn live_children_warning(
+    arena: std.mem.Allocator,
+    actor: *const actor_module,
+    parent_id: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    for (actor.entries.items) |entry| {
+        const child = entry.run;
+        if (!child.state.live()) continue;
+        if (!std.mem.eql(u8, child.parent, parent_id)) continue;
+        if (count == 0) {
+            out.writer.writeAll(
+                "Live children still running (do NOT spawn duplicate agents for the same work; " ++
+                    "wait for them or cancel them first):\n",
+            ) catch return error.OutOfMemory;
+        }
+        count += 1;
+        if (count <= 16) {
+            out.writer.print("- {s}", .{child.id}) catch return error.OutOfMemory;
+            if (child.name.len > 0) {
+                out.writer.print(" ({s})", .{child.name}) catch return error.OutOfMemory;
+            }
+            out.writer.print(" · {t}", .{child.state}) catch return error.OutOfMemory;
+            if (child.wt_branch.len > 0) {
+                out.writer.print(" · branch {s}", .{child.wt_branch}) catch return error.OutOfMemory;
+            }
+            out.writer.writeByte('\n') catch return error.OutOfMemory;
+        }
+    }
+    if (count > 16) {
+        out.writer.print("... and {d} more live children\n", .{count - 16}) catch {
+            return error.OutOfMemory;
+        };
+    }
+    return out.written();
+}
 /// Sends the end notice of `index` to its parent as mail from `ymir`, a down notice to
 /// each run that monitors it, rings them, and feeds `told` back to the actor.
 fn tell(scheduler: *Scheduler, index: u32) Error!void {
@@ -1825,6 +1868,15 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             .result = if (run.state == .done) prose else "",
             .err = if (run.state != .done) run.@"error" else "",
         });
+    }
+    if (run.state != .done) {
+        const live_note = try live_children_warning(progress_alloc, &scheduler.actor, run.id);
+        if (live_note.len > 0) {
+            prose = if (prose.len == 0)
+                live_note
+            else
+                try std.mem.concat(progress_alloc, u8, &.{ prose, "\n\n", live_note });
+        }
     }
     var event = child_end_event(progress_alloc, run);
     event.verdict = facts.verdict;

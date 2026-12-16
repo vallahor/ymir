@@ -5570,9 +5570,11 @@ fn subagent_handoff(
             "no subagent {s}",
             .{try link_module.quote_alloc(arena, id)},
         );
-        if (!(coordination.is_child(found.id) catch |err|
-            return failed(arena, "subagent.handoff", err)))
-        {
+        const owns_restart = (coordination.is_child(found.id) catch |err|
+            return failed(arena, "subagent.handoff", err)) or
+            (coordination.is_workflow_descendant(arena, found.id) catch |err|
+                return failed(arena, "subagent.handoff", err));
+        if (!owns_restart) {
             return refused(arena, "subagent.handoff: {s} is not a run you started", .{found.id});
         }
         restart_target = found.id;
@@ -6345,6 +6347,39 @@ fn is_child(coordination: *Coordination, id: []const u8) !bool {
     try statement.bind_text(1, id);
     try statement.bind_text(2, coordination.coordinator.caller.id);
     return statement.step();
+}
+
+/// Run `id` was started by a workflow owned by the caller (directly or via nested workflows).
+fn is_workflow_descendant(coordination: *Coordination, arena: Allocator, id: []const u8) !bool {
+    var statement = try coordination.db.prepare(
+        "SELECT parent, json_extract(data, '$.role') FROM run WHERE id = ?1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return false;
+    var parent = try arena.dupe(u8, statement.column_text(0));
+    const depth_max: usize = 16;
+    for (0..depth_max) |_| {
+        if (parent.len == 0) return false;
+        var p_stmt = try coordination.db.prepare(
+            "SELECT parent, json_extract(data, '$.role') FROM run WHERE id = ?1",
+        );
+        defer p_stmt.finalize();
+        try p_stmt.bind_text(1, parent);
+        if (!try p_stmt.step()) return false;
+        if (!std.mem.eql(u8, p_stmt.column_text(1), "workflow")) return false;
+        const grand = try arena.dupe(u8, p_stmt.column_text(0));
+        if (std.mem.eql(u8, grand, coordination.coordinator.caller.id)) return true;
+        if (coordination.coordinator.caller.role == .main and
+            coordination.coordinator.caller.session.len > 0 and
+            std.mem.startsWith(u8, grand, "sup:") and
+            std.mem.eql(u8, grand["sup:".len..], coordination.coordinator.caller.session))
+        {
+            return true;
+        }
+        parent = grand;
+    }
+    return false;
 }
 
 /// The whole form of done{}, at the end of each refusal of a shape.
@@ -14296,6 +14331,14 @@ fn workflow_call_inner(
                     }
                 }
             }
+            const native_arg_name: []const u8 = if (native_wf != null) blk: {
+                if (obj.get("args")) |av| if (av == .object) {
+                    if (av.object.get("name")) |nv| {
+                        if (nv == .string and nv.string.len > 0) break :blk nv.string;
+                    }
+                };
+                break :blk "";
+            } else "";
             const wf_args_json: []const u8 = if (obj.get("args")) |av|
                 try std.json.Stringify.valueAlloc(arena, av, .{})
             else
@@ -14327,7 +14370,9 @@ fn workflow_call_inner(
 
             var id_buf: [19]u8 = undefined;
             const id = try arena.dupe(u8, coordination.coordinator.new_id(&id_buf));
-            const display_name = if (name.len > 0)
+            const display_name = if (native_arg_name.len > 0)
+                native_arg_name
+            else if (name.len > 0)
                 name
             else if (wf_path.len > 0)
                 std.fs.path.basename(wf_path)

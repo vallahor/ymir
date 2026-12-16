@@ -1554,10 +1554,12 @@ fn end(
     try out.add(.{ .usage = .{ .run = index, .point = .end } });
     if (state == .done) return;
     try actor.group_fallout(index, now_ms, out);
-    // Only an explicit cancel takes the subtree down. A limit stop, failure or death leaves
-    // the children running: their ends go to the nearest live ancestor (`report_to`), and a
-    // resume finds them.
-    if (state == .cancelled and cause == .cancelled) try actor.cancel_children(index, now_ms, out);
+    // Explicit cancel takes the subtree down. A terminally failed/died workflow also cancels its
+    // live children so no headless workflow children remain orphaned. Other limit stops or
+    // resumable failures leave children running; `tell` lists them in the parent's end notice.
+    const cancel_subtree = (state == .cancelled and cause == .cancelled) or
+        (run.role == .workflow and (state == .failed or state == .died) and run.retry_at == 0);
+    if (cancel_subtree) try actor.cancel_children(index, now_ms, out);
 }
 
 /// Each live child of run `index` ends cancelled, and its own subtree with it.
@@ -2352,6 +2354,21 @@ test "subagents actor: a parent's failure or death leaves its children running; 
     try testing.expect(f.has(.{ .kill = c }));
     try testing.expect(f.has(.{ .kill = g }));
     try testing.expectEqual(State.running, f.state(d));
+}
+
+test "subagents actor: a terminally failed workflow cancels its live children" {
+    var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
+    defer f.deinit();
+    const wf = try f.admit("yw_wf", "sup:s1", .{});
+    f.actor.get(wf).role = .workflow;
+    const c = try f.admit("yw_wc", "yw_wf", .{});
+    try f.send(.{ .turn_ended = .{ .run = wf, .end = .{ .failed = .{
+        .cause = .other,
+        .@"error" = "workflow step refused",
+    } } } });
+    try testing.expectEqual(State.failed, f.state(wf));
+    try testing.expectEqual(State.cancelled, f.state(c));
+    try testing.expect(f.has(.{ .kill = c }));
 }
 
 // reference: src/subagent_host/actor.odin:298 (a0301b53d): Msg_Resume starts any ended run

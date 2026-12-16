@@ -289,19 +289,39 @@ fn caller_owns_or_ancestor(
                 try self_stmt.bind_text(1, target);
                 return self_stmt.step();
             }
+            // A workflow owned by an orchestrator may also handoff runs belonging to that same
+            // orchestrator (e.g. a follow-up rework workflow handing off a prior lane workflow's child).
+            var orch_parent_buf: [128]u8 = undefined;
+            var orch_parent: []const u8 = "";
+            if (caller.role == .workflow) {
+                var p_stmt = try project.prepare(
+                    "SELECT p.id FROM run c JOIN run p ON p.id = c.parent " ++
+                        "WHERE c.id = ?1 AND json_extract(p.data, '$.role') = 'orchestrator' LIMIT 1",
+                );
+                defer p_stmt.finalize();
+                try p_stmt.bind_text(1, caller.id);
+                if (try p_stmt.step()) {
+                    const pid = p_stmt.column_text(0);
+                    if (pid.len > 0 and pid.len <= orch_parent_buf.len) {
+                        @memcpy(orch_parent_buf[0..pid.len], pid);
+                        orch_parent = orch_parent_buf[0..pid.len];
+                    }
+                }
+            }
             var stmt = try project.prepare(
                 \\WITH RECURSIVE chain(parent, depth) AS (
                 \\  SELECT parent, 1 FROM run WHERE id = ?1
                 \\  UNION ALL
                 \\  SELECT r.parent, c.depth + 1 FROM run r JOIN chain c ON r.id = c.parent
-                \\  WHERE c.depth < ?3
+                \\  WHERE c.depth < ?4
                 \\)
-                \\SELECT 1 FROM chain WHERE parent = ?2 LIMIT 1
+                \\SELECT 1 FROM chain WHERE parent = ?2 OR (?3 <> '' AND parent = ?3) LIMIT 1
             );
             defer stmt.finalize();
             try stmt.bind_text(1, target);
             try stmt.bind_text(2, caller.id);
-            try stmt.bind_int(3, actor_module.DEPTH_MAX);
+            try stmt.bind_text(3, orch_parent);
+            try stmt.bind_int(4, actor_module.DEPTH_MAX);
             return stmt.step();
         },
         .subagent, .reviewer, .specialist, .consultant => return false,
@@ -1787,4 +1807,54 @@ test "subagents handoff: trim_packet_toon separates note onto fresh line for sin
     try testing.expect(trimmed.len <= 90);
     const want_note = "\nshown: trimmed to 90B handoff budget (continue=\"q1-hh\")\n";
     try testing.expect(std.mem.find(u8, trimmed, want_note) != null);
+}
+
+test "subagents handoff: workflow under orchestrator can handoff sibling workflow child" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+
+    var orch: run_module.Run = .{
+        .id = "yw_orch_1",
+        .parent = "sup:s_ho",
+        .role = .orchestrator,
+        .state = .running,
+        .created_ms = 1000,
+    };
+    try db_module.run_put(t.db, gpa, &orch, "s_ho", null);
+    var wf1: run_module.Run = .{
+        .id = "yw_wf_1",
+        .parent = "yw_orch_1",
+        .role = .workflow,
+        .state = .failed,
+        .created_ms = 1001,
+    };
+    try db_module.run_put(t.db, gpa, &wf1, "s_ho", null);
+    var child1: run_module.Run = .{
+        .id = "yw_child_1",
+        .parent = "yw_wf_1",
+        .role = .subagent,
+        .state = .done,
+        .created_ms = 1002,
+    };
+    try db_module.run_put(t.db, gpa, &child1, "s_ho", null);
+    var wf2: run_module.Run = .{
+        .id = "yw_wf_2",
+        .parent = "yw_orch_1",
+        .role = .workflow,
+        .state = .running,
+        .created_ms = 1003,
+    };
+    try db_module.run_put(t.db, gpa, &wf2, "s_ho", null);
+    var foreign: run_module.Run = .{
+        .id = "yw_foreign_1",
+        .parent = "sup:s_other",
+        .role = .subagent,
+        .state = .done,
+        .created_ms = 1004,
+    };
+    try db_module.run_put(t.db, gpa, &foreign, "s_other", null);
+    const caller: Caller = .{ .id = "yw_wf_2", .session = "s_ho", .cwd = "", .role = .workflow };
+    try testing.expect(try caller_owns_or_ancestor(t.db, caller, "yw_child_1"));
+    try testing.expect(!try caller_owns_or_ancestor(t.db, caller, "yw_foreign_1"));
 }

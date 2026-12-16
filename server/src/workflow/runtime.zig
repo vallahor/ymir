@@ -568,13 +568,36 @@ const Runtime = struct {
         if (rt.cursor < rt.steps.len) {
             const existing = rt.steps[rt.cursor];
             if (existing.verb != verb or !std.mem.eql(u8, existing.args_hash, args_hash)) {
+                const replaceable_tail = rt.cursor + 1 == rt.steps.len and
+                    existing.state != .done and
+                    !existing.has_side_effect() and
+                    existing.child.len == 0;
+                if (replaceable_tail) {
+                    if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
+                    const ref: journal.StepRef = .{ .run = rt.opts.owner, .n = existing.n };
+                    journal.journal_reset_step(
+                        rt.opts.db,
+                        ref,
+                        verb,
+                        input_json,
+                        safe_to_repeat,
+                        rt.opts.now_ms,
+                    ) catch |err| {
+                        return lua_eval.throw(
+                            ev,
+                            try ev.arena.print("workflow journal error: {t}", .{err}),
+                        );
+                    };
+                    rt.cursor += 1;
+                    return .{ .created = ref };
+                }
                 return rt.trigger_divergence(ev, step_n, existing.verb, verb);
             }
             rt.cursor += 1;
             return .{ .existing = existing };
         }
-        if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
 
+        if (rt.opts.dry_run) return rt.trigger_dry_matched(ev);
         const ref = journal.journal_begin_with_policy(
             rt.opts.db,
             rt.opts.owner,

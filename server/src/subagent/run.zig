@@ -689,7 +689,8 @@ pub const Role = enum {
     pub fn focus(role: Role) focus_module.Role {
         return switch (role) {
             .reviewer => .reviewer,
-            .subagent, .orchestrator, .specialist => .subagent,
+            .orchestrator => .read_only,
+            .subagent, .specialist => .subagent,
             .main, .oracle, .consultant, .workflow => .off,
         };
     }
@@ -1528,6 +1529,7 @@ test "subagents run: Role views and legacy db row decode" {
     try testing.expectEqual(focus_module.Role.reviewer, Role.reviewer.focus());
     try testing.expectEqual(focus_module.Role.subagent, Role.subagent.focus());
     try testing.expectEqual(focus_module.Role.off, Role.consultant.focus());
+    try testing.expectEqual(focus_module.Role.read_only, Role.orchestrator.focus());
     try testing.expect(Role.subagent.is_subagent());
     try testing.expect(Role.reviewer.is_subagent());
     try testing.expect(Role.specialist.is_subagent());

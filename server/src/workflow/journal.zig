@@ -426,6 +426,50 @@ pub fn journal_end(db: Db, ref: StepRef, outcome: Outcome, now_ms: i64) Error!vo
     _ = try stmt.step();
 }
 
+/// Replaces a trailing non-done step that recorded no side effect so `workflow.patch` can fix
+/// invalid arguments on the failed step without triggering replay divergence.
+pub fn journal_reset_step(
+    db: Db,
+    ref: StepRef,
+    verb: Verb,
+    input_json: []const u8,
+    safe_to_repeat: bool,
+    now_ms: i64,
+) Error!void {
+    assert(ref.run.len > 0 and ref.n >= 1);
+    try ensure(db);
+    var hash_buf: [16]u8 = undefined;
+    const args_hash = hash_args(input_json, &hash_buf);
+    try db.begin_immediate();
+    errdefer db.rollback();
+    {
+        var upd = try db.prepare(
+            "UPDATE workflow_step SET verb = ?3, args_hash = ?4, input = ?5, " ++
+                "state = 'pending', child = '', result = NULL, cause = '', attempt = 1, " ++
+                "created = ?6, ended = 0 WHERE run = ?1 AND n = ?2",
+        );
+        defer upd.finalize();
+        try upd.bind_text(1, ref.run);
+        try upd.bind_int(2, ref.n);
+        try upd.bind_text(3, @tagName(verb));
+        try upd.bind_text(4, args_hash);
+        try upd.bind_text(5, input_json);
+        try upd.bind_int(6, now_ms);
+        _ = try upd.step();
+    }
+    {
+        var g_upd = try db.prepare(
+            "INSERT INTO workflow_step_guard(run, n, safe_to_repeat) VALUES(?1, ?2, ?3) " ++
+                "ON CONFLICT(run, n) DO UPDATE SET safe_to_repeat = excluded.safe_to_repeat",
+        );
+        defer g_upd.finalize();
+        try g_upd.bind_text(1, ref.run);
+        try g_upd.bind_int(2, ref.n);
+        try g_upd.bind_int(3, if (safe_to_repeat) @as(i64, 1) else @as(i64, 0));
+        _ = try g_upd.step();
+    }
+    try db.commit();
+}
 /// Marks a cut step for an in-place retry (attempt + 1, state running) and returns the new attempt.
 pub fn journal_retry(db: Db, ref: StepRef, now_ms: i64) Error!u32 {
     assert(ref.run.len > 0 and ref.n >= 1);
