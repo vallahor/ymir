@@ -571,6 +571,8 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
         var step: ?ZigResult = null;
         if (zig_plain(s)) |plain| {
             message = .empty;
+            frames = .empty;
+            framed = false;
             running = plain;
             step = plain.result;
         } else if (zig_counts(s)) |counts| {
@@ -585,7 +587,17 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
         if (step) |result| {
             const plain = running.?;
             switch (result) {
-                .output => |line| try add_message(arena, &message, trim(line)),
+                .output => |line| {
+                    const t = trim(line);
+                    if (zig_frame(t)) |frame| {
+                        framed = true;
+                        if (frames.items.len < test_report.FRAMES_MAX) {
+                            try frames.append(arena, frame);
+                        }
+                    } else if (!framed) {
+                        try add_message(arena, &message, t);
+                    }
+                },
                 .ok => {
                     running = null;
                     try list_zig_pass(arena, &listed, plain.full);
@@ -595,8 +607,22 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
                 .fail => |err| {
                     running = null;
                     if (try add_plain_failure(arena, &failures, plain, message.items, err)) {
-                        frames = .empty;
-                        framed = false;
+                        const f = &failures.items[failures.items.len - 1];
+                        if (frames.items.len > 0) {
+                            var kept: std.ArrayList(Frame) = .empty;
+                            for (frames.items) |frame| {
+                                if (f.line == 0 and starts(frame.symbol, "test.")) {
+                                    f.path = frame.path;
+                                    f.line = frame.line;
+                                }
+                                if (!std_frame(frame.path)) try kept.append(arena, frame);
+                            }
+                            frames = kept;
+                            f.frames = frames.items;
+                        } else {
+                            frames = .empty;
+                            framed = false;
+                        }
                         open = .plain_runner;
                     }
                 },

@@ -258,25 +258,27 @@ fn run_filtered(init: std.process.Init) !u8 {
     if (init.environ_map.get("PATH")) |path| env_cfg.path = path;
     env_cfg.extra_env = extra_buf[0..extra_len];
 
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_file = std.Io.File.stderr().writer(io, &stderr_buf);
+    const err_out = &stderr_file.interface;
+
     var any_failed = false;
     for (plans, 0..) |plan, i| {
         if (plan.matched.len == 0) continue;
         const bin = triples[3 * i + 1];
         const label = triples[3 * i + 2];
-        const totals = try run_binary_filtered(arena, io, bin, label, plan, env_cfg);
-        std.log.info(
-            "{s}: {d}/{d} passed, {d} skipped, {d} failed, {d} crashed, {d} leaks, {d} log errors",
-            .{
-                label,
-                totals.passed,
-                plan.matched.len,
-                totals.skipped,
-                totals.failed,
-                totals.crashed,
-                totals.leaks,
-                totals.logged_errors,
-            },
-        );
+        std.log.info("{s}", .{label});
+        const totals = try run_binary_filtered(arena, io, bin, plan, env_cfg, err_out);
+        const bad_count = totals.failed + totals.crashed + totals.leaks + totals.logged_errors;
+        if (totals.skipped == 0 and bad_count == 0) {
+            try err_out.print("All {d} tests passed.\n", .{totals.passed});
+        } else {
+            try err_out.print(
+                "{d} passed; {d} skipped; {d} failed.\n",
+                .{ totals.passed, totals.skipped, bad_count },
+            );
+        }
+        try err_out.flush();
         if (totals.bad()) any_failed = true;
     }
     return @intFromBool(any_failed);
@@ -286,9 +288,9 @@ fn run_binary_filtered(
     arena: std.mem.Allocator,
     io: std.Io,
     bin: []const u8,
-    label: []const u8,
     plan: BinaryPlan,
     env_cfg: @import("safe_root").IsolatedEnv,
+    err_out: *std.Io.Writer,
 ) !RunTotals {
     const safe_root = @import("safe_root");
     const InMessage = std.zig.Server.Message;
@@ -326,6 +328,8 @@ fn run_binary_filtered(
         while (pos < plan.matched.len) : (pos += 1) {
             const index = plan.matched[pos];
             const name = plan.name_at(index);
+            try err_out.print("{d}/{d} {s}...", .{ pos + 1, plan.matched.len, name });
+            try err_out.flush();
             try client.serveRunTest(index);
             const body = receive_message(
                 arena,
@@ -334,7 +338,8 @@ fn run_binary_filtered(
                 &small,
             ) catch |err| switch (err) {
                 error.EndOfStream, error.ReadFailed => {
-                    std.log.err("{s}: crash in {s}", .{ label, name });
+                    try err_out.writeAll("FAIL (TestCrashed)\n");
+                    try err_out.flush();
                     totals.crashed += 1;
                     pos += 1;
                     crashed = true;
@@ -345,28 +350,33 @@ fn run_binary_filtered(
             var r: std.Io.Reader = .fixed(body);
             const results = try r.takeStruct(InMessage.TestResults, .little);
             if (results.index != index) return error.WrongTestIndex;
+            const has_leak = results.flags.leak_count > 0;
+            const has_log_err = results.flags.log_err_count > 0;
             switch (results.flags.status) {
-                .pass => totals.passed += 1,
-                .skip => totals.skipped += 1,
+                .pass => {
+                    if (has_leak) {
+                        totals.leaks += 1;
+                        try err_out.writeAll("FAIL (MemoryLeak)\n");
+                    } else if (has_log_err) {
+                        totals.logged_errors += 1;
+                        try err_out.writeAll("FAIL (LoggedError)\n");
+                    } else {
+                        totals.passed += 1;
+                        try err_out.writeAll("OK\n");
+                    }
+                },
+                .skip => {
+                    totals.skipped += 1;
+                    try err_out.writeAll("SKIP\n");
+                },
                 .fail => {
                     totals.failed += 1;
-                    std.log.err("{s}: fail: {s}", .{ label, name });
+                    if (has_leak) totals.leaks += 1;
+                    if (has_log_err) totals.logged_errors += 1;
+                    try err_out.writeAll("FAIL (TestFailed)\n");
                 },
             }
-            if (results.flags.leak_count > 0) {
-                totals.leaks += 1;
-                std.log.err(
-                    "{s}: memory leak ({d}): {s}",
-                    .{ label, results.flags.leak_count, name },
-                );
-            }
-            if (results.flags.log_err_count > 0) {
-                totals.logged_errors += 1;
-                std.log.err(
-                    "{s}: logged error ({d}): {s}",
-                    .{ label, results.flags.log_err_count, name },
-                );
-            }
+            try err_out.flush();
         }
         if (!crashed) try client.serveBodylessMessage(.exit);
         child.stdin.?.close(io);
