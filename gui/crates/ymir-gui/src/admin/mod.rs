@@ -11,7 +11,7 @@ pub mod usage;
 
 use rune::{SecretInput, TextEdit};
 use ymir_wire::Transport;
-use ymir_wire::admin::RATES;
+use ymir_wire::admin::{RATES, is_security, write_notice};
 use ymir_wire::types::{SettingKey, SettingValue};
 
 use crate::State;
@@ -27,8 +27,14 @@ pub struct Forms {
     pub custom_url: TextEdit,
     pub custom_models: TextEdit,
     pub custom_key: SecretInput,
-    /// Why the last form was not sent.
-    pub notice: Option<String>,
+    /// The provider whose browser sign-in was started, for its Cancel.
+    pub signin_for: Option<String>,
+    /// Why the last provider form was not sent.
+    pub provider_notice: Option<String>,
+    /// Why the last price form was not sent.
+    pub price_notice: Option<String>,
+    /// What the last acknowledged security write did.
+    pub sandbox_notice: Option<String>,
     /// The filter of the settings search.
     pub search: TextEdit,
     pub price_provider: TextEdit,
@@ -49,7 +55,10 @@ impl Default for Forms {
             custom_url: TextEdit::new(""),
             custom_models: TextEdit::new(""),
             custom_key: SecretInput::empty().single_line(),
-            notice: None,
+            signin_for: None,
+            provider_notice: None,
+            price_notice: None,
+            sandbox_notice: None,
             search: TextEdit::new(""),
             price_provider: TextEdit::new(""),
             price_model: TextEdit::new(""),
@@ -59,8 +68,13 @@ impl Default for Forms {
     }
 }
 
-/// Asks for the providers once the handshake is done, for the first run. Sends at most once.
+/// Asks for the providers once the handshake is done, for the first run (at most once), and
+/// tells each security write the host acknowledged.
 pub fn sync<T: Transport>(s: &mut State<T>) {
+    let acked = std::mem::take(&mut s.client.admin_mut().acked);
+    if let Some(last) = acked.iter().rev().find(|w| is_security(w.key)) {
+        s.pages.forms.sandbox_notice = Some(write_notice(last));
+    }
     if !s.offline
         && s.client.ready()
         && s.client.panels().providers.is_none()

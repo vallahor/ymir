@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::types::{
-    EventType, Method, ModelInfo, ProvidersResult, SettingLayer, SettingValue, WriteScope,
-    wire_enum,
+    EventType, Method, ModelInfo, ProvidersResult, SettingKey, SettingLayer, SettingValue,
+    WriteScope, wire_enum,
 };
 
 /// The rows one `session/policy_log` asks for (`SandboxView.zig`, `POLICY_LOG_MAX`).
@@ -864,8 +864,60 @@ pub struct Admin {
     pub pool: Option<PoolResult>,
     /// The sign-in page the host opened, to show its address.
     pub signin_url: Option<String>,
-    /// The methods the host answered as not found.
+    /// The methods the host answered as not found or unsupported.
     pub unsupported: Vec<Method>,
+    /// The `settings/write` calls the host acknowledged, oldest first, until the pages take
+    /// them (`std::mem::take`).
+    pub acked: Vec<Written>,
+}
+
+/// A `settings/write` the host acknowledged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written {
+    pub scope: WriteScope,
+    pub key: SettingKey,
+    pub value: Value,
+}
+
+/// The note of a session sandbox turned on (`security_flow.zig`).
+pub const SANDBOX_CMD_ON: &str = "OS sandbox on for this session";
+/// The note of a session sandbox turned off (`security_flow.zig`).
+pub const SANDBOX_CMD_OFF: &str =
+    "OS sandbox off for this session: bash runs without the OS boundary";
+
+/// The keys of the sandbox view, whose every acknowledged write is told.
+pub fn is_security(key: SettingKey) -> bool {
+    matches!(
+        key,
+        SettingKey::PolicyEnabled
+            | SettingKey::Sandbox
+            | SettingKey::SandboxLevel
+            | SettingKey::SandboxNet
+            | SettingKey::SecretGrants
+            | SettingKey::PolicyGrants
+    )
+}
+
+/// What an acknowledged write tells (`link.zig`, `write_sandbox`): a grants write is a
+/// revoke; a session sandbox gets the sandbox command wording.
+pub fn write_notice(written: &Written) -> String {
+    let key = written.key.as_str();
+    let place = match written.scope {
+        WriteScope::Global => "globally",
+        WriteScope::Project => "for the project",
+        WriteScope::Session => "for this session",
+    };
+    match (written.key, written.scope, &written.value) {
+        (SettingKey::SecretGrants | SettingKey::PolicyGrants, _, _) => format!("{key}: revoked"),
+        (SettingKey::Sandbox, WriteScope::Session, Value::String(mode)) => if mode == "on" {
+            SANDBOX_CMD_ON
+        } else {
+            SANDBOX_CMD_OFF
+        }
+        .to_owned(),
+        (_, _, Value::Null) => format!("{key}: reset {place}"),
+        (_, _, value) => format!("{key}: {} {place}", value_text(Some(value))),
+    }
 }
 
 impl Admin {
@@ -874,17 +926,20 @@ impl Admin {
         !self.unsupported.contains(&method)
     }
 
-    /// Takes an error reply of `call`: a method the host does not know is kept.
-    pub fn failed(&mut self, call: &Call, error: &crate::jsonrpc::RpcError) {
-        let not_found = error.code == crate::jsonrpc::CODE_METHOD_NOT_FOUND
-            || error
-                .data
-                .as_ref()
-                .is_some_and(|d| d.kind == crate::types::ErrorKind::MethodNotFound);
+    /// Takes an error reply of `call`: a method the host does not know or does not serve
+    /// (kind `unsupported`, as `x-ymir/usage` with no usage reader) is kept. True when the
+    /// error only tells that: the page shows "not available", not an error.
+    pub fn failed(&mut self, call: &Call, error: &crate::jsonrpc::RpcError) -> bool {
+        use crate::types::ErrorKind;
+        let unserved = error.code == crate::jsonrpc::CODE_METHOD_NOT_FOUND
+            || error.data.as_ref().is_some_and(|d| {
+                matches!(d.kind, ErrorKind::MethodNotFound | ErrorKind::Unsupported)
+            });
         let method = call.method();
-        if not_found && self.serves(method) {
+        if unserved && self.serves(method) {
             self.unsupported.push(method);
         }
+        unserved
     }
 
     /// Takes the reply of `call`; a key, sign-in or custom provider reply gives the providers.
@@ -970,6 +1025,42 @@ mod tests {
     use super::*;
     use crate::types::{KeySource, ProviderInfo, SettingLayerValue};
     use serde_json::json;
+
+    fn written(scope: WriteScope, key: SettingKey, value: Value) -> String {
+        write_notice(&Written { scope, key, value })
+    }
+
+    #[test]
+    fn write_notices_tell_the_layer_the_revoke_and_the_session_sandbox() {
+        assert_eq!(
+            written(WriteScope::Session, SettingKey::Sandbox, json!("off")),
+            SANDBOX_CMD_OFF
+        );
+        assert_eq!(
+            written(WriteScope::Project, SettingKey::Sandbox, json!("off")),
+            "sandbox: off for the project"
+        );
+        assert_eq!(
+            written(WriteScope::Global, SettingKey::PolicyEnabled, Value::Null),
+            "policy_enabled: reset globally"
+        );
+        assert_eq!(
+            written(WriteScope::Session, SettingKey::PolicyGrants, json!([])),
+            "policy_grants: revoked"
+        );
+        assert!(is_security(SettingKey::SecretGrants));
+    }
+
+    #[test]
+    fn an_unsupported_error_marks_the_method_unserved() {
+        let mut admin = Admin::default();
+        let error: crate::jsonrpc::RpcError = serde_json::from_value(json!({
+            "code": -32000, "message": "no reader", "data": {"kind": "unsupported"}
+        }))
+        .unwrap();
+        assert!(admin.failed(&Call::Limits, &error));
+        assert!(!admin.serves(Method::Usage));
+    }
 
     fn schema(key: &str) -> SettingSchema {
         SettingSchema {

@@ -2,10 +2,10 @@
 //! the custom providers, a provider's models and the credential pool; and the first run's
 //! "Set up a provider" when no provider is set.
 
-use rune::{El, col, row, secret_input, text};
+use rune::{El, TextEdit, col, row, secret_input, text};
 use rune_kit::{Button, Kit, TextInput};
 use ymir_wire::Transport;
-use ymir_wire::admin::{SigninAction, custom_params, key_text, no_provider};
+use ymir_wire::admin::{SigninAction, SigninPhase, custom_params, key_text, no_provider};
 use ymir_wire::settings::Section;
 use ymir_wire::types::KeySource;
 
@@ -61,6 +61,7 @@ pub fn section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
             line = line.child(
                 Button::new("Sign in")
                     .on_press(move |s: &mut State<T>| {
+                        s.pages.forms.signin_for = Some(id.clone());
                         s.client.provider_signin(&id, SigninAction::SignIn);
                     })
                     .build(k)
@@ -82,6 +83,16 @@ pub fn section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     if let Some(phase) = result.signin.phase {
         let words = format!("Sign-in: {} {}", phase.as_str(), result.signin.message);
         list = list.child(muted(k, "signin-state", words.trim_end()));
+        if let (SigninPhase::Waiting, Some(id)) = (phase, s.pages.forms.signin_for.clone()) {
+            list = list.child(
+                Button::new("Cancel sign-in")
+                    .on_press(move |s: &mut State<T>| {
+                        s.client.provider_signin(&id, SigninAction::Cancel);
+                    })
+                    .build(k)
+                    .key("signin-cancel"),
+            );
+        }
     }
     if let Some(url) = &s.client.admin().signin_url {
         list = list.child(muted(k, "signin-url", &format!("Sign-in page: {url}")));
@@ -106,7 +117,7 @@ pub fn section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
 fn open_key<T: Transport>(s: &mut State<T>, id: &str) {
     let forms = &mut s.pages.forms;
     forms.key.clear();
-    forms.notice = None;
+    forms.provider_notice = None;
     forms.key_for = (forms.key_for.as_deref() != Some(id)).then(|| id.to_owned());
 }
 
@@ -146,10 +157,10 @@ fn save_key<T: Transport>(s: &mut State<T>) {
     let secret = s.pages.forms.key.take_secret();
     let key = secret.expose_secret(|text| text.trim().to_owned());
     if key.is_empty() {
-        s.pages.forms.notice = Some("Type a key first".into());
+        s.pages.forms.provider_notice = Some("Type a key first".into());
         return;
     }
-    s.pages.forms.notice = None;
+    s.pages.forms.provider_notice = None;
     s.pages.forms.key_for = None;
     s.client.set_provider_key(&id, Some(key));
 }
@@ -234,7 +245,7 @@ fn custom<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
 fn save_custom<T: Transport>(s: &mut State<T>) {
     let target = s.client.custom_target();
     let forms = &mut s.pages.forms;
-    let key = forms.custom_key.take_secret().expose_secret(str::to_owned);
+    let key = forms.custom_key.expose_secret(str::to_owned);
     match custom_params(
         target.session,
         target.root,
@@ -244,13 +255,16 @@ fn save_custom<T: Transport>(s: &mut State<T>) {
         &forms.custom_models.text,
     ) {
         Ok(params) => {
-            *forms = super::Forms {
-                providers_asked: forms.providers_asked,
-                ..super::Forms::default()
-            };
+            forms.custom_open = false;
+            forms.custom_name = TextEdit::new("");
+            forms.custom_url = TextEdit::new("");
+            forms.custom_models = TextEdit::new("");
+            forms.custom_key.clear();
+            forms.provider_notice = None;
             s.client.set_custom_provider(&params);
         }
-        Err(why) => forms.notice = Some(why.to_owned()),
+        // The typed key stays in its masked field only.
+        Err(why) => forms.provider_notice = Some(why.to_owned()),
     }
 }
 
@@ -305,7 +319,7 @@ fn pool<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
 }
 
 fn notice<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
-    match &s.pages.forms.notice {
+    match &s.pages.forms.provider_notice {
         Some(why) => text(why.as_str())
             .key("admin-notice")
             .role("alert")

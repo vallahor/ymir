@@ -8,6 +8,7 @@ use ymir_wire::Transport;
 use ymir_wire::admin::{
     PriceOverrideAction, RATES, Rates, parse_rates, price_text, refresh_text, window_text,
 };
+use ymir_wire::types::Method;
 
 use crate::State;
 use crate::pages::{heading, muted};
@@ -15,7 +16,8 @@ use crate::pages::{heading, muted};
 /// Asks for the limits and the prices the first time the page opens.
 pub fn load<T: Transport>(s: &mut State<T>) {
     let admin = s.client.admin();
-    let (limits, prices) = (admin.limits.is_none(), admin.prices.is_none());
+    let limits = admin.limits.is_none() && admin.serves(Method::Usage);
+    let prices = admin.prices.is_none();
     if limits {
         s.client.load_limits();
     }
@@ -39,6 +41,13 @@ fn limits<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
         .label("Provider limits")
         .gap(2.0)
         .child(heading(k, "usage-limits-title", "Provider limits"));
+    if !s.client.admin().serves(Method::Usage) {
+        return block.child(muted(
+            k,
+            "usage-limits-unavailable",
+            "Provider limits are not available on this host",
+        ));
+    }
     let Some(limit) = &s.client.admin().limits else {
         return block.child(muted(k, "usage-limits-loading", "Loading limits…"));
     };
@@ -143,7 +152,7 @@ fn prices<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     if let Some(refresh) = &s.client.admin().refresh {
         block = block.child(muted(k, "price-refresh-result", &refresh_text(refresh)));
     }
-    if let Some(why) = &forms.notice {
+    if let Some(why) = &forms.price_notice {
         block = block.child(muted(k, "price-notice", why));
     }
     block
@@ -154,16 +163,16 @@ fn set_price<T: Transport>(s: &mut State<T>) {
     let provider = forms.price_provider.text.trim().to_owned();
     let model = forms.price_model.text.trim().to_owned();
     if provider.is_empty() || model.is_empty() {
-        forms.notice = Some("A price needs a provider and a model".into());
+        forms.price_notice = Some("A price needs a provider and a model".into());
         return;
     }
     let texts: [&str; RATES.len()] = std::array::from_fn(|at| forms.rates[at].text.as_str());
     match parse_rates(texts) {
         Ok(rates) => {
-            forms.notice = None;
+            forms.price_notice = None;
             s.client
                 .price_override(PriceOverrideAction::Set, Some((&provider, &model)), rates);
         }
-        Err(why) => forms.notice = Some(why),
+        Err(why) => forms.price_notice = Some(why),
     }
 }

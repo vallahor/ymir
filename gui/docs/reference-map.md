@@ -486,7 +486,7 @@ Make them again:
 - Wire: `settings/write`, `settings/read`, `session/policy_log`.
 - Zig source: `ui/app/SandboxView.zig`, `security_flow.zig`.
 - Odin source: `src/gui/app_sandbox.odin`, `app_security.odin`, `app_trust.odin`.
-- Rust source: `crates/ymir-gui/src/admin/sandbox.rs` (scene `sandbox`), `crates/ymir-wire/src/admin.rs` (`Scope`, `layer_value`, `grants`, `revoked`, `PolicyLogRow`). Done: the Policy and OS sandbox switches of each layer (global, project, session) with Inherit, the revoke of secret and policy grants (project and session only), the policy log with a note when the host lacks `session/policy_log`. The level and network selects write the project layer. Not done: the policy default, the rule lists, `net_allow`, the effective banner and the `/ymir-sandbox` command.
+- Rust source: `crates/ymir-gui/src/admin/sandbox.rs` (scene `sandbox`), `crates/ymir-wire/src/admin.rs` (`Scope`, `layer_value`, `grants`, `revoked`, `PolicyLogRow`). Done: the Policy and OS sandbox choice (Inherit, Off, On) of each layer (global, project, session), a notice of each acknowledged security write, the revoke of secret and policy grants (project and session only), the policy log with a note when the host lacks `session/policy_log`. The level and network selects write the project layer. Not done: the policy default, the rule lists, `net_allow`, the effective banner and the `/ymir-sandbox` command.
 
 ## Gaps in the captures
 

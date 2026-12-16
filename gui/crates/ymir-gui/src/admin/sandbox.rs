@@ -1,8 +1,8 @@
-//! The sandbox layers: the Policy switch and the OS sandbox switch of each scope layer, the
+//! The sandbox layers: the Policy and OS sandbox choice (Inherit, Off, On) of each layer, the
 //! secret and policy grants with their revoke, and the policy log (`session/policy_log`).
 
-use rune::{El, col, row, text};
-use rune_kit::{Button, Kit, Switch};
+use rune::{El, Tx, col, row, text};
+use rune_kit::{Button, Kit, SegmentedControl};
 use serde_json::Value;
 use ymir_wire::Transport;
 use ymir_wire::admin::{Scope, grants, layer_value, policy_row_text, revoked};
@@ -15,6 +15,13 @@ use crate::pages::{heading, muted};
 const SWITCHES: [(SettingKey, &str); 2] = [
     (SettingKey::PolicyEnabled, "Policy"),
     (SettingKey::Sandbox, "OS sandbox"),
+];
+
+/// The three choices of a layer: an explicit off differs from no value (inherit).
+const CHOICES: [(&str, Option<OnOff>); 3] = [
+    ("Inherit", None),
+    ("Off", Some(OnOff::Off)),
+    ("On", Some(OnOff::On)),
 ];
 
 const GRANTS: [(SettingKey, &str); 2] = [
@@ -52,34 +59,31 @@ fn layer<T: Transport + 'static>(s: &State<T>, k: &Kit, scope: Scope) -> El {
             .and_then(|v| layer_value(v, scope))
             .and_then(Value::as_str)
             .and_then(OnOff::parse);
-        let next = if set == Some(OnOff::On) {
-            OnOff::Off
-        } else {
-            OnOff::On
-        };
-        let words = format!("{name} ({})", set.map_or("inherit", OnOff::as_str));
-        line = line.child(
-            Switch::new(set == Some(OnOff::On))
-                .label(format!("{} {name}", scope.label()))
-                .description(words)
-                .on_toggle(move |s: &mut State<T>| {
-                    let value = Value::String(next.as_str().to_owned());
+        let at = CHOICES.iter().position(|(_, choice)| *choice == set);
+        let id = format!("{}-{}", scope.id(), key.as_str());
+        let mut choice = SegmentedControl::new(&CHOICES.map(|(label, _)| label), at)
+            .label(format!("{} {name}", scope.label()))
+            .on_pick(move |s: &mut State<T>, picked: usize, _: &mut Tx| {
+                let Some((_, choice)) = CHOICES.get(picked) else {
+                    return;
+                };
+                if Some(picked) != at {
+                    let value = choice.map_or(Value::Null, |c| Value::String(c.as_str().into()));
                     s.client.write_setting_in(scope.write_scope(), key, value);
-                })
-                .build(k)
-                .key(key.as_str()),
-        );
-        if set.is_some() {
-            line = line.child(
-                Button::new("Inherit")
-                    .on_press(move |s: &mut State<T>| {
-                        s.client
-                            .write_setting_in(scope.write_scope(), key, Value::Null);
-                    })
-                    .build(k)
-                    .key(format!("{}-inherit", key.as_str())),
-            );
+                }
+            })
+            .fit();
+        for (i, (label, _)) in CHOICES.iter().enumerate() {
+            choice = choice.segment_key(i, format!("{id}-{}", label.to_lowercase()));
         }
+        line = line
+            .child(
+                text(name)
+                    .key(format!("{}-name", key.as_str()))
+                    .font(k.ty.ui)
+                    .color(k.c.text_base),
+            )
+            .child(choice.build(k).key(id));
     }
     let mut block = col()
         .key(format!("layer-{}", scope.id()))
@@ -95,9 +99,9 @@ fn layer<T: Transport + 'static>(s: &State<T>, k: &Kit, scope: Scope) -> El {
                 block = block.child(
                     Button::new(format!("Revoke {name}: {grant}"))
                         .on_press(move |s: &mut State<T>| {
+                            // The notice comes with the host's acknowledgement (`super::sync`).
                             s.client
                                 .write_setting_in(scope.write_scope(), key, value.clone());
-                            s.pages.forms.notice = Some(format!("{}: revoked", key.as_str()));
                         })
                         .build(k)
                         .key(format!("revoke-{}-{grant}", key.as_str())),
@@ -122,7 +126,7 @@ fn policy_log<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
                 .build(k)
                 .key("policy-log-refresh"),
         );
-    if let Some(why) = &s.pages.forms.notice {
+    if let Some(why) = &s.pages.forms.sandbox_notice {
         block = block.child(muted(k, "sandbox-notice", why));
     }
     if !admin.serves(Method::SessionPolicyLog) {

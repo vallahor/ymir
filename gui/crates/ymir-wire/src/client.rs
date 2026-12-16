@@ -74,6 +74,7 @@ enum Pending {
     Usage,
     /// A `settings/write` of `key`: the host's acknowledgement puts `value` in force.
     SettingWrite {
+        scope: WriteScope,
         key: SettingKey,
         value: Value,
     },
@@ -435,7 +436,7 @@ impl<T: Transport> Client<T> {
         self.load(
             Method::SettingsWrite,
             &params,
-            Pending::SettingWrite { key, value },
+            Pending::SettingWrite { scope, key, value },
         );
     }
 
@@ -858,8 +859,10 @@ impl<T: Transport> Client<T> {
                         }
                     }
                 }
-                if let Pending::Admin(call) = &pending {
-                    self.admin.failed(call, &error);
+                if let Pending::Admin(call) = &pending
+                    && self.admin.failed(call, &error)
+                {
+                    return true;
                 }
                 self.error = Some(format!("{}: {}", pending_name(&pending), error.message));
                 return true;
@@ -987,8 +990,15 @@ impl<T: Transport> Client<T> {
                 }
                 true
             }
-            Pending::SettingWrite { key, value } => {
-                self.panels.set_setting(key, value);
+            Pending::SettingWrite { scope, key, value } => {
+                // Only the session layer is sure to be in force; a lower layer waits for the
+                // `settings/read` that follows.
+                if scope == WriteScope::Session && !value.is_null() {
+                    self.panels.set_setting(key, value.clone());
+                }
+                self.admin
+                    .acked
+                    .push(crate::admin::Written { scope, key, value });
                 self.load_settings();
                 true
             }

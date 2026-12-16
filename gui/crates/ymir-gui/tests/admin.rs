@@ -8,7 +8,7 @@ use rune::{Env, Key, KeyEvent, Runtime, TextEdit};
 use serde_json::{Value, json};
 use ymir_gui::{SIZE, State, app_with, fixture};
 use ymir_wire::fixtures::event;
-use ymir_wire::types::KeySource;
+use ymir_wire::types::{ErrorKind, KeySource};
 use ymir_wire::{Client, EventType, FakeHost, Method};
 
 const DT: f64 = 1.0 / 60.0;
@@ -367,11 +367,9 @@ fn the_sandbox_policy_toggle_writes_its_own_scope() {
     open_section(&mut rt, "sandbox");
     let tree = rt.accessibility_json();
     assert!(by_key(&tree, "layer-global").is_some());
-    rt.click_by_role_in("layer-session", "switch", "Session Policy");
-    rt.frame(DT);
+    click(&mut rt, "session-policy_enabled-on");
     pump(&mut rt);
-    rt.click_by_role_in("layer-project", "switch", "Project OS sandbox");
-    rt.frame(DT);
+    click(&mut rt, "project-sandbox-on");
     pump(&mut rt);
     let sent = requests(&rt, Method::SettingsWrite);
     assert_eq!(sent.len(), 2);
@@ -381,11 +379,122 @@ fn the_sandbox_policy_toggle_writes_its_own_scope() {
     assert_eq!(sent[1]["scope"], json!("project"));
     assert_eq!(sent[1]["key"], json!("sandbox"));
     assert_eq!(sent[1]["value"], json!("on"));
+    assert!(notice(&rt).contains("sandbox: on for the project"));
     click(&mut rt, "revoke-secret_grants-GITHUB_TOKEN");
     let sent = requests(&rt, Method::SettingsWrite);
     assert_eq!(sent[2]["scope"], json!("project"));
     assert_eq!(sent[2]["key"], json!("secret_grants"));
     assert_eq!(sent[2]["value"], json!(["NPM_TOKEN"]));
+    pump(&mut rt);
+    assert_eq!(notice(&rt), "secret_grants: revoked");
+    assert_clean(&rt);
+}
+
+/// The text of the sandbox notice, empty when none shows.
+fn notice(rt: &Gui) -> String {
+    by_key(&rt.accessibility_json(), "sandbox-notice").map_or_else(String::new, |n| {
+        n.get("label")
+            .or_else(|| n.get("name"))
+            .or_else(|| n.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    })
+}
+
+/// A regression: an explicit off of a layer differs from inherit, and a session sandbox off
+/// tells that bash runs without the OS boundary once the host acknowledges it.
+#[test]
+fn a_layer_off_differs_from_inherit_and_a_session_off_is_told() {
+    let mut rt = runtime(sandbox_host);
+    open_section(&mut rt, "sandbox");
+    let tree = rt.accessibility_json();
+    let off = by_key(&tree, "session-sandbox-off").expect("the session off segment");
+    let inherit = by_key(&tree, "session-sandbox-inherit").expect("the inherit segment");
+    assert_ne!(off, inherit);
+    assert!(checked(off), "the session sets off: {off}");
+    assert!(!checked(inherit), "the session does not inherit: {inherit}");
+    assert!(checked(by_key(&tree, "global-sandbox-inherit").unwrap()));
+    // Off again sends nothing: the layer is off already.
+    click(&mut rt, "session-sandbox-off");
+    assert!(requests(&rt, Method::SettingsWrite).is_empty());
+
+    let mut rt = runtime(pages_host);
+    open_section(&mut rt, "sandbox");
+    click(&mut rt, "session-sandbox-off");
+    pump(&mut rt);
+    let sent = requests(&rt, Method::SettingsWrite);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["scope"], json!("session"));
+    assert_eq!(sent[0]["value"], json!("off"));
+    assert_eq!(notice(&rt), ymir_wire::admin::SANDBOX_CMD_OFF);
+    assert_clean(&rt);
+}
+
+fn checked(node: &Value) -> bool {
+    let text = node.to_string();
+    text.contains("\"checked\"") || text.contains("\"selected\"")
+}
+
+/// A regression: a revoke the host refuses says nothing of a revoke, and the sandbox notice
+/// shows only on its own page.
+#[test]
+fn a_refused_revoke_is_not_told_and_the_notice_stays_on_its_page() {
+    fn refusing() -> State<FakeHost> {
+        let mut state = sandbox_host();
+        state.client.transport_mut().refuse_as(
+            Method::SettingsWrite,
+            "read only",
+            ErrorKind::Forbidden,
+        );
+        state
+    }
+    let mut rt = runtime(refusing);
+    open_section(&mut rt, "sandbox");
+    click(&mut rt, "revoke-secret_grants-GITHUB_TOKEN");
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::SettingsWrite).len(), 1);
+    assert!(!rt.accessibility_json().to_string().contains("revoked"));
+
+    let mut rt = runtime(sandbox_host);
+    open_section(&mut rt, "sandbox");
+    click(&mut rt, "revoke-secret_grants-GITHUB_TOKEN");
+    pump(&mut rt);
+    assert_eq!(notice(&rt), "secret_grants: revoked");
+    click(&mut rt, "section-providers");
+    let tree = rt.accessibility_json();
+    assert!(
+        !tree.to_string().contains("revoked"),
+        "not on the providers page"
+    );
+    assert!(by_key(&tree, "admin-notice").is_some_and(|n| !n.to_string().contains("alert")));
+    assert_clean(&rt);
+}
+
+/// A regression: a host with no usage reader answers `x-ymir/usage` as unsupported; the page
+/// says the limits are not available, shows no error and does not ask again.
+#[test]
+fn unsupported_limits_show_not_available() {
+    fn no_reader() -> State<FakeHost> {
+        let mut state = pages_host();
+        state.client.transport_mut().refuse_as(
+            Method::Usage,
+            "no account usage reader",
+            ErrorKind::Unsupported,
+        );
+        state
+    }
+    let mut rt = runtime(no_reader);
+    select_s1(&mut rt);
+    click(&mut rt, "t-usage");
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "usage-limits-unavailable").is_some());
+    assert!(by_key(&tree, "usage-limits-loading").is_none());
+    assert_eq!(rt.state.client.error(), None);
+    click(&mut rt, "window-7d");
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::Usage).len(), 1, "asked once");
     assert_clean(&rt);
 }
 
