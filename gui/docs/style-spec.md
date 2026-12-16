@@ -103,8 +103,8 @@ the compact styles are in `metrics.zig:87-94`.
 | caption | 12 / 18 | `ty.text_xsmall` |
 | stat | 11 / 17 | Ymir const `STAT` |
 | mono | 13 / 20, SF Mono (code blocks: pitch 19.5, `metrics.zig:147`) | `ty.mono` |
-| bold | 14 / 20, 700 | Ymir const `BOLD` |
-| h1 / h2 / h3 | 20 / 31, 18 / 27.5, 16 / 24, 700 (`metrics.zig:182`) | Ymir consts (Markdown headings) |
+| bold | 14 / 20, 600 (semibold, `font.zig:51-54`) | Ymir const `BOLD` |
+| h1 / h2 / h3 | 20 / 31, 18 / 27.5, 16 / 24, 600 (`metrics.zig:182`) | Ymir consts (Markdown headings) |
 
 Rune APIs:
 
@@ -114,9 +114,10 @@ Rune APIs:
   `ty.mono`: `TextStyle::new(13.0, 400.0).family(Family::SystemMono).lh(20.0)`.
 - `Family::Named(..)` takes an installed family or a CSS list and falls back to the sans slot
   (`tok.rs:36-39`). `AppSpec.families` sets the sans and mono slots (`rune-ref/crates/rune/src/tooling.rs:36-41`,
-  index `docs/api-index.md:1884`). Set `families: ("SF Pro Text, Inter", "ui-monospace")` in
-  `spec()` (`src/lib.rs:479`). If Rune cannot find SF Pro by name, it keeps Inter. Record that
-  gap in the lane report; do not bundle SF Pro (licence).
+  index `docs/api-index.md:1884`). Set `families: ("System Font, Inter", "ui-monospace")` in
+  `spec()` (`src/lib.rs:479`). Rune maps "System Font" to the macOS UI font
+  (`rune-text/src/system_fonts/apple_names.rs:35-45`); "SF Pro" is not a system name there. Do
+  not bundle SF Pro (licence).
 - The opencode theme shows a full `Type` declaration (`rune-ref/themes/opencode/src/lib.rs:281-294`)
   and font files with `AppSpec::fonts` (`lib.rs:55-59`).
 

@@ -209,12 +209,12 @@ pub fn ymir(dark: bool) -> &'static Ymir {
 
 /// Stat figures: 11 / 17.
 pub const STAT: TextStyle = TextStyle::new(11.0, 400.0).lh(17.0);
-/// Bold UI text: 14 / 20, 700.
-pub const BOLD: TextStyle = TextStyle::new(14.0, 700.0).lh(20.0);
-/// Markdown headings.
-pub const H1: TextStyle = TextStyle::new(20.0, 700.0).lh(31.0);
-pub const H2: TextStyle = TextStyle::new(18.0, 700.0).lh(27.5);
-pub const H3: TextStyle = TextStyle::new(16.0, 700.0).lh(24.0);
+/// Bold UI text: 14 / 20, semibold (`font.zig:51-54` loads `NSFontWeightSemibold`).
+pub const BOLD: TextStyle = TextStyle::new(14.0, 600.0).lh(20.0);
+/// Markdown headings, semibold as `BOLD`.
+pub const H1: TextStyle = TextStyle::new(20.0, 600.0).lh(31.0);
+pub const H2: TextStyle = TextStyle::new(18.0, 600.0).lh(27.5);
+pub const H3: TextStyle = TextStyle::new(16.0, 600.0).lh(24.0);
 /// Code blocks: the mono face on a 19.5 pitch (`metrics.zig:147`).
 pub const CODE_BLOCK: TextStyle = TextStyle::new(13.0, 400.0)
     .family(Family::SystemMono)
