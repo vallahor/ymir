@@ -224,6 +224,10 @@ pub const Eval = struct {
     /// result). null: the library's value.
     on_string_field: ?*const fn (ev: *Eval, s: Value, k: Value, lib_value: Value) Error!Value =
         null,
+    /// t[k] for a text-like table whose metatable is the string metatable: called when neither
+    /// the table nor the string metatable's __index gives k (codemode: an error that names the
+    /// fields a text result has). null: nil.
+    on_text_table_miss: ?*const fn (ev: *Eval, t: TableId, k: Value) Error!Value = null,
     cs: CallStack = .{},
     ret: []const Value = &.{},
     /// The values of the last call or `...` of an IR list, for the next instruction (ir.zig).

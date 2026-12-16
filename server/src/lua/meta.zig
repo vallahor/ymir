@@ -153,8 +153,23 @@ pub fn mm_call1(ev: *Eval, h: Value, args: []const Value) Error!Value {
     return if (r.len > 0) r[0] else NIL;
 }
 
-/// t[k] when the raw get found nil and t has a metatable (lvm.c luaV_finishget).
+/// t[k] when the raw get found nil and t has a metatable (lvm.c luaV_finishget). A text-like
+/// table with the string metatable that gets nil gives the embedder's value
+/// (`Eval.on_text_table_miss`).
 pub fn index_meta(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
+    const v = try index_chain(ev, t, k, site);
+    if (v.kind != .nil) return v;
+    const on_text_table_miss = ev.on_text_table_miss orelse return v;
+    if (t.kind != .table) return v;
+    const ti = @backingInt(t.u.t);
+    if (ev.o.tables.items(.meta)[ti] != .text) return v;
+    const mt = ev.o.tables.items(.mt)[ti];
+    if (mt == .none or mt != ev.string_mt) return v;
+    return on_text_table_miss(ev, t.u.t, k);
+}
+
+/// The value the __index chain of t gives for k, nil when it gives none.
+fn index_chain(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
     var cur = t;
     for (0..MAXTAGLOOP) |i| {
         if (cur.kind != .table or table_mt(ev, cur.u.t) == .none) {
@@ -405,4 +420,148 @@ pub fn pairs_meta(ev: *Eval, t: Value) Error!?[]const Value {
     if (h.kind == .nil) return null;
     const r = try mm_call(ev, h, &.{t});
     return lib.ret3(ev, lib.arg(r, 0), lib.arg(r, 1), lib.arg(r, 2));
+}
+
+/// The most keys table_keys_list names.
+pub const KEYS_LIST_MAX: u32 = 64;
+
+/// The string keys of t that hold a value, in byte order, joined by ", " (in the run arena): at
+/// most `max_keys` of them, then ", ..." when t has more (an error that names the fields a
+/// result has). `max_keys` is at most KEYS_LIST_MAX.
+pub fn table_keys_list(ev: *Eval, t: TableId, max_keys: u32) Error![]const u8 {
+    assert(max_keys <= KEYS_LIST_MAX);
+    const tables = ev.o.tables.slice();
+    const keys = tables.items(.keys)[@backingInt(t)].items;
+    const vals = tables.items(.vals)[@backingInt(t)].items;
+    assert(keys.len == vals.len);
+    // The least keys found so far, in order; the slot after them takes the key being placed.
+    var least: [KEYS_LIST_MAX + 1][]const u8 = undefined;
+    var count: u32 = 0;
+    var total: usize = 0;
+    for (keys, vals) |k, v| {
+        if (k.kind != .string or v.kind == .nil) continue;
+        total += 1;
+        const name = value.as_str(&ev.o, k);
+        var at = count;
+        while (at > 0 and std.mem.lessThan(u8, name, least[at - 1])) : (at -= 1) {
+            least[at] = least[at - 1];
+        }
+        least[at] = name;
+        if (count < max_keys) count += 1;
+    }
+    var list: std.ArrayList(u8) = .empty;
+    for (least[0..count], 0..) |name, i| {
+        if (i > 0) try list.appendSlice(ev.arena, ", ");
+        try list.appendSlice(ev.arena, name);
+    }
+    if (total > count) try list.appendSlice(ev.arena, if (count > 0) ", ..." else "...");
+    return list.items;
+}
+
+const testing = std.testing;
+
+/// The test hook of `Eval.on_text_table_miss`: the key and the keys the table has.
+fn test_text_table_miss(ev: *Eval, t: TableId, k: Value) Error!Value {
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    const key = value.basic_tostring(&ev.o, &buf, k);
+    const text = try ev.arena.print("<no {s} in {s}>", .{ key, try table_keys_list(ev, t, 8) });
+    return value.str_copy(&ev.o, ev.arena, text);
+}
+
+/// as_result(t): t as a text-like table with the string metatable (codemode's text result).
+fn test_as_result(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const t = lib.arg(args, 0);
+    if (t.kind != .table) return eval.throw(ev, "as_result: table expected");
+    ev.o.tables.items(.meta)[@backingInt(t.u.t)] = .text;
+    ev.o.tables.items(.mt)[@backingInt(t.u.t)] = ev.string_mt;
+    return lib.ret1(ev, t);
+}
+
+/// keys(t, max): table_keys_list as a string.
+fn test_keys(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const t = lib.arg(args, 0);
+    const max = lib.arg(args, 1);
+    if (t.kind != .table or max.kind != .int) return eval.throw(ev, "keys: table and integer");
+    const list = try table_keys_list(ev, t.u.t, @intCast(max.u.i));
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, list));
+}
+
+fn test_setup(ev: *Eval) Error!void {
+    try lib.set_fn(ev, ev.globals, "as_result", test_as_result);
+    try lib.set_fn(ev, ev.globals, "keys", test_keys);
+}
+
+fn test_setup_hook(ev: *Eval) Error!void {
+    try test_setup(ev);
+    ev.on_text_table_miss = test_text_table_miss;
+}
+
+/// The output of a run of `source` after `setup`.
+fn expect_output(
+    setup: *const fn (ev: *Eval) Error!void,
+    source: []const u8,
+    expected: []const u8,
+) !void {
+    const engine = @import("engine.zig");
+    const host = @import("host.zig");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    _ = try engine.run(testing.allocator, w.host(), source, .{ .setup = setup });
+    try testing.expectEqualStrings(expected, out.written());
+}
+
+test "a missing field of a text-like table goes to on_text_table_miss, a found one does not" {
+    const source =
+        \\local r = as_result({ text = "abc", path = "a" })
+        \\local function get(t, k) return t[k] end
+        \\print(r.missing)
+        \\print(get(r, "missing"))
+        \\print(get(r, 1))
+        \\print(r.path, get(r, "text"), r:match("b"), r:upper(), get(r, "len") == string.len)
+        \\local plain = setmetatable({}, getmetatable(""))
+        \\print(({}).missing, plain.missing, get(plain, "missing"), plain.len == string.len)
+        \\
+    ;
+    try expect_output(test_setup_hook, source,
+        \\<no missing in path, text>
+        \\<no missing in path, text>
+        \\<no 1 in path, text>
+        \\a abc b ABC true
+        \\nil nil nil true
+        \\
+    );
+    // No hook: the missing field is nil, as plain Lua gives it.
+    try expect_output(test_setup, source,
+        \\nil
+        \\nil
+        \\nil
+        \\a abc b ABC true
+        \\nil nil nil true
+        \\
+    );
+}
+
+test "table_keys_list gives the string keys in byte order and cuts at max_keys" {
+    try expect_output(test_setup,
+        \\local t = { "x", b = 1, a = 2, d = 3, c = 4, [2.5] = 5 }
+        \\print(keys(t, 8))
+        \\print(keys(t, 4))
+        \\print(keys(t, 2))
+        \\print(keys(t, 0))
+        \\t.a = nil
+        \\print(keys(t, 2))
+        \\print("[" .. keys({}, 2) .. "]", "[" .. keys({ 1, 2 }, 0) .. "]")
+        \\
+    ,
+        \\a, b, c, d
+        \\a, b, c, d
+        \\a, b, ...
+        \\...
+        \\b, c, ...
+        \\[] []
+        \\
+    );
 }

@@ -217,10 +217,52 @@ fn lib_log(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return &.{};
 }
 
-/// The values shown and joined by spaces, out as one text line.
+/// The values shown, out as one text output. One value, or values that each show as one line with
+/// at most one text-like table (a tool result) among them: joined by spaces, as print joins them.
+/// A shown value with a line break, or two text-like tables: joined by line breaks, so two results
+/// never share a line. The separator is known only after the last show: each shown value goes
+/// above the end of `ev.line_buf` after its length, then the values move down over the lengths.
 fn lib_text(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    try show_line(ev, args, .text);
+    if (args.len < 2) {
+        try show_line(ev, args, .text);
+        return &.{};
+    }
+    const LEN_BYTES = @sizeOf(usize);
+    const start = ev.line_buf.items.len;
+    defer ev.line_buf.shrinkRetainingCapacity(start);
+    var text_tables: u32 = 0;
+    var line_break = false;
+    for (args) |v| {
+        var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+        const s = try host.show(ev, v, &buf);
+        if (v.kind == .table and ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) {
+            text_tables += 1;
+        }
+        if (std.mem.findScalar(u8, s, '\n') != null) line_break = true;
+        const len: [LEN_BYTES]u8 = @bitCast(s.len);
+        try ev.line_buf.appendSlice(ev.arena, &len);
+        try ev.line_buf.appendSlice(ev.arena, s);
+    }
+    const separator: u8 = if (line_break or text_tables >= 2) '\n' else ' ';
+    const line = ev.line_buf.items[start..];
+    var from: usize = 0;
+    var to: usize = 0;
+    for (0..args.len) |i| {
+        const n: usize = @bitCast(line[from..][0..LEN_BYTES].*);
+        from += LEN_BYTES;
+        if (i > 0) {
+            line[to] = separator;
+            to += 1;
+        }
+        // A length is longer than a separator: the moved bytes never pass the next length.
+        assert(to < from);
+        @memmove(line[to..][0..n], line[from..][0..n]);
+        from += n;
+        to += n;
+    }
+    assert(from == line.len);
+    try host.out(ev, .text, line[0..to]);
     return &.{};
 }
 
@@ -507,4 +549,65 @@ fn lib_pcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     @memmove(out[1..], r);
     out[0] = value.TRUE;
     return out;
+}
+
+const testing = std.testing;
+
+/// as_result(s): a text-like table whose text is s (codemode's text result).
+fn test_as_result(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const t = try value.new_table(&ev.o, ev.arena, 0, .text);
+    try value.raw_set_str(&ev.o, ev.arena, t, "text", arg(args, 0));
+    ev.o.tables.items(.mt)[@backingInt(t)] = ev.string_mt;
+    return ret1(ev, value.table_value(t));
+}
+
+fn test_setup(ev: *Eval) Error!void {
+    try set_fn(ev, ev.globals, "as_result", test_as_result);
+}
+
+test "text joins one-line values by spaces, and lines or two text-like tables by line breaks" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    _ = try @import("engine.zig").run(testing.allocator, w.host(),
+        \\text("a", 1, true)
+        \\text("hdr:", "l1\nl2")
+        \\local one, two = as_result("one"), as_result("two")
+        \\text(one, two)
+        \\text("path:", one, 2)
+        \\text(one, "x", two)
+        \\text("hdr:", as_result("l1\nl2"))
+        \\text(one)
+        \\text()
+        \\text("", "")
+        \\text(setmetatable({}, { __tostring = function() print("shown") return "x" end }), "y")
+        \\print("a", "l1\nl2")
+        \\print(one, two)
+        \\
+    , .{ .setup = test_setup });
+    try testing.expectEqualStrings(
+        \\a 1 true
+        \\hdr:
+        \\l1
+        \\l2
+        \\one
+        \\two
+        \\path: one 2
+        \\one
+        \\x
+        \\two
+        \\hdr:
+        \\l1
+        \\l2
+        \\one
+        \\
+        \\ 
+        \\shown
+        \\x y
+        \\a l1
+        \\l2
+        \\one two
+        \\
+    , out.written());
 }
