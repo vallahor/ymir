@@ -8,8 +8,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::types::{
-    DeltaField, Event, EventType, Item, ItemDeltaData, ItemKind, ItemStatus, SessionStatus,
-    SessionUpdatedData, Snapshot, Turn, TurnCompletedData, TurnStatus,
+    ApprovalDecision, DeltaField, Event, EventType, Item, ItemDeltaData, ItemKind, ItemStatus,
+    PlanStepState, Request, RequestData, RequestKind, RequestResolvedData, SessionStatus,
+    SessionUpdatedData, Snapshot, ToolCallData, Turn, TurnCompletedData, TurnStatus,
 };
 
 /// What one event did to the timeline.
@@ -19,6 +20,196 @@ pub enum Change {
     Applied,
     /// The host lost events for this client: subscribe again.
     Resync,
+}
+
+/// The status badge of a tool call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Running,
+    Ok,
+    Error,
+}
+
+/// What a plan tool call does (`args.action`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanAction {
+    Create,
+    Step,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanStep {
+    pub title: String,
+    pub state: PlanStepState,
+}
+
+/// A call of the planner tool (`plan` or `ymir_plan`), read from its arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanCall {
+    pub action: PlanAction,
+    pub title: String,
+    pub steps: Vec<PlanStep>,
+    /// The 1-based step a `step` action sets, and its new state.
+    pub step: Option<usize>,
+    pub state: Option<PlanStepState>,
+}
+
+impl PlanCall {
+    /// The plan call of a tool call, or `None` for another tool.
+    pub fn of(tool: &str, args: &Value) -> Option<PlanCall> {
+        if tool != "plan" && tool != "ymir_plan" {
+            return None;
+        }
+        let text = |name: &str| args.get(name).and_then(Value::as_str);
+        let action = match text("action") {
+            Some("create") => PlanAction::Create,
+            Some("step") => PlanAction::Step,
+            _ => PlanAction::Other,
+        };
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .map(|steps| steps.iter().filter_map(PlanStep::of).collect())
+            .unwrap_or_default();
+        Some(PlanCall {
+            action,
+            title: text("title").unwrap_or_default().to_owned(),
+            steps,
+            step: args
+                .get("step")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok()),
+            state: text("state").and_then(PlanStepState::parse),
+        })
+    }
+}
+
+impl PlanStep {
+    /// A step of `args.steps`: an object with its `title` and `state`, or a title alone.
+    fn of(value: &Value) -> Option<PlanStep> {
+        let (title, state) = match value {
+            Value::String(title) => (title.as_str(), None),
+            Value::Object(object) => (
+                object.get("title").and_then(Value::as_str)?,
+                object.get("state").and_then(Value::as_str),
+            ),
+            _ => return None,
+        };
+        Some(PlanStep {
+            title: title.to_owned(),
+            state: state
+                .and_then(PlanStepState::parse)
+                .unwrap_or(PlanStepState::Todo),
+        })
+    }
+}
+
+/// The latest plan of the session: the steps of its last `create`, with the `step` updates after
+/// it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checklist {
+    /// The tool call that created it.
+    pub item: String,
+    pub title: String,
+    pub steps: Vec<PlanStep>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolDetail {
+    /// The arguments as indented JSON; "" when the call has none.
+    pub input: String,
+    pub error: Option<String>,
+    /// The unified patch of a write or an edit; "" when none.
+    pub patch: String,
+    pub plan: Option<PlanCall>,
+}
+
+/// The answer of a request: open, or what was answered.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Open,
+    Approval(ApprovalDecision),
+    Value(String),
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestDetail {
+    pub kind: RequestKind,
+    pub message: String,
+    pub options: Vec<String>,
+    /// The `default` of an input, as text.
+    pub default_text: String,
+    pub decisions: Vec<ApprovalDecision>,
+    pub answer: Answer,
+}
+
+impl RequestDetail {
+    /// The decision Approve sends: the first of once, session and project the host offers (once
+    /// when it names none).
+    pub fn approve_decision(&self) -> ApprovalDecision {
+        [
+            ApprovalDecision::Once,
+            ApprovalDecision::Session,
+            ApprovalDecision::Project,
+        ]
+        .into_iter()
+        .find(|d| self.decisions.contains(d))
+        .unwrap_or(ApprovalDecision::Once)
+    }
+}
+
+/// What the user answers to a request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    Approval(ApprovalDecision),
+    /// One of a select's options.
+    Option(String),
+    Confirm(bool),
+    Text(String),
+    Cancel,
+}
+
+impl Reply {
+    /// The `decision` of `request/respond`: an approval decision's name, or a dialog's `{value}`
+    /// or `{cancelled: true}`.
+    pub fn decision(&self) -> Value {
+        let value = match self {
+            Reply::Approval(decision) => return Value::from(decision.as_str()),
+            Reply::Cancel => return serde_json::json!({ "cancelled": true }),
+            Reply::Option(text) | Reply::Text(text) => Value::from(text.as_str()),
+            Reply::Confirm(yes) => Value::from(*yes),
+        };
+        serde_json::json!({ "value": value })
+    }
+}
+
+impl Answer {
+    /// The answer of a `request.resolved` decision; `None` for one that does not decode.
+    fn of(decision: &Value) -> Option<Answer> {
+        match decision {
+            Value::String(name) => ApprovalDecision::parse(name).map(Answer::Approval),
+            Value::Object(object) => {
+                if object.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                    return Some(Answer::Cancelled);
+                }
+                Some(Answer::Value(match object.get("value") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Detail {
+    Text,
+    Tool(ToolDetail),
+    Request(RequestDetail),
 }
 
 /// One item as the timeline shows it.
@@ -33,6 +224,9 @@ pub struct Row {
     pub output: String,
     /// The `tool` of a tool call.
     pub tool: String,
+    /// The title of a request: its reason, or its title.
+    pub title: String,
+    pub detail: Detail,
 }
 
 impl Row {
@@ -44,20 +238,56 @@ impl Row {
                 .unwrap_or_default()
                 .to_owned()
         };
-        Row {
+        let mut row = Row {
             text: field("text"),
-            output: field("output"),
-            tool: field("tool"),
+            output: String::new(),
+            tool: String::new(),
+            title: String::new(),
+            detail: Detail::Text,
             id: item.id,
             kind: item.kind,
             status: item.status,
+        };
+        if item.kind == ItemKind::ToolCall {
+            let data = decode::<ToolCallData>(&item.data).unwrap_or_default();
+            let input = match data.args {
+                Value::Null => String::new(),
+                ref args => serde_json::to_string_pretty(args).unwrap_or_default(),
+            };
+            let patch = data
+                .result
+                .get("patch")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            row.detail = Detail::Tool(ToolDetail {
+                input,
+                error: data.error,
+                patch,
+                plan: PlanCall::of(&data.tool, &data.args),
+            });
+            row.tool = data.tool;
+            row.output = data.output;
         }
+        row
     }
 
     fn field_mut(&mut self, field: DeltaField) -> &mut String {
         match field {
             DeltaField::Text => &mut self.text,
             DeltaField::Output => &mut self.output,
+        }
+    }
+
+    /// The badge of a tool call: running, ok, or error when it failed or gave an error.
+    pub fn tool_status(&self) -> ToolStatus {
+        match (self.status, &self.detail) {
+            (ItemStatus::Running, _) => ToolStatus::Running,
+            (ItemStatus::Failed, _) => ToolStatus::Error,
+            (ItemStatus::Completed, Detail::Tool(ToolDetail { error: Some(_), .. })) => {
+                ToolStatus::Error
+            }
+            (ItemStatus::Completed, _) => ToolStatus::Ok,
         }
     }
 }
@@ -71,6 +301,7 @@ pub struct Timeline {
     turn_status: Option<TurnStatus>,
     session_status: SessionStatus,
     last_seq: i64,
+    checklist: Option<Checklist>,
 }
 
 impl Timeline {
@@ -83,6 +314,7 @@ impl Timeline {
             turn_status: None,
             session_status: SessionStatus::Idle,
             last_seq: 0,
+            checklist: None,
         }
     }
 
@@ -108,6 +340,35 @@ impl Timeline {
 
     pub fn last_seq(&self) -> i64 {
         self.last_seq
+    }
+
+    /// The row of an item or a request by its id.
+    pub fn row(&self, id: &str) -> Option<&Row> {
+        self.index.get(id).map(|&at| &self.rows[at])
+    }
+
+    /// The latest plan of the session.
+    pub fn checklist(&self) -> Option<&Checklist> {
+        self.checklist.as_ref()
+    }
+
+    /// A `request/approval` or a `request/dialog` of this session: its row opens as
+    /// `request.opened` opens it.
+    pub fn open_request(&mut self, request: Request) -> Change {
+        if request.session != self.session {
+            return Change::Ignored;
+        }
+        self.put_request(request);
+        Change::Applied
+    }
+
+    /// Marks an open request answered with `reply` once its `request/respond` went out, so its
+    /// card does not offer the answer again; `request.resolved` gives the host's answer.
+    pub fn answer(&mut self, request: &str, reply: &Reply) -> Change {
+        self.resolve(RequestResolvedData {
+            request: request.to_owned(),
+            decision: reply.decision(),
+        })
     }
 
     /// A turn runs: the composer offers Stop.
@@ -170,6 +431,17 @@ impl Timeline {
                 Some(delta) => self.put_delta(delta),
                 None => Change::Ignored,
             },
+            EventType::RequestOpened => match decode::<Request>(&event.data) {
+                Some(request) => {
+                    self.put_request(request);
+                    Change::Applied
+                }
+                None => Change::Ignored,
+            },
+            EventType::RequestResolved => match decode::<RequestResolvedData>(&event.data) {
+                Some(resolved) => self.resolve(resolved),
+                None => Change::Ignored,
+            },
             // The fields an update carries (progress, highlights) are not shown yet.
             EventType::ItemUpdated => Change::Ignored,
             // The title is the session list's; the timeline keeps the status.
@@ -197,9 +469,29 @@ impl Timeline {
         self.turn = Some(turn.id);
     }
 
-    /// Adds an item, or replaces the one with its id in place.
+    /// Adds an item, or replaces the one with its id in place. A request item opens its request
+    /// and gives its answer; a plan call updates the checklist.
     fn put_item(&mut self, item: Item) {
+        if item.kind == ItemKind::Request {
+            if let Some(data) = decode::<RequestData>(&item.data) {
+                self.put_request(data.request);
+                if let Some(answer) = data.answer {
+                    self.resolve(answer);
+                }
+            }
+            return;
+        }
         let row = Row::of(item);
+        if let Detail::Tool(ToolDetail {
+            plan: Some(plan), ..
+        }) = &row.detail
+        {
+            self.put_plan(&row.id, plan);
+        }
+        self.put_row(row);
+    }
+
+    fn put_row(&mut self, row: Row) {
         match self.index.get(&row.id) {
             Some(&at) => self.rows[at] = row,
             None => {
@@ -207,6 +499,84 @@ impl Timeline {
                 self.rows.push(row);
             }
         }
+    }
+
+    /// A `create` gives the checklist; a `step` sets the state of one of its steps.
+    fn put_plan(&mut self, item: &str, plan: &PlanCall) {
+        match plan.action {
+            PlanAction::Create => {
+                self.checklist = Some(Checklist {
+                    item: item.to_owned(),
+                    title: plan.title.clone(),
+                    steps: plan.steps.clone(),
+                });
+            }
+            PlanAction::Step => {
+                let (Some(checklist), Some(n), Some(state)) =
+                    (self.checklist.as_mut(), plan.step, plan.state)
+                else {
+                    return;
+                };
+                if let Some(step) = n.checked_sub(1).and_then(|at| checklist.steps.get_mut(at)) {
+                    step.state = state;
+                }
+            }
+            PlanAction::Other => {}
+        }
+    }
+
+    /// The row of a request has the request's id. A replayed request keeps its answer.
+    fn put_request(&mut self, request: Request) {
+        let answer = match self.row(&request.request).map(|row| &row.detail) {
+            Some(Detail::Request(detail)) => detail.answer.clone(),
+            _ => Answer::Open,
+        };
+        let status = if answer == Answer::Open {
+            ItemStatus::Running
+        } else {
+            ItemStatus::Completed
+        };
+        let title = if request.reason.is_empty() {
+            request.title
+        } else {
+            request.reason
+        };
+        let default_text = match request.default {
+            Value::String(text) => text,
+            _ => String::new(),
+        };
+        self.put_row(Row {
+            id: request.request,
+            kind: ItemKind::Request,
+            status,
+            text: String::new(),
+            output: String::new(),
+            tool: String::new(),
+            title,
+            detail: Detail::Request(RequestDetail {
+                kind: request.kind,
+                message: request.message,
+                options: request.options,
+                default_text,
+                decisions: request.available_decisions,
+                answer,
+            }),
+        });
+    }
+
+    fn resolve(&mut self, resolved: RequestResolvedData) -> Change {
+        let Some(&at) = self.index.get(&resolved.request) else {
+            return Change::Ignored;
+        };
+        let row = &mut self.rows[at];
+        let (Detail::Request(detail), Some(answer)) =
+            (&mut row.detail, Answer::of(&resolved.decision))
+        else {
+            return Change::Ignored;
+        };
+        detail.answer = answer;
+        row.status = ItemStatus::Completed;
+        Change::Applied
     }
 
     /// A delta past the end of its field means deltas were lost: it is skipped, and the item's
@@ -411,5 +781,181 @@ mod tests {
         let mut timeline = Timeline::new("s1");
         let resync = event(Some(1), "s1", EventType::Resync, json!({ "last_seq": 1 }));
         assert_eq!(timeline.apply(&resync), Change::Resync);
+    }
+    fn tool(seq: i64, status: ItemStatus, args: Value, output: &str, result: Value) -> Event {
+        let call = crate::fixtures::tool_call("c1", "t1", status, "edit", args, output, result);
+        let kind = match status {
+            ItemStatus::Running => EventType::ItemStarted,
+            _ => EventType::ItemCompleted,
+        };
+        event(Some(seq), "s1", kind, json!(call))
+    }
+
+    #[test]
+    fn a_tool_call_streams_running_then_ok_with_its_input_output_and_diff() {
+        let mut timeline = Timeline::new("s1");
+        let args = json!({ "path": "a.rs" });
+        timeline.apply(&tool(1, ItemStatus::Running, args.clone(), "", Value::Null));
+        assert_eq!(timeline.rows()[0].tool_status(), ToolStatus::Running);
+        let data = json!({ "item": "c1", "field": "output", "offset": 0, "text": "edited" });
+        timeline.apply(&event(Some(2), "s1", EventType::ItemDelta, data));
+        assert_eq!(timeline.rows()[0].output, "edited");
+        let patch = "@@ -1 +1 @@\n-a\n+b\n";
+        let result = json!({ "patch": patch });
+        timeline.apply(&tool(3, ItemStatus::Completed, args, "edited a.rs", result));
+        let row = &timeline.rows()[0];
+        assert_eq!(row.tool_status(), ToolStatus::Ok);
+        assert_eq!(row.tool, "edit");
+        assert_eq!(row.output, "edited a.rs");
+        let Detail::Tool(detail) = &row.detail else {
+            panic!("a tool row")
+        };
+        assert_eq!(detail.input, "{\n  \"path\": \"a.rs\"\n}");
+        assert_eq!(detail.patch, patch);
+        assert_eq!(detail.plan, None);
+    }
+
+    #[test]
+    fn a_tool_call_with_an_error_or_a_failure_shows_error() {
+        let mut timeline = Timeline::new("s1");
+        let mut call = crate::fixtures::tool_call(
+            "c1",
+            "t1",
+            ItemStatus::Completed,
+            "read",
+            Value::Null,
+            "",
+            Value::Null,
+        );
+        call.data["error"] = json!("no such file");
+        timeline.apply(&event(Some(1), "s1", EventType::ItemCompleted, json!(call)));
+        assert_eq!(timeline.rows()[0].tool_status(), ToolStatus::Error);
+        call.data["error"] = Value::Null;
+        call.status = ItemStatus::Failed;
+        timeline.apply(&event(Some(2), "s1", EventType::ItemCompleted, json!(call)));
+        assert_eq!(timeline.rows()[0].tool_status(), ToolStatus::Error);
+    }
+
+    #[test]
+    fn reasoning_streams_its_text() {
+        let mut timeline = Timeline::new("s1");
+        timeline.apply(&started(1, "r1", ItemKind::Reasoning));
+        timeline.apply(&delta(2, "r1", 0, "Think"));
+        assert_eq!(timeline.rows()[0].text, "Think");
+        assert_eq!(timeline.rows()[0].detail, Detail::Text);
+    }
+
+    #[test]
+    fn an_approval_opens_and_resolves_and_a_replay_keeps_the_answer() {
+        let mut timeline = Timeline::new("s1");
+        let opened = crate::fixtures::request("q1", "s1", RequestKind::Command, "rm -rf x", &[]);
+        let open = event(Some(1), "s1", EventType::RequestOpened, json!(opened));
+        assert_eq!(timeline.apply(&open), Change::Applied);
+        let row = timeline.row("q1").unwrap();
+        assert_eq!(row.title, "rm -rf x");
+        assert_eq!(row.status, ItemStatus::Running);
+        let Detail::Request(detail) = &row.detail else {
+            panic!("a request row")
+        };
+        assert_eq!(detail.answer, Answer::Open);
+        assert_eq!(detail.approve_decision(), ApprovalDecision::Once);
+        let resolved = json!({ "request": "q1", "decision": "deny" });
+        let resolve = event(Some(2), "s1", EventType::RequestResolved, resolved);
+        assert_eq!(timeline.apply(&resolve), Change::Applied);
+        let answered = timeline.row("q1").unwrap();
+        assert_eq!(answered.status, ItemStatus::Completed);
+        let Detail::Request(detail) = &answered.detail else {
+            panic!("a request row")
+        };
+        assert_eq!(detail.answer, Answer::Approval(ApprovalDecision::Deny));
+        let replay = event(Some(3), "s1", EventType::RequestOpened, json!(opened));
+        timeline.apply(&replay);
+        assert_eq!(timeline.row("q1").unwrap().status, ItemStatus::Completed);
+        assert_eq!(timeline.rows().len(), 1);
+    }
+
+    #[test]
+    fn a_dialog_answer_and_a_request_item_with_its_answer() {
+        let mut timeline = Timeline::new("s1");
+        let select = crate::fixtures::request("q2", "s1", RequestKind::Select, "Pick", &["a", "b"]);
+        assert_eq!(timeline.open_request(select.clone()), Change::Applied);
+        let mut foreign = select.clone();
+        foreign.session = "s2".into();
+        assert_eq!(timeline.open_request(foreign), Change::Ignored);
+        let reply = Reply::Option("b".into());
+        assert_eq!(reply.decision(), json!({ "value": "b" }));
+        assert_eq!(timeline.answer("q2", &reply), Change::Applied);
+        let Detail::Request(detail) = &timeline.row("q2").unwrap().detail else {
+            panic!("a request row")
+        };
+        assert_eq!(detail.options, ["a", "b"]);
+        assert_eq!(detail.answer, Answer::Value("b".into()));
+
+        let data = json!({ "request": select, "answer": { "request": "q2", "decision": { "cancelled": true } } });
+        let request_item =
+            json!({ "id": "q2", "kind": "request", "status": "completed", "data": data });
+        let mut fresh = Timeline::new("s1");
+        fresh.apply(&event(
+            Some(1),
+            "s1",
+            EventType::ItemCompleted,
+            request_item,
+        ));
+        let Detail::Request(detail) = &fresh.row("q2").unwrap().detail else {
+            panic!("a request row")
+        };
+        assert_eq!(detail.answer, Answer::Cancelled);
+        assert_eq!(Reply::Cancel.decision(), json!({ "cancelled": true }));
+        assert_eq!(Reply::Confirm(true).decision(), json!({ "value": true }));
+        let deny = Reply::Approval(ApprovalDecision::Deny);
+        assert_eq!(deny.decision(), json!("deny"));
+    }
+
+    fn plan_call(seq: i64, id: &str, args: Value) -> Event {
+        let call = crate::fixtures::tool_call(
+            id,
+            "t1",
+            ItemStatus::Completed,
+            "ymir_plan",
+            args,
+            "",
+            Value::Null,
+        );
+        event(Some(seq), "s1", EventType::ItemCompleted, json!(call))
+    }
+
+    #[test]
+    fn a_plan_create_gives_the_checklist_and_a_step_checks_it() {
+        let mut timeline = Timeline::new("s1");
+        let create = json!({ "action": "create", "title": "Cards", "steps": [
+            { "title": "Types" }, { "title": "Reducer", "state": "active" }, "Views"
+        ] });
+        timeline.apply(&plan_call(1, "p1", create));
+        let checklist = timeline.checklist().unwrap();
+        assert_eq!(checklist.item, "p1");
+        assert_eq!(checklist.title, "Cards");
+        let states: Vec<_> = checklist.steps.iter().map(|s| s.state).collect();
+        assert_eq!(
+            states,
+            [
+                PlanStepState::Todo,
+                PlanStepState::Active,
+                PlanStepState::Todo
+            ]
+        );
+        timeline.apply(&plan_call(
+            2,
+            "p2",
+            json!({ "action": "step", "step": 1, "state": "done" }),
+        ));
+        timeline.apply(&plan_call(
+            3,
+            "p3",
+            json!({ "action": "step", "step": 9, "state": "done" }),
+        ));
+        let checklist = timeline.checklist().unwrap();
+        assert_eq!(checklist.steps[0].state, PlanStepState::Done);
+        assert_eq!(checklist.steps[2].title, "Views");
+        assert_eq!(PlanCall::of("read", &json!({})), None);
     }
 }

@@ -11,8 +11,8 @@ use crate::jsonrpc::{
 };
 use crate::transport::{ConnectionState, Inbound, Transport, TransportError};
 use crate::types::{
-    ErrorKind, Event, Item, Method, ServerMethod, Session, Snapshot, SubscribeParams,
-    SubscribeResult,
+    ErrorKind, Event, Item, Method, Request as WireRequest, ServerMethod, Session, Snapshot,
+    SubscribeParams, SubscribeResult,
 };
 
 #[derive(Debug, Default)]
@@ -71,6 +71,23 @@ impl FakeHost {
         Ok(())
     }
 
+    /// Queues a `request/approval` (an approval kind) or a `request/dialog` for the client, with
+    /// the id `h_<request>`.
+    pub fn push_request(&mut self, request: &WireRequest) {
+        let method = if request.kind.is_approval() {
+            ServerMethod::RequestApproval
+        } else {
+            ServerMethod::RequestDialog
+        };
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": format!("h_{}", request.request),
+            "method": method.as_str(),
+            "params": request,
+        });
+        self.outbox.push_back(Inbound::Line(line.to_string()));
+    }
+
     /// Ends the connection: after the queued lines the client reads `Disconnected`, then a send
     /// is `Closed`.
     pub fn close(&mut self) {
@@ -127,6 +144,7 @@ impl FakeHost {
                 encode_result(&id, &json!({ "item": item, "queued": false, "seq": 0 }))?
             }
             Method::TurnInterrupt | Method::SessionUnsubscribe => encode_result(&id, &json!({}))?,
+            Method::RequestRespond => encode_result(&id, &json!({ "seq": 0 }))?,
             other => {
                 let message = format!("the fake host does not serve {}", other.as_str());
                 encode_error(
