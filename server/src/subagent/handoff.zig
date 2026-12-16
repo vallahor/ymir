@@ -290,13 +290,14 @@ fn caller_owns_or_ancestor(
                 return self_stmt.step();
             }
             // A workflow owned by an orchestrator may also handoff runs belonging to that same
-            // orchestrator (e.g. a follow-up rework workflow handing off a prior lane workflow's child).
+            // orchestrator (e.g. a follow-up rework workflow handing off a prior lane child).
             var orch_parent_buf: [128]u8 = undefined;
             var orch_parent: []const u8 = "";
             if (caller.role == .workflow) {
                 var p_stmt = try project.prepare(
                     "SELECT p.id FROM run c JOIN run p ON p.id = c.parent " ++
-                        "WHERE c.id = ?1 AND json_extract(p.data, '$.role') = 'orchestrator' LIMIT 1",
+                        "WHERE c.id = ?1 AND json_extract(p.data, '$.role') = 'orchestrator' " ++
+                        "LIMIT 1",
                 );
                 defer p_stmt.finalize();
                 try p_stmt.bind_text(1, caller.id);

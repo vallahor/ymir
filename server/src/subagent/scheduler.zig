@@ -1784,7 +1784,9 @@ fn live_children_warning(
             }
             out.writer.print(" · {t}", .{child.state}) catch return error.OutOfMemory;
             if (child.wt_branch.len > 0) {
-                out.writer.print(" · branch {s}", .{child.wt_branch}) catch return error.OutOfMemory;
+                out.writer.print(" · branch {s}", .{child.wt_branch}) catch {
+                    return error.OutOfMemory;
+                };
             }
             out.writer.writeByte('\n') catch return error.OutOfMemory;
         }

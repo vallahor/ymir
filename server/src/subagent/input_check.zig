@@ -432,7 +432,9 @@ pub fn validate_json(
             task_names_repo_path(text)
         else
             false);
-        if (!query_given and !skip_given and !handoff_given and !from_given and !of_scopes and !task_has_path) {
+        if (!query_given and !skip_given and !handoff_given and
+            !from_given and !of_scopes and !task_has_path)
+        {
             return .{ .refusal = .no_query, .verb = verb, .field = "query" };
         }
     }
