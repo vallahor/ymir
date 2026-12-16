@@ -67,8 +67,9 @@ arena per run and a stack buffer for scratch):
   fail (perf 12).
 - Fixed storage: `std.ArrayList(T).initBuffer(&buffer)`. Use `appendBounded` (an error at the
   limit) when the input decides the count, and `appendAssumeCapacity` when an assert proves
-  it. In Debug, `list.lockPointers()` makes a growth panic while you hold item pointers
-  (perf 12).
+  it. In Debug, `lockPointers()` / `unlockPointers()` on both `std.ArrayList` and `std.HashMap`
+  catches invalidation while item pointers or slices are borrowed; on `ArrayList`, non-allocating
+  shifts (`orderedRemove`, `pop`) also trip the lock (perf 12).
 - `deinit` of a container does not free what its items own.
 - `ArenaAllocator` is thread safe when its child is. One arena per thread is simpler and
   faster.

@@ -36,8 +36,9 @@ file. How to split CPU work into lanes is in
 
 1. Library code takes `io: std.Io` and never creates its own. `main` gets `init.io`; tests use
    `std.testing.io`. Outside main: `var threaded: std.Io.Threaded = .init(gpa, .{});`, then
-   `defer threaded.deinit();` and `threaded.io()` (async 6).
-2. Await or cancel every future exactly once on every path: put `defer _ = f.cancel(io);` (or
+   `defer threaded.deinit();` and `threaded.io()` (async 6). `std.Io.Evented` (io_uring/GCD fibers)
+   is still experimental in 0.17.1 (missing epoll/IOCP parity and unresolved perf/stack caveats),
+   so keep `Io.Threaded` (or a dedicated OS readiness loop) for production.
    `defer f.cancel(io) catch {};`) on the line after the call, like `errdefer` after an
    allocation. For a group: `defer group.cancel(io);`, then `try group.await(io)`.
 3. Arguments are copied into the task. Pass slices, indices and pointers to data that outlives

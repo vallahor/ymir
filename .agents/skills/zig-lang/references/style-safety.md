@@ -81,9 +81,14 @@ because a problem found in design costs less than the same problem found in prod
 - Split a compound condition into nested `if`/`else`, and an `else if` chain into
   `else { if { } }`, because each case is then visible and can have its own assert.
 - State conditions positively: `if (index < count) { ok } else { not ok }` (style 4).
+- Parenthesize mixed operator precedence (bitwise, shift, `orelse`, `catch` combined with
+  comparisons or arithmetic): clearer today and required by partial operator precedence in Zig 0.18+.
+- `@bitCast` reinterprets logical bit order (LSB-first, endian-agnostic), supports enums, and
+  forbids vectors of pointers; use `std.mem.readInt`/`writeInt` when wire or file byte order matters.
+- On Windows, prefer `std.Io`, then `std.os.windows.ntdll` over manual `kernel32` wrappers
+  (`ntdll` returns `NTSTATUS` directly without `GetLastError` or hidden DLL/heap overhead).
 - Declare a variable at the smallest scope, next to its use. Do not keep a copy or an alias
   of a value that can change, because the copies go out of sync.
-- Return the simplest type that carries the result: `void`, then `bool`, then `u64`, then
   `?u64`, then `!u64`, because each extra case is a branch at every call site (style 13).
 - Use an `options` struct when two arguments have the same type or one can be `null`, because
   the call site then names them (style 9). Pass singletons (`gpa`, `io`) by position, from

@@ -430,7 +430,7 @@ fn record_review_verdict(scheduler: *Scheduler, index: u32) void {
         return;
     }) orelse return;
     if (existing.verdict != null and std.mem.eql(u8, existing.verdict_run, run.id)) return;
-    if (branch_ledger.latest_verdict_by(scheduler.db, run.of, run.id) catch null != null) return;
+    if ((branch_ledger.latest_verdict_by(scheduler.db, run.of, run.id) catch null) != null) return;
     const now = if (run.ended_ms != 0) run.ended_ms else scheduler.clock.wall_ms();
     _ = branch_ledger.set_verdict_at(
         scheduler.db,

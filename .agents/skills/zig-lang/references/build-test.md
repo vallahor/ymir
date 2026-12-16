@@ -46,10 +46,16 @@ pub fn build(b: *std.Build) void {
 
 - A module carries the source, target, mode, imports, C sources and libraries. Artifacts
   (`addExecutable`, `addTest`, `addLibrary`) take a `root_module`.
-- Type check: `zig build check`, or `zig build check --watch -fincremental` for errors while
-  you edit. On macOS do not use `-fincremental` with a step that emits a binary: the linker
-  panics.
-- Old `if (b.args) |args| run_cmd.addArgs(args);` is now `run_cmd.addPassthruArgs();`.
+- Type check: `zig build check`. On x86_64 Linux, `zig build check --watch -fincremental` gives
+  fast incremental rebuilds (even with LLVM and C libraries). On macOS, do not pass `-fincremental`
+  when C archives or build-time generator/lint executables are in the graph: MachO2 fails to link
+  them (`TODO(MachO2)` in 0.17.1 / `unknown segment name '__DWARF'` in 0.18-dev) even for
+  `-fno-emit-bin` check steps.
+  cached serialized configurer output valid when passthrough args change).
+- Package debugging (0.17.1+): `zig build --fork=<path>` ephemerally overrides a dependency across
+  the whole tree with a local checkout without touching `build.zig.zon`; `zig build
+  --print-configuration` prints the serialized build graph as ZON. `--zig-lib-dir` is now the
+  `ZIG_LIB_DIR` environment variable.
 - Options: `const trace = b.option(bool, "trace", "Enable tracing") orelse false;`, then
   `const options = b.addOptions(); options.addOption(bool, "trace", trace);` and
   `mod.addOptions("build_options", options);`. Code reads `@import("build_options").trace`.
@@ -133,8 +139,8 @@ test "every allocation failure is handled" {
   recompiles. `zig build --summary new` shows only the steps that did not come from the cache.
 - Never run `zig fetch <url>` with the shared global cache: it can store the archive with its
   top folder, and a later worktree then fails with "hash mismatch". Fill `zig-pkg/` with
-  `zig build --fetch`. Compute a new package hash with an empty private cache:
-  `ZIG_GLOBAL_CACHE_DIR=<empty folder> zig fetch <url>`.
+  `zig build --fetch=needed` (or `--fetch=all` to include lazy deps). Compute a new package hash
+  with an empty private cache: `ZIG_GLOBAL_CACHE_DIR=<empty folder> zig fetch <url>`.
 - Each git worktree has its own `.zig-cache/` and `zig-out/` (often hundreds of MB). Delete them
   before you remove a finished worktree; on macOS run the `rm -rf` in the background, because
   it can take minutes.
