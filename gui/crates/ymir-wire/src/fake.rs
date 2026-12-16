@@ -20,8 +20,8 @@ use crate::types::{
     SessionParams, Snapshot, SubscribeParams, SubscribeResult, TurnMode, TurnStartParams,
 };
 use crate::types::{
-    PluginAction, PluginInfo, PluginSetParams, ProvidersResult, SettingValue, SettingsWriteParams,
-    UsageSummaryResult,
+    KeySource, PluginAction, PluginInfo, PluginSetParams, ProvidersResult, SettingValue,
+    SettingsWriteParams, UsageSummaryResult,
 };
 
 #[derive(Debug, Default)]
@@ -59,6 +59,10 @@ pub struct FakeHost {
     closed: bool,
     /// The methods the host answers with an error, its message and kind.
     refusals: HashMap<Method, (String, ErrorKind)>,
+    /// The replies of the methods with no state of their own here (`set_reply`).
+    replies: HashMap<Method, Value>,
+    /// The manual prices `x-ymir/usage.price_override` lists, sets and deletes.
+    prices: Vec<Value>,
 }
 
 impl FakeHost {
@@ -127,6 +131,11 @@ impl FakeHost {
 
     pub fn set_usage(&mut self, usage: UsageSummaryResult) {
         self.usage = usage;
+    }
+
+    /// What `method` gives, for a method this host keeps no state for.
+    pub fn set_reply(&mut self, method: Method, result: Value) {
+        self.replies.insert(method, result);
     }
 
     /// Opens `request` in the snapshot of its session, without sending it.
@@ -346,6 +355,61 @@ impl FakeHost {
                 encode_result(&id, &json!({ "value": { "plugins": self.plugins } }))?
             }
             Method::UsageSummary => encode_result(&id, &json!(self.usage))?,
+            Method::ProvidersKey => {
+                let provider = request.params.get("provider").and_then(Value::as_str);
+                let has_key = request.params.get("key").is_some_and(Value::is_string);
+                if let Some(info) = self
+                    .providers
+                    .providers
+                    .iter_mut()
+                    .find(|p| Some(p.id.as_str()) == provider)
+                {
+                    info.key = if has_key {
+                        KeySource::File
+                    } else {
+                        KeySource::None
+                    };
+                }
+                encode_result(&id, &json!(self.providers))?
+            }
+            Method::UsagePriceOverride => {
+                let params = &request.params;
+                let action = params
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list");
+                let same = |row: &Value| {
+                    row.get("provider") == params.get("provider")
+                        && row.get("model") == params.get("model")
+                };
+                match action {
+                    "set" => {
+                        self.prices.retain(|row| !same(row));
+                        let rates: serde_json::Map<String, Value> = params
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter(|(k, _)| {
+                                k.starts_with("input")
+                                    || k.starts_with("output")
+                                    || k.starts_with("cache")
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        self.prices.push(json!({ "provider": params.get("provider"), "model": params.get("model"),
+                            "currency": "USD", "unit": "per_million_tokens", "snapshot": { "rates": rates } }));
+                    }
+                    "delete" => self.prices.retain(|row| !same(row)),
+                    _ => {}
+                }
+                encode_result(
+                    &id,
+                    &json!({ "action": action, "overrides": self.prices, "deleted": action == "delete" }),
+                )?
+            }
+            other if self.replies.contains_key(&other) => {
+                encode_result(&id, &self.replies[&other])?
+            }
             Method::RequestRespond => {
                 let answered = request.params.get("request").and_then(Value::as_str);
                 for open in self.requests.values_mut() {

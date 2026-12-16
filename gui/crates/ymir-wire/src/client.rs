@@ -34,6 +34,8 @@ use crate::types::{
 };
 use crate::usage::Query as UsageQuery;
 
+mod admin_calls;
+
 pub const CLIENT_NAME: &str = "ymir-gui-rs";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -77,6 +79,8 @@ enum Pending {
     },
     /// A reply with no state to read (`turn/interrupt`, `session/unsubscribe`).
     Ack(Method),
+    /// A call of the admin pages (`crate::admin`).
+    Admin(crate::admin::Call),
 }
 
 /// The lines one `fs/read` asks for.
@@ -185,6 +189,7 @@ pub struct Client<T: Transport> {
     catalog: Catalog,
     panels: Panels,
     stop: StopGuard,
+    admin: crate::admin::Admin,
 }
 
 impl<T: Transport> Client<T> {
@@ -208,6 +213,7 @@ impl<T: Transport> Client<T> {
             catalog: Catalog::default(),
             panels: Panels::default(),
             stop: StopGuard::default(),
+            admin: crate::admin::Admin::default(),
         }
     }
 
@@ -754,6 +760,7 @@ impl<T: Transport> Client<T> {
             },
             Ok(Incoming::Event(event)) => {
                 let mut changed = self.sessions.apply(&event);
+                changed |= self.admin_event(event.kind, &event.data);
                 if self.selected() == Some(event.session.as_str()) {
                     changed |= self.queue_event(event.kind, event.seq, &event.data);
                 } else if event.kind == EventType::TurnCompleted
@@ -983,6 +990,7 @@ impl<T: Transport> Client<T> {
                 true
             }
             Pending::Ack(_) => false,
+            Pending::Admin(call) => self.admin_reply(call, value),
         }
     }
 
@@ -1178,6 +1186,7 @@ fn pending_name(pending: &Pending) -> &'static str {
         Pending::Usage => Method::UsageSummary.as_str(),
         Pending::SettingWrite { .. } => Method::SettingsWrite.as_str(),
         Pending::Queue { method, .. } | Pending::Ack(method) => method.as_str(),
+        Pending::Admin(call) => call.method().as_str(),
     }
 }
 
