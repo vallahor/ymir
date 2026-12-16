@@ -32,8 +32,6 @@ toolbar shows the connection state and the last error; the client connects again
 
 ## MVP limits
 
-- No server requests: the client offers no approval or dialog capability in `initialize`, so
-  turns that need an approval or a dialog do not go on from the GUI.
 - Attachments: images come from a paste (`on_input_paste`, the clipboard's PNG) or a drop of
   `.png` files (`on_drop_files`, read on a reader thread, at most 2 MiB of PNG per message);
   other image types are not decoded for the wire. Images go only with a text sent at once,

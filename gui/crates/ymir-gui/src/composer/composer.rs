@@ -1,6 +1,8 @@
 //! The composer's state and view: the text area, the session pickers and Send/Stop, and the
 //! State methods its presses call.
 
+use std::collections::HashMap;
+
 use rune::{El, TextEdit, Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Kit, Select, SelectOption, SelectState, TextArea};
 use ymir_wire::client::ComposerNote;
@@ -48,6 +50,13 @@ pub struct Pickers {
     thinking: SelectState,
 }
 
+/// A session's composer text and images while another session is shown.
+#[derive(Default)]
+struct Draft {
+    text: String,
+    attachments: Attachments,
+}
+
 /// What the composer keeps beside its text.
 pub struct Dock {
     /// How Enter sends while a turn runs: `Queue` keeps it for the turn's end, `Steer` sends it
@@ -64,6 +73,8 @@ pub struct Dock {
     /// Milliseconds of the last poll, for the Stop guard.
     pub clock_ms: u64,
     pickers: Pickers,
+    /// The draft of each session not shown (`ui/app/App.zig` keeps one per session).
+    drafts: HashMap<String, Draft>,
 }
 
 impl Default for Dock {
@@ -78,6 +89,7 @@ impl Default for Dock {
             notice: None,
             clock_ms: 0,
             pickers: Pickers::default(),
+            drafts: HashMap::new(),
         }
     }
 }
@@ -123,9 +135,34 @@ impl<T: Transport> State<T> {
         }
     }
 
-    /// Shows `session`: the picks of the previous one go, and its queue waits for its return.
+    /// Shows `session`: the picks of the previous one go, its draft and queue wait for its
+    /// return, and the draft of `session` comes back with the notes its replies left.
     pub fn select_session(&mut self, session: &str) {
+        let Some(previous) = self.client.selected().map(str::to_owned) else {
+            self.client.select(session);
+            return self.reset_picks();
+        };
+        if previous == session {
+            return;
+        }
+        // A note not yet taken concerns the draft shown now.
+        self.take_note();
+        let draft = Draft {
+            text: std::mem::take(&mut self.composer.text),
+            attachments: std::mem::take(&mut self.dock.attachments),
+        };
+        self.dock.drafts.insert(previous, draft);
         self.client.select(session);
+        let draft = self.dock.drafts.remove(session).unwrap_or_default();
+        self.replace(draft.text);
+        self.dock.attachments = draft.attachments;
+        for note in self.client.take_parked_notes(session) {
+            self.apply_note(note);
+        }
+        self.reset_picks();
+    }
+
+    fn reset_picks(&mut self) {
         self.dock.model = None;
         self.dock.access = None;
         self.dock.thinking = None;
@@ -157,15 +194,25 @@ impl<T: Transport> State<T> {
 
     /// Stop: withdraws the host's queue and interrupts; a second press waits for the turn.
     pub fn stop(&mut self) {
-        if !self.offline {
-            self.client.stop(self.dock.clock_ms);
+        if !self.offline
+            && let Err(error) = self.client.stop(self.dock.clock_ms)
+        {
+            self.dock.notice = Some(error.to_string());
         }
     }
 
     /// What the last reply asks of the composer.
     pub(crate) fn take_note(&mut self) -> bool {
         match self.client.take_note() {
-            Some(ComposerNote::Sent(sent)) => {
+            Some(note) => self.apply_note(note),
+            None => return false,
+        }
+        true
+    }
+
+    fn apply_note(&mut self, note: ComposerNote) {
+        match note {
+            ComposerNote::Sent(sent) => {
                 // Text typed while the send was in flight stays.
                 let text = &self.composer.text;
                 if let Some(rest) = text.trim_start().strip_prefix(sent.as_str()) {
@@ -174,8 +221,8 @@ impl<T: Transport> State<T> {
                 }
                 self.dock.attachments.clear();
             }
-            Some(ComposerNote::Replace(text)) => self.replace(text),
-            Some(ComposerNote::Restore(text)) => {
+            ComposerNote::Replace(text) => self.replace(text),
+            ComposerNote::Restore(text) => {
                 let draft = self.composer.text.trim();
                 let text = if draft.is_empty() {
                     text
@@ -184,9 +231,7 @@ impl<T: Transport> State<T> {
                 };
                 self.replace(text);
             }
-            None => return false,
         }
-        true
     }
 
     fn replace(&mut self, text: String) {

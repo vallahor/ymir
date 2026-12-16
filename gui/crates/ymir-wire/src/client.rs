@@ -115,8 +115,8 @@ pub struct Client<T: Transport> {
     queue: Queue,
     /// The queues of the other sessions that still hold entries, a hold or a call in flight.
     parked: HashMap<String, Queue>,
-    /// The texts a reply gave back to a session not shown: its selection restores them.
-    parked_notes: HashMap<String, String>,
+    /// The notes of replies for sessions not shown, kept until the composer shows each one.
+    parked_notes: HashMap<String, Vec<ComposerNote>>,
     catalog: Catalog,
     stop: StopGuard,
 }
@@ -233,6 +233,12 @@ impl<T: Transport> Client<T> {
         &mut self.catalog
     }
 
+    /// The notes that came for `session` while another one was shown, in order; the composer
+    /// applies them to that session's draft.
+    pub fn take_parked_notes(&mut self, session: &str) -> Vec<ComposerNote> {
+        self.parked_notes.remove(session).unwrap_or_default()
+    }
+
     /// What the composer does after the last reply that concerns it, once.
     pub fn take_note(&mut self) -> Option<ComposerNote> {
         self.note.take()
@@ -266,23 +272,29 @@ impl<T: Transport> Client<T> {
 
     /// Stop: the first press withdraws the host's queue (`queue/clear`), puts the local entries
     /// back in the composer and interrupts, so nothing goes when the turn ends; another press
-    /// within `STOP_WAIT_MS` waits for the turn to end.
-    pub fn stop(&mut self, now_ms: u64) -> StopDecision {
+    /// within `STOP_WAIT_MS` waits for the turn to end. While a hold or another queue call waits,
+    /// the host's entries could run after the interrupt: Stop sends nothing and returns the
+    /// error.
+    pub fn stop(&mut self, now_ms: u64) -> Result<StopDecision, QueueError> {
         let decision = self.stop.request_stop(self.running(), now_ms);
         if decision == StopDecision::ClearAndAbort {
-            let stopped = self.queue.stop();
+            let stopped = match self.queue.stop() {
+                Ok(stopped) => stopped,
+                Err(error) => {
+                    self.stop.clear();
+                    return Err(error);
+                }
+            };
             if !stopped.restore.is_empty() {
-                self.note = Some(ComposerNote::Restore(stopped.restore));
+                self.set_note(ComposerNote::Restore(stopped.restore));
             }
-            if let Some(call) = stopped.call {
-                self.dispatch(call, Vec::new());
-            }
+            self.dispatch(stopped.call, Vec::new());
         }
         if decision != StopDecision::Ignored {
             // A failed send is kept in `error`.
             let _sent = self.interrupt();
         }
-        decision
+        Ok(decision)
     }
 
     /// Asks for the project's paths that match `query`, once per query; the host takes a query
@@ -419,7 +431,10 @@ impl<T: Transport> Client<T> {
         {
             self.parked.insert(name, previous);
         }
-        self.note = self.parked_notes.remove(session).map(ComposerNote::Restore);
+        // A note the composer has not taken stays with the session it concerns.
+        if let (Some(name), Some(note)) = (self.selected().map(str::to_owned), self.note.take()) {
+            self.parked_notes.entry(name).or_default().push(note);
+        }
         if let Some(previous) = self.timeline.take()
             && self.ready
         {
@@ -525,6 +540,10 @@ impl<T: Transport> Client<T> {
                 let mut changed = self.sessions.apply(&event);
                 if self.selected() == Some(event.session.as_str()) {
                     changed |= self.queue_event(event.kind, event.seq, &event.data);
+                } else if event.kind == EventType::TurnCompleted
+                    && let Some(queue) = self.parked.get_mut(&event.session)
+                {
+                    queue.turn_ended();
                 }
                 if let Some(timeline) = self.timeline.as_mut() {
                     match timeline.apply(&event) {
@@ -737,15 +756,13 @@ impl<T: Transport> Client<T> {
         };
         match note {
             Some(note) if shown => self.set_note(note),
-            // The composer shows another session: its text comes back on its selection.
-            Some(ComposerNote::Replace(text) | ComposerNote::Restore(text)) if !text.is_empty() => {
-                let kept = self.parked_notes.entry(session.to_owned()).or_default();
-                if !kept.is_empty() {
-                    kept.push_str("\n\n");
-                }
-                kept.push_str(&text);
-            }
-            _ => {}
+            // The composer shows another session: the note waits for that session's draft.
+            Some(note) => self
+                .parked_notes
+                .entry(session.to_owned())
+                .or_default()
+                .push(note),
+            None => {}
         }
         true
     }
@@ -1144,7 +1161,7 @@ mod tests {
         let turn = json!({ "id": "t1", "status": "running", "input_item": "u1" });
         turn_event(&mut client, 1, EventType::TurnStarted, turn);
         client.submit("A", TurnMode::Queue, Vec::new()).unwrap();
-        assert_eq!(client.stop(1), StopDecision::ClearAndAbort);
+        assert_eq!(client.stop(1), Ok(StopDecision::ClearAndAbort));
         assert_eq!(client.take_note(), Some(ComposerNote::Restore("A".into())));
         assert_eq!(client.transport().requests(Method::QueueClear).len(), 1);
         while client.pump() {}
@@ -1159,8 +1176,61 @@ mod tests {
             EventType::TurnStarted,
             json!({ "id": "t2", "status": "running" }),
         );
-        client.stop(100_000);
+        client.stop(100_000).unwrap();
         assert_eq!(client.transport().requests(Method::QueueClear).len(), 2);
+    }
+
+    #[test]
+    fn stop_with_a_hold_sends_neither_clear_nor_interrupt() {
+        let mut client = selected();
+        let turn = json!({ "id": "t1", "status": "running", "input_item": "u1" });
+        turn_event(&mut client, 1, EventType::TurnStarted, turn);
+        client.submit("now", TurnMode::Steer, Vec::new()).unwrap();
+        client.queue_mut().lost();
+        assert_eq!(client.stop(1), Err(QueueError::CheckDelivery));
+        assert!(client.transport().requests(Method::QueueClear).is_empty());
+        assert!(
+            client
+                .transport()
+                .requests(Method::TurnInterrupt)
+                .is_empty()
+        );
+        // The refused press does not count: once the hold is released, Stop goes at once.
+        client.queue_mut().release_hold();
+        assert_eq!(client.stop(2), Ok(StopDecision::ClearAndAbort));
+        assert_eq!(client.transport().requests(Method::TurnInterrupt).len(), 1);
+    }
+
+    #[test]
+    fn the_sent_reply_of_a_session_not_shown_waits_for_its_draft() {
+        let mut client = selected();
+        client.submit("one", TurnMode::Steer, Vec::new()).unwrap();
+        client.select("s2");
+        while client.pump() {}
+        assert_eq!(client.take_note(), None);
+        assert!(client.take_parked_notes("s2").is_empty());
+        assert_eq!(
+            client.take_parked_notes("s1"),
+            vec![ComposerNote::Sent("one".into())]
+        );
+    }
+
+    #[test]
+    fn a_turn_that_ends_while_its_session_is_parked_lets_its_queue_go() {
+        let mut client = selected();
+        let turn = json!({ "id": "t1", "status": "running", "input_item": "u1" });
+        turn_event(&mut client, 1, EventType::TurnStarted, turn);
+        client.submit("later", TurnMode::Queue, Vec::new()).unwrap();
+        client.select("s2");
+        while client.pump() {}
+        let done = json!({ "status": "completed" });
+        turn_event(&mut client, 2, EventType::TurnCompleted, done);
+        assert!(client.transport().requests(Method::TurnStart).is_empty());
+        client.select("s1");
+        while client.pump() {}
+        let starts = client.transport().requests(Method::TurnStart);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].params["input"]["text"], "later");
     }
 
     #[test]

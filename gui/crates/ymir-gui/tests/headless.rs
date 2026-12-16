@@ -376,6 +376,61 @@ fn stop_puts_the_queue_back_in_the_composer_and_nothing_goes_after_the_turn() {
 }
 
 #[test]
+fn stop_with_a_held_text_interrupts_nothing_and_says_why() {
+    let mut rt = runtime(connected, |_| {});
+    running(&mut rt);
+    rt.update(|s, _| {
+        s.composer = rune::TextEdit::new("now");
+        s.dock.turn_mode = ymir_wire::types::TurnMode::Steer;
+        s.submit();
+        s.client.queue_mut().lost();
+    });
+    rt.click("stop");
+    rt.frame(DT);
+    pump(&mut rt);
+    assert!(requests(&rt, Method::QueueClear).is_empty());
+    assert!(requests(&rt, Method::TurnInterrupt).is_empty());
+    assert_eq!(
+        name(&rt.accessibility_json(), "notice").as_deref(),
+        Some("check the session: a message may have been delivered")
+    );
+}
+
+#[test]
+fn each_session_keeps_its_own_draft_and_a_send_never_changes_session() {
+    let mut rt = runtime(connected, |_| {});
+    connect_and_select(&mut rt);
+    rt.update(|s, _| {
+        s.composer = rune::TextEdit::new("for one");
+        s.submit();
+        s.composer.text.push_str(" and more");
+        s.select_session("s2");
+    });
+    assert!(rt.state.composer.text.is_empty());
+    pump(&mut rt);
+    rt.update(|s, _| {
+        s.composer = rune::TextEdit::new("for two");
+        s.submit();
+    });
+    pump(&mut rt);
+    let starts = requests(&rt, Method::TurnStart);
+    let sent: Vec<_> = starts
+        .iter()
+        .map(|p| (p["session"].clone(), p["input"]["text"].clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (json!("s1"), json!("for one")),
+            (json!("s2"), json!("for two"))
+        ]
+    );
+    assert!(rt.state.composer.text.is_empty());
+    rt.update(|s, _| s.select_session("s1"));
+    assert_eq!(rt.state.composer.text, "and more");
+}
+
+#[test]
 fn text_typed_while_a_send_waits_stays_in_the_composer() {
     let mut rt = runtime(connected, |_| {});
     connect_and_select(&mut rt);

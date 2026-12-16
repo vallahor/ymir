@@ -171,13 +171,12 @@ pub enum Outcome {
     Edit(String),
 }
 
-/// What Stop leaves: the local entries' texts go back to the composer, and `queue/clear` goes
-/// when no other call waits.
+/// What Stop leaves: the local entries' texts go back to the composer, and `queue/clear` goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stopped {
     /// The local entries' texts, joined; empty when there were none.
     pub restore: String,
-    pub call: Option<Call>,
+    pub call: Call,
 }
 
 /// What the client does with the text a reply gives back.
@@ -238,7 +237,9 @@ pub struct Queue {
 
 /// A fresh `client_request_id`: 16 random bytes in lowercase hex, as `ui/app/queue.zig` makes
 /// it. The host replays a cached answer for a known id, so an id must never come back after a
-/// restart; each `RandomState` has keys from the OS's random source.
+/// restart. The first `RandomState` of each thread takes its keys from the OS's random source,
+/// so the ids of two starts differ; a later one on the same thread only adds one to those keys,
+/// so the process-wide counter in the hashed input makes each call's id differ from the others.
 pub fn request_id() -> String {
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
@@ -600,17 +601,26 @@ impl Queue {
         if self.flight.is_some() {
             return Err(QueueError::Busy);
         }
+        Ok(Outcome::Call(self.clear_call()))
+    }
+
+    /// The `queue/clear` call, now in flight.
+    fn clear_call(&mut self) -> Call {
         let request = self.request();
         let call = Call::Clear { request };
         self.flight = Some(call.clone());
-        Ok(Outcome::Call(call))
+        call
     }
 
     /// Stop while a turn runs (`ui/app/queue_link.zig` `clear`): `queue/clear` withdraws the
     /// host's entries, and its reply puts them and every local entry back in the composer, so
-    /// nothing goes when the interrupted turn ends. While another call waits for its reply, the
-    /// local entries come back at once and the host's stay.
-    pub fn stop(&mut self) -> Stopped {
+    /// nothing goes when the interrupted turn ends. While a hold or another call waits, the
+    /// host's entries could run after the interrupt: Stop refuses with `CheckDelivery` and
+    /// changes nothing.
+    pub fn stop(&mut self) -> Result<Stopped, QueueError> {
+        if self.hold.is_some() || self.flight.is_some() {
+            return Err(QueueError::CheckDelivery);
+        }
         self.due = false;
         // The entry the composer edits is already in the composer.
         let editing = match self.editor {
@@ -625,14 +635,10 @@ impl Queue {
             .collect();
         self.pulled = 0;
         self.editor = Editor::None;
-        let call = self.clear().ok().and_then(|outcome| match outcome {
-            Outcome::Call(call) => Some(call),
-            _ => None,
-        });
-        Stopped {
+        Ok(Stopped {
             restore: texts.join("\n\n"),
-            call,
-        }
+            call: self.clear_call(),
+        })
     }
 
     /// The host took the call in flight. `turn/start` takes no text back; `queue/cancel` with
@@ -819,6 +825,8 @@ mod tests {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
         assert_ne!(a, b);
+        let many: std::collections::HashSet<String> = (0..1000).map(|_| request_id()).collect();
+        assert_eq!(many.len(), 1000);
         let first = Queue::new().submit("x", TurnMode::Steer, false).unwrap();
         let again = Queue::new().submit("x", TurnMode::Steer, false).unwrap();
         let (Outcome::Call(first), Outcome::Call(again)) = (first, again) else {
@@ -833,12 +841,25 @@ mod tests {
         q.load(vec![row("h1", "R", TurnMode::Queue)]).unwrap();
         q.submit("A", TurnMode::Queue, true).unwrap();
         q.submit("B", TurnMode::Queue, true).unwrap();
-        let stopped = q.stop();
+        let stopped = q.stop().unwrap();
         assert_eq!(stopped.restore, "A\n\nB");
-        assert!(matches!(stopped.call, Some(Call::Clear { .. })));
+        assert!(matches!(stopped.call, Call::Clear { .. }));
         assert!(q.local().is_empty());
         q.turn_ended();
         assert!(q.next_due(false).is_none());
+    }
+
+    #[test]
+    fn stop_with_a_hold_or_a_call_in_flight_refuses_and_keeps_the_queue() {
+        let mut q = Queue::new();
+        q.submit("A", TurnMode::Queue, true).unwrap();
+        q.submit("now", TurnMode::Steer, true).unwrap();
+        assert_eq!(q.stop(), Err(QueueError::CheckDelivery));
+        q.lost();
+        assert!(q.hold().is_some());
+        assert_eq!(q.stop(), Err(QueueError::CheckDelivery));
+        assert_eq!(q.local().len(), 1);
+        assert!(q.flight().is_none());
     }
 
     #[test]
