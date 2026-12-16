@@ -202,12 +202,14 @@ fn list_arg(ev: *Eval, args: []const Value, i: usize, helper: Helper) Error!?Lis
         .nil => return null,
         .table => {},
         .int, .float => {
+            @branchHint(.cold);
             const msg = try ev.arena.print(
                 "{s}: argument {d} is number, not a table " ++
                     "(on read{{}}/run{{}}, .lines is a line count; " ++
                     "pass r directly or split(r.text, \"\\n\"))",
                 .{ helper.usage(), i + 1 },
             );
+            return eval.throw_at_caller(ev, msg);
         },
         else => return usage_error(ev, args, i, helper, "a table"),
     }

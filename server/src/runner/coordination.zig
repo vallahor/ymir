@@ -6366,8 +6366,11 @@ fn is_workflow_descendant(coordination: *Coordination, arena: Allocator, id: []c
         );
         defer p_stmt.finalize();
         try p_stmt.bind_text(1, parent);
+        if (!try p_stmt.step()) return false;
         const role = run_module.Role.parse(p_stmt.column_text(1)) catch return false;
         if (role != .workflow) return false;
+        const grand = try arena.dupe(u8, p_stmt.column_text(0));
+        if (std.mem.eql(u8, grand, coordination.coordinator.caller.id)) return true;
         if (coordination.coordinator.caller.role == .main and
             coordination.coordinator.caller.session.len > 0 and
             std.mem.startsWith(u8, grand, "sup:") and
