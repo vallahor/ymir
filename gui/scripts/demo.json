@@ -1,0 +1,6 @@
+[
+  { "t": 0.1, "type": "tap", "key": "session-s1" },
+  { "t": 0.3, "type": "tap", "key": "composer" },
+  { "t": 0.4, "type": "type", "text": "Add a test for the delta offset" },
+  { "t": 0.6, "type": "key", "name": "Enter" }
+]

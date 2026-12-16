@@ -20,3 +20,9 @@ pins every Rune crate to one git rev and its own Rust toolchain. It talks to the
 through the wire. `zig build gui_rs`, `run_gui_rs`, `gui_rs_check` and `gui_rs_test` build, run,
 lint and test it. The Zig GUI in `ui/gui/` stays as the live reference and is not changed by this
 work.
+
+For the desktop GUI, this 2026-12-16 user decision supersedes three earlier decisions:
+`the-gui-leaves-the-ymir-repo-and-lives-in-ymir-gui.md`,
+`bloat-cut-decisions-12-10-gui-is-ymir-gui-tui-is-ymir-lsp-an.md` and
+`focus-is-the-ymir-server-and-the-tui-the-gui-lives-in-ymir-g.md`. The desktop GUI lives in this
+repo again, in `gui/`, and gets work.

@@ -18,6 +18,9 @@ pub const MESSAGE_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub const CODE_PARSE_ERROR: i64 = -32700;
 pub const CODE_METHOD_NOT_FOUND: i64 = -32601;
 
+/// The `initialized` notification a client sends after the `initialize` reply.
+pub const INITIALIZED_LINE: &str =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
 /// The `error` member of a reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RpcError {
