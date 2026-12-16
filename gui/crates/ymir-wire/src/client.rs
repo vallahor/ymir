@@ -70,7 +70,12 @@ enum Pending {
     Providers,
     Plugins,
     Usage,
-    /// A reply with no state to read (`turn/interrupt`, `session/unsubscribe`, `settings/write`).
+    /// A `settings/write` of `key`: the host's acknowledgement puts `value` in force.
+    SettingWrite {
+        key: SettingKey,
+        value: Value,
+    },
+    /// A reply with no state to read (`turn/interrupt`, `session/unsubscribe`).
     Ack(Method),
 }
 
@@ -96,12 +101,26 @@ pub struct Panels {
 
 impl Panels {
     /// The value in force of the setting `key`.
-    pub fn setting(&self, key: &str) -> Option<&Value> {
+    pub fn setting(&self, key: SettingKey) -> Option<&Value> {
         self.settings
             .as_ref()?
             .iter()
-            .find(|s| s.key == key)
+            .find(|s| s.key == key.as_str())
             .map(|s| &s.value)
+    }
+
+    /// Puts `value` in force for `key`, as an acknowledged write left it.
+    fn set_setting(&mut self, key: SettingKey, value: Value) {
+        let settings = self.settings.get_or_insert_with(Vec::new);
+        match settings.iter_mut().find(|s| s.key == key.as_str()) {
+            Some(setting) => setting.value = value,
+            None => settings.push(SettingValue {
+                scope: None,
+                key: key.as_str().to_owned(),
+                value,
+                chain: Vec::new(),
+            }),
+        }
     }
 }
 
@@ -378,39 +397,36 @@ impl<T: Transport> Client<T> {
 
     /// `settings/write` of a session key.
     pub fn write_setting(&mut self, key: SettingKey, value: &str) {
-        let Some(session) = self.selected().map(str::to_owned) else {
+        self.write_setting_in(WriteScope::Session, key, Value::String(value.to_owned()));
+    }
+
+    /// `settings/write` of `key` in `scope`. The shown value changes only when the host
+    /// acknowledges the write; a `settings/read` follows to load the host's chain. With no
+    /// session (no project for a project or global write) nothing is sent and the error is kept.
+    pub fn write_setting_in(&mut self, scope: WriteScope, key: SettingKey, value: Value) {
+        let target = self
+            .settings_target()
+            .filter(|t| scope != WriteScope::Session || !t.session.is_empty());
+        let Some(HostParams { session, root }) = target else {
+            self.error = Some(format!(
+                "{}: no session or project to write {} to",
+                Method::SettingsWrite.as_str(),
+                key.as_str()
+            ));
             return;
         };
         let params = SettingsWriteParams {
             session,
-            scope: WriteScope::Session,
-            key: key.as_str().to_owned(),
-            value: Value::String(value.to_owned()),
-        };
-        self.request_or_note(Method::SettingsWrite, &params);
-    }
-
-    /// `settings/write` of `key` in `scope`; the value in force changes at once, and a
-    /// `settings/read` follows to load the host's chain.
-    pub fn write_setting_in(&mut self, scope: WriteScope, key: &str, value: Value) {
-        let params = SettingsWriteParams {
-            session: self.selected().unwrap_or_default().to_owned(),
+            root,
             scope,
-            key: key.to_owned(),
+            key,
             value: value.clone(),
         };
-        self.request_or_note(Method::SettingsWrite, &params);
-        let settings = self.panels.settings.get_or_insert_with(Vec::new);
-        match settings.iter_mut().find(|s| s.key == key) {
-            Some(setting) => setting.value = value,
-            None => settings.push(SettingValue {
-                scope: None,
-                key: key.to_owned(),
-                value,
-                chain: Vec::new(),
-            }),
-        }
-        self.load_settings();
+        self.load(
+            Method::SettingsWrite,
+            &params,
+            Pending::SettingWrite { key, value },
+        );
     }
 
     /// `fs/read` of a project path of the selected session, with its code spans.
@@ -449,10 +465,14 @@ impl<T: Transport> Client<T> {
         self.load(Method::VcsDiff, &params, Pending::Diff);
     }
 
-    /// `settings/read` of every key.
+    /// `settings/read` of every key of the selected session, else of the project.
     pub fn load_settings(&mut self) {
+        let Some(HostParams { session, root }) = self.settings_target() else {
+            return;
+        };
         let params = SettingsReadParams {
-            session: self.selected().unwrap_or_default().to_owned(),
+            session,
+            root,
             keys: Vec::new(),
         };
         self.load(Method::SettingsRead, &params, Pending::Settings);
@@ -463,6 +483,12 @@ impl<T: Transport> Client<T> {
             session: self.selected().unwrap_or_default().to_owned(),
             root: self.root.clone(),
         }
+    }
+
+    /// The session and the project a settings call names, or `None` when neither is known.
+    fn settings_target(&self) -> Option<HostParams> {
+        let params = self.host_params();
+        (!params.session.is_empty() || params.root.is_some()).then_some(params)
     }
 
     pub fn load_providers(&mut self) {
@@ -947,6 +973,11 @@ impl<T: Transport> Client<T> {
                 }
                 true
             }
+            Pending::SettingWrite { key, value } => {
+                self.panels.set_setting(key, value);
+                self.load_settings();
+                true
+            }
             Pending::Ack(_) => false,
         }
     }
@@ -1141,6 +1172,7 @@ fn pending_name(pending: &Pending) -> &'static str {
         Pending::Providers => Method::ProvidersList.as_str(),
         Pending::Plugins => Method::PluginInspect.as_str(),
         Pending::Usage => Method::UsageSummary.as_str(),
+        Pending::SettingWrite { .. } => Method::SettingsWrite.as_str(),
         Pending::Queue { method, .. } | Pending::Ack(method) => method.as_str(),
     }
 }
@@ -1537,5 +1569,72 @@ mod tests {
         client.select("missing");
         while client.pump() {}
         assert_eq!(client.error(), Some("session/subscribe: no such session"));
+    }
+
+    #[test]
+    fn a_setting_write_with_no_session_or_project_is_refused() {
+        let mut client = Client::new(FakeHost::new(Vec::new()), None);
+        while client.pump() {}
+        client.write_setting_in(
+            WriteScope::Project,
+            SettingKey::SandboxNet,
+            json!("localhost"),
+        );
+        assert!(
+            client
+                .transport()
+                .requests(Method::SettingsWrite)
+                .is_empty()
+        );
+        assert_eq!(
+            client.error(),
+            Some("settings/write: no session or project to write sandbox_net to")
+        );
+        // A session write needs a session even when the project is known.
+        let mut client = connected();
+        client.write_setting(SettingKey::Model, "m");
+        assert!(
+            client
+                .transport()
+                .requests(Method::SettingsWrite)
+                .is_empty()
+        );
+        client.write_setting_in(WriteScope::Project, SettingKey::Theme, json!("nord"));
+        let written = client.transport().requests(Method::SettingsWrite);
+        assert_eq!(
+            written[0].params,
+            json!({ "session": "", "root": "/p", "scope": "project", "key": "theme", "value": "nord" })
+        );
+    }
+
+    #[test]
+    fn a_setting_shows_its_new_value_only_after_the_write_succeeds() {
+        let mut client = connected();
+        client.select("s1");
+        while client.pump() {}
+        client
+            .transport_mut()
+            .refuse(Method::SettingsWrite, "denied");
+        client.write_setting_in(WriteScope::Project, SettingKey::SandboxLevel, json!("off"));
+        assert_eq!(client.panels().setting(SettingKey::SandboxLevel), None);
+        while client.pump() {}
+        assert_eq!(client.panels().setting(SettingKey::SandboxLevel), None);
+        assert_eq!(client.error(), Some("settings/write: denied"));
+        let mut client = connected();
+        client.select("s1");
+        while client.pump() {}
+        client.write_setting_in(
+            WriteScope::Project,
+            SettingKey::SandboxLevel,
+            json!("locked"),
+        );
+        assert_eq!(client.panels().setting(SettingKey::SandboxLevel), None);
+        while client.pump() {}
+        assert_eq!(
+            client.panels().setting(SettingKey::SandboxLevel),
+            Some(&json!("locked"))
+        );
+        let read = client.transport().requests(Method::SettingsRead);
+        assert_eq!(read.last().unwrap().params["root"], json!("/p"));
     }
 }

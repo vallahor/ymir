@@ -2,7 +2,9 @@
 //! semantics of `ui/app/UsagePage.zig` (`normalize_group_by`, `build_provider_rollups`, the
 //! breakdown order).
 
-use crate::types::{UsageBreakdownRow, UsageGroupBy, UsageScope, UsageSummaryResult, UsageWindow};
+use crate::types::{
+    UsageBreakdownRow, UsageGroupBy, UsageResolution, UsageScope, UsageSummaryResult, UsageWindow,
+};
 
 /// The series a chart draws at most; later providers join "Other".
 pub const SERIES_MAX: usize = 8;
@@ -10,13 +12,19 @@ pub const SERIES_MAX: usize = 8;
 pub const ROWS_MAX: usize = 50;
 
 /// The windows the page offers, with their labels.
-pub const WINDOWS: [(UsageWindow, &str); 4] = [
+pub const WINDOWS: [(UsageWindow, &str); 5] = [
     (UsageWindow::H24, "Past 24h"),
     (UsageWindow::D7, "7 days"),
     (UsageWindow::D30, "30 days"),
     (UsageWindow::D90, "90 days"),
+    (UsageWindow::All, "All time"),
 ];
 
+/// The local offset `x-ymir/usage.summary` takes, in whole minutes east of UTC, from an offset
+/// in seconds east of UTC (`rune::LocalTime::offset`); the client clamps it to the host's range.
+pub fn tz_offset_min(offset_seconds: i32) -> i32 {
+    offset_seconds / 60
+}
 /// What the chart and the table measure.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Metric {
@@ -165,30 +173,63 @@ pub fn row_value(row: &UsageBreakdownRow, metric: Metric) -> f64 {
     }
 }
 
-/// The breakdown rows the table shows: the largest `metric` first, at most `ROWS_MAX`.
-pub fn breakdown(summary: &UsageSummaryResult, metric: Metric) -> Vec<&UsageBreakdownRow> {
-    let mut rows: Vec<&UsageBreakdownRow> = summary.rows.iter().collect();
-    rows.sort_by(|a, b| row_value(b, metric).total_cmp(&row_value(a, metric)));
-    rows.truncate(ROWS_MAX);
-    rows
+/// The indexes in `summary.rows` of the breakdown rows the table shows: the largest `metric`
+/// first, at most `ROWS_MAX`.
+pub fn breakdown(summary: &UsageSummaryResult, metric: Metric) -> Vec<usize> {
+    let rows = &summary.rows;
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| row_value(&rows[b], metric).total_cmp(&row_value(&rows[a], metric)));
+    order.truncate(ROWS_MAX);
+    order
 }
 
-/// The days of the daily points in order, with each day's total of `metric`.
-pub fn daily_totals(summary: &UsageSummaryResult, metric: Metric) -> Vec<(String, f64)> {
-    let mut days: Vec<(String, f64)> = Vec::new();
-    for point in &summary.daily {
+/// The chart's bars in order: one per local day, or per local hour when the summary's
+/// resolution is `hour` (the 24h window), each with its total of `metric`.
+pub fn chart_totals(summary: &UsageSummaryResult, metric: Metric) -> Vec<(String, f64)> {
+    match summary.resolution {
+        UsageResolution::Day => totals(
+            summary
+                .daily
+                .iter()
+                .map(|p| (p.day_ymd.as_str(), p.total_tokens, p.cost_usd)),
+            metric,
+        ),
+        // `YYYY-MM-DDTHH:00`, in time order across midnight; the bar shows the hour.
+        UsageResolution::Hour => totals(
+            summary
+                .hourly
+                .iter()
+                .map(|p| (p.hour_iso.as_str(), p.total_tokens, p.cost_usd)),
+            metric,
+        )
+        .into_iter()
+        .map(|(hour, v)| match hour.split_once('T') {
+            Some((_, clock)) => (clock.to_owned(), v),
+            None => (hour, v),
+        })
+        .collect(),
+    }
+}
+
+/// The total of `metric` of each label, in label order.
+fn totals<'a>(
+    points: impl Iterator<Item = (&'a str, u64, f64)>,
+    metric: Metric,
+) -> Vec<(String, f64)> {
+    let mut bars: Vec<(String, f64)> = Vec::new();
+    for (label, tokens, cost) in points {
         #[allow(clippy::cast_precision_loss)]
         let value = match metric {
-            Metric::Cost => point.cost_usd,
-            Metric::Tokens => point.total_tokens as f64,
+            Metric::Cost => cost,
+            Metric::Tokens => tokens as f64,
         };
-        match days.iter_mut().find(|(day, _)| *day == point.day_ymd) {
+        match bars.iter_mut().find(|(seen, _)| seen == label) {
             Some((_, total)) => *total += value,
-            None => days.push((point.day_ymd.clone(), value)),
+            None => bars.push((label.to_owned(), value)),
         }
     }
-    days.sort_by(|a, b| a.0.cmp(&b.0));
-    days
+    bars.sort_by(|a, b| a.0.cmp(&b.0));
+    bars
 }
 
 /// A cost in US dollars as the page writes it.
@@ -199,7 +240,7 @@ pub fn cost_text(usd: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{UsageCostTotals, UsageDailyPoint, UsageTokenTotals};
+    use crate::types::{UsageCostTotals, UsageDailyPoint, UsageHourlyPoint, UsageTokenTotals};
 
     fn row(
         label: &str,
@@ -260,7 +301,10 @@ mod tests {
         assert_eq!(by_cost[1].sessions, 3, "4 sessions cap at the total of 3");
         let by_tokens = provider_rollups(&summary, Metric::Tokens);
         assert_eq!(by_tokens[0].name, "anthropic");
-        assert_eq!(breakdown(&summary, Metric::Cost)[0].label, "b");
+        assert_eq!(
+            summary.rows[breakdown(&summary, Metric::Cost)[0]].label,
+            "b"
+        );
     }
 
     #[test]
@@ -281,8 +325,32 @@ mod tests {
         assert_eq!(rollups.len(), SERIES_MAX);
         let other = rollups.iter().find(|r| r.name == "Other").unwrap();
         assert_eq!(other.cost, 3.0);
-        let days = daily_totals(&summary, Metric::Tokens);
+        let days = chart_totals(&summary, Metric::Tokens);
         assert_eq!(days.first().map(|d| d.0.as_str()), Some("2026-12-01"));
         assert_eq!(cost_text(1.5), "$1.50");
+    }
+
+    #[test]
+    fn the_24h_chart_draws_the_hourly_points() {
+        let point = |hour: &str, cost: f64| UsageHourlyPoint {
+            hour_iso: hour.into(),
+            provider: "anthropic".into(),
+            total_tokens: 1,
+            cost_usd: cost,
+        };
+        let summary = UsageSummaryResult {
+            resolution: UsageResolution::Hour,
+            hourly: vec![
+                point("2026-12-16T10:00", 1.0),
+                point("2026-12-16T09:00", 0.5),
+                point("2026-12-16T10:00", 2.0),
+            ],
+            ..UsageSummaryResult::default()
+        };
+        assert_eq!(
+            chart_totals(&summary, Metric::Cost),
+            vec![("09:00".to_owned(), 0.5), ("10:00".to_owned(), 3.0)]
+        );
+        assert!(WINDOWS.iter().any(|(w, _)| *w == UsageWindow::All));
     }
 }

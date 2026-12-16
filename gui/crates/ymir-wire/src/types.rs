@@ -114,8 +114,92 @@ wire_enum!(
 );
 
 wire_enum!(
-    /// The session keys the composer's pickers write (`settings/write`).
-    SettingKey { Model = "model", Mode = "mode", Thinking = "thinking" }
+    /// The setting keys the GUI writes (`settings/write`): the composer's session keys, the
+    /// theme and the sandbox keys (`server/src/settings/table.zig`).
+    SettingKey {
+        Model = "model",
+        Mode = "mode",
+        Thinking = "thinking",
+        Theme = "theme",
+        Sandbox = "sandbox",
+        SandboxLevel = "sandbox_level",
+        SandboxNet = "sandbox_net",
+    }
+);
+
+wire_enum!(
+    /// The `sandbox_level` words, from the least strict (`server/src/sandbox/level.zig`, `WORDS`).
+    SandboxLevel {
+        Off = "off",
+        FloorState = "floor_state",
+        FloorSecrets = "floor_secrets",
+        FloorStartup = "floor_startup",
+        Open = "open",
+        Standard = "standard",
+        Guarded = "guarded",
+        Locked = "locked",
+    }
+);
+
+wire_enum!(
+    /// The `sandbox_net` values (`server/src/settings/table.zig`, `SANDBOX_NET_VALUES`).
+    SandboxNet { Off = "off", Localhost = "localhost", Allowlist = "allowlist", On = "on" }
+);
+
+wire_enum!(
+    /// An on/off setting such as `sandbox`.
+    OnOff { On = "on", Off = "off" }
+);
+
+wire_enum!(
+    /// The theme presets, in the order a list shows them (`ui/ymui/themes.zig`, `ThemeId`).
+    ThemeId {
+        Terminal = "terminal",
+        Targino = "targino",
+        CatppuccinMocha = "catppuccin_mocha",
+        CatppuccinMacchiato = "catppuccin_macchiato",
+        CatppuccinFrappe = "catppuccin_frappe",
+        CatppuccinLatte = "catppuccin_latte",
+        RosePine = "rose_pine",
+        RosePineMoon = "rose_pine_moon",
+        RosePineDawn = "rose_pine_dawn",
+        Nord = "nord",
+        Dracula = "dracula",
+        KanagawaWave = "kanagawa_wave",
+        EverforestDark = "everforest_dark",
+        OneDark = "one_dark",
+        SolarizedDark = "solarized_dark",
+        SolarizedLight = "solarized_light",
+        GithubDark = "github_dark",
+        GithubLight = "github_light",
+        TokyoNight = "tokyo_night",
+        TokyoNightStorm = "tokyo_night_storm",
+        TokyoNightDay = "tokyo_night_day",
+        GruvboxDark = "gruvbox_dark",
+        GruvboxLight = "gruvbox_light",
+        Alduin = "alduin",
+        Asciinema = "asciinema",
+        AuroraLight = "aurora_light",
+        AyuDark = "ayu_dark",
+        AyuLight = "ayu_light",
+        EverforestLight = "everforest_light",
+        Fahrenheit = "fahrenheit",
+        FlexokiDark = "flexoki_dark",
+        FlexokiLight = "flexoki_light",
+        Harper = "harper",
+        HybridDark = "hybrid_dark",
+        HybridLight = "hybrid_light",
+        Jellybeans = "jellybeans",
+        MacosClassicDark = "macos_classic_dark",
+        MacosClassicLight = "macos_classic_light",
+        MellifluousDark = "mellifluous_dark",
+        MellifluousLight = "mellifluous_light",
+        MolokaiDark = "molokai_dark",
+        MolokaiLight = "molokai_light",
+        Spaceduck = "spaceduck",
+        TokyoMoon = "tokyo_moon",
+        Twilight = "twilight",
+    }
 );
 
 wire_enum!(
@@ -455,12 +539,15 @@ wire_enum!(
     WriteScope { Session = "session", Project = "project", Global = "global" }
 );
 
-/// `settings/write` of one key.
+/// `settings/write` of one key. With no session, `root` names the project whose settings
+/// change.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingsWriteParams {
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
     pub scope: WriteScope,
-    pub key: String,
+    pub key: SettingKey,
     pub value: Value,
 }
 
@@ -871,10 +958,13 @@ pub struct SettingValue {
     pub chain: Vec<SettingLayerValue>,
 }
 
-/// `settings/read`: the values of `keys` (all when empty).
+/// `settings/read`: the values of `keys` (all when empty). With no session, `root` names the
+/// project whose settings are read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SettingsReadParams {
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
 }
@@ -1059,6 +1149,32 @@ pub struct UsageBreakdownRow {
     pub sessions_count: u64,
 }
 
+wire_enum!(
+    /// The points a usage summary charts: one per local day, or one per local hour (24h).
+    UsageResolution { Day = "day", Hour = "hour" }
+);
+
+// `wire_enum!` takes no `#[default]` on a variant.
+#[allow(clippy::derivable_impls)]
+impl Default for UsageResolution {
+    fn default() -> UsageResolution {
+        UsageResolution::Day
+    }
+}
+
+/// One provider on one local hour (`YYYY-MM-DDTHH:00`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageHourlyPoint {
+    #[serde(default)]
+    pub hour_iso: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
 /// The reply of `x-ymir/usage.summary`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageSummaryResult {
@@ -1067,7 +1183,11 @@ pub struct UsageSummaryResult {
     #[serde(default)]
     pub cost: UsageCostTotals,
     #[serde(default)]
+    pub resolution: UsageResolution,
+    #[serde(default)]
     pub daily: Vec<UsageDailyPoint>,
+    #[serde(default)]
+    pub hourly: Vec<UsageHourlyPoint>,
     #[serde(default)]
     pub rows: Vec<UsageBreakdownRow>,
     #[serde(default)]
@@ -1111,6 +1231,11 @@ mod tests {
         round_trip(ApprovalDecision::ALL, ApprovalDecision::as_str);
         round_trip(PlanStepState::ALL, PlanStepState::as_str);
         round_trip(Presentation::ALL, Presentation::as_str);
+        round_trip(SandboxLevel::ALL, SandboxLevel::as_str);
+        round_trip(SandboxNet::ALL, SandboxNet::as_str);
+        round_trip(OnOff::ALL, OnOff::as_str);
+        round_trip(ThemeId::ALL, ThemeId::as_str);
+        round_trip(UsageResolution::ALL, UsageResolution::as_str);
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
@@ -1153,5 +1278,17 @@ mod tests {
                 text: "lo".into()
             }
         );
+    }
+
+    #[test]
+    fn a_usage_summary_decodes_its_hourly_points() {
+        let json = r#"{"resolution":"hour","hourly":[{"hour_iso":"2026-12-16T09:00",
+            "provider":"anthropic","total_tokens":12,"cost_usd":0.5}],"daily":[]}"#;
+        let summary: UsageSummaryResult = serde_json::from_str(json).unwrap();
+        assert_eq!(summary.resolution, UsageResolution::Hour);
+        assert_eq!(summary.hourly[0].hour_iso, "2026-12-16T09:00");
+        assert_eq!(summary.hourly[0].total_tokens, 12);
+        let day: UsageSummaryResult = serde_json::from_str("{}").unwrap();
+        assert_eq!(day.resolution, UsageResolution::Day);
     }
 }

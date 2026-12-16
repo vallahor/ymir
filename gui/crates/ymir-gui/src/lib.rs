@@ -141,7 +141,7 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
     let mut overlays = Vec::new();
     let main = match s.pages.page {
         pages::Page::Timeline => main_pane(s, k, cx.window_size(), &mut overlays),
-        page => pages::page(s, k, page, dark),
+        page => pages::page(s, k, page, dark, &mut overlays),
     };
     pages::finder(s, k, &mut overlays);
     let body = row()
@@ -330,9 +330,10 @@ fn setup<T: Transport>(s: &mut State<T>, waker: Waker) {
 }
 
 /// Takes what the I/O thread queued; never blocks. A scene has no host to take from.
-fn poll<T: Transport>(s: &mut State<T>, now: f64, _: &mut Tx) -> bool {
+fn poll<T: Transport>(s: &mut State<T>, now: f64, tx: &mut Tx) -> bool {
     // Whole milliseconds; a negative or huge clock saturates.
     s.dock.clock_ms = (now * 1000.0) as u64;
+    s.pages.unix_ms = tx.unix_ms();
     let attached = s.poll_attachments();
     (!s.offline && s.pump()) || attached
 }

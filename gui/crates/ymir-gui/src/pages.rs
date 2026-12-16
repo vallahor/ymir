@@ -4,19 +4,23 @@
 
 use std::borrow::Cow;
 
-use rune::{El, Key, KeyEvent, Tx, col, hairline, row, text};
+use rune::{El, Key, KeyEvent, LocalTime, Tx, col, hairline, row, text};
 use rune_kit::code_editor::CodeView;
 use rune_kit::diff::{DiffState, DiffView, parse};
 use rune_kit::shell::{TabItem, TabOrientation, TabStrip};
 use rune_kit::{
-    BarChart, Button, Cell, Dialog, FileNode, FileTree, Kit, ShortcutRecorder,
-    ShortcutRecorderState, Switch, Table, TableColumn, TableState, Tree, TreeModel,
+    BarChart, Button, Cell, Dialog, FileNode, FileTree, Kit, Select, SelectOption, SelectState,
+    ShortcutRecorder, ShortcutRecorderState, Switch, Table, TableColumn, TableState, Tree,
+    TreeModel,
 };
 use serde_json::Value;
 use ymir_wire::Transport;
-use ymir_wire::palette::{Command, Target, commands, targets};
-use ymir_wire::settings::{self as setting, Action, SandboxLevel, Section, Tone};
-use ymir_wire::types::{PluginAction, PluginScope, UsageBreakdownRow, WriteScope};
+use ymir_wire::palette::{self, Command, Target, commands, targets};
+use ymir_wire::settings::{self as setting, Action, Section, Tone};
+use ymir_wire::types::{
+    OnOff, PluginAction, PluginScope, SandboxLevel, SandboxNet, SettingKey, ThemeId,
+    UsageBreakdownRow, UsageResolution, WriteScope,
+};
 use ymir_wire::usage::{self, Metric, Query};
 
 use crate::{Appearance, State};
@@ -112,6 +116,14 @@ pub struct Pages {
     pub shortcuts: Vec<ShortcutRecorderState>,
     /// The theme setting the appearance last followed.
     theme_seen: Option<String>,
+    /// The open state of each select of `PICKED`, in its order.
+    setting_pickers: [SelectState; PICKED.len()],
+    /// The indexes of the usage rows the table shows, for the rows and metric of `usage_seen`.
+    usage_order: Vec<usize>,
+    usage_seen: Option<(Metric, Vec<UsageBreakdownRow>)>,
+    /// The wall clock of the last poll, in Unix milliseconds: the local offset a usage summary
+    /// asks for is the one in force at this time.
+    pub unix_ms: i64,
 }
 
 impl Default for Pages {
@@ -132,6 +144,10 @@ impl Default for Pages {
                 .map(|action| ShortcutRecorderState::new(action.default_chord().parse().ok()))
                 .collect(),
             theme_seen: None,
+            setting_pickers: [SelectState::default(); PICKED.len()],
+            usage_order: Vec::new(),
+            usage_seen: None,
+            unix_ms: 0,
         }
     }
 }
@@ -152,7 +168,11 @@ impl<T: Transport> State<T> {
                 self.client.load_providers();
                 self.client.load_plugins();
             }
-            Page::Usage => self.client.load_usage(self.pages.usage, 0),
+            Page::Usage => {
+                let offset = LocalTime::at(self.pages.unix_ms).offset;
+                self.client
+                    .load_usage(self.pages.usage, usage::tz_offset_min(offset));
+            }
         }
     }
 
@@ -172,13 +192,21 @@ impl<T: Transport> State<T> {
         let theme = self
             .client
             .panels()
-            .setting(setting::THEME)
+            .setting(SettingKey::Theme)
             .and_then(Value::as_str);
         if theme != self.pages.theme_seen.as_deref() {
-            if let Some(name) = theme {
-                self.appearance = appearance_of(setting::tone(name));
+            if let Some(id) = theme.and_then(ThemeId::parse) {
+                self.appearance = appearance_of(setting::tone(id));
             }
             self.pages.theme_seen = theme.map(str::to_owned);
+        }
+        let metric = self.pages.metric;
+        let rows = self.client.panels().usage.as_ref().map(|u| &u.rows);
+        let seen = self.pages.usage_seen.as_ref().map(|(m, r)| (*m, r));
+        if rows.map(|rows| (metric, rows)) != seen {
+            let summary = self.client.panels().usage.as_ref();
+            self.pages.usage_order = summary.map_or_else(Vec::new, |u| usage::breakdown(u, metric));
+            self.pages.usage_seen = summary.map(|u| (metric, u.rows.clone()));
         }
     }
 
@@ -188,16 +216,9 @@ impl<T: Transport> State<T> {
         }
     }
 
-    /// The dark or light kit, and the theme setting written to match.
+    /// The dark or light kit. The theme setting stays as the user chose it.
     pub fn set_tone(&mut self, tone: Tone) {
-        let theme = setting::theme_for(tone);
         self.appearance = appearance_of(tone);
-        self.pages.theme_seen = Some(theme.to_owned());
-        self.client.write_setting_in(
-            WriteScope::Global,
-            setting::THEME,
-            Value::String(theme.into()),
-        );
     }
 
     pub fn open_finder(&mut self, kind: FinderKind) {
@@ -323,7 +344,12 @@ fn appearance_of(tone: Tone) -> Appearance {
 /// The app's keys before any element sees them: an open finder takes its filter and moves its
 /// cursor; otherwise the action shortcuts open the palette or the switcher.
 pub fn key_capture<T: Transport>(s: &mut State<T>, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if let Some(finder) = s.pages.finder.as_mut() {
+    let count = s
+        .pages
+        .finder
+        .as_ref()
+        .map(|finder| s.finder_rows(finder).len());
+    if let (Some(finder), Some(count)) = (s.pages.finder.as_mut(), count) {
         match &ev.key {
             Key::Escape => s.pages.finder = None,
             Key::Enter => {
@@ -331,15 +357,17 @@ pub fn key_capture<T: Transport>(s: &mut State<T>, ev: &KeyEvent, tx: &mut Tx) -
                     s.pick(pick);
                 }
             }
-            Key::Up => finder.cursor = finder.cursor.saturating_sub(1),
-            Key::Down => finder.cursor += 1,
+            Key::Up => finder.cursor = palette::step(finder.cursor, count, false),
+            Key::Down => finder.cursor = palette::step(finder.cursor, count, true),
             Key::Backspace => {
                 finder.query.pop();
                 finder.cursor = 0;
             }
             Key::Text(typed) if !ev.mods.cmd && !ev.mods.ctrl => {
-                finder.query.push_str(typed);
-                finder.cursor = 0;
+                if let Some(query) = palette::typed_filter(&finder.query, typed) {
+                    finder.query = query;
+                    finder.cursor = 0;
+                }
             }
             _ => return false,
         }
@@ -443,11 +471,17 @@ pub fn finder<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<
 }
 
 /// The page of the tab strip other than the timeline.
-pub fn page<T: Transport + 'static>(s: &State<T>, k: &Kit, page: Page, dark: bool) -> El {
+pub fn page<T: Transport + 'static>(
+    s: &State<T>,
+    k: &Kit,
+    page: Page,
+    dark: bool,
+    overlays: &mut Vec<El>,
+) -> El {
     let body = match page {
         Page::Timeline | Page::Files => files_page(s, k),
         Page::Diff => diff_page(s, k),
-        Page::Settings => settings_page(s, k, dark),
+        Page::Settings => settings_page(s, k, overlays, dark),
         Page::Usage => usage_page(s, k),
     };
     col()
@@ -582,7 +616,12 @@ fn diff_page<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
         .child(view)
 }
 
-fn settings_page<T: Transport + 'static>(s: &State<T>, k: &Kit, dark: bool) -> El {
+fn settings_page<T: Transport + 'static>(
+    s: &State<T>,
+    k: &Kit,
+    overlays: &mut Vec<El>,
+    dark: bool,
+) -> El {
     let mut sections = col()
         .key("sections")
         .role("tablist")
@@ -605,10 +644,10 @@ fn settings_page<T: Transport + 'static>(s: &State<T>, k: &Kit, dark: bool) -> E
     let body = match s.pages.section {
         Section::Providers => providers_section(s, k),
         Section::Models => models_section(s, k),
-        Section::Appearance => appearance_section(s, k, dark),
+        Section::Appearance => appearance_section(s, k, overlays, dark),
         Section::Keyboard => keyboard_section(s, k),
         Section::Plugins => plugins_section(s, k),
-        Section::Sandbox => sandbox_section(s, k),
+        Section::Sandbox => sandbox_section(s, k, overlays),
     };
     let section = s.pages.section;
     row()
@@ -665,7 +704,7 @@ fn models_section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     let current = s
         .client
         .panels()
-        .setting(setting::MODEL)
+        .setting(SettingKey::Model)
         .and_then(Value::as_str)
         .unwrap_or("");
     let mut list = col()
@@ -684,13 +723,7 @@ fn models_section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
         let value = id.clone();
         list = list.child(
             Button::new(label)
-                .on_press(move |s: &mut State<T>| {
-                    s.client.write_setting_in(
-                        WriteScope::Session,
-                        setting::MODEL,
-                        Value::String(value.clone()),
-                    )
-                })
+                .on_press(move |s: &mut State<T>| s.choose_model(&value))
                 .build(k)
                 .key(format!("model-{id}")),
         );
@@ -698,14 +731,26 @@ fn models_section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     list
 }
 
-fn appearance_section<T: Transport + 'static>(s: &State<T>, k: &Kit, dark: bool) -> El {
+fn appearance_section<T: Transport + 'static>(
+    s: &State<T>,
+    k: &Kit,
+    overlays: &mut Vec<El>,
+    dark: bool,
+) -> El {
     let next = if dark { Tone::Light } else { Tone::Dark };
-    let theme = s
-        .client
-        .panels()
-        .setting(setting::THEME)
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let theme = setting::choice(
+        s.client.panels().setting(SettingKey::Theme),
+        ThemeId::parse,
+        setting::THEME_DEFAULT,
+    );
+    let themes = setting_select(
+        s,
+        k,
+        overlays,
+        (WriteScope::Global, SettingKey::Theme, "Theme"),
+        setting::window_themes().map(ThemeId::as_str),
+        theme.as_str(),
+    );
     col()
         .key("appearance")
         .gap(8.0)
@@ -716,7 +761,7 @@ fn appearance_section<T: Transport + 'static>(s: &State<T>, k: &Kit, dark: bool)
                 .build(k)
                 .key("theme-dark"),
         )
-        .child(muted(k, "theme-name", &format!("Theme: {theme}")))
+        .child(themes)
 }
 
 fn keyboard_section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
@@ -814,69 +859,93 @@ fn plugins_section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     list
 }
 
-/// An on/off switch of a project setting.
-fn setting_switch<T: Transport + 'static>(
+/// The settings the page picks from a closed set, with a select each (`Pages::setting_pickers`).
+const PICKED: [SettingKey; 3] = [
+    SettingKey::Theme,
+    SettingKey::SandboxLevel,
+    SettingKey::SandboxNet,
+];
+
+/// A select over the values of the closed setting `key` in `scope`. It shows `current`, the
+/// value in force, until the host acknowledges a write of the picked value (`settings/write`).
+fn setting_select<T: Transport + 'static>(
+    s: &State<T>,
     k: &Kit,
-    key: &'static str,
-    label: &str,
-    on: bool,
-    value: Value,
+    overlays: &mut Vec<El>,
+    (scope, key, label): (WriteScope, SettingKey, &str),
+    values: impl Iterator<Item = &'static str>,
+    current: &'static str,
 ) -> El {
-    Switch::new(on)
+    let at = PICKED.iter().position(|&picked| picked == key).unwrap_or(0);
+    let options: Vec<SelectOption> = values.map(|v| SelectOption::new(v, v)).collect();
+    Select::options(format!("setting-{}", key.as_str()), &options)
         .label(label)
-        .on_toggle(move |s: &mut State<T>| {
-            s.client
-                .write_setting_in(WriteScope::Project, key, value.clone())
+        .current(Some(current))
+        .open_state(&s.pages.setting_pickers[at], move |s: &mut State<T>| {
+            &mut s.pages.setting_pickers[at]
         })
-        .build(k)
-        .key(format!("setting-{key}"))
+        .on_choose(move |s: &mut State<T>, id, _| {
+            s.client
+                .write_setting_in(scope, key, Value::String(id.to_owned()));
+        })
+        .build(k, overlays)
 }
 
-fn sandbox_section<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
+fn sandbox_section<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>) -> El {
     let panels = s.client.panels();
-    let on = setting::is_on(panels.setting(setting::SANDBOX));
-    let locked =
-        SandboxLevel::parse(panels.setting(setting::SANDBOX_LEVEL)) == SandboxLevel::Locked;
-    let net = setting::is_on(panels.setting(setting::SANDBOX_NET));
-    let level = if locked {
-        SandboxLevel::Guarded
-    } else {
-        SandboxLevel::Locked
-    };
+    let on = setting::choice(
+        panels.setting(SettingKey::Sandbox),
+        OnOff::parse,
+        setting::SANDBOX_DEFAULT,
+    ) == OnOff::On;
+    let level = setting::choice(
+        panels.setting(SettingKey::SandboxLevel),
+        SandboxLevel::parse,
+        setting::SANDBOX_LEVEL_DEFAULT,
+    );
+    let net = setting::choice(
+        panels.setting(SettingKey::SandboxNet),
+        SandboxNet::parse,
+        setting::SANDBOX_NET_DEFAULT,
+    );
+    let next = if on { OnOff::Off } else { OnOff::On };
+    let sandbox = Switch::new(on)
+        .label("Sandbox")
+        .on_toggle(move |s: &mut State<T>| {
+            let value = Value::String(next.as_str().to_owned());
+            s.client
+                .write_setting_in(WriteScope::Project, SettingKey::Sandbox, value);
+        })
+        .build(k)
+        .key("setting-sandbox");
+    let level = setting_select(
+        s,
+        k,
+        overlays,
+        (WriteScope::Project, SettingKey::SandboxLevel, "Level"),
+        SandboxLevel::ALL.iter().map(|v| v.as_str()),
+        level.as_str(),
+    );
+    let net = setting_select(
+        s,
+        k,
+        overlays,
+        (WriteScope::Project, SettingKey::SandboxNet, "Network"),
+        SandboxNet::ALL.iter().map(|v| v.as_str()),
+        net.as_str(),
+    );
     col()
         .key("sandbox")
         .gap(8.0)
-        .child(setting_switch::<T>(
-            k,
-            setting::SANDBOX,
-            "Sandbox",
-            on,
-            setting::on_off(!on),
-        ))
-        .child(setting_switch::<T>(
-            k,
-            setting::SANDBOX_LEVEL,
-            "Locked",
-            locked,
-            Value::String(level.as_str().into()),
-        ))
-        .child(setting_switch::<T>(
-            k,
-            setting::SANDBOX_NET,
-            "Network",
-            net,
-            setting::on_off(!net),
-        ))
+        .child(sandbox)
+        .child(level)
+        .child(net)
 }
 
-/// The breakdown rows the usage table shows, in order.
-fn usage_rows<T: Transport>(s: &State<T>) -> Vec<&UsageBreakdownRow> {
-    s.client
-        .panels()
-        .usage
-        .as_ref()
-        .map(|u| usage::breakdown(u, s.pages.metric))
-        .unwrap_or_default()
+/// The `i`th breakdown row the usage table shows (`Pages::usage_order`).
+fn usage_row<T: Transport>(s: &State<T>, i: usize) -> Option<&UsageBreakdownRow> {
+    let at = *s.pages.usage_order.get(i)?;
+    s.client.panels().usage.as_ref()?.rows.get(at)
 }
 
 fn usage_page<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
@@ -933,11 +1002,12 @@ fn usage_page<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
         Metric::Cost => usage::cost_text(f64::from(v)),
         Metric::Tokens => format!("{v:.0}"),
     };
+    let hourly = summary.resolution == UsageResolution::Hour;
     #[allow(clippy::cast_possible_truncation)]
     let daily = BarChart::new("usage-daily")
-        .label("Daily")
+        .label(if hourly { "Hourly" } else { "Daily" })
         .bars(
-            usage::daily_totals(summary, metric)
+            usage::chart_totals(summary, metric)
                 .into_iter()
                 .map(|(day, v)| (day, v as f32)),
         )
@@ -960,11 +1030,9 @@ fn usage_page<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     let table = Table::new(
         |s: &State<T>| &s.pages.usage_table,
         |s: &mut State<T>| &mut s.pages.usage_table,
-        |s: &State<T>| usage_rows(s).len(),
+        |s: &State<T>| s.pages.usage_order.len(),
         |s: &State<T>, i| {
-            usage_rows(s)
-                .get(i)
-                .map_or(Cow::Borrowed(""), |row| Cow::Owned(row.key.clone()))
+            usage_row(s, i).map_or(Cow::Borrowed(""), |row| Cow::Owned(row.key.clone()))
         },
     )
     .name("Usage breakdown")
@@ -974,8 +1042,7 @@ fn usage_page<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     .column(TableColumn::new("cost", "Cost").width(90.0))
     .column(TableColumn::new("sessions", "Sessions").width(80.0))
     .cell(|s: &State<T>, i, column| {
-        let rows = usage_rows(s);
-        let Some(row) = rows.get(i) else {
+        let Some(row) = usage_row(s, i) else {
             return Cell::text("");
         };
         match column {

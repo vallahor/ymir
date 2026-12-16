@@ -11,6 +11,7 @@ use ymir_gui::{
 };
 use ymir_wire::fixtures::{event, item, tool_call};
 use ymir_wire::queue::{Action, ActionKind, Source};
+use ymir_wire::types::{SettingKey, UsageHourlyPoint, UsageResolution, UsageSummaryResult};
 use ymir_wire::{
     ApprovalDecision, Client, EventType, FakeHost, ItemKind, ItemStatus, Method, RequestKind,
 };
@@ -835,7 +836,7 @@ fn named<'a>(tree: &'a Value, label: &str) -> Option<&'a Value> {
 fn the_palette_opens_and_runs_a_command() {
     let mut rt = runtime(pages_host, |_| {});
     select_s1(&mut rt);
-    rt.key(chord("p", true));
+    rt.key(chord("k", false));
     rt.frame(DT);
     let tree = rt.accessibility_json();
     assert!(by_role_name(&tree, "dialog", "Command palette").is_some());
@@ -955,5 +956,153 @@ fn the_usage_page_renders_its_rows() {
     assert_eq!(name(&tree, "usage-total").as_deref(), Some("$4.50"));
     assert!(named(&tree, "claude-sonnet").is_some());
     assert!(named(&tree, "gpt-5").is_some());
+    assert_clean(&rt);
+}
+
+/// Opens the settings page of `s1` on `section`.
+fn open_section(rt: &mut Gui, section: &str) {
+    select_s1(rt);
+    rt.click("t-settings");
+    rt.frame(DT);
+    pump(rt);
+    rt.click(&format!("section-{section}"));
+    rt.frame(DT);
+}
+
+fn shows(tree: &Value, key: &str, word: &str) -> bool {
+    by_key(tree, key).is_some_and(|node| node.to_string().contains(word))
+}
+
+#[test]
+fn the_palette_opens_with_mod_k_and_its_cursor_wraps() {
+    let mut rt = runtime(pages_host, |_| {});
+    select_s1(&mut rt);
+    rt.key(chord("k", false));
+    rt.frame(DT);
+    let tree = rt.accessibility_json();
+    assert!(by_role_name(&tree, "dialog", "Command palette").is_some());
+    rt.key(KeyEvent::from(Key::Up));
+    rt.frame(DT);
+    let tree = rt.accessibility_json();
+    assert_eq!(name(&tree, "palette-theme").as_deref(), Some("▸ theme"));
+    rt.key(KeyEvent::from(Key::Down));
+    rt.frame(DT);
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        name(&tree, "palette-settings").as_deref(),
+        Some("▸ Settings")
+    );
+    for _ in 0..20 {
+        rt.key(KeyEvent::from(Key::Down));
+    }
+    rt.frame(DT);
+    let cursor = rt.state.pages.finder.as_ref().map(|f| f.cursor);
+    assert_eq!(cursor, Some(20 % 8), "the cursor stays on a row");
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_sandbox_selects_write_one_value_and_keep_the_others() {
+    let mut rt = runtime(pages_host, |_| {});
+    open_section(&mut rt, "sandbox");
+    let tree = rt.accessibility_json();
+    assert!(shows(&tree, "setting-sandbox_level-trigger", "guarded"));
+    assert!(shows(&tree, "setting-sandbox_net-trigger", "off"));
+    rt.click("setting-sandbox_net-trigger");
+    rt.frame(DT);
+    rt.click("setting-sandbox_net-option-localhost");
+    rt.frame(DT);
+    pump(&mut rt);
+    let written = requests(&rt, Method::SettingsWrite);
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0]["key"], json!("sandbox_net"));
+    assert_eq!(written[0]["value"], json!("localhost"));
+    assert_eq!(written[0]["scope"], json!("project"));
+    let panels = rt.state.client.panels();
+    assert_eq!(
+        panels.setting(SettingKey::SandboxNet),
+        Some(&json!("localhost"))
+    );
+    assert_eq!(
+        panels.setting(SettingKey::SandboxLevel),
+        Some(&json!("guarded"))
+    );
+    let tree = rt.accessibility_json();
+    assert!(shows(&tree, "setting-sandbox_net-trigger", "localhost"));
+    assert_clean(&rt);
+}
+
+#[test]
+fn an_unset_sandbox_shows_the_server_defaults() {
+    let mut rt = runtime(pages_host, |_| {});
+    rt.update(|s, _| s.client.transport_mut().set_settings(Vec::new()));
+    open_section(&mut rt, "sandbox");
+    let tree = rt.accessibility_json();
+    assert!(shows(&tree, "setting-sandbox_level-trigger", "standard"));
+    assert!(shows(&tree, "setting-sandbox_net-trigger", "allowlist"));
+    assert!(requests(&rt, Method::SettingsWrite).is_empty());
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_tone_follows_the_preset_and_the_dark_switch_keeps_the_theme() {
+    let mut rt = runtime(pages_host, |_| {});
+    rt.update(|s, _| {
+        let mut settings = fixture::settings();
+        settings[1].value = json!("catppuccin_latte");
+        s.client.transport_mut().set_settings(settings);
+    });
+    open_section(&mut rt, "appearance");
+    assert_eq!(rt.state.appearance, Appearance::Light);
+    rt.click("theme-dark");
+    rt.frame(DT);
+    pump(&mut rt);
+    assert_eq!(rt.state.appearance, Appearance::Dark);
+    assert!(requests(&rt, Method::SettingsWrite).is_empty());
+    let tree = rt.accessibility_json();
+    assert!(shows(&tree, "setting-theme-trigger", "catppuccin_latte"));
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_usage_request_sends_the_local_offset_and_24h_charts_hours() {
+    let mut rt = runtime(pages_host, |_| {});
+    rt.update(|s, _| {
+        s.client.transport_mut().set_usage(UsageSummaryResult {
+            resolution: UsageResolution::Hour,
+            hourly: vec![UsageHourlyPoint {
+                hour_iso: "2026-12-16T09:00".into(),
+                provider: "anthropic".into(),
+                total_tokens: 10,
+                cost_usd: 0.25,
+            }],
+            ..fixture::usage()
+        });
+    });
+    select_s1(&mut rt);
+    rt.click("t-usage");
+    rt.frame(DT);
+    pump(&mut rt);
+    let unix_ms = rt.state.pages.unix_ms;
+    assert!(unix_ms > 0, "the poll keeps the wall clock");
+    let offset = (rune::LocalTime::at(unix_ms).offset / 60).clamp(-840, 840);
+    let asked = requests(&rt, Method::UsageSummary);
+    assert_eq!(asked[0]["tz_offset_min"], json!(offset));
+    let tree = rt.accessibility_json();
+    assert!(shows(&tree, "usage-daily", "Hourly"));
+    assert!(by_key(&tree, "window-all").is_some());
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_diff_page_loads_the_patch() {
+    let mut rt = runtime(pages_host, |_| {});
+    select_s1(&mut rt);
+    rt.click("t-diff");
+    rt.frame(DT);
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::VcsDiff).len(), 1);
+    let tree = rt.accessibility_json();
+    assert!(shows(&tree, "page-diff", "timeline.rs"));
     assert_clean(&rt);
 }

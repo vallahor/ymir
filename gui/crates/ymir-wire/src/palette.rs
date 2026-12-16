@@ -4,6 +4,29 @@
 use crate::rank::{best_score, ranked};
 use crate::types::Session;
 
+/// The filter the palette and the switcher keep at most, in bytes (`palette.zig`).
+pub const FILTER_BYTES_MAX: usize = 64;
+
+/// `filter` with `typed` added, or `None` when the result would pass `FILTER_BYTES_MAX`.
+pub fn typed_filter(filter: &str, typed: &str) -> Option<String> {
+    (filter.len() + typed.len() <= FILTER_BYTES_MAX).then(|| [filter, typed].concat())
+}
+
+/// The row Up (`forward` false) or Down moves the cursor to among `count` rows: it wraps at
+/// the ends, and a cursor past the last row counts as the last (`palette.zig`).
+pub fn step(cursor: usize, count: usize, forward: bool) -> usize {
+    let Some(last) = count.checked_sub(1) else {
+        return 0;
+    };
+    let at = cursor.min(last);
+    match (forward, at) {
+        (true, at) if at == last => 0,
+        (true, at) => at + 1,
+        (false, 0) => last,
+        (false, at) => at - 1,
+    }
+}
+
 /// The palette's commands that the GUI has a feature for, with the labels of `palette.zig`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -150,5 +173,22 @@ mod tests {
             Target::Session("s2".into())
         );
         assert_eq!(found[0].0.id(), "session:s1");
+    }
+
+    #[test]
+    fn the_cursor_wraps_and_stays_in_range() {
+        assert_eq!(step(0, 3, false), 2);
+        assert_eq!(step(2, 3, true), 0);
+        assert_eq!(step(1, 3, true), 2);
+        assert_eq!(
+            step(9, 3, true),
+            0,
+            "a cursor past the end counts as the last row"
+        );
+        assert_eq!(step(9, 3, false), 1);
+        assert_eq!(step(4, 0, true), 0);
+        let full = "x".repeat(FILTER_BYTES_MAX);
+        assert_eq!(typed_filter(&full, "y"), None);
+        assert_eq!(typed_filter("us", "e").as_deref(), Some("use"));
     }
 }

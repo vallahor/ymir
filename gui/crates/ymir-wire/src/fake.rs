@@ -296,11 +296,12 @@ impl FakeHost {
                 if let Ok(params) =
                     serde_json::from_value::<SettingsWriteParams>(request.params.clone())
                 {
-                    match self.settings.iter_mut().find(|s| s.key == params.key) {
+                    let key = params.key.as_str();
+                    match self.settings.iter_mut().find(|s| s.key == key) {
                         Some(setting) => setting.value = params.value,
                         None => self.settings.push(SettingValue {
                             scope: None,
-                            key: params.key,
+                            key: key.to_owned(),
                             value: params.value,
                             chain: Vec::new(),
                         }),

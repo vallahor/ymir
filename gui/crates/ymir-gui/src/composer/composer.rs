@@ -50,6 +50,15 @@ pub struct Pickers {
     thinking: SelectState,
 }
 
+impl<T: Transport> State<T> {
+    /// Puts `id` in force as the session's model: the dock shows it and `settings/write` sends
+    /// it. The composer's picker and the settings page both choose a model through it.
+    pub(crate) fn choose_model(&mut self, id: &str) {
+        self.dock.model = Some(id.to_owned());
+        self.client.write_setting(SettingKey::Model, id);
+    }
+}
+
 /// A session's composer text and images while another session is shown.
 #[derive(Default)]
 struct Draft {
@@ -402,10 +411,7 @@ fn pickers<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>
         .open_state(&s.dock.pickers.model, |s: &mut State<T>| {
             &mut s.dock.pickers.model
         })
-        .on_choose(|s: &mut State<T>, id, _| {
-            s.dock.model = Some(id.to_owned());
-            s.client.write_setting(SettingKey::Model, id);
-        })
+        .on_choose(|s: &mut State<T>, id, _| s.choose_model(id))
         .build(k, overlays)
         .key("model");
     let access = Select::options("access", &access)

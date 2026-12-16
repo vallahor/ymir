@@ -204,6 +204,7 @@ pub fn usage() -> UsageSummaryResult {
             row("gpt-5", "openai", 1.0, 3_000),
         ],
         providers: vec!["anthropic".into(), "openai".into()],
+        ..UsageSummaryResult::default()
     }
 }
 
