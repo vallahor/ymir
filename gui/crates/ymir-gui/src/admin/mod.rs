@@ -4,6 +4,7 @@
 
 pub mod grammars;
 pub mod providers;
+pub mod sandbox;
 pub mod scenes;
 pub mod search;
 pub mod usage;

@@ -349,3 +349,67 @@ fn a_price_override_sends_its_params_and_lists_the_price() {
     assert!(by_key(&rt.accessibility_json(), "price-openai/gpt-5").is_some());
     assert_clean(&rt);
 }
+
+fn sandbox_host() -> State<FakeHost> {
+    let mut host = host();
+    let mut settings = fixture::settings();
+    settings.retain(|v| v.key != "sandbox");
+    settings.extend(ymir_gui::admin::scenes::sandbox_settings());
+    host.set_settings(settings);
+    let rows = serde_json::to_value(ymir_gui::admin::scenes::policy_rows()).unwrap();
+    host.set_reply(Method::SessionPolicyLog, json!({"events": rows}));
+    State::new(Client::new(host, Some("/project".into())))
+}
+
+#[test]
+fn the_sandbox_policy_toggle_writes_its_own_scope() {
+    let mut rt = runtime(sandbox_host);
+    open_section(&mut rt, "sandbox");
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "layer-global").is_some());
+    rt.click_by_role_in("layer-session", "switch", "Session Policy");
+    rt.frame(DT);
+    pump(&mut rt);
+    rt.click_by_role_in("layer-project", "switch", "Project OS sandbox");
+    rt.frame(DT);
+    pump(&mut rt);
+    let sent = requests(&rt, Method::SettingsWrite);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["scope"], json!("session"));
+    assert_eq!(sent[0]["key"], json!("policy_enabled"));
+    assert_eq!(sent[0]["value"], json!("on"));
+    assert_eq!(sent[1]["scope"], json!("project"));
+    assert_eq!(sent[1]["key"], json!("sandbox"));
+    assert_eq!(sent[1]["value"], json!("on"));
+    click(&mut rt, "revoke-secret_grants-GITHUB_TOKEN");
+    let sent = requests(&rt, Method::SettingsWrite);
+    assert_eq!(sent[2]["scope"], json!("project"));
+    assert_eq!(sent[2]["key"], json!("secret_grants"));
+    assert_eq!(sent[2]["value"], json!(["NPM_TOKEN"]));
+    assert_clean(&rt);
+}
+
+#[test]
+fn the_policy_log_renders_its_rows() {
+    let mut rt = runtime(sandbox_host);
+    open_section(&mut rt, "sandbox");
+    pump(&mut rt);
+    let sent = requests(&rt, Method::SessionPolicyLog);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["session"], json!("s1"));
+    let tree = rt.accessibility_json();
+    let first = by_key(&tree, "policy-1").expect("row 1");
+    assert!(first.to_string().contains("ask · bash · rm -rf build"));
+    assert!(by_key(&tree, "policy-2").is_some_and(|n| n.to_string().contains("sandbox_deny")));
+    assert_clean(&rt);
+}
+
+#[test]
+fn a_host_without_the_policy_log_says_so() {
+    let mut rt = runtime(pages_host);
+    open_section(&mut rt, "sandbox");
+    pump(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "policy-log-unsupported").is_some());
+    assert_clean(&rt);
+}

@@ -171,6 +171,7 @@ impl<T: Transport> State<T> {
                 self.client.load_plugins();
                 self.client.load_grammars();
                 self.client.load_schema();
+                self.client.load_policy_log();
             }
             Page::Usage => {
                 crate::admin::usage::load(self);
@@ -917,6 +918,7 @@ fn sandbox_section<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut
         .child(sandbox)
         .child(level)
         .child(net)
+        .child(crate::admin::sandbox::section(s, k))
 }
 
 /// The `i`th breakdown row the usage table shows (`Pages::usage_order`).

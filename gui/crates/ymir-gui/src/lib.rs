@@ -489,6 +489,7 @@ impl<T: Transport + 'static> Scenes<T> {
         ("first_run", admin::scenes::first_run::<T>),
         ("plugins", admin::scenes::plugins::<T>),
         ("grammars", admin::scenes::grammars::<T>),
+        ("sandbox", admin::scenes::sandbox::<T>),
         ("git", git::scenes::git::<T>),
         ("git_hunks", git::scenes::git_hunks::<T>),
         ("jj", git::scenes::jj::<T>),
