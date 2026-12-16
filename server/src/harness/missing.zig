@@ -130,8 +130,36 @@ pub fn hint(
     );
 }
 
-/// The full paths named `name` under the git checkout that holds `folder`, breadth first, a
-/// folder with a `/`; none outside a checkout. Hidden folders and `build` are skipped.
+/// A found path as the model reads it, never an absolute one (a home or a package store folder
+/// must not reach a hint): relative to the working folder, `name:part` under the call's library
+/// root, `~/part` under the user's home, and else relative to `checkout`, the root of the walk.
+fn shown_path(
+    arena: std.mem.Allocator,
+    context: *const files.Context,
+    checkout: []const u8,
+    full: []const u8,
+) error{OutOfMemory}![]const u8 {
+    std.debug.assert(std.fs.path.isAbsolute(full));
+    const shown = try files.display_read(arena, context, full);
+    if (shown.len == 0) return "./";
+    if (!std.fs.path.isAbsolute(shown)) return shown;
+    if (context.home.len > 0) {
+        if (below(context.home, full)) |part| return arena.print("~/{s}", .{part});
+    }
+    if (below(checkout, full)) |part| return part;
+    return std.fs.path.basename(full);
+}
+
+/// The part of `full` after the folder `parent`; null when `full` is not inside it.
+fn below(parent: []const u8, full: []const u8) ?[]const u8 {
+    if (full.len <= parent.len + 1 or !std.mem.startsWith(u8, full, parent)) return null;
+    if (!std.fs.path.isSep(full[parent.len])) return null;
+    return full[parent.len + 1 ..];
+}
+
+/// The paths named `name` under the git checkout that holds `folder`, breadth first, as the
+/// model reads them (`shown_path`), a folder with a `/`; none outside a checkout. Hidden folders
+/// and `build` are skipped.
 fn same_name(
     arena: std.mem.Allocator,
     context: *const files.Context,
@@ -168,10 +196,11 @@ fn same_name(
             if (!try files.guess_admits(arena, context, path)) continue;
             const folder_entry = entry.kind == .directory;
             if (std.mem.eql(u8, entry.name, name) and found.items.len < SAME_NAME_SHOWN_MAX) {
-                try found.append(
-                    arena,
-                    if (folder_entry) try std.mem.concat(arena, u8, &.{ path, "/" }) else path,
-                );
+                const whole = if (folder_entry)
+                    try std.mem.concat(arena, u8, &.{ path, "/" })
+                else
+                    path;
+                try found.append(arena, try shown_path(arena, context, root, whole));
             }
             if (folder_entry) try queue.append(arena, path);
         }
@@ -279,4 +308,63 @@ test "missing: a name that starts with a dot has an empty stem; short names are 
     try testing.expectEqual(@as(?u32, 1), try closeness(arena, "a", wanted));
     try testing.expectEqual(@as(?u32, 2), try closeness(arena, "go", wanted));
     try testing.expectEqual(@as(?u32, null), try closeness(arena, "bin", wanted));
+}
+
+test "missing: a same-name path is shown without an absolute prefix" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The working folder is a part of the checkout; the home holds a package store.
+    const context: files.Context = .{
+        .io = testing.io,
+        .root = "/work/checkout/server",
+        .home = "/accounts/dev",
+    };
+    const checkout = "/work/checkout";
+    try testing.expectEqualStrings(
+        "src/a.zig",
+        try shown_path(arena, &context, checkout, "/work/checkout/server/src/a.zig"),
+    );
+    try testing.expectEqualStrings(
+        "src/vcs/",
+        try shown_path(arena, &context, checkout, "/work/checkout/server/src/vcs/"),
+    );
+    // Outside the working folder: the checkout part only.
+    try testing.expectEqualStrings(
+        "ui/tui/a.zig",
+        try shown_path(arena, &context, checkout, "/work/checkout/ui/tui/a.zig"),
+    );
+    // Under the home (a package store such as `.zig-pkg`): `~`, never the user's folder.
+    try testing.expectEqualStrings(
+        "~/.zig-pkg/clay/src/a.zig",
+        try shown_path(arena, &context, "/accounts/dev/.zig-pkg/clay", "/accounts/dev/.zig-pkg/" ++
+            "clay/src/a.zig"),
+    );
+    // No home is known: the part below the checkout.
+    const bare_context: files.Context = .{ .io = testing.io, .root = "/work/checkout/server" };
+    const stored = try shown_path(
+        arena,
+        &bare_context,
+        "/accounts/dev/.zig-pkg/clay",
+        "/accounts/dev/.zig-pkg/clay/src/a.zig",
+    );
+    try testing.expectEqualStrings("src/a.zig", stored);
+    // A library root of the call shows its name.
+    const library_context: files.Context = .{
+        .io = testing.io,
+        .root = "/work/checkout/server",
+        .library_root = "/accounts/dev/.zig-pkg/clay",
+        .library_name = "clay",
+    };
+    const named = try shown_path(
+        arena,
+        &library_context,
+        "/accounts/dev/.zig-pkg/clay",
+        "/accounts/dev/.zig-pkg/clay/src/a.zig",
+    );
+    try testing.expectEqualStrings("clay:src/a.zig", named);
+    for ([_][]const u8{ stored, named }) |text| {
+        try testing.expect(!std.fs.path.isAbsolute(text));
+        try testing.expectEqual(null, std.mem.find(u8, text, "accounts"));
+    }
 }

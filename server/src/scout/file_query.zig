@@ -47,7 +47,13 @@ pub const WhereOp = enum {
     /// `contains` with ASCII case folded, as SQL `icontains`.
     icontains,
     starts_with,
+    /// `starts_with`, by the name the SQL entities use.
+    prefix,
     ends_with,
+    /// `ends_with`, by the name the SQL entities use.
+    suffix,
+    /// A pattern where `%` is any text and `_` is one byte (`like_match`).
+    like,
     gt,
     ge,
     gte,
@@ -2405,15 +2411,20 @@ fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk std.ascii.findIgnoreCase(s, val.string) != null;
         },
-        .starts_with => blk: {
+        .starts_with, .prefix => blk: {
             if (val != .string) break :blk false;
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk std.mem.startsWith(u8, s, val.string);
         },
-        .ends_with => blk: {
+        .ends_with, .suffix => blk: {
             if (val != .string) break :blk false;
             const s = cell_as_str(cell) orelse break :blk false;
             break :blk std.mem.endsWith(u8, s, val.string);
+        },
+        .like => blk: {
+            if (val != .string) break :blk false;
+            const s = cell_as_str(cell) orelse break :blk false;
+            break :blk like_match(val.string, s);
         },
         .gt => (compare_cell_json(cell, val) orelse return false) == .gt,
         .ge, .gte => blk: {
@@ -2426,6 +2437,78 @@ fn eval_op(cell: CellValue, op: WhereOp, val: JsonValue) bool {
             break :blk ord == .lt or ord == .eq;
         },
     };
+}
+
+/// `text` matches the `like` pattern: `%` is any text (also none), `_` is one byte, any other
+/// byte is itself. The case counts, as in `like` on files and symbols (repo_query.zig); use
+/// `icontains` to fold it. Each step moves forward in the text or in the pattern, so the work
+/// is at most pattern.len * text.len.
+fn like_match(pattern: []const u8, text: []const u8) bool {
+    var pattern_at: usize = 0;
+    var text_at: usize = 0;
+    // The last `%`: where it is in the pattern, and the text it takes up to now.
+    var any_at: ?usize = null;
+    var any_end: usize = 0;
+    while (text_at < text.len) {
+        const here: ?u8 = if (pattern_at < pattern.len) pattern[pattern_at] else null;
+        if (here == '%') {
+            any_at = pattern_at;
+            any_end = text_at;
+            pattern_at += 1;
+        } else if (here == '_' or here == text[text_at]) {
+            pattern_at += 1;
+            text_at += 1;
+        } else if (any_at) |at| {
+            pattern_at = at + 1;
+            any_end += 1;
+            text_at = any_end;
+        } else {
+            return false;
+        }
+    }
+    while (pattern_at < pattern.len and pattern[pattern_at] == '%') pattern_at += 1;
+    return pattern_at == pattern.len;
+}
+
+test "file_query: where takes prefix, suffix and like next to starts_with and ends_with" {
+    const cell: CellValue = .{ .string = "server.port" };
+    const Case = struct { op: WhereOp, val: []const u8, want: bool };
+    const cases = [_]Case{
+        .{ .op = .prefix, .val = "server.", .want = true },
+        .{ .op = .prefix, .val = "port", .want = false },
+        .{ .op = .starts_with, .val = "server.", .want = true },
+        .{ .op = .suffix, .val = ".port", .want = true },
+        .{ .op = .suffix, .val = "server", .want = false },
+        .{ .op = .ends_with, .val = ".port", .want = true },
+        .{ .op = .like, .val = "server.%", .want = true },
+        .{ .op = .like, .val = "%.port", .want = true },
+        .{ .op = .like, .val = "%r.p%", .want = true },
+        .{ .op = .like, .val = "server_port", .want = true },
+        .{ .op = .like, .val = "s%r%t", .want = true },
+        .{ .op = .like, .val = "server.port", .want = true },
+        .{ .op = .like, .val = "%", .want = true },
+        .{ .op = .like, .val = "server", .want = false },
+        .{ .op = .like, .val = "SERVER.%", .want = false },
+        .{ .op = .like, .val = "server.port_", .want = false },
+        .{ .op = .like, .val = "%.host", .want = false },
+        .{ .op = .like, .val = "", .want = false },
+        .{ .op = .eq, .val = "server.port", .want = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{t} {s}\n", .{ case.op, case.val });
+        try std.testing.expectEqual(case.want, eval_op(cell, case.op, .{ .string = case.val }));
+    }
+    // Text operators do not match a number cell or take a number.
+    for ([_]WhereOp{ .prefix, .suffix, .like }) |op| {
+        try std.testing.expect(!eval_op(.{ .int = 8080 }, op, .{ .string = "8%" }));
+        try std.testing.expect(!eval_op(cell, op, .{ .integer = 8 }));
+        try std.testing.expectEqual(op, std.meta.stringToEnum(WhereOp, @tagName(op)).?);
+    }
+    try std.testing.expect(like_match("", ""));
+    try std.testing.expect(like_match("%%", ""));
+    try std.testing.expect(!like_match("_", ""));
+    try std.testing.expect(like_match("a%a%a", "aaa"));
+    try std.testing.expect(!like_match("a%a%a", "aa"));
 }
 
 fn eval_in(cell: CellValue, items: []const JsonValue) bool {

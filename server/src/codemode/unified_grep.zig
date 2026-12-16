@@ -225,6 +225,22 @@ pub const ContentRow = struct {
     role: hit_role.Role,
     before: []const ContextLine = &.{},
     after: []const ContextLine = &.{},
+
+    /// The text fields of a row under the names a script reads. `role` and `enclosing` are the
+    /// columns of the printed row `{line,role,enclosing,text}` (docs/architecture/model-text.md),
+    /// so a script reads a row by the names it sees; `symbol` and `kind` keep their meaning.
+    pub const Field = enum { symbol, kind, role, enclosing };
+
+    /// The text of `field`; null for `symbol` and `kind` when no definition encloses the hit.
+    /// `enclosing` is `symbol` or "", as the printed column.
+    pub fn field_text(row: ContentRow, field: Field) ?[]const u8 {
+        return switch (field) {
+            .symbol => row.symbol,
+            .kind => row.kind,
+            .role => @tagName(row.role),
+            .enclosing => row.symbol orelse "",
+        };
+    }
 };
 
 /// One matched file row in `.files` mode (file finding and listing).
@@ -3087,7 +3103,7 @@ fn format_content_text(
     var bytes: usize = 0;
     for (rows, 0..) |row, index| {
         const preview = clip_preview(row.text);
-        const enclosing = row.symbol orelse "";
+        const enclosing = row.field_text(.enclosing) orelse "";
         // The line number, the role and the commas; a new path also writes its header.
         var cost = preview.len + enclosing.len + 16;
         if (index == 0 or !std.mem.eql(u8, rows[index - 1].path, row.path)) {
@@ -3318,6 +3334,44 @@ test "unified_grep: content search regex, literal, case modes, symbol enrichment
     try testing.expectEqual(@as(u32, 1), res_lit.total);
     try testing.expectEqualStrings("src/beta.zig", res_lit.rows.content[0].path);
     try testing.expectEqualStrings("helper", res_lit.rows.content[0].symbol.?);
+}
+
+test "unified_grep: a content row has role and enclosing next to kind and symbol" {
+    var fx: TestFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write("src/alpha.zig",
+        \\pub fn send_packet(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\const top = 1;
+        \\
+    );
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = fx.ctx();
+
+    const inside = try execute(arena, &c, .{ .pattern = "send_packet" });
+    try testing.expectEqual(@as(usize, 1), inside.rows.content.len);
+    const row = inside.rows.content[0];
+    try testing.expectEqualStrings("send_packet", row.field_text(.symbol).?);
+    try testing.expectEqualStrings("function", row.field_text(.kind).?);
+    try testing.expectEqualStrings("def", row.field_text(.role).?);
+    try testing.expectEqualStrings("send_packet", row.field_text(.enclosing).?);
+    // The fields are the columns of the printed row.
+    try testing.expect(std.mem.find(u8, inside.text, "{line,role,enclosing,text:raw}") != null);
+    try testing.expect(std.mem.find(u8, inside.text, ",def,send_packet,") != null);
+    // The older names keep their values.
+    try testing.expectEqualStrings(row.symbol.?, row.field_text(.symbol).?);
+    try testing.expectEqualStrings(row.kind.?, row.field_text(.kind).?);
+
+    // No enclosing definition: `symbol` and `kind` are absent, `enclosing` is "".
+    const bare: ContentRow = .{ .path = "a", .line = 1, .col = 1, .text = "t", .role = .ref };
+    try testing.expectEqual(@as(?[]const u8, null), bare.field_text(.symbol));
+    try testing.expectEqual(@as(?[]const u8, null), bare.field_text(.kind));
+    try testing.expectEqualStrings("ref", bare.field_text(.role).?);
+    try testing.expectEqualStrings("", bare.field_text(.enclosing).?);
 }
 
 test "unified_grep: file-list mode absorbs find and ls with depth, glob, and ext" {

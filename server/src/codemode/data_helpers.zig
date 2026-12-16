@@ -13,7 +13,7 @@
 //!   `{k = v, ...}` matches a table item when each `item[k]` is raw-equal to `v`.
 //! - A tool result (a text-like table with no item 1) in the place of a list gives its `rows`,
 //!   `items` or `lines` list, so `filter(query{...}, ...)` needs no `.rows`. `keys` does not do
-//!   this, and `count` with a string counts in the text of the result (see `lib_count`).
+//!   this, and `count` with a string chooses between the text and the rows (see `lib_count`).
 //! - An argument error starts with the call form of the helper.
 //! - A list of more than `ITEMS_MAX` items is an error, on input and on output.
 const std = @import("std");
@@ -82,9 +82,9 @@ const Helper = enum {
             .filter => "filter(list, {k=v}|\"key\"|fn)",
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn)",
-            .count => "count(list, {k=v}|\"key\"|fn?) | count(str|result, pat)",
+            .count => "count(list, {k=v}|\"key\"|fn?) | count(str|result, pat, plain?)",
             .uniq => "uniq(list, \"key\"|fn?)",
-            .group_by => "group_by(list, \"key\"|fn)",
+            .group_by => "group_by(list, \"key\"|fn?)",
             .sort_by => "sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?)",
             .keys => "keys(tbl)",
             .split => "split(str, sep?)",
@@ -417,15 +417,29 @@ fn count_pattern_error(ev: *Eval) Error {
     return eval.throw_at_caller(ev, msg);
 }
 
-/// The matches of the Lua pattern (argument 2) in text, not overlapping. A pattern with no magic
-/// character is counted as literal text; any other one is counted by string.gsub, and a pattern
-/// error of it is given as an error of count.
-fn count_text(ev: *Eval, args: []const Value, text: Value, f: FuncId) Error!i64 {
+/// The third argument of count: true, false, or null when it is not there.
+fn plain_arg(ev: *Eval, args: []const Value) Error!?bool {
+    const v = arg(args, 2);
+    return switch (v.kind) {
+        .nil => null,
+        .bool => v.u.b,
+        else => usage_error(ev, args, 2, .count, "a boolean"),
+    };
+}
+
+/// The matches of argument 2 in text, not overlapping. With `plain` it is literal text. Without,
+/// it is a Lua pattern: one with no magic character is counted as literal text; any other one is
+/// counted by string.gsub, and a pattern error of it is given as an error of count.
+fn count_text(ev: *Eval, args: []const Value, text: Value, plain: bool, f: FuncId) Error!i64 {
     assert(text.kind == .string);
     const pattern = arg(args, 1);
     if (pattern.kind != .string) return usage_error(ev, args, 1, .count, "a string pattern");
     const needle = value.as_str(&ev.o, pattern);
-    if (needle.len > 0 and std.mem.findAny(u8, needle, PATTERN_MAGIC) == null) {
+    if (plain and needle.len == 0) return eval.throw_at_caller(
+        ev,
+        "count: the plain text is empty; give one or more characters",
+    );
+    if (plain or (needle.len > 0 and std.mem.findAny(u8, needle, PATTERN_MAGIC) == null)) {
         const haystack = value.as_str(&ev.o, text);
         var n: i64 = 0;
         var at: usize = 0;
@@ -477,26 +491,54 @@ fn count_table(ev: *Eval, args: []const Value, t: TableId) Error!i64 {
     return hits;
 }
 
-/// count(text, pattern): the matches of a Lua pattern. count(t): `#t`, or the entries of a table
-/// with no item 1. count(list, pred): the items filter(list, pred) keeps. count(nil): 0. A tool
-/// result (a text-like table) with a string is its text: the string is a pattern, never a field
-/// of its rows. With no string it is its rows, items or lines list, or its text with no such
-/// list.
+/// The fields of a tool result whose rows `count` tests for a field named by a string.
+const RowsField = enum { rows, items };
+
+/// What count reads for a table in argument 1: a list (a table), or a text (a string).
+/// A table that is not a tool result is the list itself. A tool result with no string in
+/// argument 2 is its rows, items or lines list, or its text with no such list. With a string:
+/// - its `content` (the bytes of a file that read{} gives), when it has one;
+/// - else, with no `plain` argument, its `rows` or `items` list: the string is a field of a row;
+/// - else its text. A `plain` argument (true or false) always asks for the text.
+fn count_target(ev: *Eval, args: []const Value, target: Value, plain_given: bool) Error!Value {
+    assert(target.kind == .table);
+    const t = target.u.t;
+    if (ev.o.tables.items(.meta)[@backingInt(t)] != .text) return target;
+    if (arg(args, 1).kind != .string) {
+        const list = try unwrap_result(ev, t);
+        return if (list != t) value.table_value(list) else string_pattern.as_text(ev, target);
+    }
+    const content = value.raw_get_str(&ev.o, t, "content");
+    if (content.kind == .string) return content;
+    if (!plain_given and value.raw_get(&ev.o, t, value.int_value(1)).kind == .nil) {
+        for (std.enums.values(RowsField)) |rows_field| {
+            const list = value.raw_get_str(&ev.o, t, @tagName(rows_field));
+            if (list.kind == .table) return list;
+        }
+    }
+    return string_pattern.as_text(ev, target);
+}
+
+/// count(text, pattern, plain?): the matches of a Lua pattern, or of the literal text when
+/// `plain` is true. count(t): `#t`, or the entries of a table with no item 1. count(list, pred):
+/// the items filter(list, pred) keeps. count(nil): 0. A tool result (a text-like table) with no
+/// string is its rows, items or lines list, or its text with no such list; with a string,
+/// `count_target` chooses its text or its rows.
 fn lib_count(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     try eval.check_stop(ev, 0);
+    const plain = try plain_arg(ev, args);
     var target = arg(args, 0);
-    if (target.kind == .table) {
-        const result = target.u.t;
-        const list = if (arg(args, 1).kind == .string) result else try unwrap_result(ev, result);
-        target = if (list != result)
-            value.table_value(list)
-        else
-            try string_pattern.as_text(ev, target);
-    }
+    if (target.kind == .table) target = try count_target(ev, args, target, plain != null);
     const n: i64 = switch (target.kind) {
         .nil => 0,
-        .string => try count_text(ev, args, target, f),
-        .table => try count_table(ev, args, target.u.t),
+        .string => try count_text(ev, args, target, plain orelse false, f),
+        .table => blk: {
+            if (plain != null) return eval.throw_at_caller(ev, try ev.arena.print(
+                "{s}: argument 3 (plain) counts in a text; argument 1 is a list with no text",
+                .{Helper.count.usage()},
+            ));
+            break :blk try count_table(ev, args, target.u.t);
+        },
         else => return usage_error(ev, args, 0, .count, "a string or a table"),
     };
     return lib.ret1(ev, value.int_value(n));
@@ -528,15 +570,16 @@ fn lib_uniq(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret_out(ev, out);
 }
 
-/// group_by(list, key_or_fn): an object from each group key to the list of its items; the groups
-/// are in the order of their first item. Each group key is a string, so the result is a JSON
-/// object: a string key is kept, a number key is its text ("7", "1.5"), a boolean key is
-/// "true" or "false", an item with a nil or NaN key is left out, any other key is an error.
+/// group_by(list, key_or_fn?): an object from each group key to the list of its items; the
+/// groups are in the order of their first item. With no key the item is its own group key, so
+/// `group_by(map(rows, "ext"))` groups equal values. Each group key is a string, so the result
+/// is a JSON object: a string key is kept, a number key is its text ("7", "1.5"), a boolean key
+/// is "true" or "false", an item with a nil or NaN key is left out, any other key is an error.
 fn lib_group_by(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     try eval.check_stop(ev, 0);
     const list = try list_arg(ev, args, 0, .group_by);
-    const selector = try selector_arg(ev, args, 1, .group_by, false);
+    const selector = try selector_arg(ev, args, 1, .group_by, true);
     const groups = try value.new_table(&ev.o, ev.arena, 0, .object);
     const l = list orelse return lib.ret1(ev, value.table_value(groups));
     var i: i64 = 1;
@@ -830,22 +873,72 @@ test "data helpers: count" {
     );
 }
 
-test "data helpers: count takes a string as a pattern of a tool result's text" {
+test "data helpers: count with a string reads the content, the rows or the text of a result" {
     try expect_output(
         \\local r = result({rows = {{error = "x", path = "a"}, {path = "b"}, {error = "y"}},
         \\  text = "a: error x\nb: ok\nc: error y, error z"})
         \\print(count(r), count(r, {path = "a"}), count(r, function(row) return row.error end))
-        \\print(count(r, "error"), count(r, "%a: "), count(r, "absent"))
+        \\print(count(r, "error"), count(r, "path"), count(r, "%a: "), count(r, "absent"))
+        \\print(count(r, "error", false), count(r, "%a: ", false), count(r, "error", true),
+        \\  count(r, "%a: ", true))
         \\print(count(r.rows, "error"), count(r.rows, "path"), count(r.rows, "absent"))
         \\local file = result({content = "TODO a\nx TODO\n", lines = "1-2",
-        \\  text = "1\tTODO a\n2\tx TODO"})
-        \\print(count(file, "TODO"), count(file, "\n"), count(result({lines = {"a", "b"}})))
+        \\  text = "1\tTODO a\n2\tx TODO", rows = {{TODO = true}}})
+        \\print(count(file, "TODO"), count(file, "\n"), count(file, "a\nx", true),
+        \\  count(file, ".", true), count(file, "TODO", false))
+        \\local items = result({items = {{a = {b = 1}}, {a = {}}, {a = {b = false}}, {a = {b = 0}}},
+        \\  text = "a.b axb"})
+        \\print(count(items, "a.b"), count(items, "a.b", true), count(items, "a.b", false),
+        \\  count(items, "a"))
+        \\local plain = result({text = "x.y x-y (x)", lines = {"x.y x-y (x)"}})
+        \\print(count(plain, "x"), count(plain, "(x)", true), count(plain, "x-y", true),
+        \\  count(plain, ".", true), count(plain), count(result({lines = {"a", "b"}})))
     ,
         \\3 1 2
-        \\3 3 0
+        \\2 2 0 0
+        \\3 3 3 0
         \\2 2 0
-        \\2 1 2
+        \\2 2 1 0 2
+        \\2 1 2 4
+        \\3 1 1 1 1 2
         \\
+    );
+}
+
+test "data helpers: count with plain counts literal text that does not overlap" {
+    try expect_output(
+        \\print(count("a.b.c", ".", true), count("a.b.c", "."), count("a.b.c", ".", false))
+        \\print(count("a-b--c", "-", true), count("f(x) f(x)", "f(x)", true),
+        \\  count("50% of 100%", "%", true), count("[a] [a]", "[a]", true))
+        \\print(count("aaaa", "aa", true), count("abc", "b", false), count("abc", "x", true),
+        \\  count("", "x", true), count(nil, "x", true))
+        \\print(count("a^b$c*d+e?", "^", true), count("a^b$c*d+e?", "$c*d+e?", true))
+    ,
+        \\2 5 5
+        \\3 2 2 2
+        \\2 1 0 0 0
+        \\1 1
+        \\
+    );
+}
+
+test "data helpers: group_by with no key groups each item by its own value" {
+    try expect_output(
+        \\local groups = group_by({"zig", "md", "zig", 7, 7.5, true, false, "zig", 0/0})
+        \\print(table.concat(keys(groups), ","))
+        \\print(#groups.zig, #groups.md, groups["7"][1], groups["7.5"][1], groups["true"][1],
+        \\  groups["false"][1])
+        \\local r = result({rows = {{ext = "zig"}, {ext = "md"}, {ext = "zig"}}})
+        \\print(group_by(map(r, "ext")))
+        \\print(count(group_by(nil)), count(group_by({})))
+        \\print(pcall(group_by, {{}}))
+    ,
+        "7,7.5,false,md,true,zig\n" ++
+            "3 1 7 7.5 true false\n" ++
+            "{\"md\":[\"md\"],\"zig\":[\"zig\",\"zig\"]}\n" ++
+            "0 0\n" ++
+            "false [string \"codemode\"]:8: group_by: the group key of item 1 is a table; " ++
+            "use a string or a number\n",
     );
 }
 
@@ -975,7 +1068,7 @@ test "data helpers: a dotted key is a path, and a string key is a truthy test" {
 
 test "data helpers: argument errors" {
     const prefix = "false [string \"codemode\"]:1: ";
-    const count_usage = "count(list, {k=v}|\"key\"|fn?) | count(str|result, pat): ";
+    const count_usage = "count(list, {k=v}|\"key\"|fn?) | count(str|result, pat, plain?): ";
     const cases = [_]struct { script: []const u8, message: []const u8 }{
         .{
             .script = "print(pcall(filter, 'x', {}))",
@@ -1007,6 +1100,19 @@ test "data helpers: argument errors" {
         .{
             .script = "print(pcall(count, result({text = 'abc'})))",
             .message = count_usage ++ "argument 2 is no value, not a string pattern",
+        },
+        .{
+            .script = "print(pcall(count, 'abc', 'b', 1))",
+            .message = count_usage ++ "argument 3 is number, not a boolean",
+        },
+        .{
+            .script = "print(pcall(count, {1, 2}, 'k', true))",
+            .message = count_usage ++ "argument 3 (plain) counts in a text; " ++
+                "argument 1 is a list with no text",
+        },
+        .{
+            .script = "print(pcall(count, 'abc', '', true))",
+            .message = "count: the plain text is empty; give one or more characters",
         },
         .{
             .script = "print(pcall(count, 'abc', '%'))",
