@@ -7,6 +7,7 @@
 pub mod cards;
 pub mod composer;
 pub mod fixture;
+pub mod pages;
 pub mod theme;
 
 use std::marker::PhantomData;
@@ -53,6 +54,7 @@ pub struct State<T: Transport> {
     /// A scene: no host, the client holds fixtures, and a sent message shows at once.
     pub offline: bool,
     pub cards: cards::CardState,
+    pub pages: pages::Pages,
 }
 
 impl<T: Transport> State<T> {
@@ -64,6 +66,7 @@ impl<T: Transport> State<T> {
             dock: composer::Dock::default(),
             offline: false,
             cards: cards::CardState::default(),
+            pages: pages::Pages::default(),
         }
     }
 
@@ -94,6 +97,7 @@ impl<T: Transport> State<T> {
     /// empties once a sent text is accepted, and takes back a text to edit or restore.
     pub fn pump(&mut self) -> bool {
         let changed = self.client.pump();
+        self.sync_pages();
         self.take_note() || changed
     }
 
@@ -110,6 +114,7 @@ impl<T: Transport> State<T> {
 }
 
 pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
+    let dark = s.appearance.dark(cx.system_dark());
     let k = s.kit(cx.system_dark());
     let c = &k.c;
     let status = s.status();
@@ -134,7 +139,11 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
     }
     let toolbar = toolbar.trailing(connection).build(k).key("toolbar");
     let mut overlays = Vec::new();
-    let main = main_pane(s, k, cx.window_size(), &mut overlays);
+    let main = match s.pages.page {
+        pages::Page::Timeline => main_pane(s, k, cx.window_size(), &mut overlays),
+        page => pages::page(s, k, page, dark),
+    };
+    overlays.extend(pages::finder(s, k));
     let body = row()
         .key("body")
         .w_full()
@@ -159,6 +168,14 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         .fill(c.bg_base)
         .child(toolbar)
         .child(hairline(c.border_base).key("toolbar-rule").w_full())
+        .child(
+            row()
+                .key("nav")
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .child(pages::nav(s, k)),
+        )
         .child(body);
     rune_kit::root(frame, overlays)
 }
@@ -378,6 +395,48 @@ pub fn scene_mentions<T: Transport>(s: &mut State<T>) {
     s.composer = TextEdit::new("Look at @sr");
     s.composer.set_caret(s.composer.text.len());
 }
+/// The timeline with the command palette open.
+pub fn scene_palette<T: Transport>(s: &mut State<T>) {
+    scene_timeline(s);
+    s.open_finder(pages::FinderKind::Palette);
+}
+
+/// The quick switcher over the sessions and the files, filtered by `r`.
+pub fn scene_switcher<T: Transport>(s: &mut State<T>) {
+    scene_timeline(s);
+    fixture::catalog(s.client.catalog_mut());
+    s.open_finder(pages::FinderKind::Switcher);
+    if let Some(finder) = s.pages.finder.as_mut() {
+        finder.query.push('r');
+    }
+}
+
+/// A page with every panel's data loaded.
+fn scene_page<T: Transport>(s: &mut State<T>, page: pages::Page) {
+    scene_timeline(s);
+    fixture::catalog(s.client.catalog_mut());
+    fixture::panels(s.client.panels_mut());
+    s.sync_pages();
+    s.open_page(page);
+}
+
+/// The file tree with `src/lib.rs` open.
+pub fn scene_files<T: Transport>(s: &mut State<T>) {
+    scene_page(s, pages::Page::Files);
+}
+
+pub fn scene_diff<T: Transport>(s: &mut State<T>) {
+    scene_page(s, pages::Page::Diff);
+}
+
+pub fn scene_settings<T: Transport>(s: &mut State<T>) {
+    scene_page(s, pages::Page::Settings);
+}
+
+pub fn scene_usage<T: Transport>(s: &mut State<T>) {
+    scene_page(s, pages::Page::Usage);
+}
+
 fn scene_empty<T: Transport>(s: &mut State<T>) {
     s.offline = true;
 }
@@ -402,6 +461,12 @@ impl<T: Transport + 'static> Scenes<T> {
         ("approval", cards::scenes::approval::<T>),
         ("ask", cards::scenes::ask::<T>),
         ("plan", cards::scenes::plan::<T>),
+        ("palette", scene_palette::<T>),
+        ("switcher", scene_switcher::<T>),
+        ("files", scene_files::<T>),
+        ("diff", scene_diff::<T>),
+        ("settings", scene_settings::<T>),
+        ("usage", scene_usage::<T>),
     ];
 }
 
@@ -415,7 +480,9 @@ pub fn spec<T: Transport + 'static>(init: fn() -> State<T>) -> AppSpec<State<T>>
 }
 
 pub fn app_with<T: Transport + 'static>(init: fn() -> State<T>) -> App<State<T>> {
-    App::new(spec(init)).strict_keys(true)
+    App::new(spec(init))
+        .strict_keys(true)
+        .on_key_capture(pages::key_capture::<T>)
 }
 
 /// The state of the binary: a client of the host socket of the state folder, for the project of
