@@ -2,8 +2,9 @@
 
 This guide holds the operational rules for coding, handoff, review, builds, gates, and worktree
 caches. See [AGENTS.md](../AGENTS.md) for the always-on pointer index,
-[docs/testing.md](testing.md) for testing policy, and [docs/gate.md](gate.md) for gate and
-preview build internals.
+[docs/testing.md](testing.md) for testing policy, [docs/gate.md](gate.md) for gate and
+preview build internals, and [docs/codemode-fine-tuning.md](codemode-fine-tuning.md) for
+multi-model codemode prompt and helper fine-tuning.
 
 ## Coding rules
 
