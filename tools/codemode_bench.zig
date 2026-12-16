@@ -3,9 +3,10 @@
 //!   zig build codemode_bench -Doptimize=ReleaseFast -- BASE_BIN [REPS]
 //!
 //! The step passes this build's ymir-server as BIN: it runs each chunk as `BIN script FILE`.
-//! BASE_BIN is the evaluator it is compared with: it runs each chunk as `BASE_BIN lua FILE`. REPS
-//! (default 15) is the number of paired runs per chunk; the pairs alternate their order (A B, then
-//! B A). Build with -Doptimize=ReleaseFast and run on a quiet machine.
+//! BASE_BIN is the evaluator it is compared with: it runs `BASE_BIN script FILE` for Zig servers
+//! and falls back to `BASE_BIN lua FILE` for older binaries. REPS (default 15) is the number of
+//! paired runs per chunk; the pairs alternate their order (A B, then B A). Build with
+//! -Doptimize=ReleaseFast and run on a quiet machine.
 //!
 //! The chunks are the data file tools/codemode_bench_chunks.lua. Each chunk prints one result
 //! line; both arms must print the same text. Per chunk the bench prints the median wall time of
@@ -58,11 +59,45 @@ fn parse_chunks(arena: std.mem.Allocator, text: []const u8) error{
     return chunks.items;
 }
 
+const BaseSubcommand = enum {
+    script,
+    lua,
+
+    fn word(self: BaseSubcommand) []const u8 {
+        return switch (self) {
+            .script => "script",
+            .lua => "lua",
+        };
+    }
+};
+
+fn detect_base_subcommand(
+    arena: std.mem.Allocator,
+    io: Io,
+    base: []const u8,
+    probe_file: []const u8,
+    scratch: []const u8,
+    env_config: safe_root.IsolatedEnv,
+) error{OutOfMemory}!BaseSubcommand {
+    std.debug.assert(base.len > 0);
+    std.debug.assert(probe_file.len > 0);
+    const script_try = try timed(arena, io, &.{ base, "script", probe_file }, scratch, env_config);
+    switch (script_try) {
+        .ok => |v| if (std.mem.eql(u8, v.out, "ok")) return .script,
+        .failed => {},
+    }
+    const lua_try = try timed(arena, io, &.{ base, "lua", probe_file }, scratch, env_config);
+    switch (lua_try) {
+        .ok => |v| if (std.mem.eql(u8, v.out, "ok")) return .lua,
+        .failed => {},
+    }
+    return .script;
+}
+
 const Timed = union(enum) {
     ok: struct { ms: f64, out: []const u8 },
     failed: []const u8,
 };
-
 fn timed(
     arena: std.mem.Allocator,
     io: Io,
@@ -162,11 +197,14 @@ pub fn main(init: std.process.Init) !u8 {
     const b_ms = try arena.alloc(f64, reps);
     const slow = try arena.alloc(f64, reps);
     const sorted = try arena.alloc(f64, reps);
+    const probe_file = try common.join(arena, &.{ scratch, "_probe.lua" });
+    try cwd.writeFile(io, .{ .sub_path = probe_file, .data = "print(\"ok\")\n" });
+    const base_sub = try detect_base_subcommand(arena, io, base, probe_file, scratch, env_config);
     for (chunks) |c| {
         const file = try common.join(arena, &.{ scratch, try arena.print("{s}.lua", .{c.name}) });
         try cwd.writeFile(io, .{ .sub_path = file, .data = try arena.print("{s}\n", .{c.code}) });
         const a_argv: []const []const u8 = &.{ bin, "script", file };
-        const b_argv: []const []const u8 = &.{ base, "lua", file };
+        const b_argv: []const []const u8 = &.{ base, base_sub.word(), file };
         var problem: ?[]const u8 = null;
         for (0..reps) |r| {
             var a: Timed = undefined;
@@ -240,4 +278,9 @@ test "codemode bench reads the chunk file" {
     try std.testing.expectEqualStrings("json", chunks[7].name);
     try std.testing.expect(std.mem.startsWith(u8, chunks[1].code, "local s = 0\n"));
     try std.testing.expect(std.mem.endsWith(u8, chunks[7].code, "print(n)"));
+}
+
+test "codemode bench subcommand words" {
+    try std.testing.expectEqualStrings("script", BaseSubcommand.script.word());
+    try std.testing.expectEqualStrings("lua", BaseSubcommand.lua.word());
 }
