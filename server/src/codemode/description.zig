@@ -187,7 +187,11 @@ fn checked_cuts(comptime list: []const Cut) []const Cut {
 
 const SHELL_CUTS = checked_cuts(&.{
     .{ .op = .drop_line, .needle = "\n- run{cmd,", .sources = &CORE_PIECES },
-    .{ .op = .replace, .needle = "procs{match?}, ", .sources = &.{prompts.DIRECT_JIT} },
+    .{
+        .op = .replace,
+        .needle = "procs{match?, regex?} -> {items={{pid,ppid,etime,rss_kb,job?,command}},text}, ",
+        .sources = &.{prompts.DIRECT_JIT},
+    },
 });
 const WRITE_CUTS = checked_cuts(&.{
     .{
@@ -552,17 +556,26 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
                 std.mem.find(u8, desc, "regex=false for literal text, no |") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "expect?=\"ok\"|\"any\"") != null);
-        try testing.expect(std.mem.find(u8, desc, "strict: throws on unknown keys") != null);
+        try testing.expect(std.mem.find(u8, desc, "pick is strict") != null);
+        try testing.expect(std.mem.find(u8, desc, "Strict API -- discover, never guess") != null);
         try testing.expect(std.mem.find(u8, desc, "emit .text, not only .ok/counts") != null);
+        try testing.expect(std.mem.find(u8, desc, "Fan-out/collect") != null);
+        try testing.expect(std.mem.find(u8, desc, "Nested JSONL+count") != null);
         try testing.expect(
             std.mem.find(u8, desc, "paths:{items={{path,content,text}}}") != null,
         );
         try testing.expect(std.mem.find(u8, desc, "\"backlog\"|\"lessons\"") != null);
         try testing.expect(std.mem.find(u8, desc, "wait->str|nil,why; skill->str") != null);
         try testing.expect(std.mem.find(u8, desc, "local m,why=wait{mail=true}") != null);
+        try testing.expect(std.mem.find(u8, desc, "stat{path} -> {path,exists,") != null);
         try testing.expect(
-            std.mem.find(u8, desc, "stat{path}, procs{match?}, disk_free{path?}") != null,
+            std.mem.find(u8, desc, "procs{match?, regex?} -> {items=") != null,
         );
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "disk_free{path?} -> {path,free_bytes,total_bytes,text}",
+        ) != null);
         // The run{} rule keeps its markers: without ONLY and MUST NOT, models shelled out
         // through run{} (sh -c, cat, ls, curl) instead of the built-ins.
         try testing.expect(std.mem.find(
@@ -571,7 +584,12 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
             "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/",
         ) != null);
         try testing.expect(std.mem.find(u8, desc, "jq/sqlite3/sleep or py/node/rb/pl") != null);
-        try testing.expect(std.mem.find(u8, desc, "load topics 1st: help{load=") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "load topics 1st (skill cards): help{load=",
+        ) != null);
+        try testing.expect(std.mem.find(u8, desc, "contract(\"name\")") != null);
         try testing.expect(std.mem.find(u8, desc, "Minimize turns: 1 call per known edit") != null);
         try testing.expect(
             std.mem.find(u8, desc, ".. to join (never ++/+, never tostring())") != null,

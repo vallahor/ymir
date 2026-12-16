@@ -11770,10 +11770,13 @@ test "codemode topics: help load/drop/topics dedup, reload, fold, and help(\"htt
         \\assert(compact:find("already loaded earlier in this session", 1, true))
         \\local forced = help{load="http", full=true}
         \\assert(forced:find("<codemode_topic name=\"http\"", 1, true))
-        \\local multi = help{load={"db", "expect"}}
+        \\local multi = help{load={"db", "expect", "data", "waits"}}
         \\assert(multi:find("<codemode_topic name=\"db\"", 1, true))
         \\assert(multi:find("<codemode_topic name=\"expect\"", 1, true))
+        \\assert(multi:find("<codemode_topic name=\"data\"", 1, true))
+        \\assert(multi:find("<codemode_topic name=\"waits\"", 1, true))
         \\assert(multi:find("4000 bytes", 1, true))
+        \\assert(multi:find("REQUIRE progress", 1, true))
         \\return "r2-ok"
     , opts);
     errdefer std.debug.print("r2 err: {s}\n", .{r2.text});

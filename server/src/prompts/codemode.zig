@@ -428,15 +428,16 @@ const LUA_LINE =
 /// The rules that both cores end with: discovery first, the result of a handled failure, and
 /// the forms that models got wrong most.
 const NOTES_LINE =
-    "\nDiscover, never guess: guessing a path, table, DB, column, or signature wastes a turn " ++
-    "on an error -- batch query{from=\"files\", ...}, query{db=..., schema=true}, help(...), " ++
-    "or grep{} upfront instead of assuming names.\n" ++
+    "\nStrict API -- discover, never guess: every built-in accepts only its documented args " ++
+    "and returns only its documented fields (unknown args/fields throw). Before using any " ++
+    "unlisted option, table, column, or complex recipe, call signature(\"name\"), " ++
+    "contract(\"name\"), help{load=\"<topic>\"}, query{db=..., schema=true}, or grep{}.\n" ++
     "Forms: run/check/tests default to expect=\"ok\" (stops before the next effect if " ++
-    "ok=false was not checked via r.ok/r.exit/r.tail; pass expect=\"any\" to run independent " ++
-    "checks in one script); re.match(s, pat) -> match|nil, re.find(s, pat) -> start, end; " ++
-    "s:trim(), s:replace(old, new); json.array{} is an empty JSON array; stat{path} -> " ++
-    "{exists,kind,size,is_file,is_dir,mtime_ns,text}; io/os/setmetatable work, never shell " ++
-    "out (os.execute/io.popen).";
+    "ok=false was not checked via r.ok/r.exit/r.tail; pass expect=\"any\" to run " ++
+    "independent checks in one script; more: help{load=\"expect\"}); re.match(s, pat) -> " ++
+    "match|nil, re.find(s, pat) -> start, end; s:trim(), s:replace(old, new); " ++
+    "json.array{} is an empty JSON array; io/os/setmetatable work, never shell out " ++
+    "(os.execute/io.popen).";
 /// The query line of both cores, then the SQLite form with the names of the Ymir databases.
 const CORE_QUERY =
     "- query{from=\"files\"|\"symbols\"|\"refs\"|\"callers\"|\"commits\"|\"requests\"|" ++
@@ -451,9 +452,12 @@ const CORE_QUERY =
     "(items have n, role, tool, is_error, text; there is no SQL table named transcript)\n";
 /// The 3 waits and the run management calls, for the roles that delegate.
 const WAIT_FORMS =
-    "Waits: wait{mail=true, seconds?} (mail; wait{seconds=N} alone is the same) | " ++
-    "wait_for{job=J} or wait_for{path, match} (a job, a log) | subagent.wait{ids={...}} " ++
-    "(children; wait{runs=...} is workflow code only). Manage: subagent.status{id?} | " ++
+    "Waits (strict; card: help{load=\"waits\"}): wait{mail=true, seconds?} -> str|nil,why " ++
+    "(wait{seconds=N} alone is the same) | wait_for{job=J, seconds?} or " ++
+    "wait_for{path, match, seconds?} -> {found,reason,seconds,line?,tail,text,exit?} " ++
+    "(max_seconds/idle_seconds require progress regex) | subagent.wait{ids={...}, seconds?} " ++
+    "-> {[id]={id,state,phase,reason,report?,text}, notice?, woke_by?, mail?} " ++
+    "(wait{runs=...} is workflow code only). Manage: subagent.status{id?} -> {...,text} | " ++
     "subagent.cancel{id}; workflow.patch{run, code} keeps the finished steps identical; " ++
     "workflow code has the pure data helpers (filter, map, count, sort_by, ...).";
 /// The codemode description: compact intro, fill-in-the-blank turn-saving recipes, Core 7
@@ -466,15 +470,31 @@ pub const DIRECT_INTRO =
 
 /// The data helper recipes of both recipe lists: whole pipelines that a model copies and adapts.
 const DIRECT_SHAPE =
-    "- Data helpers (REQUIRED over manual for/ipairs/pairs/gmatch or `out[#out+1]` loops; " ++
-    "return tables for TOON; tool results unwrap; \"a.b\" is nested):\n" ++
-    "  filter(r, {k=v|{contains|match=\"...\"}}) | first(r, pred) | pick(r, {\"k1\",\"k2\"}) " ++
-    "(strict: throws on unknown keys -- check keys(xs[1])/schema=true first, or use map)\n" ++
-    "  map(xs, \"a.b\"|fn) | flat_map(xs, fn) | count(r, pred|pat) | " ++
-    "count_by(r, \"k\"|fn, 15) | take(sort_by(r, \"lines\", \"desc\"), 15) | take(r, -10)\n" ++
-    "  sum(r, \"bytes\") | stats(r, \"cost\") | index_by(r, \"id\") | group_by(r, \"k\") | " ++
-    "uniq(r, \"k\") | keys(t) | values(t) | re.find_all(s, pat) | split(s, sep?) | " ++
-    "join(xs, \", \")\n";
+    "- Data helpers (REQUIRED -- NEVER write manual for/ipairs/pairs/gmatch loops or " ++
+    "`out[#out+1]=...` accumulators to filter, map, collect/flatten, count, rank, slice, sum, " ++
+    "deduplicate, index, or format rows/lines; return tables directly for TOON output; tool " ++
+    "results unwrap to rows/items/lines; \"a.b\" is a nested path; full card: " ++
+    "help{load=\"data\"}):\n" ++
+    "  Filter+pick+first: return pick(filter(r, {kind=\"fn\"}), {\"name\",\"line\"}) | " ++
+    "first(r, {name=\"main\"}) -- pick is strict (throws on unknown keys: check keys(xs[1])/" ++
+    "schema=true first, or use map)\n" ++
+    "  Fan-out/collect (no ipairs or out[#out+1] loops): flat_map(xs, function(x) " ++
+    "local ok, r = pcall(fn, x); return ok and filter(r, ...) or nil end) -- tool results " ++
+    "unwrap; nil/{} skips\n" ++
+    "  Top-N/rank/slice: return count_by(r, \"key\"|fn, 15) | count_by(xs, 15) | " ++
+    "take(sort_by(r, \"lines\", \"desc\"), 15) | take(r, -10)\n" ++
+    "  Sum/stats/lookup: sum(r, \"bytes\") | stats(r, \"cost\") | index_by(r, \"id\") | " ++
+    "keys(tbl) | values(tbl)\n" ++
+    "  Text/strings (no gmatch/ipairs): filter(r.text, {match=\"fail|warn\"}) | " ++
+    "filter(r, {path={contains=\"test\"}}) | re.find_all(s, pat) | split(s, sep?) | " ++
+    "join(xs, \", \")\n" ++
+    "  Sections: return {a = read{path=\"x\"}, b = query{from=\"files\", limit=10}}\n" ++
+    "  Nested JSONL+count: local xs = filter(flat_map(filter(r, {role=\"assistant\"}), " ++
+    "\"content\"), {type=\"toolCall\"}); return map(xs, function(x, i) return {n=i, " ++
+    "lines=count(x.code,\"\\n\")+1, bytes=#x.code} end)\n" ++
+    "  More: count(rows, {isError=true}) | count(str|result, pat, plain?) | " ++
+    "uniq(rows, \"path\") | group_by(rows, \"kind\") | map(xs, \"a.b\") | " ++
+    "flat_map(xs, key_or_fn?)\n";
 pub const DIRECT_PATTERNS_EDIT =
     "\nRecipes (1 call):\n" ++
     "- Batch reads: read{path=\"a\"} (whole <=800L, omit lines) or " ++
@@ -525,9 +545,10 @@ pub const DIRECT_CORE_EDIT =
     "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
-    "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
+    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"} -> {ok,exit,text,tail,ms} | " ++
+    "run{job=J, wait?, kill?} -> {state,exit?,tail,text} (ONLY builds, tests, project " ++
+    "scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/" ++
+    "sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE;
 pub const DIRECT_CORE_RO =
     "\nCore read tools:\n" ++
@@ -542,15 +563,21 @@ pub const DIRECT_CORE_RO =
     "git{staged=true, hunks=true}\n" ++
     "- check{paths?={...}} -> {ok,report,items,text}; tests{packages?, names?} -> " ++
     "{ok,passed,failed,text} (emit .text, not only .ok/counts, to keep verification banners)\n" ++
-    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"} -> {ok,exit,text,tail,ms} " ++
-    "(ONLY builds, tests, project scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/" ++
-    "find/ls/ps/df/jq/sqlite3/sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
+    "- run{cmd, timeout?, background?, expect?=\"ok\"|\"any\"} -> {ok,exit,text,tail,ms} | " ++
+    "run{job=J, wait?, kill?} -> {state,exit?,tail,text} (ONLY builds, tests, project " ++
+    "scripts; MUST NOT shell out: no sh -c/curl/git/cat/sed/rg/find/ls/ps/df/jq/sqlite3/" ++
+    "sleep or py/node/rb/pl; use the tools above, http{}, and Lua)\n" ++
     LUA_LINE ++ NOTES_LINE ++
     "\nRead-only role: edits, writes and git writes are refused, also through a shell, io or " ++
     "os; report the change that is needed.";
 pub const DIRECT_JIT =
-    "\nMore: stat{path}, procs{match?}, disk_free{path?}, wait{seconds=N}; " ++
-    "load topics 1st: help{load=\"http\"}|help(\"topic\")|signature(\"name\").";
+    "\nMore: stat{path} -> {path,exists,kind?,size?,is_file,is_dir,mtime_ns?,text}, " ++
+    "procs{match?, regex?} -> {items={{pid,ppid,etime,rss_kb,job?,command}},text}, " ++
+    "disk_free{path?} -> {path,free_bytes,total_bytes,text}, " ++
+    "wait{seconds=N} -> str|nil,why; " ++
+    "load topics 1st (skill cards): help{load=\"http\"}|help{topics=true}|help(\"topic\")|" ++
+    "signature(\"name\")|contract(\"name\") " ++
+    "(always-on cards: db, expect, data, waits, lessons).";
 pub const DIRECT_DELEGATE_MAIN =
     "\nDelegation (orchestrator > workflow > subagents): many steps or lanes -> " ++
     "subagent.orchestrator{task,accept={...},query|query_skip} or " ++

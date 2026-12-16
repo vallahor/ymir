@@ -642,7 +642,7 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "help", "help(query?:string, opts?:{kind?:string, limit?:integer}) | " ++
         "help{load:string|string[], full?:boolean} | help{drop:string|string[]|\"all\"} | " ++
         "help{topics:true} -> string: fuzzy capability search and on-demand topic cards " ++
-        "(http, db, mcp, workflow, subagent, git, expect, lessons)." },
+        "(http, db, mcp, workflow, subagent, git, expect, lessons, data, waits)." },
     .{ "continue", "continue{run:string} -> resumes a paused wait script with locals intact " ++
         "(must be the sole statement in the script)." },
     .{ "resume", "resume{run:string, edit?, lines?|line?, replace?|before?|after?} -> " ++

@@ -18,6 +18,8 @@ pub const Topic = enum(u8) {
     git,
     expect,
     lessons,
+    data,
+    waits,
 
     pub fn name(topic: Topic) []const u8 {
         return @tagName(topic);
@@ -30,7 +32,7 @@ pub const Topic = enum(u8) {
             .mcp => .mcp,
             .workflow, .subagent => .subagent,
             .git => .git,
-            .db, .expect, .lessons => null,
+            .db, .expect, .lessons, .data, .waits => null,
         };
     }
 
@@ -65,7 +67,8 @@ pub const Card = struct {
 
 pub const ALL = std.enums.values(Topic);
 
-pub const VALID_NAMES_CSV = "http, db, mcp, workflow, subagent, git, expect, lessons";
+pub const VALID_NAMES_CSV =
+    "http, db, mcp, workflow, subagent, git, expect, lessons, data, waits";
 
 const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "http", .http },
@@ -93,6 +96,18 @@ const ALIASES = std.StaticStringMap(Topic).initComptime(.{
     .{ "lesson", .lessons },
     .{ "decisions", .lessons },
     .{ "backlog", .lessons },
+    .{ "data", .data },
+    .{ "helpers", .data },
+    .{ "pick", .data },
+    .{ "filter", .data },
+    .{ "map", .data },
+    .{ "toon", .data },
+    .{ "waits", .waits },
+    .{ "wait", .waits },
+    .{ "wait_for", .waits },
+    .{ "jobs", .waits },
+    .{ "background", .waits },
+    .{ "procs", .waits },
 });
 
 /// Parses a topic name or canonical alias into `Topic` (case-insensitive ASCII).
@@ -304,6 +319,54 @@ pub fn card(topic: Topic) Card {
             \\  - Rows: query{from="lessons"|"backlog", where={state="open"}}.
             \\Recipe:
             \\  text(lessons{about="http", limit=5})
+            ,
+        },
+        .data => .{
+            .topic = .data,
+            .title = "Data helpers & strict schemas (filter, map, flat_map, pick, count_by, ...)",
+            .summary = "Zero-loop TOON pipelines, strict pick() rules, and default query columns.",
+            .body =
+            \\Strict rules:
+            \\  - pick(r, fields, max?) is STRICT: throws if any requested field is absent across
+            \\    all rows (except AST/grep/file known fields: path, line, lines, bytes, kind, ...).
+            \\  - On unknown JSONL or entities, check keys(xs[1]) or query{from=..., schema=true}
+            \\    first, return the rows directly, or use map(xs, fn) for optional fields.
+            \\  - Tool results unwrap automatically (rows, items, lines, or text lines).
+            \\Default query{from=...} columns (pass select={...} for extra columns):
+            \\  - files: path, lang, bytes, lines (files only; dirs omit lines), ext, kind, depth
+            \\  - lessons: id, title, topic (pass select={"id","title","topic","fix"} for fix)
+            \\  - backlog: id, kind, state, run, text, decision, updated
+            \\  - reports: run, status, summary, ... | runs: created, id, name, plan, state, step
+            \\Recipes:
+            \\  local q = query{from="files", path="server/src", limit=50}
+            \\  return take(sort_by(filter(q, {kind="file"}), "lines", "desc"), 10)
+            \\  local r = read{path="log.jsonl", jsonl=true}
+            \\  return {cols = keys(r.items[1]), sample = take(r, -5)}
+            ,
+        },
+        .waits => .{
+            .topic = .waits,
+            .title = "Waits, background jobs & probes (wait, wait_for, run{job}, procs, stat)",
+            .summary = "Exact signatures, return fields, and progress rules for waits and jobs.",
+            .body =
+            \\Signatures & return fields (strict -- unknown args or fields throw):
+            \\  - run{cmd, background=true} -> {job, text}
+            \\  - run{job="b1", wait?=60, kill?=false} -> {state, exit?, tail, text}
+            \\  - wait_for{job="b1", seconds?=120, every?=2, match?, regex?, fail?,
+            \\      progress?, idle_seconds?, max_seconds?} ->
+            \\      {found, reason, seconds, line?, tail, text, job?, producer_state?, exit?}
+            \\    NOTE: max_seconds and positive idle_seconds REQUIRE progress="<regex (\\d+)>"!
+            \\    Without progress, pass only seconds=N (max 120) and re-wait if reason=="timeout".
+            \\  - wait{mail=true, seconds?=30} -> string | (nil, reason)  (NOT a table!)
+            \\  - subagent.wait{ids={"r1"}, mail?=false, seconds?=30} ->
+            \\      {[id]={id, state, phase, reason, report?, text}, notice?, woke_by?, mail?}
+            \\  - procs{match?, regex?} -> {items={{pid, ppid, etime, rss_kb, job?, command}}, text}
+            \\  - stat{path} -> {path, exists, kind?, size?, is_file, is_dir, mtime_ns?, text}
+            \\  - disk_free{path?} -> {path, free_bytes, total_bytes, text}
+            \\Recipes:
+            \\  local j = run{cmd="zig build test", background=true, expect="any"}
+            \\  local w = wait_for{job=j.job, seconds=120}
+            \\  local ps = procs{match="zig"}; return {n = #ps.items, reason = w.reason}
             ,
         },
     };
