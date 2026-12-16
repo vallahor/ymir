@@ -1,7 +1,5 @@
 # AGENTS.md
-
-Detailed operational rules, review policy, gate workflows, and cache management live in [docs/development.md](docs/development.md).
-
+Operational rules, review policy, gate workflows, and cache management: [docs/development.md](docs/development.md).
 ## Index
 - `server/`: `ymir-server` (host and runners). The wire is the sole external contract.
 - `ui/client/` and `ui/ymui/`: shared wire client and Clay layout/component modules (no SDL or
@@ -24,9 +22,7 @@ Detailed operational rules, review policy, gate workflows, and cache management 
 - **Critical reviews:** use `claude-subscription/claude-fable-5-2` at high effort, including supervision.
 - **Zig only:** all project code and build/check/release/bench/gate steps are native Zig in
   `build.zig` or `tools/`, never Lua or sh (user decision 2026-12-02, lesson 168).
-- **Single Zig Lua evaluator:** codemode, user scripts, and user plugins share one native Zig Lua
-  5.4 VM; no C Lua VM, no `@embedFile` Lua preludes, and no `require` or FFI (`io`/`os` run only
-  under capability gating and path policy).
+- **Single Zig Lua evaluator:** codemode, scripts, and plugins share one native Zig Lua 5.4 VM; no C Lua VM, `@embedFile` Lua preludes, `require`, or FFI. Never write `tostring()` in prompts, examples, scripts, or new/edited Lua test snippets (lesson 414).
 - **Closed sets are enums:** store and pass Zig enums inside the server and compare with `switch`,
   not `std.mem.eql`; convert strings only at edges (`std.meta.stringToEnum` / `StaticStringMap`),
   rejecting unknown values as errors.

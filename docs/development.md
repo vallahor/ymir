@@ -43,6 +43,7 @@ multi-model codemode prompt and helper fine-tuning.
   Zig functions bound into the evaluator; a small Lua connector file is allowed only when a plugin
   need has no other way. Never add a C Lua VM, or `io`, `os`, `require`, or FFI for plugins: a
   plugin's only effects are harness API calls through the policy check.
+- **No `tostring()` in codemode:** never write `tostring()` in codemode prompts, examples, helper docs, scripts, or new/edited Lua test snippets (except tests specifically verifying VM `tostring` compatibility). Return tables directly for TOON rendering or inspect fields directly so scripts stay simple for models (user decision 2026-12-16, lesson 414).
 
 ### Closed sets are enums
 
