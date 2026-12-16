@@ -447,6 +447,29 @@ To compare two prompt variants (`A` vs `B`) objectively:
 
 ---
 
+## Closed fine-tuning loop with natural human-style real tasks
+
+Explicit API probes catch contract gaps fast, but real users do not name tools or helper chains.
+Run the full closed loop (user decision 2026-12-16, lesson 416):
+
+```
+acceptance criteria -> refactor / fix -> acceptance criteria 100%
+  -> natural human-style real tasks (throwaway worktrees)
+  -> audit full transcripts + model observations -> flaws
+  -> fix runtime/prompt -> back to acceptance criteria
+```
+
+Design each real-task battery with 3 short, realistic tasks (small feature, small refactor, small
+bugfix/investigation) phrased the way a human asks in chat — concept and goal only, no tool hints.
+After the runs finish, inspect the **entire transcript** of every run (not only `done{}`):
+- What did the model write **too much** of in codemode (verbose loops, redundant reads, boilerplate)?
+- What did it write **too little** of (missing discovery, partial reads, skipped verification)?
+- Which runtime errors, truncations, or retries happened, and what did the model itself notice?
+Discard throwaway worktrees (`subagent.cleanup{ids={...}, discard=true}`), fold every real flaw
+into runtime fixes or criteria, and repeat.
+
+---
+
 ## Operational pitfalls to avoid
 
 - **Project backlog bleed:** Subagents inherit open project `backlog` items in context. Always
