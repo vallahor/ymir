@@ -37,6 +37,9 @@ pub fn key_capture<T: Transport>(s: &mut State<T>, ev: &KeyEvent, tx: &mut Tx) -
     {
         return false;
     }
+    if s.git.open && s.git.key(ev, tx) {
+        return true;
+    }
     let hit = Shortcut::ALL.into_iter().find(|shortcut| {
         Chord::parse(shortcut.chord()).is_ok_and(|chord| chord.matches_tx(ev, tx))
     });

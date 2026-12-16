@@ -7,6 +7,7 @@
 pub mod admin;
 pub mod cards;
 pub mod composer;
+mod confirm;
 pub mod fixture;
 pub mod git;
 pub mod keys;
@@ -162,7 +163,7 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         .key("toolbar");
     let mut overlays = Vec::new();
     let main = if s.git.open {
-        git::panel(s, k)
+        git::panel(s, k, &mut overlays)
     } else {
         match s.pages.page {
             pages::Page::Timeline => admin::providers::first_run(s, k)
@@ -469,6 +470,9 @@ impl<T: Transport + 'static> Scenes<T> {
         ("git", git::scenes::git::<T>),
         ("git_hunks", git::scenes::git_hunks::<T>),
         ("jj", git::scenes::jj::<T>),
+        ("git_log", git::scenes::git_log::<T>),
+        ("git_stash", git::scenes::git_stash::<T>),
+        ("git_branches", git::scenes::git_branches::<T>),
         ("session_menu", scenes::session_menu::<T>),
         ("subagents", scenes::subagents::<T>),
         ("worktrees", scenes::worktrees::<T>),

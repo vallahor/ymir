@@ -36,6 +36,90 @@ impl Vcs {
 /// The jj log template: change id, commit id, bookmarks, `@`, `empty`, first line, by tabs.
 pub const JJ_LOG_TEMPLATE: &str = r#"change_id.short() ++ "\t" ++ commit_id.short() ++ "\t" ++ bookmarks.map(|b| b.name()).join(",") ++ "\t" ++ if(current_working_copy, "@", "") ++ "\t" ++ if(empty, "empty", "") ++ "\t" ++ description.first_line() ++ "\n""#;
 
+/// The `git log` format: full hash, short hash, author, relative date, subject, by tabs.
+pub const GIT_LOG_FORMAT: &str = "--format=%H%x09%h%x09%an%x09%ar%x09%s";
+
+/// The `git branch` format: `*` on the current branch, the name, the upstream, by tabs.
+pub const GIT_BRANCH_FORMAT: &str = "--format=%(HEAD)%09%(refname:short)%09%(upstream:short)";
+
+/// The `git stash list` format: the stash name, its commit hash and its message, by NUL bytes
+/// (a message can hold a tab).
+pub const GIT_STASH_FORMAT: &str = "--format=%gd%x00%H%x00%gs";
+
+/// A remote operation of the toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remote {
+    Fetch,
+    Pull,
+    Push,
+}
+
+impl Remote {
+    pub const ALL: [Remote; 3] = [Remote::Fetch, Remote::Pull, Remote::Push];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Remote::Fetch => "Fetch",
+            Remote::Pull => "Pull",
+            Remote::Push => "Push",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Remote::Fetch => "fetch",
+            Remote::Pull => "pull",
+            Remote::Push => "push",
+        }
+    }
+
+    /// The status text while it runs.
+    pub fn progress(self) -> &'static str {
+        match self {
+            Remote::Fetch => "Fetching…",
+            Remote::Pull => "Pulling…",
+            Remote::Push => "Pushing…",
+        }
+    }
+}
+
+/// What a stash action does to a stash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StashOp {
+    Pop,
+    Drop,
+}
+
+impl StashOp {
+    pub fn verb(self) -> &'static str {
+        match self {
+            StashOp::Pop => "pop",
+            StashOp::Drop => "drop",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StashOp::Pop => "Pop",
+            StashOp::Drop => "Drop",
+        }
+    }
+}
+
+/// Where `git apply` puts a patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyTo {
+    /// The index (`--cached`): stages or unstages a hunk.
+    Index,
+    /// The work tree: discards a hunk when reversed.
+    WorkTree,
+}
+
+/// The reference of stash `index`: `stash@{index}`.
+pub fn stash_name(index: usize) -> String {
+    format!("stash@{{{index}}}")
+}
+
 /// One run of `git` or `jj`, in the root folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
@@ -121,9 +205,12 @@ impl Command {
         c
     }
 
-    /// Applies `patch` to the index: stages a hunk, or unstages it when `reverse`.
-    pub fn git_apply(patch: &str, reverse: bool) -> Command {
-        let mut c = Command::new(Vcs::Git, &["apply", "--cached"]);
+    /// Applies `patch` to the index or the work tree, or takes it out when `reverse`.
+    pub fn git_apply(patch: &str, to: ApplyTo, reverse: bool) -> Command {
+        let mut c = Command::new(Vcs::Git, &["apply"]);
+        if to == ApplyTo::Index {
+            c.args.push("--cached".into());
+        }
         if reverse {
             c.args.push("--reverse".into());
         }
@@ -166,6 +253,109 @@ impl Command {
 
     pub fn jj_new() -> Command {
         Command::new(Vcs::Jj, &["new"])
+    }
+
+    /// The last commits of `HEAD`, in the form `parse_git_log` reads.
+    pub fn git_log() -> Command {
+        Command::new(
+            Vcs::Git,
+            &["log", "--no-color", "-n", "100", GIT_LOG_FORMAT],
+        )
+    }
+
+    /// The local branches, in the form `parse_branches` reads.
+    pub fn git_branches() -> Command {
+        Command::new(Vcs::Git, &["branch", "--no-color", GIT_BRANCH_FORMAT])
+    }
+
+    /// The stashes, in the form `parse_stash_list` reads.
+    pub fn git_stash_list() -> Command {
+        Command::new(Vcs::Git, &["stash", "list", GIT_STASH_FORMAT])
+    }
+
+    /// The commit hash of stash `index`; fails when there is no such stash.
+    pub fn git_stash_hash(index: usize) -> Command {
+        Command::new(
+            Vcs::Git,
+            &["rev-parse", "--verify", "--quiet", &stash_name(index)],
+        )
+    }
+
+    /// Puts the work tree of `paths` back to the index, or back to `HEAD` (index and work tree)
+    /// when `staged`. A staged rename gives both of its paths: the new path goes, the old path
+    /// comes back.
+    pub fn git_discard(paths: &[&str], staged: bool) -> Command {
+        let args: &[&str] = if staged {
+            &[
+                "--literal-pathspecs",
+                "restore",
+                "--staged",
+                "--worktree",
+                "--",
+            ]
+        } else {
+            &["--literal-pathspecs", "restore", "--worktree", "--"]
+        };
+        let mut c = Command::new(Vcs::Git, args);
+        c.args.extend(paths.iter().map(|p| (*p).to_owned()));
+        c
+    }
+
+    /// Removes the untracked file `path`.
+    pub fn git_clean(path: &str) -> Command {
+        Command::new(
+            Vcs::Git,
+            &["--literal-pathspecs", "clean", "-f", "--", path],
+        )
+    }
+
+    /// Stashes the changes; `--message=` keeps a message that starts with `-` from reading as a
+    /// flag.
+    pub fn git_stash_push(message: &str) -> Command {
+        let mut c = Command::new(Vcs::Git, &["stash", "push"]);
+        if !message.is_empty() {
+            c.args.push(format!("--message={message}"));
+        }
+        c
+    }
+
+    /// Pops (applies and drops) or drops stash `index`. The name `stash@{N}` comes from a number,
+    /// so it never starts with `-`.
+    pub fn git_stash(op: StashOp, index: usize) -> Command {
+        Command::new(Vcs::Git, &["stash", op.verb(), &stash_name(index)])
+    }
+
+    /// Checks out `hash` as a detached `HEAD`. `--end-of-options` (git 2.24) keeps a ref that
+    /// starts with `-` from reading as an option, here and in the two commands below.
+    pub fn git_checkout(hash: &str) -> Command {
+        Command::new(Vcs::Git, &["switch", "--detach", "--end-of-options", hash])
+    }
+
+    /// A new commit that undoes `hash`.
+    pub fn git_revert(hash: &str) -> Command {
+        Command::new(Vcs::Git, &["revert", "--no-edit", "--end-of-options", hash])
+    }
+
+    pub fn git_switch(branch: &str) -> Command {
+        Command::new(Vcs::Git, &["switch", "--end-of-options", branch])
+    }
+
+    /// `--create=` keeps a name that starts with `-` from reading as a flag.
+    pub fn git_create_branch(name: &str) -> Command {
+        Command::new(Vcs::Git, &["switch", &format!("--create={name}")])
+    }
+
+    /// Fetch, pull or push: `git`, or `jj git`. jj has no pull: `None`.
+    pub fn remote(vcs: Vcs, remote: Remote) -> Option<Command> {
+        let args: &[&str] = match (vcs, remote) {
+            (Vcs::Git, Remote::Fetch) => &["fetch", "--prune"],
+            (Vcs::Git, Remote::Pull) => &["pull", "--ff-only"],
+            (Vcs::Git, Remote::Push) => &["push"],
+            (Vcs::Jj, Remote::Fetch) => &["git", "fetch"],
+            (Vcs::Jj, Remote::Push) => &["git", "push"],
+            (Vcs::Jj, Remote::Pull) => return None,
+        };
+        Some(Command::new(vcs, args))
     }
 }
 
@@ -255,6 +445,20 @@ impl Runner for ProcessRunner {
     }
 }
 
+/// The ssh settings of a child: ssh asks a passphrase or a host-key question through
+/// `SSH_ASKPASS` (OpenSSH 8.4), never on the terminal, so the question fails at once and does not
+/// wait for the timeout. A user's own `SSH_ASKPASS` (a GUI prompt) and `SSH_ASKPASS_REQUIRE` stay.
+fn ssh_prompt_env(is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    if is_set("SSH_ASKPASS_REQUIRE") {
+        return Vec::new();
+    }
+    let mut env = vec![("SSH_ASKPASS_REQUIRE", "force")];
+    if !is_set("SSH_ASKPASS") {
+        env.push(("SSH_ASKPASS", "false"));
+    }
+    env
+}
+
 /// Runs `command` for at most `steps` of `WAIT_STEP`.
 fn run_process(root: &Path, command: &Command, steps: u32) -> Output {
     let mut process = Process::new(command.vcs.program());
@@ -262,6 +466,7 @@ fn run_process(root: &Path, command: &Command, steps: u32) -> Output {
         .args(&command.args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(ssh_prompt_env(|name| std::env::var_os(name).is_some()))
         .stdin(if command.stdin.is_some() {
             Stdio::piped()
         } else {
@@ -827,6 +1032,96 @@ pub fn parse_jj_log(text: &str) -> Vec<JjLogEntry> {
         })
         .collect()
 }
+/// A commit of `git log` with `GIT_LOG_FORMAT`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitCommit {
+    pub hash: String,
+    pub short: String,
+    pub author: String,
+    /// The relative date (`2 hours ago`).
+    pub date: String,
+    pub subject: String,
+}
+
+/// Reads `git log` with `GIT_LOG_FORMAT`; skips lines without the five fields.
+pub fn parse_git_log(text: &str) -> Vec<GitCommit> {
+    text.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.splitn(5, '\t').collect();
+            let [hash, short, author, date, subject] = f.as_slice() else {
+                return None;
+            };
+            Some(GitCommit {
+                hash: (*hash).to_owned(),
+                short: (*short).to_owned(),
+                author: (*author).to_owned(),
+                date: (*date).to_owned(),
+                subject: (*subject).to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// A local branch of `git branch` with `GIT_BRANCH_FORMAT`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    /// The branch of `HEAD`.
+    pub current: bool,
+    pub upstream: Option<String>,
+}
+
+/// Reads `git branch` with `GIT_BRANCH_FORMAT`; skips a detached `HEAD` line (`(HEAD detached
+/// at …)`) and lines without the three fields.
+pub fn parse_branches(text: &str) -> Vec<Branch> {
+    text.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.splitn(3, '\t').collect();
+            let [head, name, upstream] = f.as_slice() else {
+                return None;
+            };
+            if name.is_empty() || name.starts_with('(') {
+                return None;
+            }
+            Some(Branch {
+                name: (*name).to_owned(),
+                current: *head == "*",
+                upstream: (!upstream.is_empty()).then(|| (*upstream).to_owned()),
+            })
+        })
+        .collect()
+}
+
+/// A stash of `git stash list` with `GIT_STASH_FORMAT`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StashEntry {
+    /// `N` of `stash@{N}`.
+    pub index: usize,
+    /// The stash commit: a pop or drop checks that `stash@{N}` still names it.
+    pub hash: String,
+    pub message: String,
+}
+
+/// Reads `git stash list` with `GIT_STASH_FORMAT`; skips lines without a `stash@{N}` name and a
+/// hash.
+pub fn parse_stash_list(text: &str) -> Vec<StashEntry> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\0');
+            let (name, hash, message) = (fields.next()?, fields.next()?, fields.next()?);
+            let index = name
+                .strip_prefix("stash@{")?
+                .strip_suffix('}')?
+                .parse()
+                .ok()?;
+            (!hash.is_empty()).then(|| StashEntry {
+                index,
+                hash: hash.to_owned(),
+                message: message.to_owned(),
+            })
+        })
+        .collect()
+}
 
 /// The outputs of the scenes and tests: a Git repo with staged, unstaged and untracked files, and
 /// a jj repo with a working copy change.
@@ -896,6 +1191,14 @@ index 0000000..5555555
 +pub fn new() {}
 "#;
 
+    pub const GIT_LOG: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d\t1a2b3c4\tAda\t2 hours ago\tFix the parser\tand the lexer\n\
+9f8e7d6c5b4a39281706f5e4d3c2b1a098765432\t9f8e7d6\tGrace\t3 days ago\tAdd the parser\n";
+
+    pub const GIT_BRANCHES: &str = "*\tmain\torigin/main\n \tfeature/lexer\t\n";
+
+    pub const GIT_STASHES: &str = "stash@{0}\x005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\x00WIP on main: 1a2b3c4 Fix the parser\n\
+stash@{1}\x006b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\x00On main: try a fix\n";
+
     /// A Git repo with the outputs above.
     pub fn git_runner() -> FakeRunner {
         FakeRunner::new(Vcs::Git)
@@ -906,6 +1209,9 @@ index 0000000..5555555
                 Output::ok(GIT_STAGED),
             )
             .answer(Vcs::Git, &["diff"], Output::ok(GIT_UNSTAGED))
+            .answer(Vcs::Git, &["log"], Output::ok(GIT_LOG))
+            .answer(Vcs::Git, &["branch"], Output::ok(GIT_BRANCHES))
+            .answer(Vcs::Git, &["stash", "list"], Output::ok(GIT_STASHES))
     }
 
     /// A jj repo with the outputs above.
@@ -1230,5 +1536,197 @@ index 1111111..2222222
                 "a.rs"
             ]
         );
+    }
+
+    #[test]
+    fn git_log_reads_the_format_fields() {
+        let log = parse_git_log(GIT_LOG);
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].short, "1a2b3c4");
+        assert_eq!(log[0].author, "Ada");
+        assert_eq!(log[0].date, "2 hours ago");
+        assert_eq!(log[0].subject, "Fix the parser\tand the lexer");
+        assert_eq!(log[1].hash, "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432");
+        assert!(parse_git_log("bad line\n").is_empty());
+    }
+
+    #[test]
+    fn branches_read_the_current_branch_and_the_upstream() {
+        let branches = parse_branches(GIT_BRANCHES);
+        assert_eq!(branches.len(), 2);
+        assert!(branches[0].current);
+        assert_eq!(branches[0].name, "main");
+        assert_eq!(branches[0].upstream.as_deref(), Some("origin/main"));
+        assert!(!branches[1].current);
+        assert_eq!(branches[1].upstream, None);
+    }
+
+    #[test]
+    fn stash_list_reads_the_index_and_the_message() {
+        let stashes = parse_stash_list(GIT_STASHES);
+        assert_eq!(stashes.len(), 2);
+        assert_eq!(stashes[1].index, 1);
+        assert_eq!(stashes[1].message, "On main: try a fix");
+        assert_eq!(stash_name(stashes[1].index), "stash@{1}");
+        assert!(parse_stash_list("stash@{x}\tbad\n").is_empty());
+    }
+
+    #[test]
+    fn the_extra_commands_keep_paths_and_names_out_of_the_flags() {
+        assert_eq!(
+            Command::git_discard(&["-a.rs"], false).args,
+            [
+                "--literal-pathspecs",
+                "restore",
+                "--worktree",
+                "--",
+                "-a.rs"
+            ]
+        );
+        assert_eq!(
+            Command::git_discard(&["new.rs", "old.rs"], true).args,
+            [
+                "--literal-pathspecs",
+                "restore",
+                "--staged",
+                "--worktree",
+                "--",
+                "new.rs",
+                "old.rs"
+            ]
+        );
+        assert_eq!(
+            Command::git_clean("n.txt").args,
+            ["--literal-pathspecs", "clean", "-f", "--", "n.txt"]
+        );
+        assert_eq!(
+            Command::git_create_branch("-x").args,
+            ["switch", "--create=-x"]
+        );
+        assert_eq!(
+            Command::git_stash(StashOp::Pop, 2).args,
+            ["stash", "pop", "stash@{2}"]
+        );
+        assert_eq!(
+            Command::git_stash_hash(2).args,
+            ["rev-parse", "--verify", "--quiet", "stash@{2}"]
+        );
+        assert_eq!(
+            Command::git_apply("p", ApplyTo::WorkTree, true).args,
+            ["apply", "--reverse", "-"]
+        );
+        assert_eq!(
+            Command::git_apply("p", ApplyTo::Index, false).args,
+            ["apply", "--cached", "-"]
+        );
+        assert_eq!(
+            Command::remote(Vcs::Jj, Remote::Push).map(|c| c.line()),
+            Some("jj git push".into())
+        );
+        assert_eq!(Command::remote(Vcs::Jj, Remote::Pull), None);
+    }
+
+    #[test]
+    fn a_ref_never_reads_as_an_option() {
+        assert_eq!(
+            Command::git_switch("--orphan=x").args,
+            ["switch", "--end-of-options", "--orphan=x"]
+        );
+        assert_eq!(
+            Command::git_checkout("-h").args,
+            ["switch", "--detach", "--end-of-options", "-h"]
+        );
+        assert_eq!(
+            Command::git_revert("-n").args,
+            ["revert", "--no-edit", "--end-of-options", "-n"]
+        );
+    }
+
+    #[test]
+    fn stash_list_reads_the_hash_and_keeps_a_tab_of_the_message() {
+        let stashes = parse_stash_list("stash@{3}\0abc\0On main: a\tb\n");
+        assert_eq!(stashes[0].index, 3);
+        assert_eq!(stashes[0].hash, "abc");
+        assert_eq!(stashes[0].message, "On main: a\tb");
+        assert!(parse_stash_list("stash@{0}\0\0no hash\n").is_empty());
+        assert!(parse_stash_list("stash@{0}\tWIP\n").is_empty());
+    }
+
+    #[test]
+    fn ssh_asks_through_askpass_and_keeps_the_user_settings() {
+        assert_eq!(
+            ssh_prompt_env(|_| false),
+            [("SSH_ASKPASS_REQUIRE", "force"), ("SSH_ASKPASS", "false")]
+        );
+        assert_eq!(
+            ssh_prompt_env(|name| name == "SSH_ASKPASS"),
+            [("SSH_ASKPASS_REQUIRE", "force")]
+        );
+        assert!(ssh_prompt_env(|name| name == "SSH_ASKPASS_REQUIRE").is_empty());
+    }
+
+    /// Runs `args` with git in `root`, cut off from the user's and the system's git config (no
+    /// hooks, signing or templates of this machine); `None` when this machine has no git.
+    fn real_git(root: &Path, args: &[&str]) -> Option<Output> {
+        let out = Process::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        Some(Output {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            lossy: false,
+        })
+    }
+
+    #[test]
+    fn real_git_takes_end_of_options_and_a_branch_named_like_an_option() {
+        let root = std::env::temp_dir().join(format!("ymir-vcs-ref-{}", std::process::id()));
+        let _old = std::fs::remove_dir_all(&root);
+        if std::fs::create_dir_all(&root).is_err() {
+            return;
+        }
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let setup: [&[&str]; 3] = [
+            &["init", "-q", "-b", "main"],
+            &[
+                id[0],
+                id[1],
+                id[2],
+                id[3],
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "a",
+            ],
+            &["update-ref", "refs/heads/--orphan=x", "HEAD"],
+        ];
+        for args in setup {
+            match real_git(&root, args) {
+                Some(out) => assert!(out.success, "{args:?}: {}", out.stderr),
+                None => return, // No git on this machine.
+            }
+        }
+        let run = |c: &Command| {
+            let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            real_git(&root, &args).unwrap_or_default()
+        };
+        let switched = run(&Command::git_switch("--orphan=x"));
+        // Read as a name, `--orphan=x` is a branch with the commit: HEAD keeps it.
+        let head = run(&Command::new(Vcs::Git, &["rev-parse", "--verify", "HEAD"]));
+        assert!(head.success, "HEAD is not an orphan: {}", switched.stderr);
+        let hash = head.stdout.trim().to_owned();
+        assert!(run(&Command::git_checkout(&hash)).success);
+        assert!(run(&Command::git_switch("main")).success);
+        let _removed = std::fs::remove_dir_all(&root);
     }
 }
