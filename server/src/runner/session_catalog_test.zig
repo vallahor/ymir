@@ -1358,7 +1358,7 @@ test "codemode reference: a structured whole read has the documented fields" {
     try reference_success(result, "whole fields");
 }
 
-test "codemode reference: the length of a plain whole read is the length of its text" {
+test "codemode reference: the length of a whole read counts its lines; s:len() is the text" {
     var project: ReferenceProject = undefined;
     try project.init(.auto);
     defer project.deinit();
@@ -1368,8 +1368,8 @@ test "codemode reference: the length of a plain whole read is the length of its 
     const code =
         \\local s = read{path='a.txt', whole=true}
         \\assert(s:find('beta', 1, true) == 7)
-        \\assert(#s == 17, 'length ' .. #s)
-        \\assert(#s == s:len() and #s == #tostring(s))
+        \\assert(#s == 3 and #s == #s.lines, 'length ' .. #s)
+        \\assert(s:len() == 17 and s:len() == #s.text, 'len ' .. s:len())
         \\return 'whole length'
     ;
     const result = try project.run("whole-length", code, true);

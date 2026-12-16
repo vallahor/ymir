@@ -4450,6 +4450,58 @@ test "codemode resume: a streamed run that fails is kept; resume runs the rest" 
     try testing.expect(slot.kept == null);
 }
 
+/// Streams a heap copy of `source` with a session ring and ends the stream: the copy is
+/// overwritten and freed before this returns, as the stream frees its code at its end.
+fn stream_kept(r: *Run, slot: *resume_module.Slot, source: []const u8) !codemode.Result {
+    const heap_source = try testing.allocator.dupe(u8, source);
+    defer testing.allocator.free(heap_source);
+    defer @memset(heap_source, 0xaa);
+    const ends = [_]usize{heap_source.len};
+    var pieces: Pieces = .{ .text = heap_source, .ends = &ends, .fake = &r.fake };
+    var o = r.opts();
+    o.kept = slot;
+    var s: codemode.Streamed = undefined;
+    const arena = r.arena.allocator();
+    const catalog = r.fake.catalog();
+    try codemode.stream_run(testing.allocator, arena, catalog, pieces.source(), o, null, &s);
+    return codemode.stream_report(&s, arena, heap_source);
+}
+
+test "codemode resume: a function a streamed run made still runs after the stream ends" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    const script =
+        \\local res = {}
+        \\local function rec(x) res[#res + 1] = x end
+        \\local function field_of(t) return t.field end
+        \\rec("before")
+        \\error("boom")
+        \\rec("after")
+        \\print(table.concat(res, ","))
+    ++ PAD;
+    const first = try stream_kept(&r, &slot, script);
+    try testing.expect(first.failed);
+    try testing.expect(slot.kept != null);
+    try go_kept(&r, &slot, "resume{run=\"r1\", lines={5, 5}, replace=[[rec(\"resumed\")]]}");
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("before,resumed,after", r.result.text);
+    // The code= form runs the kept function too.
+    const second = try stream_kept(&r, &slot, script);
+    try testing.expect(second.failed);
+    try go_kept(&r, &slot, "resume{run=\"r2\", code=[[rec(\"code\")]]}");
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("before,code,after", r.result.text);
+    // A kept function's error names its local from the kept copy of the streamed source.
+    const third = try stream_kept(&r, &slot, script);
+    try testing.expect(third.failed);
+    try go_kept(&r, &slot, "resume{run=\"r3\", code=[[local ok, e = pcall(field_of, nil)" ++
+        " rec(e)]]}");
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "attempt to index a nil value (local 't')");
+}
+
 test "codemode resume: the code runs in place of the failed statement with the kept locals; the statements before it do not run again" {
     var r: Run = .init();
     defer r.deinit();
@@ -8372,6 +8424,20 @@ test "codemode: ergonomic Lua keeps // comment, nil concat, and kept slips as er
     // while c then stays a syntax error (do->then only applies where then is required).
     try r.go("while true then end", r.opts());
     try testing.expect(r.result.failed);
+}
+
+test "codemode read: #r counts the lines of a read; #r.text stays the byte length" {
+    var tree: GrepTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "lines.txt",
+        .data = "one\ntwo\nthree\nfour\nfive\nsix\n",
+    });
+    try tree.expect_text(
+        "5|true",
+        "local r=read{path='lines.txt', lines={1, 5}}; text(#r..'|'..(#r.text == r.text:len()))",
+    );
 }
 
 test "codemode read: lines ranges accept single and multiple ranges and keep offset/limit" {
