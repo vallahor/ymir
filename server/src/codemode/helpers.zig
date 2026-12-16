@@ -2014,6 +2014,7 @@ fn has_text(s: []const u8) bool {
 // ---- data
 
 /// pick(r, fields, max): the named fields of each item or row of a result, a list or one record.
+/// The fields are a list (`{"a", "b"}`) or string arguments (`"a", "b"`); `max` comes after them.
 fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
     const keep_usage = PICK_USAGE ++ "; give the fields to keep";
@@ -2021,8 +2022,13 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     if (r.kind != .table) return eval.throw(ev, PICK_USAGE);
     var fields: std.ArrayList([]const u8) = .empty;
     const given = lib.arg(args, 1);
+    var max_at: usize = 2;
     if (given.kind == .string) {
-        try fields.append(ev.arena, try text_of(ev, given));
+        // Each string argument is a field: the loop ends at the last argument.
+        max_at = 1;
+        while (lib.arg(args, max_at).kind == .string) : (max_at += 1) {
+            try fields.append(ev.arena, try text_of(ev, lib.arg(args, max_at)));
+        }
     } else {
         if (!is_table(ev, given) or at(ev, given.u.t, 1).kind == .nil) return eval.throw(
             ev,
@@ -2038,7 +2044,7 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         }
     }
     var max: i64 = PICK_MAX;
-    const max_value = lib.arg(args, 2);
+    const max_value = lib.arg(args, max_at);
     if (max_value.kind != .nil) {
         if (max_value.kind != .int or max_value.u.i < 1) return eval.throw(
             ev,
@@ -2093,7 +2099,7 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         }
         for (fields.items) |field| {
             if (std.mem.eql(u8, field, "path") or std.mem.eql(u8, field, "line")) continue;
-            const v = get(ev, item.u.t, field);
+            const v = pick_field(ev, item.u.t, field);
             try put(ev, kept, field, v);
             if (parts > 0) try lines.append(ev.arena, ' ');
             parts += 1;
@@ -2139,6 +2145,31 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     return lib.ret1(ev, text_result(ev, out));
 }
 
+/// `item[field]`. A field with a dot ("a.b") that the item does not have is a path: each part is
+/// read from the table before it, and a part that is not there gives nil.
+fn pick_field(ev: *Eval, item: TableId, field: []const u8) Value {
+    const direct = get(ev, item, field);
+    if (direct.kind != .nil) return direct;
+    if (std.mem.findScalar(u8, field, '.') == null) return NIL;
+    var node = value.table_value(item);
+    var parts = std.mem.splitScalar(u8, field, '.');
+    while (parts.next()) |part| {
+        if (!is_table(ev, node)) return NIL;
+        node = get(ev, node.u.t, part);
+    }
+    return node;
+}
+
+/// True when one of the first `count` items has a value at the end of the dotted path `field`.
+fn pick_path_found(ev: *Eval, all: TableId, single: bool, count: i64, field: []const u8) bool {
+    if (std.mem.findScalar(u8, field, '.') == null) return false;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const item = if (single) value.table_value(all) else at(ev, all, i);
+        if (pick_field(ev, item.u.t, field).kind != .nil) return true;
+    }
+    return false;
+}
 /// The fields pick keeps for every result kind, also when no item has them.
 const PICK_KNOWN = [_][]const u8{
     "after",
@@ -2200,6 +2231,7 @@ fn pick_known(
     var missing: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
         if (contains(&PICK_KNOWN, field) or contains(keys.items, field)) continue;
+        if (pick_path_found(ev, all, single, count, field)) continue;
         if (!contains(missing.items, field)) try missing.append(ev.arena, field);
     }
     if (missing.items.len == 0) return;

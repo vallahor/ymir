@@ -550,8 +550,9 @@ pub const BUILTIN_CAPABILITIES = [_]CapabilityEntry{
         .summary = "Data helpers that shape rows for a TOON table without a manual loop: " ++
             "filter, map, flat_map, count, uniq, group_by, sort_by, keys, split.",
         .signature = "filter(list, pred) | map(list, key_or_fn) | flat_map(list, key_or_fn) | " ++
-            "count(text, pattern) | uniq(list, key?) | group_by(list, key) | " ++
-            "sort_by(list, key?, \"asc\"|\"desc\"?) | keys(t) | split(text, sep?)",
+            "count(list, pred?) | count(text|result, pattern) | uniq(list, key?) | " ++
+            "group_by(list, key) | sort_by(list, key?, \"asc\"|\"desc\"?) | keys(t) | " ++
+            "split(text, sep?)",
         .example = "local r = query{from=\"symbols\", path=\"src\"}; " ++
             "return sort_by(filter(r, {kind=\"function\"}), \"line\")",
         .tags = &.{

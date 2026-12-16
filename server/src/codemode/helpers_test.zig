@@ -1676,6 +1676,40 @@ test "codemode helpers: pick keeps the fields of each item" {
             .source = "return tostring(pick({items={}, more=json.null}, {'a'}).truncated)",
             .text = "true",
         },
+        // The fields as string arguments, with max after them.
+        .{
+            .source = "return tostring(pick({{a=1,b=2,c=3},{a=4,b=5}}, 'a', 'b'))",
+            .text = "a=1 b=2\na=4 b=5",
+        },
+        .{
+            .source = "return tostring(pick({{a=1,b=2,c=3},{a=4,b=5}}, 'a', 'b', 1))",
+            .text = "a=1 b=2\n[1 more: max=1]",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {{a=1}}, 'a', 'b', 0))",
+            .text = "pick: max is an integer from 1",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {{a=1}}, 'a', {}))",
+            .text = "pick: max is an integer from 1",
+        },
+        // A field with a dot is a path when the item has no field of the whole name.
+        .{
+            .source = "local r = pick({{arguments={code='x'},n=1},{arguments={},n=2},{n=3}}, " ++
+                "'arguments.code', 'n') return tostring(r)..' | '..json.encode(r.items)",
+            .text = "arguments.code=x n=1\narguments.code=nil n=2\narguments.code=nil n=3 | " ++
+                "[{\"arguments.code\":\"x\",\"n\":1},{\"n\":2},{\"n\":3}]",
+        },
+        .{
+            .source = "return tostring(pick({{['a.b']='whole', a={b='part'}}, {a={b='part'}}}, " ++
+                "{'a.b'}))",
+            .text = "a.b=whole\na.b=part",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {{a={b=1}}}, 'a.zz'))",
+            .text = "pick: unknown field a.zz; fields: a, after, before, col, def, depth, kind, " ++
+                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+        },
     });
 }
 

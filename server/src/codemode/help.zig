@@ -380,7 +380,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "count", "count(text:string, pattern:string) -> integer: the matches of a Lua pattern " ++
         "(literal when it has no magic character) | count(list, pred:table|string|function) " ++
         "-> the items filter(list, pred) keeps | count(t) -> #t, or the entries of a table " ++
-        "with no item 1. count(nil) is 0." },
+        "with no item 1. count(nil) is 0. A tool result (read{}, grep{}, query{}) with a " ++
+        "string counts that pattern in its text: count(read{path=p}, \"TODO\"); with no " ++
+        "pred, {k=v} or fn it is its rows, items or lines list: count(query{...}, " ++
+        "{kind=\"fn\"}). A string is a field test (truthy item[key], \"a.b\" is a nested " ++
+        "path) only on a plain list: count(r.rows, \"error\")." },
     .{ "uniq", "uniq(list, key_or_fn?:string|function) -> list: the first item of each " ++
         "distinct value (or item[key], or fn(item, i)), in the order of the input; an item " ++
         "with a nil key is left out." },
@@ -417,7 +421,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "truncated (r's truncated/more/partial, or true when max cut), path? (r's), text " ++
         "(one \"path:line field=value\" row each)}: a bounded projection of a structured " ++
         "result's items (or a list of item tables, or one record such as tests{}'s result as " ++
-        "one row). A field no item has raises with the valid ones. Debug loop: locate " ++
+        "one row). The fields can be string arguments: pick(r, \"a\", \"b\", max?). A " ++
+        "\"a.b\" field that an item does not have is a nested path (item.a.b). " ++
+        "A field no item has raises with the valid ones. Debug loop: locate " ++
         "evidence (grep{}, query{}, read{}), state a hypothesis, make the smallest " ++
         "fix, check{} and tests{}, then review git{}." },
     .{ "contract", "contract(name:string) -> {name, kind:\"tool\"|\"helper\", args={source, strict?, " ++

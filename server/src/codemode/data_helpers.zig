@@ -1,6 +1,6 @@
-//! Data helpers of codemode scripts: filter, map, flat_map, pick, count, uniq, group_by, sort_by,
-//! keys and split. Each one is a pure built-in that makes a new value and never changes its
-//! input, so a script shapes rows for a TOON table without a loop of its own.
+//! Data helpers of codemode scripts: filter, map, flat_map, count, uniq, group_by, sort_by, keys
+//! and split. Each one is a pure built-in that makes a new value and never changes its input, so
+//! a script shapes rows for a TOON table without a loop of its own.
 //!
 //! Shared rules:
 //! - A nil list (or nil text) is an empty input: the result is `{}` or 0, so a pipeline of helpers
@@ -13,7 +13,7 @@
 //!   `{k = v, ...}` matches a table item when each `item[k]` is raw-equal to `v`.
 //! - A tool result (a text-like table with no item 1) in the place of a list gives its `rows`,
 //!   `items` or `lines` list, so `filter(query{...}, ...)` needs no `.rows`. `keys` does not do
-//!   this.
+//!   this, and `count` with a string counts in the text of the result (see `lib_count`).
 //! - An argument error starts with the call form of the helper.
 //! - A list of more than `ITEMS_MAX` items is an error, on input and on output.
 const std = @import("std");
@@ -38,17 +38,17 @@ pub const Error = value.Error;
 pub const ITEMS_MAX: i64 = 262144;
 /// The most matches `count` counts in a text.
 pub const MATCHES_MAX: i64 = 1048576;
-/// The most keys of a match pattern or of a key list of `pick`.
+/// The most keys of a match pattern.
 pub const KEYS_MAX: u32 = 256;
 
 pub const HELPER_NAMES = [_][]const u8{
-    "filter", "map",      "flat_map", "pick", "count",
-    "uniq",   "group_by", "sort_by",  "keys", "split",
+    "filter",   "map",     "flat_map", "count", "uniq",
+    "group_by", "sort_by", "keys",     "split",
 };
 
 const BUILTINS = [_]value.Builtin{
-    lib_filter, lib_map,      lib_flat_map, lib_pick, lib_count,
-    lib_uniq,   lib_group_by, lib_sort_by,  lib_keys, lib_split,
+    lib_filter,   lib_map,     lib_flat_map, lib_count, lib_uniq,
+    lib_group_by, lib_sort_by, lib_keys,     lib_split,
 };
 
 comptime {
@@ -70,7 +70,6 @@ const Helper = enum {
     filter,
     map,
     flat_map,
-    pick,
     count,
     uniq,
     group_by,
@@ -83,8 +82,7 @@ const Helper = enum {
             .filter => "filter(list, {k=v}|\"key\"|fn)",
             .map => "map(list, \"key\"|fn)",
             .flat_map => "flat_map(list, \"key\"|fn)",
-            .pick => "pick(rows|tbl, {\"k1\", \"k2\"} | \"k1\", \"k2\", ...)",
-            .count => "count(list, {k=v}|\"key\"|fn?) | count(str, pat)",
+            .count => "count(list, {k=v}|\"key\"|fn?) | count(str|result, pat)",
             .uniq => "uniq(list, \"key\"|fn?)",
             .group_by => "group_by(list, \"key\"|fn)",
             .sort_by => "sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?)",
@@ -393,105 +391,6 @@ fn lib_flat_map(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     return ret_out(ev, out);
 }
 
-// ---- pick
-
-fn too_many_keys(ev: *Eval, n: usize) Error {
-    @branchHint(.cold);
-    const msg = try ev.arena.print("pick: {d} keys, over the {d} one call takes", .{
-        n, KEYS_MAX,
-    });
-    return eval.throw_at_caller(ev, msg);
-}
-
-/// The string keys that follow the first argument: `pick(rows, "a", "b")`.
-fn key_varargs(ev: *Eval, args: []const Value) Error![]const Value {
-    if (args.len < 2) return usage_error(ev, args, 1, .pick, "a key list or a string key");
-    const keys = args[1..];
-    if (keys.len > KEYS_MAX) return too_many_keys(ev, keys.len);
-    for (keys, 1..) |key, i| {
-        if (key.kind == .string) continue;
-        const want = if (i == 1) "a key list or a string key" else "a string key";
-        return usage_error(ev, args, i, .pick, want);
-    }
-    return keys;
-}
-
-/// The string keys of the key list argument i, in the run arena.
-fn key_list_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error![]const Value {
-    const t = try lib.check_table(ev, args, i, name);
-    const n = try table_meta.tlen(ev, t);
-    if (n < 0) return negative_length(ev, i, .pick);
-    if (n > KEYS_MAX) return too_many_keys(ev, @intCast(n));
-    const keys = try ev.arena.alloc(Value, @intCast(n));
-    for (keys, 1..) |*key, k| {
-        key.* = try table_meta.tget(ev, t, @intCast(k));
-        if (key.kind != .string) {
-            const msg = try ev.arena.print(
-                "{s}: key {d} of the key list is a {s}; the keys are strings",
-                .{ name, k, value.type_name(key.*) },
-            );
-            return eval.throw_at_caller(ev, msg);
-        }
-    }
-    return keys;
-}
-
-/// A new object with the fields of item that keys names and item has.
-fn project(ev: *Eval, item: Value, keys: []const Value) Error!Value {
-    assert(item.kind == .table);
-    const t = try value.new_table(&ev.o, ev.arena, 0, .object);
-    for (keys) |key| {
-        const v = try eval.index_value(ev, item, key, null);
-        if (v.kind != .nil) try value.raw_set(&ev.o, ev.arena, t, key, v);
-    }
-    return value.table_value(t);
-}
-
-/// True when a key names a list field of a tool result: such a pick reads the result itself.
-fn names_result_field(ev: *const Eval, keys: []const Value) bool {
-    for (keys) |key| {
-        assert(key.kind == .string);
-        if (std.meta.stringToEnum(ResultField, value.as_str(&ev.o, key)) != null) return true;
-    }
-    return false;
-}
-
-/// pick(rows_or_object, {"k1", "k2"}) or pick(rows_or_object, "k1", "k2"): the rows (or the one
-/// object) with only the named fields. The first argument is a list of rows when it has an item
-/// 1, is a list result (of a helper or of JSON) or is a tool result with a rows, items or lines
-/// list that no key names; else it is one object. A row that is not a table is left out.
-fn lib_pick(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
-    _ = f;
-    const name = "pick";
-    try eval.check_stop(ev, 0);
-    const source = arg(args, 0);
-    switch (source.kind) {
-        .nil, .table => {},
-        else => return usage_error(ev, args, 0, .pick, "a table"),
-    }
-    const keys = if (arg(args, 1).kind == .table)
-        try key_list_arg(ev, args, 1, name)
-    else
-        try key_varargs(ev, args);
-    var out = try new_out(ev);
-    if (source.kind == .nil) return ret_out(ev, out);
-    var rows = source.u.t;
-    if (!names_result_field(ev, keys)) rows = try unwrap_result(ev, rows);
-    const first = try table_meta.tget(ev, rows, 1);
-    const is_list = rows != source.u.t or
-        ev.o.tables.items(.meta)[@backingInt(rows)] == .array;
-    if (first.kind == .nil and !is_list) return lib.ret1(ev, try project(ev, source, keys));
-    const n = try table_meta.tlen(ev, rows);
-    if (n > ITEMS_MAX) return too_many(ev, name, n);
-    var i: i64 = 1;
-    while (i <= n) : (i += 1) {
-        try eval.tick(ev, 0);
-        const item = try table_meta.tget(ev, rows, i);
-        if (item.kind == .table) try push(ev, &out, name, try project(ev, item, keys));
-    }
-    return ret_out(ev, out);
-}
-
 // ---- count
 
 fn too_many_matches(ev: *Eval) Error {
@@ -580,13 +479,16 @@ fn count_table(ev: *Eval, args: []const Value, t: TableId) Error!i64 {
 
 /// count(text, pattern): the matches of a Lua pattern. count(t): `#t`, or the entries of a table
 /// with no item 1. count(list, pred): the items filter(list, pred) keeps. count(nil): 0. A tool
-/// result with a rows, items or lines list is that list; any other text-like table is its text.
+/// result (a text-like table) with a string is its text: the string is a pattern, never a field
+/// of its rows. With no string it is its rows, items or lines list, or its text with no such
+/// list.
 fn lib_count(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     try eval.check_stop(ev, 0);
     var target = arg(args, 0);
     if (target.kind == .table) {
-        const list = try unwrap_result(ev, target.u.t);
-        target = if (list != target.u.t)
+        const result = target.u.t;
+        const list = if (arg(args, 1).kind == .string) result else try unwrap_result(ev, result);
+        target = if (list != result)
             value.table_value(list)
         else
             try string_pattern.as_text(ev, target);
@@ -879,14 +781,10 @@ test "data helpers: the tool call pipeline gives a TOON table" {
         \\print(map(calls, function(c, i)
         \\  return {n = i, tool = c.name, lines = count(c.code, "\n") + 1}
         \\end))
-        \\print(pick(calls, {"name", "type", "absent"}))
     ,
         \\[2]{lines,n,tool}:
         \\  3,1,codemode
         \\  1,2,read
-        \\[2]{name,type}:
-        \\  codemode,toolCall
-        \\  read,toolCall
         \\
     );
 }
@@ -916,26 +814,37 @@ test "data helpers: filter, map and flat_map" {
     );
 }
 
-test "data helpers: pick and count" {
+test "data helpers: count" {
     try expect_output(
-        \\local one = pick({a = 1, b = 2, c = 3}, {"a", "c", "z"})
-        \\print(one.a, one.b, one.c, count(one))
-        \\local rows = pick({{a = 1, b = 2}, 7, {b = 3}}, {"a"})
-        \\print(#rows, rows[1].a, rows[1].b, count(rows[2]))
-        \\print(#pick(filter({}, {a = 1}), {"a"}))
         \\print(count("a\nb\nc", "\n"), count("aXbXXc", "X"), count("a1b22c333", "%d+"))
         \\print(count("abc", ""), count("", "x"), count("a.b.c", "%."))
         \\local list = {{ok = true}, {ok = false}, {ok = true}, 4}
         \\print(count(list), count({x = 1, y = 2}), count({}), count(nil))
         \\print(count(list, {ok = true}), count(list, function(v, i) return i > 1 end))
     ,
-        \\1 nil 3 2
-        \\2 1 nil 0
-        \\0
         \\2 3 3
         \\4 0 2
         \\4 2 0 0
         \\2 3
+        \\
+    );
+}
+
+test "data helpers: count takes a string as a pattern of a tool result's text" {
+    try expect_output(
+        \\local r = result({rows = {{error = "x", path = "a"}, {path = "b"}, {error = "y"}},
+        \\  text = "a: error x\nb: ok\nc: error y, error z"})
+        \\print(count(r), count(r, {path = "a"}), count(r, function(row) return row.error end))
+        \\print(count(r, "error"), count(r, "%a: "), count(r, "absent"))
+        \\print(count(r.rows, "error"), count(r.rows, "path"), count(r.rows, "absent"))
+        \\local file = result({content = "TODO a\nx TODO\n", lines = "1-2",
+        \\  text = "1\tTODO a\n2\tx TODO"})
+        \\print(count(file, "TODO"), count(file, "\n"), count(result({lines = {"a", "b"}})))
+    ,
+        \\3 1 2
+        \\3 3 0
+        \\2 2 0
+        \\2 1 2
         \\
     );
 }
@@ -996,11 +905,11 @@ test "data helpers: sort_by, keys and split" {
 
 test "data helpers: nil inputs give empty results" {
     try expect_output(
-        \\print(#filter(nil, {}), #map(nil, "k"), #flat_map(nil, "k"), #pick(nil, {"k"}))
+        \\print(#filter(nil, {}), #map(nil, "k"), #flat_map(nil, "k"))
         \\print(count(nil), #uniq(nil), count(group_by(nil, "k")), #sort_by(nil, "k"))
         \\print(#keys(nil), #split(nil), #keys({}), #sort_by({}))
     ,
-        \\0 0 0 0
+        \\0 0 0
         \\0 0 0 0
         \\0 0 0 0
         \\
@@ -1015,16 +924,13 @@ test "data helpers: a tool result in the place of a list gives its rows, items o
         \\  count(r, {ext = "md"}))
         \\print(#uniq(r, "ext"), #group_by(r, "ext").zig, sort_by(r, "n")[1].path,
         \\  #flat_map(r, "path"))
-        \\print(pick(r, {"path"})[2].path, pick(r, "rows").rows ~= nil, #pick(r, "path", "n"))
         \\print(#filter(result({items = {1, 2}}), function() return true end),
-        \\  #map(result({lines = {"x"}}), function(v) return v end),
-        \\  #pick(result({rows = {}}), "path"))
+        \\  #map(result({lines = {"x"}}), function(v) return v end))
         \\print(table.concat(keys(r), ","))
     ,
         \\1 a,b 2 1
         \\2 1 b 2
-        \\b true 2
-        \\2 1 0
+        \\2 1
         \\rows,total
         \\
     );
@@ -1044,19 +950,6 @@ test "data helpers: sort_by takes asc, desc or a boolean as its order" {
             "argument 3 is string, not \"asc\", \"desc\" or a boolean\n" ++
             "false [string \"codemode\"]:6: sort_by(list, key|fn?, \"asc\"|\"desc\"|bool?): " ++
             "argument 3 is number, not \"asc\", \"desc\" or a boolean\n",
-    );
-}
-
-test "data helpers: pick takes its keys as a list or as arguments" {
-    try expect_output(
-        \\local rows = {{path = "a", lines = 3, x = 1}}
-        \\local a, b = pick(rows, {"path", "lines"}), pick(rows, "path", "lines")
-        \\print(a[1].path, a[1].lines, a[1].x, b[1].path, b[1].lines, b[1].x)
-        \\print(pick({path = "a", x = 1}, "path").path, pick({path = "a", x = 1}, "path").x)
-    ,
-        \\a 3 nil a 3 nil
-        \\a nil
-        \\
     );
 }
 
@@ -1082,8 +975,7 @@ test "data helpers: a dotted key is a path, and a string key is a truthy test" {
 
 test "data helpers: argument errors" {
     const prefix = "false [string \"codemode\"]:1: ";
-    const pick_usage = "pick(rows|tbl, {\"k1\", \"k2\"} | \"k1\", \"k2\", ...): ";
-    const count_usage = "count(list, {k=v}|\"key\"|fn?) | count(str, pat): ";
+    const count_usage = "count(list, {k=v}|\"key\"|fn?) | count(str|result, pat): ";
     const cases = [_]struct { script: []const u8, message: []const u8 }{
         .{
             .script = "print(pcall(filter, 'x', {}))",
@@ -1105,33 +997,16 @@ test "data helpers: argument errors" {
                 "argument 1 has a negative length",
         },
         .{
-            .script = "print(pcall(pick, {}, " ++
-                "setmetatable({}, {__len = function() return -1 end})))",
-            .message = pick_usage ++ "argument 2 has a negative length",
-        },
-        .{
-            .script = "print(pcall(pick, {}, 5))",
-            .message = pick_usage ++ "argument 2 is number, not a key list or a string key",
-        },
-        .{
-            .script = "print(pcall(pick, {}))",
-            .message = pick_usage ++ "argument 2 is no value, not a key list or a string key",
-        },
-        .{
-            .script = "print(pcall(pick, {}, 'k', 5))",
-            .message = pick_usage ++ "argument 3 is number, not a string key",
-        },
-        .{
-            .script = "print(pcall(pick, {}, {1}))",
-            .message = "pick: key 1 of the key list is a number; the keys are strings",
-        },
-        .{
             .script = "print(pcall(count, 'abc'))",
             .message = count_usage ++ "argument 2 is no value, not a string pattern",
         },
         .{
             .script = "print(pcall(count, 5))",
             .message = count_usage ++ "argument 1 is number, not a string or a table",
+        },
+        .{
+            .script = "print(pcall(count, result({text = 'abc'})))",
+            .message = count_usage ++ "argument 2 is no value, not a string pattern",
         },
         .{
             .script = "print(pcall(count, 'abc', '%'))",
@@ -1169,14 +1044,8 @@ test "data helpers: a list with __len and __index is read through its metatable"
         \\  __len = function() return 3 end,
         \\  __index = function(t, i) return i * 10 end})
         \\print(table.concat(sort_by(list, nil, true), ","))
-        \\local names = setmetatable({}, {
-        \\  __len = function() return 1 end,
-        \\  __index = function() return "a" end})
-        \\local one = pick({a = 1, b = 2}, names)
-        \\print(one.a, one.b)
     ,
         \\30,20,10
-        \\1 nil
         \\
     );
 }
