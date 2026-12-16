@@ -148,11 +148,18 @@ pub fn transcript(
         refusal(arena, "transcript", err);
 }
 
+const HelperKind = enum { db, query, transcript };
+
 pub fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error!Result {
+    const kind = std.meta.stringToEnum(HelperKind, helper) orelse .db;
     const why = switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        error.BadArguments => "bad arguments; give query{db=..., sql=\"SELECT ...\"} or " ++
-            "query{db=..., schema=true}",
+        error.BadArguments => switch (kind) {
+            .transcript => "bad arguments; give transcript{id?, last?, grep?, role?, tool?, " ++
+                "from?, limit?, project?:string} (project is a project name or id, not a boolean)",
+            .db, .query => "bad arguments; give query{db=..., sql=\"SELECT ...\"} or " ++
+                "query{db=..., schema=true}",
+        },
         error.UnregisteredFile => "not a readable SQLite file; query{db=...} reads " ++
             "db=\"project\", \"planner\", \"ymir\", \"session\", a session or run id, or a .db " ++
             "file in this checkout",
@@ -5211,6 +5218,44 @@ test "db read: registered paths via tilde/worktree, schema_only avoids TooBig, s
         try testing.expect(std.mem.find(u8, res.text, "queue") != null);
         try testing.expect(std.mem.find(u8, res.text, "usage_ledger") != null);
     }
+}
+
+test "db read: transcript bad arguments names transcript form instead of query db" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = "",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const res = try transcript(
+        place,
+        testing.io,
+        arena,
+        "{\"project\":true,\"tool\":\"codemode\",\"limit\":10}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(res.failed);
+    try testing.expect(
+        std.mem.startsWith(u8, res.text, "transcript: bad arguments; give transcript{"),
+    );
+    try testing.expect(std.mem.find(u8, res.text, "project?:string") != null);
+    try testing.expect(std.mem.find(u8, res.text, "query{db=") == null);
+
+    const db_res = try refusal(arena, "db", error.BadArguments);
+    try testing.expect(db_res.failed);
+    try testing.expect(std.mem.find(u8, db_res.text, "query{db=..., sql=") != null);
 }
 
 test {
