@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const vt = @import("ghostty-vt");
+const vt = @import("vt");
 const ymir_client = @import("ymir_client");
 
 const App = @import("app.zig");

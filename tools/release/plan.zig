@@ -188,8 +188,6 @@ pub const Licence = struct {
 };
 
 const SERVER: Binaries = .{ .server = true };
-const TERMINAL: Binaries = .{ .server = true, .tui = true };
-
 pub const LICENSES = [_]Licence{
     .{ .name = "tree-sitter", .package = "tree_sitter", .file = "LICENSE", .into = SERVER },
     .{
@@ -292,48 +290,6 @@ pub const LICENSES = [_]Licence{
     .{ .name = "stb_image", .repo = "server/vendor/stb/LICENSE", .into = SERVER },
     // macOS links the system library instead; the amalgamation goes into the other targets.
     .{ .name = "SQLite", .package = "sqlite", .public_domain = true, .into = SERVER },
-    // ghostty-vt: the TUI's terminal and the script library's pty.spawn in the server, not on
-    // Windows. `covers`: Ghostty's own package folders, under the same licence.
-    .{
-        .name = "ghostty",
-        .package = "ghostty",
-        .file = "LICENSE",
-        .into = TERMINAL,
-        .windows = .{},
-        .covers = &.{"ghostty/wuffs"},
-    },
-    .{
-        .name = "uucode",
-        .package = "ghostty/uucode",
-        .file = "LICENSE.md",
-        .into = TERMINAL,
-        .windows = .{},
-    },
-    // uucode's LICENSE.md names these two files, which its package does not hold: the copies are
-    // the files of the uucode repository at the commit Ghostty pins.
-    .{
-        .name = "uucode-unicode",
-        .package = "ghostty/uucode",
-        .repo = "licenses/uucode-LICENSE_unicode",
-        .into = TERMINAL,
-        .windows = .{},
-    },
-    .{
-        .name = "uucode-hoehrmann",
-        .package = "ghostty/uucode",
-        .repo = "licenses/uucode-LICENSE_Bjoern_Hoehrmann",
-        .into = TERMINAL,
-        .windows = .{},
-    },
-    // The image decoders of ghostty-vt's Kitty graphics: MIT or Apache-2.0; ymir takes MIT.
-    .{
-        .name = "wuffs",
-        .package = "ghostty/wuffs/wuffs",
-        .file = "LICENSE-MIT",
-        .into = TERMINAL,
-        .windows = .{},
-    },
-    // fff, the file search library beside ymir-server: MIT. The npm package of each system holds
     // only the library and package.json ("license": "MIT"); the copy is the fff repository's
     // LICENSE.
     .{
@@ -354,36 +310,10 @@ pub const LICENSES = [_]Licence{
 /// fails on any other.
 pub const NOT_LINKED = [_]struct { []const u8, []const []const u8 }{
     .{
-        "a tool of the build: the C header translation",
-        &.{ "ghostty/translate_c", "ghostty/aro", "ghostty/wuffs/translate_c" },
+        "legacy Zig GUI dependencies, not shipped in server/TUI releases",
+        &.{ "clay", "sdl", "stb", "font_sans", "font_mono" },
     },
-    .{ "the test images of Ghostty's wuffs package", &.{"ghostty/wuffs/pixels"} },
-    .{
-        "the SIMD code, which ymir turns off (-Dsimd=false)",
-        &.{ "ghostty/highway", "ghostty/simdutf" },
-    },
-    .{ "ghostty-vt is built without Oniguruma", &.{"ghostty/oniguruma"} },
-    .{ "the Ghostty application, not the ghostty-vt module", &.{
-        "ghostty/libxev",            "ghostty/vaxis",
-        "ghostty/zigimg",            "ghostty/z2d",
-        "ghostty/zig_objc",          "ghostty/zig_js",
-        "ghostty/zig_wayland",       "ghostty/zf",
-        "ghostty/zf_vaxis",          "ghostty/zf_vaxis_zigimg",
-        "ghostty/zf_vaxis_uucode",   "ghostty/gobject",
-        "ghostty/dcimgui",           "ghostty/fontconfig",
-        "ghostty/freetype",          "ghostty/gtk4_layer_shell",
-        "ghostty/harfbuzz",          "ghostty/libintl",
-        "ghostty/libpng",            "ghostty/macos",
-        "ghostty/opengl",            "ghostty/sentry",
-        "ghostty/zlib",              "ghostty/glslang",
-        "ghostty/spirv_cross",       "ghostty/wayland",
-        "ghostty/wayland_protocols", "ghostty/plasma_wayland_protocols",
-        "ghostty/jetbrains_mono",    "ghostty/nerd_fonts_symbols_only",
-        "ghostty/apple_sdk",         "ghostty/android_ndk",
-        "ghostty/iterm2_themes",
-    } },
 };
-
 pub const Dependency = enum { not_linked, linked, unknown };
 
 /// Whether a dependency ("ghostty/uucode") goes into a binary: a package of LICENSES (or one
@@ -538,13 +468,12 @@ test "release plan: the macOS folder has the binaries, fff and the server and TU
     var names: std.ArrayList([]const u8) = .empty;
     for (list) |file| try names.append(arena, file.dest);
     const all = try std.mem.join(arena, "\n", names.items);
-    // The server and TUI terminal licences ship; SQLite has no file.
+    // The server licences ship; SQLite has no file.
     try testing.expect(std.mem.find(u8, all, "licenses/SDL") == null);
     try testing.expect(std.mem.find(u8, all, "licenses/zig-LICENSE") == null);
     try testing.expect(std.mem.find(u8, all, "SQLite") == null);
-    try testing.expect(std.mem.find(u8, all, "licenses/ghostty-LICENSE\n") != null);
     try testing.expect(std.mem.find(u8, all, "licenses/tree-sitter-lua-LICENSE.md\n") != null);
-    try testing.expect(std.mem.endsWith(u8, all, "licenses/wuffs-LICENSE"));
+    try testing.expect(std.mem.endsWith(u8, all, "licenses/stb_image-LICENSE"));
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:
@@ -600,11 +529,11 @@ test "release plan: Windows ships the server and fff, and no TUI or terminal lic
 // no reference test: build tool moved from tools/release.lua; proof:
 // .ymir/local/runs/yw_c98b5339d2124914/dry-lua.txt and dry-zig.txt
 test "release plan: each dependency is linked, not linked or unknown" {
-    try testing.expectEqual(Dependency.linked, dependency_kind("ghostty/uucode"));
-    try testing.expectEqual(Dependency.linked, dependency_kind("ghostty/wuffs"));
+    try testing.expectEqual(Dependency.linked, dependency_kind("tree_sitter"));
+    try testing.expectEqual(Dependency.linked, dependency_kind("grammar_zig"));
     try testing.expectEqual(Dependency.linked, dependency_kind("fff_win32_x64"));
-    try testing.expectEqual(Dependency.not_linked, dependency_kind("ghostty/oniguruma"));
-    try testing.expectEqual(Dependency.unknown, dependency_kind("ghostty/unknown"));
+    try testing.expectEqual(Dependency.not_linked, dependency_kind("sdl"));
+    try testing.expectEqual(Dependency.unknown, dependency_kind("unknown_pkg"));
 }
 
 // no reference test: build tool moved from tools/release.lua; proof:

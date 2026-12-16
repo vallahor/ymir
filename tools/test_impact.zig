@@ -135,6 +135,7 @@ fn binary_root(path: []const u8) Root {
         .{ "shared/pty.zig", .server },
         .{ "shared/safe_root.zig", .tools },
         .{ "shared/Version.zig", .tools },
+        .{ "shared/vt/root.zig", .tui },
     });
     if (exact.get(path)) |root| return root;
     for ([_]struct { []const u8, Root }{

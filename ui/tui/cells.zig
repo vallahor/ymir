@@ -4,7 +4,7 @@
 //! buffer; cells compare links by URL.
 
 const std = @import("std");
-const vt = @import("ghostty-vt");
+const vt = @import("vt");
 const assert = std.debug.assert;
 
 pub const COLS_MAX: u16 = 1024;

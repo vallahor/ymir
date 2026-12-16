@@ -10,7 +10,7 @@ const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.pty);
 
 pub const supported = builtin.os.tag != .windows;
-const vt = if (supported) @import("ghostty-vt") else struct {};
+const vt = if (supported) @import("vt") else struct {};
 
 /// The largest terminal a script can ask for.
 pub const COLUMNS_MAX: u16 = 1000;

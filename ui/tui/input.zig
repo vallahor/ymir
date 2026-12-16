@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const vt = @import("ghostty-vt");
+const vt = @import("vt");
 const ev = @import("event.zig");
 
 /// A lone ESC, or ESC and one byte that can start a sequence, waits this long for more bytes;
@@ -308,7 +308,7 @@ pub const Parser = struct {
     }
 
     fn dispatch_csi(p: *Parser, gpa: std.mem.Allocator, c: vt.CSI, now_ms: i64, events: *ev.EventList) Error!void {
-        if (c.params.len > CSI_PARAMS_MAX) return;
+        if (c.params.len > CSI_PARAMS_MAX or c.params_sep != 0) return;
         const intermediates = c.intermediates;
         if (intermediates.len == 0) return p.csi_key(gpa, c.final, c.params, events);
         if (intermediates.len == 1 and intermediates[0] == '<') {

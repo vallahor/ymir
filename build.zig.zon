@@ -8,6 +8,7 @@
         .sqlite = .{
             .url = "https://sqlite.org/2025/sqlite-amalgamation-3510000.zip",
             .hash = "N-V-__8AALNYqgDpBBECZ3Jn_VpVGjX4xX7uTSZg00tYjmy3",
+            .lazy = true,
         },
         .grammar_odin = .{
             .url = "https://github.com/tree-sitter-grammars/tree-sitter-odin/archive/d2ca8efb4487e156a60d5bd6db2598b872629403.tar.gz",
@@ -110,6 +111,7 @@
         .clay = .{
             .url = "https://github.com/nicbarker/clay/archive/e6cc36941ab2af5d81107617039d6f527a1c660b.tar.gz",
             .hash = "N-V-__8AAJD1dwCrm4WaLcFFKlMrXQwYNnAXSMjKC_4L1L9O",
+            .lazy = true,
         },
         .sdl = .{
             .url = "https://github.com/castholm/SDL/archive/ce475292f172d506468218f939ef607d9be5e083.tar.gz",
@@ -130,10 +132,6 @@
             .url = "https://github.com/adobe-fonts/source-code-pro/releases/download/2.042R-u%2F1.062R-i%2F1.026R-vf/TTF-source-code-pro-2.042R-u_1.062R-i.zip",
             .hash = "N-V-__8AALzGJwBGhuMVOb_oFwRfAFlD6eIbcwnZoMTJYwig",
             .lazy = true,
-        },
-        .ghostty = .{
-            .url = "https://github.com/ghostty-org/ghostty/archive/9ad3c422222e45b32c5f9ab9f4cd32e0e3694ef7.tar.gz",
-            .hash = "ghostty-1.4.1-dev-5UdBC2vBpgXvZ05x6pQfdiNSPXc7PotWnCbzePkAUH80",
         },
         // fff 0.11.0, the file finder library that ymir-server loads from beside its binary: one
         // npm package per target (build.zig fff_library). Only the default install fetches one.

@@ -182,6 +182,11 @@ pub fn build(b: *std.Build) void {
         );
         module.addImport("ymir_plugin_h", plugin_header);
     }
+    const vt = b.addModule("vt", .{
+        .root_source_file = b.path("shared/vt/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const pty = b.addModule("pty", .{
         .root_source_file = b.path("shared/pty.zig"),
         .target = target,
@@ -189,15 +194,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     if (target.result.os.tag != .windows) {
-        const ghostty = b.dependency("ghostty", .{
-            .target = target,
-            .optimize = optimize,
-            .simd = false,
-        });
-        pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+        pty.addImport("vt", vt);
     }
     for (modules) |module| module.addImport("pty", pty);
-    // The product version scheme: one parser for build.zig, the server and the clients.
     const version_module = b.addModule("ymir_version", .{
         .root_source_file = b.path("shared/Version.zig"),
         .target = target,
@@ -1063,10 +1062,7 @@ const SharedUi = struct {
     client: *std.Build.Module,
     client_test: *std.Build.Module,
     oneshot: *std.Build.Module,
-    ymui: *std.Build.Module,
-    ymui_test: *std.Build.Module,
-    clay_license: std.Build.LazyPath,
-    ghostty: *std.Build.Dependency,
+    vt: *std.Build.Module,
 };
 
 const SERVER_LINT_PATHS = [_][]const u8{ "server", "shared", "tools", "build.zig" };
@@ -1221,44 +1217,18 @@ fn add_ui(b: *std.Build, opt: UiOptions) void {
         .root_module = client_test,
     })).step);
     add_client_check(opt, &b.addTest(.{ .root_module = client }).step);
-
-    // Clay + ymui stay free of SDL and GPU code so both TUI and GUI can depend on them.
-    const clay_source = b.dependency("clay", .{});
-    const clay_lib = build_clay_library(b, clay_source, opt.target);
-    const ymui = b.addModule("ymui", .{
-        .root_source_file = b.path("ui/ymui/root.zig"),
+    const vt = b.createModule(.{
+        .root_source_file = b.path("shared/vt/root.zig"),
         .target = opt.target,
         .optimize = opt.optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "ymir_client", .module = client }},
-    });
-    const ymui_test = b.createModule(.{
-        .root_source_file = b.path("ui/ymui/root.zig"),
-        .target = opt.target,
-        .optimize = opt.optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "ymir_client", .module = client_test }},
-    });
-    ymui.linkLibrary(clay_lib);
-    ymui_test.linkLibrary(clay_lib);
-
-    // Ghostty VT core (used by TUI terminal model and GUI wuffs image decoder).
-    const ghostty = b.dependency("ghostty", .{
-        .target = opt.target,
-        .optimize = opt.optimize,
-        .simd = false,
     });
 
     const shared_ui: SharedUi = .{
         .client = client,
         .client_test = client_test,
         .oneshot = oneshot,
-        .ymui = ymui,
-        .ymui_test = ymui_test,
-        .clay_license = clay_source.path("LICENSE.md"),
-        .ghostty = ghostty,
+        .vt = vt,
     };
-
     const tui_step = add_tui(b, opt, shared_ui, ui_test);
     const gui_step = add_gui(b, opt, shared_ui);
     if (opt.ui_mode.has_tui() and opt.target.result.os.tag != .windows) {
@@ -1295,7 +1265,7 @@ fn add_tui(
         .optimize = opt.optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "ghostty-vt", .module = shared_ui.ghostty.module("ghostty-vt") },
+            .{ .name = "vt", .module = shared_ui.vt },
             .{ .name = "ymir_client", .module = shared_ui.client },
         },
     });
@@ -1305,7 +1275,7 @@ fn add_tui(
         .optimize = opt.optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "ghostty-vt", .module = shared_ui.ghostty.module("ghostty-vt") },
+            .{ .name = "vt", .module = shared_ui.vt },
             .{ .name = "ymir_client", .module = shared_ui.client_test },
         },
     });
@@ -1346,39 +1316,15 @@ fn add_tui(
     tui.addOptions("test_options", no_fixture_options);
     tui_test.addOptions("test_options", fixture_options);
     tui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
-    // The licences of the code that goes into the binary: Ghostty (MIT) and the Unicode data
-    // library it builds its tables from (MIT and Unicode-3.0).
-    tui_step.dependOn(&b.addInstallFile(
-        shared_ui.ghostty.path("LICENSE"),
-        "share/licenses/ymir/ghostty-LICENSE",
-    ).step);
-    const uucode = shared_ui.ghostty.builder.dependency("uucode", .{});
-    tui_step.dependOn(&b.addInstallFile(
-        uucode.path("LICENSE.md"),
-        "share/licenses/ymir/uucode-LICENSE.md",
-    ).step);
-    // The two files uucode's LICENSE.md names, which its package does not hold: copies in
-    // licenses/.
-    for ([_][]const u8{ "uucode-LICENSE_unicode", "uucode-LICENSE_Bjoern_Hoehrmann" }) |name| {
-        const source = b.path(b.fmt("licenses/{s}", .{name}));
-        const licence = b.addInstallFile(source, b.fmt("share/licenses/ymir/{s}", .{name}));
-        tui_step.dependOn(&licence.step);
-    }
-    // The image decoders of ghostty-vt's Kitty graphics: MIT or Apache-2.0; ymir takes MIT.
-    if (shared_ui.ghostty.builder.lazyDependency("wuffs", .{})) |ghostty_wuffs| {
-        if (ghostty_wuffs.builder.lazyDependency("wuffs", .{})) |wuffs| {
-            const installed = "share/licenses/ymir/wuffs-LICENSE-MIT";
-            const licence = b.addInstallFile(wuffs.path("LICENSE-MIT"), installed);
-            tui_step.dependOn(&licence.step);
-        }
-    }
     b.getInstallStep().dependOn(tui_step);
     const run_tui = add_run_installed(b, "run ymir", exe);
     run_tui.step.dependOn(tui_step);
     run_tui.step.dependOn(&opt.install_server.step);
     if (opt.fff_install) |fff| run_tui.step.dependOn(fff);
     run_tui_step.dependOn(&run_tui.step);
-
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = shared_ui.vt,
+    })).step);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = tui_test,
     })).step);
@@ -1387,6 +1333,7 @@ fn add_tui(
         &b.addExecutable(.{ .name = "ymir", .root_module = exe.root_module }).step,
     );
     add_client_check(opt, &b.addTest(.{ .root_module = tui }).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = shared_ui.vt }).step);
     return tui_step;
 }
 
@@ -1435,9 +1382,27 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         return gui_step;
     }
     const shared_ui = maybe_shared.?;
+    const clay_source = b.lazyDependency("clay", .{}) orelse return gui_step;
+    const clay_lib = build_clay_library(b, clay_source, opt.target);
+    const clay_license = clay_source.path("LICENSE.md");
+    const ymui = b.addModule("ymui", .{
+        .root_source_file = b.path("ui/ymui/root.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "ymir_client", .module = shared_ui.client }},
+    });
+    const ymui_test = b.createModule(.{
+        .root_source_file = b.path("ui/ymui/root.zig"),
+        .target = opt.target,
+        .optimize = opt.optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "ymir_client", .module = shared_ui.client_test }},
+    });
+    ymui.linkLibrary(clay_lib);
+    ymui_test.linkLibrary(clay_lib);
 
     opt.test_step.dependOn(gui_test);
-
     // UI lint tool (kit ownership and old UI call count)
     const lint_module = b.createModule(.{
         .root_source_file = b.path("tools/ui_lint.zig"),
@@ -1461,9 +1426,9 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
     gui_test.dependOn(&lint_tests.step);
 
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
-        .root_module = shared_ui.ymui,
+        .root_module = ymui,
     })).step);
-    add_client_check(opt, &b.addTest(.{ .root_module = shared_ui.ymui }).step);
+    add_client_check(opt, &b.addTest(.{ .root_module = ymui }).step);
 
     const native_subscription = b.createModule(.{
         .root_source_file = b.path("shared/native_subscription.zig"),
@@ -1477,7 +1442,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
-            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_client", .module = shared_ui.client },
             .{ .name = "native_subscription", .module = native_subscription },
             .{ .name = "stb_png", .module = stb_png.module },
@@ -1489,7 +1454,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
-            .{ .name = "ymui", .module = shared_ui.ymui_test },
+            .{ .name = "ymui", .module = ymui_test },
             .{ .name = "ymir_client", .module = shared_ui.client_test },
             .{ .name = "native_subscription", .module = native_subscription },
             .{ .name = "stb_png", .module = stb_png.module },
@@ -1505,7 +1470,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
-            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_app", .module = app },
             .{ .name = "ymir_client", .module = shared_ui.client },
         },
@@ -1543,7 +1508,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         opt.optimize,
         opt.state_db,
         opt.state_paths,
-        shared_ui.ymui,
+        ymui,
         app,
     );
     const state_store_test = settings_store(
@@ -1552,7 +1517,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         opt.optimize,
         opt.state_db,
         opt.state_paths,
-        shared_ui.ymui_test,
+        ymui_test,
         app_test,
     );
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
@@ -1606,7 +1571,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .optimize = opt.optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymui", .module = ymui },
             .{ .name = "sdl", .module = sdl },
             .{ .name = "stb_truetype", .module = stb_header.createModule() },
             .{ .name = "fonts", .module = fonts },
@@ -1631,14 +1596,11 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         }
     }
     gui.linkLibrary(rasterizer);
-
-    const wuffs = shared_ui.ghostty.builder.lazyDependency("wuffs", .{
-        .target = opt.target,
-        .optimize = opt.optimize,
-    }) orelse return gui_step;
-    const wuffs_c = wuffs.module("wuffs").import_table.get("wuffs_c") orelse return gui_step;
-    gui.addImport("wuffs_c", wuffs_c);
-
+    if (opt.ui_mode.has_gui()) {
+        const gui_unsupported = b.addFail("ymir-gui (legacy Zig GUI) is being replaced by gui/ (Rust Rune)");
+        gui_step.dependOn(&gui_unsupported.step);
+        return gui_step;
+    }
     gui_test.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = gui,
     })).step);
@@ -1661,7 +1623,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .{ .name = "gui", .module = gui },
             .{ .name = "state_store", .module = state_store },
             .{ .name = "pty", .module = opt.pty },
-            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_app", .module = app },
             .{ .name = "ymir_client", .module = shared_ui.client },
             .{ .name = "oneshot", .module = shared_ui.oneshot },
@@ -1685,7 +1647,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .optimize = opt.optimize,
         .imports = &.{
             .{ .name = "gui", .module = gui },
-            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_app", .module = app },
             .{ .name = "qa_audit", .module = qa_audit },
         },
@@ -1723,7 +1685,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .optimize = opt.optimize,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "ymui", .module = shared_ui.ymui_test },
+                .{ .name = "ymui", .module = ymui_test },
                 .{ .name = "ymir_app", .module = app_test },
                 .{ .name = "ymir_client", .module = shared_ui.client_test },
                 .{ .name = "state_db", .module = opt.state_db },
@@ -1825,7 +1787,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .target = opt.target,
         .optimize = opt.optimize,
         .imports = &.{
-            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymui", .module = ymui },
             .{ .name = "gui", .module = gui },
         },
     });
@@ -1854,7 +1816,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
             .main_options = main_options,
             .strip = opt.strip,
             .sdl = sdl_windows,
-        }, sdl_host, stb, shared_ui.clay_license);
+        }, sdl_host, stb, clay_license);
         b.getInstallStep().dependOn(gui_step);
         return gui_step;
     }
@@ -1866,7 +1828,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .strip = opt.strip,
         .imports = &.{
             .{ .name = "gui", .module = gui },
-            .{ .name = "ymui", .module = shared_ui.ymui },
+            .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_app", .module = app },
             .{ .name = "ymir_client", .module = shared_ui.client },
             .{ .name = "ymir_server", .module = opt.server },
@@ -1975,7 +1937,7 @@ fn add_gui(b: *std.Build, opt: UiOptions, maybe_shared: ?SharedUi) *std.Build.St
         .main_options = main_options,
         .strip = opt.strip,
         .sdl = sdl_host,
-    }, sdl_host, stb, shared_ui.clay_license);
+    }, sdl_host, stb, clay_license);
     b.getInstallStep().dependOn(gui_step);
     add_macos_app(b, opt, exe);
     const idle = b.addRunArtifact(b.addExecutable(.{
@@ -2469,12 +2431,12 @@ fn gate_module(b: *std.Build, name: []const u8) *std.Build.Module {
             .link_libc = true,
         });
         if (b.graph.host.result.os.tag != .windows) {
-            const ghostty = b.dependency("ghostty", .{
+            const vt = b.createModule(.{
+                .root_source_file = b.path("shared/vt/root.zig"),
                 .target = b.graph.host,
                 .optimize = .Debug,
-                .simd = false,
             });
-            pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+            pty.addImport("vt", vt);
         }
         module.addImport("pty", pty);
     }

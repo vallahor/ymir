@@ -3,7 +3,7 @@
 //! compares its grid (codepoints, width, style, link per cell) with the back buffer.
 
 const std = @import("std");
-const vt = @import("ghostty-vt");
+const vt = @import("vt");
 const cells = @import("cells.zig");
 const diff = @import("diff.zig");
 
