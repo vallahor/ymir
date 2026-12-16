@@ -1132,7 +1132,7 @@ pub fn done_call(text: []const u8) []const u8 {
 }
 
 /// True when `text` is a single balanced Lua call expression `name{...}` or `name(...)`
-/// (with optional dotted segments like `git.status{}`) and no trailing tokens or newlines.
+/// (with optional dotted segments like `subagent.status{}`) and no trailing tokens or newlines.
 pub fn is_lua_call(text: []const u8) bool {
     if (text.len == 0) return false;
     var name_end: usize = 0;

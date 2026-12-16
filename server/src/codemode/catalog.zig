@@ -215,7 +215,7 @@ pub const Result = struct {
     /// A script's result: a call with an effect ended without failure or refusal (the loop
     /// brake's state change).
     state_changed: bool = false,
-    /// A script ran a mutating native helper (e.g. git.<verb>) without a nested catalog record.
+    /// A script ran a mutating native helper (e.g. git{args}) without a nested catalog record.
     unrecorded_effect: bool = false,
     /// Tree print before the script's first shell/MCP/git-write call, for guide baseline check.
     tree_before: ?@import("../agent/tree_print.zig").Print = null,

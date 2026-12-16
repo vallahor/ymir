@@ -412,7 +412,51 @@ const Walk = struct {
                 return walk.note(walk.class_of(first));
             }
         }
+        if (callee.kind == .global and callee.a == 0 and
+            std.meta.stringToEnum(Helper, ast.name_text(callee.name)) == .git)
+        {
+            if (try walk.git_class(args)) |class| return walk.note(class);
+        }
         walk.note(walk.class_of(callee));
+    }
+
+    /// The effect of `git{"commit", ...}` or `git{args={...}}`: the class of its literal argv,
+    /// a write when an item is no literal string. null: the report form (`git{staged=true}`).
+    fn git_class(walk: *Walk, args: []const u32) Allocator.Error!?Effect {
+        const ast = walk.ast;
+        if (args.len == 0) return null;
+        const table = ast.full(args[0]);
+        if (table.kind != .table) return null;
+        const keys = ast.span_ids(table.list2);
+        var items: std.ArrayList(u32) = .empty;
+        var named: ?u32 = null;
+        for (ast.span_ids(table.list), 0..) |item, index| {
+            const key = if (index < keys.len) keys[index] else 0;
+            if (key == 0) {
+                try items.append(walk.arena, item);
+                continue;
+            }
+            const key_node = ast.full(key);
+            if (key_node.kind != .string) continue;
+            if (std.mem.eql(u8, ast.str_text(@intCast(key_node.v)), "args")) named = item;
+        }
+        if (items.items.len == 0) {
+            const list = ast.full(named orelse return null);
+            if (list.kind != .table) return .write;
+            try items.appendSlice(walk.arena, ast.span_ids(list.list));
+        }
+        if (items.items.len > git_ops.ARGS_MAX) return .read;
+        const argv = try walk.arena.alloc([]const u8, items.items.len);
+        for (argv, items.items) |*slot, item| {
+            const node = ast.full(item);
+            if (node.kind != .string) return .write;
+            slot.* = ast.str_text(@intCast(node.v));
+        }
+        return switch (try git_ops.classify_args(walk.arena, argv)) {
+            .ok => |class| if (class.might_mutate() or class.is_network()) .write else .read,
+            // The call raises this text and runs no git.
+            .err => .read,
+        };
     }
 
     /// A script function among the arguments runs in the call, with the other arguments.
@@ -441,11 +485,6 @@ const Walk = struct {
                 const table = ast.full(callee.a);
                 if (table.kind != .global or table.a != 0) return .write;
                 const library = ast.name_text(table.name);
-                if (std.mem.eql(u8, library, "git")) {
-                    const key = ast.str_text(@intCast(callee.v));
-                    const verb = std.meta.stringToEnum(git_ops.Verb, key) orelse return .write;
-                    return if (verb.might_mutate()) .write else .read;
-                }
                 if (walk.global_fn[table.name] != 0) return .write;
                 return if (PURE_LIBRARIES.has(library)) .none else .write;
             },

@@ -23,12 +23,11 @@ const GREP_LIMIT = 5000;
 
 const Tool = enum { read, grep, git_state, code_outline, search_index };
 const Helper = enum { git };
-const GitVerb = enum { status, diff, log, show };
+const ArgvKey = enum { args };
 const Global = enum { text, _ENV };
 const Target = union(enum) {
     native: Tool,
     helper: Helper,
-    git_verb: GitVerb,
     transparent,
     effectful,
     barrier,
@@ -222,21 +221,6 @@ const Scan = struct {
                 else => .barrier,
             };
         }
-        if (node.kind == .index) {
-            const recv = unwrapped(ast, node.a);
-            const key = unwrapped(ast, node.b);
-            if (recv.kind == .global and recv.a == 0 and key.kind == .string) {
-                const recv_name = ast.name_text(recv.name);
-                if (std.meta.stringToEnum(Helper, recv_name) == .git and
-                    !scan.shadowed.contains(.git))
-                {
-                    const verb_name = ast.str_text(@intCast(key.v));
-                    if (std.meta.stringToEnum(GitVerb, verb_name)) |verb| {
-                        return .{ .git_verb = verb };
-                    }
-                }
-            }
-        }
         return .barrier;
     }
 
@@ -255,12 +239,16 @@ const Scan = struct {
             return;
         }
         const args = ast.span_ids(node.list);
+        if (binding == .helper and args.len > 0 and runs_git(ast, args[0])) {
+            scan.stopped = true;
+            return;
+        }
         const project = switch (binding) {
             .native => |tool| switch (tool) {
                 .code_outline, .search_index => false,
                 else => args.len <= 2,
             },
-            .helper, .git_verb => args.len <= 1,
+            .helper => args.len <= 1,
             else => false,
         };
         var literal = project;
@@ -286,13 +274,12 @@ const Scan = struct {
         const projected = switch (binding) {
             .native => |tool| Projection{ .tool = tool, .value = values[0] },
             .helper => |helper| try helper_args(arena, helper, values[0]) orelse return,
-            .git_verb => |verb| try git_verb_args(arena, verb, values[0]) orelse return,
             else => unreachable,
         };
         const tool = projected.tool;
         const entry = if (catalog) |host| switch (binding) {
             .native => direct orelse return,
-            .helper, .git_verb => host.find(@tagName(tool)) orelse return,
+            .helper => host.find(@tagName(tool)) orelse return,
             else => unreachable,
         } else null;
         if (entry) |info| {
@@ -377,72 +364,21 @@ fn helper_args(arena: Allocator, helper: Helper, input: Value) Allocator.Error!?
     };
     return .{ .tool = tool, .value = .{ .object = out } };
 }
-
-fn git_verb_args(arena: Allocator, verb: GitVerb, input: Value) Allocator.Error!?Projection {
-    var out: Object = .empty;
-    if (truth(input)) {
-        if (input != .object) return null;
-        out = input.object;
-        if (!out.contains("dir")) {
-            if (out.fetchSwapRemove("cwd")) |cwd| try out.put(arena, "dir", cwd.value);
-        }
+/// True when the argument of `git(...)` has a list item or an `args` key, or is no table
+/// constructor: the call can run git, and a read after it waits for it.
+fn runs_git(ast: *const Ast, id: u32) bool {
+    const table = ast.full(id);
+    if (table.kind != .table) return true;
+    const keys = ast.span_ids(table.list2);
+    for (0..ast.span_ids(table.list).len) |index| {
+        const key = if (index < keys.len) keys[index] else 0;
+        if (key == 0) return true;
+        const key_node = ast.full(key);
+        if (key_node.kind != .string) return true;
+        const name = ast.str_text(@intCast(key_node.v));
+        if (std.meta.stringToEnum(ArgvKey, name) == .args) return true;
     }
-    switch (verb) {
-        .status => {
-            for (out.keys()) |key| {
-                const f = std.meta.stringToEnum(GitField, key) orelse return null;
-                switch (f) {
-                    .dir, .paths => {},
-                    else => return null,
-                }
-            }
-        },
-        .diff => {
-            if (!out.contains("hunks") and !out.contains("names")) {
-                try out.put(arena, "hunks", .{ .bool = true });
-            }
-            for (out.keys()) |key| {
-                const f = std.meta.stringToEnum(GitField, key) orelse return null;
-                switch (f) {
-                    .dir, .base, .rev, .range, .paths, .names, .hunks, .staged, .context => {},
-                    else => return null,
-                }
-            }
-        },
-        .log => {
-            if (!out.contains("log")) {
-                if (out.fetchSwapRemove("limit")) |lim| {
-                    try out.put(arena, "log", lim.value);
-                } else {
-                    try out.put(arena, "log", .{ .integer = 10 });
-                }
-            }
-            for (out.keys()) |key| {
-                const f = std.meta.stringToEnum(GitField, key) orelse return null;
-                switch (f) {
-                    .dir, .rev, .range, .paths, .log => {},
-                    else => return null,
-                }
-            }
-        },
-        .show => {
-            const show = get(out, "show");
-            if (show == .string and std.mem.findScalar(u8, show.string, ':') == null and
-                !out.contains("rev"))
-            {
-                _ = out.swapRemove("show");
-                try out.put(arena, "rev", show);
-            }
-            for (out.keys()) |key| {
-                const f = std.meta.stringToEnum(GitField, key) orelse return null;
-                switch (f) {
-                    .dir, .rev, .show, .paths, .files, .symbols => {},
-                    else => return null,
-                }
-            }
-        },
-    }
-    return .{ .tool = .git_state, .value = .{ .object = out } };
+    return false;
 }
 fn get(args: Object, key: []const u8) Value {
     return args.get(key) orelse .null;

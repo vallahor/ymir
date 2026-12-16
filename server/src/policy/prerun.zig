@@ -126,22 +126,15 @@ pub fn literal_calls_from(
         if (callee.normalize_run_args) {
             args_json = try normalize_run_args_json(arena, args_json);
         }
-        if (callee.injected_git_verb) |verb| {
-            var parsed = std.json.parseFromSliceLeaky(
-                std.json.Value,
-                arena,
-                args_json,
-                .{},
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-            if (parsed != .object) continue;
-            try parsed.object.put(arena, "verb", .{ .string = verb.name() });
-            args_json = try std.json.Stringify.valueAlloc(arena, parsed, .{});
+        var name = callee.name;
+        if (callee.git_call) {
+            if (try git_op_args(arena, args_json)) |op_args| {
+                name = "git_op";
+                args_json = op_args;
+            }
         }
         try out.append(arena, .{
-            .name = callee.name,
+            .name = name,
             .native = callee.native,
             .args = args_json,
             .line = node.line,
@@ -149,6 +142,21 @@ pub fn literal_calls_from(
         });
     }
     return out.items;
+}
+
+/// The `git_op` arguments of a literal `git{...}` call that runs git: `git{"commit", ...}`
+/// (a list) and `git{args={...}}`. null: the report form (`git{staged=true}`).
+fn git_op_args(arena: std.mem.Allocator, args_json: []const u8) Error!?[]const u8 {
+    if (std.mem.startsWith(u8, args_json, "[")) {
+        return try std.mem.concat(arena, u8, &.{ "{\"args\":", args_json, "}" });
+    }
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    if (parsed != .object or !parsed.object.contains("args")) return null;
+    return args_json;
 }
 
 pub const Callee = struct {
@@ -161,8 +169,8 @@ pub const Callee = struct {
     injected_action: ?WorkflowVerb = null,
     /// `agent.<verb>`: the action the helper sends in its arguments.
     injected_agent_action: ?subagent_module.AgentAction = null,
-    /// `git.<verb>`: the typed git verb sent to `git_op` policy check.
-    injected_git_verb: ?git_ops.Verb = null,
+    /// The global `git`: a list or an `args` key makes the call a `git_op`.
+    git_call: bool = false,
     /// Emit `{}` when arguments are non-literal so destructive defaults fail closed.
     fail_closed_args: bool = false,
 };
@@ -188,7 +196,7 @@ const BareTool = enum {
     }
 };
 
-/// `subagent.<start-verb>`, `agent.<verb>`, `workflow.<verb>`, `git.<verb>`, `pr.<verb>`,
+/// `subagent.<start-verb>`, `agent.<verb>`, `workflow.<verb>`, `pr.<verb>`,
 /// `issue.<verb>`, a bare native tool (`read`, `run`, ...), or a global helper `NAME`.
 pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     const node = ast.full(id);
@@ -203,7 +211,11 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                     .normalize_run_args = bare_tool == .run,
                 };
             }
-            return .{ .name = global_name, .native = false };
+            return .{
+                .name = global_name,
+                .native = false,
+                .git_call = std.meta.stringToEnum(TableKind, global_name) == .git,
+            };
         },
         .index => {
             if (node.v == 0) return null;
@@ -260,15 +272,8 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
                     .injected_action = std.meta.stringToEnum(WorkflowVerb, field) orelse
                         return null,
                 },
-                .git => blk: {
-                    const verb = std.meta.stringToEnum(git_ops.Verb, field) orelse return null;
-                    break :blk .{
-                        .name = "git_op",
-                        .native = false,
-                        .injected_git_verb = verb,
-                        .fail_closed_args = verb.might_mutate(),
-                    };
-                },
+                // The global `git` takes the command line; it has no verbs.
+                .git => return null,
             };
         },
         else => return null,
@@ -1405,7 +1410,7 @@ test "policy_prerun: Lua local shadowing skips bare globals" {
     try testing.expectEqual(@as(usize, 0), calls.len);
 }
 
-test "policy_prerun: git.<verb> denies blocked mutations before the script runs" {
+test "policy_prerun: a git command line denies blocked mutations before the script runs" {
     var policy = try Policy.load(
         testing.allocator,
         &.{"{\"rules\":[{\"deny\":\"git commit\"},{\"deny\":\"git push.*\"}]}"},
@@ -1417,8 +1422,8 @@ test "policy_prerun: git.<verb> denies blocked mutations before the script runs"
     parser.init(testing.allocator);
     defer parser.deinit();
     const source =
-        \\git.commit{message="blocked"}
-        \\git.push{remote="origin", mode="force_with_lease"}
+        \\git{"commit", "-m", "blocked"}
+        \\git{args={"push", "--force-with-lease", "origin"}}
     ;
     try testing.expect(try parser.parse(source, .{}));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

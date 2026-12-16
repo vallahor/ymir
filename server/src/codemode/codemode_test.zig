@@ -5078,6 +5078,24 @@ test "codemode mcp_call_budget_ms: wait returns slice_limited, clamps bash, nati
         try testing.expect(std.mem.find(u8, args, "\"timeout\":5") != null);
     }
 
+    // A command that the clamped timeout ended names the call budget and the background form.
+    for ([_]bool{ true, false }) |within_budget| {
+        var r: Run = .init();
+        defer r.deinit();
+        r.fake.completion = "{\"exit\":124,\"killed\":\"timeout\"}";
+        var o = r.opts();
+        o.io = testing.io;
+        const guard = codemode.CallBudgetGuard.enter(if (within_budget) 5_500 else 0);
+        defer guard.exit();
+        try r.go("local b = run{command='make all', timeout=600, expect='any'}; return b.text", o);
+        errdefer std.debug.print("clamp hint: {s}\n", .{r.result.text});
+        try testing.expect(!r.result.failed);
+        const hint = "[call budget] the time left in this tool call was less than the " ++
+            "command's timeout, and ended it.\nNext step: run{cmd=..., background=true}, " ++
+            "then wait_for{job=...} in a later call.";
+        try testing.expectEqual(within_budget, std.mem.find(u8, r.result.text, hint) != null);
+    }
+
     // (d) Native mode (mcp_call_budget_ms == 0) is untouched: timeout returns nil, text
     // and bash timeout is not clamped.
     {
@@ -10154,7 +10172,8 @@ test "codemode report: silent-script auto-echo emits last call text cleanly" {
     try testing.expect(bounded.text.len > 0 and bounded.text.len <= 4096);
     try testing.expect(std.unicode.utf8ValidateSlice(bounded.text));
 
-    // 5. Coordination termination/mail tool (done{}) suppresses auto-echo.
+    // 5. After msg{} the text of the read before it is not echoed: the output is the receipt
+    // of the bare msg{} call only.
     var r: Run = .init();
     defer r.deinit();
     const FakeCoord = struct {
@@ -10174,7 +10193,7 @@ test "codemode report: silent-script auto-echo emits last call text cleanly" {
     o.coordination = .{ .context = &dummy, .call = FakeCoord.call };
     try r.go("read{path='a.txt'}\nmsg{text='hi'}", o);
     try testing.expect(!r.result.failed);
-    try testing.expectEqualStrings("(no output)", r.result.text);
+    try testing.expectEqualStrings("done ok", r.result.text);
 }
 test "codemode read dedup and edit map: explicit <=250-line range bypasses elision" {
     const io = testing.io;
@@ -11364,21 +11383,21 @@ test "codemode run: wait{job=...} forwards to run{job=..., wait=...}" {
     try expect_has(custom.last_args, "\"wait\":2");
 }
 
-test "codemode prefetch: recognizes git.<verb>{} member calls and exposes ASYNC_PENDING_BYTES" {
+test "codemode prefetch: a git report is a site and a git command line ends the scan" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     try testing.expectEqual(@as(usize, 4 * 1024 * 1024), codemode.ASYNC_PENDING_BYTES);
-    try testing.expect(codemode.may_have_prefetch_reads("git.status{}\ngit.diff{}"));
+    try testing.expect(codemode.may_have_prefetch_reads("git{}"));
+    try testing.expect(!codemode.may_have_prefetch_reads("git.status()"));
 
     const src =
-        \\local s = git.status{}
-        \\local d = git.diff{staged=true}
-        \\local l = git.log{limit=5}
-        \\local sh = git.show{rev="HEAD"}
-        \\git.commit{message="nope"}
+        \\local s = git{}
+        \\local d = git{staged=true, hunks=true}
+        \\git{"commit", "-m", "nope"}
+        \\local l = git{log=5}
     ;
     var parser: @import("../lua/parser.zig") = undefined;
     parser.init(gpa);
@@ -11386,14 +11405,12 @@ test "codemode prefetch: recognizes git.<verb>{} member calls and exposes ASYNC_
     try testing.expect(try parser.parse(src, .{ .preserve_expressions = true }));
 
     const sites = try @import("prefetch.zig").sites(arena, &parser.ast, null);
-    try testing.expectEqual(@as(usize, 4), sites.len);
+    try testing.expectEqual(@as(usize, 2), sites.len);
     for (sites) |site| {
         try testing.expectEqualStrings("git_state", @tagName(site.tool));
     }
     try testing.expectEqualStrings("{}", sites[0].args);
     try expect_has(sites[1].args, "\"staged\":true");
-    try expect_has(sites[2].args, "\"log\":5");
-    try expect_has(sites[3].args, "\"rev\":\"HEAD\"");
 }
 
 test "codemode read: batch paths accepts single lines={a,b} range and exposes items" {
@@ -12582,7 +12599,6 @@ test "codemode: disabled capability projection blocks globals and hides help top
         \\    want = "write" .. pfx .. "write)",
         \\  },
         \\  { fn_ = function() return git{} end, want = "git" .. pfx .. "git)" },
-        \\  { fn_ = function() return git.status{} end, want = "git" .. pfx .. "git)" },
         \\  {
         \\    fn_ = function() return subagent.code{task="x"} end,
         \\    want = "subagent" .. pfx .. "subagent)",
@@ -12851,4 +12867,86 @@ test "codemode: run accepts string-list cmd and grep supports body with patterns
     errdefer std.debug.print("arr_cmd: {s}\n", .{arr_cmd.text});
     try testing.expect(!arr_cmd.is_error);
     try expect_has(arr_cmd.text, "array-cmd-ok");
+}
+
+test "codemode: a plan result has id, a field no result has is an error, wait{runs} is refused" {
+    const PlanCoord = struct {
+        last_args: []u8 = &.{},
+
+        fn call(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            _: helpers_module.Helper,
+            args_json: []const u8,
+            _: *const std.atomic.Value(bool),
+            _: ?i64,
+        ) std.mem.Allocator.Error!Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.last_args.len > 0) testing.allocator.free(self.last_args);
+            self.last_args = try testing.allocator.dupe(u8, args_json);
+            return .{ .text = "plan 7: 2 steps", .details_json = "{\"plan\":7}" };
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.last_args.len > 0) testing.allocator.free(self.last_args);
+        }
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    var coord: PlanCoord = .{};
+    defer coord.deinit();
+    r.fake.tools = &.{};
+    var o = r.opts();
+    o.io = testing.io;
+    o.coordination = .{ .context = &coord, .call = PlanCoord.call };
+    try r.go(
+        \\local pl = plan{title="t", steps={"a", "b"}}
+        \\local ok, err = pcall(function() return pl.output end)
+        \\local wok, werr = pcall(function() return wait{runs={"r1"}} end)
+        \\local sok, sa, sb = pcall(function()
+        \\  return search{query="x", scope="plans", ["in"]="lessons"}
+        \\end)
+        \\local pok, perr = pcall(function() return plan{id=1, plan=2, step=1} end)
+        \\plan{id=pl.id, step=1, state="active"}
+        \\return table.concat({tostring(pl.id), tostring(pl.rows), tostring(pl.qid),
+        \\  tostring(ok), tostring(err), tostring(wok), tostring(werr), tostring(sa),
+        \\  tostring(sb), tostring(pok), tostring(perr)}, "|")
+    , o);
+    errdefer std.debug.print("plan id: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "7|nil|nil|false|");
+    try expect_has(r.result.text, "this result has no field output; its fields: ");
+    try expect_has(r.result.text, "wait: runs= is a field of wait{} in workflow code only.");
+    try expect_has(r.result.text, "search: [\"in\"] and scope are the same field");
+    try expect_has(r.result.text, "plan: id and plan both name the plan");
+    try expect_has(coord.last_args, "\"plan\":7");
+    try testing.expect(std.mem.find(u8, coord.last_args, "\"id\"") == null);
+}
+
+test "codemode: a disabled write or shell capability refuses the io and os effects" {
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.io = testing.io;
+    var caps: codemode.CapabilitySet = .empty;
+    caps.insert(.write);
+    caps.insert(.shell);
+    o.disabled_caps = caps;
+    try r.go(
+        \\local f, why = io.open("a.txt", "w")
+        \\local gone, how = os.remove("a.txt")
+        \\local p, perr = io.popen("echo hi")
+        \\local ran, rerr = os.execute("echo hi")
+        \\return table.concat({tostring(f), tostring(why), tostring(gone), tostring(how),
+        \\  tostring(p), tostring(perr), tostring(ran), tostring(rerr)}, "|")
+    , o);
+    errdefer std.debug.print("caps: {s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    const write_off = "a file write through io or os is disabled by active access policy " ++
+        "(capability: write)";
+    const shell_off = "os.execute and io.popen is disabled by active access policy " ++
+        "(capability: shell)";
+    try expect_has(r.result.text, "nil|a.txt: " ++ write_off ++ "|nil|a.txt: " ++ write_off);
+    try expect_has(r.result.text, "|nil|" ++ shell_off ++ "|nil|" ++ shell_off);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }

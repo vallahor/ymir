@@ -233,7 +233,7 @@ const SingleReturn = enum {
 };
 
 /// Namespaced built-in tables whose verb calls (`<ns>.<verb>{...}`) return a single table.
-const SingleReturnNs = enum { git, subagent, workflow, db, http };
+const SingleReturnNs = enum { subagent, workflow, db, http };
 /// The names that make globals at run time.
 const RuntimeName = enum { _G, _ENV, load };
 /// The re functions whose literal pattern the check compiles, with the index of their flags.
@@ -802,8 +802,8 @@ test "codemode name_check: multi-return unpacking of single-return built-ins" {
     try testing.expect(std.mem.find(u8, r1, "run{} returns 1 table, not multiple values") != null);
     const r2 = (try test_check_source(arena, &parser, "local a, b; a, b = run{cmd='x'}")).?;
     try testing.expect(std.mem.find(u8, r2, "run{} returns 1 table, not multiple values") != null);
-    const r3 = (try test_check_source(arena, &parser, "local a, b = git.status{}")).?;
-    try testing.expect(std.mem.find(u8, r3, "git.status{} returns 1 table") != null);
+    const r3 = (try test_check_source(arena, &parser, "local a, b = subagent.status{}")).?;
+    try testing.expect(std.mem.find(u8, r3, "subagent.status{} returns 1 table") != null);
     const r4 = (try test_check_source(arena, &parser, "local a, b = help('run')")).?;
     try testing.expect(std.mem.find(u8, r4, "help() returns 1 string") != null);
     const r5 = (try test_check_source(arena, &parser, "local a, b = subagent.list{}")).?;

@@ -2894,40 +2894,19 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
     }
 }
 
-test "codemode helpers: subagent and db take the reference forms and refusal texts" {
+test "codemode helpers: subagent takes the reference form and refusal text; db is no global" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
-        "args, limit, schema, project";
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         .{
             .source = "return select(2, pcall(subagent.cancel, {}))",
             .text = "subagent_cancel: id is required; fields: id, force, reason",
             .seen = "",
         },
-        .{
-            .source = "pcall(db, {'SELECT 1', db='ymir'})",
-            .text = "(no output)",
-            .seen = "db {\"name\":\"ymir\",\"sql\":\"SELECT 1\"}",
-        },
-        .{
-            .source = "pcall(db, {q='SELECT 2', params={1}})",
-            .text = "(no output)",
-            .seen = "db {\"args\":[1],\"sql\":\"SELECT 2\"}",
-        },
-        .{
-            .source = "return select(2, pcall(db, true))",
-            .text = "attempt to index a boolean value (local 'a')",
-            .seen = "",
-        },
-        .{
-            .source = "return select(2, pcall(db, 5))",
-            .text = "attempt to index a number value (local 'a')",
-            .seen = "",
-        },
-        .{ .source = "return select(2, pcall(db, false))", .text = db_needs_sql, .seen = "" },
+        // db{} is not a helper: query{db=...} reads a database.
+        .{ .source = "return type(db)", .text = "nil", .seen = "" },
     };
     for (cases) |c| {
         var desk: Desk = .{ .arena = arena };
@@ -4243,7 +4222,7 @@ test "git item A: hunk heads and names use the enclosing definition" {
 
 test "codemode helpers: git rejects invalid fields before bash" {
     const fields = "; fields: base, rev, range, show, from, dir, paths, names, hunks, " ++
-        "staged, log, files, context, blame, audit, symbols, history";
+        "staged, log, files, context, blame, audit, symbols, history, args";
     inline for (.{"git"}) |name| {
         try expect_cases(&.{
             .{
@@ -4299,7 +4278,7 @@ test "codemode helpers: git data reports counts without an upstream" {
 
 test "codemode helpers: git and git_data call the host tool git_state" {
     const fields = "base, rev, range, show, from, dir, paths, names, hunks, staged, log, " ++
-        "files, context, blame, audit, symbols, history";
+        "files, context, blame, audit, symbols, history, args";
     const unknown = "; fields: " ++ fields;
     try expect_cases_with(&GIT_TOOLS, &.{
         // no fields, nil or false: the uncommitted work against HEAD
@@ -4535,7 +4514,8 @@ test "codemode helpers: search, lessons and lesson send normalized receiver argu
         },
         .{
             .source = "return search{query='x', zz=1}.text",
-            .text = "(ignored unknown field zz; fields: query, q, text, in, limit, k, n)\nsent",
+            .text = "(ignored unknown field zz; fields: query, q, text, in, scope, limit, k, n)" ++
+                "\nsent",
             .seen = "search_index {\"query\":\"x\"}",
         },
         .{
@@ -6724,7 +6704,16 @@ test "codemode git: staged=true stat, hunks, paths, and refusal with rev" {
     try testing.expect(std.mem.find(u8, bad_combo.text, "staged cannot be combined") != null);
 }
 
-test "codemode git: typed native read/write verbs, conflicts, validation, and remote sync" {
+const GIT_ARGS_REPO =
+    "git init -q --bare remote.git && " ++
+    "git -C repo init -q -b main && " ++
+    "git -C repo config user.name test && " ++
+    "git -C repo config user.email test@example.org && " ++
+    "git -C repo remote add origin ../remote.git && " ++
+    "printf 'line1\\nline2\\n' > repo/a.txt && " ++
+    "git -C repo add a.txt && git -C repo commit -q -m 'initial commit'";
+
+test "codemode git: git{args} and the short form run git with no shell; git.<name> is gone" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6735,316 +6724,96 @@ test "codemode git: typed native read/write verbs, conflicts, validation, and re
     try tmp.dir.createDirPath(testing.io, "repo");
     try tmp.dir.createDirPath(testing.io, "remote.git");
     const repo = try std.fs.path.join(arena, &.{ base_dir, "repo" });
-    const remote = try std.fs.path.join(arena, &.{ base_dir, "remote.git" });
-
-    const init_cmd = try arena.print(
-        "git init -q --bare remote.git && " ++
-            "git -C repo init -q -b main && " ++
-            "git -C repo config user.name test && " ++
-            "git -C repo config user.email test@example.org && " ++
-            "git -C repo remote add origin '{s}' && " ++
-            "printf 'line1\\nline2\\n' > repo/a.txt && " ++
-            "git -C repo add a.txt && git -C repo commit -q -m 'initial commit'",
-        .{remote},
-    );
-    const init = try private_shell(arena, base_dir, init_cmd);
+    const init = try private_shell(arena, base_dir, GIT_ARGS_REPO);
     try testing.expect(!init.failed);
 
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena, .git_root = repo, .tools = &GIT_TOOLS };
     const opts = try git_options(arena, repo, &stop);
 
-    // 1. Read-only verbs + callable git{} backward compatibility + no git.worktree.
+    // 1. Reads: the short form, args=, dir=, an integer item, expect="any", and the report form.
     const read_script =
-        \\assert(git.worktree == nil, "worktree must not be exposed")
-        \\local legacy = git{}
-        \\assert(legacy:find("main @", 1, true) ~= nil, "callable git{} broken")
-        \\local st = git.status{}
-        \\assert(st.ok and st.clean and st.branch == "main")
-        \\local rp = git.rev_parse{ref="HEAD", short=true, verify=true}
-        \\assert(rp.ok and #rp.sha >= 7 and tostring(rp) == rp.text)
-        \\local tl = git.rev_parse{top_level=true}
-        \\assert(tl.ok and #tl.sha > 0)
-        \\local br = git.branches{}
-        \\assert(br.ok and br.current == "main" and #br.items == 1)
-        \\local lg = git.log{limit=5, files=true}
-        \\assert(lg.ok and #lg.commits == 1 and lg.commits[1].subject == "initial commit")
-        \\local sh = git.show{spec="HEAD:a.txt"}
+        \\assert(git{}:find("main @", 1, true) ~= nil, "the report form")
+        \\local st = git{"status", "--short"}
+        \\assert(st.ok and st.exit == 0 and st.stderr == "")
+        \\local lg = git{args={"log", "--oneline", "-n", 5}}
+        \\assert(lg.ok and lg.text:find("initial commit", 1, true) ~= nil)
+        \\assert(tostring(lg) == lg.text and lg.stdout:find("initial commit", 1, true) ~= nil)
+        \\local sh = git{args={"show", "HEAD:a.txt"}, dir="."}
         \\assert(sh.ok and sh.text:find("line1", 1, true) ~= nil)
-        \\local bl = git.blame{path="a.txt", from=1, to=2}
-        \\assert(bl.ok and #bl.items == 2)
+        \\local miss = git{"rev-parse", "--verify", "-q", "no-such-ref", expect="any"}
+        \\assert(miss.ok == false and miss.exit ~= 0)
         \\return "reads-ok"
     ;
     const read_res = try codemode.run(testing.allocator, arena, fake.catalog(), read_script, opts);
     errdefer std.debug.print("read_res: {s}\n", .{read_res.text});
     try testing.expectEqualStrings("reads-ok", read_res.text);
 
-    // 2. Write verbs: add, diff(staged), commit, tag, branch, switch, mv, rm, restore, reset.
+    // 2. Writes and a push: each is one git command line.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/b.txt", .data = "hello\n" });
     const write_script =
-        \\local a = git.add{paths={"b.txt"}}
-        \\assert(a.ok and a.action == "add")
-        \\local sd = git.diff{staged=true, hunks=true}
-        \\assert(sd.ok and sd.files == 1 and sd.text:find("+hello", 1, true) ~= nil)
-        \\local c = git.commit{message="add b.txt"}
-        \\assert(c.ok and c.sha and c.branch == "main" and c.changed[1] == "b.txt")
-        \\local tc = git.tag{action="create", name="v0.1.0", message="first tag"}
-        \\assert(tc.ok)
-        \\local tlist = git.tags{pattern="v*"}
-        \\assert(tlist.ok and #tlist.items == 1 and tlist.items[1].name == "v0.1.0")
-        \\local td = git.tag{action="delete", name="v0.1.0"}
-        \\assert(td.ok)
-        \\local sw = git.switch{branch="feat", create=true}
-        \\assert(sw.ok and sw.branch == "feat")
-        \\local mv = git.mv{source="b.txt", destination="c.txt"}
-        \\assert(mv.ok)
-        \\local cmv = git.commit{message="rename b to c"}
-        \\assert(cmv.ok)
-        \\local rm = git.rm{paths={"c.txt"}}
-        \\assert(rm.ok)
-        \\local crm = git.commit{message="remove c"}
-        \\assert(crm.ok)
-        \\local rst = git.reset{mode="soft", ref="HEAD~1"}
-        \\assert(rst.ok and rst.action == "reset.soft")
-        \\local unr = git.restore{staged=true, paths={"c.txt"}}
-        \\assert(unr.ok)
-        \\local wr = git.restore{worktree=true, paths={"c.txt"}}
-        \\assert(wr.ok)
-        \\local br_ren = git.branch{action="rename", name="feat", new_name="feat2"}
-        \\assert(br_ren.ok)
-        \\assert(git.switch{branch="main"}.ok)
-        \\local mg = git.merge{ref="feat2", mode="ff_only"}
-        \\assert(mg.ok and mg.action == "merge.ff_only")
-        \\local br_alias = git.branch{action="create", name="feat3"}
-        \\assert(br_alias.ok)
-        \\local mg_alias = git.merge{branch="feat3", mode="ff_only"}
-        \\assert(mg_alias.ok and mg_alias.action == "merge.ff_only")
-        \\assert(git.branch{action="delete", name="feat3"}.ok)
-        \\local br_del = git.branch{action="delete", name="feat2"}
-        \\assert(br_del.ok)
-        \\return "writes-ok"
+        \\assert(git{"add", "b.txt"}.ok)
+        \\assert(git{args={"commit", "-q", "-m", "add b.txt"}}.ok)
+        \\assert(git{"mv", "b.txt", "c.txt"}.ok)
+        \\assert(git{"commit", "-q", "-m", "rename"}.ok)
+        \\assert(git{"rm", "-q", "c.txt"}.ok)
+        \\assert(git{"commit", "-q", "-m", "remove"}.ok)
+        \\local pushed = git{"push", "-q", "origin", "main"}
+        \\assert(pushed.ok, pushed.text)
+        \\return git{"rev-list", "--count", "origin/main"}.text
     ;
-    const write_res = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        write_script,
-        opts,
-    );
+    const write_res =
+        try codemode.run(testing.allocator, arena, fake.catalog(), write_script, opts);
     errdefer std.debug.print("write_res: {s}\n", .{write_res.text});
-    try testing.expectEqualStrings("writes-ok", write_res.text);
+    try testing.expectEqualStrings("4", write_res.text);
 
-    // 3. Stash push/list/show/pop + remote push/fetch/pull.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/a.txt", .data = "line1\nstashed\n" });
-    const stash_remote_script =
-        \\local sp = git.stash{action="push", message="my-wip"}
-        \\assert(sp.ok and sp.action == "stash.push")
-        \\local sl = git.stashes{}
-        \\assert(sl.ok and #sl.items == 1 and sl.items[1].subject:find("my-wip", 1, true) ~= nil)
-        \\local ss = git.stash{action="show", index=0}
-        \\assert(ss.ok and ss.text:find("+stashed", 1, true) ~= nil)
-        \\local pop = git.stash{action="pop", index=0}
-        \\assert(pop.ok)
-        \\assert(git.restore{worktree=true, paths={"a.txt"}}.ok)
-        \\local pu = git.push{remote="origin", refspec="main", set_upstream=true}
-        \\assert(pu.ok and pu.action == "push.normal")
-        \\local fe = git.fetch{remote="origin", prune=true}
-        \\assert(fe.ok)
-        \\local pl = git.pull{remote="origin", branch="main", ff_only=true}
-        \\assert(pl.ok)
-        \\return "stash-remote-ok"
-    ;
-    const sr_res = try codemode.run(
+    // 3. A bare call is the answer of a script that prints nothing.
+    const echo = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        stash_remote_script,
+        "git{'log', '--oneline', '-n', '1'}",
         opts,
     );
-    errdefer std.debug.print("sr_res: {s}\n", .{sr_res.text});
-    try testing.expectEqualStrings("stash-remote-ok", sr_res.text);
+    try testing.expect(!echo.failed);
+    try testing.expect(std.mem.find(u8, echo.text, "remove") != null);
 
-    // 4. Conflict detection & abort for merge, cherry_pick, and rebase.
-    const conflict_setup = try private_shell(
-        arena,
-        repo,
-        "git switch -q -c side && printf 'side-edit\\n' > a.txt && " ++
-            "git commit -q -am 'side edit' && " ++
-            "git switch -q main && printf 'main-edit\\n' > a.txt && git commit -q -am 'main edit'",
-    );
-    try testing.expect(!conflict_setup.failed);
-    const conflict_script =
-        \\local m = git.merge{ref="side", expect="any"}
-        \\assert(not m.ok and m.conflicts and m.conflicts[1] == "a.txt")
-        \\assert(git.merge{mode="abort"}.ok)
-        \\local cp = git.cherry_pick{rev="side", expect="any"}
-        \\assert(not cp.ok and cp.conflicts and cp.conflicts[1] == "a.txt")
-        \\assert(git.cherry_pick{mode="abort"}.ok)
-        \\local rb = git.rebase{onto="side", expect="any"}
-        \\assert(not rb.ok and rb.conflicts and rb.conflicts[1] == "a.txt")
-        \\assert(git.rebase{mode="abort"}.ok)
-        \\return "conflicts-ok"
+    // 4. A wrong shape names the form; pcall(git, ...) takes the error.
+    const shape_script =
+        \\local ok1, e1 = pcall(git, {"status", args={"log"}})
+        \\local ok2, e2 = pcall(git, {args={"status"}, staged=true})
+        \\local ok3, e3 = pcall(git, {args={}})
+        \\assert(not ok1 and tostring(e1):find("args is one list of strings", 1, true), e1)
+        \\assert(not ok2 and tostring(e2):find("unknown field staged with args", 1, true), e2)
+        \\assert(not ok3 and tostring(e3):find("args is empty", 1, true), e3)
+        \\return "shape-ok"
     ;
-    // One vocabulary: abort=true is mode="abort", n is limit, and rev and ref name a commit.
-    const alias_script =
-        \\local m = git.merge{ref="side", expect="any"}
-        \\assert(not m.ok and m.conflicts[1] == "a.txt")
-        \\local ma = git.merge{abort=true}
-        \\assert(ma.ok and ma.action == "merge.abort")
-        \\assert(git.status{}.clean, "the merge is not aborted")
-        \\assert(not git.cherry_pick{ref="side", expect="any"}.ok)
-        \\assert(git.cherry_pick{abort=true}.action == "cherry_pick.abort")
-        \\assert(not git.rebase{onto="side", expect="any"}.ok)
-        \\assert(git.rebase{abort=true}.action == "rebase.abort")
-        \\assert(git.status{}.clean and git.status{}.branch == "main")
-        \\local all = git.log{}
-        \\local one = git.log{n=1}
-        \\assert(#all.commits > 1 and #one.commits == 1 and one.more)
-        \\assert(one.commits[1].subject == "main edit")
-        \\assert(git.log{ref="side", n=1}.commits[1].subject == "side edit")
-        \\local side = git.rev_parse{ref="side"}.sha
-        \\assert(side ~= git.rev_parse{}.sha and git.rev_parse{rev="side"}.sha == side)
-        \\assert(git.show{ref="side", path="a.txt"}.text:find("side-edit", 1, true))
-        \\assert(#git.branches{n=1}.items == 1 and #git.branches{}.items > 1)
-        \\local function err_of(fn, arg)
-        \\  local ok, e = pcall(fn, arg)
-        \\  assert(not ok, "expected error")
-        \\  return tostring(e)
-        \\end
-        \\-- An alias given with its field, a flag that is not true, and an alias of a field
-        \\-- that the verb does not have, stay unknown.
-        \\assert(err_of(git.log, {n=1, limit=2}):find('git.log: unknown field "n"', 1, true))
-        \\assert(err_of(git.merge, {abort=false}):find('unknown field "abort"', 1, true))
-        \\local both = err_of(git.merge, {abort=true, mode="continue"})
-        \\assert(both:find('unknown field "abort"', 1, true))
-        \\assert(err_of(git.status, {n=1}):find('git.status: unknown field "n"', 1, true))
-        \\assert(err_of(git.branch, {rev="side"}):find('unknown field "rev"', 1, true))
-        \\return "aliases-ok"
-    ;
-    // A typo of a field is that field on a call that only reads, and the text names it; an
-    // alias has no text. A key near a field that the call gives too is an error that names the
-    // field. A call that writes does not run on a guess: the error names the field.
-    const typo_script =
-        \\local typo = git.log{lmit=1}
-        \\assert(#typo.commits == 1 and typo.more)
-        \\assert(typo.text == "(took lmit as limit)\n" .. git.log{limit=1}.text, typo.text)
-        \\assert(git.log{n=1}.text == git.log{limit=1}.text)
-        \\local short = git.rev_parse{ref="side", shrt=true}
-        \\local plain = git.rev_parse{ref="side", short=true}
-        \\assert(short.sha == plain.sha and short.text == "(took shrt as short)\n" .. plain.text)
-        \\local two = git.log{lmit=1, fils=true}
-        \\assert(two.text:find("(took ", 1, true) == 1, two.text)
-        \\assert(two.text:find("lmit as limit", 1, true))
-        \\assert(two.text:find("fils as files", 1, true))
-        \\assert(#two.commits == 1 and two.commits[1].files[1] == "a.txt")
-        \\local function err_of(fn, arg)
-        \\  local ok, e = pcall(fn, arg)
-        \\  assert(not ok, "expected error")
-        \\  return tostring(e)
-        \\end
-        \\local log_fields = "valid: dir, base, rev, range, paths, limit, files, " ..
-        \\  "grep, author, since, until, stat, no_merges, first_parent, all, pickaxe, flags"
-        \\local log_next = ").\nNext step: text(git.log{limit=10})"
-        \\local alias = err_of(git.log, {n=1, limit=2})
-        \\assert(alias:find('Error: git.log: unknown field "n" (did you mean limit? it is ' ..
-        \\  "given too; " .. log_fields .. log_next, 1, true), alias)
-        \\local given = err_of(git.log, {lmit=1, limit=2})
-        \\assert(given:find('Error: git.log: unknown field "lmit" (did you mean limit? it is ' ..
-        \\  "given too; " .. log_fields .. log_next, 1, true), given)
-        \\local far = err_of(git.log, {zz=1})
-        \\assert(far:find('Error: git.log: unknown field "zz" (' .. log_fields .. log_next,
-        \\  1, true), far)
-        \\local head = git.rev_parse{}.sha
-        \\local guess = err_of(git.reset, {mod="hard", ref="HEAD~1"})
-        \\assert(guess:find('Error: git.reset: unknown field "mod" (did you mean mode? ' ..
-        \\  'valid: dir, mode, ref, paths, flags).\nNext step: ' ..
-        \\  'text(git.reset{mode="mixed", ref="HEAD~1"})', 1, true), guess)
-        \\assert(git.rev_parse{}.sha == head and git.status{}.clean, "the reset ran")
-        \\assert(git.log{lmit=1}.commits[1].hash == git.log{limit=1}.commits[1].hash)
-        \\-- A branch call that writes: no guess, also for the key that names its action.
-        \\local hybrid = err_of(git.branch, {acton="delete", name="side"})
-        \\assert(hybrid:find('unknown field "acton" (did you mean action? valid: ', 1, true),
-        \\  hybrid)
-        \\assert(git.rev_parse{ref="side"}.ok, "the branch is deleted")
-        \\-- A branch list only reads: the typo is the field.
-        \\local list = git.branch{action="list", lmit=1}
-        \\assert(#list.items == 1 and list.text:find("(took lmit as limit)\n", 1, true) == 1)
-        \\-- An alias is no guess: it stays on a verb that writes.
-        \\assert(git.reset{mode="soft", rev="HEAD"}.ok and git.rev_parse{}.sha == head)
-        \\return "typos-ok"
-    ;
-    const conflict_res = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        conflict_script,
-        opts,
-    );
-    errdefer std.debug.print("conflict_res: {s}\n", .{conflict_res.text});
-    try testing.expectEqualStrings("conflicts-ok", conflict_res.text);
-    const alias_res = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        alias_script,
-        opts,
-    );
-    errdefer std.debug.print("alias_res: {s}\n", .{alias_res.text});
-    try testing.expectEqualStrings("aliases-ok", alias_res.text);
-    const typo_res = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        typo_script,
-        opts,
-    );
-    errdefer std.debug.print("typo_res: {s}\n", .{typo_res.text});
-    try testing.expectEqualStrings("typos-ok", typo_res.text);
+    const shape_res =
+        try codemode.run(testing.allocator, arena, fake.catalog(), shape_script, opts);
+    errdefer std.debug.print("shape_res: {s}\n", .{shape_res.text});
+    try testing.expectEqualStrings("shape-ok", shape_res.text);
 
-    // 5. Validation: unknown enums, unknown fields, flag injection, .git/ path blocking.
-    const invalid_script =
-        \\local function err_of(fn, arg)
-        \\  local ok, e = pcall(fn, arg)
-        \\  assert(not ok, "expected error")
-        \\  return tostring(e)
-        \\end
-        \\assert(err_of(git.reset, {mode="bad"}):find("soft, mixed, hard, merge, keep", 1, true))
-        \\assert(err_of(git.commit, {bogus=1}):find("unknown field", 1, true))
-        \\assert(err_of(git.switch, {branch="--orphan"}):find("cannot start with '-'", 1, true))
-        \\local pe = err_of(git.push, {remote="origin", refspec="+main"})
-        \\assert(pe:find("force_with_lease", 1, true))
-        \\assert(err_of(git.add, {paths={".git/config"}}):find(".git/", 1, true))
-        \\assert(err_of(git.add, {paths={"-A"}}):find("all=true", 1, true))
-        \\return "validation-ok"
-    ;
-    const inv_res = try codemode.run(
+    // 5. git has no verb methods: the check refuses a literal git.<name>{} before the run, and a
+    // read through another name raises with the form. No git runs for either.
+    const literal =
+        try codemode.run(testing.allocator, arena, fake.catalog(), "git.status{}", opts);
+    try testing.expect(literal.failed);
+    try testing.expect(std.mem.find(u8, literal.text, "git{\"status\", ...}") != null);
+    const dynamic = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        invalid_script,
+        "local g = git\n" ++
+            "local ok, err = pcall(function() return g.rev_parse{ref='HEAD'} end)\n" ++
+            "return tostring(ok)..':'..tostring(err)",
         opts,
     );
-    errdefer std.debug.print("inv_res: {s}\n", .{inv_res.text});
-    try testing.expectEqualStrings("validation-ok", inv_res.text);
-
-    // Outcome stop on a failing git.add must surface git's stderr/text alongside the stopped call.
-    const miss_script =
-        \\git.add{paths={"no_such_file.txt"}}
-        \\git.commit{message="should not run"}
-    ;
-    const miss_res = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        miss_script,
-        opts,
-    );
-    try testing.expect(miss_res.failed);
-    try testing.expect(std.mem.find(u8, miss_res.text, "git.add failed (expected ok)") != null);
-    try testing.expect(std.mem.find(u8, miss_res.text, "did not match any files") != null);
+    try testing.expect(std.mem.startsWith(u8, dynamic.text, "false:"));
+    try testing.expect(std.mem.find(u8, dynamic.text, "git.rev_parse does not exist") != null);
+    try testing.expect(std.mem.find(u8, dynamic.text, "git{\"rev-parse\", ...}") != null);
 }
 
-test "codemode git: PolicyGate refusal, effect ordering stop, and signature/contract" {
+test "codemode git: the gate gets the argv of git{args}; a failed write stops the next one" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7061,7 +6830,7 @@ test "codemode git: PolicyGate refusal, effect ordering stop, and signature/cont
     );
     try testing.expect(!init.failed);
 
-    // 1. PolicyGate refusal blocks mutating git_op before git runs.
+    // 1. A gate refusal stops the commit before git runs.
     const DenyCommitGate = struct {
         seen_git_op: bool = false,
         fn check(
@@ -7074,7 +6843,7 @@ test "codemode git: PolicyGate refusal, effect ordering stop, and signature/cont
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (std.mem.eql(u8, tool, "git_op")) {
                 self.seen_git_op = true;
-                if (std.mem.find(u8, args_json, "\"verb\":\"commit\"") != null) {
+                if (std.mem.find(u8, args_json, "\"args\":[\"commit\"") != null) {
                     return .{ .refused = try a.dupe(u8, "Denied by policy: git commit") };
                 }
             }
@@ -7091,59 +6860,54 @@ test "codemode git: PolicyGate refusal, effect ordering stop, and signature/cont
         testing.allocator,
         arena,
         fake.catalog(),
-        "git.commit{message='blocked', allow_empty=true}",
+        "git{args={'commit', '--allow-empty', '-m', 'blocked'}}",
         opts,
     );
     try testing.expect(denied.failed);
     try testing.expect(gate_ctx.seen_git_op);
     try testing.expect(std.mem.find(u8, denied.text, "Denied by policy: git commit") != null);
 
-    // 2. Effect ordering: uninspected failure of git.merge stops later mutating git.commit.
+    // 2. Effect order: a failed merge that the script does not handle stops the next commit.
     opts.gate = null;
     const stopped = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "local m = git.merge{ref='no-such-branch'}\n" ++
-            "git.commit{message='must-not-run', allow_empty=true}\n",
+        "local m = git{'merge', 'no-such-branch'}\n" ++
+            "git{'commit', '--allow-empty', '-m', 'must-not-run'}\n",
         opts,
     );
     try testing.expect(stopped.failed);
-    const verify_log = try codemode.run(
+    const count = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "return tostring(#git.log{limit=5}.commits)",
+        "return git{'rev-list', '--count', 'HEAD'}.text",
         opts,
     );
-    try testing.expectEqualStrings("1", verify_log.text);
+    try testing.expectEqualStrings("1", count.text);
 
-    // With expect="any", the subsequent commit runs cleanly.
+    // With expect="any" the script handles the failure, and the commit runs.
     const continued = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "local m = git.merge{ref='no-such-branch', expect='any'}\n" ++
-            "local c = git.commit{message='did-run', allow_empty=true}\n" ++
+        "local m = git{'merge', 'no-such-branch', expect='any'}\n" ++
+            "local c = git{'commit', '--allow-empty', '-q', '-m', 'did-run'}\n" ++
             "return tostring(m.ok)..':'..tostring(c.ok)",
         opts,
     );
     try testing.expectEqualStrings("false:true", continued.text);
 
-    // 3. signature("git"), contract("git"), signature("git.commit"), contract("git.reset").
+    // 3. signature("git") teaches the argv form and no verb method.
     const sigs = try codemode.run(
         testing.allocator,
         arena,
         fake.catalog(),
-        "local s1 = signature('git')\n" ++
-            "local c1 = contract('git')\n" ++
-            "local s2 = signature('git.commit')\n" ++
-            "local c2 = contract('git.reset')\n" ++
-            "assert(s1:find('staged?:boolean', 1, true))\n" ++
-            "assert(s1:find('git.commit', 1, true))\n" ++
-            "assert(c1.text:find('staged?', 1, true))\n" ++
-            "assert(s2:find('git.commit{', 1, true))\n" ++
-            "assert(c2.text:find('mode?', 1, true))\n" ++
+        "local s = signature('git')\n" ++
+            "assert(s:find('git{args=', 1, true), s)\n" ++
+            "assert(s:find('staged?:boolean', 1, true), s)\n" ++
+            "assert(not s:find('git.', 1, true), s)\n" ++
             "return 'sig-ok'",
         opts,
     );
@@ -7224,224 +6988,6 @@ test "codemode helpers: help, signature and contract for agent keep main bytes w
             "agent returns: unknown (signature(\"agent\") describes it)",
         ctr.text,
     );
-}
-
-test "codemode git: a small diff carries its patch, show spec takes paths, name-status rows" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer owner.deinit();
-    const arena = owner.allocator();
-    const base_dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    try tmp.dir.createDirPath(testing.io, "repo");
-    const repo = try std.fs.path.join(arena, &.{ base_dir, "repo" });
-
-    const init_cmd =
-        "git -C repo init -q -b main && " ++
-        "git -C repo config user.name test && " ++
-        "git -C repo config user.email test@example.org && " ++
-        "printf 'line1\\nline2\\n' > repo/a.txt && printf 'keep\\n' > repo/b.txt && " ++
-        "seq 1 100 > repo/big.txt && seq 1 450 > repo/long.txt && " ++
-        "git -C repo add a.txt b.txt big.txt long.txt && " ++
-        "git -C repo commit -q -m 'initial commit'";
-    const init = try private_shell(arena, base_dir, init_cmd);
-    try testing.expect(!init.failed);
-    try tmp.dir.writeFile(
-        testing.io,
-        .{ .sub_path = "repo/a.txt", .data = "line1\nline2\nextra\n" },
-    );
-
-    var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = repo, .tools = &GIT_TOOLS };
-    const opts = try git_options(arena, repo, &stop);
-
-    const small =
-        \\local d = git.diff{paths={"a.txt"}}
-        \\assert(d.ok and d.files == 1 and d.add == 1, d.text)
-        \\assert(d.text:find("diff: 1 file, +1 -0: a.txt +1 -0", 1, true) == 1, d.text)
-        \\assert(d.text:find("\n+extra", 1, true) ~= nil, "a small diff has its patch: " .. d.text)
-        \\assert(d.text:find("stat only", 1, true) == nil, d.text)
-        \\local ds = git.diff{stat=true}
-        \\assert(ds.text:find("@@ ", 1, true) == nil, "stat=true stays a stat: " .. ds.text)
-        \\local nh = git.diff{paths={"a.txt"}, hunks=false}
-        \\assert(nh.text:find("@@ ", 1, true) == nil, "hunks=false stays a stat: " .. nh.text)
-        \\local ns = git.diff{flags={"--name-status"}}
-        \\assert(ns.text == "M\ta.txt", ns.text)
-        \\assert(ns.items[1].path == "a.txt", "the item path has no status: " .. ns.items[1].path)
-        \\local sh = git.show{spec="HEAD", paths={"b.txt"}}
-        \\assert(sh.ok, sh.text)
-        \\assert(sh.text:find("+keep", 1, true) ~= nil, sh.text)
-        \\assert(sh.text:find("line1", 1, true) == nil, "paths limit the show: " .. sh.text)
-        \\local blob = git.show{spec="HEAD:b.txt", paths={"b.txt"}, expect="any"}
-        \\local refusal = type(blob) == "table" and blob.text or blob
-        \\assert(refusal:find("spec cannot be combined with paths", 1, true) ~= nil, refusal)
-        \\local long = git.show{spec="HEAD:long.txt"}
-        \\local mark = "\n400\n(lines 1-400 of 450; pass from=401 for the next lines)"
-        \\assert(long.text:sub(-#mark) == mark, "a cut show says so: " .. long.text:sub(-80))
-        \\local rest = git.show{spec="HEAD:long.txt", from=401}
-        \\assert(rest.text:sub(1, 4) == "401\n" and rest.text:find("\n450", 1, true), rest.text)
-        \\assert(rest.text:find("(lines ", 1, true) == nil, "no mark at the end: " .. rest.text)
-        \\local st = git.stash{message="wip", expect="any"}
-        \\local why = type(st) == "table" and st.text or st
-        \\assert(why:find("git.stash: message needs action=\"push\"", 1, true) ~= nil, why)
-        \\local stu = git.stash{include_untracked=true, expect="any"}
-        \\local why_u = type(stu) == "table" and stu.text or stu
-        \\assert(why_u:find("git.stash: include_untracked needs action=\"push\"", 1, true), why_u)
-        \\local stp = git.stash{paths={"a.txt"}, expect="any"}
-        \\local why_p = type(stp) == "table" and stp.text or stp
-        \\assert(why_p:find("git.stash: paths needs action=\"push\"", 1, true), why_p)
-        \\return "small-ok"
-    ;
-    const res1 = try codemode.run(testing.allocator, arena, fake.catalog(), small, opts);
-    errdefer std.debug.print("res1: {s}\n", .{res1.text});
-    try testing.expect(!res1.failed);
-    try testing.expectEqualStrings("small-ok", res1.text);
-
-    // Over the line limit: the stat is the answer and it names the way to the patch.
-    const rewrite = try private_shell(arena, base_dir, "seq 101 200 > repo/big.txt");
-    try testing.expect(!rewrite.failed);
-    const large =
-        \\local d = git.diff{paths={"big.txt"}}
-        \\assert(d.ok and d.add == 100 and d.del == 100, d.text)
-        \\assert(d.text:find("(stat only; pass hunks=true for patch)", 1, true) ~= nil, d.text)
-        \\assert(d.text:find("@@ ", 1, true) == nil, d.text)
-        \\return "large-ok"
-    ;
-    const res2 = try codemode.run(testing.allocator, arena, fake.catalog(), large, opts);
-    errdefer std.debug.print("res2: {s}\n", .{res2.text});
-    try testing.expect(!res2.failed);
-    try testing.expectEqualStrings("large-ok", res2.text);
-}
-test "first-try: git verb fields commit no_edit, diff names=true and stat, show stat" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer owner.deinit();
-    const arena = owner.allocator();
-    const base_dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    try tmp.dir.createDirPath(testing.io, "repo");
-    const repo = try std.fs.path.join(arena, &.{ base_dir, "repo" });
-
-    const init_cmd =
-        "git -C repo init -q -b main && " ++
-        "git -C repo config user.name test && " ++
-        "git -C repo config user.email test@example.org && " ++
-        "printf 'line1\\nline2\\n' > repo/a.txt && " ++
-        "git -C repo add a.txt && git -C repo commit -q -m 'initial commit' && " ++
-        "git -C repo checkout -q -b side && " ++
-        "printf 'side1\\nline2\\n' > repo/a.txt && " ++
-        "git -C repo add a.txt && git -C repo commit -q -m 'side change' && " ++
-        "git -C repo checkout -q main && " ++
-        "printf 'main1\\nline2\\n' > repo/a.txt && " ++
-        "git -C repo add a.txt && git -C repo commit -q -m 'main change'";
-    const init = try private_shell(arena, base_dir, init_cmd);
-    try testing.expect(!init.failed);
-
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "repo/a.txt",
-        .data = "main1\nline2\nextra\n",
-    });
-
-    var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = repo, .tools = &GIT_TOOLS };
-    const opts = try git_options(arena, repo, &stop);
-
-    const script =
-        \\-- git.diff{stat=true}
-        \\local ds = git.diff{stat=true}
-        \\assert(ds.ok and ds.files == 1 and ds.add == 1, ds.text)
-        \\assert(ds.text:find("a.txt", 1, true) ~= nil, ds.text)
-        \\-- git.diff{names=true}
-        \\local dn = git.diff{names=true}
-        \\assert(dn.ok and dn.files == 1, dn.text)
-        \\assert(dn.text == "a.txt", "expected name-only 'a.txt', got: " .. dn.text)
-        \\-- git.show{rev="HEAD", stat=true}
-        \\local sh = git.show{rev="HEAD", stat=true}
-        \\assert(sh.ok and sh.text:find("main change", 1, true) ~= nil, sh.text)
-        \\assert(sh.text:find("a.txt", 1, true) ~= nil, sh.text)
-        \\assert(sh.text:find("@@ ", 1, true) == nil, "stat should omit hunks: " .. sh.text)
-        \\-- restore dirty file, create merge conflict, resolve, and commit with no_edit=true
-        \\assert(git.restore{paths={"a.txt"}}.ok)
-        \\local m = git.merge{ref="side", expect="any"}
-        \\assert(not m.ok)
-        \\return "pre-merge-ok"
-    ;
-    const res1 = try codemode.run(testing.allocator, arena, fake.catalog(), script, opts);
-    errdefer std.debug.print("res1: {s}\n", .{res1.text});
-    try testing.expect(!res1.failed);
-    try testing.expectEqualStrings("pre-merge-ok", res1.text);
-
-    // Resolve conflict and finish merge commit with git.commit{no_edit=true}.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/a.txt", .data = "merged\nline2\n" });
-    const commit_script =
-        \\assert(git.add{paths={"a.txt"}}.ok)
-        \\local c = git.commit{no_edit=true}
-        \\assert(c.ok and c.sha and #c.sha >= 7, c.text)
-        \\local lg = git.log{limit=1}
-        \\assert(lg.ok and lg.commits[1].subject:find("Merge", 1, true) ~= nil, lg.text)
-        \\return "commit-no-edit-ok"
-    ;
-    const res2 = try codemode.run(testing.allocator, arena, fake.catalog(), commit_script, opts);
-    errdefer std.debug.print("res2: {s}\n", .{res2.text});
-    try testing.expect(!res2.failed);
-    try testing.expectEqualStrings("commit-no-edit-ok", res2.text);
-}
-
-test "codemode git: lane1 aliases cwd, path, ref, n, ff_only and disk_free dir work end to end" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const base_dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    try tmp.dir.createDirPath(testing.io, "repo");
-    const repo = try std.fs.path.join(arena, &.{ base_dir, "repo" });
-
-    const init_cmd =
-        "git -C repo init -q -b main && " ++
-        "git -C repo config user.name test && " ++
-        "git -C repo config user.email test@example.org && " ++
-        "printf 'base\\n' > repo/a.txt && " ++
-        "git -C repo add a.txt && git -C repo commit -q -m 'init'";
-    const init = try private_shell(arena, base_dir, init_cmd);
-    try testing.expect(!init.failed);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/a.txt", .data = "changed\n" });
-
-    var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = repo, .tools = &GIT_TOOLS };
-    const opts = try git_options(arena, repo, &stop);
-    const script =
-        \\-- git{} aliases: ref and n
-        \\local g1 = git{ref="HEAD"}
-        \\assert(g1:find("init", 1, true) ~= nil, g1)
-        \\local g2 = git{n=1}
-        \\assert(g2:find("init", 1, true) ~= nil, g2)
-        \\-- git.<verb> aliases: cwd->dir, path->paths (single string), ref->source on restore
-        \\local st = git.status{cwd="."}
-        \\assert(st.ok and #st.items == 1)
-        \\local df = git.diff{path="a.txt", stat=true}
-        \\assert(df.ok and df.stdout:find("a.txt", 1, true) ~= nil, df.text)
-        \\local dfp = git.diff{path="a.txt", patch=true}
-        \\assert(dfp.ok and dfp.text:find("+changed", 1, true) ~= nil, dfp.text)
-        \\local dff = git.diff{path="a.txt", full=true}
-        \\assert(dff.ok and dff.text:find("+changed", 1, true) ~= nil, dff.text)
-        \\local rs = git.restore{ref="HEAD", path="a.txt"}
-        \\assert(git.status{}.clean)
-        \\-- git.merge ff_only=true -> mode="ff_only"
-        \\local mg = git.merge{ref="HEAD", ff_only=true}
-        \\assert(mg.ok, mg.text)
-        \\-- disk_free accepts dir= alias and disk accepts path= alias
-        \\local dfree = disk_free{dir="."}
-        \\assert(dfree.free_bytes > 0)
-        \\return "aliases-e2e-ok"
-    ;
-    const res = try codemode.run(testing.allocator, arena, fake.catalog(), script, opts);
-    errdefer std.debug.print("res: {s}\n", .{res.text});
-    try testing.expect(!res.failed);
-    try testing.expectEqualStrings("aliases-e2e-ok", res.text);
 }
 
 test "done: signature and contract document every field, red_green, returns, and 3 examples" {
@@ -7718,261 +7264,4 @@ test "codemode helpers: subagent.cleanup accepts run alias for ids" {
     try testing.expect(!r2.failed);
     try testing.expect(std.mem.find(u8, cap.last_cleanup, "\"ids\":[\"yw_explicit\"]") != null);
     try testing.expect(std.mem.find(u8, cap.last_cleanup, "\"run\"") == null);
-}
-
-test "codemode git: flags engine, PolicyGate normalization, and validation errors" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer owner.deinit();
-    const arena = owner.allocator();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-
-    const init = try private_shell(
-        arena,
-        root,
-        "git init -q -b main && " ++
-            "git config user.name test && git config user.email test@example.org && " ++
-            "printf 'line1\\n' > a.txt && printf 'keep\\n' > b.txt && " ++
-            "git add a.txt b.txt && git commit -q -m init",
-    );
-    try testing.expect(!init.failed);
-
-    var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
-    var opts = try git_options(arena, root, &stop);
-
-    // 1. flags as list and single string on real repo operations.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "c.txt", .data = "new file\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "line1\nline2\n" });
-
-    const flags_script =
-        \\-- flags as list on diff (-p parses hunks identically to hunks=true)
-        \\local dp = git.diff{flags={"-p"}}
-        \\assert(dp.ok and dp.text:find("+line2", 1, true), dp.text)
-        \\-- flags as list on add (-A stages untracked + modified)
-        \\local a1 = git.add{flags={"-A"}}
-        \\assert(a1.ok)
-        \\-- flags as list on diff (--cached + --stat)
-        \\local dcs = git.diff{flags={"--cached", "--stat"}}
-        \\assert(dcs.ok and dcs.text:find("c.txt", 1, true) and dcs.text:find("a.txt", 1, true),
-        \\  dcs.text)
-        \\-- commit so log --name-only sees files
-        \\assert(git.commit{message="add c and edit a"}.ok)
-        \\local lg = git.log{limit=1, flags={"--name-only"}}
-        \\assert(lg.ok and #lg.commits == 1 and lg.commits[1].files and #lg.commits[1].files >= 2)
-        \\-- flags as list on rm (--cached keeps working tree file)
-        \\local rmr = git.rm{paths={"b.txt"}, flags={"--cached"}}
-        \\assert(rmr.ok)
-        \\assert(git.status{}.text:find("b.txt", 1, true))
-        \\-- flags as single string on add (-A re-stages b.txt)
-        \\local a2 = git.add{flags="-A"}
-        \\assert(a2.ok)
-        \\return "flags-ok"
-    ;
-    const flags_res = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        flags_script,
-        opts,
-    );
-    errdefer std.debug.print("flags_res: {s}\n", .{flags_res.text});
-    try testing.expect(!flags_res.failed);
-    try testing.expectEqualStrings("flags-ok", flags_res.text);
-
-    // 2. PolicyGate receives normalized post-flag fields in git_op_gate JSON.
-    const CaptureGate = struct {
-        arena: Allocator,
-        last_json: []const u8 = "",
-        fn check(
-            ctx: *anyopaque,
-            a: Allocator,
-            tool: []const u8,
-            args_json: []const u8,
-            _: u32,
-        ) Allocator.Error!codemode.GateCheck {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (std.mem.eql(u8, tool, "git_op")) {
-                self.last_json = try self.arena.dupe(u8, args_json);
-                return .{ .refused = try a.dupe(u8, "gate-captured") };
-            }
-            return .{};
-        }
-    };
-    var gate_ctx: CaptureGate = .{ .arena = arena };
-    opts.gate = .{ .context = &gate_ctx, .check = CaptureGate.check };
-
-    const gate_cases = [_]struct { script: []const u8, expect_sub: []const u8 }{
-        .{
-            .script = "git.reset{flags={'--hard'}}",
-            .expect_sub = "\"mode\":\"hard\"",
-        },
-        .{
-            .script = "git.reset{flags='--hard'}",
-            .expect_sub = "\"flags\":[\"--hard\"]",
-        },
-        .{
-            .script = "git.push{flags={'--force-with-lease'}}",
-            .expect_sub = "\"mode\":\"force_with_lease\"",
-        },
-        .{
-            .script = "git.commit{message='x', flags={'--no-verify'}}",
-            .expect_sub = "\"no_verify\":true",
-        },
-        .{
-            .script = "git.branch{name='x', flags={'-D'}}",
-            .expect_sub = "\"action\":\"delete\"",
-        },
-        .{
-            .script = "git.restore{paths={'a.txt'}, flags={'--staged'}}",
-            .expect_sub = "\"staged\":true",
-        },
-    };
-    for (gate_cases) |tc| {
-        gate_ctx.last_json = "";
-        const r = try codemode.run(testing.allocator, arena, fake.catalog(), tc.script, opts);
-        try testing.expect(r.failed);
-        try testing.expect(std.mem.find(u8, r.text, "gate-captured") != null);
-        errdefer std.debug.print("script={s}\njson={s}\n", .{ tc.script, gate_ctx.last_json });
-        try testing.expect(std.mem.find(u8, gate_ctx.last_json, tc.expect_sub) != null);
-    }
-
-    // 3. Flag validation errors and generic paths CLI-flag rejection across verbs.
-    opts.gate = null;
-    const err_script =
-        \\local function err_of(fn, arg)
-        \\  local ok, e = pcall(fn, arg)
-        \\  assert(not ok, "expected error")
-        \\  return tostring(e)
-        \\end
-        \\-- Refused flag
-        \\assert(err_of(git.push, {flags={"--force"}}):find("refused", 1, true))
-        \\-- Unknown flag
-        \\assert(err_of(git.status, {flags={"--no-such-flag"}}):find("unknown flag", 1, true))
-        \\-- Value-taking flag
-        \\assert(err_of(git.commit, {flags={"-m"}}):find("requires a value", 1, true))
-        \\-- Conflicting flags
-        \\assert(err_of(git.reset, {flags={"--soft", "--hard"}}):find("conflicting mode", 1, true))
-        \\-- Non-string flag element
-        \\assert(err_of(git.add, {flags={123}}):find('every element of "flags" must be a string',
-        \\  1, true))
-        \\-- Generic paths CLI-flag rejection across verbs
-        \\assert(err_of(git.rm, {paths={"-r"}}):find("CLI flag, not a file path", 1, true))
-        \\assert(err_of(git.restore, {paths={"--staged"}}):find(
-        \\  "CLI flag, not a file path", 1, true))
-        \\assert(err_of(git.reset, {paths={"--hard"}}):find("CLI flag, not a file path", 1, true))
-        \\assert(err_of(git.commit, {message="x", paths={"--amend"}}):find(
-        \\  "CLI flag, not a file path", 1, true))
-        \\assert(err_of(git.add, {paths={"-A"}}):find("CLI flag, not a file path", 1, true))
-        \\return "errors-ok"
-    ;
-    const err_res = try codemode.run(testing.allocator, arena, fake.catalog(), err_script, opts);
-    errdefer std.debug.print("err_res: {s}\n", .{err_res.text});
-    try testing.expect(!err_res.failed);
-    try testing.expectEqualStrings("errors-ok", err_res.text);
-}
-
-test "codemode git: typed fields and aliases work end to end" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer owner.deinit();
-    const arena = owner.allocator();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-
-    const init = try private_shell(
-        arena,
-        root,
-        "git init -q -b main && " ++
-            "git config user.name test && git config user.email test@example.org && " ++
-            "printf 'alpha\\n' > a.txt && printf 'beta\\n' > b.txt && " ++
-            "git add a.txt b.txt && git commit -q -m 'base commit' && " ++
-            "git checkout -q -b side && " ++
-            "printf 'NEEDLE_TOKEN\\n' > side.txt && git add side.txt && " ++
-            "git commit -q -m 'side commit' && " ++
-            "git checkout -q main && " ++
-            "printf 'main_only\\n' > m.txt && git add m.txt && " ++
-            "git commit -q -m 'main commit' && " ++
-            "git merge -q --no-ff side -m 'merge side' && " ++
-            "git checkout -q -b other_tip && " ++
-            "printf 'other\\n' > other.txt && git add other.txt && " ++
-            "git commit -q -m 'other tip commit' && " ++
-            "git checkout -q main && " ++
-            "printf 'alpha\\nbeta_mod\\n' > a.txt && printf 'beta2\\n' > b.txt && " ++
-            "git add a.txt b.txt && git commit -q -m 'touch a and b'",
-    );
-    try testing.expect(!init.failed);
-
-    // Create nested untracked file for untracked="all" and whitespace-only edit for ignore_space.
-    try tmp.dir.createDirPath(testing.io, "untracked_dir");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "untracked_dir/nested.txt", .data = "hi\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "alpha   \nbeta_mod\n" });
-
-    var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
-    const opts = try git_options(arena, root, &stop);
-
-    const script =
-        \\-- 1. status untracked="all" shows files inside untracked dir
-        \\local st = git.status{untracked="all"}
-        \\assert(st.ok and st.text:find("untracked_dir/nested.txt", 1, true), st.text)
-        \\-- 2. diff ignore_space=true and alias w=true suppress whitespace-only diff
-        \\local d_raw = git.diff{hunks=true}
-        \\assert(d_raw.ok and d_raw.text:find("alpha", 1, true), d_raw.text)
-        \\local d_ws = git.diff{ignore_space=true, hunks=true}
-        \\assert(d_ws.ok and d_ws.files == 0, d_ws.text)
-        \\local d_w = git.diff{w=true}
-        \\assert(d_w.ok and d_w.files == 0, d_w.text)
-        \\-- 3. log no_merges, first_parent, all, pickaxe, and alias S
-        \\local lg_nm = git.log{no_merges=true, limit=20}
-        \\assert(lg_nm.ok and not lg_nm.text:find("merge side", 1, true), lg_nm.text)
-        \\local lg_fp = git.log{first_parent=true, limit=20}
-        \\assert(lg_fp.ok and not lg_fp.text:find("side commit", 1, true), lg_fp.text)
-        \\local lg_all = git.log{all=true, limit=20}
-        \\assert(lg_all.ok and lg_all.text:find("other tip commit", 1, true), lg_all.text)
-        \\local lg_pk = git.log{pickaxe="NEEDLE_TOKEN", limit=10}
-        \\assert(lg_pk.ok and #lg_pk.commits == 1 and
-        \\  lg_pk.commits[1].subject == "side commit", lg_pk.text)
-        \\local lg_s = git.log{S="NEEDLE_TOKEN", limit=10}
-        \\assert(lg_s.ok and #lg_s.commits == 1 and
-        \\  lg_s.commits[1].subject == "side commit", lg_s.text)
-        \\-- 4. show paths, names=true, and alias name_only=true
-        \\local sh_p = git.show{rev="HEAD", paths={"a.txt"}}
-        \\assert(sh_p.ok and sh_p.text:find("a.txt", 1, true) and
-        \\  not sh_p.text:find("b.txt", 1, true), sh_p.text)
-        \\local sh_n = git.show{rev="HEAD", names=true}
-        \\assert(sh_n.ok and sh_n.text:find("a.txt", 1, true) and
-        \\  sh_n.text:find("b.txt", 1, true), sh_n.text)
-        \\local sh_no = git.show{rev="HEAD", name_only=true}
-        \\assert(sh_no.ok and sh_no.text == sh_n.text, sh_no.text)
-        \\-- 5. blame ignore_space=true
-        \\local bl = git.blame{path="a.txt", ignore_space=true}
-        \\assert(bl.ok and #bl.items >= 2)
-        \\-- 6. add u=true alias stages modified tracked file without staging untracked dir
-        \\local au = git.add{u=true}
-        \\assert(au.ok)
-        \\local st_after_u = git.status{untracked="all"}
-        \\assert(st_after_u.text:find("M  a.txt", 1, true), st_after_u.text)
-        \\assert(st_after_u.text:find("?? untracked_dir/nested.txt", 1, true), st_after_u.text)
-        \\-- 7. stash push keep_index=true keeps staged a.txt while stashing unstaged b.txt
-        \\-- First make an unstaged edit on b.txt (staged a.txt already in index)
-        \\-- Note: write b.txt via git.restore? No, let's check after keeping staged a.txt.
-        \\local sp = git.stash{action="push", keep_index=true}
-        \\assert(sp.ok)
-        \\local d_cached = git.diff{staged=true, stat=true}
-        \\assert(d_cached.ok and d_cached.text:find("a.txt", 1, true), d_cached.text)
-        \\assert(git.stash{action="drop"}.ok)
-        \\-- 8. reset soft=true alias
-        \\local head = git.rev_parse{}.sha
-        \\local rs = git.reset{soft=true, ref="HEAD"}
-        \\assert(rs.ok and git.rev_parse{}.sha == head)
-        \\return "typed-and-aliases-ok"
-    ;
-    const res = try codemode.run(testing.allocator, arena, fake.catalog(), script, opts);
-    errdefer std.debug.print("res: {s}\n", .{res.text});
-    try testing.expect(!res.failed);
-    try testing.expectEqualStrings("typed-and-aliases-ok", res.text);
 }

@@ -1410,6 +1410,8 @@ pub fn run(
         subagent_run,
         oracle_source_of(arena, root, session_id) != null,
     );
+    // A role that cannot edit has no write capability: edit{}, write{} and io/os writes.
+    session_catalog.codemode.role_caps = toon_context.role_caps(prompt_role.can_edit());
     var parts_feed: PartsFeed = .{
         .io = io,
         .clock = system_clock.clock(),

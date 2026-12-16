@@ -5,7 +5,7 @@ const std = @import("std");
 const NATIVE_WORKFLOW_NAMES = @import("codemode.zig").NATIVE_WORKFLOW_NAMES;
 const INTRO =
     "Understand the goal, make the minimal surgical change, and verify in minimal turns.\n" ++
-    "MUST: use codemode built-ins (read{}, grep{}, query{}, edit{}, git.<verb>{}, http{}, " ++
+    "MUST: use codemode built-ins (read{}, grep{}, query{}, edit{}, git{}, http{}, " ++
     "stat{}, procs{}, disk_free{}) and Lua 5.4 for loops, parsing, and timing (run{}.ms) " ++
     "instead of shelling out. run{} is ONLY for builds, tests, and project scripts: never " ++
     "wrap reads, searches, listings, git, or HTTP in it (no sh -c, cat, ls, find, grep, rg, " ++

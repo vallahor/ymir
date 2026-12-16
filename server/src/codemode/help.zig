@@ -212,7 +212,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "wait", "wait{mail=true, seconds?:number, call?:integer} -> string | (nil, reason), not " ++
         "a table (bare wait{mail=true} auto-outputs mail or timeout reason; or local m, why = " ++
         "wait{mail=true}; text(m or why); untimed, default 30, max 120); call=N: only the " ++
-        "answer to your call #N. To wait for subagents, use subagent.wait{ids={...}, seconds?}." },
+        "answer to your call #N. wait{seconds=N} with no ids waits for mail too. To wait " ++
+        "for subagents, use subagent.wait{ids={...}, seconds?}; runs= is a field of the " ++
+        "wait{} of workflow code only. A job or a log: wait_for{job=...}." },
     .{ "changes", "changes{since?:cursor|ms, limit?:integer (max 50)} -> " ++
         "{items, cursor, cut, text}: commits, ended child runs, mail and checks in your " ++
         "subtree since your cursor, oldest first. Default calls advance the stored cursor " ++
@@ -291,52 +293,23 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "order), run as one background job: it waits up to wait s; while the job runs, " ++
         "state=\"running\", ok=nil, the steps so far (the running one has running=true) and " ++
         "text naming gate{job=ID} to wait again. None configured raises with the format." },
-    .{ "git", "git{base?:ref, rev?:ref, range?:\"A..B\", staged?:boolean, dir?:string, " ++
+    .{ "git", "git{args=string[] (the git command line, the subcommand first), dir?:string} " ++
+        "or the short form git{\"status\", \"--short\", dir?} -> {ok:boolean, exit:integer, " ++
+        "text, stdout, stderr, truncated?}: git with this argv and no shell, under the access " ++
+        "policy; a write or a remote call runs in script order. A failed git (exit not 0) " ++
+        "fails the script as a failed run{} does; expect=\"any\" returns {ok=false, text} and " ++
+        "the script goes on; pcall(git, {...}) takes a refusal. Examples: git{\"add\", \"-A\"}; " ++
+        "git{\"commit\", \"-m\", \"Fix the parser\"}; git{\"mv\", \"a.zig\", \"b.zig\"}; " ++
+        "git{\"rm\", \"old.zig\"}; git{args={\"log\", \"--oneline\", \"-n\", \"5\"}, " ++
+        "dir=\"sub/repo\"}. git has no verb methods.\n" ++
+        "Report form: git{base?:ref, rev?:ref, range?:\"A..B\", staged?:boolean, dir?:string, " ++
         "paths?:string[], names?:string[], hunks?:boolean, log?:integer (5), files?:boolean, " ++
         "context?:integer (3), audit?:boolean} -> text: branch, status, log, diff stat, " ++
         "diff --check, hunks (staged=true: index-only git diff --cached; hunks=true: patches; " ++
         "paths={\"src/a.c\"} scopes it). show=\"REV:PATH\" (from?:integer, symbols?:boolean); " ++
-        "blame={path, from?, to?}|{path, symbol}; history={path, symbol, n?}.\n" ++
-        "Typed native verbs (all accept dir?:string and flags?:string|string[] — closed " ++
-        "per-verb allowlist of boolean/mode CLI flags like {\"-A\"}, {\"--cached\",\"--stat\"}, " ++
-        "{\"-r\",\"-f\"}, {\"--hard\"}, policy-gated identically to typed fields; value-taking " ++
-        "flags use named fields; all return {ok, exit, action, sha?, branch?, changed?, " ++
-        "conflicts?, items?, stdout, stderr, text}; no shell):\n" ++
-        "  Read: git.status{paths?, untracked?=\"normal\"|\"all\"|\"no\", ignored?, flags?}, " ++
-        "git.diff{staged?, stat?, names?, hunks?, context?, ignore_space?, base?, rev?, " ++
-        "range?, paths?, flags?}, " ++
-        "git.log{base?, rev?, range?, limit?, files?, grep?, author?, since?, until?, " ++
-        "stat?, no_merges?, first_parent?, all?, pickaxe?, paths?, flags?}, " ++
-        "git.show{spec?|rev?, path?, paths?, from?, stat?, names?, hunks?, flags?}, " ++
-        "git.blame{path, from?, to?, rev?, ignore_space?, flags?}, " ++
-        "git.rev_parse{ref?, short?, verify?, abbrev_ref?, top_level?, flags?}, " ++
-        "git.branches{all?, remotes?, limit?, flags?}, git.tags{pattern?, limit?}, " ++
-        "git.stashes{limit?}.\n" ++
-        "  Write: git.add{paths?|all?|update?, flags?}, " ++
-        "git.commit{message?, all?, amend?, allow_empty?, no_edit?, no_verify?, paths?, " ++
-        "flags?}, " ++
-        "git.cherry_pick{rev?|revs?, mode?=\"pick\"|\"abort\"|\"continue\"|\"skip\", " ++
-        "no_commit?, flags?}, git.merge{ref?, mode?=\"default\"|\"ff_only\"|\"no_ff\"|" ++
-        "\"squash\"|\"abort\"|\"continue\", ff_only?, message?, flags?}, " ++
-        "git.rebase{onto?, mode?=\"start\"|\"abort\"|\"continue\"|\"skip\", autostash?, " ++
-        "flags?}, " ++
-        "git.switch{branch, create?, start_point?, detach?, force?, flags?}, " ++
-        "git.branch{action?=\"list\"|\"create\"|\"delete\"|\"rename\", " ++
-        "name?, new_name?, start_point?, all?, remotes?, limit?, force?, flags?}, " ++
-        "git.tag{action?=\"list\"|\"create\"|\"delete\", name?, target?, message?, " ++
-        "pattern?, limit?, force?, flags?}, " ++
-        "git.stash{action?=\"list\"|\"push\"|\"pop\"|\"apply\"|\"drop\"|\"show\", " ++
-        "message?, index?, paths?, include_untracked?, keep_index?, staged?, limit?, flags?}, " ++
-        "git.restore{paths, staged?, worktree?, source?, flags?}, " ++
-        "git.reset{mode?=\"mixed\"|\"soft\"|\"hard\"|\"merge\"|\"keep\", ref?, paths?, flags?}, " ++
-        "git.fetch{remote?, refspec?, prune?, tags?, all?, flags?}, " ++
-        "git.pull{remote?, branch?, rebase?, ff_only?, flags?}, " ++
-        "git.push{remote?, refspec?, mode?=\"normal\"|\"force_with_lease\"|\"tags\"|" ++
-        "\"delete\", set_upstream?, flags?}, " ++
-        "git.rm{paths, cached?, recursive?, force?, flags?}, " ++
-        "git.mv{source, destination, force?, flags?}. " ++
-        "Use signature(\"git.<verb>\") for full verb fields." },
-    .{ "search", "search{query:string (q=, text=), in?:\"lessons\"|\"plans\"|\"reports\" or a list (all), " ++
+        "blame={path, from?, to?}|{path, symbol}; history={path, symbol, n?}." },
+    .{ "search", "search{query:string (q=, text=), [\"in\"]?|scope?:\"lessons\"|\"plans\"|" ++
+        "\"reports\" or a list (all; in is a Lua keyword: write [\"in\"]= or scope=), " ++
         "limit?:integer (8; k=, n=)} -> {items={{source, path, line, title, snippet, " ++
         "score}}, fts, text}: BM25 ranked, title hits first; text is one line per hit plus " ++
         "its snippet. Lessons: docs/lessons/**/*.md by heading (project setting \"lessons\"); " ++
@@ -384,13 +357,15 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "string counts that pattern in its text: count(read{path=p}, \"TODO\"); with no " ++
         "pred, {k=v} or fn it is its rows, items or lines list: count(query{...}, " ++
         "{kind=\"fn\"}). A string is a field test (truthy item[key], \"a.b\" is a nested " ++
-        "path) only on a plain list: count(r.rows, \"error\")." },
+        "path) only on a plain list: count(r.rows, \"error\"). plain?:boolean (the 3rd " ++
+        "argument) true counts the pattern as literal text: count(s, \"a.b\", true)." },
     .{ "uniq", "uniq(list, key_or_fn?:string|function) -> list: the first item of each " ++
         "distinct value (or item[key], or fn(item, i)), in the order of the input; an item " ++
         "with a nil key is left out." },
-    .{ "group_by", "group_by(list, key_or_fn:string|function) -> table: each group key to the " ++
+    .{ "group_by", "group_by(list, key_or_fn?:string|function) -> table: each group key to the " ++
         "list of its items, groups in the order of their first item. A key is a string; a " ++
-        "number or boolean key becomes its text; an item with a nil key is left out." },
+        "number or boolean key becomes its text; an item with a nil key is left out. With " ++
+        "no key, group_by(xs) groups by the item." },
     .{ "sort_by", "sort_by(list, key_or_fn?:string|function, order?:\"asc\"|\"desc\"|boolean) " ++
         "-> list: a new list in the order of item[key], fn(item, i) or the item itself; " ++
         "\"desc\" or true is descending. Numbers come before strings, a nil key is last, equal " ++
@@ -475,6 +450,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "created, backlog, requests, commitments, commitment_parts, strategies, handoffs. " ++
         "Dot-paths " ++
         "traverse relations (runs: plan.title); of= reads another session/run.\n" ++
+        "- The Ymir databases: query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|" ++
+        "\"<session_or_run_id>\", schema=true|sql=...} (schema=true first; a session's " ++
+        "session.db by its id).\n" ++
         "- Generic SQLite (db=\"project\"|\"planner\"|\"session\"|\"ymir\"|id|\"path.db\"): " ++
         "declarative from=\"<table>\" (auto-FK dot-path LEFT JOINs, with={cte={...}}, " ++
         "queries={...}), OR read-only raw SQL / schema: query{db=\"app.db\", schema=true} " ++
@@ -667,8 +645,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "plan", "plan{title?:string, summary?:string, steps?:(string|table)[], step?:integer, " ++
         "state?:\"todo\"|\"active\"|\"done\"|\"skipped\"|\"blocked\", brief?:string, " ++
         "accept?:string[], checks?:table[], notes?:string, action?:\"show\"|\"list\"|\"drop\"|" ++
-        "\"decide\", plan?:integer} -> {plan?, text}: creates or updates a live session plan " ++
-        "(persisted in planner.db and re-injected across folds; bare call auto-outputs " ++
+        "\"decide\", plan?:integer (id= is plan=)} -> {plan?, id?, text}: creates or updates a " ++
+        "live session plan (local pl = plan{...}; plan{id=pl.id, step=1, state=\"active\"}) " ++
+        "(in planner.db and re-injected across folds; bare call auto-outputs " ++
         "receipt). steps: " ++ prompts.PLAN_STEP_FORM },
     .{ "ask_user", "ask_user{questions={{question, options?|kind?}} " ++
         "(1-8 items; optional header, context, multi, allow_other, recommendation, min, " ++
@@ -686,7 +665,8 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "json.object(t?) -> t; json.null." },
     .{ "run", "run{cmd?:string | command?:string | argv?:string[], cwd?:string, dir?:string, " ++
         "env?:table, timeout?:integer, background?:boolean, job?:string, wait?:integer, " ++
-        "kill?:boolean, status_only?:boolean} -> text (or {ok, exit, text, tail, spill, ms, " ++
+        "kill?:boolean, status_only?:boolean, expect?:\"ok\"|\"any\"|\"fail\", " ++
+        "always?:boolean} -> text (or {ok, exit, text, tail, spill, ms, " ++
         "timed_out, job, state} with {structured=true}). Native fast-path for unambiguous " ++
         "reads; OS-neutral shell fallback for builds/tests." },
     .{ "signature", "signature(name:string) -> string: the call form of a tool or helper, its fields and " ++
@@ -765,9 +745,9 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     .{ "plan", Arguments{ .variants = &.{
         .{
             .fields = &.{
-                "action",  "title", "summary", "steps",  "plan",     "step",   "state",    "brief",
-                "who",     "needs", "uses",    "accept", "notes",    "skills", "checks",   "kind",
-                "verdict", "text",  "what",    "why",    "evidence", "result", "decision",
+                "action", "title",   "summary", "steps", "plan",   "id",       "step",   "state",
+                "brief",  "who",     "needs",   "uses",  "accept", "notes",    "skills", "checks",
+                "kind",   "verdict", "text",    "what",  "why",    "evidence", "result", "decision",
             },
             .required = &.{},
         },
@@ -961,6 +941,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
         },
     } } },
     .{ "git", Arguments{ .variants = &.{
+        .{ .fields = &.{ "args", "dir" }, .required = &.{"args"} },
         .{ .fields = &.{ "history", "dir" }, .required = &.{"history"} },
         .{
             .fields = &.{
@@ -1051,7 +1032,7 @@ pub const ARGUMENTS = std.StaticStringMap(Arguments).initComptime(.{
     } } },
     .{ "search", Arguments{ .lenient = true, .variants = &.{
         .{
-            .fields = &.{ "query", "q", "text", "in", "limit", "k", "n" },
+            .fields = &.{ "query", "q", "text", "in", "scope", "limit", "k", "n" },
             .required = &.{},
         },
     } } },
@@ -1430,6 +1411,9 @@ pub const RETURNS = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "git",
         \\[
+        \\    {"mode":"data","optional":["truncated"],
+        \\     "required":["ok","exit","text","stdout","stderr"],
+        \\     "shape":"table","when":"args (a git command line)"},
         \\    {"mode":"text","shape":"string","when":"default"},
         \\    {"mode":"data","optional":["branch","head","upstream","base","fork","ahead","behind","rev","message","status","log","diff","check","hunks","blame","show","symbols","audit","history"],"required":["text"],"shape":"table","when":"structured=true"}
         \\]

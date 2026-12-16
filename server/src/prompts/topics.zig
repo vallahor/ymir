@@ -202,6 +202,10 @@ pub fn card(topic: Topic) Card {
                 "  - File path must stay inside the workspace (64 KiB cap).\n" ++
                 "  - Completion arrives as pushed mail (no polling; in-script:\n" ++
                 "    local m, why = wait{mail=true} -> str | nil, why).\n" ++
+                "  - wait{runs={...}} is a call of workflow code only; a codemode script uses\n" ++
+                "    subagent.wait{ids={...}} or wait{mail=true}.\n" ++
+                "  - workflow.patch keeps the finished steps as they are: change only later " ++
+                "steps.\n" ++
                 "Recipe:\n" ++
                 "  local w = workflow.start{name=\"lane\", args={task=\"fix src/foo.zig\"}}\n" ++
                 "  text(w.text)",
@@ -237,6 +241,8 @@ pub fn card(topic: Topic) Card {
                 "    start grounded (or name target paths in task).\n" ++
                 "  - Never poll children; completions arrive as pushed mail\n" ++
                 "    (in-script: local m, why = wait{mail=true} -> str | nil, why).\n" ++
+                "  - Waits: subagent.wait{ids={...}} for named runs, wait{mail=true} or bare\n" ++
+                "    wait{seconds=N} for mail, wait_for{job=...} for a background run{}.\n" ++
                 "Recipe (1 slice):\n" ++
                 "  local g = grep{pattern=\"target\", path=\"src\", regex=false}\n" ++
                 "  local s = subagent.code{task=\"fix src/foo.zig\", query={{clone=g.qid}},\n" ++
@@ -244,24 +250,24 @@ pub fn card(topic: Topic) Card {
         },
         .git => .{
             .topic = .git,
-            .title = "Typed Git operations (git.<verb>{})",
-            .summary = "Structured git read/write verbs without shelling out to git in run{}.",
+            .title = "Git with no shell (git{args={...}, dir?})",
+            .summary = "The git command line as a list; a report of the worktree.",
             .body =
-            \\Read verbs:
-            \\  git.status{dir?, paths?}
-            \\  git.diff{dir?, base?, rev?, range?, staged?, paths?, names?, stat?, hunks?}
-            \\  git.log{dir?, base?, rev?, range?, paths?, limit?, files?}
-            \\  git.show{dir?, spec?|rev?, path?, from?, stat?, hunks?}
-            \\  git.blame{dir?, path, from?, to?, rev?}; git.rev_parse{dir?, ref?, short?}
-            \\  git.branches{dir?, all?, remotes?, limit?}; git.tags{...}; git.stashes{...}
-            \\Write verbs:
-            \\  git.add{dir?, paths?, all?, update?}; git.commit{dir?, message, all?, amend?}
-            \\  git.switch{dir?, branch, create?, detach?, force?}; git.branch|restore|reset|push
+            \\Any git command, the subcommand first:
+            \\  git{"status", "--short"}; git{"diff", "--cached", "--", "src/a.zig"}
+            \\  git{"add", "-A"}; git{"commit", "-m", "Fix the parser"}
+            \\  git{"mv", "a.zig", "b.zig"}; git{"rm", "old.zig"}; git{"switch", "-c", "feat"}
+            \\  git{args={"log", "--oneline", "-n", "5"}, dir="sub/repo"}
+            \\  -> {ok, exit, text, stdout, stderr, truncated?}; text(r) prints r.text
+            \\Report of the worktree: git{} (branch, status, log, diff stat);
+            \\  git{staged=true, hunks=true}; git{rev="HEAD"}; git{show="REV:PATH"}
             \\Gotchas:
-            \\  - git.show defaults to stat/summary; pass hunks=true (or patch=true) for patch.
-            \\  - Never shell out to git in run{}; use git.<verb>{} directly.
+            \\  - A failed git stops the script; expect="any" returns {ok=false, text}:
+            \\    local m = git{"merge", "--ff-only", "feat", expect="any"}
+            \\  - pcall(git, {"push"}) takes a policy refusal; git has no verb methods.
+            \\  - Never shell out to git in run{}.
             \\Recipe:
-            \\  local d = git.diff{staged=true, hunks=true}; text(d)
+            \\  git{"add", "-A"}; local c = git{"commit", "-m", "Add the test"}; text(c)
             ,
         },
         .expect => .{
@@ -270,8 +276,9 @@ pub fn card(topic: Topic) Card {
             .summary = "Non-fatal tool errors (expect=\"any\") and replace edit counts (expect=N).",
             .body =
             \\Forms:
-            \\  1. Non-fatal errors: pass expect="any" to run{}, read{}, http{}, grep{}, or mcp.*
-            \\     so failures return a structured table (ok=false, text/exit) instead of throwing.
+            \\  1. Non-fatal errors: pass expect="any" to run{}, git{}, read{}, http{}, grep{}, or
+            \\     mcp.* so failures return a structured table (ok=false, text/exit), not a throw.
+            \\     expect: "ok" (default), "any" or "fail" (a success is the error); no other word.
             \\     Add always=true when you also want the call not to short-circuit in a sequence.
             \\  2. Replace-edit match guard: edit{glob=..., steps={{find=..., with=...}}, expect=N}
             \\     applies ONLY if total matches equal N; otherwise fails cleanly with zero writes.
@@ -294,6 +301,7 @@ pub fn card(topic: Topic) Card {
             \\Limits & defaults:
             \\  - lessons limit: default 5, max 20; pass id=N, full=true for the full file.
             \\  - Check recorded decisions before picking defaults, backends, or wording.
+            \\  - Rows: query{from="lessons"|"backlog", where={state="open"}}.
             \\Recipe:
             \\  text(lessons{about="http", limit=5})
             ,

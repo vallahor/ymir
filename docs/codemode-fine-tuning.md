@@ -414,7 +414,7 @@ single line <= 240 bytes). After code lands and before closing the plan, verify 
 - Run `zig build diff_lint -Dbase=<base>` and confirm **0 fail** — including the permanent
   `local_path_leak` fail rule in `tools/diff_lint.zig` (which rejects hardcoded user home paths
   across strings, multiline strings, and comments outside synthetic placeholder names).
-- Audit the full merged diff (`git.diff{range="<base>..HEAD"}`) for any stray debug code (for
+- Audit the full merged diff (`git{range="<base>..HEAD", hunks=true}`) for any stray debug code (for
   example temporary golden-dump hooks in `process.zig`), local home paths, or untracked artifacts.
 
 ### 4. Compile, format, and independent diff review

@@ -94,6 +94,9 @@ bash_preferred_next: std.atomic.Value(enum(u8) { initial, off, on }) = .init(.in
 /// The capabilities the policy and the sandbox network deny, as a `CapabilitySet` mask. A
 /// settings swap stores it from any thread; 0 (none) with the policy and the sandbox off.
 disabled_caps_now: std.atomic.Value(u8) = .init(0),
+/// The capabilities that the session's role does not have, whatever the policy says (a role
+/// that cannot edit has no write). Set once, before the first run.
+role_caps: codemode.CapabilitySet = .empty,
 
 pub const NAME = "codemode";
 
@@ -709,7 +712,10 @@ pub fn set_disabled_caps(tool: *AgentTool, caps: codemode.CapabilitySet) void {
 
 /// The capabilities in force: one atomic load, no lock.
 pub fn disabled_caps(tool: *const AgentTool) codemode.CapabilitySet {
-    return .{ .bits = .{ .mask = @intCast(tool.disabled_caps_now.load(.acquire)) } };
+    const now: codemode.CapabilitySet = .{
+        .bits = .{ .mask = @intCast(tool.disabled_caps_now.load(.acquire)) },
+    };
+    return now.unionWith(tool.role_caps);
 }
 
 pub fn bash_preference(tool: *const AgentTool) bool {

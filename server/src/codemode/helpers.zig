@@ -175,6 +175,7 @@ const GIT_FIELDS = [_][]const u8{
     "audit",
     "symbols",
     "history",
+    "args",
 };
 
 /// claim's usage, also its error for an argument that names no paths.
@@ -292,8 +293,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "the git output as text (or structured table with {structured=true})",
     },
     .search = .{
-        .fields = &.{ "query", "q", "text", "in", "limit", "k", "n" },
-        .usage = "search{query, in?, limit?}",
+        .fields = &.{ "query", "q", "text", "in", "scope", "limit", "k", "n" },
+        .usage = "search{query, [\"in\"]?|scope?, limit?}",
         .returns = "{items, text}",
     },
     .lessons = .{
@@ -510,9 +511,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .plan = .{
         .fields = &.{
-            "action",  "title", "summary", "steps",  "plan",     "step",   "state",    "brief",
-            "who",     "needs", "uses",    "accept", "notes",    "skills", "checks",   "kind",
-            "verdict", "text",  "what",    "why",    "evidence", "result", "decision",
+            "action", "title",   "summary", "steps", "plan",   "id",       "step",   "state",
+            "brief",  "who",     "needs",   "uses",  "accept", "notes",    "skills", "checks",
+            "kind",   "verdict", "text",    "what",  "why",    "evidence", "result", "decision",
         },
         .usage = "plan{title=TITLE, steps={...}, summary?} or " ++
             "plan{step=N, state?, brief?, checks?} or plan{}",
@@ -859,7 +860,7 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(index)] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    // Bind the callable `git` table: `git{...}` via `__call` + typed `git.<verb>{...}` methods.
+    // Bind the callable `git` table: `git{...}` via `__call`; `git.<name>` raises with the form.
     {
         const git_fn = value.raw_get_str(&ev.o, ev.globals, "git");
         const git_tbl = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -871,15 +872,11 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(@backingInt(call_fn.u.func))] = context;
         try value.raw_set_str(&ev.o, ev.arena, mt, "__call", call_fn);
         ev.o.tables.items(.mt)[@backingInt(git_tbl)] = mt;
-        for (std.enums.values(git_ops.Verb)) |verb| {
-            const vname = try ev.arena.print("git.{s}", .{verb.name()});
-            const vf = try lib.builtin(ev, vname, lua_git_verb);
-            const vvals = try ev.arena.alloc(Value, 1);
-            vvals[0] = value.int_value(@backingInt(verb));
-            ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(vf.u.func))] = vvals;
-            ev.o.natives.items(.state)[ev.o.native_index(@backingInt(vf.u.func))] = context;
-            try value.raw_set_str(&ev.o, ev.arena, git_tbl, verb.name(), vf);
-        }
+        try value.raw_set_str(&ev.o, ev.arena, mt, "__index", try lib.builtin(
+            ev,
+            "git.__index",
+            lua_git_index,
+        ));
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, "git", value.table_value(git_tbl));
     }
     // Bind the workflow namespace table: `workflow.run`, `.start`, `.resume`, `.patch`.
@@ -966,7 +963,7 @@ pub fn bind_discovery(ev: *Eval, link: ?discovery.Link) void {
 fn is_helper_native(builtin: value.Builtin) bool {
     if (builtin == lua_workflow_run or builtin == lua_workflow_start or
         builtin == lua_workflow_resume or builtin == lua_workflow_patch or
-        builtin == lua_git_call or builtin == lua_git_verb) return true;
+        builtin == lua_git_call or builtin == lua_git_index) return true;
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
         if (native == builtin) return true;
@@ -2593,11 +2590,6 @@ fn session_example(
     name: []const u8,
 ) Allocator.Error!?[]const u8 {
     if (context.discovery == null) return null;
-    if (std.mem.startsWith(u8, name, "git.")) {
-        if (std.meta.stringToEnum(git_ops.Verb, name["git.".len..])) |verb| {
-            return verb.example_call();
-        }
-    }
     if (help.EXAMPLES.get(name)) |ex| return ex;
     const tool = discovery_tool(context.catalog, name) orelse return null;
     if (tool.nested_refusal != null) return null;
@@ -2708,12 +2700,6 @@ pub fn signature(
     var report: Report = .empty;
     if (known) |text| {
         try report.appendSlice(arena, text);
-    } else if (std.mem.startsWith(u8, lookup_name, "git.")) {
-        const verb = std.meta.stringToEnum(git_ops.Verb, lookup_name["git.".len..]) orelse
-            return .{ .missing = try unknown_tool_text(arena, lookup_name) };
-        try report.appendSlice(arena, verb.signature_line());
-        try report.print(arena, help.DATA_POINTER, .{lookup_name});
-        return .{ .text = report.items };
     } else if (discovery_tool(tools, lookup_name)) |tool| {
         try tool_signature(arena, tool, &report);
     } else return .{ .missing = try unknown_tool_text(arena, lookup_name) };
@@ -2777,17 +2763,12 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         (if (entry.nested_refusal == null) entry else null)
     else
         null;
-    const git_verb: ?git_ops.Verb = if (std.mem.startsWith(u8, name, "git."))
-        std.meta.stringToEnum(git_ops.Verb, name["git.".len..])
-    else
-        null;
-    const has_ns_verb = git_verb != null;
     const helper_args = if (!unified_tool_available(c.context.catalog, name))
         null
     else
         help.ARGUMENTS.get(name);
-    const is_helper = helper_args != null or args_of != null or has_ns_verb or tool == null;
-    const has_help = helper_args != null or args_of != null or has_ns_verb or
+    const is_helper = helper_args != null or args_of != null or tool == null;
+    const has_help = helper_args != null or args_of != null or
         (unified_tool_available(c.context.catalog, name) and help.SIGNATURES.has(name));
     if (is_helper and !has_help) {
         if (!value.truthy(get(ev, ev.globals, name))) return eval.throw(ev, try ev.arena.print(
@@ -2801,9 +2782,6 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     var report: Report = .empty;
     if (helper_args) |arguments| {
         try helper_arguments(ev, data, name, arguments, &report);
-    } else if (git_verb) |verb| {
-        const variant = [_]help.Variant{.{ .fields = verb.allowed_fields(), .required = &.{} }};
-        try helper_arguments(ev, data, name, .{ .variants = &variant }, &report);
     } else {
         const has_schema = if (tool) |t| try tool_arguments(ev, data, name, t, args_of != null, &report) else false;
         if (!has_schema) {
@@ -2811,13 +2789,7 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             try report.print(ev.arena, "{s} args: unknown (signature(\"{s}\") describes them)\n", .{ name, name });
         }
     }
-    const own_returns = if (git_verb != null)
-        "[{\"mode\":\"data\",\"when\":\"always\",\"shape\":\"table\"," ++
-            "\"required\":[\"ok\",\"exit\",\"action\",\"text\"]," ++
-            "\"optional\":[\"sha\",\"branch\",\"changed\",\"conflicts\"," ++
-            "\"stdout\",\"stderr\"]}]"
-    else
-        help.RETURNS.get(name);
+    const own_returns = help.RETURNS.get(name);
     const returns_json = own_returns orelse if (is_helper) help.UNKNOWN_RETURNS_JSON else help.TOOL_RETURNS_JSON;
     const returns = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, returns_json));
     try contract_returns(ev, name, returns.u.t, &report);
@@ -8245,7 +8217,11 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     if (is_table(ev, opts)) {
         c.structured = value.truthy(get(ev, opts.u.t, "structured"));
     }
-    const given = try wrapped(ev, lib.arg(args, 0), null, null);
+    const first = lib.arg(args, 0);
+    if (is_table(ev, first)) {
+        if (try git_argv(ev, first.u.t)) |argv| return git_args(ev, args, first.u.t, argv);
+    }
+    const given = try wrapped(ev, first, null, null);
     const input = if (is_table(ev, given))
         value.table_value(try git_aliases(ev, given.u.t))
     else
@@ -8328,6 +8304,109 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, report));
 }
 
+/// The keys of the table of `git{args={...}}` and of its short form `git{"status", "-s"}`.
+const GitArgsField = enum { args, dir, expect, always, structured };
+
+const GIT_ARGS_NEXT = "Next step: git{args={\"status\", \"--short\"}, dir?} or " ++
+    "git{\"status\", \"--short\"}";
+
+/// The argv of `git{args={...}}` or of the short form `git{"status", "-s"}`; null when the
+/// table asks for the report (`git{staged=true}`). Only `dir` and the call options go with it.
+fn git_argv(ev: *Eval, t: TableId) LuaFailure!?[]const []const u8 {
+    const named = get(ev, t, "args");
+    const short = at(ev, t, 1).kind != .nil;
+    if (named.kind == .nil and !short) return null;
+    if (named.kind != .nil and (short or !is_table(ev, named))) {
+        return eval.throw_at_caller(
+            ev,
+            "Error: git: args is one list of strings, the git subcommand first.\n" ++
+                GIT_ARGS_NEXT,
+        );
+    }
+    var key = NIL;
+    while (value.table_next(&ev.o, t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) continue;
+        const name = value.as_str(&ev.o, next.k);
+        if (std.meta.stringToEnum(GitArgsField, name) != null) continue;
+        return eval.throw_at_caller(ev, try ev.arena.print(
+            "Error: git: unknown field {s} with args; fields: args, dir.\n{s}",
+            .{ name, GIT_ARGS_NEXT },
+        ));
+    }
+    const list = if (short) t else named.u.t;
+    // One item over the limit, so that the classifier names the limit.
+    const count: usize = @intCast(@min(
+        @max(value.raw_len(&ev.o, list), 0),
+        git_ops.ARGS_MAX + 1,
+    ));
+    const argv = try ev.arena.alloc([]const u8, count);
+    for (argv, 1..) |*slot, index| {
+        const item = at(ev, list, @intCast(index));
+        slot.* = switch (item.kind) {
+            .string => try text_of(ev, item),
+            .int => try ev.arena.print("{d}", .{item.u.i}),
+            else => return eval.throw_at_caller(ev, try ev.arena.print(
+                "Error: git: item {d} of args is not a string.\n{s}",
+                .{ index, GIT_ARGS_NEXT },
+            )),
+        };
+    }
+    return argv;
+}
+
+/// `git{args={...}, dir?}`: git with this argv and no shell. The policy gate gets the argv and
+/// classifies it; a call that writes or asks a remote runs in script order, as an edit does.
+/// The result is `{ok, exit, text, stdout, stderr, truncated?}`, and it prints as its text.
+fn git_args(
+    ev: *Eval,
+    args: []const Value,
+    t: TableId,
+    argv: []const []const u8,
+) LuaFailure![]const Value {
+    const class = switch (try git_ops.classify_args(ev.arena, argv)) {
+        .ok => |class| class,
+        .err => |why| return eval.throw_at_caller(ev, why),
+    };
+    const dir_value = get(ev, t, "dir");
+    if (dir_value.kind != .nil and dir_value.kind != .string) {
+        return eval.throw_at_caller(
+            ev,
+            "Error: git: dir is a folder path.\n" ++
+                "Next step: git{args={\"status\"}, dir=\"path/to/repo\"}",
+        );
+    }
+    const dir = if (dir_value.kind == .string) try text_of(ev, dir_value) else "";
+    const gate = try new_table(ev);
+    try put(ev, gate, "args", try text_list(ev, argv));
+    if (dir.len > 0) try put_text(ev, gate, "dir", dir);
+    const gate_json = try json.encode(ev, &.{value.table_value(gate)});
+    if (try codemode.git_op_gate(ev, gate_json)) |why| return eval.throw(ev, why);
+    var effect_idx: ?u32 = null;
+    if (class.might_mutate() or class.is_network()) {
+        try eval.check_tainted_args(ev, args);
+        effect_idx = try codemode.before_git_effect(ev, "git");
+    }
+    const git = switch (try codemode.git_direct_op(ev, dir, !class.might_mutate())) {
+        .git => |g| g,
+        .refused => |why| {
+            if (effect_idx) |idx| codemode.finish_git_effect(ev, idx, true);
+            return eval.throw_at_caller(ev, why);
+        },
+    };
+    const res = try git_ops.execute_args(ev.arena, git.io, git.env, git.dir, null, argv);
+    if (effect_idx) |idx| codemode.finish_git_effect(ev, idx, !res.ok);
+    const out = try new_table(ev);
+    try put(ev, out, "ok", bool_value(res.ok));
+    try put(ev, out, "exit", value.int_value(res.exit));
+    try put_text(ev, out, "text", res.text);
+    try put_text(ev, out, "stdout", res.stdout);
+    try put_text(ev, out, "stderr", res.stderr);
+    if (res.truncated) try put(ev, out, "truncated", bool_value(true));
+    return lib.ret1(ev, text_result(ev, out));
+}
+
 /// `__call` metamethod on the global `git` table: strips `self` (`args[0]`) and delegates to
 /// `lua_git` (or its `lua_entry` wrapper), keeping `git{...}` 100% backward compatible.
 fn lua_git_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
@@ -8338,529 +8417,18 @@ fn lua_git_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     return builtin(ev, forwarded, target);
 }
 
-/// Native typed `git.<verb>{...}` handler: validates fields & enums, enforces PolicyGate and
-/// effect ordering for mutating verbs, executes git directly (no shell), and returns a structured
-/// `text_result` table `{ok, exit, action, sha?, branch?, changed?, conflicts?, stdout, stderr}`.
-fn lua_git_verb(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    const verb: git_ops.Verb = @fromBackingInt(@intCast(vals[0].u.i));
-    const given = lib.arg(args, 0);
-    const named: ?GitVerbArgs = if (given.kind == .nil)
-        null
-    else if (is_table(ev, given))
-        try git_verb_fields(ev, verb, given.u.t)
-    else
-        return eval.throw_at_caller(ev, try ev.arena.print(
-            "Error: git.{s}: expected a table of named arguments.\nNext step: {s}",
-            .{ verb.name(), verb.example_call() },
-        ));
-    const t: ?TableId = if (named) |fields| fields.table else null;
-    var input = try extract_git_op_input(ev, verb, t);
-    if (try git_ops.apply_flags(ev.arena, &input)) |why| {
-        return eval.throw_at_caller(ev, why);
-    }
-    const plan = switch (try git_ops.validate(ev.arena, input)) {
-        .ok => |p| p,
-        .err => |why| return eval.throw_at_caller(ev, why),
-    };
-    // A typo is a guess, and a call that writes does not run on a guess.
-    if (plan.mutating) {
-        if (named) |fields| {
-            if (fields.guess) |guess| {
-                return git_verb_unknown(ev, verb, guess.key, .{ .near = guess.field });
-            }
-        }
-    }
-
-    const gate_json = try encode_git_op_gate_json(ev, verb, t, input);
-    if (try codemode.git_op_gate(ev, gate_json)) |why| return eval.throw(ev, why);
-    var effect_idx: ?u32 = null;
-    if (plan.mutating) {
-        try eval.check_tainted_args(ev, args);
-        const full_name = try ev.arena.print("git.{s}", .{verb.name()});
-        effect_idx = try codemode.before_git_effect(ev, full_name);
-    }
-
-    const git = switch (try codemode.git_direct_op(ev, input.dir, !plan.mutating)) {
-        .git => |g| g,
-        .refused => |why| {
-            if (effect_idx) |idx| codemode.finish_git_effect(ev, idx, true);
-            return eval.throw_at_caller(ev, why);
-        },
-    };
-
-    const op_res = try git_ops.execute(ev.arena, git.io, git.env, git.dir, plan, input);
-    if (effect_idx) |idx| codemode.finish_git_effect(ev, idx, !op_res.ok);
-
-    const out = try build_git_op_result(ev, op_res);
-    const note = if (named) |fields| fields.note else "";
-    return lib.ret1(ev, try with_note(ev, text_result(ev, out), note));
-}
-
-/// A field of a git verb and the value that the verb reads for it.
-const GitVerbField = struct { name: []const u8, value: Value };
-
-/// A key of a git verb that is a typo of a field: `key` as `field`.
-const GitVerbGuess = struct { key: []const u8, field: []const u8 };
-
-/// The argument table of a git verb after its aliases and typos are fields.
-const GitVerbArgs = struct {
-    table: TableId,
-    /// The text that names each typo and its field: "(took lmit as limit)".
-    note: []const u8 = "",
-    /// The first typo. A call that writes refuses it.
-    guess: ?GitVerbGuess = null,
-};
-
-/// What a key of the argument table of a git verb is.
-const GitVerbKey = union(enum) {
-    /// A field of the verb.
-    field,
-    /// An alias (`git_ops.Alias`) of a field that the call does not give: the verb reads it
-    /// as that field, and no text says so.
-    alias: GitVerbField,
-    /// A typo of this field, which the call does not give: the verb reads it as the field.
-    /// A call that only reads names it in the result; a call that writes refuses it.
-    typo: []const u8,
-    /// An alias or a typo of this field, which the call gives too.
-    given_too: []const u8,
-    /// No field of the verb, and near none.
-    unknown,
-};
-
-/// The field that an unknown key of a git verb is near.
-const GitVerbMeant = union(enum) {
-    /// None.
-    none,
-    /// This field, which the call does not give. The call writes (`Plan.mutating`), and a
-    /// guess must not run it.
-    near: []const u8,
-    /// This field, which the call gives too: the key is an alias or a typo of it.
-    given_too: []const u8,
-};
-
-fn git_verb_key(
-    ev: *Eval,
-    verb: git_ops.Verb,
-    tbl: TableId,
-    k: []const u8,
-    v: Value,
-) LuaFailure!GitVerbKey {
-    const allowed = verb.allowed_fields();
-    for (allowed) |field| {
-        if (std.mem.eql(u8, field, k)) return .field;
-    }
-    if (std.meta.stringToEnum(git_ops.Alias, k)) |alias| {
-        if (alias.target(verb)) |target| {
-            const name = @tagName(target.field());
-            if (get(ev, tbl, name).kind != .nil) return .{ .given_too = name };
-            switch (target) {
-                .value => return .{ .alias = .{ .name = name, .value = v } },
-                // A flag that is not true asks for nothing: it stays unknown.
-                .mode => if (v.kind == .bool and value.truthy(v)) return .{ .alias = .{
-                    .name = name,
-                    .value = try value.str_copy(&ev.o, ev.arena, @tagName(alias)),
-                } },
-            }
-        }
-    }
-    const near = tool_fields.typo_of(k, allowed, &.{}, true);
-    if (near.len == 0) return .unknown;
-    return if (get(ev, tbl, near).kind != .nil) .{ .given_too = near } else .{ .typo = near };
-}
-
-/// The error of a key that is no field of the verb; it names the field that the key is near.
-fn git_verb_unknown(
-    ev: *Eval,
-    verb: git_ops.Verb,
-    k: []const u8,
-    meant: GitVerbMeant,
-) LuaFailure {
-    const valid = try std.mem.join(ev.arena, ", ", verb.allowed_fields());
-    return eval.throw_at_caller(ev, switch (meant) {
-        .none => try ev.arena.print(
-            "Error: git.{s}: unknown field \"{s}\" (valid: {s}).\nNext step: {s}",
-            .{ verb.name(), k, valid, verb.example_call() },
-        ),
-        .near => |field| try ev.arena.print(
-            "Error: git.{s}: unknown field \"{s}\" (did you mean {s}? valid: {s}).\n" ++
-                "Next step: {s}",
-            .{ verb.name(), k, field, valid, verb.example_call() },
-        ),
-        .given_too => |field| try ev.arena.print(
-            "Error: git.{s}: unknown field \"{s}\" (did you mean {s}? it is given too; " ++
-                "valid: {s}).\nNext step: {s}",
-            .{ verb.name(), k, field, valid, verb.example_call() },
-        ),
-    });
-}
-
-/// The argument table of a git verb, each key a field of the verb. An alias is the field it
-/// stands for (`n` as `limit`, `rev` as `ref`, `abort=true` as `mode="abort"`), on each verb.
-/// A typo of a field not given is that field, and `note` names it as the field check of a
-/// tool call does: "(took lmit as limit)"; `guess` keeps the first one for a call that writes.
-/// Any other key is an error. `tbl` itself when every key is a field.
-fn git_verb_fields(ev: *Eval, verb: git_ops.Verb, tbl: TableId) LuaFailure!GitVerbArgs {
-    var renamed = false;
-    var key = NIL;
-    // A table has fewer than 2^32 keys: each loop ends at its last one.
-    while (value.table_next(&ev.o, tbl, key)) |next| {
-        if (next.k.kind == .nil) break;
-        key = next.k;
-        if (next.k.kind != .string) {
-            return eval.throw_at_caller(ev, try ev.arena.print(
-                "Error: git.{s}: expected named fields, not positional arguments.\nNext step: {s}",
-                .{ verb.name(), verb.example_call() },
-            ));
-        }
-        const k = value.as_str(&ev.o, next.k);
-        switch (try git_verb_key(ev, verb, tbl, k, next.v)) {
-            .field => {},
-            .alias, .typo => renamed = true,
-            .given_too => |field| return git_verb_unknown(ev, verb, k, .{ .given_too = field }),
-            .unknown => return git_verb_unknown(ev, verb, k, .none),
-        }
-    }
-    if (!renamed) return .{ .table = tbl };
-    const copy = try new_table(ev);
-    var took: std.ArrayList([]const u8) = .empty;
-    var guess: ?GitVerbGuess = null;
-    key = NIL;
-    while (value.table_next(&ev.o, tbl, key)) |next| {
-        if (next.k.kind == .nil) break;
-        key = next.k;
-        const k = value.as_str(&ev.o, next.k);
-        const read_as: GitVerbField = switch (try git_verb_key(ev, verb, tbl, k, next.v)) {
-            .field => .{ .name = k, .value = next.v },
-            .alias => |field| field,
-            .typo => |name| typo: {
-                try took.append(ev.arena, try ev.arena.print("{s} as {s}", .{ k, name }));
-                if (guess == null) guess = .{ .key = k, .field = name };
-                break :typo .{ .name = name, .value = next.v };
-            },
-            // The first loop returned at each of these.
-            .given_too, .unknown => unreachable,
-        };
-        // Two keys for one field (an alias and a typo of it): the second one is unknown.
-        if (get(ev, copy, read_as.name).kind != .nil) {
-            return git_verb_unknown(ev, verb, k, .{ .given_too = read_as.name });
-        }
-        try put(ev, copy, read_as.name, read_as.value);
-    }
-    if (took.items.len == 0) return .{ .table = copy };
-    return .{
-        .table = copy,
-        .note = try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}),
-        .guess = guess,
-    };
-}
-
-fn encode_git_op_gate_json(
-    ev: *Eval,
-    verb: git_ops.Verb,
-    maybe_tbl: ?TableId,
-    input: git_ops.Input,
-) LuaFailure![]const u8 {
-    const obj = try new_table(ev);
-    try put_text(ev, obj, "verb", verb.name());
-    if (maybe_tbl) |tbl| {
-        var key = NIL;
-        while (value.table_next(&ev.o, tbl, key)) |next| {
-            if (next.k.kind == .nil) break;
-            key = next.k;
-            if (next.k.kind == .string and
-                std.mem.eql(u8, value.as_str(&ev.o, next.k), "verb")) continue;
-            try value.raw_set(&ev.o, ev.arena, obj, next.k, next.v);
-        }
-    }
-    // Overlay normalized policy-relevant fields so PolicyGate sees post-flag semantics.
-    if (input.mode.len > 0) try put_text(ev, obj, "mode", input.mode);
-    if (input.action.len > 0) try put_text(ev, obj, "action", input.action);
-    if (input.staged) try put(ev, obj, "staged", bool_value(true));
-    if (input.worktree) try put(ev, obj, "worktree", bool_value(true));
-    if (input.no_verify) try put(ev, obj, "no_verify", bool_value(true));
-    if (input.flags.len > 0) try put(ev, obj, "flags", try text_list(ev, input.flags));
-    return json.encode(ev, &.{value.table_value(obj)});
-}
-
-fn git_op_str(
-    ev: *Eval,
-    verb: git_ops.Verb,
-    tbl: TableId,
-    field: []const u8,
-) LuaFailure![]const u8 {
-    const v = get(ev, tbl, field);
-    if (v.kind == .nil) return "";
-    if (v.kind != .string) {
-        return eval.throw_at_caller(ev, try ev.arena.print(
-            "Error: git.{s}: field \"{s}\" must be a string.\nNext step: {s}",
-            .{ verb.name(), field, verb.example_call() },
-        ));
-    }
-    return value.as_str(&ev.o, v);
-}
-
-fn git_op_bool(ev: *Eval, verb: git_ops.Verb, tbl: TableId, field: []const u8) LuaFailure!bool {
-    const v = get(ev, tbl, field);
-    if (v.kind == .nil) return false;
-    if (v.kind != .bool) {
-        return eval.throw_at_caller(ev, try ev.arena.print(
-            "Error: git.{s}: field \"{s}\" must be a boolean.\nNext step: {s}",
-            .{ verb.name(), field, verb.example_call() },
-        ));
-    }
-    return v.u.b;
-}
-
-fn git_op_int(ev: *Eval, verb: git_ops.Verb, tbl: TableId, field: []const u8) LuaFailure!?i64 {
-    const v = get(ev, tbl, field);
-    if (v.kind == .nil) return null;
-    if (v.kind == .int) return v.u.i;
-    if (v.kind == .float and std.math.isFinite(v.u.f) and
-        @floor(v.u.f) == v.u.f and @abs(v.u.f) < 1e15)
-    {
-        return @intFromFloat(v.u.f);
-    }
+/// `__index` of the global `git` table. `git` has no verb methods: a script that reads
+/// `git.log` gets the call form to use, and no git runs.
+fn lua_git_index(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const key = lib.arg(args, 1);
+    if (key.kind != .string) return lib.ret1(ev, NIL);
+    const name = try ev.arena.dupe(u8, value.as_str(&ev.o, key));
+    std.mem.replaceScalar(u8, name, '_', '-');
     return eval.throw_at_caller(ev, try ev.arena.print(
-        "Error: git.{s}: field \"{s}\" must be an integer.\nNext step: {s}",
-        .{ verb.name(), field, verb.example_call() },
+        "Error: git.{s} does not exist: git takes the git command line as a list.\n" ++
+            "Next step: git{{\"{s}\", ...}} or git{{args={{\"{s}\", ...}}, dir=\"path/to/repo\"}}",
+        .{ value.as_str(&ev.o, key), name, name },
     ));
-}
-
-fn git_op_str_list(
-    ev: *Eval,
-    verb: git_ops.Verb,
-    tbl: TableId,
-    field: []const u8,
-) LuaFailure![]const []const u8 {
-    const v = get(ev, tbl, field);
-    if (v.kind == .nil) return &.{};
-    if (v.kind == .string) {
-        const one = try ev.arena.alloc([]const u8, 1);
-        one[0] = value.as_str(&ev.o, v);
-        return one;
-    }
-    if (!is_table(ev, v)) {
-        return eval.throw_at_caller(ev, try ev.arena.print(
-            "Error: git.{s}: field \"{s}\" must be a list of strings.\nNext step: {s}",
-            .{ verb.name(), field, verb.example_call() },
-        ));
-    }
-    var out: std.ArrayList([]const u8) = .empty;
-    var i: i64 = 1;
-    while (true) : (i += 1) {
-        const item = at(ev, v.u.t, i);
-        if (item.kind == .nil) break;
-        if (item.kind != .string) {
-            return eval.throw_at_caller(ev, try ev.arena.print(
-                "Error: git.{s}: every element of \"{s}\" must be a string.\nNext step: {s}",
-                .{ verb.name(), field, verb.example_call() },
-            ));
-        }
-        try out.append(ev.arena, value.as_str(&ev.o, item));
-    }
-    return out.items;
-}
-
-fn extract_git_op_input(
-    ev: *Eval,
-    verb: git_ops.Verb,
-    maybe_tbl: ?TableId,
-) LuaFailure!git_ops.Input {
-    var in: git_ops.Input = .{ .verb = verb };
-    const tbl = maybe_tbl orelse return in;
-    in.dir = try git_op_str(ev, verb, tbl, "dir");
-    in.paths = try git_op_str_list(ev, verb, tbl, "paths");
-    in.flags = try git_op_str_list(ev, verb, tbl, "flags");
-    const names_v = get(ev, tbl, "names");
-    if (names_v.kind == .bool) {
-        in.names_only = names_v.u.b;
-    } else {
-        in.names = try git_op_str_list(ev, verb, tbl, "names");
-    }
-    in.base = try git_op_str(ev, verb, tbl, "base");
-    in.rev = try git_op_str(ev, verb, tbl, "rev");
-    in.revs = try git_op_str_list(ev, verb, tbl, "revs");
-    in.range = try git_op_str(ev, verb, tbl, "range");
-    in.ref = try git_op_str(ev, verb, tbl, "ref");
-    in.spec = try git_op_str(ev, verb, tbl, "spec");
-    in.path = try git_op_str(ev, verb, tbl, "path");
-    in.source = try git_op_str(ev, verb, tbl, "source");
-    in.destination = try git_op_str(ev, verb, tbl, "destination");
-    in.onto = try git_op_str(ev, verb, tbl, "onto");
-    in.branch = try git_op_str(ev, verb, tbl, "branch");
-    in.name = try git_op_str(ev, verb, tbl, "name");
-    in.new_name = try git_op_str(ev, verb, tbl, "new_name");
-    in.start_point = try git_op_str(ev, verb, tbl, "start_point");
-    in.target = try git_op_str(ev, verb, tbl, "target");
-    in.remote = try git_op_str(ev, verb, tbl, "remote");
-    in.refspec = try git_op_str(ev, verb, tbl, "refspec");
-    in.pattern = try git_op_str(ev, verb, tbl, "pattern");
-    in.message = try git_op_str(ev, verb, tbl, "message");
-    in.grep = try git_op_str(ev, verb, tbl, "grep");
-    in.author = try git_op_str(ev, verb, tbl, "author");
-    in.since = try git_op_str(ev, verb, tbl, "since");
-    in.until = try git_op_str(ev, verb, tbl, "until");
-    in.pickaxe = try git_op_str(ev, verb, tbl, "pickaxe");
-    in.mode = try git_op_str(ev, verb, tbl, "mode");
-    in.action = try git_op_str(ev, verb, tbl, "action");
-    in.untracked = try git_op_str(ev, verb, tbl, "untracked");
-    in.staged = try git_op_bool(ev, verb, tbl, "staged");
-    in.worktree = try git_op_bool(ev, verb, tbl, "worktree");
-    in.stat = try git_op_bool(ev, verb, tbl, "stat");
-    in.hunks = try git_op_bool(ev, verb, tbl, "hunks");
-    if (get(ev, tbl, "hunks").kind == .bool and !in.hunks) in.no_hunks = true;
-    in.files = try git_op_bool(ev, verb, tbl, "files");
-    in.short = try git_op_bool(ev, verb, tbl, "short");
-    in.verify = try git_op_bool(ev, verb, tbl, "verify");
-    in.abbrev_ref = try git_op_bool(ev, verb, tbl, "abbrev_ref");
-    in.top_level = try git_op_bool(ev, verb, tbl, "top_level");
-    in.all = try git_op_bool(ev, verb, tbl, "all");
-    in.remotes = try git_op_bool(ev, verb, tbl, "remotes");
-    in.update = try git_op_bool(ev, verb, tbl, "update");
-    in.intent_to_add = try git_op_bool(ev, verb, tbl, "intent_to_add");
-    in.amend = try git_op_bool(ev, verb, tbl, "amend");
-    in.allow_empty = try git_op_bool(ev, verb, tbl, "allow_empty");
-    in.no_edit = try git_op_bool(ev, verb, tbl, "no_edit");
-    in.no_verify = try git_op_bool(ev, verb, tbl, "no_verify");
-    in.no_commit = try git_op_bool(ev, verb, tbl, "no_commit");
-    in.autostash = try git_op_bool(ev, verb, tbl, "autostash");
-    in.create = try git_op_bool(ev, verb, tbl, "create");
-    in.detach = try git_op_bool(ev, verb, tbl, "detach");
-    in.force = try git_op_bool(ev, verb, tbl, "force");
-    in.include_untracked = try git_op_bool(ev, verb, tbl, "include_untracked");
-    in.keep_index = try git_op_bool(ev, verb, tbl, "keep_index");
-    in.prune = try git_op_bool(ev, verb, tbl, "prune");
-    in.tags_flag = try git_op_bool(ev, verb, tbl, "tags");
-    in.rebase_flag = try git_op_bool(ev, verb, tbl, "rebase");
-    in.ff_only = try git_op_bool(ev, verb, tbl, "ff_only");
-    in.set_upstream = try git_op_bool(ev, verb, tbl, "set_upstream");
-    in.cached = try git_op_bool(ev, verb, tbl, "cached");
-    in.recursive = try git_op_bool(ev, verb, tbl, "recursive");
-    in.ignored = try git_op_bool(ev, verb, tbl, "ignored");
-    in.ignore_space = try git_op_bool(ev, verb, tbl, "ignore_space");
-    in.no_merges = try git_op_bool(ev, verb, tbl, "no_merges");
-    in.first_parent = try git_op_bool(ev, verb, tbl, "first_parent");
-    in.limit = try git_op_int(ev, verb, tbl, "limit");
-    in.context = try git_op_int(ev, verb, tbl, "context");
-    in.from = try git_op_int(ev, verb, tbl, "from");
-    in.to = try git_op_int(ev, verb, tbl, "to");
-    in.index = try git_op_int(ev, verb, tbl, "index");
-    return in;
-}
-
-fn build_git_op_result(ev: *Eval, res: git_ops.OpResult) LuaFailure!TableId {
-    const out = try new_table(ev);
-    try put(ev, out, "ok", bool_value(res.ok));
-    try put(ev, out, "exit", value.int_value(res.exit));
-    try put_text(ev, out, "action", res.action);
-    try put_text(ev, out, "stdout", res.stdout);
-    try put_text(ev, out, "stderr", res.stderr);
-    try put_text(ev, out, "text", res.text);
-    if (res.sha) |s| try put_text(ev, out, "sha", s);
-    if (res.branch) |b| try put_text(ev, out, "branch", b);
-    if (res.upstream) |u| try put_text(ev, out, "upstream", u);
-    if (res.ahead) |a| try put(ev, out, "ahead", value.int_value(a));
-    if (res.behind) |b| try put(ev, out, "behind", value.int_value(b));
-    if (res.clean) |cl| try put(ev, out, "clean", bool_value(cl));
-    if (res.current) |cur| try put_text(ev, out, "current", cur);
-    if (res.ref) |r| try put_text(ev, out, "ref", r);
-    if (res.path) |p| try put_text(ev, out, "path", p);
-    if (res.rev) |r| try put_text(ev, out, "rev", r);
-    if (res.more) |m| try put(ev, out, "more", bool_value(m));
-    if (res.files_count) |fc| try put(ev, out, "files", value.int_value(fc));
-    if (res.add_lines) |al| try put(ev, out, "add", value.int_value(al));
-    if (res.del_lines) |dl| try put(ev, out, "del", value.int_value(dl));
-    if (res.changed.len > 0) try put(ev, out, "changed", try text_list(ev, res.changed));
-    if (res.conflicts.len > 0) try put(ev, out, "conflicts", try text_list(ev, res.conflicts));
-
-    switch (res.items) {
-        .none => {},
-        .status => |list| {
-            const arr = try new_list(ev);
-            for (list, 1..) |it, i| {
-                const row = try new_table(ev);
-                try put_text(ev, row, "code", it.code);
-                try put_text(ev, row, "path", it.path);
-                try set_at(ev, arr, @intCast(i), value.table_value(row));
-            }
-            try put(ev, out, "items", value.table_value(arr));
-        },
-        .diff => |list| {
-            const arr = try new_list(ev);
-            for (list, 1..) |it, i| {
-                const row = try new_table(ev);
-                try put_text(ev, row, "path", it.path);
-                try put(ev, row, "add", value.int_value(it.add));
-                try put(ev, row, "del", value.int_value(it.del));
-                try put(ev, row, "binary", bool_value(it.binary));
-                try set_at(ev, arr, @intCast(i), value.table_value(row));
-            }
-            try put(ev, out, "items", value.table_value(arr));
-        },
-        .commits => |list| {
-            const arr = try new_list(ev);
-            for (list, 1..) |it, i| {
-                const row = try new_table(ev);
-                try put_text(ev, row, "hash", it.hash);
-                try put_text(ev, row, "subject", it.subject);
-                if (it.files.len > 0) try put(ev, row, "files", try text_list(ev, it.files));
-                try set_at(ev, arr, @intCast(i), value.table_value(row));
-            }
-            try put(ev, out, "commits", value.table_value(arr));
-            try put(ev, out, "items", value.table_value(arr));
-        },
-        .branches => |list| {
-            const arr = try new_list(ev);
-            for (list, 1..) |it, i| {
-                const row = try new_table(ev);
-                try put_text(ev, row, "name", it.name);
-                try put_text(ev, row, "sha", it.sha);
-                try put(ev, row, "current", bool_value(it.current));
-                try put_text(ev, row, "upstream", it.upstream);
-                try put(ev, row, "remote", bool_value(it.remote));
-                try set_at(ev, arr, @intCast(i), value.table_value(row));
-            }
-            try put(ev, out, "items", value.table_value(arr));
-        },
-        .tags => |list| {
-            const arr = try new_list(ev);
-            for (list, 1..) |it, i| {
-                const row = try new_table(ev);
-                try put_text(ev, row, "name", it.name);
-                try put_text(ev, row, "sha", it.sha);
-                try put_text(ev, row, "subject", it.subject);
-                try set_at(ev, arr, @intCast(i), value.table_value(row));
-            }
-            try put(ev, out, "items", value.table_value(arr));
-        },
-        .stashes => |list| {
-            const arr = try new_list(ev);
-            for (list, 1..) |it, i| {
-                const row = try new_table(ev);
-                try put_text(ev, row, "ref", it.ref);
-                try put(ev, row, "index", value.int_value(it.index));
-                try put_text(ev, row, "subject", it.subject);
-                try set_at(ev, arr, @intCast(i), value.table_value(row));
-            }
-            try put(ev, out, "items", value.table_value(arr));
-        },
-        .blame => |list| {
-            const arr = try new_list(ev);
-            for (list, 1..) |it, i| {
-                const row = try new_table(ev);
-                try put(ev, row, "line", value.int_value(it.line));
-                try put(ev, row, "last", value.int_value(it.last));
-                try put_text(ev, row, "commit", it.commit);
-                try put_text(ev, row, "author", it.author);
-                try put_text(ev, row, "date", it.date);
-                try put_text(ev, row, "text", it.text);
-                try set_at(ev, arr, @intCast(i), value.table_value(row));
-            }
-            try put(ev, out, "items", value.table_value(arr));
-        },
-    }
-    return out;
 }
 
 fn git_data_show(c: Call, out: TableId, spec: []const u8, raw: []const u8) LuaFailure![]const u8 {
@@ -9668,7 +9236,9 @@ fn data_field(ev: *Eval, answer: Value, field: []const u8) Value {
 // reference: src/cm_lib/tools.odin:649
 /// search{query=, in=, limit=} (or search("query")): the ranked hits of the project's search
 /// index over its lessons, plan entries and subagent reports, as {items, text}. q= and text=
-/// are query, k= and n= limit; in= a string is a list of one.
+/// are query, k= and n= limit; in= a string is a list of one, and scope= is in=.
+const SEARCH_IN_TWICE = "search: [\"in\"] and scope are the same field and they are not the " ++
+    "same. Next step: give one of them, search{query=\"...\", scope=\"lessons\"}";
 fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), "query", null));
@@ -9677,7 +9247,14 @@ fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     if (!search_has_query(ev, t)) return c.fail(SEARCH_NEEDS_QUERY);
     const out = try new_table(ev);
     try put(ev, out, "query", query);
-    try put(ev, out, "in", try list_of(ev, get(ev, t, "in")));
+    const in = get(ev, t, "in");
+    const scope = get(ev, t, "scope");
+    if (in.kind != .nil and scope.kind != .nil) {
+        const first = try ev.arena.dupe(u8, try json.encode(ev, &.{try list_of(ev, in)}));
+        const second = try json.encode(ev, &.{try list_of(ev, scope)});
+        if (!std.mem.eql(u8, first, second)) return c.fail(SEARCH_IN_TWICE);
+    }
+    try put(ev, out, "in", try list_of(ev, either(in, scope)));
     try put(
         ev,
         out,

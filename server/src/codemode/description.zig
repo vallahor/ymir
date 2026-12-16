@@ -206,7 +206,7 @@ const HTTP_CUTS = checked_cuts(&.{
     },
 });
 const GIT_CUTS = checked_cuts(&.{
-    .{ .op = .drop_line, .needle = "\n- git.<verb>", .sources = &CORE_PIECES },
+    .{ .op = .drop_line, .needle = "\n- git{", .sources = &CORE_PIECES },
     .{
         .op = .replace,
         .needle = "/curl/git/cat/",
@@ -541,7 +541,8 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
     for ([_][]const u8{ direct_main, direct_sub, direct_orch, direct_oracle }) |desc| {
         try testing.expect(std.mem.find(u8, desc, "pr{") == null);
         try testing.expect(std.mem.find(u8, desc, "issue{") == null);
-        try testing.expect(std.mem.find(u8, desc, "git.<verb>{dir?, flags?}:") != null);
+        const git_line = "- git{\"status\",\"-s\"} | git{args={...}, dir?}";
+        try testing.expect(std.mem.find(u8, desc, git_line) != null);
         try testing.expect(std.mem.find(u8, desc, "tests{packages?, names?}") != null);
         try testing.expect(std.mem.find(u8, desc, "depth=1 lists dir") != null);
         try testing.expect(std.mem.find(u8, desc, "where: {col=v} exact") != null);
@@ -579,8 +580,8 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(u8, desc, "[==[") != null);
     }
     for ([_][]const u8{ direct_main, direct_sub, direct_orch }) |desc| {
-        try testing.expect(std.mem.find(u8, desc, "add{paths?|all?|update?}") != null);
-        try testing.expect(std.mem.find(u8, desc, "merge, cherry_pick, stash") != null);
+        try testing.expect(std.mem.find(u8, desc, "git{\"add\",\"-A\"}") != null);
+        try testing.expect(std.mem.find(u8, desc, "git{\"mv\",a,b}; git{\"rm\",p}") != null);
         try testing.expect(std.mem.find(u8, desc, "never from memory") != null);
     }
     try testing.expect(std.mem.find(
@@ -658,7 +659,7 @@ test "codemode description: capability projection preserves empty cache-hit" {
     try testing.expect(std.mem.find(u8, direct_locked, "help{load=\"http\"}") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "- run{") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "procs{") == null);
-    try testing.expect(std.mem.find(u8, direct_locked, "- git.<verb>") == null);
+    try testing.expect(std.mem.find(u8, direct_locked, "git{") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "- edit{") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "- write{") == null);
     try testing.expect(std.mem.find(u8, direct_locked, "subagent.") == null);

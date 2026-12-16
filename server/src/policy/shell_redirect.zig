@@ -143,7 +143,7 @@ pub const REDIRECT_HELPERS = std.EnumArray(RedirectTarget, []const u8).init(.{
     .read = "read{}",
     .grep = "grep{}",
     .query = "query{}",
-    .git = "git.<verb>{}",
+    .git = "git{args={...}}",
     .http = "http{}",
     .stat = "stat{}",
     .disk_free = "disk_free{}",

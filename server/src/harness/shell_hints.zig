@@ -103,7 +103,7 @@ pub const Shell = struct {
     shown: std.EnumSet(Habit) = .empty,
     /// Read-only git helper hints already shown in this shell.
     git_read_shown: std.EnumSet(GitRead) = .empty,
-    /// Mutating git.<verb>{} hint already shown in this shell.
+    /// Mutating git{args} hint already shown in this shell.
     git_write_shown: bool = false,
     /// Native helper hints already shown in this shell.
     native_read_shown: std.EnumSet(NativeRead) = .empty,
@@ -198,7 +198,7 @@ pub const Shell = struct {
         return line;
     }
 
-    /// The mutating git.<verb>{} hint for `command`, at most once per shell.
+    /// The mutating git{args} hint for `command`, at most once per shell.
     fn git_write_once(
         shell: *Shell,
         io: Io,
@@ -613,7 +613,7 @@ pub fn native_read_of(arena: Allocator, command: []const u8) Allocator.Error!?Na
     return null;
 }
 
-/// True if `command` contains a mutating git subcommand covered by `git.<verb>{}`.
+/// True if `command` contains a mutating git subcommand covered by `git{args}`.
 pub fn has_git_write(arena: Allocator, command: []const u8) Allocator.Error!bool {
     var start: usize = 0;
     var segments: u32 = 0;
@@ -1387,7 +1387,7 @@ test "shell hints: read-only git commands suggest query{} helpers once per subco
         );
     }
 
-    // Mutating git commands covered by git.<verb>{} emit GIT_WRITE_HINT once per shell.
+    // Mutating git commands covered by git{args} emit GIT_WRITE_HINT once per shell.
     const write_positives = [_][]const u8{
         "git add -A && git commit -m \"x\"",
         "cd repo && git add a.lua && git commit -q -m \"x\" && git push -q",
