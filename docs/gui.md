@@ -14,9 +14,8 @@ zig build run -- gui
 To build only `ymir-gui` without running it, run `zig build gui` (or `zig build` to install
 `ymir-gui`, `ymir`, `ymir-server`, and `libfff_c.*` together in `zig-out/bin/`). Licences of SDL,
 Clay, stb, themes, icons, and fonts are in `zig-out/share/licenses/ymir-gui/` and
-`zig-out/share/licenses/clay/`. Select the UI mode with `-Dui=tui|gui|both` (default `both`):
-`-Dui=tui` skips SDL and GUI compilation, and `-Dui=gui` skips the TUI. `zig build check` and
-`zig build gui_test` cover the GUI. `zig build run -- gui [ARGS]` (or `zig build run_gui -- ARGS`)
+`zig-out/share/licenses/clay/`. Select the UI mode with `-Dui=tui|gui|both` (default `tui`):
+`-Dui=tui` skips SDL and GUI compilation, and `-Dui=gui` skips the TUI. `zig build check -Dui=gui` and
 builds and starts `zig-out/bin/ymir-gui`.
 ## Text faces
 

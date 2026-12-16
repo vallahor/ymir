@@ -112,6 +112,47 @@ disappeared?** If not, it does not belong in production source.
   boundary;
 - keeping fixtures and helper wrappers inside `*_test.zig` files.
 
+
+## Keep tests fast to compile and run
+
+Ymir's test build is designed so inner-loop checks take seconds without weakening assertions:
+
+- **Runtime filtering (`-Dfilter=...`) never recompiles:** `build.zig` never sets `.filters` on
+  `b.addTest(...)`. `tools/test_impact.zig` queries cached test metadata and runs matching indices
+  over Zig's `--listen=-` protocol (~1 s filter switch). Keep `check` steps on separate non-emitted
+  `b.addTest(...)` instances (never pass a binary already given to `b.addRunArtifact` into `check`,
+  or `zig build check` will link binaries).
+- **Use fast leaf roots and zero-fixture steps for inner-loop work:**
+  - `zig build test_server_lua` (Lua 5.4 VM, regex, script runner — ~12 s cold)
+  - `zig build test_server_foundation` (wire, SQLite store, spend, vault, platform, process, loop — ~12 s cold)
+  - `zig build test_server_providers` (provider adapters, SSE/stream parsers, usage, pool — ~12 s cold)
+  - `zig build test_server_syntax` (tree-sitter grammars, AST rules, highlighting, census — ~25 s cold)
+  - `zig build test_server_unit` (or `-Dfixtures=false`): full server test root without building
+    `ymir-server` or the `fake-*` / native-plugin fixtures.
+  - `zig build verify_table -Dbase=<base>` prints a `fast:` line with the right inner-loop step
+    and routes leaf-only `*_test.zig` edits directly to the leaf step.
+- **Keep leaf layers acyclic:** shared closed enums and pure utilities belong in leaf files
+  (`server/src/codemode/tool_names.zig`, `server/src/platform/glob.zig`, `providers/types.zig`),
+  never imported through `agent/`, `harness/`, `codemode/`, or `plugin/`, which pull `stb_png` and
+  the entire server strongly connected component.
+- **Parallel sharding by default:** unfiltered `zig build test`, `zig build test_server`, and
+  `zig build test_impact` run `server_tests` across 4 isolated `safe_root` shards via
+  `tools/test_shards.zig` (`-Dshards=1..16`, `--format=zig|tsv`). Only host-wide exclusive cases
+  (macOS `/Volumes` RAM-disk mounts) belong in `SERIAL_ONLY`.
+- **Keep individual tests fast in Debug without weakening invariants:**
+  - Forward `.zig-cache/test-zig-global` as `ZIG_GLOBAL_CACHE_DIR` in isolated `safe_root` drivers
+    so nested `zig build` tests do not rebuild Zig `std` on every run (never touch real `$HOME`).
+  - Pass `-fno-sanitize=undefined` to `zig cc` inside fresh sandboxed cache dirs to skip rebuilding
+    `ubsan_rt` from scratch.
+  - Use a resettable scratch `ArenaAllocator` inside hot Debug loops instead of `testing.allocator`
+    per iteration (which captures DWARF stack traces on every allocation), and keep single-slot
+    caches (such as `regex.Cache`) warm by hoisting pattern/flag loops outside data loops.
+  - Prefer ordinary configurable timeouts (`runner --lock-wait-ms`, `SpawnOptions.lock_wait_ms`)
+    over sleeping 10–15 s in live contention tests, and pin tiny executables on RAM disks instead
+    of copying the 200+ MiB debug test binary.
+  - Default `-Dui` is `tui` (skipping the legacy Zig `ui/gui/` SDL build during the Rust GUI port;
+    pass `-Dui=gui` or `-Dui=both` when touching `ui/gui/`). Note: Zig 0.17.1's self-hosted
+    backend (`.use_llvm = false`) is not usable on macOS aarch64 for C-linked leaf test binaries.
 ## Handoff reporting
 
 In a lane's `done{}` report, include a **Tests** line: either `"No new tests

@@ -51,8 +51,7 @@ The step exits with 0 when every step exits with 0, else with 1. A step has no t
 ## Local build and run (`zig-out/bin/`)
 
 `zig build` installs `ymir-server`, `ymir` (POSIX TUI), `ymir-gui`, and `libfff_c.*` side by side
-in `zig-out/bin/` (selected by `-Dui=none|tui|gui|both`, default `both`). This matches the shipped
-layout so each binary finds its sibling `ymir-server` and `libfff_c.*` without wrapper scripts or
+in `zig-out/bin/` (selected by `-Dui=none|tui|gui|both`, default `tui`). This matches the shipped
 symlink pointers.
 
 | Command | Effect |

@@ -5,7 +5,7 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
 - `ui/client/` and `ui/ymui/`: shared wire client and Clay layout/component modules (no SDL or
   GPU dependency); they talk to the server only through the wire.
 - `ui/tui/`, `ui/app/`, and `ui/gui/`: terminal UI (`ymir`) and desktop GUI (`ymir-gui`)
-  frontends. Selectable with `-Dui=none|tui|gui|both` (default `both`).
+  frontends. Selectable with `-Dui=none|tui|gui|both` (default `tui`).
 - `gui/`: the new desktop GUI in Rust on Rune (`anomalyco/rune` at a pinned rev), its own Cargo
   workspace and toolchain; `zig build gui_rs|run_gui_rs|gui_rs_check|gui_rs_test`. `ui/gui/` stays
   the live reference until it is replaced.
@@ -38,14 +38,14 @@ Operational rules, review policy, gate workflows, and cache management: [docs/de
   `zig build run -- gui|tui|server`) and verify real interactive GUI flows (e.g.
   `YMIR_HEADLESS_REAL=1 ./zig-out/bin/ymir-gui --headless ...`) before handing off UI/host changes.
 ## Fast verification path
-- While iterating: `zig build check` (or `check{}`) only; never run tests between edits or in every
-  codemode call. Server-only: `zig build check -Dui=none`; client-only: `zig build check_clients`.
-- Tests: `"No new tests needed"` is the default when existing tests cover the path or the change is
-  copy/docs/refactor; add a test only for silent-break invariants or bug regressions ([docs/testing.md](docs/testing.md)).
-- Before `done{}` (once, after the last edit, `<base>` = merged main): `zig build check`, narrow
-  `-Dfilter` tests from `zig build verify_table -Dbase=<base>` (skip test runs for docs/copy-only
-  changes), `zig build diff_lint -Dbase=<base>`, `zig fmt`, and `zig-lang` handoff items 3 and 5-9.
-- Full handoff, review blockers, gate (`green/<sha>`), and cleanup: [docs/development.md](docs/development.md).
+- While iterating: `zig build check` (`check{}`) only; never run tests between edits. Server-only:
+  `zig build check -Dui=none`; client-only: `zig build check_clients`.
+- Fast inner-loop tests: prefer `test_server_lua|foundation|providers|syntax` (~12–25 s) or
+  `test_server_unit` (`-Dfixtures=false`) with runtime `-Dfilter=...` (~1 s switch); default `test`
+  and `test_server` run 4 parallel shards (`-Dshards=N`). Keep leaf roots acyclic, never pass
+  `.filters` to `b.addTest`, and avoid hot Debug-allocator loops or unconfigurable multi-second waits ([docs/testing.md](docs/testing.md)).
+- Tests default to `"No new tests needed"` unless protecting silent-break invariants or regressions.
+- Before `done{}` (once after final edit): `zig build check`, narrow `-Dfilter` tests from `zig build verify_table -Dbase=<base>` (skip for docs/copy), `zig build diff_lint -Dbase=<base>`, `zig fmt`, `zig-lang` handoff items 3, 5-9. Full gate/handoff: [docs/development.md](docs/development.md).
 ## Backlog
 Project-wide work items, bugs, and follow-ups live in `planner.db` (`backlog` table), never only in chat memory:
 - **Add:** `backlog{add="[area] concise summary", kind="task"}` (or `kind="question"`).
