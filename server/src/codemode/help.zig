@@ -479,9 +479,11 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "created, backlog, requests, commitments, commitment_parts, strategies, handoffs. " ++
         "Dot-paths " ++
         "traverse relations (runs: plan.title); of= reads another session/run.\n" ++
-        "- The Ymir databases (strict built-in names and closed SQL table sets): " ++
+        "- The Ymir databases (CLOSED WORLD -- ONLY these 4 built-in DBs and ONLY these listed " ++
+        "singular SQL tables exist; NOTHING else exists or is readable in these DBs; ALWAYS call " ++
+        "schema=true before any sql= and never guess column names): " ++
         "query{db=\"project\"|\"planner\"|\"ymir\"|\"session\"|\"<session_or_run_id>\", " ++
-        "schema=true|sql=...|from=\"<table>\"} (schema=true first for columns; " ++
+        "schema=true|sql=...|from=\"<table>\"} (" ++
         "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting; " ++
         "planner: criterion|decision|entry|link|plan|plan_seq|run_verdict|step " ++
         "(table is plan, not planner; backlog/requests use query{from=\"backlog\"|\"requests\"}); " ++

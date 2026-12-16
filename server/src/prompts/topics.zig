@@ -157,7 +157,9 @@ pub fn card(topic: Topic) Card {
             \\  query{db="project"|"planner"|"ymir"|"session"|"<session_or_run_id>"|"path.db",
             \\        schema?=true, sql?, from?, args?, limit?=200, project?, of?}
             \\Returns: {columns, rows={{col=val}}, count, more, text}
-            \\Strict default databases & SQL tables (closed sets; singular names):
+            \\Strict built-in databases & SQL tables (CLOSED WORLD -- ONLY these 4 built-in DBs and
+            \\ONLY these listed singular tables exist; NOTHING else exists or is readable in these
+            \\DBs; ALWAYS call schema=true before sql= and NEVER guess column names):
             \\  - db="project": event | kv | lesson | mail | run | run_result | run_summary |
             \\    run_test | setting
             \\  - db="planner": criterion | decision | entry | link | plan | plan_seq |
@@ -165,8 +167,8 @@ pub fn card(topic: Topic) Card {
             \\    query{from="backlog"|"requests"} for backlog/requests)
             \\  - db="ymir": ask_log | kv | model_price | queue | usage_ledger
             \\  - db="session" or "<session_or_run_id>": agent_message | event | inbox | item |
-            \\    meta | policy_event | provider_request | queue | setting (no "transcript" table;
-            \\    use transcript{})
+            \\    meta | policy_event | provider_request | queue | setting (no "transcript" or
+            \\    "messages" table; use transcript{})
             \\Limits & defaults:
             \\  - Prefer query{from=...} for Ymir entities (plural: sessions, runs, events,
             \\    messages, plans, steps, backlog, requests, lessons, handoffs).

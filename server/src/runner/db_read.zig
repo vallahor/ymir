@@ -2653,8 +2653,68 @@ fn names_connection(target: Target) Error!sqlite.Db {
     var connection = try sqlite.Db.open_workspace();
     errdefer connection.close();
     for (schema.of(kind).objects) |object| try connection.exec(object.sql);
-    if (kind == .project) try connection.exec(schema.in_place.approval.sql);
+    if (kind == .project) {
+        try connection.exec(schema.in_place.approval.sql);
+        try connection.exec(schema.in_place.run_result.sql);
+        try connection.exec(schema.in_place.run_test.sql);
+        try connection.exec(schema.in_place.lesson.sql);
+    }
     return connection;
+}
+
+/// Whether `table` is actually readable through `target` (never advertise left-out/denied tables).
+fn readable_table_for_target(target: Target, table: []const u8) bool {
+    return switch (target) {
+        .project => listed(table, &PROJECT_TABLE_NAMES),
+        .planner => listed(table, &PLANNER_TABLE_NAMES),
+        .cross_project => |pt| switch (pt.kind) {
+            .planner => listed(table, &PLANNER_TABLE_NAMES),
+            .project => listed(table, &PROJECT_TABLE_NAMES),
+        },
+        .ymir => listed(table, &YMIR_TABLE_NAMES),
+        .session => listed(table, SESSION_TABLES),
+        .external => readable_table(.external, table),
+    };
+}
+
+/// Whether `table_lower` appears as a table target immediately after `FROM` or `JOIN` in `sql_lower`.
+fn has_from_join_table(sql_lower: []const u8, table_lower: []const u8) bool {
+    var i: usize = 0;
+    var expect_table = false;
+    while (i < sql_lower.len) {
+        const c = sql_lower[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '"' or c == '`' or
+            c == '[' or c == ']')
+        {
+            i += 1;
+            continue;
+        }
+        if ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_') {
+            const start = i;
+            while (i < sql_lower.len and ((sql_lower[i] >= 'a' and sql_lower[i] <= 'z') or
+                (sql_lower[i] >= '0' and sql_lower[i] <= '9') or sql_lower[i] == '_'))
+            {
+                i += 1;
+            }
+            const tok = sql_lower[start..i];
+            if (expect_table) {
+                // Skip schema qualifier like `main.run_result`.
+                if (i < sql_lower.len and sql_lower[i] == '.') {
+                    i += 1;
+                    continue;
+                }
+                if (std.mem.eql(u8, tok, table_lower)) return true;
+                expect_table = false;
+            }
+            if (std.mem.eql(u8, tok, "from") or std.mem.eql(u8, tok, "join")) {
+                expect_table = true;
+            }
+            continue;
+        }
+        expect_table = false;
+        i += 1;
+    }
+    return false;
 }
 
 const NEAR_PART = 3;
@@ -2705,7 +2765,14 @@ fn miss_hint(
     raw_name: []const u8,
     notes: []const project_notes.DbNote,
 ) Error![]const u8 {
-    const tables = try names_of(names, arena, null);
+    const raw_tables = try names_of(names, arena, null);
+    var readable_list: std.ArrayList([]const u8) = .empty;
+    for (raw_tables) |table| {
+        if (readable_table_for_target(failing.target, table)) {
+            try readable_list.append(arena, table);
+        }
+    }
+    const tables = readable_list.items;
     if (tables.len == 0) return "";
     var missing = std.mem.trim(u8, raw_name, " \t\r\n");
     if (std.mem.findAny(u8, missing, " ;\n")) |end| missing = missing[0..end];
@@ -2713,8 +2780,16 @@ fn miss_hint(
     const sql_lower = try std.ascii.allocLowerString(arena, failing.sql);
     var named: std.ArrayList([]const u8) = .empty;
     for (tables) |table| {
-        if (has_word(sql_lower, try std.ascii.allocLowerString(arena, table))) {
+        const lower = try std.ascii.allocLowerString(arena, table);
+        if (has_from_join_table(sql_lower, lower)) {
             try named.append(arena, table);
+        }
+    }
+    if (named.items.len == 0) {
+        for (tables) |table| {
+            if (has_word(sql_lower, try std.ascii.allocLowerString(arena, table))) {
+                try named.append(arena, table);
+            }
         }
     }
     var text = std.Io.Writer.fixed(try arena.alloc(u8, HINT_BYTES_MAX));
@@ -2724,7 +2799,8 @@ fn miss_hint(
         try write_joined(&text, tables, ", ");
         near = try closest(arena, missing, tables);
     } else {
-        const few = named.items.len == 0 and tables.len <= ALL_TABLES_MAX;
+        const is_external = failing.target == .external;
+        const few = is_external and named.items.len == 0 and tables.len <= ALL_TABLES_MAX;
         const shown = if (few) tables else named.items;
         var all: std.ArrayList([]const u8) = .empty;
         for (shown) |table| {
@@ -2746,7 +2822,7 @@ fn miss_hint(
         }
     }
     const missing_lower = try std.ascii.allocLowerString(arena, missing);
-    const HintTableAlias = enum { transcript, backlog, requests };
+    const HintTableAlias = enum { transcript, messages, backlog, requests };
     if (kind == .table) if (std.meta.stringToEnum(HintTableAlias, missing_lower)) |alias| {
         switch (alias) {
             .transcript => try text.writeAll(
@@ -2754,6 +2830,11 @@ fn miss_hint(
                     "transcript{id=\"session\", tool=\"codemode\", last=200} " ++
                     "(returns .items with n, role, tool, is_error, text) " ++
                     "or query agent_message/item.",
+            ),
+            .messages => try text.writeAll(
+                "\nnote: no SQL table \"messages\" exists; use " ++
+                    "transcript{id=\"session\", last=200}, query{from=\"messages\"}, " ++
+                    "or query agent_message.",
             ),
             .backlog => try text.writeAll(
                 "\nnote: backlog is not a readable SQL table here; use " ++
@@ -4065,10 +4146,8 @@ test "db read: each bypass form of a left-out table gets the reference refusal" 
     // Statements prepare with no virtual tables, so no pragma function reads a table.
     try expect_db(place, arena,
         \\{"sql":"SELECT * FROM pragma_table_info('share')"}
-    , "db: no such table: pragma_table_info; tables: approval, bell, claim, criterion, " ++
-        "decision, entry, event, kv, link, mail, plan, plan_link, reply, request, run, " ++
-        "run_summary, search_doc, search_unit, session, setting, share, step, summary, " ++
-        "task_context_bundle, task_context_record, task_context_task\n" ++
+    , "db: no such table: pragma_table_info; tables: event, kv, lesson, mail, run, " ++
+        "run_result, run_summary, run_test, setting\n" ++
         "Next step: query{db=\"project\", schema=true}");
     try expect_db(place, arena,
         \\{"sql":"SELECT 1; SELECT 2"}
@@ -5592,6 +5671,67 @@ test "db read: strict default db names and table lists stay in sync with prompts
     try testing.expect(
         std.mem.find(u8, bad_backlog.text, "query{from=\"backlog\"") != null,
     );
+
+    // Column miss on run_result reports run_result strict fields (not `run` from SELECT run).
+    try project.exec(schema.in_place.run_result.sql);
+    const bad_rr_col = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"sql\":\"SELECT run, status FROM run_result\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_rr_col.failed);
+    try testing.expect(
+        std.mem.find(u8, bad_rr_col.text, "run_result strict fields: run, at, data") != null,
+    );
+    try testing.expect(std.mem.find(u8, bad_rr_col.text, "run strict fields:") == null);
+
+    // Table miss on project lists ONLY readable tables (never approval/share/session).
+    const bad_proj_tbl = try db(
+        place,
+        testing.io,
+        arena,
+        "{\"name\":\"project\",\"sql\":\"SELECT * FROM nope_xyz\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_proj_tbl.failed);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            bad_proj_tbl.text,
+            "tables: event, kv, lesson, mail, run, run_result, run_summary, run_test, setting",
+        ) != null,
+    );
+    try testing.expect(std.mem.find(u8, bad_proj_tbl.text, "approval") == null);
+
+    // Table miss for `messages` on session DB omits denied `peer` and points to agent_message.
+    var session_db = try fixture_db(tmp.dir, arena, "session.db");
+    defer session_db.close();
+    try session_db.exec(
+        \\CREATE TABLE meta(k INTEGER PRIMARY KEY, id TEXT);
+        \\INSERT INTO meta VALUES (0, 's_1');
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, data TEXT);
+        \\CREATE TABLE peer(id TEXT);
+    );
+    var session_place = place;
+    session_place.session = session_db.filename();
+    const bad_msg_tbl = try db(
+        session_place,
+        testing.io,
+        arena,
+        "{\"name\":\"session\",\"sql\":\"SELECT * FROM messages\"}",
+        &stop,
+        null,
+        .{},
+    );
+    try testing.expect(bad_msg_tbl.failed);
+    try testing.expect(std.mem.find(u8, bad_msg_tbl.text, "peer") == null);
+    try testing.expect(std.mem.find(u8, bad_msg_tbl.text, "agent_message") != null);
 }
 
 test {

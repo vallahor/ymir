@@ -629,6 +629,16 @@ test "codemode description: direct omits cold tools upfront and keeps the run{} 
         try testing.expect(std.mem.find(
             u8,
             desc,
+            "CLOSED WORLD: ONLY these 4 built-in DBs and ONLY these listed singular tables exist",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
+            "ALWAYS call schema=true before any sql=",
+        ) != null);
+        try testing.expect(std.mem.find(
+            u8,
+            desc,
             "project: event|kv|lesson|mail|run|run_result|run_summary|run_test|setting",
         ) != null);
         try testing.expect(std.mem.find(
