@@ -147,15 +147,17 @@ impl<T: Transport> State<T> {
         }
         // A note not yet taken concerns the draft shown now.
         self.take_note();
+        let shown = std::mem::take(&mut self.dock.attachments);
+        let mut restored = self.dock.drafts.remove(session).unwrap_or_default();
+        restored.attachments.adopt_waker(&shown);
         let draft = Draft {
             text: std::mem::take(&mut self.composer.text),
-            attachments: std::mem::take(&mut self.dock.attachments),
+            attachments: shown,
         };
         self.dock.drafts.insert(previous, draft);
         self.client.select(session);
-        let draft = self.dock.drafts.remove(session).unwrap_or_default();
-        self.replace(draft.text);
-        self.dock.attachments = draft.attachments;
+        self.replace(restored.text);
+        self.dock.attachments = restored.attachments;
         for note in self.client.take_parked_notes(session) {
             self.apply_note(note);
         }

@@ -61,6 +61,16 @@ impl Attachments {
         self.waker = Some(waker);
     }
 
+    /// Gives a draft restored without a waker the waker of `from`, so its drops and
+    /// thumbnails still wake the frame loop.
+    pub fn adopt_waker(&mut self, from: &Attachments) {
+        if self.waker.is_none()
+            && let Some(waker) = &from.waker
+        {
+            self.set_waker(Arc::clone(waker));
+        }
+    }
+
     fn key(&mut self) -> Option<u32> {
         if self.items.len() >= IMAGES_MAX {
             return None;
