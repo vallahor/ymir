@@ -18,6 +18,7 @@ const claude_settings = @import("claude_settings.zig");
 const Backend = claude_module.Backend;
 const FakeAgent = agent_module.FakeAgent;
 const Native = @import("../agent/agent.zig");
+const fold_module = @import("../agent/fold.zig");
 const Guide = @import("../agent/guide.zig");
 const created_paths = @import("../subagent/created_paths.zig");
 const prompt = @import("../agent/prompt.zig");
@@ -1506,6 +1507,7 @@ pub fn run(
     models.subagent = subagent_run != null;
     // The bench's context size folds a main session early; a subagent keeps its settings.
     if (!models.subagent) models.fold_at_env = env_fold_at(init.environ_map);
+    if (env_fold_policy(init.environ_map)) |fold_policy| models.base.fold_policy = fold_policy;
     const context = try models.context_settings(arena, &loaded.stack);
     models.set_fold_at(context.at);
     models.set_fold_keep(context.keep);
@@ -2435,6 +2437,12 @@ const ModelConfig = struct {
 /// The bench runner's context size in tokens: a main session folds past it, over the `context`
 /// setting's `at`.
 const CTX_AT_ENV = "CTX_AT";
+
+/// The fold policy that `YMIR_FOLD_POLICY` names; null: not set or no policy.
+fn env_fold_policy(env: *const std.process.Environ.Map) ?fold_module.FoldPolicy {
+    const text = env.get(fold_module.POLICY_ENV) orelse return null;
+    return fold_module.parse_policy(text);
+}
 
 /// The fold trigger that `CTX_AT` gives; 0: not set, 0 or not a number.
 fn env_fold_at(env: *const std.process.Environ.Map) u64 {

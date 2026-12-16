@@ -220,6 +220,8 @@ fold_at: std.atomic.Value(u64),
 fold_keep: std.atomic.Value(u64),
 fold_notice: std.atomic.Value(u64),
 fold_noticed: bool = false,
+/// A `.deliver_first` threshold fold was put off for one request: the next check folds.
+deferred_fold_due: bool = false,
 compact_requested: std.atomic.Value(bool) = .init(false),
 /// Focus instructions for a deferred compact requested while a turn is running (under `mutex`).
 compact_instructions: []u8 = &.{},
@@ -570,6 +572,9 @@ pub const Config = struct {
     fold_keep: u64 = 0,
     /// Tokens before the fold trigger at which one pre-fold notice is appended; 0: off.
     fold_notice: u64 = 0,
+    /// When a threshold fold runs (`YMIR_FOLD_POLICY` at the runner edge; default
+    /// `.before_turn`).
+    fold_policy: fold.FoldPolicy = .before_turn,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     git_env: ?*const std.process.Environ.Map = null,
     /// Optional shared private-index cache for fast git status in guide and turn tree prints.
@@ -3472,6 +3477,17 @@ fn fold_if_due(native: *Native) TurnError!void {
 
 const FoldRequest = enum { threshold, forced };
 
+/// The newest history message carries a tool result the model has not answered yet.
+fn newest_is_tool_result(messages: []const types.Message) bool {
+    if (messages.len == 0) return false;
+    const newest = messages[messages.len - 1];
+    for (newest.blocks) |block| switch (block) {
+        .tool_result => return true,
+        else => {},
+    };
+    return false;
+}
+
 const FoldCut = struct {
     keep: usize,
     keep_row: i64,
@@ -3537,7 +3553,25 @@ fn fold_run(
     const ratio = native.context_ratio;
     const current = try native.context_view(arena, false);
     const tokens_before = fold.scale_tokens(fold.tokens(current), ratio);
-    if (reason == .threshold and tokens_before <= threshold) return null;
+    switch (reason) {
+        .forced => native.deferred_fold_due = false,
+        .threshold => switch (fold.decide_threshold(
+            native.config.fold_policy,
+            window,
+            threshold,
+            @intCast(@max(tokens_before, 0)),
+            0,
+            newest_is_tool_result(messages),
+            native.deferred_fold_due,
+        )) {
+            .below_threshold => return null,
+            .defer_deliver_first => {
+                native.deferred_fold_due = true;
+                return null;
+            },
+            .fold_now => native.deferred_fold_due = false,
+        },
+    }
     // Save before selecting the cut: the first kept row can be a separate skill event.
     try native.save(false);
     try native.flush_skills();

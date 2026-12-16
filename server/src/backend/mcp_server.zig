@@ -15,6 +15,7 @@ const descriptor = @import("descriptor.zig");
 const CallFilter = descriptor.CallFilter;
 const AgentTool = @import("../codemode/agent_tool.zig");
 const context_budget = @import("../codemode/context_budget.zig");
+const trim = @import("../codemode/trim.zig");
 const lua_ast = @import("../lua/ast.zig");
 const LuaParser = @import("../lua/parser.zig");
 const fd_module = @import("../loop/fd.zig");
@@ -1095,23 +1096,27 @@ fn apply_response_cap_and_envelope(
     const env_limit = @min(cap / 2, MAX_PIGGYBACK_ENVELOPE_BYTES);
     const env_slice = utf8_prefix(envelope, env_limit);
     const spill_path = self.write_spill_file(arena, body);
-    // Measure worst-case notice length first (using body.len digits for kept and remaining).
-    const max_notice = try format_spill_notice(arena, body.len, body.len, spill_path);
-    const max_overhead = max_notice.len + env_slice.len;
+    // Measure the worst-case notice length first: kept and remaining each have at most the
+    // digits of body.len (the notice with kept 0 has one kept digit).
+    const zero_notice = try format_spill_notice(arena, 0, body.len, spill_path);
+    const digits_max: usize = @intCast(std.fmt.count("{d}", .{body.len}));
+    const max_overhead = zero_notice.len + digits_max - 1 + env_slice.len;
     const room = if (cap > max_overhead) cap - max_overhead else 0;
-    var prefix = utf8_prefix(body, room);
-    // Prefer breaking on a newline when it retains at least half of the allowed prefix.
-    if (prefix.len > 0 and prefix.len < body.len) {
-        if (std.mem.findScalarLast(u8, prefix, '\n')) |nl| {
-            if (nl >= prefix.len / 2) prefix = prefix[0..nl];
-        }
-    }
-    const notice = try format_spill_notice(arena, prefix.len, body.len, spill_path);
-    if (prefix.len + notice.len + env_slice.len > cap) {
-        const safe_keep = cap -| (notice.len + env_slice.len);
-        prefix = utf8_prefix(body, safe_keep);
-    }
-    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, notice, env_slice });
+    // Raw output keeps whole lines from the head and the tail; other output keeps whole lines
+    // from the head. Each cut ends at a line break when one is within the room.
+    const cut: trim.HeadTail = switch (payload_kind) {
+        .code => code: {
+            const prefix = trim.line_prefix(body, room);
+            break :code .{ .text = prefix, .kept_bytes = prefix.len };
+        },
+        .raw => try trim.head_tail(arena, body, room) orelse raw: {
+            const prefix = trim.line_prefix(body, room);
+            break :raw .{ .text = prefix, .kept_bytes = prefix.len };
+        },
+    };
+    const notice = try format_spill_notice(arena, cut.kept_bytes, body.len, spill_path);
+    assert(room == 0 or cut.text.len + notice.len + env_slice.len <= cap);
+    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ cut.text, notice, env_slice });
 }
 
 fn utf8_prefix(s: []const u8, max_bytes: usize) []const u8 {
@@ -2794,6 +2799,27 @@ test "backend_mcp: explicit max_response_bytes override takes precedence over dy
     try std.testing.expect(capped.len <= 512);
     try std.testing.expect(std.mem.find(u8, capped, "truncated for ACP") != null);
     try std.testing.expect(std.mem.find(u8, capped, "remaining)") != null);
+
+    // Line output keeps whole lines: code from the head, raw from the head and the tail.
+    var lines: std.ArrayList(u8) = .empty;
+    for (0..40) |i| try lines.print(arena, "line {d:0>2} abcdefghijklmnopqrstuvwxyz\n", .{i});
+    const code_cut =
+        try override_srv.apply_response_cap_and_envelope(arena, lines.items, "", .code);
+    try std.testing.expect(code_cut.len <= 512);
+    const code_notice = std.mem.find(u8, code_cut, "\n... [truncated for ACP").?;
+    try std.testing.expect(std.mem.endsWith(u8, code_cut[0..code_notice], "xyz"));
+    try std.testing.expect(std.mem.find(u8, code_cut, "[omitted ") == null);
+
+    const raw_cut =
+        try override_srv.apply_response_cap_and_envelope(arena, lines.items, "", .raw);
+    try std.testing.expect(raw_cut.len <= 512);
+    try std.testing.expect(std.mem.startsWith(u8, raw_cut, "line 00 "));
+    const marker = std.mem.find(u8, raw_cut, "\n... [omitted ").?;
+    try std.testing.expect(std.mem.endsWith(u8, raw_cut[0..marker], "xyz"));
+    const last_line = "line 39 abcdefghijklmnopqrstuvwxyz\n";
+    try std.testing.expect(std.mem.find(u8, raw_cut, last_line) != null);
+    const raw_notice = std.mem.find(u8, raw_cut, "\n... [truncated for ACP").?;
+    try std.testing.expect(raw_notice > marker);
 }
 
 test "backend_mcp: mcp_server force_stop stops active run, handles idle, and enforces auth" {

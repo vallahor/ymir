@@ -108,6 +108,8 @@ pub const ContextBudget = context_budget.ContextBudget;
 pub const ContextTier = context_budget.ContextTier;
 pub const PayloadKind = context_budget.PayloadKind;
 pub const WindowGuard = context_budget.WindowGuard;
+pub const BudgetPolicy = context_budget.BudgetPolicy;
+pub const BudgetInputs = context_budget.BudgetInputs;
 pub const WaitPolicy = wait_loop.WaitPolicy;
 pub const WaitProgress = wait_loop.WaitProgress;
 

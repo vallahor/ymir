@@ -4,6 +4,7 @@
 //! proven transport ceilings.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const NestedOp = @import("NestedOp.zig");
 
 /// Closed context-window tier used to scale inline output, spill, and scout budgets.
@@ -25,6 +26,56 @@ pub const PayloadKind = enum(u8) {
     /// Raw shell/log output (`bash`, `powershell`, command output) — capped tighter than `.code`.
     raw,
 };
+
+/// Closed budget policy. `.tier` (the default) scales caps from the window tier only;
+/// `.dynamic_headroom` is an A/B candidate (Decision 415) that also scales them from the tokens
+/// left before the fold trigger.
+pub const BudgetPolicy = enum(u8) { tier, dynamic_headroom };
+
+/// The environment variable that selects a `BudgetPolicy` at the runner edge.
+pub const POLICY_ENV = "YMIR_BUDGET_POLICY";
+
+/// Decodes a policy name at the edge; null for an unknown name.
+pub fn parse_policy(raw: []const u8) ?BudgetPolicy {
+    return std.meta.stringToEnum(BudgetPolicy, std.mem.trim(u8, raw, " \t"));
+}
+
+/// Inputs to `ContextBudget.for_budget`; `0` means unknown or not scoped.
+pub const BudgetInputs = struct {
+    context_window: u64 = 0,
+    fold_at: u64 = 0,
+    ctx_tokens: u64 = 0,
+    transport_max: u32 = 0,
+    policy: BudgetPolicy = .tier,
+};
+
+/// Whether a payload fits its inline cap.
+pub const FitStatus = union(enum) {
+    fits: struct { remaining_bytes: u32 },
+    exceeds: struct { overflow_bytes: u32, cap_bytes: u32 },
+};
+
+/// Fold trigger mirror of `agent/fold.zig` `trigger` (kept here so codemode does not depend
+/// on the agent): the default trigger cap and the output reserve.
+const FOLD_AT_DEFAULT_MAX: u64 = 180_000;
+const FOLD_RESERVE_PERCENT: u64 = 15;
+const FOLD_RESERVE_TOKENS_MIN: u64 = 16_000;
+/// Estimated bytes per token for the dynamic headroom policy.
+const BYTES_PER_TOKEN: u64 = 4;
+
+/// The fold trigger in tokens for `window` and the configured `fold_at` (`0`: the default).
+/// An unknown window uses `fold_at`, else `FOLD_AT_DEFAULT_MAX`.
+fn fold_trigger_tokens(window: u64, fold_at: u64) u64 {
+    if (window == 0) return if (fold_at > 0) fold_at else FOLD_AT_DEFAULT_MAX;
+    const share = window / 100 * FOLD_RESERVE_PERCENT + window % 100 * FOLD_RESERVE_PERCENT / 100;
+    const limit = @max(window -| @max(share, FOLD_RESERVE_TOKENS_MIN), window / 2);
+    if (fold_at == 0) return @min(limit, FOLD_AT_DEFAULT_MAX);
+    return @min(fold_at, limit);
+}
+
+fn clamp_bytes(value: u64, low: u32, high: u32) u32 {
+    return @intCast(std.math.clamp(value, low, high));
+}
 
 /// Upper token bounds (inclusive) for each context tier.
 pub const COMPACT_WINDOW_MAX: u64 = 64 * 1024;
@@ -78,9 +129,9 @@ pub const ContextBudget = struct {
                 .scout_file_bytes_max = 256 * 1024,
                 .scout_explicit_file_bytes_max = 512 * 1024,
                 .scout_source_bytes_max = 8 * 1024 * 1024,
-                .query_default_rows = 20,
-                .query_inline_bytes = 8 * 1024,
-                .query_body_bytes_max = 2 * 1024,
+                .query_default_rows = 30,
+                .query_inline_bytes = 10 * 1024,
+                .query_body_bytes_max = 3 * 1024,
                 .query_handoff_bytes_max = 6 * 1024,
             },
             .standard => .{
@@ -92,10 +143,10 @@ pub const ContextBudget = struct {
                 .scout_file_bytes_max = 512 * 1024,
                 .scout_explicit_file_bytes_max = 1024 * 1024,
                 .scout_source_bytes_max = 16 * 1024 * 1024,
-                .query_default_rows = 40,
-                .query_inline_bytes = 16 * 1024,
-                .query_body_bytes_max = 4 * 1024,
-                .query_handoff_bytes_max = 8 * 1024,
+                .query_default_rows = 60,
+                .query_inline_bytes = 20 * 1024,
+                .query_body_bytes_max = 6 * 1024,
+                .query_handoff_bytes_max = 10 * 1024,
             },
             .large => .{
                 .tier = .large,
@@ -106,10 +157,10 @@ pub const ContextBudget = struct {
                 .scout_file_bytes_max = 768 * 1024,
                 .scout_explicit_file_bytes_max = 1536 * 1024,
                 .scout_source_bytes_max = 24 * 1024 * 1024,
-                .query_default_rows = 80,
-                .query_inline_bytes = 24 * 1024,
-                .query_body_bytes_max = 8 * 1024,
-                .query_handoff_bytes_max = 12 * 1024,
+                .query_default_rows = 100,
+                .query_inline_bytes = 32 * 1024,
+                .query_body_bytes_max = 10 * 1024,
+                .query_handoff_bytes_max = 16 * 1024,
             },
             .huge => .{
                 .tier = .huge,
@@ -120,10 +171,10 @@ pub const ContextBudget = struct {
                 .scout_file_bytes_max = 1024 * 1024,
                 .scout_explicit_file_bytes_max = 2 * 1024 * 1024,
                 .scout_source_bytes_max = 32 * 1024 * 1024,
-                .query_default_rows = 120,
-                .query_inline_bytes = 32 * 1024,
-                .query_body_bytes_max = 12 * 1024,
-                .query_handoff_bytes_max = 16 * 1024,
+                .query_default_rows = 150,
+                .query_inline_bytes = 40 * 1024,
+                .query_body_bytes_max = 16 * 1024,
+                .query_handoff_bytes_max = 20 * 1024,
             },
         };
     }
@@ -131,6 +182,46 @@ pub const ContextBudget = struct {
     /// Computes the context-scaled budget for `context_window` tokens.
     pub fn for_window(context_window: u64) ContextBudget {
         return for_tier(tier_for_window(context_window));
+    }
+
+    /// The budget for `inputs`: the tier table, or with `.dynamic_headroom` caps scaled from the
+    /// fold trigger and the tokens left before it; then clamped to the transport ceiling.
+    pub fn for_budget(inputs: BudgetInputs) ContextBudget {
+        const base = for_window(inputs.context_window);
+        const scaled = switch (inputs.policy) {
+            .tier => base,
+            .dynamic_headroom => base.with_headroom(inputs),
+        };
+        return scaled.clamp_to_transport(inputs.transport_max);
+    }
+
+    fn with_headroom(base: ContextBudget, inputs: BudgetInputs) ContextBudget {
+        const at = fold_trigger_tokens(inputs.context_window, inputs.fold_at);
+        const remaining_before_fold = at -| inputs.ctx_tokens;
+        const base_code = clamp_bytes(at *| 10 / 100 *| BYTES_PER_TOKEN, 8 * 1024, 128 * 1024);
+        const base_raw = clamp_bytes(at *| 5 / 100 *| BYTES_PER_TOKEN, 4 * 1024, 64 * 1024);
+        const headroom_wide = remaining_before_fold *| 50 / 100 *| BYTES_PER_TOKEN;
+        const headroom_bytes: u32 = @intCast(@min(headroom_wide, std.math.maxInt(u32)));
+        const inline_code = @min(base_code, @max(8 * 1024, headroom_bytes));
+        const inline_raw = @min(base_raw, @max(4 * 1024, headroom_bytes / 2));
+        assert(inline_raw < inline_code);
+        const query_inline = @min(inline_code, @max(8 * 1024, inline_code * 3 / 4));
+        var out = base;
+        out.inline_code_bytes = inline_code;
+        out.inline_raw_bytes = inline_raw;
+        out.mcp_response_bytes = inline_code;
+        out.scout_packet_bytes_max = inline_code;
+        out.query_inline_bytes = query_inline;
+        out.query_body_bytes_max = @min(query_inline / 2, @max(2 * 1024, inline_code / 4));
+        out.query_handoff_bytes_max = @min(inline_code / 2, 32 * 1024);
+        return out;
+    }
+
+    /// Whether `bytes` of `kind` fit the inline cap, with the bytes left or over.
+    pub fn check_fit(self: ContextBudget, kind: PayloadKind, bytes: u32) FitStatus {
+        const cap = self.inline_bytes(kind);
+        if (bytes <= cap) return .{ .fits = .{ .remaining_bytes = cap - bytes } };
+        return .{ .exceeds = .{ .overflow_bytes = bytes - cap, .cap_bytes = cap } };
     }
 
     /// Inline byte cap for `kind` (`.raw` is strictly tighter than `.code`).
@@ -199,49 +290,51 @@ pub fn classify_ops(ops: []const NestedOp) PayloadKind {
     return if (saw_raw) .raw else .code;
 }
 
-threadlocal var thread_context_window: u64 = 0;
-threadlocal var thread_transport_max: u32 = 0;
+threadlocal var thread_inputs: BudgetInputs = .{};
 
-/// Scoped thread-local active model `context_window` and optional transport ceiling propagated
-/// from backend drivers into codemode and scout without changing native call signatures.
+/// Scoped thread-local active model `context_window`, optional transport ceiling, and budget
+/// policy inputs propagated from backend drivers into codemode and scout without changing native
+/// call signatures.
 pub const WindowGuard = struct {
-    prev: u64,
-    prev_transport_max: u32,
+    prev: BudgetInputs,
 
     pub fn enter(window: u64) WindowGuard {
         return enter_with_transport(window, 0);
     }
 
     pub fn enter_with_transport(window: u64, transport_max: u32) WindowGuard {
-        const prev = thread_context_window;
-        const prev_transport_max = thread_transport_max;
-        thread_context_window = window;
-        thread_transport_max = transport_max;
-        return .{ .prev = prev, .prev_transport_max = prev_transport_max };
+        return enter_with_budget(.{ .context_window = window, .transport_max = transport_max });
+    }
+
+    pub fn enter_with_budget(inputs: BudgetInputs) WindowGuard {
+        const prev = thread_inputs;
+        thread_inputs = inputs;
+        return .{ .prev = prev };
     }
 
     pub fn exit(self: WindowGuard) void {
-        thread_context_window = self.prev;
-        thread_transport_max = self.prev_transport_max;
+        thread_inputs = self.prev;
     }
 };
 
 /// Returns the thread-local active model `context_window` (`0` when none is scoped).
 pub fn active_window() u64 {
-    return thread_context_window;
+    return thread_inputs.context_window;
+}
+
+/// Returns the thread-local budget policy (`.tier` when none is scoped).
+pub fn active_policy() BudgetPolicy {
+    return thread_inputs.policy;
 }
 
 /// Returns the active thread-local `ContextBudget` (clamped when a transport ceiling is scoped),
-/// or `null` when neither window nor transport ceiling is scoped.
+/// or `null` when no window, transport ceiling, or non-default policy is scoped.
 pub fn active() ?ContextBudget {
-    const window = thread_context_window;
-    const transport_max = thread_transport_max;
-    if (window == 0 and transport_max == 0) return null;
-    const base = if (window == 0)
-        ContextBudget.for_tier(.standard)
-    else
-        ContextBudget.for_window(window);
-    return if (transport_max > 0) base.clamp_to_transport(transport_max) else base;
+    const inputs = thread_inputs;
+    if (inputs.context_window == 0 and inputs.transport_max == 0 and inputs.policy == .tier) {
+        return null;
+    }
+    return ContextBudget.for_budget(inputs);
 }
 
 const testing = std.testing;
@@ -414,5 +507,85 @@ test "codemode context_budget: clamp_to_transport and nested WindowGuard.enter_w
         try testing.expectEqual(ContextTier.huge, active().?.tier);
         try testing.expectEqual(@as(u32, 8_400), active().?.inline_code_bytes);
     }
+    try testing.expectEqual(@as(?ContextBudget, null), active());
+}
+
+test "codemode context_budget: policy parse, check_fit, and dynamic headroom budgets" {
+    try testing.expectEqual(BudgetPolicy.tier, parse_policy("tier").?);
+    try testing.expectEqual(BudgetPolicy.dynamic_headroom, parse_policy(" dynamic_headroom ").?);
+    try testing.expectEqual(@as(?BudgetPolicy, null), parse_policy("dynamic"));
+
+    const standard = ContextBudget.for_tier(.standard);
+    switch (standard.check_fit(.code, 1024)) {
+        .fits => |f| try testing.expectEqual(@as(u32, 23 * 1024), f.remaining_bytes),
+        .exceeds => return error.TestUnexpectedResult,
+    }
+    switch (standard.check_fit(.raw, 13 * 1024)) {
+        .fits => return error.TestUnexpectedResult,
+        .exceeds => |e| {
+            try testing.expectEqual(@as(u32, 1024), e.overflow_bytes);
+            try testing.expectEqual(@as(u32, 12 * 1024), e.cap_bytes);
+        },
+    }
+
+    // `.tier` equals the window table clamped to the transport ceiling.
+    const tier = ContextBudget.for_budget(.{ .context_window = 1_048_576, .ctx_tokens = 170_000 });
+    try testing.expectEqual(ContextBudget.for_window(1_048_576), tier);
+    try testing.expectEqual(
+        ContextBudget.for_window(1_048_576).clamp_to_transport(9_200),
+        ContextBudget.for_budget(.{ .context_window = 1_048_576, .transport_max = 9_200 }),
+    );
+
+    // Fresh 1M session: fold trigger 180K tokens, base caps 72_000 / 36_000 B.
+    const fresh = ContextBudget.for_budget(.{
+        .context_window = 1_048_576,
+        .policy = .dynamic_headroom,
+    });
+    try testing.expectEqual(@as(u32, 72_000), fresh.inline_code_bytes);
+    try testing.expectEqual(@as(u32, 36_000), fresh.inline_raw_bytes);
+    try testing.expectEqual(@as(u32, 72_000), fresh.mcp_response_bytes);
+    try testing.expectEqual(@as(u32, 54_000), fresh.query_inline_bytes);
+    try testing.expectEqual(@as(u32, 18_000), fresh.query_body_bytes_max);
+    try testing.expectEqual(@as(u32, 32 * 1024), fresh.query_handoff_bytes_max);
+    try testing.expectEqual(@as(u32, 150), fresh.query_default_rows);
+
+    // Near the fold trigger the caps shrink to the floors; raw stays below code.
+    const near = ContextBudget.for_budget(.{
+        .context_window = 1_048_576,
+        .ctx_tokens = 179_000,
+        .policy = .dynamic_headroom,
+    });
+    try testing.expectEqual(@as(u32, 8 * 1024), near.inline_code_bytes);
+    try testing.expectEqual(@as(u32, 4 * 1024), near.inline_raw_bytes);
+    try testing.expect(near.query_body_bytes_max <= near.query_inline_bytes);
+
+    // The transport ceiling still wins over dynamic caps.
+    const agy = ContextBudget.for_budget(.{
+        .context_window = 1_048_576,
+        .transport_max = 9_200,
+        .policy = .dynamic_headroom,
+    });
+    try testing.expectEqual(@as(u32, 8_400), agy.inline_code_bytes);
+    try testing.expectEqual(@as(u32, 9_200), agy.mcp_response_bytes);
+
+    // The guard scopes the policy and restores the previous inputs.
+    try testing.expectEqual(@as(?ContextBudget, null), active());
+    {
+        const guard = WindowGuard.enter_with_budget(.{
+            .context_window = 1_048_576,
+            .policy = .dynamic_headroom,
+        });
+        defer guard.exit();
+        try testing.expectEqual(BudgetPolicy.dynamic_headroom, active_policy());
+        try testing.expectEqual(@as(u32, 72_000), active().?.inline_code_bytes);
+        {
+            const inner = WindowGuard.enter(1_048_576);
+            defer inner.exit();
+            try testing.expectEqual(BudgetPolicy.tier, active_policy());
+            try testing.expectEqual(@as(u32, 40 * 1024), active().?.inline_code_bytes);
+        }
+        try testing.expectEqual(@as(u32, 72_000), active().?.inline_code_bytes);
+    }
+    try testing.expectEqual(BudgetPolicy.tier, active_policy());
     try testing.expectEqual(@as(?ContextBudget, null), active());
 }

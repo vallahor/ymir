@@ -47,13 +47,21 @@ pub const Budget = struct {
 };
 
 /// Returns the context-window-scaled inline budget for `kind` (`.raw` is tighter than `.code`).
+/// A scoped `.dynamic_headroom` policy (`WindowGuard.enter_with_budget`) takes the active budget.
 pub fn budget_for_window(context_window: u64, kind: PayloadKind) Budget {
+    switch (context_budget.active_policy()) {
+        .tier => {},
+        .dynamic_headroom => if (context_budget.active()) |active| {
+            return .{ .bytes = active.inline_bytes(kind) };
+        },
+    }
     return .{ .bytes = ContextBudget.for_window(context_window).inline_bytes(kind) };
 }
 
 /// Fits `input` to the context-window-scaled budget for `kind`.
-/// Structured/JSON payloads keep whole items in a valid envelope; plain text / raw shell logs
-/// keep a UTF-8 prefix (preferring a line break) with explicit remaining-byte guidance.
+/// Structured/JSON payloads keep whole items in a valid envelope; plain text keeps whole lines
+/// from the head, and raw shell logs keep whole lines from the head and the tail, with explicit
+/// remaining-byte guidance.
 pub fn fit_for_window(
     arena: Allocator,
     input: []const u8,
@@ -69,6 +77,88 @@ pub fn fit_for_window(
     return fit_plain(arena, input, budget.bytes, kind, spill_path);
 }
 
+/// The longest prefix of `text` within `room` bytes that ends at a line break (the break is
+/// left out); a prefix cut at a character when no line break is in that room.
+pub fn line_prefix(text: []const u8, room: usize) []const u8 {
+    const end = char_floor(text, room);
+    if (end == text.len) return text;
+    const nl = std.mem.findScalarLast(u8, text[0..end], '\n') orelse return text[0..end];
+    return text[0..nl];
+}
+
+/// Share of the content room that a head and tail cut keeps from the head, in percent.
+pub const HEAD_PERCENT: usize = 40;
+
+/// A head and tail cut: `text` is the kept head, the omission marker, and the kept tail.
+pub const HeadTail = struct {
+    text: []const u8,
+    /// The bytes of `text` that come from the input (the head and the tail).
+    kept_bytes: usize,
+};
+
+/// Keeps about 40% of `room` from the head of `text` and 60% from its tail, both snapped to
+/// whole lines when a line break is in reach, joined by an omission marker. The result is at
+/// most `room` bytes. Null when `text` fits or `room` cannot hold the marker and some content.
+pub fn head_tail(arena: Allocator, text: []const u8, room: usize) Allocator.Error!?HeadTail {
+    if (text.len <= room) return null;
+    const marker_max: usize = @intCast(std.fmt.count(OMIT_MARKER, .{text.len}));
+    if (room <= marker_max * 2) return null;
+    const content = room - marker_max;
+    const head_room = content * HEAD_PERCENT / 100;
+    const tail_room = content - head_room;
+    const head = line_prefix(text, head_room);
+    var tail_start = text.len - tail_room;
+    while (tail_start < text.len and (text[tail_start] & 0xC0) == 0x80) tail_start += 1;
+    if (std.mem.findScalarPos(u8, text, tail_start, '\n')) |nl| {
+        if (nl + 1 < text.len) tail_start = nl + 1;
+    }
+    assert(head.len <= tail_start);
+    const tail = text[tail_start..];
+    const omitted = tail_start - head.len;
+    const rendered = try std.fmt.allocPrint(arena, "{s}" ++ OMIT_MARKER ++ "{s}", .{
+        head,
+        omitted,
+        tail,
+    });
+    assert(rendered.len <= room);
+    return .{ .text = rendered, .kept_bytes = head.len + tail.len };
+}
+
+const OMIT_MARKER = "\n... [omitted {d} B of raw output] ...\n";
+
+fn plain_notice(
+    arena: Allocator,
+    label: []const u8,
+    kept: usize,
+    total: usize,
+    spill_path: []const u8,
+) Allocator.Error![]const u8 {
+    const remaining = total -| kept;
+    if (spill_path.len == 0) return std.fmt.allocPrint(
+        arena,
+        "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
+            "Next step: filter or project in Lua before emitting, " ++
+            "e.g. pick(r, {{\"path\", \"line\"}})]\n",
+        .{ label, kept, total, remaining },
+    );
+    return std.fmt.allocPrint(
+        arena,
+        "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
+            "full output saved to {s}; Next step: filter in Lua: " ++
+            "read{{path={f}, lines={{1, 80}}}} or " ++
+            "filter(read{{path={f}}}, {{match=\"...\"}})]\n",
+        .{
+            label,
+            kept,
+            total,
+            remaining,
+            spill_path,
+            std.json.fmt(spill_path, .{}),
+            std.json.fmt(spill_path, .{}),
+        },
+    );
+}
+
 fn fit_plain(
     arena: Allocator,
     input: []const u8,
@@ -82,75 +172,29 @@ fn fit_plain(
         .code => "output",
         .raw => "raw output",
     };
-    const tail = if (spill_path.len > 0)
-        try std.fmt.allocPrint(
-            arena,
-            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
-                "full output saved to {s}; Next step: filter in Lua " ++
-                "(for l in lines({f}) do ... end) or read{{path={f}, limit=80}}]\n",
-            .{
-                label,
-                max_bytes,
-                input.len,
-                input.len -| max_bytes,
-                spill_path,
-                std.json.fmt(spill_path, .{}),
-                std.json.fmt(spill_path, .{}),
-            },
-        )
-    else
-        try std.fmt.allocPrint(
-            arena,
-            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
-                "Next step: filter or project in Lua before emitting, " ++
-                "e.g. pick(r, {{\"path\", \"line\"}})]\n",
-            .{ label, max_bytes, input.len, input.len -| max_bytes },
-        );
-    const room = max_bytes -| tail.len;
-    var end = char_floor(clean, room);
-    // Prefer cutting on a newline when it preserves most of the allowed slice.
-    if (end > 0 and end < clean.len) {
-        if (std.mem.findScalarLast(u8, clean[0..end], '\n')) |nl| {
-            if (nl >= end / 2) end = nl;
-        }
-    }
-    const kept = clean[0..end];
-    const remaining = input.len -| kept.len;
-    const notice = if (spill_path.len > 0)
-        try std.fmt.allocPrint(
-            arena,
-            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
-                "full output saved to {s}; Next step: filter in Lua " ++
-                "(for l in lines({f}) do ... end) or read{{path={f}, limit=80}}]\n",
-            .{
-                label,
-                kept.len,
-                input.len,
-                remaining,
-                spill_path,
-                std.json.fmt(spill_path, .{}),
-                std.json.fmt(spill_path, .{}),
-            },
-        )
-    else
-        try std.fmt.allocPrint(
-            arena,
-            "\n... [{s} truncated: kept {d} of {d} B ({d} B remaining); " ++
-                "Next step: filter or project in Lua before emitting, " ++
-                "e.g. pick(r, {{\"path\", \"line\"}})]\n",
-            .{ label, kept.len, input.len, remaining },
-        );
-    const final_keep = if (kept.len + notice.len <= max_bytes)
-        kept
-    else
-        clean[0..char_floor(clean, max_bytes -| notice.len)];
-    const rendered = try std.fmt.allocPrint(arena, "{s}{s}", .{ final_keep, notice });
+    // The longest notice: kept and remaining each have at most the digits of the input length
+    // (the notice with kept 0 has one kept digit).
+    const zero_notice = try plain_notice(arena, label, 0, input.len, spill_path);
+    const digits_max: usize = @intCast(std.fmt.count("{d}", .{input.len}));
+    const room = max_bytes -| (zero_notice.len + digits_max - 1);
+    const cut: HeadTail = switch (kind) {
+        .code => blk: {
+            const prefix = line_prefix(clean, room);
+            break :blk .{ .text = prefix, .kept_bytes = prefix.len };
+        },
+        .raw => try head_tail(arena, clean, room) orelse blk: {
+            const prefix = line_prefix(clean, room);
+            break :blk .{ .text = prefix, .kept_bytes = prefix.len };
+        },
+    };
+    const notice = try plain_notice(arena, label, cut.kept_bytes, input.len, spill_path);
+    const rendered = try std.fmt.allocPrint(arena, "{s}{s}", .{ cut.text, notice });
     return .{ .cut = .{
         .envelope = .{
             .kind = .text,
-            .returned_bytes = final_keep.len,
+            .returned_bytes = cut.text.len,
             .total_bytes = input.len,
-            .returned_items = final_keep.len,
+            .returned_items = cut.kept_bytes,
             .total_items = input.len,
             .note = notice,
         },
