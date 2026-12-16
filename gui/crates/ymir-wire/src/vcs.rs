@@ -105,7 +105,14 @@ impl Command {
     /// old path comes back), or out of the index when the branch has no commit yet (`unborn`).
     pub fn git_unstage(paths: &[&str], unborn: bool) -> Command {
         let args: &[&str] = if unborn {
-            &["--literal-pathspecs", "rm", "--cached", "--quiet", "--"]
+            &[
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-f",
+                "--quiet",
+                "--",
+            ]
         } else {
             &["--literal-pathspecs", "restore", "--staged", "--"]
         };
@@ -244,79 +251,77 @@ fn drain(from: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
 
 impl Runner for ProcessRunner {
     fn run(&self, root: &Path, command: &Command) -> Output {
-        let mut process = Process::new(command.vcs.program());
-        process
-            .args(&command.args)
-            .current_dir(root)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .stdin(if command.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = match process.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return Output::failed(&format!("cannot run {}: {error}", command.line()));
-            }
-        };
-        let stdin = child.stdin.take();
-        let text = command.stdin.clone();
-        let writer = std::thread::spawn(move || {
-            if let (Some(text), Some(mut stdin)) = (text, stdin) {
-                // A child that exits early closes the pipe; its status tells the error.
-                let _written = stdin.write_all(text.as_bytes());
-            }
-        });
-        let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
-        let mut status = None;
-        for _ in 0..WAIT_STEPS {
-            match child.try_wait() {
-                Ok(Some(done)) => {
-                    status = Some(Ok(done));
-                    break;
-                }
-                Ok(None) => std::thread::sleep(WAIT_STEP),
-                Err(error) => {
-                    status = Some(Err(error));
-                    break;
-                }
-            }
+        run_process(root, command, WAIT_STEPS)
+    }
+}
+
+/// Runs `command` for at most `steps` of `WAIT_STEP`.
+fn run_process(root: &Path, command: &Command, steps: u32) -> Output {
+    let mut process = Process::new(command.vcs.program());
+    process
+        .args(&command.args)
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(if command.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return Output::failed(&format!("cannot run {}: {error}", command.line()));
         }
-        if status.is_none() {
-            // Kill and reap; the pipes then close and the readers end.
-            let _killed = child.kill();
-            let _reaped = child.wait();
+    };
+    let stdin = child.stdin.take();
+    let text = command.stdin.clone();
+    let writer = std::thread::spawn(move || {
+        if let (Some(text), Some(mut stdin)) = (text, stdin) {
+            // A child that exits early closes the pipe; its status tells the error.
+            let _written = stdin.write_all(text.as_bytes());
         }
-        let _wrote = writer.join();
-        let (stdout, stderr) = (
-            stdout.join().unwrap_or_default(),
-            stderr.join().unwrap_or_default(),
-        );
-        match status {
-            Some(Ok(done)) => {
+    });
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let mut failure = None;
+    for _ in 0..steps {
+        match child.try_wait() {
+            Ok(Some(done)) => {
+                let _wrote = writer.join();
+                let (stdout, stderr) = (
+                    stdout.join().unwrap_or_default(),
+                    stderr.join().unwrap_or_default(),
+                );
                 let (stdout, lossy) = match String::from_utf8(stdout) {
                     Ok(text) => (text, false),
                     Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
                 };
-                Output {
+                return Output {
                     success: done.success(),
                     stdout,
                     stderr: String::from_utf8_lossy(&stderr).into_owned(),
                     lossy,
-                }
+                };
             }
-            Some(Err(error)) => Output::failed(&format!("cannot run {}: {error}", command.line())),
-            None => Output::failed(&format!(
-                "{} took longer than {} s and was stopped",
-                command.line(),
-                (WAIT_STEP * WAIT_STEPS).as_secs()
-            )),
+            Ok(None) => std::thread::sleep(WAIT_STEP),
+            Err(error) => {
+                failure = Some(format!("cannot run {}: {error}", command.line()));
+                break;
+            }
         }
     }
+    // Kill and reap the child. A hook or a gpg it started can keep the pipes open, so the
+    // reader and writer threads are not joined: they end when the last holder closes the pipes.
+    let _killed = child.kill();
+    let _reaped = child.wait();
+    Output::failed(&failure.unwrap_or_else(|| {
+        format!(
+            "{} took longer than {} s and was stopped",
+            command.line(),
+            (WAIT_STEP * steps).as_secs_f32()
+        )
+    }))
 }
 
 /// A runner with fixed answers that keeps each command it gets.
@@ -652,6 +657,10 @@ pub fn parse_patch(text: &str) -> Vec<FilePatch> {
         if skip {
             continue;
         }
+        // `git diff --cached` prints this line for an unmerged file, outside any patch.
+        if line.starts_with("* Unmerged path ") {
+            continue;
+        }
         let Some(file) = files.last_mut() else {
             continue;
         };
@@ -662,13 +671,16 @@ pub fn parse_patch(text: &str) -> Vec<FilePatch> {
         } else {
             file.header.push_str(line);
             let name = line.trim_end_matches(['\n', '\r']);
+            // Git ends a `---`/`+++` name that holds a space with one TAB (for GNU patch).
+            let side = |n: &str| n.strip_suffix('\t').unwrap_or(n).to_owned();
             if let Some(old) = name.strip_prefix("--- ") {
-                file.old_name = Some(old.to_owned());
+                file.old_name = Some(side(old));
             } else if let Some(new) = name.strip_prefix("+++ ") {
-                file.new_name = Some(new.to_owned());
-                if let Some(path) = strip_side(new) {
+                let new = side(new);
+                if let Some(path) = strip_side(&new) {
                     file.path = unquote(&path);
                 }
+                file.new_name = Some(new);
             } else if name.starts_with("new file mode ") || name.starts_with("deleted file mode ") {
                 file.create_line = Some(format!("{name}\n"));
             }
@@ -1121,6 +1133,43 @@ index 1111111..2222222
     }
 
     #[test]
+    fn a_name_with_a_space_loses_the_tab_git_adds() {
+        let text = "diff --git a/x y.rs b/x y.rs\nindex 1111111..2222222 100644\n--- a/x y.rs\t\n+++ b/x y.rs\t\n@@ -1 +1 @@\n-a\n+b\n";
+        let files = parse_patch(text);
+        assert_eq!(files[0].path, "x y.rs");
+        assert_eq!(files[0].text(), text);
+        assert_eq!(
+            files[0].hunk_patch(0).unwrap(),
+            "diff --git a/x y.rs b/x y.rs\n--- a/x y.rs\n+++ b/x y.rs\n@@ -1 +1 @@\n-a\n+b\n"
+        );
+    }
+
+    #[test]
+    fn an_unmerged_path_line_does_not_join_a_hunk() {
+        let text = format!("{GIT_STAGED}* Unmerged path both.txt\n");
+        let files = parse_patch(&text);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].text(), GIT_STAGED);
+    }
+
+    #[test]
+    fn a_timeout_returns_while_a_child_of_git_holds_the_pipes() {
+        let command = Command::new(Vcs::Git, &["-c", "alias.hold=!sleep 5; :", "hold"]);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _sent = send.send(super::run_process(&std::env::temp_dir(), &command, 10));
+        });
+        // `sleep 5` holds the pipes: a runner that joins the readers takes 5 s.
+        let out = receive
+            .recv_timeout(Duration::from_secs(4))
+            .expect("the runner returns after the timeout");
+        if out.stderr.starts_with("cannot run") {
+            return; // No git on this machine.
+        }
+        assert!(!out.success);
+        assert!(out.stderr.contains("was stopped"), "{}", out.stderr);
+    }
+    #[test]
     fn a_combined_diff_does_not_join_the_file_before_it() {
         let text = format!(
             "{GIT_STAGED}diff --cc both.txt\nindex 1,2..3\n--- a/both.txt\n+++ b/both.txt\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< ours\n{GIT_UNSTAGED}"
@@ -1175,6 +1224,7 @@ index 1111111..2222222
                 "--literal-pathspecs",
                 "rm",
                 "--cached",
+                "-f",
                 "--quiet",
                 "--",
                 "a.rs"
