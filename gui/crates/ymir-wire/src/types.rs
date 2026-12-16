@@ -763,6 +763,316 @@ pub struct ToolCallData {
     pub result: Value,
 }
 
+/// 1-based inclusive line range for bounded text excerpts (`fs/read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineRange {
+    pub start: i64,
+    pub end: i64,
+    /// A byte cap per line (0: none).
+    #[serde(default)]
+    pub max_line_bytes: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FsReadParams {
+    pub session: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<LineRange>,
+}
+
+/// A tree-sitter code span of a text: `[start, end, kind]`.
+pub type HighlightSpan = [u32; 3];
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FsReadResult {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub total_lines: Option<i64>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub spans: Vec<HighlightSpan>,
+}
+
+wire_enum!(
+    /// The change of a file in a diff.
+    VcsFileStatus { Added = "added", Modified = "modified", Deleted = "deleted", Renamed = "renamed" }
+);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VcsDiffParams {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub against: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VcsDiffFile {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default = "modified")]
+    pub status: VcsFileStatus,
+    #[serde(default)]
+    pub added: i64,
+    #[serde(default)]
+    pub deleted: i64,
+}
+
+fn modified() -> VcsFileStatus {
+    VcsFileStatus::Modified
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VcsDiffResult {
+    #[serde(default)]
+    pub diff: String,
+    #[serde(default)]
+    pub files: Vec<VcsDiffFile>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+wire_enum!(
+    /// A layer of the resolution chain of a setting.
+    SettingLayer {
+        Default = "default",
+        Global = "global",
+        ProjectShared = "project_shared",
+        Project = "project",
+        Session = "session",
+    }
+);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingLayerValue {
+    pub scope: SettingLayer,
+    #[serde(default)]
+    pub value: Value,
+    #[serde(default)]
+    pub refused: bool,
+}
+
+/// A setting in force.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingValue {
+    #[serde(default)]
+    pub scope: Option<SettingLayer>,
+    pub key: String,
+    #[serde(default)]
+    pub value: Value,
+    #[serde(default)]
+    pub chain: Vec<SettingLayerValue>,
+}
+
+/// `settings/read`: the values of `keys` (all when empty).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingsReadParams {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SettingsReadResult {
+    #[serde(default)]
+    pub settings: Vec<SettingValue>,
+}
+
+wire_enum!(
+    /// Where a provider's key comes from.
+    KeySource { None = "none", Shell = "shell", File = "file" }
+);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub key_env: String,
+    #[serde(default = "no_key")]
+    pub key: KeySource,
+    #[serde(default)]
+    pub sign_in: bool,
+}
+
+fn no_key() -> KeySource {
+    KeySource::None
+}
+
+/// `x-ymir/providers/list`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProvidersResult {
+    #[serde(default)]
+    pub providers: Vec<ProviderInfo>,
+    #[serde(default)]
+    pub env_file: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// `x-ymir/providers/list` and `x-ymir/plugin/inspect`; with an empty session, the project
+/// whose host answers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostParams {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+wire_enum!(
+    /// The user's plugin controls.
+    PluginAction { Install = "install", Trust = "trust", Enable = "enable", Disable = "disable" }
+);
+
+wire_enum!(
+    /// Where a trust, enable or disable holds.
+    PluginScope { Project = "project", Global = "global" }
+);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginSetParams {
+    pub session: String,
+    pub action: PluginAction,
+    pub plugin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    pub scope: PluginScope,
+}
+
+/// An installed plugin: its consent and state.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    pub id: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub trusted: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginList {
+    #[serde(default)]
+    pub plugins: Vec<PluginInfo>,
+}
+
+/// The reply of `x-ymir/plugin/inspect` and `x-ymir/plugin/set`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginsResult {
+    #[serde(default)]
+    pub value: PluginList,
+}
+
+wire_enum!(
+    /// The records a usage summary reads.
+    UsageScope { Global = "global", Project = "project", Session = "session" }
+);
+
+wire_enum!(
+    /// The time window of a usage summary.
+    UsageWindow { H24 = "24h", D7 = "7d", D30 = "30d", D90 = "90d", All = "all" }
+);
+
+wire_enum!(
+    /// The key of the breakdown rows of a usage summary.
+    UsageGroupBy {
+        Model = "model",
+        Day = "day",
+        Hour = "hour",
+        Project = "project",
+        Session = "session",
+        Provider = "provider",
+    }
+);
+
+/// `x-ymir/usage.summary`. `session` routes the call to a live runner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageSummaryParams {
+    pub session: String,
+    pub scope: UsageScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub include_subagents: bool,
+    pub window: UsageWindow,
+    pub group_by: UsageGroupBy,
+    pub tz_offset_min: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTokenTotals {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub sessions_count: u64,
+}
+
+/// Costs in US dollars.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageCostTotals {
+    #[serde(default)]
+    pub total: f64,
+}
+
+/// One provider on one local day.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageDailyPoint {
+    #[serde(default)]
+    pub day_ymd: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageBreakdownRow {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub totals: UsageTokenTotals,
+    #[serde(default)]
+    pub cost: UsageCostTotals,
+    #[serde(default)]
+    pub sessions_count: u64,
+}
+
+/// The reply of `x-ymir/usage.summary`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageSummaryResult {
+    #[serde(default)]
+    pub totals: UsageTokenTotals,
+    #[serde(default)]
+    pub cost: UsageCostTotals,
+    #[serde(default)]
+    pub daily: Vec<UsageDailyPoint>,
+    #[serde(default)]
+    pub rows: Vec<UsageBreakdownRow>,
+    #[serde(default)]
+    pub providers: Vec<String>,
+}
 #[cfg(test)]
 mod tests {
     use super::*;
