@@ -11786,7 +11786,10 @@ test "fold policy: deliver_first sends a tool result once, then folds on the nex
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
     h.native.hooks = t.hooks();
-    h.native.config.fold_policy = .deliver_first;
+    try testing.expectEqual(
+        @import("fold.zig").FoldPolicy.deliver_first,
+        h.native.config.fold_policy,
+    );
     h.native.set_fold_at(12);
     h.native.set_fold_keep(9);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -12205,6 +12208,7 @@ test "fold notice: off by default, fires once at threshold, rearms after fold" {
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
     h.native.config.window = 100_000;
+    h.native.config.fold_policy = .before_turn;
     h.native.set_fold_at(16_000);
     h.native.set_fold_keep(3_000);
     h.native.set_fold_notice(8_000);

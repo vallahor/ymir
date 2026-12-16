@@ -39,9 +39,9 @@ pub fn trigger(window: u64, at: u64) u64 {
     return if (limit == 0) at else @min(at, limit);
 }
 
-/// When a threshold fold runs. `.before_turn` (the default) folds as soon as the context passes
-/// the trigger; `.deliver_first` (Option C, an A/B candidate per Decision 415) first delivers a
-/// newest tool result to the model while the hard limit still has room, and folds after.
+/// When a threshold fold runs. `.deliver_first` (the default, adopted after Decision 415 A/B)
+/// first delivers a newest tool result to the model while the hard limit still has room, and
+/// folds after; `.before_turn` folds as soon as the context passes the trigger.
 pub const FoldPolicy = enum(u8) { before_turn, deliver_first };
 
 /// The environment variable that selects a `FoldPolicy` at the runner edge.

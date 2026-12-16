@@ -40,7 +40,10 @@ pub fn build(b: *std.Build) void {
     // An explicit -Dstrip wins; else a profile build keeps its symbols.
     const profile_strip: ?bool = if (profile) strip orelse false else strip;
     const base = b.option([]const u8, "base", "test_impact: compare BASE...HEAD (e.g. main)");
-    const selected = if (base) |ref| impact.changed_roots(b, ref) else impact.Roots.empty;
+    const selected: impact.Selection = if (base) |ref|
+        impact.changed_roots(b, ref)
+    else
+        .{ .roots = impact.Roots.empty };
     const build_id = b.option([]const u8, "build_id", "Build id that the server reports") orelse
         "dev";
     // Without -Dversion a build is a local build, `dev`: the same commit gives the same binary,
@@ -661,7 +664,12 @@ pub fn build(b: *std.Build) void {
     }
     const lane = b.step("test_impact", "Run tests for git diff BASE...HEAD (-Dbase=BASE)");
     if (base != null) {
-        impact.attach(b, lane, runs, selected, driver, test_filters);
+        switch (selected) {
+            .roots => |roots| impact.attach(b, lane, runs, roots, driver, test_filters),
+            .empty_diff => |range| lane.dependOn(
+                &b.addFail(b.fmt("{s}: EmptyDiff", .{range})).step,
+            ),
+        }
     } else {
         lane.dependOn(&b.addFail("test_impact needs -Dbase=BASE (e.g. main)").step);
     }

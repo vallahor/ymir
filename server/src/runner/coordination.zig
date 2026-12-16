@@ -5361,9 +5361,9 @@ fn show_end_cause(run: *const run_module.Run) bool {
     };
 }
 
-/// `subagent.status{id?, activity?, brief?, minutes?}`: default returns status of `id`;
-/// `activity=true` returns live progress (optional `id`, `minutes`); `brief=true` returns
-/// the run's brief/task and later messages (requires `id`).
+/// `subagent.status{id?, activity?, brief?, minutes?}`: returns status of `id`, or live
+/// progress when `id` is omitted or `activity=true` (optional `id`, `minutes`); `brief=true`
+/// returns the run's brief/task and later messages (requires `id`).
 fn subagent_status(
     coordination: *Coordination,
     arena: Allocator,
@@ -5386,7 +5386,7 @@ fn subagent_status(
         "subagent.status: activity and brief are mutually exclusive",
         .{},
     );
-    if (args.activity) {
+    if (args.activity or (!args.brief and args.id.len == 0)) {
         const act_res = coordination.read_status_look(arena, .activity, .{
             .id = args.id,
             .minutes = args.minutes,
@@ -5415,11 +5415,7 @@ fn subagent_status(
         if (!brief_res.failed) coordination.record_status_call(arena, args.id);
         return brief_res;
     }
-    if (args.id.len == 0) return refused(
-        arena,
-        "subagent.status: id is required (or pass activity=true)",
-        .{},
-    );
+    std.debug.assert(args.id.len > 0);
     const found = coordination.run_state(arena, args.id) catch |err|
         return failed(arena, "subagent.status", err);
     if (found.state == null) return refused(arena, "subagent.status: no subagent {s}", .{args.id});
@@ -28097,6 +28093,23 @@ test "runner coordination: S6 subagent.status activity=true and brief=true retur
     try testing.expect(act_json == .object);
     try testing.expect(act_json.object.get("subagents") != null);
     try testing.expectEqual(@as(usize, 1), act_json.object.get("subagents").?.array.items.len);
+    const bare = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .subagent_status,
+        "{}",
+        &stop,
+    );
+    try testing.expect(!bare.failed);
+    const bare_json = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        bare.details_json,
+        .{},
+    );
+    try testing.expect(bare_json == .object);
+    try testing.expect(bare_json.object.get("subagents") != null);
+    try testing.expectEqual(@as(usize, 1), bare_json.object.get("subagents").?.array.items.len);
 
     const brief = try Coordination.helper_call(
         &coordination,

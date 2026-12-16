@@ -4,6 +4,13 @@ const std = @import("std");
 pub const Root = enum { server, client, tui, ymui, app, gui, tools };
 pub const Roots = std.EnumSet(Root);
 
+/// Result of resolving `-Dbase=BASE` during build configuration. An empty diff is deferred to the
+/// `test_impact` step so `diff_lint` and `verify_table` can run on a clean HEAD.
+pub const Selection = union(enum) {
+    roots: Roots,
+    empty_diff: []const u8,
+};
+
 const DIFF_BYTES_MAX = 1_000_000; // std.Build.run's stdout limit.
 
 pub fn from_diff(paths: []const u8) error{ EmptyDiff, BadDiff, DiffTooLarge }!Roots {
@@ -49,20 +56,23 @@ pub fn path_roots(path: []const u8) Roots {
 
 /// Git emits the old and new names as a deletion and an addition with --no-renames.
 /// This avoids a similarity threshold and keeps tabs and newlines as filename bytes.
-pub fn changed_roots(b: *std.Build, base: []const u8) Roots {
+pub fn changed_roots(b: *std.Build, base: []const u8) Selection {
     if (base.len == 0 or base[0] == '-') std.process.fatal("invalid -Dbase", .{});
     b.graph.poisonCache(); // HEAD and BASE can both move between identical build commands.
     const base_sha = revision(b, base);
     const head_sha = revision(b, "HEAD");
     const range = b.fmt("{s}...{s}", .{ base_sha, head_sha });
     const paths = b.run(&.{ "git", "diff", "--no-renames", "--name-only", "-z", range, "--" });
-    const roots = from_diff(paths) catch |err| std.process.fatal("{s}: {t}", .{ range, err });
+    const roots = from_diff(paths) catch |err| switch (err) {
+        error.EmptyDiff => return .{ .empty_diff = range },
+        error.BadDiff, error.DiffTooLarge => std.process.fatal("{s}: {t}", .{ range, err }),
+    };
     std.log.info("test_impact {s}", .{range});
     var names = std.mem.tokenizeScalar(u8, paths, 0);
     while (names.next()) |name| std.log.info("  {q}", .{name});
     var it = roots.iterator();
     while (it.next()) |root| std.log.info("  test_{t}", .{root});
-    return roots;
+    return .{ .roots = roots };
 }
 
 fn revision(b: *std.Build, ref: []const u8) []const u8 {

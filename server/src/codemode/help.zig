@@ -148,9 +148,9 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "subagent.cancel", "subagent.cancel{id:string, force?:boolean, reason?:string} -> " ++
         "{text}: cancels a running subagent (bare call auto-outputs receipt)." },
     .{ "subagent.status", "subagent.status{id?:string, activity?:boolean, brief?:boolean, " ++
-        "minutes?:number (20)} -> {..., text}: default returns status of `id`; " ++
-        "activity=true returns live progress (optional `id`, `minutes`); " ++
-        "brief=true returns the run's brief/task and later messages (requires `id`)." },
+        "minutes?:number (20)} -> {..., text}: returns status of `id`, or live progress when " ++
+        "`id` is omitted or `activity=true` (optional `id`, `minutes`); " ++
+        "`brief=true` returns the run's brief/task and later messages (requires `id`)." },
     .{ "subagent.handoff", "subagent.handoff{id?:string, name?:string, model?:string, " ++
         "effort?:string, limit?:integer, give?:string, restart?:boolean|string, " ++
         "text?:string} -> {run, text} | {text}: read form (only `id`) returns the " ++

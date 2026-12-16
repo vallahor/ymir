@@ -8415,8 +8415,13 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
         at = kept.stmt;
     } else if (failed > 0) {
         at = calls[failed - 1].stmt;
-    } else if (failure_module.stmt_at(stmts, error_line(runner.err))) |named| {
-        at = @max(at, named);
+    } else {
+        if (runner.top_ran.items.len > 0) {
+            at = @max(at, runner.top_ran.items[runner.top_ran.items.len - 1]);
+        }
+        if (failure_module.stmt_at(stmts, error_line(runner.err))) |named| {
+            at = @max(at, named);
+        }
     }
     if (at >= stmts.len) return null;
     var edited: std.ArrayList([]const u8) = .empty;

@@ -13153,3 +13153,20 @@ test "codemode: disabled write capability refuses mutating git args even without
         "a git write is disabled by active access policy (capability: write)",
     );
 }
+test "codemode: helper error without line number reports failing statement, not line 1" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local f = read{path="a.txt"}
+        \\local rows = {{id = #f.text}}
+        \\local bad = pick(rows, {"missing"})
+        \\write{path="c.txt", content="x"}
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try expect_has(r.result.text, "pick: unknown field missing; fields: id");
+    try expect_has(r.result.text, "summary: the script failed at line 3 after 1 call");
+    try expect_has(
+        r.result.text,
+        "not_run[1]{line,code:raw}:\n  4,write{path=\"c.txt\", content=\"x\"}",
+    );
+}

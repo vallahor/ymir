@@ -574,8 +574,8 @@ pub const Config = struct {
     /// Tokens before the fold trigger at which one pre-fold notice is appended; 0: off.
     fold_notice: u64 = 0,
     /// When a threshold fold runs (`YMIR_FOLD_POLICY` at the runner edge; default
-    /// `.before_turn`).
-    fold_policy: fold.FoldPolicy = .before_turn,
+    /// `.deliver_first`).
+    fold_policy: fold.FoldPolicy = .deliver_first,
     /// How tool output caps scale (`YMIR_BUDGET_POLICY` at the runner edge; default `.tier`).
     budget_policy: context_budget.BudgetPolicy = .tier,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
