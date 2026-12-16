@@ -173,6 +173,7 @@ impl<T: Transport> State<T> {
                 self.client.load_schema();
             }
             Page::Usage => {
+                crate::admin::usage::load(self);
                 let offset = LocalTime::at(self.pages.unix_ms).offset;
                 self.client
                     .load_usage(self.pages.usage, usage::tz_offset_min(offset));
@@ -1043,5 +1044,6 @@ fn usage_page<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
         .child(heading(k, "usage-total", &total))
         .child(daily)
         .child(providers)
+        .child(crate::admin::usage::panel(s, k))
         .child(table)
 }

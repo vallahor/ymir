@@ -295,3 +295,57 @@ fn settings_search_filters_rows_and_writes_one_layer() {
     assert_eq!(sent[0]["value"], json!(true));
     assert_clean(&rt);
 }
+
+fn usage_host() -> State<FakeHost> {
+    let mut host = host();
+    host.set_reply(
+        Method::Usage,
+        json!({"value": {
+            "provider": "anthropic",
+            "state": "ok",
+            "windows": [{"kind": "five_hour", "label": "5h", "used_fraction": 0.4}],
+        }}),
+    );
+    State::new(Client::new(host, Some("/project".into())))
+}
+
+#[test]
+fn a_price_override_sends_its_params_and_lists_the_price() {
+    let mut rt = runtime(usage_host);
+    select_s1(&mut rt);
+    click(&mut rt, "t-usage");
+    pump(&mut rt);
+    assert_eq!(requests(&rt, Method::Usage).len(), 1);
+    let listed = requests(&rt, Method::UsagePriceOverride);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["action"], json!("list"));
+    let tree = rt.accessibility_json();
+    assert!(by_key(&tree, "limit-five_hour").is_some_and(|n| n.to_string().contains("40% used")));
+    for (key, text) in [
+        ("price-provider", "openai"),
+        ("price-model", "gpt-5"),
+        ("price-input", "1.25"),
+        ("price-output", "10"),
+    ] {
+        click(&mut rt, key);
+        type_text(&mut rt, text);
+    }
+    click(&mut rt, "price-set");
+    pump(&mut rt);
+    let sent = requests(&rt, Method::UsagePriceOverride);
+    assert_eq!(sent.len(), 3, "list, set, then list again");
+    assert_eq!(
+        sent[1],
+        json!({
+            "session": "s1",
+            "action": "set",
+            "provider": "openai",
+            "model": "gpt-5",
+            "input": 1.25,
+            "output": 10.0,
+        })
+    );
+    assert_eq!(sent[2]["action"], json!("list"));
+    assert!(by_key(&rt.accessibility_json(), "price-openai/gpt-5").is_some());
+    assert_clean(&rt);
+}
