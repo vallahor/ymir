@@ -42,6 +42,10 @@ pub struct SocketTransport {
     outbound_rx: Option<Receiver<Outbound>>,
     inbound: Option<Receiver<Inbound>>,
     link: Arc<Link>,
+    /// The generation of the last `Connected` that `poll` gave: the link the UI knows of.
+    delivered: u64,
+    /// Why this transport cannot connect; `start` reports it.
+    unavailable: Option<String>,
 }
 
 /// What the UI thread and the I/O thread share about the current link.
@@ -61,16 +65,39 @@ impl SocketTransport {
             outbound_rx: Some(outbound_rx),
             inbound: None,
             link: Arc::new(Link::default()),
+            delivered: 0,
+            unavailable: None,
+        }
+    }
+
+    /// A transport with no socket path: `start` reports `reason` as `Disconnected`.
+    pub fn unavailable(reason: String) -> SocketTransport {
+        SocketTransport {
+            unavailable: Some(reason),
+            ..SocketTransport::new(PathBuf::new())
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Gives `reason` as the only state `poll` reads: no I/O thread runs.
+    fn report(&mut self, reason: String, wake: &Wake) {
+        let (tx, rx) = channel();
+        // The receiver is alive: it is stored on the next line.
+        let _sent = tx.send(Inbound::State(ConnectionState::Disconnected { reason }));
+        self.inbound = Some(rx);
+        wake();
+    }
 }
 
 impl Transport for SocketTransport {
     fn start(&mut self, wake: Wake) {
+        if let Some(reason) = self.unavailable.take() {
+            self.report(reason, &wake);
+            return;
+        }
         let Some(outbound) = self.outbound_rx.take() else {
             return;
         };
@@ -80,33 +107,37 @@ impl Transport for SocketTransport {
             path: self.path.clone(),
             inbound: inbound_tx,
             outbound,
-            wake,
+            wake: Arc::clone(&wake),
             link: Arc::clone(&self.link),
         };
         let spawned = std::thread::Builder::new()
             .name("ymir-wire".into())
             .spawn(move || io.run());
         if let Err(error) = spawned {
-            let (tx, rx) = channel();
-            let reason = format!("cannot start the I/O thread: {error}");
-            // The receiver is alive: it is stored on the next line.
-            let _sent = tx.send(Inbound::State(ConnectionState::Disconnected { reason }));
-            self.inbound = Some(rx);
+            self.report(format!("cannot start the I/O thread: {error}"), &wake);
         }
     }
 
+    /// Tags `line` with the link the UI last saw connect. A line for a link that has already
+    /// ended (the UI has not yet read its `Disconnected`) is dropped: it never reaches a newer link.
     fn send_line(&mut self, line: &str) -> Result<(), TransportError> {
         if !self.link.connected.load(Ordering::Acquire) {
             return Err(TransportError::NotConnected);
         }
-        let generation = self.link.generation.load(Ordering::Acquire);
+        if self.delivered != self.link.generation.load(Ordering::Acquire) {
+            return Ok(());
+        }
         self.outbound
-            .send((generation, line.to_owned()))
+            .send((self.delivered, line.to_owned()))
             .map_err(|_| TransportError::Closed)
     }
 
     fn poll(&mut self) -> Option<Inbound> {
-        self.inbound.as_ref()?.try_recv().ok()
+        let inbound = self.inbound.as_ref()?.try_recv().ok()?;
+        if let Inbound::State(ConnectionState::Connected { generation }) = inbound {
+            self.delivered = generation;
+        }
+        Some(inbound)
     }
 }
 
@@ -184,7 +215,7 @@ mod link {
                 .map_err(|error| format!("cannot share the socket: {error}"))?;
             let generation = self.link.generation.fetch_add(1, Ordering::AcqRel) + 1;
             self.link.connected.store(true, Ordering::Release);
-            if !self.emit(Inbound::State(ConnectionState::Connected)) {
+            if !self.emit(Inbound::State(ConnectionState::Connected { generation })) {
                 self.link.connected.store(false, Ordering::Release);
                 return Ok(Ended::Dropped);
             }
@@ -332,17 +363,70 @@ mod tests {
         assert_eq!(next_backoff(BACKOFF_MAX), BACKOFF_MAX);
     }
 
+    /// A wake that sends on the returned channel, for a test that waits on the I/O thread.
+    fn wake_channel() -> (Wake, Receiver<()>) {
+        let (tx, rx) = channel::<()>();
+        let tx = std::sync::Mutex::new(tx);
+        let wake: Wake = Arc::new(move || {
+            let _sent = tx.lock().map(|tx| tx.send(()));
+        });
+        (wake, rx)
+    }
+
+    #[test]
+    fn a_late_pump_initializes_once_on_the_newest_link() {
+        use crate::client::Client;
+        use crate::jsonrpc::decode_request;
+        use crate::types::Method;
+        // The I/O thread connected twice before the UI pumped: link 2 is live.
+        let mut transport = SocketTransport::new(PathBuf::from("unused.sock"));
+        let outbound = transport.outbound_rx.take().expect("the writer's end");
+        let (inbound_tx, inbound) = channel();
+        transport.inbound = Some(inbound);
+        transport.link.generation.store(2, Ordering::Release);
+        transport.link.connected.store(true, Ordering::Release);
+        for state in [
+            ConnectionState::Connected { generation: 1 },
+            ConnectionState::Disconnected {
+                reason: "lost".into(),
+            },
+            ConnectionState::Connecting,
+            ConnectionState::Connected { generation: 2 },
+        ] {
+            inbound_tx.send(Inbound::State(state)).unwrap();
+        }
+        let mut client = Client::new(transport, None);
+        client.pump();
+        let sent: Vec<Outbound> = outbound.try_iter().collect();
+        assert_eq!(sent.len(), 1, "sent: {sent:?}");
+        assert_eq!(sent[0].0, 2);
+        let initialize = decode_request(sent[0].1.trim_end()).unwrap();
+        assert_eq!(initialize.method, Method::Initialize);
+
+        let reply = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocol_version\":1}}}}",
+            initialize.id
+        );
+        inbound_tx.send(Inbound::Line(reply)).unwrap();
+        client.pump();
+        assert!(client.ready());
+        assert_eq!(client.error(), None);
+        let after: Vec<Outbound> = outbound.try_iter().collect();
+        assert!(!after.is_empty());
+        assert!(
+            after.iter().all(|(generation, line)| *generation == 2
+                && !line.contains("\"method\":\"initialize\""))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_missing_socket_reports_disconnected_and_no_send_goes() {
         use std::sync::mpsc::RecvTimeoutError;
         let dir = std::env::temp_dir().join(format!("ymir-wire-test-{}", std::process::id()));
         let mut transport = SocketTransport::new(dir.join("none.sock"));
-        let (tx, rx) = channel::<()>();
-        let tx = std::sync::Mutex::new(tx);
-        transport.start(Arc::new(move || {
-            let _sent = tx.lock().map(|tx| tx.send(()));
-        }));
+        let (wake, rx) = wake_channel();
+        transport.start(wake);
         let mut states = Vec::new();
         while states.len() < 2 {
             match rx.recv_timeout(Duration::from_secs(5)) {
@@ -361,6 +445,20 @@ mod tests {
             transport.send_line("{}\n"),
             Err(TransportError::NotConnected)
         ));
+    }
+
+    #[test]
+    fn a_transport_with_no_path_says_why() {
+        let mut transport = SocketTransport::unavailable("no state folder".into());
+        let (wake, rx) = wake_channel();
+        transport.start(wake);
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(
+            transport.poll(),
+            Some(Inbound::State(ConnectionState::Disconnected {
+                reason: "no state folder".into()
+            }))
+        );
     }
 
     #[cfg(unix)]
@@ -384,18 +482,15 @@ mod tests {
             line
         });
         let mut transport = SocketTransport::new(path.clone());
-        let (tx, rx) = channel::<()>();
-        let tx = std::sync::Mutex::new(tx);
-        transport.start(Arc::new(move || {
-            let _sent = tx.lock().map(|tx| tx.send(()));
-        }));
+        let (wake, rx) = wake_channel();
+        transport.start(wake);
         let mut got = Vec::new();
         let mut sent = false;
         while !got.iter().any(|i| matches!(i, Inbound::Line(_))) {
             rx.recv_timeout(Duration::from_secs(5))
                 .expect("a wake in 5s");
             while let Some(inbound) = transport.poll() {
-                if inbound == Inbound::State(ConnectionState::Connected) && !sent {
+                if matches!(inbound, Inbound::State(ConnectionState::Connected { .. })) && !sent {
                     transport.send_line("{\"ping\":1}\n").unwrap();
                     sent = true;
                 }

@@ -13,6 +13,7 @@ use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col, el, hairl
 use rune_kit::shell::RowStatus;
 use rune_kit::{Button, ButtonVariant, Kit, Markdown, Sidebar, SidebarRow, TextArea, Toolbar};
 use ymir_wire::fixtures::{event, item};
+use ymir_wire::socket::STATE_ENV;
 use ymir_wire::{
     Client, ConnectionState, EventType, ItemKind, ItemStatus, Row, Session, SocketTransport,
     Transport, default_socket_path,
@@ -50,8 +51,6 @@ pub struct State<T: Transport> {
     pub composer: TextEdit,
     /// A scene: no host, the client holds fixtures, and a sent message shows at once.
     pub offline: bool,
-    /// The last send that failed.
-    pub notice: Option<String>,
 }
 
 impl<T: Transport> State<T> {
@@ -61,7 +60,6 @@ impl<T: Transport> State<T> {
             client,
             composer: TextEdit::new(""),
             offline: false,
-            notice: None,
         }
     }
 
@@ -80,20 +78,39 @@ impl<T: Transport> State<T> {
         self.client.timeline().is_some_and(|t| t.running())
     }
 
-    /// Sends the composer's text as `turn/start`, and empties the composer.
+    /// The error the toolbar shows: the last send or reply that failed.
+    pub fn notice(&self) -> Option<&str> {
+        if self.offline {
+            return None;
+        }
+        self.client.error()
+    }
+
+    /// Takes what the transport has; never blocks. The composer is emptied once the host accepts
+    /// its turn.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = self.client.pump();
+        if self.client.take_turn_accepted() {
+            self.composer.clear();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Sends the composer's text as `turn/start`. The composer keeps the text until the host
+    /// accepts the turn (`pump`); a failure shows in the notice.
     pub fn submit(&mut self) {
         let prompt = self.composer.text.trim().to_owned();
-        if prompt.is_empty() || self.running() {
+        if prompt.is_empty() || self.running() || self.client.turn_starting() {
             return;
         }
         if self.offline {
             self.echo(&prompt);
-        } else if let Err(error) = self.client.start_turn(&prompt) {
-            self.notice = Some(error.to_string());
+            self.composer.clear();
             return;
         }
-        self.notice = None;
-        self.composer.clear();
+        // A failed send is kept in `Client::error`.
+        let _sent = self.client.start_turn(&prompt);
     }
 
     /// Sends `turn/interrupt` for the running turn.
@@ -101,9 +118,8 @@ impl<T: Transport> State<T> {
         if self.offline {
             return;
         }
-        if let Err(error) = self.client.interrupt() {
-            self.notice = Some(error.to_string());
-        }
+        // A failed send is kept in `Client::error`.
+        let _sent = self.client.interrupt();
     }
 
     /// A scene has no host to echo the prompt: the timeline adds it as the host would.
@@ -130,7 +146,7 @@ impl<T: Transport> State<T> {
         }
         match self.client.state() {
             ConnectionState::Connecting => "Connecting…".into(),
-            ConnectionState::Connected => "Connected".into(),
+            ConnectionState::Connected { .. } => "Connected".into(),
             ConnectionState::Disconnected { reason } => format!("Disconnected: {reason}"),
         }
     }
@@ -147,11 +163,19 @@ pub fn view<T: Transport + 'static>(s: &State<T>, cx: &mut Cx<State<T>>) -> El {
         .font(k.ty.ui)
         .color(c.text_muted)
         .truncate();
-    let toolbar = Toolbar::new()
-        .title(TITLE)
-        .trailing(connection)
-        .build(k)
-        .key("toolbar");
+    let mut toolbar = Toolbar::new().title(TITLE);
+    if let Some(notice) = s.notice() {
+        toolbar = toolbar.trailing(
+            text(notice)
+                .key("notice")
+                .role("alert")
+                .label(notice)
+                .font(k.ty.ui)
+                .color(c.danger.fg)
+                .truncate(),
+        );
+    }
+    let toolbar = toolbar.trailing(connection).build(k).key("toolbar");
     let body = row()
         .key("body")
         .w_full()
@@ -314,7 +338,6 @@ fn timeline_row(item: &Row, k: &Kit) -> El {
 }
 
 fn composer<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
-    let c = &k.c;
     let action = if s.running() {
         Button::new("Stop")
             .variant(ButtonVariant::Danger)
@@ -324,48 +347,38 @@ fn composer<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     } else {
         Button::new("Send")
             .variant(ButtonVariant::Contrast)
-            .disabled(s.composer.text.trim().is_empty())
+            .disabled(s.composer.text.trim().is_empty() || s.client.turn_starting())
             .on_press(|s: &mut State<T>| s.submit())
             .build(k)
             .key("send")
     };
-    let mut dock = col()
+    col()
         .key("composer-dock")
         .role("form")
         .label("Composer")
         .w_full()
         .px(24.0)
         .pb(16.0)
-        .gap(6.0);
-    if let Some(notice) = &s.notice {
-        dock = dock.child(
-            text(notice.as_str())
-                .key("notice")
-                .role("status")
-                .font(k.ty.ui)
-                .color(c.text_muted),
-        );
-    }
-    dock.child(
-        row()
-            .key("composer-row")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                TextArea::new(&s.composer)
-                    .label("Message")
-                    .placeholder("Ask anything…")
-                    .width(None)
-                    .auto_grow(1, COMPOSER_ROWS_MAX)
-                    .on_edit(|s: &mut State<T>| &mut s.composer)
-                    .on_submit(|s: &mut State<T>, _: &mut Tx| s.submit())
-                    .build(k)
-                    .key("composer")
-                    .grow(1.0),
-            )
-            .child(action),
-    )
+        .child(
+            row()
+                .key("composer-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextArea::new(&s.composer)
+                        .label("Message")
+                        .placeholder("Ask anything…")
+                        .width(None)
+                        .auto_grow(1, COMPOSER_ROWS_MAX)
+                        .on_edit(|s: &mut State<T>| &mut s.composer)
+                        .on_submit(|s: &mut State<T>, _: &mut Tx| s.submit())
+                        .build(k)
+                        .key("composer")
+                        .grow(1.0),
+                )
+                .child(action),
+        )
 }
 
 fn setup<T: Transport>(s: &mut State<T>, waker: Waker) {
@@ -376,7 +389,7 @@ fn setup<T: Transport>(s: &mut State<T>, waker: Waker) {
 
 /// Takes what the I/O thread queued; never blocks. A scene has no host to take from.
 fn poll<T: Transport>(s: &mut State<T>, _: f64, _: &mut Tx) -> bool {
-    !s.offline && s.client.pump()
+    !s.offline && s.pump()
 }
 
 /// The scenes: the client holds fixtures and no host is started.
@@ -449,11 +462,23 @@ pub fn app_with<T: Transport + 'static>(init: fn() -> State<T>) -> App<State<T>>
 /// The state of the binary: a client of the host socket of the state folder, for the project of
 /// the working folder.
 fn connect() -> State<SocketTransport> {
-    let path = default_socket_path(rune::env::var).unwrap_or_default();
+    let transport = match default_socket_path(rune::env::var) {
+        Some(path) => SocketTransport::new(path),
+        None => {
+            let home = if cfg!(windows) {
+                "LOCALAPPDATA"
+            } else {
+                "HOME"
+            };
+            SocketTransport::unavailable(format!(
+                "no state folder for the host socket: set {STATE_ENV} or {home}"
+            ))
+        }
+    };
     let root = std::env::current_dir()
         .ok()
         .map(|folder| folder.display().to_string());
-    State::new(Client::new(SocketTransport::new(path), root))
+    State::new(Client::new(transport, root))
 }
 
 pub fn app() -> App<State<SocketTransport>> {

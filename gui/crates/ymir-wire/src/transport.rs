@@ -14,8 +14,14 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
     Connecting,
-    Connected,
-    Disconnected { reason: String },
+    /// A link is up; `generation` counts the links of the transport, and a send goes on the link
+    /// of the last `Connected` that `Transport::poll` gave.
+    Connected {
+        generation: u64,
+    },
+    Disconnected {
+        reason: String,
+    },
 }
 
 /// What a transport gives back: a change of its state or one line from the host.

@@ -20,7 +20,16 @@ GUI in `ui/gui/` stays the live reference.
 The binary connects to the shared host socket, `STATE/run/host/server.sock` (STATE is
 `YMIR_STATE_DIR`, else `~/.ymir`), and lists the sessions of the working folder. It does not
 start a host yet: start one with `ymir-server --host` first. The
-toolbar shows the connection state; the client connects again with backoff (100 ms to 2 s).
+toolbar shows the connection state and the last error; the client connects again with backoff
+(100 ms to 2 s) and sends `initialize` once on each new link.
+
+## MVP limits
+
+- No server requests: the client offers no approval or dialog capability in `initialize`, so
+  turns that need an approval or a dialog do not go on from the GUI.
+- No steering: while a turn runs, the composer offers Stop only; a new prompt waits for the end.
+- Unix sockets only: there is no Windows named-pipe transport yet.
+- One page of sessions: the `next` cursor of `project/sessions` is ignored.
 
 ## Build, run, check
 

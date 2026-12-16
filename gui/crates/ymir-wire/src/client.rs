@@ -47,6 +47,10 @@ pub struct Client<T: Transport> {
     timeline: Option<Timeline>,
     /// The last error a reply or a send gave, for the status line.
     error: Option<String>,
+    /// The link generation `initialize` was last sent on: one handshake per link.
+    initialized: Option<u64>,
+    /// The host acknowledged a `turn/start` since `take_turn_accepted` was last called.
+    turn_accepted: bool,
 }
 
 impl<T: Transport> Client<T> {
@@ -61,6 +65,8 @@ impl<T: Transport> Client<T> {
             sessions: Sessions::default(),
             timeline: None,
             error: None,
+            initialized: None,
+            turn_accepted: false,
         }
     }
 
@@ -125,12 +131,28 @@ impl<T: Transport> Client<T> {
         changed
     }
 
-    /// Shows `session` and subscribes to it; the previous one is unsubscribed.
+    /// A `turn/start` waits for its reply.
+    pub fn turn_starting(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| *pending == Pending::Ack(Method::TurnStart))
+    }
+
+    /// Whether the host acknowledged a `turn/start` since the last call: the composer's text went
+    /// out and may be cleared.
+    pub fn take_turn_accepted(&mut self) -> bool {
+        std::mem::take(&mut self.turn_accepted)
+    }
+
+    /// Shows `session` and subscribes to it; the previous one is unsubscribed while the link is
+    /// ready (a new link has no subscriptions to end).
     pub fn select(&mut self, session: &str) {
         if self.selected() == Some(session) {
             return;
         }
-        if let Some(previous) = self.timeline.take() {
+        if let Some(previous) = self.timeline.take()
+            && self.ready
+        {
             let params = SessionParams {
                 session: previous.session().to_owned(),
             };
@@ -140,26 +162,44 @@ impl<T: Transport> Client<T> {
         self.subscribe();
     }
 
-    /// Sends `turn/start` with `text` to the selected session.
+    /// Sends `turn/start` with `text` to the selected session. A failed send is also kept in
+    /// `error`; so is the host's refusal when its reply comes.
     pub fn start_turn(&mut self, text: &str) -> Result<(), TransportError> {
-        let session = self
-            .selected()
-            .ok_or(TransportError::NotConnected)?
-            .to_owned();
-        let params = TurnStartParams {
-            session,
-            input: Input { text: text.into() },
+        self.error = None;
+        let result = match self.selected() {
+            Some(session) => {
+                let params = TurnStartParams {
+                    session: session.to_owned(),
+                    input: Input { text: text.into() },
+                };
+                self.request(Method::TurnStart, &params)
+            }
+            None => Err(TransportError::NotConnected),
         };
-        self.request(Method::TurnStart, &params)
+        self.note(&result);
+        result
     }
 
-    /// Sends `turn/interrupt` to the selected session.
+    /// Sends `turn/interrupt` to the selected session; a failed send is also kept in `error`.
     pub fn interrupt(&mut self) -> Result<(), TransportError> {
-        let session = self
-            .selected()
-            .ok_or(TransportError::NotConnected)?
-            .to_owned();
-        self.request(Method::TurnInterrupt, &SessionParams { session })
+        let result = match self.selected() {
+            Some(session) => {
+                let params = SessionParams {
+                    session: session.to_owned(),
+                };
+                self.request(Method::TurnInterrupt, &params)
+            }
+            None => Err(TransportError::NotConnected),
+        };
+        self.note(&result);
+        result
+    }
+
+    /// Keeps the error of `result` for the status line.
+    fn note(&mut self, result: &Result<(), TransportError>) {
+        if let Err(error) = result {
+            self.error = Some(error.to_string());
+        }
     }
 
     fn set_state(&mut self, state: ConnectionState) -> bool {
@@ -168,7 +208,11 @@ impl<T: Transport> Client<T> {
         }
         self.ready = false;
         self.pending.clear();
-        if state == ConnectionState::Connected {
+        self.state = state;
+        if let ConnectionState::Connected { generation } = self.state
+            && self.initialized != Some(generation)
+        {
+            self.initialized = Some(generation);
             let params = InitializeParams {
                 protocol_version: PROTOCOL_VERSION,
                 client_info: ClientInfo {
@@ -177,12 +221,8 @@ impl<T: Transport> Client<T> {
                 },
                 capabilities: ClientCapabilities::default(),
             };
-            self.state = state;
-            if let Err(error) = self.send(Method::Initialize, &params, Pending::Initialize) {
-                self.error = Some(error.to_string());
-            }
-        } else {
-            self.state = state;
+            let result = self.send(Method::Initialize, &params, Pending::Initialize);
+            self.note(&result);
         }
         true
     }
@@ -227,6 +267,7 @@ impl<T: Transport> Client<T> {
         match pending {
             Pending::Initialize => {
                 self.ready = true;
+                self.error = None;
                 if let Err(error) = self.transport.send_line(INITIALIZED_LINE) {
                     self.error = Some(error.to_string());
                     return true;
@@ -268,6 +309,10 @@ impl<T: Transport> Client<T> {
                     }
                 }
             }
+            Pending::Ack(Method::TurnStart) => {
+                self.turn_accepted = true;
+                true
+            }
             Pending::Ack(_) => false,
         }
     }
@@ -294,9 +339,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn request_or_note(&mut self, method: Method, params: &impl Serialize) {
-        if let Err(error) = self.request(method, params) {
-            self.error = Some(error.to_string());
-        }
+        let result = self.request(method, params);
+        self.note(&result);
     }
 
     fn request(&mut self, method: Method, params: &impl Serialize) -> Result<(), TransportError> {
@@ -357,7 +401,10 @@ mod tests {
     #[test]
     fn the_handshake_lists_the_sessions_of_the_root() {
         let client = connected();
-        assert_eq!(client.state(), &ConnectionState::Connected);
+        assert_eq!(
+            client.state(),
+            &ConnectionState::Connected { generation: 1 }
+        );
         assert!(client.ready());
         assert_eq!(client.sessions().list().len(), 2);
         let received = client.transport().received();
@@ -437,6 +484,16 @@ mod tests {
         while client.pump() {}
         let unsubscribe = client.transport().requests(Method::SessionUnsubscribe);
         assert_eq!(unsubscribe[0].params, json!({ "session": "s1" }));
+        assert_eq!(client.selected(), Some("s2"));
+    }
+
+    #[test]
+    fn a_selection_before_the_handshake_sends_no_unsubscribe() {
+        let mut client = Client::new(FakeHost::new(Vec::new()), None);
+        client.select("s1");
+        client.select("s2");
+        assert_eq!(client.error(), None);
+        assert!(client.transport().received().is_empty());
         assert_eq!(client.selected(), Some("s2"));
     }
 

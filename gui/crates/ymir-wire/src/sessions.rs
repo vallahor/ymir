@@ -38,8 +38,8 @@ impl Sessions {
         self.busy.retain(|id| result_has(&self.list, id));
     }
 
-    /// Applies one event; returns whether the list changed. An event of a session the list does
-    /// not hold, or with data that does not decode, changes nothing.
+    /// Applies one event; returns whether the list changed. A `session.updated` of a session the
+    /// list does not hold adds it first; an event with data that does not decode changes nothing.
     pub fn apply(&mut self, event: &Event) -> bool {
         match event.kind {
             EventType::SessionUpdated => {
@@ -47,9 +47,14 @@ impl Sessions {
                 else {
                     return false;
                 };
-                let Some(session) = self.list.iter_mut().find(|s| s.id == event.session) else {
-                    return false;
+                let at = match self.list.iter().position(|s| s.id == event.session) {
+                    Some(at) => at,
+                    None => {
+                        self.list.insert(0, new_session(&event.session, &data));
+                        return true;
+                    }
                 };
+                let session = &mut self.list[at];
                 let before = (session.title.clone(), session.status);
                 if let Some(title) = data.title {
                     session.title = title;
@@ -72,6 +77,21 @@ impl Sessions {
             }
             _ => false,
         }
+    }
+}
+
+/// A session the list learns of from its first `session.updated`.
+fn new_session(id: &str, data: &SessionUpdatedData) -> Session {
+    Session {
+        id: id.to_owned(),
+        project: String::new(),
+        title: data.title.clone().unwrap_or_default(),
+        created_at: String::new(),
+        status: data.status.unwrap_or(SessionStatus::Idle),
+        settings_rev: 0,
+        last_seq: 0,
+        held: false,
+        held_outside: false,
     }
 }
 
@@ -129,8 +149,13 @@ mod tests {
             EventType::SessionUpdated,
             json!({ "title": "x" }),
         );
-        assert!(!sessions.apply(&unknown));
-        assert_eq!(sessions.list().len(), 2);
+        assert!(sessions.apply(&unknown));
+        assert_eq!(sessions.list().len(), 3);
+        let added = &sessions.list()[0];
+        assert_eq!(
+            (added.id.as_str(), added.title.as_str(), added.status),
+            ("s9", "x", SessionStatus::Idle)
+        );
     }
 
     #[test]

@@ -402,7 +402,6 @@ pub struct StatusUpdatedData {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
 

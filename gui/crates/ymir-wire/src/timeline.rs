@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::types::{
     DeltaField, Event, EventType, Item, ItemDeltaData, ItemKind, ItemStatus, SessionStatus,
-    Snapshot, Turn, TurnCompletedData, TurnStatus,
+    SessionUpdatedData, Snapshot, Turn, TurnCompletedData, TurnStatus,
 };
 
 /// What one event did to the timeline.
@@ -172,6 +172,17 @@ impl Timeline {
             },
             // The fields an update carries (progress, highlights) are not shown yet.
             EventType::ItemUpdated => Change::Ignored,
+            // The title is the session list's; the timeline keeps the status.
+            EventType::SessionUpdated => match decode::<SessionUpdatedData>(&event.data) {
+                Some(SessionUpdatedData {
+                    status: Some(status),
+                    ..
+                }) if status != self.session_status => {
+                    self.session_status = status;
+                    Change::Applied
+                }
+                _ => Change::Ignored,
+            },
             EventType::Resync => Change::Resync,
             _ => Change::Ignored,
         };
@@ -373,6 +384,26 @@ mod tests {
         timeline.apply(&event(Some(2), "s1", EventType::ItemDelta, data));
         assert_eq!(timeline.rows()[0].output, "ok");
         assert_eq!(timeline.rows()[0].text, "");
+    }
+
+    #[test]
+    fn session_updated_sets_the_session_status() {
+        let mut timeline = Timeline::new("s1");
+        let updated = event(
+            Some(1),
+            "s1",
+            EventType::SessionUpdated,
+            json!({ "title": "x", "status": "running" }),
+        );
+        assert_eq!(timeline.apply(&updated), Change::Applied);
+        assert_eq!(timeline.session_status(), SessionStatus::Running);
+        let title_only = event(
+            Some(2),
+            "s1",
+            EventType::SessionUpdated,
+            json!({ "title": "y" }),
+        );
+        assert_eq!(timeline.apply(&title_only), Change::Ignored);
     }
 
     #[test]

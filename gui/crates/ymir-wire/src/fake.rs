@@ -26,6 +26,8 @@ pub struct FakeHost {
     received: Vec<String>,
     connected: bool,
     closed: bool,
+    /// The methods the host answers with an error, and its message.
+    refusals: HashMap<Method, String>,
 }
 
 impl FakeHost {
@@ -39,6 +41,11 @@ impl FakeHost {
     /// The items the snapshot of `session` gives.
     pub fn set_items(&mut self, session: &str, items: Vec<Item>) {
         self.items.insert(session.to_owned(), items);
+    }
+
+    /// Answers every later request of `method` with an `invalid_request` error of `message`.
+    pub fn refuse(&mut self, method: Method, message: &str) {
+        self.refusals.insert(method, message.to_owned());
     }
 
     /// The lines received so far, without their LF.
@@ -99,6 +106,10 @@ impl FakeHost {
             }
         };
         let id = json!(request.id);
+        if let Some(message) = self.refusals.get(&request.method) {
+            let error = rpc_error(-32600, message.clone(), ErrorKind::InvalidRequest);
+            return Ok(Some(encode_error(&id, &error)?));
+        }
         let line = match request.method {
             Method::Initialize => {
                 encode_result(&id, &json!({ "protocol_version": PROTOCOL_VERSION }))?
@@ -169,7 +180,7 @@ impl Transport for FakeHost {
     fn poll(&mut self) -> Option<Inbound> {
         if !self.connected && !self.closed {
             self.connected = true;
-            return Some(Inbound::State(ConnectionState::Connected));
+            return Some(Inbound::State(ConnectionState::Connected { generation: 1 }));
         }
         self.outbox.pop_front()
     }
@@ -198,7 +209,7 @@ mod tests {
         let mut host = FakeHost::new(vec![session("s1", "One"), session("s2", "Two")]);
         assert_eq!(
             host.poll(),
-            Some(Inbound::State(ConnectionState::Connected))
+            Some(Inbound::State(ConnectionState::Connected { generation: 1 }))
         );
         assert_eq!(host.poll(), None);
         host.send_line(&encode_request(1, Method::Initialize, &json!({})).unwrap())

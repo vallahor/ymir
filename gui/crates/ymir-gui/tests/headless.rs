@@ -62,9 +62,28 @@ fn runtime(init: fn() -> State<FakeHost>, scene: fn(&mut State<FakeHost>)) -> Gu
 /// Lets the client take what the fake host queued, then draws a frame.
 fn pump(rt: &mut Gui) {
     rt.update(|s, _| {
-        s.client.pump();
+        s.pump();
     });
     rt.frame(DT);
+}
+
+/// Connects, selects `s1`, types `prompt` into the composer and presses Enter.
+fn connect_and_send(rt: &mut Gui, prompt: &str) {
+    for _ in 0..3 {
+        pump(rt);
+    }
+    rt.click("session-s1");
+    rt.frame(DT);
+    pump(rt);
+    rt.click("composer");
+    rt.frame(DT);
+    for ch in prompt.chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(DT);
+    }
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(DT);
+    pump(rt);
 }
 
 fn push(rt: &mut Gui, seq: i64, kind: EventType, data: Value) {
@@ -146,38 +165,23 @@ fn a_click_on_a_session_selects_it_by_id() {
 #[test]
 fn a_session_streams_a_turn_and_the_composer_starts_and_stops_it() {
     let mut rt = runtime(connected, |_| {});
-    for _ in 0..3 {
-        pump(&mut rt);
-    }
+    connect_and_send(&mut rt, "Add a test");
     let tree = rt.accessibility_json();
     assert_eq!(name(&tree, "connection").as_deref(), Some("Connected"));
     assert!(by_key(&tree, "session-s2").is_some());
+    assert!(by_key(&tree, "notice").is_none());
     assert_eq!(
         requests(&rt, Method::ProjectSessions),
         vec![json!({ "root": "/project" })]
     );
-
-    rt.click("session-s1");
-    rt.frame(DT);
-    pump(&mut rt);
     assert_eq!(rt.state.client.selected(), Some(fixture::SESSION));
     assert_eq!(
         requests(&rt, Method::SessionSubscribe),
         vec![json!({ "session": "s1", "snapshot": "full" })]
     );
-    let tree = rt.accessibility_json();
     assert!(by_key(&tree, "item-u1").is_some());
     assert!(by_key(&tree, "item-a1").is_some());
     assert!(by_key(&tree, "send").is_some());
-
-    rt.click("composer");
-    rt.frame(DT);
-    for ch in "Add a test".chars() {
-        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
-        rt.frame(DT);
-    }
-    rt.key(KeyEvent::from(Key::Enter));
-    rt.frame(DT);
     assert_eq!(
         requests(&rt, Method::TurnStart),
         vec![json!({ "session": "s1", "input": { "text": "Add a test" } })]
@@ -229,5 +233,26 @@ fn a_session_streams_a_turn_and_the_composer_starts_and_stops_it() {
         json!({ "status": "interrupted" }),
     );
     assert!(by_key(&rt.accessibility_json(), "send").is_some());
+    assert_clean(&rt);
+}
+
+#[test]
+fn a_refused_turn_shows_the_notice_and_keeps_the_composer_text() {
+    let mut rt = runtime(connected, |_| {});
+    rt.update(|s, _| {
+        s.client
+            .transport_mut()
+            .refuse(Method::TurnStart, "the session is held");
+    });
+    connect_and_send(&mut rt, "Add a test");
+    assert_eq!(requests(&rt, Method::TurnStart).len(), 1);
+    let tree = rt.accessibility_json();
+    let notice = by_key(&tree, "notice").expect("the notice");
+    assert_eq!(notice.get("role").and_then(Value::as_str), Some("alert"));
+    assert_eq!(
+        name(&tree, "notice").as_deref(),
+        Some("turn/start: the session is held")
+    );
+    assert_eq!(rt.state.composer.text, "Add a test");
     assert_clean(&rt);
 }
