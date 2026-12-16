@@ -1665,10 +1665,26 @@ index 1111111..2222222
         assert!(ssh_prompt_env(|name| name == "SSH_ASKPASS_REQUIRE").is_empty());
     }
 
-    /// Runs `args` with git in `root`; `None` when this machine has no git.
+    /// Runs `args` with git in `root`, cut off from the user's and the system's git config (no
+    /// hooks, signing or templates of this machine); `None` when this machine has no git.
     fn real_git(root: &Path, args: &[&str]) -> Option<Output> {
-        let out = ProcessRunner.run(root, &Command::new(Vcs::Git, args));
-        (!out.stderr.starts_with("cannot run")).then_some(out)
+        let out = Process::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        Some(Output {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            lossy: false,
+        })
     }
 
     #[test]
@@ -1700,10 +1716,13 @@ index 1111111..2222222
                 None => return, // No git on this machine.
             }
         }
-        let run = |c: &Command| ProcessRunner.run(&root, c);
+        let run = |c: &Command| {
+            let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            real_git(&root, &args).unwrap_or_default()
+        };
         let switched = run(&Command::git_switch("--orphan=x"));
         // Read as a name, `--orphan=x` is a branch with the commit: HEAD keeps it.
-        let head = real_git(&root, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
+        let head = run(&Command::new(Vcs::Git, &["rev-parse", "--verify", "HEAD"]));
         assert!(head.success, "HEAD is not an orphan: {}", switched.stderr);
         let hash = head.stdout.trim().to_owned();
         assert!(run(&Command::git_checkout(&hash)).success);
