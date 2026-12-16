@@ -97,6 +97,28 @@ wire_enum!(EventType {
 });
 
 wire_enum!(
+    /// The session's `mode` setting: what the agent may do without asking.
+    Access { ReadOnly = "read-only", Ask = "ask", Auto = "auto", Full = "full" }
+);
+
+wire_enum!(
+    /// The session's `thinking` setting: the reasoning effort.
+    Thinking {
+        Adaptive = "adaptive",
+        Off = "off",
+        Low = "low",
+        Medium = "medium",
+        High = "high",
+        Xhigh = "xhigh",
+    }
+);
+
+wire_enum!(
+    /// The session keys the composer's pickers write (`settings/write`).
+    SettingKey { Model = "model", Mode = "mode", Thinking = "thinking" }
+);
+
+wire_enum!(
     /// The `data.kind` of an error reply.
     ErrorKind {
         Parse = "parse",
@@ -373,15 +395,211 @@ pub struct InitializeParams {
     pub capabilities: ClientCapabilities,
 }
 
+wire_enum!(
+    /// How `turn/start` treats a turn that runs: `steer` sends it into the turn, `queue` waits.
+    TurnMode { Steer = "steer", Queue = "queue" }
+);
+
+wire_enum!(
+    /// Who found the paths of `x-ymir/files/find`.
+    SearchBackend { Fff = "fff", Rg = "rg", Builtin = "builtin" }
+);
+
+/// An image of a prompt: `base64` holds the file's bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    pub mime_type: String,
+    pub base64: String,
+}
+
+impl Image {
+    pub fn png(bytes: &[u8]) -> Image {
+        Image {
+            mime_type: "image/png".into(),
+            base64: base64(bytes),
+        }
+    }
+}
+
+/// Standard base64 with padding (RFC 4648 section 4).
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Input {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<Image>>,
+}
+
+wire_enum!(
+    /// The layer a `settings/write` changes.
+    WriteScope { Session = "session", Project = "project", Global = "global" }
+);
+
+/// `settings/write` of one key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingsWriteParams {
+    pub session: String,
+    pub scope: WriteScope,
+    pub key: String,
+    pub value: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnStartParams {
     pub session: String,
     pub input: Input,
+    /// Null: steer while a turn runs, else start a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<TurnMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnStartResult {
+    pub item: String,
+    pub queued: bool,
+    #[serde(default)]
+    pub seq: i64,
+}
+
+/// The result of `queue/cancel` and of the other mutations that give only a sequence number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeqResult {
+    #[serde(default)]
+    pub seq: i64,
+}
+
+/// The params of `queue/clear`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MutateParams {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+}
+
+/// An input the host keeps for the session, as `queue/list` and `queue.updated` give it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<Author>,
+    pub text: String,
+    pub mode: TurnMode,
+    #[serde(default)]
+    pub at: String,
+    #[serde(default)]
+    pub image_count: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueueResult {
+    #[serde(default)]
+    pub queue: Vec<QueueEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueCancelParams {
+    pub session: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueClearResult {
+    #[serde(default)]
+    pub withdrawn: Vec<QueueEntry>,
+    #[serde(default)]
+    pub seq: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// A skill in (`on`) or out of the session's context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub on: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommandsListResult {
+    #[serde(default)]
+    pub commands: Vec<CommandInfo>,
+    #[serde(default)]
+    pub skills: Vec<SkillInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub provider: String,
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub context_window: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelListParams {
+    pub session: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelListResult {
+    #[serde(default)]
+    pub models: Vec<ModelInfo>,
+}
+
+/// `query`: at most 256 bytes; `limit`: 50 by default, at most 500.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilesFindParams {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+}
+
+/// The paths are relative to the project root, with `/` separators, best first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilesFindResult {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    pub backend: SearchBackend,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -572,11 +790,21 @@ mod tests {
         round_trip(ServerMethod::ALL, ServerMethod::as_str);
         round_trip(DeltaField::ALL, DeltaField::as_str);
         round_trip(SnapshotMode::ALL, SnapshotMode::as_str);
+        round_trip(TurnMode::ALL, TurnMode::as_str);
+        round_trip(SearchBackend::ALL, SearchBackend::as_str);
+        round_trip(WriteScope::ALL, WriteScope::as_str);
+        round_trip(Access::ALL, Access::as_str);
+        round_trip(Thinking::ALL, Thinking::as_str);
+        round_trip(SettingKey::ALL, SettingKey::as_str);
         round_trip(RequestCapability::ALL, RequestCapability::as_str);
         round_trip(RequestKind::ALL, RequestKind::as_str);
         round_trip(ApprovalDecision::ALL, ApprovalDecision::as_str);
         round_trip(PlanStepState::ALL, PlanStepState::as_str);
         round_trip(Presentation::ALL, Presentation::as_str);
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
         assert_eq!(ItemKind::Custom.as_str(), "x-ymir/custom");
         assert_eq!(Method::ProjectSessions.as_str(), "project/sessions");
     }

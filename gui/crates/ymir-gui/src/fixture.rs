@@ -1,9 +1,12 @@
 //! The records the scenes and the tests show: one list of sessions, two turns of `s1`, the tool
 //! calls, requests and plan of the card scenes.
 
+use rune::Pixels;
 use serde_json::{Value, json};
+use ymir_wire::client::Catalog;
 use ymir_wire::fixtures::{item, request, session, tool_call};
-use ymir_wire::types::Request;
+use ymir_wire::queue::Queue;
+use ymir_wire::types::{CommandInfo, ModelInfo, QueueEntry, Request, SkillInfo, TurnMode};
 use ymir_wire::{
     Item, ItemKind, ItemStatus, RequestKind, Session, SessionStatus, Snapshot, Turn, TurnStatus,
 };
@@ -80,6 +83,66 @@ fn turn_snapshot(turn_status: TurnStatus, items: Vec<Item>) -> Snapshot {
     }
 }
 
+/// The commands, skills, models and file matches the composer's scenes complete from.
+pub fn catalog(catalog: &mut Catalog) {
+    catalog.commands = ["compact", "review", "status"]
+        .into_iter()
+        .map(|name| CommandInfo {
+            name: name.into(),
+            description: format!("Run /{name}"),
+            source: "builtin".into(),
+        })
+        .collect();
+    catalog.skills = vec![SkillInfo {
+        name: "zig-lang".into(),
+        description: "Zig 0.17 core".into(),
+        path: String::new(),
+        on: false,
+    }];
+    catalog.models = vec![ModelInfo {
+        provider: "anthropic".into(),
+        id: "claude-sonnet".into(),
+        name: "Claude Sonnet".into(),
+        context_window: 200_000,
+    }];
+    catalog.set_files("sr", files());
+}
+
+/// The project paths `x-ymir/files/find` gives for `sr`.
+pub fn files() -> Vec<String> {
+    vec!["src/lib.rs".into(), "src/composer/mod.rs".into()]
+}
+
+/// A small gradient for an attached image.
+pub fn picture() -> Pixels {
+    const SIDE: u32 = 64;
+    let rgba = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let (x, y) = (i % SIDE, i / SIDE);
+            [(x * 4) as u8, (y * 4) as u8, 200, 255]
+        })
+        .collect();
+    Pixels::from_rgba(SIDE, SIDE, rgba)
+}
+
+/// A queue mid-turn: two local entries, a host steer and a held message.
+pub fn queue(queue: &mut Queue) {
+    for text in ["Then run the tests", "And update the README"] {
+        let _queued = queue.submit(text, TurnMode::Queue, true);
+    }
+    let steer = QueueEntry {
+        id: "q7".into(),
+        author: None,
+        text: "Use the fixture sessions".into(),
+        mode: TurnMode::Steer,
+        at: String::new(),
+        image_count: 1,
+    };
+    let _loaded = queue.load(vec![steer]);
+    // A steer whose reply was lost is held, never resent.
+    let _started = queue.submit("Skip the slow tests", TurnMode::Steer, true);
+    queue.lost();
+}
 /// The patch of the edit in `tools_turn`.
 pub const PATCH: &str = "--- a/src/timeline.rs\n+++ b/src/timeline.rs\n@@ -1,3 +1,3 @@\n \
 use std::collections::HashMap;\n-pub struct Timeline;\n+pub struct Timeline { rows: Vec<Row> }\n \
