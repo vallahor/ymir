@@ -1,14 +1,15 @@
-//! The view of the Git and jj panel: the header (tool, branch or change, Refresh), the lists of
-//! changed files, the hunks and diff of the selected file, and the message box.
+//! The view of the Git and jj panel: the header (tool, branch or change, Fetch, Pull, Push,
+//! Refresh), the result banner, the tabs, the lists of changed files, the hunks and diff of the
+//! selected file, the message box, the log, the branches, the stashes and the confirm dialog.
 
 use rune::{El, Tx, col, el, hairline, row, text};
 use rune_kit::diff::DiffView;
-use rune_kit::{Button, ButtonVariant, Kit, TextArea};
+use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, TextArea, TextInput};
 use ymir_wire::Transport;
-use ymir_wire::vcs::{Change, GitStatus, JjStatus, Vcs};
+use ymir_wire::vcs::{Change, GitStatus, JjStatus, Remote, StashOp, Vcs};
 
-use super::{Action, Area, Snapshot};
-use crate::State;
+use super::{Action, Area, Snapshot, Tab};
+use crate::{State, confirm};
 
 const LIST_WIDTH: f32 = 320.0;
 const MESSAGE_ROWS_MAX: usize = 4;
@@ -23,7 +24,7 @@ pub fn toggle<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
         .key("git-toggle")
 }
 
-pub fn panel<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
+pub fn panel<T: Transport + 'static>(s: &State<T>, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
     let p = &s.git;
     let title = p
@@ -39,6 +40,23 @@ pub fn panel<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
     pane = pane
         .child(header(s, title, k))
         .child(hairline(c.border_base).key("git-header-rule").w_full());
+    if let Some(confirm) = p.confirm() {
+        confirm::dialog(
+            "git-confirm",
+            &confirm.title(),
+            confirm.yes_label(),
+            |s: &mut State<T>| s.git.cancel_confirm(),
+            |s: &mut State<T>| s.git.confirm_yes(),
+            k,
+            overlays,
+        );
+    }
+    if let Some(banner) = p.banner() {
+        pane = pane.child(banner_row::<T>(banner, k));
+    }
+    if !p.tabs().is_empty() {
+        pane = pane.child(tabs(s, k));
+    }
     if let Some(error) = p.error() {
         pane = pane.child(
             text(error)
@@ -66,6 +84,9 @@ pub fn panel<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
                 .child(text(hint).key("git-hint").font(k.ty.ui).color(c.text_muted)),
         );
     };
+    if p.tab() != Tab::Changes {
+        return pane.child(tab_list(s, snapshot, k));
+    }
     let lists = match snapshot {
         Snapshot::Git { status, .. } => git_lists(s, status, k),
         Snapshot::Jj { status, log, .. } => {
@@ -158,13 +179,31 @@ fn header<T: Transport + 'static>(s: &State<T>, title: &str, k: &Kit) -> El {
                 .truncate()
                 .grow(1.0),
         );
-    if s.git.busy() {
+    if let Some(progress) = s.git.progress() {
         bar = bar.child(
-            text("Working…")
+            text(progress)
                 .key("git-busy")
                 .role("status")
+                .label(progress)
                 .font(k.ty.ui)
                 .color(c.text_muted),
+        );
+    }
+    let vcs = s.git.snapshot().map(Snapshot::vcs);
+    for remote in Remote::ALL {
+        if vcs
+            .and_then(|vcs| ymir_wire::vcs::Command::remote(vcs, remote))
+            .is_none()
+        {
+            continue;
+        }
+        bar = bar.child(
+            Button::new(remote.label())
+                .variant(ButtonVariant::Outline)
+                .disabled(s.git.busy())
+                .on_press(move |s: &mut State<T>| s.git.remote(remote))
+                .build(k)
+                .key(format!("git-{}", remote.key())),
         );
     }
     bar.child(
@@ -211,6 +250,295 @@ fn git_head(status: &GitStatus) -> String {
         ));
     }
     label
+}
+
+/// The result of the last fetch, pull or push, with a close button.
+fn banner_row<T: Transport + 'static>(banner: &super::Banner, k: &Kit) -> El {
+    let c = &k.c;
+    let message = banner.text();
+    let (role, color) = match banner.error {
+        None => ("status", c.text_base),
+        Some(_) => ("alert", c.danger.fg),
+    };
+    row()
+        .key("git-banner-row")
+        .w_full()
+        .px(16.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .fill(c.bg_deep)
+        .child(
+            text(message.as_str())
+                .key("git-banner")
+                .role(role)
+                .label(message.as_str())
+                .font(k.ty.ui)
+                .color(color)
+                .truncate()
+                .grow(1.0),
+        )
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State<T>| s.git.dismiss_banner())
+                .build(k)
+                .key("git-banner-close"),
+        )
+}
+
+/// The tabs of the Git panel.
+fn tabs<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
+    let tabs = s.git.tabs();
+    let labels: Vec<&str> = tabs.iter().map(|tab| tab.label()).collect();
+    let active = tabs.iter().position(|tab| *tab == s.git.tab());
+    let mut control = SegmentedControl::new(&labels, active)
+        .key("git-tabs")
+        .label("Git tabs")
+        .as_tabs()
+        .fit()
+        .on_pick(move |s: &mut State<T>, index: usize, _: &mut Tx| {
+            if let Some(tab) = tabs.get(index) {
+                s.git.set_tab(*tab);
+            }
+        });
+    for (index, tab) in tabs.iter().enumerate() {
+        control = control.segment_key(index, tab.id());
+    }
+    row()
+        .key("git-tabs-row")
+        .w_full()
+        .px(16.0)
+        .py(6.0)
+        .child(control.build(k))
+}
+
+/// One row of a tab list: a select button with `title`, then `actions`.
+fn list_row<T: Transport + 'static>(
+    s: &State<T>,
+    key: String,
+    index: usize,
+    title: &str,
+    actions: Vec<El>,
+    k: &Kit,
+) -> El {
+    let select = Button::new(title)
+        .variant(ButtonVariant::Ghost)
+        .pressed(s.git.row() == index)
+        .on_press(move |s: &mut State<T>| s.git.select_row(index))
+        .build(k)
+        .key(format!("{key}-select"))
+        .grow(1.0);
+    row()
+        .key(key)
+        .role("listitem")
+        .label(title)
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(select)
+        .children(actions)
+}
+
+/// An outline button of a list row that runs `press` and stays off while a command runs.
+fn row_button<T: Transport + 'static>(
+    s: &State<T>,
+    label: &str,
+    key: String,
+    press: impl Fn(&mut State<T>) + 'static,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .disabled(s.git.busy())
+        .on_press(press)
+        .build(k)
+        .key(key)
+}
+
+/// A text field with a button that submits it, over a tab list.
+fn input_row<T: Transport + 'static>(
+    s: &State<T>,
+    (key, label, button): (&str, &str, &str),
+    field: fn(&mut State<T>) -> &mut rune::TextEdit,
+    value: &rune::TextEdit,
+    submit: fn(&mut State<T>),
+    k: &Kit,
+) -> El {
+    let input = TextInput::new(value)
+        .label(label)
+        .placeholder(label)
+        .width(None)
+        .on_edit(field)
+        .on_submit(move |s: &mut State<T>, _: &mut Tx| submit(s))
+        .build(k)
+        .key(format!("{key}-input"))
+        .grow(1.0)
+        .min_w(0.0);
+    row()
+        .key(format!("{key}-form"))
+        .role("form")
+        .label(button)
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(input)
+        .child(
+            Button::new(button)
+                .variant(ButtonVariant::Contrast)
+                .disabled(s.git.busy())
+                .on_press(submit)
+                .build(k)
+                .key(key.to_owned()),
+        )
+}
+
+/// The list of the Log, Branches or Stash tab.
+fn tab_list<T: Transport + 'static>(s: &State<T>, snapshot: &Snapshot, k: &Kit) -> El {
+    let tab = s.git.tab();
+    let mut list = col()
+        .key(format!("{}-list", tab.id()))
+        .role("list")
+        .label(tab.label())
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(12.0)
+        .py(12.0)
+        .gap(4.0)
+        .scroll(rune::ScrollSpec::default());
+    let Snapshot::Git {
+        log,
+        branches,
+        stashes,
+        ..
+    } = snapshot
+    else {
+        return list;
+    };
+    let mut rows = Vec::new();
+    let empty = match tab {
+        Tab::Changes => "",
+        Tab::Log => {
+            for (index, commit) in log.iter().enumerate() {
+                let short = commit.short.as_str();
+                let title = format!(
+                    "{short} {} · {}, {}",
+                    commit.subject, commit.author, commit.date
+                );
+                let actions = vec![
+                    row_button(
+                        s,
+                        "Checkout",
+                        format!("git-checkout-{short}"),
+                        move |s: &mut State<T>| s.git.checkout(index),
+                        k,
+                    ),
+                    Button::new("Copy hash")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut State<T>, tx: &mut Tx| {
+                            if let Some(hash) = s.git.copy_text(index) {
+                                tx.copy(hash);
+                            }
+                        })
+                        .build(k)
+                        .key(format!("git-copy-{short}")),
+                    row_button(
+                        s,
+                        "Revert",
+                        format!("git-revert-{short}"),
+                        move |s: &mut State<T>| s.git.ask_revert(index),
+                        k,
+                    ),
+                ];
+                rows.push(list_row(
+                    s,
+                    format!("git-commit-{short}"),
+                    index,
+                    &title,
+                    actions,
+                    k,
+                ));
+            }
+            "No commits"
+        }
+        Tab::Branches => {
+            list = list.child(input_row(
+                s,
+                ("git-branch-create", "New branch", "Create"),
+                |s: &mut State<T>| &mut s.git.branch_name,
+                &s.git.branch_name,
+                |s: &mut State<T>| s.git.create_branch(),
+                k,
+            ));
+            for (index, branch) in branches.iter().enumerate() {
+                let mut title =
+                    format!("{} {}", if branch.current { "●" } else { "○" }, branch.name);
+                if let Some(upstream) = &branch.upstream {
+                    title.push_str(&format!(" → {upstream}"));
+                }
+                let switch = Button::new("Switch")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(s.git.busy() || branch.current)
+                    .on_press(move |s: &mut State<T>| s.git.switch_branch(index))
+                    .build(k)
+                    .key(format!("git-switch-{}", branch.name));
+                rows.push(list_row(
+                    s,
+                    format!("git-branch-{}", branch.name),
+                    index,
+                    &title,
+                    vec![switch],
+                    k,
+                ));
+            }
+            "No local branches"
+        }
+        Tab::Stash => {
+            list = list.child(input_row(
+                s,
+                ("git-stash-push", "Stash message (optional)", "Stash"),
+                |s: &mut State<T>| &mut s.git.stash_message,
+                &s.git.stash_message,
+                |s: &mut State<T>| s.git.stash_push(),
+                k,
+            ));
+            for (row, stash) in stashes.iter().enumerate() {
+                let index = stash.index;
+                let name = ymir_wire::vcs::stash_name(index);
+                let actions = [StashOp::Pop, StashOp::Drop]
+                    .into_iter()
+                    .map(|op| {
+                        row_button(
+                            s,
+                            op.label(),
+                            format!("git-stash-{}-{index}", op.verb()),
+                            move |s: &mut State<T>| s.git.ask_stash(op, index),
+                            k,
+                        )
+                    })
+                    .collect();
+                rows.push(list_row(
+                    s,
+                    format!("git-stash-{index}"),
+                    row,
+                    &format!("{name} {}", stash.message),
+                    actions,
+                    k,
+                ));
+            }
+            "No stashes"
+        }
+    };
+    if rows.is_empty() {
+        return list.child(
+            text(empty)
+                .key("git-list-empty")
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        );
+    }
+    list.children(rows)
 }
 
 fn section_title(key: &str, title: &str, k: &Kit) -> El {
@@ -316,6 +644,17 @@ fn file_list<T: Transport + 'static>(
                     .key(format!("git-{verb}-{}-{path}", area.key())),
             );
         }
+        if area != Area::WorkingCopy {
+            let target = (*path).to_owned();
+            line = line.child(
+                Button::new("Discard")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(s.git.busy())
+                    .on_press(move |s: &mut State<T>| s.git.ask_discard(area, &target))
+                    .build(k)
+                    .key(format!("git-discard-{}-{path}", area.key())),
+            );
+        }
         list = list.child(line);
     }
     list
@@ -392,7 +731,15 @@ fn detail<T: Transport + 'static>(s: &State<T>, k: &Kit) -> El {
                             .on_press(move |s: &mut State<T>| s.git.toggle_hunk(index))
                             .build(k)
                             .key(format!("git-{verb}-hunk-{index}")),
-                    ),
+                    )
+                    .children((area == Area::Unstaged).then(|| {
+                        Button::new("Discard hunk")
+                            .variant(ButtonVariant::Outline)
+                            .disabled(s.git.busy() || !patch.exact)
+                            .on_press(move |s: &mut State<T>| s.git.ask_discard_hunk(index))
+                            .build(k)
+                            .key(format!("git-discard-hunk-{index}"))
+                    })),
             );
         }
         pane = pane.child(hunks);
