@@ -59,9 +59,14 @@ pub fn build(b: *std.Build) void {
     const ui_opt = b.option(
         UiMode,
         "ui",
-        "UI targets: none, tui, gui, or both (default: both)",
+        "UI targets: none, tui, gui, or both (default: tui)",
     );
-    const ui_mode: UiMode = ui_opt orelse .both;
+    const ui_mode: UiMode = ui_opt orelse .tui;
+    const fixtures = b.option(
+        bool,
+        "fixtures",
+        "Build ymir-server and fake-* test fixtures for test_server (default: true)",
+    ) orelse true;
     const test_filters = b.option([]const []const u8, "filter", "Run only tests whose name " ++
         "contains this text (repeatable)") orelse &.{};
     const options = b.addOptions();
@@ -200,7 +205,7 @@ pub fn build(b: *std.Build) void {
     });
     for (modules) |module| module.addImport("ymir_version", version_module);
     server.addOptions("test_options", no_fixture_options);
-    server_test.addOptions("test_options", fixture_options);
+    server_test.addOptions("test_options", if (fixtures) fixture_options else no_fixture_options);
     conformance_server.addOptions("test_options", no_fixture_options);
     const state_paths = b.addModule("state_paths", .{
         .root_source_file = b.path("shared/state_paths.zig"),
@@ -706,8 +711,15 @@ pub fn build(b: *std.Build) void {
         const leaf_run = b.addRunArtifact(leaf_bin);
         const leaf_step = b.step(leaf.step, leaf.desc);
         impact.attach_runs(b, leaf_step, &.{leaf_run}, driver, test_filters);
-        check.dependOn(&leaf_bin.step);
+        check.dependOn(&b.addTest(.{ .root_module = mod }).step);
     }
+    const server_unit_bin = b.addTest(.{ .root_module = server });
+    const server_unit_run = b.addRunArtifact(server_unit_bin);
+    const server_unit_step = b.step(
+        "test_server_unit",
+        "Run server tests without building ymir-server or fake-* fixtures",
+    );
+    impact.attach_runs(b, server_unit_step, &.{server_unit_run}, driver, test_filters);
     const lane = b.step("test_impact", "Run tests for git diff BASE...HEAD (-Dbase=BASE)");
     if (base != null) {
         switch (selected) {
