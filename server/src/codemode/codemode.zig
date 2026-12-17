@@ -776,6 +776,8 @@ const Runner = struct {
     helper_tools: ?TableId = null,
     /// Root `mcp` namespace table, retained for on-demand pending server mounting.
     mcp_table: ?TableId = null,
+    /// The list helpers a table of tool data takes as methods (data_helpers.list_methods).
+    list_methods: ?TableId = null,
     /// Configured MCP namespaces tracked for non-blocking mount and on-demand waiting.
     mcp_ns_entries: std.ArrayList(McpNamespaceSlot) = .empty,
     /// Tools mounted dynamically when a pending MCP namespace becomes `.ready`.
@@ -3092,6 +3094,11 @@ fn setup(ev: *Eval) LuaFailure!void {
         if (runner.options.explore) |state| state.finder else null,
         runner.options.stop,
     );
+    if (data_helpers.list_methods(ev)) |methods| {
+        const pick = value.raw_get_str(&ev.o, ev.globals, "pick");
+        if (pick.kind == .function) try value.raw_set_str(&ev.o, ev.arena, methods, "pick", pick);
+        runner.list_methods = methods;
+    }
     runner.read_call_num = begin_read_call(runner.options);
     const disc_link = discovery_link(runner.options);
     runner.discovery_generation = if (disc_link) |l| l.generation else 0;
@@ -3335,11 +3342,32 @@ fn text_table_miss(ev: *Eval, t: TableId, k: Value) LuaFailure!Value {
     const key = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
     if (key.len == 0 or key[0] == '_') return NIL;
     if (is_optional_result_field(key)) return NIL;
+    if (list_method(ev, key)) |m| return m;
     return eval.throw(ev, try ev.arena.print(
         "this result has no field {s}; its fields: {s}.\n" ++
             "Next step: read one of these fields, or print the result with text(r).",
         .{ key, try lua_meta.table_keys_list(ev, t, RESULT_KEYS_MAX) },
     ));
+}
+/// The list helper `key` (filter, sort_by, pick, ...) as a method of tool data:
+/// r:filter(...):take(3) is take(filter(r, ...), 3). Null for any other name.
+fn list_method(ev: *Eval, key: []const u8) ?Value {
+    const methods = runner_of(ev).list_methods orelse return null;
+    const m = value.raw_get_str(&ev.o, methods, key);
+    return if (m.kind == .function) m else null;
+}
+
+/// The helpers a string takes as methods: s:filter(...), s:take(-3), s:count(p), s:split(",").
+const TEXT_METHODS = [_][]const u8{ "filter", "take", "count", "split" };
+
+/// The text helper `key` as a method of a string; null for any other name.
+fn text_method(ev: *Eval, key: []const u8) ?Value {
+    for (TEXT_METHODS) |name| {
+        if (!std.mem.eql(u8, name, key)) continue;
+        const m = value.raw_get_str(&ev.o, ev.globals, name);
+        return if (m.kind == .function) m else null;
+    }
+    return null;
 }
 /// The capability check of op on arg: "" allowed, else the refusal line.
 fn effects_cap(
@@ -3623,8 +3651,10 @@ fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Valu
         };
     }
     if (lib_value.kind != .nil) return lib_value;
-    const field = std.meta.stringToEnum(recent_text.Field, key) orelse return NIL;
-    const call = recent orelse return recent_text.no_field(ev, key);
+    const field = std.meta.stringToEnum(recent_text.Field, key) orelse
+        return text_method(ev, key) orelse NIL;
+    const call = recent orelse
+        return text_method(ev, key) orelse recent_text.no_field(ev, key);
     const got = switch (call.tool) {
         .bash => try recent_text.bash_field(ev, s, field),
         .find, .ls => try recent_text.list_field(ev, s, field),
@@ -9275,6 +9305,72 @@ test "codemode: an accepted report keeps its receipt after the deadline" {
     try testing.expectEqual(0, store.values.count());
     const last_line = std.mem.findScalarLast(u8, result.text, '\n') orelse 0;
     try testing.expectEqualStrings("\nreport filed: issues · s", result.text[last_line..]);
+}
+
+test "codemode method chaining: lists, strings and tool data take the data helpers as methods" {
+    const Empty = struct {
+        fn list(_: *anyopaque) []const Tool {
+            return &.{};
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            unreachable;
+        }
+        fn wait(_: *anyopaque, _: catalog_module.CallId, _: Allocator) Allocator.Error!Result {
+            unreachable;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    var empty: u8 = 0;
+    const stop: std.atomic.Value(bool) = .init(false);
+    const catalog: Catalog = .{ .context = &empty, .vtable = &.{
+        .list = Empty.list,
+        .start = Empty.start,
+        .wait = Empty.wait,
+    } };
+    const prelude =
+        \\local xs = {{name = "a", line = 1, kind = "fn"}, {name = "b", line = 3},
+        \\  {name = "c", line = 5, kind = "fn"}, {name = "d", line = 7, kind = "fn"}}
+        \\
+    ;
+    const checked = try run(gpa, memory.allocator(), catalog, prelude ++
+        \\local top2 = filter(xs, {kind = "fn"}):sort_by("line", "desc"):take(2)
+        \\assert(top2:map("name"):join(",") == "d,c")
+        \\assert(map(xs, "name"):count() == 4)
+        \\assert(take(sort_by(filter(xs, {kind = "fn"}), "line", "desc"), 2)[1].name == "d")
+        \\local f = try(filter(xs, {kind = "fn"}):take(3))
+        \\assert(f.ok == nil and #f == 3)
+        \\local s = "ok 1\nfail 2\nwarn 3\nok 4\nfail 5"
+        \\assert(s:filter({match = "fail|warn"}):take(-2):join(" / ") == "warn 3 / fail 5")
+        \\assert(s:count("fail") == 2)
+        \\assert(("a,b,c"):split(","):take(2):join("|") == "a|b")
+        \\local r = pick(xs, {"name", "line", "kind"})
+        \\r.count = 5
+        \\assert(r.count == 5)
+        \\local top = r:filter({kind = "fn"}):pick({"name", "line"}):sort_by("line", "desc"):take(2)
+        \\assert(top[1].name == "d" and top[2].name == "c" and top.ok == nil)
+        \\local n = 0
+        \\for _ in pairs(top) do n = n + 1 end
+        \\assert(n == 2 and #top == 2)
+        \\return "chain-ok"
+    , .{ .stop = &stop });
+    try std.testing.expect(!checked.failed);
+    try std.testing.expectEqualStrings("chain-ok", checked.text);
+    // A list with methods prints as the same list without them.
+    const chained = try run(gpa, memory.allocator(), catalog, prelude ++
+        \\return filter(xs, {kind = "fn"}):take(2)
+    , .{ .stop = &stop });
+    const plain = try run(gpa, memory.allocator(), catalog, prelude ++
+        \\return {xs[1], xs[3]}
+    , .{ .stop = &stop });
+    try std.testing.expectEqualStrings(plain.text, chained.text);
 }
 
 // reference: src/codemode/owner_tools_test.odin:12
