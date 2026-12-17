@@ -365,7 +365,8 @@ pub fn card(topic: Topic) Card {
         .expect => .{
             .topic = .expect,
             .title = "Error handling & mutation guards (expect, try, dry)",
-            .summary = "expect=\"ok\"|\"any\"|\"fail\", try(expr), the stop rule, and edit expect=N.",
+            .summary = "expect=\"ok\"|\"any\"|\"fail\", try(expr), the stop rule, " ++
+                "and edit expect=N.",
             .body =
             \\3 forms. Select the form by the tool.
             \\1. expect= on run, git, check and tests (also read, grep, http and mcp.*):
@@ -443,7 +444,8 @@ pub fn card(topic: Topic) Card {
         .data => .{
             .topic = .data,
             .title = "Data helpers & strict schemas (filter, map, flat_map, pick, count_by, ...)",
-            .summary = "Each helper with its result, `:` chains, strict pick(), default query columns.",
+            .summary = "Each helper with its result, `:` chains, strict pick(), " ++
+                "default query columns.",
             .body =
             \\xs is a list or a tool result. A tool result unwraps to its rows/items/lines; a
             \\string unwraps to its lines. Each helper returns a new value. key_or_fn is a field

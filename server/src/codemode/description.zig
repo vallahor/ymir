@@ -982,7 +982,8 @@ test "codemode description: error forms, result states and the cuts of their rec
         "try does not catch an engine limit or a host stop",
         "A try(...) call as the last statement prints nothing: return its result",
         "a failed check or tests call does not throw, so try changes nothing there",
-        "expect=\"any\", for run, git, check and tests: the failed result keeps exit, tail and ms",
+        "expect=\"any\", for run, git, check and tests: the failed result keeps its normal " ++
+            "fields (run: exit, tail, ms; git: exit, text; check/tests: ok, text)",
         "pcall(f, x) -> ok, value",
         "return { a = try(read{path=\"src/a.zig\"}), b = try(read{path=\"src/b.zig\"}) }",
         "return flat_map(paths, function(p) return try(filter(read{path=p}, " ++

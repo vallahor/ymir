@@ -12093,11 +12093,12 @@ test "codemode method chaining: lists, strings and tool data take the data helpe
         \\assert(f.ok == nil and #f == 3)
         \\local s = "ok 1\nfail 2\nwarn 3\nok 4\nfail 5"
         \\assert(s:filter({match = "fail|warn"}):take(-2):join(" / ") == "warn 3 / fail 5")
+        \\assert(s.filter == nil and s.split == nil)
         \\assert(s:count("fail") == 2 and ("a\nb"):count("a") == 1)
         \\assert(("a,b,c"):split(","):take(2):join("|") == "a|b")
         \\local r = pick(xs, {"name", "line", "kind"})
         \\r.count = 5
-        \\assert(r.count == 5)
+        \\assert(r.count == 5 and count(r) == 4 and r:filter({kind = "fn"}):count() == 3)
         \\local top = r:filter({kind = "fn"}):pick({"name", "line"}):sort_by("line", "desc"):take(2)
         \\assert(top[1].name == "d" and top[2].name == "c" and top.ok == nil)
         \\local n = 0
@@ -12108,6 +12109,7 @@ test "codemode method chaining: lists, strings and tool data take the data helpe
         \\assert(r.map == nil and r:map("name"):join(",") == "a,b,c,d")
         \\local names = {"a", "b"}
         \\assert(names:map(function(x) return x .. "!" end):join(",") == "a!,b!")
+        \\assert(names:flat_map(function(x) return {x, x .. "2"} end):count() == 4)
         \\local d = {x = 1}
         \\assert(d.map == nil)
         \\return "chain-ok"

@@ -629,8 +629,9 @@ const NOTES_LINE =
     "{ ... }` table still run in parallel. try does not catch an engine limit or a host " ++
     "stop. A try(...) call as the last statement prints nothing: return its result " ++
     "(`return try(...)`, or a field of the `return { ... }` table).\n" ++
-    "  expect=\"any\", for run, git, check and tests: the failed result keeps exit, tail " ++
-    "and ms. Do not use try on these 4: a failed run inside try loses exit, tail and ms, " ++
+    "  expect=\"any\", for run, git, check and tests: the failed result keeps its normal " ++
+    "fields (run: exit, tail, ms; git: exit, text; check/tests: ok, text). Do not use try " ++
+    "on these 4: a failed run inside try loses exit, tail and ms, " ++
     "and a failed check or tests call does not throw, so try changes nothing there: the " ++
     "call still returns ok=false, and the stop rule still applies when the script does not " ++
     "read r.ok.\n" ++

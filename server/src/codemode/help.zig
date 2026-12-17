@@ -644,16 +644,18 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
         "top-level or per item) when lines come from fresh check/compiler/lint/diff output " ++
         "(uses current disk lines, no remap). After an edit/check without re-reading, only " ++
         "lines before earlier edits keep original numbers. edit{path:string, " ++
-        "lines:{a,b}, replace:string, seen?:boolean|\"lint\", dry?:boolean} | edit{path:string, " ++
-        "line:integer, last?:integer, before|after|replace:string, seen?:boolean|\"lint\", " ++
-        "dry?:boolean} | edit{path:string, edits:{{lines:{a,b}, replace:string, " ++
-        "seen?:boolean|\"lint\"} | {line:integer, before|after|replace:string, " ++
-        "seen?:boolean|\"lint\"}, ...}, seen?:boolean|\"lint\", dry?:boolean} | " ++
-        "edit{glob|paths|qid, find:string, with:string, mode?:\"replace\"|\"steps\", " ++
-        "regex?:boolean, kinds?:string[], expect?:integer, dry?:boolean} | edit{glob|paths|qid, " ++
+        "lines:{a,b}, replace:string, seen?:boolean|\"lint\", force?:boolean, dry?:boolean} | " ++
+        "edit{path:string, line:integer, last?:integer, before|after|replace:string, " ++
+        "seen?:boolean|\"lint\", force?:boolean, dry?:boolean} | edit{path:string, " ++
+        "edits:{{lines:{a,b}, replace:string, seen?:boolean|\"lint\"} | {line:integer, " ++
+        "before|after|replace:string, seen?:boolean|\"lint\"}, ...}, seen?:boolean|\"lint\", " ++
+        "force?:boolean, dry?:boolean} | edit{glob|paths|qid, find:string, with:string, " ++
+        "mode?:\"replace\"|\"steps\", regex?:boolean, kinds?:string[], expect?:integer, " ++
+        "force?:boolean, dry?:boolean} | edit{glob|paths|qid, " ++
         "steps:{{find,with,...}|{insert,before|after}|{delete,...}}, " ++
-        "mode?:\"replace\"|\"steps\", expect?:integer, dry?:boolean} -> " ++
-        "mode, text}. Atomic per call; positional edits use inclusive line numbers from read{}." },
+        "mode?:\"replace\"|\"steps\", expect?:integer, force?:boolean, dry?:boolean} -> " ++
+        "mode, text}. Atomic per call; positional edits use inclusive line numbers from read{}; " ++
+        "force=true accepts an edit that the syntax guard refuses." },
     .{ "grep", "grep{pattern?:string | patterns?:string[], path?:string, glob?:string, " ++
         "ext?:string, regex?:boolean, literal?:boolean, case?:\"sensitive\"|\"insensitive\"|" ++
         "\"smart\", count?:boolean, depth?:integer, limit?:integer, max?:integer, " ++
