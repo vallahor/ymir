@@ -455,7 +455,8 @@ pub fn call_turn(
 
         const prev_id = if (can_chain) session.previous_response_id() else "";
         var input_from: usize = if (can_chain) session.sent_messages else 0;
-        // Skip the assistant output produced by `previous_response_id`: the server already holds it.
+        // Skip the assistant output produced by `previous_response_id`:
+        // the server already holds it.
         if (can_chain) {
             while (input_from < request.messages.len and
                 request.messages[input_from].role == .assistant and
